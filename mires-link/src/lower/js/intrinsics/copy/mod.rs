@@ -78,12 +78,12 @@ impl Intrinsic<'_, '_> {
             && self.cx.ptr_world_of_val(src_val).is_world2_linear();
         if both_w2 {
             let (dst, src, count) = (self.arg(target)?, self.arg(source)?, self.arg(2)?);
+            let dst = super::super::ptr::PtrOperand::with_val(self.cx, dst, dst_val);
+            let src = super::super::ptr::PtrOperand::with_val(self.cx, src, src_val);
             return Ok(Outcome::Done(self.cx.ptr_copy_val(
                 pointee,
                 dst,
                 src,
-                dst_val,
-                src_val,
                 count,
                 overlapping,
                 count_is_one,
@@ -114,12 +114,12 @@ impl Intrinsic<'_, '_> {
             return self.inline_guarded_byte_copy(source, target, pointee, dst, src, overlapping);
         }
         let count = self.arg(2)?;
+        let dst = super::super::ptr::PtrOperand::with_val(self.cx, dst, dst_val);
+        let src = super::super::ptr::PtrOperand::with_val(self.cx, src, src_val);
         Ok(Outcome::Done(self.cx.ptr_copy_val(
             pointee,
             dst,
             src,
-            dst_val,
-            src_val,
             count,
             overlapping,
             count_is_one,

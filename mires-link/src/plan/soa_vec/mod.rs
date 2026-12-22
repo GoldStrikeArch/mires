@@ -13,6 +13,8 @@
 //! `abi_flat` slice flattening, `value::clone_expr_with`, and `loop_opt` column-array LICM working
 //! seamlessly with zero per-element JS object allocations.
 
+#![deny(clippy::wildcard_enum_match_arm)]
+
 mod audit;
 mod discover;
 mod profitability;
@@ -39,8 +41,8 @@ use crate::opts::Opts;
 use crate::ptr_key::TypeTableKey;
 
 use discover::{
-    assign_soa_layouts, audit_live_items, audit_live_items_with_pod_flat, collect_any_soa_mentions,
-    discover_candidates, discover_candidates_with_pod_flat, refine_live_for_soa,
+    assign_soa_layouts, audit_live_items_with_pod_flat, collect_any_soa_mentions,
+    discover_candidates, discover_candidates_with_pod_flat, refine_live_for_soa, SoaAuditInputs,
 };
 
 /// Inspection hook allowing [`plan_with_pod_flat`] to distinguish inert `repr_bodies` stubs
@@ -603,27 +605,18 @@ pub fn plan_with_pod_flat<F: std::borrow::Borrow<Func>, V: ReprBodyAudit>(
         }
     }
 
-    match pod_flat {
-        Some(_) => audit_live_items_with_pod_flat(
+    audit_live_items_with_pod_flat(
+        SoaAuditInputs {
             table,
             funcs,
             repr_bodies,
-            &effective_live,
+            effective_live: &effective_live,
             opts,
             heap,
             pod_flat,
-            &mut state,
-        ),
-        None => audit_live_items(
-            table,
-            funcs,
-            repr_bodies,
-            &effective_live,
-            opts,
-            heap,
-            &mut state,
-        ),
-    }
+        },
+        &mut state,
+    );
     if state.candidates.is_empty() {
         if debug {
             eprintln!("[soa] 0 candidates survived Phase 2 audit");

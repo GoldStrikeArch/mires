@@ -51,8 +51,9 @@ use super::analyze::{
 };
 use super::apply::rewrite_subset_interns;
 use super::scan::{
-    bits_to_flags, collect_interns_enum_key_shapes, collect_interns_map_entry_options,
-    flags_to_bits, is_representation_opaque_runtime, reachable_mir_blocks,
+    bits_to_flags, classify_opaque_host_intrinsic, collect_interns_enum_key_shapes,
+    collect_interns_map_entry_options, flags_to_bits, is_representation_opaque_runtime,
+    reachable_mir_blocks, OpaqueHostMarker,
 };
 use super::universe::{apply_newtype_erasures_in, TypeLookup, TypeLookupMut, TypeUniverse};
 use super::EnumReprPlan;
@@ -1060,7 +1061,30 @@ where
                         Some(v) => v.fields.as_slice(),
                         None => return true,
                     },
-                    _ => return true,
+                    TypeKind::Adt {
+                        kind: AdtKind::Opaque,
+                        ..
+                    }
+                    | TypeKind::Bool
+                    | TypeKind::Char
+                    | TypeKind::Integer { .. }
+                    | TypeKind::Float(_)
+                    | TypeKind::Str
+                    | TypeKind::Never
+                    | TypeKind::Tuple(_)
+                    | TypeKind::Array { .. }
+                    | TypeKind::Slice(_)
+                    | TypeKind::Reference { .. }
+                    | TypeKind::RawPointer { .. }
+                    | TypeKind::Pattern(_)
+                    | TypeKind::Opaque
+                    | TypeKind::FnDef { .. }
+                    | TypeKind::FnPtr { .. }
+                    | TypeKind::Dynamic { .. }
+                    | TypeKind::Closure { .. }
+                    | TypeKind::Coroutine(_)
+                    | TypeKind::CoroutineClosure { .. }
+                    | TypeKind::Foreign(_) => return true,
                 };
                 let mut named = BTreeMap::new();
                 for (idx, field) in fields.iter().enumerate() {
@@ -1346,7 +1370,15 @@ where
                                 CastKind::PtrToPtr => PodReinterpKind::PtrToPtr,
                                 CastKind::PointerCoercion => PodReinterpKind::PointerCoercion,
                                 CastKind::Transmute => PodReinterpKind::Transmute,
-                                _ => PodReinterpKind::CustomDstOnly,
+                                CastKind::PointerExposeProvenance
+                                | CastKind::PointerWithExposedProvenance
+                                | CastKind::IntToInt
+                                | CastKind::FloatToInt
+                                | CastKind::FloatToFloat
+                                | CastKind::IntToFloat
+                                | CastKind::FnPtrToPtr
+                                | CastKind::Subtype
+                                | CastKind::DynUpcast { .. } => PodReinterpKind::CustomDstOnly,
                             };
                             self.pod_flat_reinterp_ops
                                 .insert((pod_kind, op.ty, *result));
@@ -1514,7 +1546,17 @@ where
                 }
                 self.scan_call(call, item_is_offered, local, interns, smi, ref_roots);
             }
-            _ => {}
+            Terminator::Drop {
+                glue: DropGlue::None | DropGlue::Dynamic,
+                ..
+            }
+            | Terminator::Goto(_)
+            | Terminator::Return
+            | Terminator::Unreachable
+            | Terminator::UnwindResume
+            | Terminator::UnwindTerminate(_)
+            | Terminator::FalseEdge { .. }
+            | Terminator::FalseUnwind { .. } => {}
         }
     }
 
@@ -1628,8 +1670,8 @@ where
             }
         }
 
-        let is_internal_foreign = match &call.callee {
-            Callee::Foreign { symbol, .. } => interns.str(*symbol).is_some_and(|sym| {
+        let is_internal_foreign = if let Callee::Foreign { symbol, .. } = &call.callee {
+            interns.str(*symbol).is_some_and(|sym| {
                 self.table.get(sym).is_some_and(|target| {
                     target.kind == ItemKind::Alloc
                         || (target.kind == ItemKind::Fn
@@ -1637,8 +1679,9 @@ where
                             && !target.linkage.is_exported()
                             && target.dts.is_none())
                 })
-            }),
-            _ => false,
+            })
+        } else {
+            false
         };
 
         let is_host_boundary = matches!(call.semantic, CallSemantic::Host(_))
@@ -1646,17 +1689,15 @@ where
             || (matches!(call.callee, Callee::Runtime { .. })
                 && !is_representation_opaque_runtime(&call.callee, interns));
 
-        let is_non_offered_direct = match &call.callee {
-            Callee::Direct(target) => {
-                let target_name = self
-                    .item_name_by_id(&target.item)
-                    .or_else(|| interns.str(target.link_name));
-                !target_name.is_some_and(|n| {
-                    self.is_offered(n)
-                        || self.table.get(n).is_some_and(|t| t.kind == ItemKind::Alloc)
-                })
-            }
-            _ => false,
+        let is_non_offered_direct = if let Callee::Direct(target) = &call.callee {
+            let target_name = self
+                .item_name_by_id(&target.item)
+                .or_else(|| interns.str(target.link_name));
+            !target_name.is_some_and(|n| {
+                self.is_offered(n) || self.table.get(n).is_some_and(|t| t.kind == ItemKind::Alloc)
+            })
+        } else {
+            false
         };
 
         if is_host_boundary {
@@ -1758,115 +1799,248 @@ where
         }
     }
 
-    /// Handles representation-opaque `HostBox<T>` markers (`boxnew`, `boxref`, `boxmut`,
-    /// `boxval`, `boxtake`, `boxdrop`, `boxalive`). Returns `Some(true)` if proven repr-opaque,
-    /// `Some(false)` if a fail-closed check failed, or `None` for non-`HostBox` intrinsics.
-    /// (`rawtojs` / `rawfromjs` pass raw Rust values directly as `JsValue` and MUST remain
-    /// excluded.)
-    fn handle_host_box_marker(
+    fn handle_module_init_marker(
         &mut self,
-        intrinsic: HostIntrinsic,
         call: &Call,
         local: &TypeTable,
-        interns: &'a Interns,
-    ) -> Option<bool> {
-        match intrinsic {
-            HostIntrinsic::BoxNew if matches!(call.arguments.len(), 1 | 2) => {
-                let val_ty = call.arguments[0].ty;
-                let (val_peeled, complete) = peel_local_complete(val_ty, local);
-                if !complete {
-                    return Some(false);
+        interns: &Interns,
+    ) -> bool {
+        let fallback_types = || {
+            let mut tys: Vec<TypeId> = call.arguments.iter().map(|a| a.ty).collect();
+            tys.push(call.destination.ty);
+            tys
+        };
+        let ty = call.arguments[0].ty;
+        let (peeled, complete) = peel_local_complete(ty, local);
+        if !complete {
+            self.deferred_opaque_markers
+                .insert(DeferredOpaqueMarker::ModuleInitClosure {
+                    closure_name_hash: None,
+                    fallback_types: fallback_types(),
+                    fallback_helper_hashes: self.collect_host_helper_hashes(call),
+                });
+            return true;
+        }
+        let Some(desc) = local.get(peeled) else {
+            return false;
+        };
+        match &desc.kind {
+            TypeKind::Closure { upvars, .. } => {
+                let all_zst = upvars
+                    .iter()
+                    .all(|&u| local.get(u).is_some_and(|d| d.layout.is_zst()));
+                if !all_zst {
+                    return false;
                 }
-                let Some(val_desc) = local.get(val_ty).or_else(|| local.get(val_peeled)) else {
-                    return Some(false);
-                };
-                let peeled_needs_drop =
-                    local.get(val_peeled).is_some_and(|d| d.layout.needs_drop());
-                if val_desc.layout.needs_drop() || peeled_needs_drop {
-                    let Some(glue_name) = self
-                        .drop_glue_by_ty
-                        .get(&val_ty)
-                        .or_else(|| self.drop_glue_by_ty.get(&val_peeled))
-                        .map(Borrow::borrow)
+                match self.lookup_offered_closure(ty, local, false) {
+                    LocalClosureLookup::Resolved(_, _) => true,
+                    LocalClosureLookup::Deferred(h) => {
+                        self.deferred_opaque_markers.insert(
+                            DeferredOpaqueMarker::ModuleInitClosure {
+                                closure_name_hash: Some(h),
+                                fallback_types: fallback_types(),
+                                fallback_helper_hashes: self.collect_host_helper_hashes(call),
+                            },
+                        );
+                        true
+                    }
+                    LocalClosureLookup::Rejected => false,
+                }
+            }
+            TypeKind::FnDef { def, instance, .. } => {
+                let item_id = instance.map(|direct| direct.item).unwrap_or(ItemId {
+                    definition: *def,
+                    instantiation: peeled.0,
+                });
+                let target_name = self.item_name_by_id(&item_id).or_else(|| {
+                    let TypeKind::FnDef {
+                        instance: Some(direct),
+                        ..
+                    } = &desc.kind
                     else {
-                        return Some(false);
+                        return None;
                     };
-                    if !self.is_offered(glue_name) {
-                        return Some(false);
-                    }
-                }
-                Some(true)
+                    interns.str(direct.link_name)
+                });
+                target_name.is_some_and(|name| self.is_offered(name))
             }
-            HostIntrinsic::BoxRef | HostIntrinsic::BoxMut if call.arguments.len() == 2 => {
-                let f_ty = call.arguments[1].ty;
-                let (peeled, complete) = peel_local_complete(f_ty, local);
-                if !complete {
-                    return Some(false);
-                }
-                let Some(desc) = local.get(peeled) else {
-                    return Some(false);
-                };
-                let ok = match &desc.kind {
-                    TypeKind::Closure { .. } => {
-                        match self.lookup_offered_closure(f_ty, local, false) {
-                            LocalClosureLookup::Resolved(_, _) => true,
-                            LocalClosureLookup::Deferred(h) => {
-                                let mut fallback_types: Vec<TypeId> =
-                                    call.arguments.iter().map(|a| a.ty).collect();
-                                fallback_types.push(call.destination.ty);
-                                self.deferred_opaque_markers.insert(
-                                    DeferredOpaqueMarker::ModuleInitClosure {
-                                        closure_name_hash: Some(h),
-                                        fallback_types,
-                                        fallback_helper_hashes: self
-                                            .collect_host_helper_hashes(call),
-                                    },
-                                );
-                                true
-                            }
-                            LocalClosureLookup::Rejected => false,
-                        }
-                    }
-                    TypeKind::FnDef { def, instance, .. } => {
-                        let item_id = instance.map(|direct| direct.item).unwrap_or(ItemId {
-                            definition: *def,
-                            instantiation: peeled.0,
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Str
+            | TypeKind::Never
+            | TypeKind::Tuple(_)
+            | TypeKind::Array { .. }
+            | TypeKind::Slice(_)
+            | TypeKind::Reference { .. }
+            | TypeKind::RawPointer { .. }
+            | TypeKind::Adt { .. }
+            | TypeKind::Pattern(_)
+            | TypeKind::Opaque
+            | TypeKind::FnPtr { .. }
+            | TypeKind::Dynamic { .. }
+            | TypeKind::Coroutine(_)
+            | TypeKind::CoroutineClosure { .. }
+            | TypeKind::Foreign(_) => false,
+        }
+    }
+
+    fn handle_host_box_new(&self, val_ty: TypeId, local: &TypeTable) -> bool {
+        let (val_peeled, complete) = peel_local_complete(val_ty, local);
+        if !complete {
+            return false;
+        }
+        let Some(val_desc) = local.get(val_ty).or_else(|| local.get(val_peeled)) else {
+            return false;
+        };
+        let peeled_needs_drop = local.get(val_peeled).is_some_and(|d| d.layout.needs_drop());
+        if val_desc.layout.needs_drop() || peeled_needs_drop {
+            let Some(glue_name) = self
+                .drop_glue_by_ty
+                .get(&val_ty)
+                .or_else(|| self.drop_glue_by_ty.get(&val_peeled))
+                .map(Borrow::borrow)
+            else {
+                return false;
+            };
+            if !self.is_offered(glue_name) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn handle_host_box_borrow(
+        &mut self,
+        call: &Call,
+        local: &TypeTable,
+        interns: &Interns,
+    ) -> bool {
+        let f_ty = call.arguments[1].ty;
+        let (peeled, complete) = peel_local_complete(f_ty, local);
+        if !complete {
+            return false;
+        }
+        let Some(desc) = local.get(peeled) else {
+            return false;
+        };
+        match &desc.kind {
+            TypeKind::Closure { .. } => match self.lookup_offered_closure(f_ty, local, false) {
+                LocalClosureLookup::Resolved(_, _) => true,
+                LocalClosureLookup::Deferred(h) => {
+                    let mut fallback_types: Vec<TypeId> =
+                        call.arguments.iter().map(|a| a.ty).collect();
+                    fallback_types.push(call.destination.ty);
+                    self.deferred_opaque_markers
+                        .insert(DeferredOpaqueMarker::ModuleInitClosure {
+                            closure_name_hash: Some(h),
+                            fallback_types,
+                            fallback_helper_hashes: self.collect_host_helper_hashes(call),
                         });
-                        let target_name = self.item_name_by_id(&item_id).or_else(|| {
-                            let TypeKind::FnDef {
-                                instance: Some(direct),
-                                ..
-                            } = &desc.kind
-                            else {
-                                return None;
-                            };
-                            interns.str(direct.link_name)
-                        });
-                        target_name.is_some_and(|name| self.is_offered(name))
-                    }
-                    _ => false,
-                };
-                Some(ok)
-            }
-            HostIntrinsic::BoxVal if call.arguments.len() == 1 => {
-                if let Callee::Direct(target) = &call.callee {
-                    let target_name = self
-                        .item_name_by_id(&target.item)
-                        .or_else(|| interns.str(target.link_name));
-                    if target_name
-                        .is_some_and(|name| self.table.contains_key(name) && !self.is_offered(name))
-                    {
-                        return Some(false);
-                    }
+                    true
                 }
-                Some(true)
+                LocalClosureLookup::Rejected => false,
+            },
+            TypeKind::FnDef { def, instance, .. } => {
+                let item_id = instance.map(|direct| direct.item).unwrap_or(ItemId {
+                    definition: *def,
+                    instantiation: peeled.0,
+                });
+                let target_name = self.item_name_by_id(&item_id).or_else(|| {
+                    let TypeKind::FnDef {
+                        instance: Some(direct),
+                        ..
+                    } = &desc.kind
+                    else {
+                        return None;
+                    };
+                    interns.str(direct.link_name)
+                });
+                target_name.is_some_and(|name| self.is_offered(name))
             }
-            HostIntrinsic::BoxTake | HostIntrinsic::BoxDrop | HostIntrinsic::BoxAlive
-                if call.arguments.len() == 1 =>
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Str
+            | TypeKind::Never
+            | TypeKind::Tuple(_)
+            | TypeKind::Array { .. }
+            | TypeKind::Slice(_)
+            | TypeKind::Reference { .. }
+            | TypeKind::RawPointer { .. }
+            | TypeKind::Adt { .. }
+            | TypeKind::Pattern(_)
+            | TypeKind::Opaque
+            | TypeKind::FnPtr { .. }
+            | TypeKind::Dynamic { .. }
+            | TypeKind::Coroutine(_)
+            | TypeKind::CoroutineClosure { .. }
+            | TypeKind::Foreign(_) => false,
+        }
+    }
+
+    fn handle_host_box_val(&self, call: &Call, interns: &Interns) -> bool {
+        if let Callee::Direct(target) = &call.callee {
+            let target_name = self
+                .item_name_by_id(&target.item)
+                .or_else(|| interns.str(target.link_name));
+            if target_name
+                .is_some_and(|name| self.table.contains_key(name) && !self.is_offered(name))
             {
-                Some(true)
+                return false;
             }
-            _ => None,
+        }
+        true
+    }
+
+    fn handle_single_closure_marker(
+        &mut self,
+        call: &Call,
+        closure_idx: usize,
+        check_drop: bool,
+        local: &TypeTable,
+        interns: &'a Interns,
+    ) -> bool {
+        match self.lookup_offered_closure(call.arguments[closure_idx].ty, local, check_drop) {
+            LocalClosureLookup::Resolved(c_body, c_interns) => {
+                for (i, arg) in call.arguments.iter().enumerate() {
+                    if i != closure_idx {
+                        self.seed_closure(arg.ty, TypeEscapeFlags::HOST_BOUNDARY, interns);
+                    }
+                }
+                self.seed_closure(call.destination.ty, TypeEscapeFlags::HOST_BOUNDARY, interns);
+                for &inp in c_body.signature.arguments.iter().skip(1) {
+                    self.seed_closure(inp, TypeEscapeFlags::HOST_BOUNDARY, c_interns);
+                }
+                self.seed_closure(
+                    c_body.signature.result,
+                    TypeEscapeFlags::HOST_BOUNDARY,
+                    c_interns,
+                );
+                true
+            }
+            LocalClosureLookup::Deferred(target_name_hash) => {
+                let mut direct_boundary_types = Vec::new();
+                for (i, arg) in call.arguments.iter().enumerate() {
+                    if i != closure_idx {
+                        direct_boundary_types.push(arg.ty);
+                    }
+                }
+                direct_boundary_types.push(call.destination.ty);
+                let mut fallback_types: Vec<TypeId> = call.arguments.iter().map(|a| a.ty).collect();
+                fallback_types.push(call.destination.ty);
+                self.deferred_opaque_markers
+                    .insert(DeferredOpaqueMarker::SingleTarget {
+                        target_name_hash,
+                        direct_boundary_types,
+                        fallback_types,
+                        fallback_helper_hashes: self.collect_host_helper_hashes(call),
+                    });
+                true
+            }
+            LocalClosureLookup::Rejected => false,
         }
     }
 
@@ -1877,169 +2051,57 @@ where
         local: &TypeTable,
         interns: &'a Interns,
     ) -> bool {
-        let fallback_types = || {
-            let mut tys: Vec<TypeId> = call.arguments.iter().map(|a| a.ty).collect();
-            tys.push(call.destination.ty);
-            tys
+        let Some(marker) = classify_opaque_host_intrinsic(intrinsic) else {
+            return false;
         };
-
-        // 0. Module-level constant hoisting (`init`, `once`) and dynamic chunk loading.
-        if matches!(intrinsic, HostIntrinsic::Init | HostIntrinsic::Once)
-            && call.arguments.len() == 1
-        {
-            let ty = call.arguments[0].ty;
-            let (peeled, complete) = peel_local_complete(ty, local);
-            if !complete {
-                self.deferred_opaque_markers
-                    .insert(DeferredOpaqueMarker::ModuleInitClosure {
-                        closure_name_hash: None,
-                        fallback_types: fallback_types(),
-                        fallback_helper_hashes: self.collect_host_helper_hashes(call),
-                    });
-                return true;
+        match marker {
+            OpaqueHostMarker::ModuleInit => {
+                call.arguments.len() == 1 && self.handle_module_init_marker(call, local, interns)
             }
-            let Some(desc) = local.get(peeled) else {
-                return false;
-            };
-            return match &desc.kind {
-                TypeKind::Closure { upvars, .. } => {
-                    let all_zst = upvars
-                        .iter()
-                        .all(|&u| local.get(u).is_some_and(|d| d.layout.is_zst()));
-                    if !all_zst {
-                        return false;
-                    }
-                    match self.lookup_offered_closure(ty, local, false) {
-                        LocalClosureLookup::Resolved(_, _) => true,
-                        LocalClosureLookup::Deferred(h) => {
-                            self.deferred_opaque_markers.insert(
-                                DeferredOpaqueMarker::ModuleInitClosure {
-                                    closure_name_hash: Some(h),
-                                    fallback_types: fallback_types(),
-                                    fallback_helper_hashes: self.collect_host_helper_hashes(call),
-                                },
-                            );
-                            true
-                        }
-                        LocalClosureLookup::Rejected => false,
-                    }
+            OpaqueHostMarker::ImportChunk => {
+                if call.arguments.len() != 1 {
+                    return false;
                 }
-                TypeKind::FnDef { def, instance, .. } => {
-                    let item_id = instance.map(|direct| direct.item).unwrap_or(ItemId {
-                        definition: *def,
-                        instantiation: peeled.0,
-                    });
-                    let target_name = self.item_name_by_id(&item_id).or_else(|| {
-                        let TypeKind::FnDef {
-                            instance: Some(direct),
-                            ..
-                        } = &desc.kind
-                        else {
-                            return None;
-                        };
-                        interns.str(direct.link_name)
-                    });
-                    target_name.is_some_and(|name| self.is_offered(name))
-                }
-                _ => false,
-            };
-        }
-        if intrinsic == HostIntrinsic::ImportChunk && call.arguments.len() == 1 {
-            self.seed_closure(
-                call.arguments[0].ty,
-                TypeEscapeFlags::HOST_BOUNDARY,
-                interns,
-            );
-            self.seed_closure(call.destination.ty, TypeEscapeFlags::HOST_BOUNDARY, interns);
-            return true;
-        }
-        if let Some(handled) = self.handle_host_box_marker(intrinsic, call, local, interns) {
-            return handled;
-        }
-
-        // 1a. Scoped two-closure markers.
-        if matches!(
-            intrinsic,
-            HostIntrinsic::CallbackScoped
-                | HostIntrinsic::CallbackScopedMut
-                | HostIntrinsic::CallbackScopedOnce
-        ) && call.arguments.len() == 2
-        {
-            return self.handle_scoped_two_closure_marker(call, local);
-        }
-
-        // 1b. Single-closure markers.
-        let closure_idx = match intrinsic {
-            HostIntrinsic::Callback0
-            | HostIntrinsic::Callback1
-            | HostIntrinsic::Callback2
-            | HostIntrinsic::Callback3
-            | HostIntrinsic::Callback4
-            | HostIntrinsic::CallbackOnce
-            | HostIntrinsic::CallbackMut
-            | HostIntrinsic::CallbackDisposable
-            | HostIntrinsic::Task
-            | HostIntrinsic::Try
-                if call.arguments.len() == 1 =>
-            {
-                Some(0usize)
+                self.seed_closure(
+                    call.arguments[0].ty,
+                    TypeEscapeFlags::HOST_BOUNDARY,
+                    interns,
+                );
+                self.seed_closure(call.destination.ty, TypeEscapeFlags::HOST_BOUNDARY, interns);
+                true
             }
-            HostIntrinsic::Settled if call.arguments.len() == 2 => Some(1usize),
-            _ => None,
-        };
-        if let Some(c_idx) = closure_idx {
-            let check_drop = matches!(
-                intrinsic,
-                HostIntrinsic::Try
-                    | HostIntrinsic::Callback0
-                    | HostIntrinsic::Callback1
-                    | HostIntrinsic::Callback2
-                    | HostIntrinsic::Callback3
-                    | HostIntrinsic::Callback4
-                    | HostIntrinsic::CallbackOnce
-                    | HostIntrinsic::CallbackDisposable
-            );
-            return match self.lookup_offered_closure(call.arguments[c_idx].ty, local, check_drop) {
-                LocalClosureLookup::Resolved(c_body, c_interns) => {
-                    for (i, arg) in call.arguments.iter().enumerate() {
-                        if i != c_idx {
-                            self.seed_closure(arg.ty, TypeEscapeFlags::HOST_BOUNDARY, interns);
-                        }
-                    }
-                    self.seed_closure(call.destination.ty, TypeEscapeFlags::HOST_BOUNDARY, interns);
-                    for &inp in c_body.signature.arguments.iter().skip(1) {
-                        self.seed_closure(inp, TypeEscapeFlags::HOST_BOUNDARY, c_interns);
-                    }
-                    self.seed_closure(
-                        c_body.signature.result,
-                        TypeEscapeFlags::HOST_BOUNDARY,
-                        c_interns,
-                    );
-                    true
-                }
-                LocalClosureLookup::Deferred(target_name_hash) => {
-                    let mut direct_boundary_types = Vec::new();
-                    for (i, arg) in call.arguments.iter().enumerate() {
-                        if i != c_idx {
-                            direct_boundary_types.push(arg.ty);
-                        }
-                    }
-                    direct_boundary_types.push(call.destination.ty);
-                    self.deferred_opaque_markers
-                        .insert(DeferredOpaqueMarker::SingleTarget {
-                            target_name_hash,
-                            direct_boundary_types,
-                            fallback_types: fallback_types(),
-                            fallback_helper_hashes: self.collect_host_helper_hashes(call),
-                        });
-                    true
-                }
-                LocalClosureLookup::Rejected => false,
-            };
+            OpaqueHostMarker::BoxNew => {
+                matches!(call.arguments.len(), 1 | 2)
+                    && self.handle_host_box_new(call.arguments[0].ty, local)
+            }
+            OpaqueHostMarker::BoxBorrow => {
+                call.arguments.len() == 2 && self.handle_host_box_borrow(call, local, interns)
+            }
+            OpaqueHostMarker::BoxVal => {
+                call.arguments.len() == 1 && self.handle_host_box_val(call, interns)
+            }
+            OpaqueHostMarker::BoxUnary => call.arguments.len() == 1,
+            OpaqueHostMarker::CallbackScoped => {
+                call.arguments.len() == 2 && self.handle_scoped_two_closure_marker(call, local)
+            }
+            OpaqueHostMarker::SingleClosure {
+                closure_idx,
+                expected_args,
+                check_drop,
+            } => {
+                call.arguments.len() == expected_args
+                    && self.handle_single_closure_marker(
+                        call,
+                        closure_idx,
+                        check_drop,
+                        local,
+                        interns,
+                    )
+            }
+            OpaqueHostMarker::AsyncDriver { is_promise } => {
+                self.handle_async_driver_marker(is_promise, call, local, interns)
+            }
         }
-
-        // 2. Async-driver markers.
-        self.handle_async_driver_marker(intrinsic, call, local, interns)
     }
 
     fn handle_scoped_two_closure_marker(&mut self, call: &Call, local: &TypeTable) -> bool {
@@ -2105,16 +2167,11 @@ where
 
     fn handle_async_driver_marker(
         &mut self,
-        intrinsic: HostIntrinsic,
+        is_promise: bool,
         call: &Call,
         local: &TypeTable,
         interns: &'a Interns,
     ) -> bool {
-        let is_promise = match intrinsic {
-            HostIntrinsic::FuturePromise => true,
-            HostIntrinsic::Spawn => false,
-            _ => return false,
-        };
         if call.arguments.len() != 1 {
             return false;
         }
@@ -2267,7 +2324,13 @@ where
             Constant::Memory(tree) => {
                 self.scan_const_tree(tree, op.ty, local, interns, 0, ref_roots);
             }
-            _ => {}
+            Constant::Pointer {
+                target: GlobalReference::Type(_),
+                ..
+            }
+            | Constant::ZeroSized
+            | Constant::Scalar { .. }
+            | Constant::String(_) => {}
         }
     }
 
@@ -2341,7 +2404,23 @@ where
                                 _ => Some(pointee),
                             }
                         }
-                        _ => None,
+                        TypeKind::Bool
+                        | TypeKind::Char
+                        | TypeKind::Integer { .. }
+                        | TypeKind::Float(_)
+                        | TypeKind::Str
+                        | TypeKind::Never
+                        | TypeKind::Tuple(_)
+                        | TypeKind::Adt { .. }
+                        | TypeKind::Pattern(_)
+                        | TypeKind::Opaque
+                        | TypeKind::FnDef { .. }
+                        | TypeKind::FnPtr { .. }
+                        | TypeKind::Dynamic { .. }
+                        | TypeKind::Closure { .. }
+                        | TypeKind::Coroutine(_)
+                        | TypeKind::CoroutineClosure { .. }
+                        | TypeKind::Foreign(_) => None,
                     };
                     if let Some(e) = elem_ty {
                         for elem in elems {
@@ -2469,23 +2548,28 @@ where
                 .insert((ty, fields.len() as u32));
             return;
         };
-        match &desc.kind {
-            TypeKind::Adt {
-                kind: AdtKind::Struct {
-                    fields: sfields, ..
-                },
-                ..
-            } if fields.len() == sfields.len() => {
-                match single_non_zst_field_local(sfields, local) {
-                    Some(Some(_)) => {}
-                    Some(None) => self.mark_peeled_direct(ty, TypeEscapeFlags::NEWTYPE_PINNED),
-                    None => {
-                        self.deferred_const_aggregates
-                            .insert((ty, fields.len() as u32));
-                    }
+        let matching_struct_fields = if let TypeKind::Adt {
+            kind: AdtKind::Struct {
+                fields: sfields, ..
+            },
+            ..
+        } = &desc.kind
+        {
+            (fields.len() == sfields.len()).then_some(sfields)
+        } else {
+            None
+        };
+        if let Some(sfields) = matching_struct_fields {
+            match single_non_zst_field_local(sfields, local) {
+                Some(Some(_)) => {}
+                Some(None) => self.mark_peeled_direct(ty, TypeEscapeFlags::NEWTYPE_PINNED),
+                None => {
+                    self.deferred_const_aggregates
+                        .insert((ty, fields.len() as u32));
                 }
             }
-            _ => self.mark_peeled_direct(ty, TypeEscapeFlags::NEWTYPE_PINNED),
+        } else {
+            self.mark_peeled_direct(ty, TypeEscapeFlags::NEWTYPE_PINNED);
         }
         match &desc.kind {
             TypeKind::Array { element, .. } => {
@@ -2522,7 +2606,26 @@ where
                     self.scan_const_tree(f, u_ty, local, interns, depth + 1, ref_roots);
                 }
             }
-            _ => {}
+            TypeKind::Adt {
+                kind: AdtKind::Opaque,
+                ..
+            }
+            | TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Str
+            | TypeKind::Never
+            | TypeKind::Slice(_)
+            | TypeKind::Reference { .. }
+            | TypeKind::RawPointer { .. }
+            | TypeKind::Pattern(_)
+            | TypeKind::Opaque
+            | TypeKind::FnDef { .. }
+            | TypeKind::FnPtr { .. }
+            | TypeKind::Dynamic { .. }
+            | TypeKind::Coroutine(_)
+            | TypeKind::Foreign(_) => {}
         }
     }
 
@@ -2831,12 +2934,36 @@ fn check_needed_universe_completeness(
                 kind: AdtKind::Struct { fields, .. },
                 ..
             } => Some(fields.as_slice()),
-            TypeKind::Tuple(elems)
-                if !elems.is_empty() && desc.js.positional_fields().len() == elems.len() =>
-            {
-                Some(desc.js.positional_fields())
+            TypeKind::Tuple(elems) => {
+                if !elems.is_empty() && desc.js.positional_fields().len() == elems.len() {
+                    Some(desc.js.positional_fields())
+                } else {
+                    None
+                }
             }
-            _ => None,
+            TypeKind::Adt {
+                kind: AdtKind::Enum { .. } | AdtKind::Union { .. } | AdtKind::Opaque,
+                ..
+            }
+            | TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Str
+            | TypeKind::Never
+            | TypeKind::Array { .. }
+            | TypeKind::Slice(_)
+            | TypeKind::Reference { .. }
+            | TypeKind::RawPointer { .. }
+            | TypeKind::Pattern(_)
+            | TypeKind::Opaque
+            | TypeKind::FnDef { .. }
+            | TypeKind::FnPtr { .. }
+            | TypeKind::Dynamic { .. }
+            | TypeKind::Closure { .. }
+            | TypeKind::Coroutine(_)
+            | TypeKind::CoroutineClosure { .. }
+            | TypeKind::Foreign(_) => None,
         }
     }
 
@@ -2907,32 +3034,56 @@ fn check_needed_universe_completeness(
                     visiting.remove(&ty);
                     let ok = types.get(ty).and_then(raw_fields_of).is_some_and(|fields| {
                         fields.iter().all(|field| {
-                            let Some(f_desc) = types.get(field.ty) else {
-                                return false;
-                            };
-                            if f_desc.layout.is_zst() {
-                                return true;
-                            }
-                            let Some(leaf) = peel_local_step(field.ty) else {
-                                return false;
-                            };
-                            let Some(leaf_desc) = types.get(leaf) else {
-                                return false;
-                            };
-                            match &leaf_desc.kind {
-                                TypeKind::Array { element, .. } => {
-                                    peel_local_step(*element).is_some()
+                                let Some(f_desc) = types.get(field.ty) else {
+                                    return false;
+                                };
+                                if f_desc.layout.is_zst() {
+                                    return true;
                                 }
-                                TypeKind::Adt {
-                                    kind: AdtKind::Struct { .. },
-                                    ..
+                                let Some(leaf) = peel_local_step(field.ty) else {
+                                    return false;
+                                };
+                                let Some(leaf_desc) = types.get(leaf) else {
+                                    return false;
+                                };
+                                match &leaf_desc.kind {
+                                    TypeKind::Array { element, .. } => {
+                                        peel_local_step(*element).is_some()
+                                    }
+                                    TypeKind::Adt {
+                                        kind: AdtKind::Struct { .. },
+                                        ..
+                                    }
+                                    | TypeKind::Tuple(_) => {
+                                        complete.get(&leaf).copied().unwrap_or(true)
+                                    }
+                                    TypeKind::Adt {
+                                        kind:
+                                            AdtKind::Enum { .. }
+                                            | AdtKind::Union { .. }
+                                            | AdtKind::Opaque,
+                                        ..
+                                    }
+                                    | TypeKind::Bool
+                                    | TypeKind::Char
+                                    | TypeKind::Integer { .. }
+                                    | TypeKind::Float(_)
+                                    | TypeKind::Str
+                                    | TypeKind::Never
+                                    | TypeKind::Slice(_)
+                                    | TypeKind::Reference { .. }
+                                    | TypeKind::RawPointer { .. }
+                                    | TypeKind::Pattern(_)
+                                    | TypeKind::Opaque
+                                    | TypeKind::FnDef { .. }
+                                    | TypeKind::FnPtr { .. }
+                                    | TypeKind::Dynamic { .. }
+                                    | TypeKind::Closure { .. }
+                                    | TypeKind::Coroutine(_)
+                                    | TypeKind::CoroutineClosure { .. }
+                                    | TypeKind::Foreign(_) => true,
                                 }
-                                | TypeKind::Tuple(_) => {
-                                    complete.get(&leaf).copied().unwrap_or(true)
-                                }
-                                _ => true,
-                            }
-                        })
+                            })
                     });
                     complete.insert(ty, ok);
                     if !ok && needed.contains(&ty) {
@@ -3210,7 +3361,30 @@ fn lookup_static_field_next_dense(
             kind: AdtKind::Enum { variants, .. },
             ..
         } => variants.first()?.fields.as_slice(),
-        _ => return None,
+        TypeKind::Adt {
+            kind: AdtKind::Opaque,
+            ..
+        }
+        | TypeKind::Bool
+        | TypeKind::Char
+        | TypeKind::Integer { .. }
+        | TypeKind::Float(_)
+        | TypeKind::Str
+        | TypeKind::Never
+        | TypeKind::Tuple(_)
+        | TypeKind::Array { .. }
+        | TypeKind::Slice(_)
+        | TypeKind::Reference { .. }
+        | TypeKind::RawPointer { .. }
+        | TypeKind::Pattern(_)
+        | TypeKind::Opaque
+        | TypeKind::FnDef { .. }
+        | TypeKind::FnPtr { .. }
+        | TypeKind::Dynamic { .. }
+        | TypeKind::Closure { .. }
+        | TypeKind::Coroutine(_)
+        | TypeKind::CoroutineClosure { .. }
+        | TypeKind::Foreign(_) => return None,
     };
     let named = static_field_names.get(&peeled);
     for (idx, field) in fields.iter().enumerate() {
@@ -3263,7 +3437,24 @@ fn apply_static_path_for_enum_dense(
                 let next = graph.get(peeled).and_then(|desc| match &desc.kind {
                     TypeKind::Array { element, .. } | TypeKind::Slice(element) => Some(*element),
                     TypeKind::Tuple(elems) => elems.get(*idx as usize).copied(),
-                    _ => None,
+                    TypeKind::Bool
+                    | TypeKind::Char
+                    | TypeKind::Integer { .. }
+                    | TypeKind::Float(_)
+                    | TypeKind::Str
+                    | TypeKind::Never
+                    | TypeKind::Reference { .. }
+                    | TypeKind::RawPointer { .. }
+                    | TypeKind::Adt { .. }
+                    | TypeKind::Pattern(_)
+                    | TypeKind::Opaque
+                    | TypeKind::FnDef { .. }
+                    | TypeKind::FnPtr { .. }
+                    | TypeKind::Dynamic { .. }
+                    | TypeKind::Closure { .. }
+                    | TypeKind::Coroutine(_)
+                    | TypeKind::CoroutineClosure { .. }
+                    | TypeKind::Foreign(_) => None,
                 });
                 let Some(next_ty) = next else {
                     *closure_seeds.entry(s_ty).or_insert(0) |= BIT_NEWTYPE_PINNED;
@@ -3327,7 +3518,24 @@ fn apply_static_path_for_pod_dense(
                         };
                         cur = next_ty;
                     }
-                    _ => {
+                    TypeKind::Bool
+                    | TypeKind::Char
+                    | TypeKind::Integer { .. }
+                    | TypeKind::Float(_)
+                    | TypeKind::Str
+                    | TypeKind::Never
+                    | TypeKind::Reference { .. }
+                    | TypeKind::RawPointer { .. }
+                    | TypeKind::Adt { .. }
+                    | TypeKind::Pattern(_)
+                    | TypeKind::Opaque
+                    | TypeKind::FnDef { .. }
+                    | TypeKind::FnPtr { .. }
+                    | TypeKind::Dynamic { .. }
+                    | TypeKind::Closure { .. }
+                    | TypeKind::Coroutine(_)
+                    | TypeKind::CoroutineClosure { .. }
+                    | TypeKind::Foreign(_) => {
                         pod_boundary_seeds.push(s_ty);
                         return;
                     }
@@ -3649,10 +3857,10 @@ fn option_ref_inner_pointee_dense(graph: &DenseTypeGraph<'_>, ty: TypeId) -> Opt
     };
     let some_field = variants.iter().find(|v| v.fields.len() == 1)?.fields[FieldIdx(0)].ty;
     let ref_desc = graph.get(graph.peel(some_field))?;
-    match ref_desc.kind {
-        TypeKind::Reference { pointee, .. } => Some(pointee),
-        _ => None,
-    }
+    let TypeKind::Reference { pointee, .. } = ref_desc.kind else {
+        return None;
+    };
+    Some(pointee)
 }
 
 fn slice_of_ref_pointee_dense(graph: &DenseTypeGraph<'_>, ty: TypeId) -> Option<TypeId> {
@@ -3665,10 +3873,10 @@ fn slice_of_ref_pointee_dense(graph: &DenseTypeGraph<'_>, ty: TypeId) -> Option<
         return None;
     };
     let elem_desc = graph.get(graph.peel(elem))?;
-    match elem_desc.kind {
-        TypeKind::Reference { pointee, .. } => Some(pointee),
-        _ => None,
-    }
+    let TypeKind::Reference { pointee, .. } = elem_desc.kind else {
+        return None;
+    };
+    Some(pointee)
 }
 
 fn apply_global_descriptor_pins_dense(graph: &DenseTypeGraph<'_>, audit: &mut DenseAudit) {
@@ -4377,52 +4585,77 @@ fn build_and_apply_static_path_maps_dense<'a>(
     (defs, fnames)
 }
 
+fn pod_flat_superset_raw_fields(
+    desc: &TypeDescriptor,
+    is_unsafe_cell: bool,
+) -> Option<&[FieldDescriptor]> {
+    const MAX_POD_FLAT_BYTES: u64 = 65_536;
+    if desc.js.peeled != desc.id
+        || desc.js.transparent.is_some()
+        || desc.js.crosses_transparent_union
+        || desc.js.unsized_tail().is_some()
+        || !desc.js.is_indirect
+        || !desc.layout.is_sized()
+        || desc.layout.is_zst()
+        || desc.layout.needs_drop()
+        || desc.layout.has_own_drop()
+        || desc.candidate() != RepresentationCandidate::None
+        || desc.boundary() != PinnedBoundary::None
+        || desc.boundary_kind() != BoundaryKind::None
+        || desc.iterator() != IteratorIdentity::None
+        || is_unsafe_cell
+    {
+        return None;
+    }
+    let total_size = desc.layout.size()?;
+    if total_size == 0 || total_size > MAX_POD_FLAT_BYTES {
+        return None;
+    }
+    match &desc.kind {
+        TypeKind::Adt {
+            kind: AdtKind::Struct { fields, .. },
+            ..
+        } => Some(fields.as_slice()),
+        TypeKind::Tuple(elems) => {
+            let fields = desc.js.positional_fields();
+            if elems.is_empty() || fields.len() != elems.len() {
+                return None;
+            }
+            Some(fields)
+        }
+        TypeKind::Adt {
+            kind: AdtKind::Enum { .. } | AdtKind::Union { .. } | AdtKind::Opaque,
+            ..
+        }
+        | TypeKind::Bool
+        | TypeKind::Char
+        | TypeKind::Integer { .. }
+        | TypeKind::Float(_)
+        | TypeKind::Str
+        | TypeKind::Never
+        | TypeKind::Array { .. }
+        | TypeKind::Slice(_)
+        | TypeKind::Reference { .. }
+        | TypeKind::RawPointer { .. }
+        | TypeKind::Pattern(_)
+        | TypeKind::Opaque
+        | TypeKind::FnDef { .. }
+        | TypeKind::FnPtr { .. }
+        | TypeKind::Dynamic { .. }
+        | TypeKind::Closure { .. }
+        | TypeKind::Coroutine(_)
+        | TypeKind::CoroutineClosure { .. }
+        | TypeKind::Foreign(_) => None,
+    }
+}
+
 /// Conservative structural superset pre-filter mirroring `pod_flat::classify_all_structural` over
 /// `DenseTypeGraph` so non-POD programs (and 99%+ of non-POD descriptors) never allocate a full
 /// `BTreeMap<TypeId, TypeDescriptor>`.
 fn classify_pod_flat_superset_dense(graph: &DenseTypeGraph<'_>, audit: &DenseAudit) -> Vec<bool> {
-    const MAX_POD_FLAT_BYTES: u64 = 65_536;
     let n = graph.len();
     // 0 = unknown, 1 = visiting, 2 = not candidate, 3 = superset candidate
     let mut state: Vec<u8> = vec![0; n];
-
-    fn raw_fields_of(desc: &TypeDescriptor, is_unsafe_cell: bool) -> Option<&[FieldDescriptor]> {
-        if desc.js.peeled != desc.id
-            || desc.js.transparent.is_some()
-            || desc.js.crosses_transparent_union
-            || desc.js.unsized_tail().is_some()
-            || !desc.js.is_indirect
-            || !desc.layout.is_sized()
-            || desc.layout.is_zst()
-            || desc.layout.needs_drop()
-            || desc.layout.has_own_drop()
-            || desc.candidate() != RepresentationCandidate::None
-            || desc.boundary() != PinnedBoundary::None
-            || desc.boundary_kind() != BoundaryKind::None
-            || desc.iterator() != IteratorIdentity::None
-            || is_unsafe_cell
-        {
-            return None;
-        }
-        let total_size = desc.layout.size()?;
-        if total_size == 0 || total_size > MAX_POD_FLAT_BYTES {
-            return None;
-        }
-        match &desc.kind {
-            TypeKind::Adt {
-                kind: AdtKind::Struct { fields, .. },
-                ..
-            } => Some(fields.as_slice()),
-            TypeKind::Tuple(elems) => {
-                let fields = desc.js.positional_fields();
-                if elems.is_empty() || fields.len() != elems.len() {
-                    return None;
-                }
-                Some(fields)
-            }
-            _ => None,
-        }
-    }
 
     let peel_non_cell = |mut ty: TypeId| -> Option<u32> {
         let mut guard = TypeCycleGuard::default();
@@ -4471,7 +4704,8 @@ fn classify_pod_flat_superset_dense(graph: &DenseTypeGraph<'_>, audit: &DenseAud
                         continue;
                     }
                     let desc = graph.desc(idx);
-                    let Some(raw_fields) = raw_fields_of(desc, audit.has_idx(idx, BIT_UNSAFE_CELL))
+                    let Some(raw_fields) =
+                        pod_flat_superset_raw_fields(desc, audit.has_idx(idx, BIT_UNSAFE_CELL))
                     else {
                         state[idx as usize] = 2;
                         continue;
@@ -4502,65 +4736,92 @@ fn classify_pod_flat_superset_dense(graph: &DenseTypeGraph<'_>, audit: &DenseAud
                 }
                 Frame::Finish(idx) => {
                     let desc = graph.desc(idx);
-                    let ok = raw_fields_of(desc, audit.has_idx(idx, BIT_UNSAFE_CELL)).is_some_and(
-                        |fields| {
-                            let mut any_non_zst = false;
-                            for field in fields {
-                                let Some(f_idx) = graph.idx_of(field.ty) else {
-                                    return false;
-                                };
-                                if audit.has_idx(f_idx, BIT_UNSAFE_CELL) {
-                                    return false;
-                                }
-                                let f_desc = graph.desc(f_idx);
-                                if !f_desc.layout.is_sized()
-                                    || f_desc.layout.needs_drop()
-                                    || f_desc.layout.has_own_drop()
-                                {
-                                    return false;
-                                }
-                                if f_desc.layout.is_zst() {
-                                    continue;
-                                }
-                                any_non_zst = true;
-                                let Some(leaf_idx) = peel_non_cell(field.ty) else {
-                                    return false;
-                                };
-                                let leaf_desc = graph.desc(leaf_idx);
-                                match &leaf_desc.kind {
-                                    TypeKind::Integer {
-                                        width: IntWidth::W8,
-                                        ..
-                                    } => {}
-                                    TypeKind::Array { element, length } if *length > 0 => {
-                                        let Some(el_idx) = peel_non_cell(*element) else {
-                                            return false;
-                                        };
-                                        if !matches!(
-                                            graph.desc(el_idx).kind,
-                                            TypeKind::Integer {
-                                                width: IntWidth::W8,
-                                                ..
+                    let ok =
+                        pod_flat_superset_raw_fields(desc, audit.has_idx(idx, BIT_UNSAFE_CELL))
+                            .is_some_and(|fields| {
+                                let mut any_non_zst = false;
+                                for field in fields {
+                                    let Some(f_idx) = graph.idx_of(field.ty) else {
+                                        return false;
+                                    };
+                                    if audit.has_idx(f_idx, BIT_UNSAFE_CELL) {
+                                        return false;
+                                    }
+                                    let f_desc = graph.desc(f_idx);
+                                    if !f_desc.layout.is_sized()
+                                        || f_desc.layout.needs_drop()
+                                        || f_desc.layout.has_own_drop()
+                                    {
+                                        return false;
+                                    }
+                                    if f_desc.layout.is_zst() {
+                                        continue;
+                                    }
+                                    any_non_zst = true;
+                                    let Some(leaf_idx) = peel_non_cell(field.ty) else {
+                                        return false;
+                                    };
+                                    let leaf_desc = graph.desc(leaf_idx);
+                                    match &leaf_desc.kind {
+                                        TypeKind::Integer { width, .. } => {
+                                            if *width != IntWidth::W8 {
+                                                return false;
                                             }
-                                        ) {
-                                            return false;
                                         }
-                                    }
-                                    TypeKind::Adt {
-                                        kind: AdtKind::Struct { .. },
-                                        ..
-                                    }
-                                    | TypeKind::Tuple(_) => {
-                                        if state[leaf_idx as usize] != 3 {
-                                            return false;
+                                        TypeKind::Array { element, length } => {
+                                            if *length == 0 {
+                                                return false;
+                                            }
+                                            let Some(el_idx) = peel_non_cell(*element) else {
+                                                return false;
+                                            };
+                                            if !matches!(
+                                                graph.desc(el_idx).kind,
+                                                TypeKind::Integer {
+                                                    width: IntWidth::W8,
+                                                    ..
+                                                }
+                                            ) {
+                                                return false;
+                                            }
                                         }
+                                        TypeKind::Adt {
+                                            kind: AdtKind::Struct { .. },
+                                            ..
+                                        }
+                                        | TypeKind::Tuple(_) => {
+                                            if state[leaf_idx as usize] != 3 {
+                                                return false;
+                                            }
+                                        }
+                                        TypeKind::Adt {
+                                            kind:
+                                                AdtKind::Enum { .. }
+                                                | AdtKind::Union { .. }
+                                                | AdtKind::Opaque,
+                                            ..
+                                        }
+                                        | TypeKind::Bool
+                                        | TypeKind::Char
+                                        | TypeKind::Float(_)
+                                        | TypeKind::Str
+                                        | TypeKind::Never
+                                        | TypeKind::Slice(_)
+                                        | TypeKind::Reference { .. }
+                                        | TypeKind::RawPointer { .. }
+                                        | TypeKind::Pattern(_)
+                                        | TypeKind::Opaque
+                                        | TypeKind::FnDef { .. }
+                                        | TypeKind::FnPtr { .. }
+                                        | TypeKind::Dynamic { .. }
+                                        | TypeKind::Closure { .. }
+                                        | TypeKind::Coroutine(_)
+                                        | TypeKind::CoroutineClosure { .. }
+                                        | TypeKind::Foreign(_) => return false,
                                     }
-                                    _ => return false,
                                 }
-                            }
-                            any_non_zst
-                        },
-                    );
+                                any_non_zst
+                            });
                     state[idx as usize] = if ok { 3 } else { 2 };
                 }
             }
@@ -5259,7 +5520,32 @@ mod tests {
         let enum_boundary_kind = match boundary_kind {
             BoundaryKind::Option => EnumBoundaryKind::Option,
             BoundaryKind::Result => EnumBoundaryKind::Result,
-            _ => EnumBoundaryKind::None,
+            BoundaryKind::None
+            | BoundaryKind::String
+            | BoundaryKind::Vec
+            | BoundaryKind::Box
+            | BoundaryKind::StdHashMap
+            | BoundaryKind::HostHashMap
+            | BoundaryKind::BTreeMap
+            | BoundaryKind::StdHashSet
+            | BoundaryKind::HostHashSet
+            | BoundaryKind::BTreeSet
+            | BoundaryKind::JsMapEntries
+            | BoundaryKind::JsBTreeMapEntries
+            | BoundaryKind::JsSetEntries
+            | BoundaryKind::JsBTreeSetEntries
+            | BoundaryKind::HostAny
+            | BoundaryKind::JsString
+            | BoundaryKind::JsArray
+            | BoundaryKind::JsUint8Array
+            | BoundaryKind::JsFn
+            | BoundaryKind::Promise
+            | BoundaryKind::TypedPromise
+            | BoundaryKind::Opaque
+            | BoundaryKind::JsObject
+            | BoundaryKind::HostBox
+            | BoundaryKind::DisposableCallback
+            | BoundaryKind::JsCallback => EnumBoundaryKind::None,
         };
         TypeDescriptor {
             id,

@@ -336,16 +336,7 @@ fn lower_boundary_helper(
     let param = "$p0".to_owned();
     let body = build_body(&boundary, &param);
     let decl = jsast::function(input.name.as_str(), vec![param], body);
-    finish(
-        input,
-        phase,
-        decl,
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        &super::loop_opt::ImmutableSliceFacts::default(),
-        std::collections::BTreeMap::new(),
-    )
+    finish(input, phase, decl, FinishOutputs::default())
 }
 
 /// Directly lowers an internal `BodySemantic::JsExportOut` helper (`link_section =
@@ -492,16 +483,7 @@ fn lower_js_codec_from_js(
         ));
     };
     let decl = jsast::function(input.name.as_str(), vec![param], body);
-    finish(
-        input,
-        phase,
-        decl,
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        &super::loop_opt::ImmutableSliceFacts::default(),
-        std::collections::BTreeMap::new(),
-    )
+    finish(input, phase, decl, FinishOutputs::default())
 }
 
 /// Binds physical slice/slot locals and expands flat direct-call ABI parameters,
@@ -1145,15 +1127,17 @@ fn build_function_decl(
         input,
         phase,
         decl,
-        if phase.is_final() {
-            plan.source_names.clone()
-        } else {
-            Vec::new()
+        FinishOutputs {
+            originals: if phase.is_final() {
+                plan.source_names.clone()
+            } else {
+                Vec::new()
+            },
+            zombies: cx.take_zombies(),
+            js_alloc_origins: allocation_origins,
+            slice_facts: Some(&slice_facts),
+            hoisted_consts: cx.take_hoisted_consts(),
         },
-        cx.take_zombies(),
-        allocation_origins,
-        &slice_facts,
-        cx.take_hoisted_consts(),
     )
 }
 
@@ -1185,11 +1169,11 @@ pub(crate) fn lower_static(
         input,
         phase.without_bigints(),
         decl,
-        Vec::new(),
-        cx.take_zombies(),
-        Vec::new(),
-        &super::loop_opt::ImmutableSliceFacts::default(),
-        cx.take_hoisted_consts(),
+        FinishOutputs {
+            zombies: cx.take_zombies(),
+            hoisted_consts: cx.take_hoisted_consts(),
+            ..FinishOutputs::default()
+        },
     )
 }
 
@@ -1226,11 +1210,7 @@ pub(crate) fn lower_vtable(
         input,
         phase.without_bigints(),
         decl,
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        &super::loop_opt::ImmutableSliceFacts::default(),
-        std::collections::BTreeMap::new(),
+        FinishOutputs::default(),
     )
 }
 
@@ -1252,23 +1232,41 @@ fn empty_func(
     }
 }
 
+/// Side-channel metadata, slice facts, and hoisted constants collected while lowering a
+/// declaration and consumed by [`finish`].
+#[derive(Default)]
+pub(super) struct FinishOutputs<'a> {
+    pub(super) originals: Vec<(String, String)>,
+    pub(super) zombies: Vec<mires_object::item::Zombie>,
+    pub(super) js_alloc_origins: Vec<crate::analysis::js_alloc::Origin>,
+    pub(super) slice_facts: Option<&'a super::loop_opt::ImmutableSliceFacts>,
+    pub(super) hoisted_consts: std::collections::BTreeMap<JsName, Expr>,
+}
+
 /// The `LoweredItem` around a finished declaration: refs by `visit_free_idents`, the names table
 /// led by the item's own debug path, the root location. `bigints` names the declaration's BigInt
 /// constants when it is a function lowered for phase C on the ES2018 target.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "collects all lowering outputs into one LoweredItem"
-)]
 pub(super) fn finish(
     input: &LowerInput<'_>,
     phase: LoweringPhase<'_>,
     decl: Stmt,
-    originals: Vec<(String, String)>,
-    zombies: Vec<mires_object::item::Zombie>,
-    js_alloc_origins: Vec<crate::analysis::js_alloc::Origin>,
-    slice_facts: &super::loop_opt::ImmutableSliceFacts,
-    mut hoisted_consts: std::collections::BTreeMap<JsName, Expr>,
+    outputs: FinishOutputs<'_>,
 ) -> Result<LoweredOutput, Decline> {
+    let FinishOutputs {
+        originals,
+        zombies,
+        js_alloc_origins,
+        slice_facts,
+        mut hoisted_consts,
+    } = outputs;
+    let empty_slice_facts;
+    let slice_facts = match slice_facts {
+        Some(facts) => facts,
+        None => {
+            empty_slice_facts = super::loop_opt::ImmutableSliceFacts::default();
+            &empty_slice_facts
+        }
+    };
     let bigints = phase.bigints();
     let readonly_callees = matches!(decl, Stmt::FunctionDecl { .. })
         .then_some(input.plans.readonly_callees)

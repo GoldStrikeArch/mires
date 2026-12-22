@@ -1724,11 +1724,7 @@ fn needed_enum_clone_lowerings_for_table_matches_with_pod_flat() {
         &table,
         &candidates,
         &referenced,
-        None,
-        None,
-        None,
-        None,
-        None,
+        FlatPlans::default(),
     );
     assert_eq!(
         actual.len(),
@@ -1777,11 +1773,7 @@ fn needed_enum_clone_lowerings_for_table_matches_with_pod_flat() {
         &table,
         &candidates,
         &referenced,
-        None,
-        None,
-        None,
-        None,
-        None,
+        FlatPlans::default(),
     );
     assert_eq!(actual2.len(), 1);
     assert_eq!(actual2[0].0, outer_helper);
@@ -1925,11 +1917,7 @@ fn needed_enum_clone_lowerings_dedups_shared_interns_and_resolves_across_tables(
         &table,
         candidates.iter().chain(extra.iter()),
         &referenced,
-        None,
-        None,
-        None,
-        None,
-        None,
+        FlatPlans::default(),
     );
     let names: BTreeSet<JsName> = lowered.iter().map(|(n, _)| n.clone()).collect();
     assert_eq!(names, BTreeSet::from([helper_b, helper_a]));

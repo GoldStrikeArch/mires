@@ -32,8 +32,8 @@ use crate::analysis::byte_views::{
 };
 use crate::analysis::heap::array_identity::compute_partition_array_params;
 use crate::analysis::heap::{
-    analyze_reachable_with_str_prov_and_pod_flat_ex, run_exact_tier_a_isolation, HeapPlan,
-    TypedHeapMode,
+    analyze_reachable_with_str_prov_and_pod_flat_ex, run_exact_tier_a_isolation, HeapAnalysisInput,
+    HeapPlan, TypedHeapMode,
 };
 use crate::item::{LinkItem, LinkJir};
 use crate::jir::decline::Decline;
@@ -116,22 +116,32 @@ fn mk_struct_desc(
     )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "synthetic LinkItem fixture builder for multi-partition parity unit tests"
-)]
-fn mk_fn_item(
-    name: &str,
-    crate_name: &str,
-    debug_path: &str,
+struct FnItemSpec<'a> {
+    name: &'a str,
+    crate_name: &'a str,
+    debug_path: &'a str,
     root: bool,
     provider: AllocatorProvider,
     interns: Arc<Interns>,
     semantic: BodySemantic,
-    refs: &[&str],
+    refs: &'a [&'a str],
     crate_id: u64,
     local_hash: u64,
-) -> LinkItem {
+}
+
+fn mk_fn_item(spec: FnItemSpec<'_>) -> LinkItem {
+    let FnItemSpec {
+        name,
+        crate_name,
+        debug_path,
+        root,
+        provider,
+        interns,
+        semantic,
+        refs,
+        crate_id,
+        local_hash,
+    } = spec;
     let linkage = if root {
         Linkage::rooted(JsName::from(name))
     } else {
@@ -281,33 +291,48 @@ fn scan_partitions_isolated(
         .collect()
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "parity test harness threading monolithic and partition solver inputs"
-)]
+#[derive(Clone, Copy, Default)]
+enum ExactIsoMode {
+    #[default]
+    RunIfNeeded,
+    Skip,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ParityConfig<'a> {
+    fat_str: bool,
+    string_provenance_observed: bool,
+    pod_flat: Option<&'a PodFlatPlan>,
+    exact_iso: ExactIsoMode,
+}
+
 fn assert_full_parity(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<Func, Decline>>,
     partitions: &[Vec<JsName>],
     opts: &Opts,
-    fat_str: bool,
-    string_provenance_observed: bool,
-    pod_flat: Option<&PodFlatPlan>,
-    run_exact_iso_if_needed: bool,
+    cfg: ParityConfig<'_>,
 ) -> PartitionHeapSolveResult {
-    let native_bodies = BTreeMap::new();
-    let std_crate_ids = collect_std_crate_ids(table);
-    let mono_bv = bv_analyze_reachable(table, funcs, &native_bodies, opts.roots(), pod_flat);
-    let mono_heap = analyze_reachable_with_str_prov_and_pod_flat_ex(
-        table,
-        funcs,
-        &native_bodies,
-        opts,
-        mono_bv,
+    let ParityConfig {
         fat_str,
         string_provenance_observed,
         pod_flat,
-    );
+        exact_iso,
+    } = cfg;
+    let native_bodies = BTreeMap::new();
+    let std_crate_ids = collect_std_crate_ids(table);
+    let mono_bv = bv_analyze_reachable(table, funcs, &native_bodies, opts.roots(), pod_flat);
+    let base_input = HeapAnalysisInput {
+        table,
+        funcs,
+        native_bodies: &native_bodies,
+        opts,
+        byte_views: mono_bv,
+        fat_str,
+        string_provenance_observed,
+        pod_flat,
+    };
+    let mono_heap = analyze_reachable_with_str_prov_and_pod_flat_ex(base_input);
 
     let part_facts = scan_partitions_isolated(table, funcs, partitions, &std_crate_ids, pod_flat);
     let refs: Vec<&PartitionHeapFacts> = part_facts.iter().collect();
@@ -319,17 +344,11 @@ fn assert_full_parity(
         &native_bodies,
         None,
     );
-    if run_exact_iso_if_needed && solved.needs_tier_a_isolation {
-        let iso = run_exact_tier_a_isolation(
-            table,
-            funcs,
-            &native_bodies,
-            opts,
-            solved.byte_views,
-            fat_str,
-            string_provenance_observed,
-            pod_flat,
-        );
+    if matches!(exact_iso, ExactIsoMode::RunIfNeeded) && solved.needs_tier_a_isolation {
+        let iso = run_exact_tier_a_isolation(HeapAnalysisInput {
+            byte_views: solved.byte_views,
+            ..base_input
+        });
         solved = solve_heap_and_byte_views_from_partition_facts(
             &refs,
             opts,
@@ -988,82 +1007,82 @@ fn parity_clean_tier_a_multi_partition_without_sibling_decoding() {
     let mut table = BTreeMap::new();
     table.insert(
         JsName::from("entry"),
-        mk_fn_item(
-            "entry",
-            "app",
-            "app::entry",
-            true,
-            AllocatorProvider::Default,
-            interns.clone(),
-            BodySemantic::Ordinary,
-            &[
+        mk_fn_item(FnItemSpec {
+            name: "entry",
+            crate_name: "app",
+            debug_path: "app::entry",
+            root: true,
+            provider: AllocatorProvider::Default,
+            interns: interns.clone(),
+            semantic: BodySemantic::Ordinary,
+            refs: &[
                 "alloc$alloc$mires_typed_alloc",
                 "alloc$string$mires_str_new",
                 "alloc$vec$mires_vec_new",
             ],
-            10,
-            1,
-        ),
+            crate_id: 10,
+            local_hash: 1,
+        }),
     );
     table.insert(
         JsName::from("alloc$rc$Rc$alloc_slice"),
-        mk_fn_item(
-            "alloc$rc$Rc$alloc_slice",
-            "alloc",
-            "alloc::rc::Rc::alloc_slice",
-            false,
-            AllocatorProvider::Default,
-            interns.clone(),
-            BodySemantic::Ordinary,
-            &["__rustc$__rust_alloc"],
-            2,
-            2,
-        ),
+        mk_fn_item(FnItemSpec {
+            name: "alloc$rc$Rc$alloc_slice",
+            crate_name: "alloc",
+            debug_path: "alloc::rc::Rc::alloc_slice",
+            root: false,
+            provider: AllocatorProvider::Default,
+            interns: interns.clone(),
+            semantic: BodySemantic::Ordinary,
+            refs: &["__rustc$__rust_alloc"],
+            crate_id: 2,
+            local_hash: 2,
+        }),
     );
     table.insert(
         JsName::from("alloc$alloc$mires_typed_alloc"),
-        mk_fn_item(
-            "alloc$alloc$mires_typed_alloc",
-            "alloc",
-            "alloc::alloc::mires_typed_alloc",
-            false,
-            AllocatorProvider::Default,
-            interns.clone(),
-            BodySemantic::Standard(StandardOperation::TypedAlloc),
-            &["__rustc$__rust_alloc"],
-            2,
-            3,
-        ),
+        mk_fn_item(FnItemSpec {
+            name: "alloc$alloc$mires_typed_alloc",
+            crate_name: "alloc",
+            debug_path: "alloc::alloc::mires_typed_alloc",
+            root: false,
+            provider: AllocatorProvider::Default,
+            interns: interns.clone(),
+            semantic: BodySemantic::Standard(StandardOperation::TypedAlloc),
+            refs: &["__rustc$__rust_alloc"],
+            crate_id: 2,
+            local_hash: 3,
+        }),
     );
     table.insert(
         JsName::from("alloc$string$mires_str_new"),
-        mk_fn_item(
-            "alloc$string$mires_str_new",
-            "alloc",
-            "alloc::string::mires_str_new",
-            false,
-            AllocatorProvider::Default,
-            interns.clone(),
-            BodySemantic::Standard(StandardOperation::NativeStrNew),
-            &[],
-            2,
-            4,
-        ),
+        mk_fn_item(FnItemSpec {
+            name: "alloc$string$mires_str_new",
+            crate_name: "alloc",
+            debug_path: "alloc::string::mires_str_new",
+            root: false,
+            provider: AllocatorProvider::Default,
+            interns: interns.clone(),
+            semantic: BodySemantic::Standard(StandardOperation::NativeStrNew),
+            refs: &[],
+            crate_id: 2,
+            local_hash: 4,
+        }),
     );
     table.insert(
         JsName::from("alloc$vec$mires_vec_new"),
-        mk_fn_item(
-            "alloc$vec$mires_vec_new",
-            "alloc",
-            "alloc::vec::mires_vec_new",
-            false,
-            AllocatorProvider::Default,
+        mk_fn_item(FnItemSpec {
+            name: "alloc$vec$mires_vec_new",
+            crate_name: "alloc",
+            debug_path: "alloc::vec::mires_vec_new",
+            root: false,
+            provider: AllocatorProvider::Default,
             interns,
-            BodySemantic::Standard(StandardOperation::NativeVecNew),
-            &[],
-            2,
-            5,
-        ),
+            semantic: BodySemantic::Standard(StandardOperation::NativeVecNew),
+            refs: &[],
+            crate_id: 2,
+            local_hash: 5,
+        }),
     );
     table.insert(
         JsName::from("__rustc$__rust_alloc"),
@@ -1099,10 +1118,7 @@ fn parity_clean_tier_a_multi_partition_without_sibling_decoding() {
         &funcs,
         &partitions,
         &speed_opts(),
-        false,
-        false,
-        None,
-        true,
+        ParityConfig::default(),
     );
     assert_eq!(solved.byte_views, ByteViewPlan::ProxyFreeElideScalar);
     assert_eq!(solved.analysis.typed_heap_mode, TypedHeapMode::Unregistered);
@@ -1129,10 +1145,7 @@ fn parity_clean_tier_a_multi_partition_without_sibling_decoding() {
         &funcs,
         &partitions,
         &speed_opts(),
-        false,
-        false,
-        None,
-        true,
+        ParityConfig::default(),
     );
     assert_eq!(solved_rc.byte_views, ByteViewPlan::ProxyFreeElideScalar);
     assert_eq!(
@@ -1511,48 +1524,48 @@ fn parity_specific_boxed_adts_cross_partition_field_ref_and_narrow_slice_hash() 
     let mut table = BTreeMap::new();
     table.insert(
         JsName::from("entry"),
-        mk_fn_item(
-            "entry",
-            "crate_a",
-            "crate_a::entry",
-            true,
-            AllocatorProvider::Default,
-            interns_p0,
-            BodySemantic::Ordinary,
-            &["safe_read_i32", "part1_observe"],
-            10,
-            1,
-        ),
+        mk_fn_item(FnItemSpec {
+            name: "entry",
+            crate_name: "crate_a",
+            debug_path: "crate_a::entry",
+            root: true,
+            provider: AllocatorProvider::Default,
+            interns: interns_p0,
+            semantic: BodySemantic::Ordinary,
+            refs: &["safe_read_i32", "part1_observe"],
+            crate_id: 10,
+            local_hash: 1,
+        }),
     );
     table.insert(
         JsName::from("safe_read_i32"),
-        mk_fn_item(
-            "safe_read_i32",
-            "crate_b",
-            "crate_b::safe_read_i32",
-            false,
-            AllocatorProvider::Default,
-            interns_p1.clone(),
-            BodySemantic::Ordinary,
-            &[],
-            11,
-            2,
-        ),
+        mk_fn_item(FnItemSpec {
+            name: "safe_read_i32",
+            crate_name: "crate_b",
+            debug_path: "crate_b::safe_read_i32",
+            root: false,
+            provider: AllocatorProvider::Default,
+            interns: interns_p1.clone(),
+            semantic: BodySemantic::Ordinary,
+            refs: &[],
+            crate_id: 11,
+            local_hash: 2,
+        }),
     );
     table.insert(
         JsName::from("part1_observe"),
-        mk_fn_item(
-            "part1_observe",
-            "crate_b",
-            "crate_b::part1_observe",
-            false,
-            AllocatorProvider::Default,
-            interns_p1,
-            BodySemantic::Ordinary,
-            &[],
-            11,
-            3,
-        ),
+        mk_fn_item(FnItemSpec {
+            name: "part1_observe",
+            crate_name: "crate_b",
+            debug_path: "crate_b::part1_observe",
+            root: false,
+            provider: AllocatorProvider::Default,
+            interns: interns_p1,
+            semantic: BodySemantic::Ordinary,
+            refs: &[],
+            crate_id: 11,
+            local_hash: 3,
+        }),
     );
 
     let mut funcs = BTreeMap::new();
@@ -1569,10 +1582,7 @@ fn parity_specific_boxed_adts_cross_partition_field_ref_and_narrow_slice_hash() 
         &funcs,
         &partitions,
         &speed_opts(),
-        false,
-        false,
-        None,
-        true,
+        ParityConfig::default(),
     );
     assert!(!solved.analysis.plan.boxed_defs().is_all());
     assert!(solved.analysis.plan.any_boxed());
@@ -1640,18 +1650,18 @@ fn parity_fat_str_decoupled_native_string() {
     let mut table = BTreeMap::new();
     table.insert(
         JsName::from("entry"),
-        mk_fn_item(
-            "entry",
-            "app",
-            "app::entry",
-            true,
-            AllocatorProvider::Default,
+        mk_fn_item(FnItemSpec {
+            name: "entry",
+            crate_name: "app",
+            debug_path: "app::entry",
+            root: true,
+            provider: AllocatorProvider::Default,
             interns,
-            BodySemantic::Ordinary,
-            &[],
-            10,
-            1,
-        ),
+            semantic: BodySemantic::Ordinary,
+            refs: &[],
+            crate_id: 10,
+            local_hash: 1,
+        }),
     );
     let mut funcs = BTreeMap::new();
     funcs.insert(
@@ -1673,10 +1683,10 @@ fn parity_fat_str_decoupled_native_string() {
         &funcs,
         &partitions,
         &speed_opts(),
-        true,
-        false,
-        None,
-        true,
+        ParityConfig {
+            fat_str: true,
+            ..ParityConfig::default()
+        },
     );
     assert!(decoupled.analysis.plan.fat_str());
     assert!(
@@ -1689,10 +1699,11 @@ fn parity_fat_str_decoupled_native_string() {
         &funcs,
         &partitions,
         &speed_opts(),
-        true,
-        true,
-        None,
-        true,
+        ParityConfig {
+            fat_str: true,
+            string_provenance_observed: true,
+            ..ParityConfig::default()
+        },
     );
     assert!(observed.analysis.plan.fat_str());
     assert!(
@@ -1951,37 +1962,37 @@ fn parity_non_rc_raw_alloc_blk_registered_vs_off() {
     let mut table = BTreeMap::new();
     table.insert(
         JsName::from("entry"),
-        mk_fn_item(
-            "entry",
-            "app",
-            "app::entry",
-            true,
-            AllocatorProvider::Default,
-            interns.clone(),
-            BodySemantic::Ordinary,
-            &[
+        mk_fn_item(FnItemSpec {
+            name: "entry",
+            crate_name: "app",
+            debug_path: "app::entry",
+            root: true,
+            provider: AllocatorProvider::Default,
+            interns: interns.clone(),
+            semantic: BodySemantic::Ordinary,
+            refs: &[
                 "__rustc$__rust_alloc",
                 "__rustc$__rust_dealloc",
                 "part1_helper",
             ],
-            10,
-            1,
-        ),
+            crate_id: 10,
+            local_hash: 1,
+        }),
     );
     table.insert(
         JsName::from("part1_helper"),
-        mk_fn_item(
-            "part1_helper",
-            "lib_b",
-            "lib_b::part1_helper",
-            false,
-            AllocatorProvider::Default,
+        mk_fn_item(FnItemSpec {
+            name: "part1_helper",
+            crate_name: "lib_b",
+            debug_path: "lib_b::part1_helper",
+            root: false,
+            provider: AllocatorProvider::Default,
             interns,
-            BodySemantic::Ordinary,
-            &[],
-            11,
-            2,
-        ),
+            semantic: BodySemantic::Ordinary,
+            refs: &[],
+            crate_id: 11,
+            local_hash: 2,
+        }),
     );
     table.insert(
         JsName::from("__rustc$__rust_alloc"),
@@ -2011,10 +2022,10 @@ fn parity_non_rc_raw_alloc_blk_registered_vs_off() {
         &funcs_clean,
         &partitions,
         &speed_opts(),
-        false,
-        false,
-        None,
-        false,
+        ParityConfig {
+            exact_iso: ExactIsoMode::Skip,
+            ..ParityConfig::default()
+        },
     );
     assert!(solved_blk.needs_tier_a_isolation);
     assert!(solved_blk.raw_alloc_non_rc_pre_iso);
@@ -2037,10 +2048,7 @@ fn parity_non_rc_raw_alloc_blk_registered_vs_off() {
         &funcs_dirty,
         &partitions,
         &speed_opts(),
-        false,
-        false,
-        None,
-        true,
+        ParityConfig::default(),
     );
     assert_eq!(solved_off.byte_views, ByteViewPlan::RawByteDerefs);
     assert_eq!(solved_off.analysis.typed_heap_mode, TypedHeapMode::Off);
@@ -2073,10 +2081,7 @@ fn parity_non_rc_raw_alloc_blk_registered_vs_off() {
         &funcs_iso,
         &partitions,
         &speed_opts(),
-        false,
-        false,
-        None,
-        true,
+        ParityConfig::default(),
     );
     assert_eq!(exact.byte_views, ByteViewPlan::RawByteDerefs);
     assert_eq!(exact.analysis.typed_heap_mode, TypedHeapMode::Unregistered);
@@ -2208,33 +2213,33 @@ fn parity_pod_flat_eliminates_byte_retype_and_raw_byte_derefs() {
     let mut table = BTreeMap::new();
     table.insert(
         JsName::from("entry"),
-        mk_fn_item(
-            "entry",
-            "app",
-            "app::entry",
-            true,
-            AllocatorProvider::Default,
-            interns.clone(),
-            BodySemantic::Ordinary,
-            &["pod_cast_helper"],
-            10,
-            1,
-        ),
+        mk_fn_item(FnItemSpec {
+            name: "entry",
+            crate_name: "app",
+            debug_path: "app::entry",
+            root: true,
+            provider: AllocatorProvider::Default,
+            interns: interns.clone(),
+            semantic: BodySemantic::Ordinary,
+            refs: &["pod_cast_helper"],
+            crate_id: 10,
+            local_hash: 1,
+        }),
     );
     table.insert(
         JsName::from("pod_cast_helper"),
-        mk_fn_item(
-            "pod_cast_helper",
-            "lib_b",
-            "lib_b::pod_cast_helper",
-            false,
-            AllocatorProvider::Default,
+        mk_fn_item(FnItemSpec {
+            name: "pod_cast_helper",
+            crate_name: "lib_b",
+            debug_path: "lib_b::pod_cast_helper",
+            root: false,
+            provider: AllocatorProvider::Default,
             interns,
-            BodySemantic::Ordinary,
-            &[],
-            11,
-            2,
-        ),
+            semantic: BodySemantic::Ordinary,
+            refs: &[],
+            crate_id: 11,
+            local_hash: 2,
+        }),
     );
     let mut funcs = BTreeMap::new();
     funcs.insert(JsName::from("entry"), Ok(entry_func));
@@ -2250,10 +2255,7 @@ fn parity_pod_flat_eliminates_byte_retype_and_raw_byte_derefs() {
         &funcs,
         &partitions,
         &speed_opts(),
-        false,
-        false,
-        None,
-        true,
+        ParityConfig::default(),
     );
     assert_eq!(without_pod.byte_views, ByteViewPlan::RawByteDerefs);
     assert!(without_pod.any_byte_retype_candidate);
@@ -2279,10 +2281,10 @@ fn parity_pod_flat_eliminates_byte_retype_and_raw_byte_derefs() {
         &funcs,
         &partitions,
         &speed_opts(),
-        false,
-        false,
-        Some(&pod_flat),
-        true,
+        ParityConfig {
+            pod_flat: Some(&pod_flat),
+            ..ParityConfig::default()
+        },
     );
     assert_eq!(with_pod.byte_views, ByteViewPlan::ProxyFreeElideScalar);
     assert!(!with_pod.any_byte_retype_candidate);
@@ -2495,34 +2497,34 @@ fn parity_cross_partition_vtable_unsize_and_partition_array_params() {
     let mut table = BTreeMap::new();
     table.insert(
         JsName::from("entry"),
-        mk_fn_item(
-            "entry",
-            "app",
-            "app::entry",
-            true,
-            AllocatorProvider::Default,
-            interns.clone(),
-            BodySemantic::Ordinary,
-            &[],
-            10,
-            1,
-        ),
+        mk_fn_item(FnItemSpec {
+            name: "entry",
+            crate_name: "app",
+            debug_path: "app::entry",
+            root: true,
+            provider: AllocatorProvider::Default,
+            interns: interns.clone(),
+            semantic: BodySemantic::Ordinary,
+            refs: &[],
+            crate_id: 10,
+            local_hash: 1,
+        }),
     );
     table.insert(JsName::from("vtable$Impl"), vtable_item);
     table.insert(
         JsName::from("trait_method_alloc"),
-        mk_fn_item(
-            "trait_method_alloc",
-            "lib_impl",
-            "lib_impl::method",
-            false,
-            AllocatorProvider::Default,
-            interns.clone(),
-            BodySemantic::Ordinary,
-            &["__rustc$__rust_dealloc"],
-            12,
-            2,
-        ),
+        mk_fn_item(FnItemSpec {
+            name: "trait_method_alloc",
+            crate_name: "lib_impl",
+            debug_path: "lib_impl::method",
+            root: false,
+            provider: AllocatorProvider::Default,
+            interns: interns.clone(),
+            semantic: BodySemantic::Ordinary,
+            refs: &["__rustc$__rust_dealloc"],
+            crate_id: 12,
+            local_hash: 2,
+        }),
     );
     table.insert(
         JsName::from("__rustc$__rust_dealloc"),
@@ -2545,10 +2547,7 @@ fn parity_cross_partition_vtable_unsize_and_partition_array_params() {
         &funcs,
         &partitions,
         &speed_opts(),
-        false,
-        false,
-        None,
-        true,
+        ParityConfig::default(),
     );
     assert!(
         solved.raw_alloc_non_rc_pre_iso,
@@ -2608,33 +2607,33 @@ fn parity_cross_partition_vtable_unsize_and_partition_array_params() {
     );
     table.insert(
         JsName::from("pure_leaf"),
-        mk_fn_item(
-            "pure_leaf",
-            "app",
-            "app::pure_leaf",
-            false,
-            AllocatorProvider::Default,
-            interns.clone(),
-            BodySemantic::Ordinary,
-            &[],
-            10,
-            10,
-        ),
+        mk_fn_item(FnItemSpec {
+            name: "pure_leaf",
+            crate_name: "app",
+            debug_path: "app::pure_leaf",
+            root: false,
+            provider: AllocatorProvider::Default,
+            interns: interns.clone(),
+            semantic: BodySemantic::Ordinary,
+            refs: &[],
+            crate_id: 10,
+            local_hash: 10,
+        }),
     );
     table.insert(
         JsName::from("calls_unknown"),
-        mk_fn_item(
-            "calls_unknown",
-            "app",
-            "app::calls_unknown",
-            false,
-            AllocatorProvider::Default,
+        mk_fn_item(FnItemSpec {
+            name: "calls_unknown",
+            crate_name: "app",
+            debug_path: "app::calls_unknown",
+            root: false,
+            provider: AllocatorProvider::Default,
             interns,
-            BodySemantic::Ordinary,
-            &[],
-            10,
-            11,
-        ),
+            semantic: BodySemantic::Ordinary,
+            refs: &[],
+            crate_id: 10,
+            local_hash: 11,
+        }),
     );
     funcs.insert(JsName::from("pure_leaf"), Ok(pure_leaf));
     funcs.insert(JsName::from("calls_unknown"), Ok(calls_unknown));
@@ -2979,33 +2978,33 @@ fn parity_raw_byte_initialized_cross_partition_wire_round_trip_and_fail_closed()
     let mut table = BTreeMap::new();
     table.insert(
         JsName::from("app$alloc_wrap"),
-        mk_fn_item(
-            "app$alloc_wrap",
-            "app",
-            "app::alloc_wrap",
-            false,
-            AllocatorProvider::Default,
-            Arc::clone(&interns),
-            BodySemantic::Ordinary,
-            &["_RNvCs1_7___rustc12___rust_alloc"],
-            10,
-            2,
-        ),
+        mk_fn_item(FnItemSpec {
+            name: "app$alloc_wrap",
+            crate_name: "app",
+            debug_path: "app::alloc_wrap",
+            root: false,
+            provider: AllocatorProvider::Default,
+            interns: Arc::clone(&interns),
+            semantic: BodySemantic::Ordinary,
+            refs: &["_RNvCs1_7___rustc12___rust_alloc"],
+            crate_id: 10,
+            local_hash: 2,
+        }),
     );
     table.insert(
         JsName::from("app$entry"),
-        mk_fn_item(
-            "app$entry",
-            "app",
-            "app::entry",
-            true,
-            AllocatorProvider::Default,
-            Arc::clone(&interns),
-            BodySemantic::Ordinary,
-            &["app$alloc_wrap"],
-            10,
-            1,
-        ),
+        mk_fn_item(FnItemSpec {
+            name: "app$entry",
+            crate_name: "app",
+            debug_path: "app::entry",
+            root: true,
+            provider: AllocatorProvider::Default,
+            interns: Arc::clone(&interns),
+            semantic: BodySemantic::Ordinary,
+            refs: &["app$alloc_wrap"],
+            crate_id: 10,
+            local_hash: 1,
+        }),
     );
     table.insert(
         JsName::from("_RNvCs1_7___rustc12___rust_alloc"),

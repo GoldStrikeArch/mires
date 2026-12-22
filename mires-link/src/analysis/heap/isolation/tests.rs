@@ -8,7 +8,9 @@ use mires_object::jir::semantic::{CallSemantic, CastKind, DefinitionId};
 use mires_object::jir::types::{AdtKind, IntWidth, TypeId, TypeKind, TypeTable};
 
 use crate::analysis::byte_views::ByteViewPlan;
-use crate::analysis::heap::{analyze_reachable_with_str_prov_and_pod_flat_ex, TypedHeapMode};
+use crate::analysis::heap::{
+    analyze_reachable_with_str_prov_and_pod_flat_ex, HeapAnalysisInput, TypedHeapMode,
+};
 use crate::item::{AllocatorProvider, ItemKind, LinkJir};
 use crate::plan::pod_flat::{PodFlatElem, PodFlatFieldKind, PodFlatLayout, PodFlatPlan};
 use mires_jir_ssa::repr::{Carrier, Op, RBlock, ValueDef};
@@ -559,16 +561,16 @@ fn box_drop_on_one_byte_enum_slice_bool_and_dyn_keeps_tier_a_and_native_vec() {
         let opts = Opts::default()
             .with_optimized()
             .with_roots(vec![name.as_str().to_owned()]);
-        analyze_reachable_with_str_prov_and_pod_flat_ex(
-            &table,
-            &funcs,
-            &native_bodies,
-            &opts,
-            ByteViewPlan::ProxyFreeElideScalar,
-            false,
-            false,
-            None,
-        )
+        analyze_reachable_with_str_prov_and_pod_flat_ex(HeapAnalysisInput {
+            table: &table,
+            funcs: &funcs,
+            native_bodies: &native_bodies,
+            opts: &opts,
+            byte_views: ByteViewPlan::ProxyFreeElideScalar,
+            fat_str: false,
+            string_provenance_observed: false,
+            pod_flat: None,
+        })
     };
 
     let clean = build_case(false);
@@ -1040,16 +1042,16 @@ fn vec_from_raw_parts_and_non_mutating_expose_transmute_preserve_tier_a_and_fail
         let opts = Opts::default()
             .with_optimized()
             .with_roots(vec![name.as_str().to_owned()]);
-        let analysis = analyze_reachable_with_str_prov_and_pod_flat_ex(
-            &table,
-            &funcs,
-            &native_bodies,
-            &opts,
-            ByteViewPlan::RawByteDerefs,
-            false,
-            false,
-            None,
-        );
+        let analysis = analyze_reachable_with_str_prov_and_pod_flat_ex(HeapAnalysisInput {
+            table: &table,
+            funcs: &funcs,
+            native_bodies: &native_bodies,
+            opts: &opts,
+            byte_views: ByteViewPlan::RawByteDerefs,
+            fat_str: false,
+            string_provenance_observed: false,
+            pod_flat: None,
+        });
         (
             analysis,
             interns,
@@ -1296,16 +1298,16 @@ fn unsized_dyn_byte_access_disables_tier_a_except_std_dealloc() {
         let opts = Opts::default()
             .with_optimized()
             .with_roots(vec![name.as_str().to_owned()]);
-        let analysis = analyze_reachable_with_str_prov_and_pod_flat_ex(
-            &table,
-            &funcs,
-            &native_bodies,
-            &opts,
-            ByteViewPlan::ProxyFreeElideScalar,
-            false,
-            false,
-            None,
-        );
+        let analysis = analyze_reachable_with_str_prov_and_pod_flat_ex(HeapAnalysisInput {
+            table: &table,
+            funcs: &funcs,
+            native_bodies: &native_bodies,
+            opts: &opts,
+            byte_views: ByteViewPlan::ProxyFreeElideScalar,
+            fat_str: false,
+            string_provenance_observed: false,
+            pod_flat: None,
+        });
         (direct_flag, analysis)
     };
 

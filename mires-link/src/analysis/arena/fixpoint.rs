@@ -254,11 +254,11 @@ fn summarize_ctors(
     ctor_summaries
 }
 
-fn enforce_preconditions(
-    program: &LiveProgram<'_>,
+fn enforce_preconditions<'t>(
+    program: &LiveProgram<'t>,
     candidate_defs: &[DefinitionId],
     ctor_summaries: &BTreeMap<ItemId, ElemCtorSummary>,
-    reach_cache: &mut ReachIndexCache<'_>,
+    reach_cache: &mut ReachIndexCache<'_, 't>,
     disqualified: &mut BTreeSet<DefinitionId>,
 ) -> HolderFieldsMap {
     let mut holder_fields: HolderFieldsMap = BTreeMap::new();
@@ -318,12 +318,12 @@ fn enforce_preconditions(
     holder_fields
 }
 
-fn collect_arena_contexts_and_writes(
-    program: &LiveProgram<'_>,
+fn collect_arena_contexts_and_writes<'t>(
+    program: &LiveProgram<'t>,
     candidate_defs: &[DefinitionId],
     candidate_fields: &CandidateFieldsMap,
     ctor_summaries: &BTreeMap<ItemId, ElemCtorSummary>,
-    reach_cache: &mut ReachIndexCache<'_>,
+    reach_cache: &mut ReachIndexCache<'_, 't>,
     disqualified: &mut BTreeSet<DefinitionId>,
 ) -> (Vec<Option<FuncArenaContext>>, Vec<FieldWriteSite>) {
     let mut write_sites: Vec<FieldWriteSite> = Vec::new();

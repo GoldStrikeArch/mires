@@ -41,9 +41,31 @@ use super::{
 
 fn make_desc(id: u128, kind: TypeKind, size: u64, is_indirect: bool) -> TypeDescriptor {
     let id = TypeId(id);
-    let shape = match kind {
-        TypeKind::Integer { signed, width } => JsShape::Int(IntFacts { signed, width }),
-        _ => JsShape::Plain,
+    let shape = match &kind {
+        TypeKind::Integer { signed, width } => JsShape::Int(IntFacts {
+            signed: *signed,
+            width: *width,
+        }),
+        TypeKind::Bool
+        | TypeKind::Char
+        | TypeKind::Float(_)
+        | TypeKind::Str
+        | TypeKind::Never
+        | TypeKind::Tuple(_)
+        | TypeKind::Array { .. }
+        | TypeKind::Slice(_)
+        | TypeKind::Reference { .. }
+        | TypeKind::RawPointer { .. }
+        | TypeKind::Adt { .. }
+        | TypeKind::Pattern(_)
+        | TypeKind::Opaque
+        | TypeKind::FnDef { .. }
+        | TypeKind::FnPtr { .. }
+        | TypeKind::Dynamic { .. }
+        | TypeKind::Closure { .. }
+        | TypeKind::Coroutine(_)
+        | TypeKind::CoroutineClosure { .. }
+        | TypeKind::Foreign(_) => JsShape::Plain,
     };
     TypeDescriptor {
         id,

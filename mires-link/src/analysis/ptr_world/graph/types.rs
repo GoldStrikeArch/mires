@@ -405,13 +405,25 @@ pub(in crate::analysis::ptr_world) fn const_tree_is_pure_scalar(tree: &ConstTree
     while let Some(cur) = stack.pop() {
         match cur {
             ConstTree::Scalar { .. } | ConstTree::Unit => {}
-            ConstTree::Address(addr) if *addr < 0x8000_0000 => {}
+            ConstTree::Address(addr) => {
+                if *addr >= 0x8000_0000 {
+                    return false;
+                }
+            }
             ConstTree::Aggregate(fields) | ConstTree::Variant { fields, .. } => {
                 for field in fields {
                     stack.push(field);
                 }
             }
-            _ => return false,
+            ConstTree::Str(_)
+            | ConstTree::Reference(_)
+            | ConstTree::Slice(_)
+            | ConstTree::Global { .. }
+            | ConstTree::Dyn { .. }
+            | ConstTree::SliceAddress { .. }
+            | ConstTree::StaticField { .. }
+            | ConstTree::StaticSlice { .. }
+            | ConstTree::ConstSlot { .. } => return false,
         }
     }
     true

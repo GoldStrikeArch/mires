@@ -157,7 +157,11 @@ impl<'a> PtrSkipContext<'a> {
                     RCallee::Direct { item, link_name } => interns
                         .str(*link_name)
                         .and_then(|n| items.standard_op(Some(*item), n)),
-                    _ => None,
+                    RCallee::Foreign { .. }
+                    | RCallee::Indirect { .. }
+                    | RCallee::Virtual { .. }
+                    | RCallee::Runtime { .. }
+                    | RCallee::Nop => None,
                 }
             }
             CallSemantic::Host(_) => return false,
@@ -169,8 +173,8 @@ impl<'a> PtrSkipContext<'a> {
             return false;
         }
         if let Some(heap) = self.heap {
-            if is_vec_std_op(std_op) {
-                if let Some(vec_ty) = call_vec_ty(std_op, table, func, args, op.result) {
+            if let Some(source) = classify_vec_std_op(std_op) {
+                if let Some(vec_ty) = call_vec_ty(source, table, func, args, op.result) {
                     return heap.is_native_vec_ty(table, vec_ty);
                 }
             }
@@ -198,86 +202,297 @@ impl<'a> PtrSkipContext<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum VecOpSource {
+    Result,
+    FirstArg,
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "exhaustive StandardOperation match required by wildcard_enum_match_arm"
+)]
+fn classify_vec_std_op(op: StandardOperation) -> Option<VecOpSource> {
+    use StandardOperation as S;
+    match op {
+        S::VecNew
+        | S::VecWithCapacity
+        | S::VecFromElem
+        | S::VecFromBoxArray
+        | S::VecFromEncodeUtf16
+        | S::NativeVecNew
+        | S::NativeVecWithCapacity
+        | S::NativeVecFromElemZeroed
+        | S::NativeVecFromArray
+        | S::NativeVecFromRawParts => Some(VecOpSource::Result),
+        S::VecLen
+        | S::VecCapacity
+        | S::VecPush
+        | S::VecPushMut
+        | S::VecClear
+        | S::VecReserve
+        | S::VecReserveExact
+        | S::VecShrinkToFit
+        | S::VecTruncate
+        | S::VecResize
+        | S::VecAsSlice
+        | S::VecAsMutSlice
+        | S::VecPop
+        | S::VecIsEmpty
+        | S::VecRemove
+        | S::VecSwapRemove
+        | S::VecExtendFromSlice
+        | S::VecExtendFromVec
+        | S::VecClone
+        | S::VecIndex
+        | S::VecIndexMut
+        | S::VecRangeIndex
+        | S::VecRangeIndexMut
+        | S::VecIter
+        | S::VecIterMut
+        | S::VecReplace
+        | S::VecMemSwap
+        | S::VecDrop
+        | S::VecExtendEncodeUtf16
+        | S::NativeVecCapacity
+        | S::NativeVecAsPtr
+        | S::NativeVecAsMutPtr
+        | S::NativeVecAsSlice
+        | S::NativeVecAsMutSlice
+        | S::NativeVecReserve
+        | S::NativeVecReserveExact
+        | S::NativeVecTryReserve
+        | S::NativeVecTryReserveExact
+        | S::NativeVecShrinkTo
+        | S::NativeVecTryShrinkTo
+        | S::NativeVecGrowOne
+        | S::NativeVecPush
+        | S::NativeVecPushMut
+        | S::NativeVecPop
+        | S::NativeVecIntoBoxedSlice => Some(VecOpSource::FirstArg),
+        S::StringNew
+        | S::StringWithCapacity
+        | S::StringLen
+        | S::StringCapacity
+        | S::StringPush
+        | S::StringPushStr
+        | S::StringClear
+        | S::StringAsStr
+        | S::StringDrop
+        | S::SliceSwap
+        | S::StringFmtWriteStr
+        | S::StringFmtWriteChar
+        | S::StringFmtWriteFmt
+        | S::F64SpecToString
+        | S::IntToString
+        | S::BoolToString
+        | S::CharToString
+        | S::FormatArgumentNewDisplay
+        | S::FormatArgsNew
+        | S::FormatArgsToString
+        | S::BoxDrop
+        | S::StrLen
+        | S::StrIsCharBoundary
+        | S::StrStartsWith
+        | S::StrEndsWith
+        | S::StrFind
+        | S::StrRFind
+        | S::StrContains
+        | S::StrIndex
+        | S::StrEq
+        | S::StrCmp
+        | S::StrStripPrefix
+        | S::StrStripSuffix
+        | S::StrTrim
+        | S::StrTrimStart
+        | S::StrTrimEnd
+        | S::StrGet
+        | S::StrPartialCmp
+        | S::StrIsAscii
+        | S::SliceIsAscii
+        | S::FormatArgumentNewLowerHex
+        | S::FormatArgumentNewUpperHex
+        | S::F64FromStr
+        | S::F32FromStr
+        | S::SliceSort
+        | S::SliceSortCmp
+        | S::StrToLowercase
+        | S::StrToUppercase
+        | S::StrByteAt
+        | S::StrSliceUnchecked
+        | S::SliceToVec
+        | S::BTreeMapNew
+        | S::BTreeMapLen
+        | S::BTreeMapIsEmpty
+        | S::BTreeMapClear
+        | S::BTreeMapContainsKey
+        | S::BTreeMapGet
+        | S::BTreeMapGetMut
+        | S::BTreeMapInsert
+        | S::BTreeMapRemove
+        | S::BTreeMapDrop
+        | S::TypedAlloc
+        | S::TypedRealloc
+        | S::TypedDealloc
+        | S::BoxNew
+        | S::TypedDeallocRaw
+        | S::NativeStrNew
+        | S::NativeStrWithCapacity
+        | S::NativeStrFromStr
+        | S::NativeStrAsStr
+        | S::NativeStrLen
+        | S::NativeStrCapacity
+        | S::NativeStrPushStr
+        | S::NativeStrPush
+        | S::NativeStrClear
+        | S::NativeStrTruncate
+        | S::NativeStrReserve
+        | S::NativeStrShrinkTo
+        | S::NativeStrFromVec
+        | S::NativeStrIntoBytes
+        | S::NativeStrReplaceSlice
+        | S::NativeStrExtendWithin
+        | S::NativeStrCloneFrom
+        | S::NativeStrToAsciiLowercase
+        | S::NativeStrToAsciiUppercase
+        | S::NativeStrRepeat
+        | S::BstrEq
+        | S::BstrCmp
+        | S::BstrStartsWith
+        | S::BstrEndsWith
+        | S::BstrContains
+        | S::BstrFindChar
+        | S::BstrRfindChar
+        | S::BstrFindStr
+        | S::BstrRfindStr
+        | S::RcAllocSlice
+        | S::ArcAllocSlice
+        | S::BTreeMapIter
+        | S::BTreeMapIterNext
+        | S::BTreeMapIterNextBack
+        | S::BTreeMapIterSizeHint
+        | S::BTreeMapIterLen
+        | S::BTreeMapIterClone
+        | S::BTreeMapIterDefault
+        | S::BTreeMapKeys
+        | S::BTreeMapKeysNext
+        | S::BTreeMapKeysNextBack
+        | S::BTreeMapKeysSizeHint
+        | S::BTreeMapKeysLen
+        | S::BTreeMapKeysClone
+        | S::BTreeMapKeysDefault
+        | S::BTreeMapValues
+        | S::BTreeMapValuesNext
+        | S::BTreeMapValuesNextBack
+        | S::BTreeMapValuesSizeHint
+        | S::BTreeMapValuesLen
+        | S::BTreeMapValuesClone
+        | S::BTreeMapValuesDefault
+        | S::BTreeMapIntoIter
+        | S::BTreeMapIntoIterNext
+        | S::BTreeMapIntoIterNextBack
+        | S::BTreeMapIntoIterSizeHint
+        | S::BTreeMapIntoIterLen
+        | S::BTreeMapIntoIterDrop
+        | S::BTreeMapIntoIterDefault
+        | S::BTreeMapClone
+        | S::TypeIdEq
+        | S::TypeIdPartialEq
+        | S::TypeIdPartialNe
+        | S::RcNew
+        | S::RcClone
+        | S::RcDeref
+        | S::RcDrop
+        | S::RefCellNew
+        | S::RefCellBorrow
+        | S::RefCellBorrowMut
+        | S::RefCellIntoInner
+        | S::RefCellGetMut
+        | S::RefCellReplace
+        | S::RefCellRefDeref
+        | S::RefCellRefMutDeref
+        | S::RefCellRefMutDerefMut
+        | S::StrFromUtf16
+        | S::StrEncodeUtf16
+        | S::EncodeUtf16Next
+        | S::EncodeUtf16SizeHint
+        | S::EncodeUtf16Count
+        | S::MutexNew
+        | S::MutexLock
+        | S::MutexTryLock
+        | S::MutexIntoInner
+        | S::MutexGetMut
+        | S::MutexIsPoisoned
+        | S::MutexClearPoison
+        | S::MutexGuardDeref
+        | S::MutexGuardDerefMut
+        | S::RwLockNew
+        | S::RwLockRead
+        | S::RwLockTryRead
+        | S::RwLockWrite
+        | S::RwLockTryWrite
+        | S::RwLockIntoInner
+        | S::RwLockGetMut
+        | S::RwLockIsPoisoned
+        | S::RwLockClearPoison
+        | S::RwLockReadGuardDeref
+        | S::RwLockWriteGuardDeref
+        | S::RwLockWriteGuardDerefMut
+        | S::StrFromUtf16Lossy
+        | S::StrEqIgnoreAsciiCase
+        | S::StrTrimAscii
+        | S::StrTrimAsciiStart
+        | S::StrTrimAsciiEnd
+        | S::StrReplace
+        | S::StrReplacen
+        | S::StrSplitOnce
+        | S::StrRsplitOnce
+        | S::StrChars
+        | S::CharsNext
+        | S::CharsNextBack
+        | S::CharsCount
+        | S::CharsAsStr
+        | S::CharsSizeHint
+        | S::SliceContainsU8
+        | S::SliceStartsWithU8
+        | S::SliceEndsWithU8
+        | S::RcFromVec
+        | S::RcFromSliceCopy
+        | S::RcFromBox
+        | S::RcFromStr
+        | S::RcFromString
+        | S::RcSameAlloc
+        | S::NativeStrPop
+        | S::SliceReverse
+        | S::SliceStartsWithU16
+        | S::SliceEndsWithU16
+        | S::SliceEqU16
+        | S::SliceCmpU16
+        | S::PanicHasCustomHook
+        | S::PanicHookInstall
+        | S::SliceRevSwap
+        | S::SliceAlignTo
+        | S::SliceCmp
+        | S::PtrSwapNonOverlapping
+        | S::PartialOrdLt
+        | S::ZipNew => None,
+    }
+}
+
 pub(super) fn is_vec_std_op(op: StandardOperation) -> bool {
-    matches!(
-        op,
-        StandardOperation::VecNew
-            | StandardOperation::VecWithCapacity
-            | StandardOperation::VecLen
-            | StandardOperation::VecCapacity
-            | StandardOperation::VecPush
-            | StandardOperation::VecPushMut
-            | StandardOperation::VecClear
-            | StandardOperation::VecReserve
-            | StandardOperation::VecReserveExact
-            | StandardOperation::VecShrinkToFit
-            | StandardOperation::VecTruncate
-            | StandardOperation::VecResize
-            | StandardOperation::VecAsSlice
-            | StandardOperation::VecAsMutSlice
-            | StandardOperation::VecPop
-            | StandardOperation::VecIsEmpty
-            | StandardOperation::VecRemove
-            | StandardOperation::VecSwapRemove
-            | StandardOperation::VecFromElem
-            | StandardOperation::VecExtendFromSlice
-            | StandardOperation::VecExtendFromVec
-            | StandardOperation::VecClone
-            | StandardOperation::VecIndex
-            | StandardOperation::VecIndexMut
-            | StandardOperation::VecRangeIndex
-            | StandardOperation::VecRangeIndexMut
-            | StandardOperation::VecFromBoxArray
-            | StandardOperation::VecIter
-            | StandardOperation::VecIterMut
-            | StandardOperation::VecReplace
-            | StandardOperation::VecMemSwap
-            | StandardOperation::VecDrop
-            | StandardOperation::VecFromEncodeUtf16
-            | StandardOperation::VecExtendEncodeUtf16
-            | StandardOperation::NativeVecNew
-            | StandardOperation::NativeVecWithCapacity
-            | StandardOperation::NativeVecFromElemZeroed
-            | StandardOperation::NativeVecFromArray
-            | StandardOperation::NativeVecFromRawParts
-            | StandardOperation::NativeVecCapacity
-            | StandardOperation::NativeVecAsPtr
-            | StandardOperation::NativeVecAsMutPtr
-            | StandardOperation::NativeVecAsSlice
-            | StandardOperation::NativeVecAsMutSlice
-            | StandardOperation::NativeVecReserve
-            | StandardOperation::NativeVecReserveExact
-            | StandardOperation::NativeVecTryReserve
-            | StandardOperation::NativeVecTryReserveExact
-            | StandardOperation::NativeVecShrinkTo
-            | StandardOperation::NativeVecTryShrinkTo
-            | StandardOperation::NativeVecGrowOne
-            | StandardOperation::NativeVecPush
-            | StandardOperation::NativeVecPushMut
-            | StandardOperation::NativeVecPop
-            | StandardOperation::NativeVecIntoBoxedSlice
-    )
+    classify_vec_std_op(op).is_some()
 }
 
 fn call_vec_ty(
-    op: StandardOperation,
+    source: VecOpSource,
     table: &TypeTable,
     func: &Func,
     args: &[ValueId],
     result: Option<ValueId>,
 ) -> Option<TypeId> {
-    match op {
-        StandardOperation::VecNew
-        | StandardOperation::VecWithCapacity
-        | StandardOperation::VecFromElem
-        | StandardOperation::VecFromBoxArray
-        | StandardOperation::VecFromEncodeUtf16
-        | StandardOperation::NativeVecNew
-        | StandardOperation::NativeVecWithCapacity
-        | StandardOperation::NativeVecFromElemZeroed
-        | StandardOperation::NativeVecFromArray
-        | StandardOperation::NativeVecFromRawParts => result.and_then(|r| func.ty(r)),
-        _ => args
+    match source {
+        VecOpSource::Result => result.and_then(|r| func.ty(r)),
+        VecOpSource::FirstArg => args
             .first()
             .and_then(|&a| func.ty(a))
             .map(|ty| value::pointee_of(table, table.peeled(ty)).unwrap_or(ty)),

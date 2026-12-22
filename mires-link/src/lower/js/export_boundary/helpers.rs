@@ -12,7 +12,7 @@ use super::classify::{
     ConvertMode, Dir, EmitterStyle, InputPolicy, MapEntryOptionIndex, MarshalPlan, OptionInfo,
     ReturnPlan,
 };
-use super::BoundaryCx;
+use super::{BoundaryCx, ExportWrapperSpec};
 use crate::lower::js::value;
 
 type PoolKey = (TypeId, ConvertMode);
@@ -227,32 +227,15 @@ impl FinalizedMarshalPool {
         )
     }
 
-    /// Like [`Self::build_export_wrapper_named`], overriding `boundary_checks` for this export
-    /// (used by `#[js_export(unchecked)]`).
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors build_export_wrapper_named with per-export boundary_checks override"
-    )]
+    /// Builds a thin external JavaScript wrapper declaration `function <export_name>(...)`
+    /// from `spec`, attaching optional Rust parameter names and a per-export `boundary_checks`
+    /// override (used by `#[js_export(unchecked)]`).
     pub fn build_export_wrapper_named_with_checks(
         &mut self,
         cx: &BoundaryCx<'_>,
-        export_name: &str,
-        inner_name: &str,
-        sig: &Signature,
-        param_names: Option<&[String]>,
-        loc_arg: Option<(String, Expr)>,
-        boundary_checks: bool,
+        spec: ExportWrapperSpec<'_>,
     ) -> Option<Stmt> {
-        super::build_export_wrapper_in_pool_with_checks(
-            cx,
-            export_name,
-            inner_name,
-            sig,
-            param_names,
-            loc_arg,
-            self,
-            boundary_checks,
-        )
+        super::build_export_wrapper_in_pool_with_checks(cx, spec, self)
     }
 
     fn should_hoist(

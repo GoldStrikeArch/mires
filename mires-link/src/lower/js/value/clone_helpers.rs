@@ -588,32 +588,18 @@ pub fn needed_enum_clone_lowerings_with_pod_flat(
 /// Synthesizes [`crate::lower::LoweredItem`]s for every per-type clone helper transitively
 /// referenced by `referenced` that is not already present in `work_table`, checking
 /// `work_table.contains_key` directly so callers never have to clone all `work_table.keys()`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "table-wide enum-clone synthesis forwards lowering flags alongside plan metadata"
-)]
 pub fn needed_enum_clone_lowerings_for_table<'a>(
     work_table: &BTreeMap<JsName, LinkItem>,
     candidate_items: impl IntoIterator<Item = &'a JsName>,
     referenced: &BTreeSet<JsName>,
-    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
-    flat_i64_array: Option<&crate::plan::flat_i64_array::FlatI64ArrayPlan>,
-    split_i64_fields: Option<&BTreeSet<(TypeId, u32)>>,
-    soa: Option<&crate::plan::soa_vec::SoaPlan>,
-    native_map_iters: Option<&BTreeSet<TypeId>>,
+    plans: FlatPlans<'_>,
 ) -> Vec<(JsName, crate::lower::LoweredItem)> {
     needed_enum_clone_lowerings_inner(
         work_table,
         candidate_items,
         referenced,
         |name| work_table.contains_key(name),
-        FlatPlans {
-            pod_flat,
-            flat_i64_array,
-            split_i64_fields,
-            soa,
-            native_map_iters,
-        },
+        plans,
     )
 }
 

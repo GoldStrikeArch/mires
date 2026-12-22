@@ -49,7 +49,7 @@ use mires_object::object::ItemKind;
 
 use crate::analysis::heap::{self, global_vec_elem_ty, HeapPlan};
 use crate::analysis::reach::{self, InterceptedOpPolicy, ReachPolicy};
-use crate::analysis::type_escape::{TrackedSet, TypeTableKey as LegacyTypeTableKey};
+use crate::analysis::type_escape::TrackedSet;
 use crate::item::{JsName, LinkItem};
 use crate::lower::js::value;
 use crate::opts::Opts;
@@ -978,13 +978,13 @@ impl TableReachIndex {
     }
 }
 
-/// Lazily builds at most one [`TableReachIndex`] per distinct `TypeTable` address.
-pub(super) struct ReachIndexCache<'a> {
+/// Lazily builds at most one [`TableReachIndex`] per distinct borrowed `TypeTable` allocation.
+pub(super) struct ReachIndexCache<'a, 't> {
     candidate_defs: &'a [DefinitionId],
-    by_table: HashMap<LegacyTypeTableKey, TableReachIndex>,
+    by_table: HashMap<TypeTableKey<'t>, TableReachIndex>,
 }
 
-impl<'a> ReachIndexCache<'a> {
+impl<'a, 't> ReachIndexCache<'a, 't> {
     pub(super) fn new(candidate_defs: &'a [DefinitionId]) -> Self {
         Self {
             candidate_defs,
@@ -992,8 +992,8 @@ impl<'a> ReachIndexCache<'a> {
         }
     }
 
-    pub(super) fn get(&mut self, types: &TypeTable) -> &TableReachIndex {
-        let key = LegacyTypeTableKey::of(types);
+    pub(super) fn get(&mut self, types: &'t TypeTable) -> &TableReachIndex {
+        let key = TypeTableKey::of(types);
         self.by_table
             .entry(key)
             .or_insert_with(|| TableReachIndex::build(types, self.candidate_defs))

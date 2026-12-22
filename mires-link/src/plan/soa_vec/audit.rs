@@ -35,6 +35,20 @@ pub(super) struct SoaFuncAuditor<'a> {
     pub(super) touching_types: &'a HashSet<TypeId>,
 }
 
+/// One `BorrowView` / `RawView` operation site audited by [`SoaFuncAuditor::audit_place_view`].
+#[derive(Clone, Copy)]
+pub(super) struct PlaceViewAuditSite<'a> {
+    pub(super) root: Root,
+    pub(super) path: &'a [Proj],
+    pub(super) result: Option<ValueId>,
+}
+
+struct FuncViewIndex<'a> {
+    const_scalars: &'a [bool],
+    soa_boxed_roots: &'a BTreeSet<(bool, u32)>,
+    sub_views: &'a BTreeMap<ValueId, (TypeId, Vec<u32>)>,
+}
+
 impl SoaFuncAuditor<'_> {
     #[inline]
     fn collect_any_mentions(&self, ty: TypeId, out: &mut BTreeSet<TypeId>) {
@@ -113,6 +127,11 @@ impl SoaFuncAuditor<'_> {
         // 3b. Audit every op in every block (fail-closed).
         let mut bool_views: Vec<(TypeId, Option<ValueId>)> = Vec::new();
         let debug = soa_debug();
+        let views = FuncViewIndex {
+            const_scalars: &const_scalars,
+            soa_boxed_roots: &soa_boxed_roots,
+            sub_views: &sub_views,
+        };
 
         for block in &self.func.blocks {
             for op in block.all_ops() {
@@ -120,121 +139,9 @@ impl SoaFuncAuditor<'_> {
                     return to_disqualify;
                 }
                 let before_len = to_disqualify.len();
-                match &op.kind {
-                    OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. } => {
-                        self.audit_place_view(
-                            *root,
-                            path,
-                            op.result,
-                            &soa_boxed_roots,
-                            &sub_views,
-                            &mut to_disqualify,
-                            &mut bool_views,
-                        );
-                    }
-                    OpKind::Field { base, field, .. } | OpKind::SetField { base, field, .. } => {
-                        if *field == 0 {
-                            if let Some(base_def) = self.func.values.get(*base) {
-                                if let Some(t) =
-                                    is_soa_vec(self.types, base_def.ty, self.candidates)
-                                {
-                                    to_disqualify.insert(t);
-                                }
-                            }
-                        }
-                    }
-                    OpKind::Aggregate { ty, .. } => {
-                        if let Some(t) = is_soa_vec(self.types, *ty, self.candidates)
-                            .or_else(|| is_soa_global_boxed_slice(self.types, *ty, self.candidates))
-                        {
-                            to_disqualify.insert(t);
-                        }
-                    }
-                    OpKind::Const(tree) => {
-                        if let Some(res) = op.result {
-                            if let Some(res_def) = self.func.values.get(res) {
-                                self.audit_const_tree(tree, res_def.ty, 0, &mut to_disqualify);
-                            }
-                        }
-                    }
-                    OpKind::SliceView { ptr, .. } => {
-                        if let Some(res) = op.result {
-                            if let Some(res_def) = self.func.values.get(res) {
-                                if let Some(t) =
-                                    is_soa_slice_ptr(self.types, res_def.ty, self.candidates)
-                                {
-                                    let ptr_ok = self.func.values.get(*ptr).and_then(|d| {
-                                        is_soa_elem_ptr(self.types, d.ty, self.candidates)
-                                    }) == Some(t);
-                                    if !ptr_ok {
-                                        to_disqualify.insert(t);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    OpKind::Cast { kind, v, from, to } => {
-                        self.audit_cast(*kind, *v, *from, *to, &const_scalars, &mut to_disqualify);
-                    }
-                    OpKind::Call {
-                        callee,
-                        args,
-                        semantic,
-                        ..
-                    } => {
-                        self.audit_call(op, callee, args, semantic, &mut to_disqualify);
-                    }
-                    OpKind::Intrinsic {
-                        name,
-                        types: inst_tys,
-                        args,
-                        ..
-                    } => {
-                        self.audit_intrinsic(op, *name, inst_tys, args, &mut to_disqualify);
-                    }
-                    OpKind::Host { args, .. } => {
-                        for &arg in args {
-                            if let Some(d) = self.func.values.get(arg) {
-                                self.collect_any_mentions(d.ty, &mut to_disqualify);
-                            }
-                        }
-                        if let Some(res) = op.result {
-                            if let Some(d) = self.func.values.get(res) {
-                                self.collect_any_mentions(d.ty, &mut to_disqualify);
-                            }
-                        }
-                    }
-                    OpKind::Drop {
-                        root,
-                        path,
-                        glue: DropGlue::Dynamic,
-                    } => {
-                        if let Some(final_ty) = place_final_ty(self.func, self.types, *root, path) {
-                            self.collect_container_or_ptr_mentions(final_ty, &mut to_disqualify);
-                        }
-                    }
-                    _ => {}
-                }
+                self.audit_op(op, &views, &mut to_disqualify, &mut bool_views);
                 if debug && to_disqualify.len() > before_len {
-                    let extra = match &op.kind {
-                        OpKind::Cast { from, to, .. } => format!(
-                            " [from={:?}({:?}) -> to={:?}({:?})]",
-                            self.types
-                                .get(*from)
-                                .and_then(|d| d.name)
-                                .and_then(|s| self.interns.str(s)),
-                            self.types.get(self.types.peeled(*from)).map(|d| &d.kind),
-                            self.types
-                                .get(*to)
-                                .and_then(|d| d.name)
-                                .and_then(|s| self.interns.str(s)),
-                            self.types.get(self.types.peeled(*to)).map(|d| &d.kind),
-                        ),
-                        OpKind::Intrinsic { name, .. } => {
-                            format!(" [intrinsic={:?}]", self.interns.str(*name))
-                        }
-                        _ => String::new(),
-                    };
+                    let extra = self.format_debug_op_extra(op);
                     eprintln!(
                         "[soa] op in {} flagged {:?}: {:?}{}",
                         self.fn_name, to_disqualify, op.kind, extra
@@ -262,6 +169,151 @@ impl SoaFuncAuditor<'_> {
         );
 
         to_disqualify
+    }
+
+    fn audit_op(
+        &self,
+        op: &Op,
+        views: &FuncViewIndex<'_>,
+        to_disqualify: &mut BTreeSet<TypeId>,
+        bool_views: &mut Vec<(TypeId, Option<ValueId>)>,
+    ) {
+        match &op.kind {
+            OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. } => {
+                self.audit_place_view(
+                    PlaceViewAuditSite {
+                        root: *root,
+                        path,
+                        result: op.result,
+                    },
+                    views.soa_boxed_roots,
+                    views.sub_views,
+                    to_disqualify,
+                    bool_views,
+                );
+            }
+            OpKind::Field { base, field, .. } | OpKind::SetField { base, field, .. } => {
+                if *field == 0 {
+                    if let Some(base_def) = self.func.values.get(*base) {
+                        if let Some(t) = is_soa_vec(self.types, base_def.ty, self.candidates) {
+                            to_disqualify.insert(t);
+                        }
+                    }
+                }
+            }
+            OpKind::Aggregate { ty, .. } => {
+                if let Some(t) = is_soa_vec(self.types, *ty, self.candidates)
+                    .or_else(|| is_soa_global_boxed_slice(self.types, *ty, self.candidates))
+                {
+                    to_disqualify.insert(t);
+                }
+            }
+            OpKind::Const(tree) => {
+                if let Some(res) = op.result {
+                    if let Some(res_def) = self.func.values.get(res) {
+                        self.audit_const_tree(tree, res_def.ty, 0, to_disqualify);
+                    }
+                }
+            }
+            OpKind::SliceView { ptr, .. } => {
+                if let Some(res) = op.result {
+                    if let Some(res_def) = self.func.values.get(res) {
+                        if let Some(t) = is_soa_slice_ptr(self.types, res_def.ty, self.candidates) {
+                            let ptr_ok =
+                                self.func.values.get(*ptr).and_then(|d| {
+                                    is_soa_elem_ptr(self.types, d.ty, self.candidates)
+                                }) == Some(t);
+                            if !ptr_ok {
+                                to_disqualify.insert(t);
+                            }
+                        }
+                    }
+                }
+            }
+            OpKind::Cast { kind, v, from, to } => {
+                self.audit_cast(*kind, *v, *from, *to, views.const_scalars, to_disqualify);
+            }
+            OpKind::Call {
+                callee,
+                args,
+                semantic,
+                ..
+            } => {
+                self.audit_call(op, callee, args, semantic, to_disqualify);
+            }
+            OpKind::Intrinsic {
+                name,
+                types: inst_tys,
+                args,
+                ..
+            } => {
+                self.audit_intrinsic(op, *name, inst_tys, args, to_disqualify);
+            }
+            OpKind::Host { args, .. } => {
+                for &arg in args {
+                    if let Some(d) = self.func.values.get(arg) {
+                        self.collect_any_mentions(d.ty, to_disqualify);
+                    }
+                }
+                if let Some(res) = op.result {
+                    if let Some(d) = self.func.values.get(res) {
+                        self.collect_any_mentions(d.ty, to_disqualify);
+                    }
+                }
+            }
+            OpKind::Drop {
+                root,
+                path,
+                glue: DropGlue::Dynamic,
+            } => {
+                if let Some(final_ty) = place_final_ty(self.func, self.types, *root, path) {
+                    self.collect_container_or_ptr_mentions(final_ty, to_disqualify);
+                }
+            }
+            OpKind::Drop {
+                glue: DropGlue::None | DropGlue::Direct(_),
+                ..
+            }
+            | OpKind::Copy(_)
+            | OpKind::Move(_)
+            | OpKind::Repeat { .. }
+            | OpKind::Discriminant(_)
+            | OpKind::SetDiscriminant { .. }
+            | OpKind::CellAlloc(_)
+            | OpKind::CellLoad(_)
+            | OpKind::CellStore { .. }
+            | OpKind::Deref(_)
+            | OpKind::StoreThrough { .. }
+            | OpKind::Binary { .. }
+            | OpKind::Unary { .. }
+            | OpKind::Assert { .. }
+            | OpKind::SpillRead(_)
+            | OpKind::SpillWrite { .. }
+            | OpKind::NativeMap(_)
+            | OpKind::VtableEq { .. } => {}
+        }
+    }
+
+    fn format_debug_op_extra(&self, op: &Op) -> String {
+        if let OpKind::Cast { from, to, .. } = &op.kind {
+            format!(
+                " [from={:?}({:?}) -> to={:?}({:?})]",
+                self.types
+                    .get(*from)
+                    .and_then(|d| d.name)
+                    .and_then(|s| self.interns.str(s)),
+                self.types.get(self.types.peeled(*from)).map(|d| &d.kind),
+                self.types
+                    .get(*to)
+                    .and_then(|d| d.name)
+                    .and_then(|s| self.interns.str(s)),
+                self.types.get(self.types.peeled(*to)).map(|d| &d.kind),
+            )
+        } else if let OpKind::Intrinsic { name, .. } = &op.kind {
+            format!(" [intrinsic={:?}]", self.interns.str(*name))
+        } else {
+            String::new()
+        }
     }
 
     pub(super) fn validate_bool_views(
@@ -292,13 +344,35 @@ impl SoaFuncAuditor<'_> {
                     return false;
                 };
                 match &use_op.kind {
-                    OpKind::Deref(p) if *p == view_v => true,
-                    OpKind::StoreThrough { ptr, v } if *ptr == view_v && *v != view_v => true,
-                    OpKind::Drop {
-                        glue: DropGlue::None,
-                        ..
-                    } => true,
-                    _ => false,
+                    OpKind::Deref(p) => *p == view_v,
+                    OpKind::StoreThrough { ptr, v } => *ptr == view_v && *v != view_v,
+                    OpKind::Drop { glue, .. } => matches!(glue, DropGlue::None),
+                    OpKind::Const(_)
+                    | OpKind::Copy(_)
+                    | OpKind::Move(_)
+                    | OpKind::Aggregate { .. }
+                    | OpKind::Repeat { .. }
+                    | OpKind::Field { .. }
+                    | OpKind::SetField { .. }
+                    | OpKind::Discriminant(_)
+                    | OpKind::SetDiscriminant { .. }
+                    | OpKind::CellAlloc(_)
+                    | OpKind::CellLoad(_)
+                    | OpKind::CellStore { .. }
+                    | OpKind::BorrowView { .. }
+                    | OpKind::RawView { .. }
+                    | OpKind::SliceView { .. }
+                    | OpKind::Binary { .. }
+                    | OpKind::Unary { .. }
+                    | OpKind::Cast { .. }
+                    | OpKind::Call { .. }
+                    | OpKind::Intrinsic { .. }
+                    | OpKind::Host { .. }
+                    | OpKind::Assert { .. }
+                    | OpKind::SpillRead(_)
+                    | OpKind::SpillWrite { .. }
+                    | OpKind::NativeMap(_)
+                    | OpKind::VtableEq { .. } => false,
                 }
             });
             if !all_direct {
@@ -337,29 +411,40 @@ impl SoaFuncAuditor<'_> {
                     return false;
                 };
                 match &use_op.kind {
-                    OpKind::Deref(p) if *p == view_v => true,
-                    OpKind::StoreThrough { ptr, v } if *ptr == view_v && *v != view_v => true,
-                    OpKind::Drop {
-                        glue: DropGlue::None,
-                        ..
-                    } => true,
-                    OpKind::BorrowView {
-                        root: Root::Value(r),
-                        path,
-                        ..
-                    }
-                    | OpKind::RawView {
-                        root: Root::Value(r),
-                        path,
-                        ..
-                    } => {
-                        *r == view_v
+                    OpKind::Deref(p) => *p == view_v,
+                    OpKind::StoreThrough { ptr, v } => *ptr == view_v && *v != view_v,
+                    OpKind::Drop { glue, .. } => matches!(glue, DropGlue::None),
+                    OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. } => {
+                        matches!(root, Root::Value(r) if *r == view_v)
                             && matches!(path.first(), Some(Proj::Deref))
                             && !path
                                 .iter()
                                 .any(|p| matches!(p, Proj::Index(i) if *i == view_v))
                     }
-                    _ => false,
+                    OpKind::Const(_)
+                    | OpKind::Copy(_)
+                    | OpKind::Move(_)
+                    | OpKind::Aggregate { .. }
+                    | OpKind::Repeat { .. }
+                    | OpKind::Field { .. }
+                    | OpKind::SetField { .. }
+                    | OpKind::Discriminant(_)
+                    | OpKind::SetDiscriminant { .. }
+                    | OpKind::CellAlloc(_)
+                    | OpKind::CellLoad(_)
+                    | OpKind::CellStore { .. }
+                    | OpKind::SliceView { .. }
+                    | OpKind::Binary { .. }
+                    | OpKind::Unary { .. }
+                    | OpKind::Cast { .. }
+                    | OpKind::Call { .. }
+                    | OpKind::Intrinsic { .. }
+                    | OpKind::Host { .. }
+                    | OpKind::Assert { .. }
+                    | OpKind::SpillRead(_)
+                    | OpKind::SpillWrite { .. }
+                    | OpKind::NativeMap(_)
+                    | OpKind::VtableEq { .. } => false,
                 }
             });
             if !all_direct {
@@ -619,20 +704,15 @@ impl SoaFuncAuditor<'_> {
         from_soa_elem
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "place-view audit threads boxed-root set, sub-views, disqualifications, and bool-view output"
-    )]
     pub(super) fn audit_place_view(
         &self,
-        root: Root,
-        path: &[Proj],
-        result: Option<ValueId>,
+        site: PlaceViewAuditSite<'_>,
         soa_boxed_roots: &BTreeSet<(bool, u32)>,
         sub_views: &BTreeMap<ValueId, (TypeId, Vec<u32>)>,
         to_disqualify: &mut BTreeSet<TypeId>,
         bool_views: &mut Vec<(TypeId, Option<ValueId>)>,
     ) {
+        let PlaceViewAuditSite { root, path, result } = site;
         let Some(mut cur_ty) = self.func.root_ty(root) else {
             return;
         };
@@ -963,7 +1043,12 @@ impl SoaFuncAuditor<'_> {
                 to_disqualify.extend(from_m);
                 to_disqualify.extend(to_m);
             }
-            _ => {
+            CastKind::IntToInt
+            | CastKind::FloatToInt
+            | CastKind::FloatToFloat
+            | CastKind::IntToFloat
+            | CastKind::FnPtrToPtr
+            | CastKind::DynUpcast { .. } => {
                 to_disqualify.extend(from_m);
                 to_disqualify.extend(to_m);
             }
@@ -993,29 +1078,8 @@ impl SoaFuncAuditor<'_> {
         }
 
         if let CallSemantic::Standard(std_op) = semantic {
-            match std_op {
-                StandardOperation::NativeVecNew
-                | StandardOperation::NativeVecWithCapacity
-                | StandardOperation::NativeVecFromElemZeroed
-                | StandardOperation::NativeVecFromArray
-                | StandardOperation::NativeVecCapacity
-                | StandardOperation::NativeVecAsPtr
-                | StandardOperation::NativeVecAsMutPtr
-                | StandardOperation::NativeVecAsSlice
-                | StandardOperation::NativeVecAsMutSlice
-                | StandardOperation::NativeVecReserve
-                | StandardOperation::NativeVecReserveExact
-                | StandardOperation::NativeVecTryReserve
-                | StandardOperation::NativeVecTryReserveExact
-                | StandardOperation::NativeVecShrinkTo
-                | StandardOperation::NativeVecTryShrinkTo
-                | StandardOperation::NativeVecGrowOne
-                | StandardOperation::NativeVecPush
-                | StandardOperation::NativeVecPushMut
-                | StandardOperation::NativeVecPop
-                | StandardOperation::NativeVecIntoBoxedSlice
-                | StandardOperation::VecAsSlice
-                | StandardOperation::VecResize => {
+            match classify_audit_std_op(*std_op) {
+                SoaStdOpAudit::NativeVecOrResize => {
                     if let Some(vt) = call_vec_ty(self.func, self.types, op, *std_op, args) {
                         if is_soa_vec(self.types, vt, self.candidates).is_some()
                             || crate::analysis::heap::is_direct_global_vec_ty(self.types, vt)
@@ -1024,7 +1088,7 @@ impl SoaFuncAuditor<'_> {
                         }
                     }
                 }
-                StandardOperation::BoxNew => {
+                SoaStdOpAudit::BoxNew => {
                     // `Box::new(val)` for an outer struct `Outer` that merely contains `Vec<T>`
                     // fields lowers inline via `typed_heap.rs` (`[val]` / `t_box_new_blk(val, ..)`)
                     // without touching `T`'s SoA layout. Only `Box<T>` / `Box<[T]>` (or any
@@ -1058,7 +1122,7 @@ impl SoaFuncAuditor<'_> {
                     }
                     return;
                 }
-                StandardOperation::RcFromBox => {
+                SoaStdOpAudit::RcFromBox => {
                     let direct_target_bad = args.len() != 1
                         || args
                             .first()
@@ -1082,18 +1146,7 @@ impl SoaFuncAuditor<'_> {
                         return;
                     }
                 }
-                StandardOperation::NativeVecFromRawParts
-                | StandardOperation::SliceSort
-                | StandardOperation::SliceSortCmp
-                | StandardOperation::TypedAlloc
-                | StandardOperation::TypedRealloc
-                | StandardOperation::TypedDealloc
-                | StandardOperation::TypedDeallocRaw
-                | StandardOperation::BoxDrop
-                | StandardOperation::RcAllocSlice
-                | StandardOperation::ArcAllocSlice
-                | StandardOperation::RcFromVec
-                | StandardOperation::RcFromSliceCopy => {
+                SoaStdOpAudit::AlwaysDisqualifyAnyMention => {
                     for &arg in args {
                         if let Some(d) = self.func.values.get(arg) {
                             self.collect_any_mentions(d.ty, to_disqualify);
@@ -1106,27 +1159,27 @@ impl SoaFuncAuditor<'_> {
                     }
                     return;
                 }
-                other if !self.op_policy.is_intercepted_call_site(*other) => {
+                SoaStdOpAudit::CheckPolicy => {
                     // Non-intercepted standard operations (`OpInterception::Ordinary`, e.g.
                     // un-inlined `VecWithCapacity`, `VecPush`, `VecRangeIndex`) lower as ordinary
                     // direct Rust calls to their JIR bodies; fall through to the `direct_ok_fns`
                     // + Phase 2 body-audit check below.
-                }
-                _ => {
-                    let mut touched = BTreeSet::new();
-                    for &arg in args {
-                        if let Some(d) = self.func.values.get(arg) {
-                            self.collect_container_or_ptr_mentions(d.ty, &mut touched);
+                    if self.op_policy.is_intercepted_call_site(*std_op) {
+                        let mut touched = BTreeSet::new();
+                        for &arg in args {
+                            if let Some(d) = self.func.values.get(arg) {
+                                self.collect_container_or_ptr_mentions(d.ty, &mut touched);
+                            }
                         }
-                    }
-                    if let Some(res) = op.result {
-                        if let Some(d) = self.func.values.get(res) {
-                            self.collect_container_or_ptr_mentions(d.ty, &mut touched);
+                        if let Some(res) = op.result {
+                            if let Some(d) = self.func.values.get(res) {
+                                self.collect_container_or_ptr_mentions(d.ty, &mut touched);
+                            }
                         }
-                    }
-                    if !touched.is_empty() {
-                        to_disqualify.extend(touched);
-                        return;
+                        if !touched.is_empty() {
+                            to_disqualify.extend(touched);
+                            return;
+                        }
                     }
                 }
             }
@@ -1307,6 +1360,287 @@ impl SoaFuncAuditor<'_> {
     }
 }
 
+/// Classification of [`StandardOperation`] call sites for [`SoaFuncAuditor::audit_call`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SoaStdOpAudit {
+    NativeVecOrResize,
+    BoxNew,
+    RcFromBox,
+    AlwaysDisqualifyAnyMention,
+    CheckPolicy,
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "exhaustive StandardOperation match required by wildcard_enum_match_arm"
+)]
+fn classify_audit_std_op(std_op: StandardOperation) -> SoaStdOpAudit {
+    use StandardOperation as S;
+    match std_op {
+        S::NativeVecNew
+        | S::NativeVecWithCapacity
+        | S::NativeVecFromElemZeroed
+        | S::NativeVecFromArray
+        | S::NativeVecCapacity
+        | S::NativeVecAsPtr
+        | S::NativeVecAsMutPtr
+        | S::NativeVecAsSlice
+        | S::NativeVecAsMutSlice
+        | S::NativeVecReserve
+        | S::NativeVecReserveExact
+        | S::NativeVecTryReserve
+        | S::NativeVecTryReserveExact
+        | S::NativeVecShrinkTo
+        | S::NativeVecTryShrinkTo
+        | S::NativeVecGrowOne
+        | S::NativeVecPush
+        | S::NativeVecPushMut
+        | S::NativeVecPop
+        | S::NativeVecIntoBoxedSlice
+        | S::VecAsSlice
+        | S::VecResize => SoaStdOpAudit::NativeVecOrResize,
+        S::BoxNew => SoaStdOpAudit::BoxNew,
+        S::RcFromBox => SoaStdOpAudit::RcFromBox,
+        S::NativeVecFromRawParts
+        | S::SliceSort
+        | S::SliceSortCmp
+        | S::TypedAlloc
+        | S::TypedRealloc
+        | S::TypedDealloc
+        | S::TypedDeallocRaw
+        | S::BoxDrop
+        | S::RcAllocSlice
+        | S::ArcAllocSlice
+        | S::RcFromVec
+        | S::RcFromSliceCopy => SoaStdOpAudit::AlwaysDisqualifyAnyMention,
+        S::VecNew
+        | S::VecWithCapacity
+        | S::VecLen
+        | S::VecCapacity
+        | S::VecPush
+        | S::VecClear
+        | S::VecReserve
+        | S::VecAsMutSlice
+        | S::VecPop
+        | S::VecIsEmpty
+        | S::VecRemove
+        | S::VecIndex
+        | S::VecIndexMut
+        | S::VecDrop
+        | S::StringNew
+        | S::StringWithCapacity
+        | S::StringLen
+        | S::StringCapacity
+        | S::StringPush
+        | S::StringPushStr
+        | S::StringClear
+        | S::StringAsStr
+        | S::StringDrop
+        | S::SliceSwap
+        | S::StringFmtWriteStr
+        | S::StringFmtWriteChar
+        | S::StringFmtWriteFmt
+        | S::F64SpecToString
+        | S::IntToString
+        | S::BoolToString
+        | S::CharToString
+        | S::FormatArgumentNewDisplay
+        | S::FormatArgsNew
+        | S::FormatArgsToString
+        | S::StrLen
+        | S::StrIsCharBoundary
+        | S::StrStartsWith
+        | S::StrEndsWith
+        | S::StrFind
+        | S::StrRFind
+        | S::StrContains
+        | S::StrIndex
+        | S::StrEq
+        | S::StrCmp
+        | S::StrStripPrefix
+        | S::StrStripSuffix
+        | S::StrTrim
+        | S::StrTrimStart
+        | S::StrTrimEnd
+        | S::StrGet
+        | S::StrPartialCmp
+        | S::StrIsAscii
+        | S::SliceIsAscii
+        | S::FormatArgumentNewLowerHex
+        | S::FormatArgumentNewUpperHex
+        | S::F64FromStr
+        | S::F32FromStr
+        | S::StrToLowercase
+        | S::StrToUppercase
+        | S::StrByteAt
+        | S::StrSliceUnchecked
+        | S::VecPushMut
+        | S::VecReserveExact
+        | S::VecShrinkToFit
+        | S::VecTruncate
+        | S::VecSwapRemove
+        | S::VecFromElem
+        | S::VecExtendFromSlice
+        | S::VecClone
+        | S::SliceToVec
+        | S::VecRangeIndex
+        | S::VecRangeIndexMut
+        | S::VecFromBoxArray
+        | S::VecIter
+        | S::VecIterMut
+        | S::VecReplace
+        | S::VecMemSwap
+        | S::BTreeMapNew
+        | S::BTreeMapLen
+        | S::BTreeMapIsEmpty
+        | S::BTreeMapClear
+        | S::BTreeMapContainsKey
+        | S::BTreeMapGet
+        | S::BTreeMapGetMut
+        | S::BTreeMapInsert
+        | S::BTreeMapRemove
+        | S::BTreeMapDrop
+        | S::NativeStrNew
+        | S::NativeStrWithCapacity
+        | S::NativeStrFromStr
+        | S::NativeStrAsStr
+        | S::NativeStrLen
+        | S::NativeStrCapacity
+        | S::NativeStrPushStr
+        | S::NativeStrPush
+        | S::NativeStrClear
+        | S::NativeStrTruncate
+        | S::NativeStrReserve
+        | S::NativeStrShrinkTo
+        | S::NativeStrFromVec
+        | S::NativeStrIntoBytes
+        | S::NativeStrReplaceSlice
+        | S::NativeStrExtendWithin
+        | S::NativeStrCloneFrom
+        | S::NativeStrToAsciiLowercase
+        | S::NativeStrToAsciiUppercase
+        | S::NativeStrRepeat
+        | S::BstrEq
+        | S::BstrCmp
+        | S::BstrStartsWith
+        | S::BstrEndsWith
+        | S::BstrContains
+        | S::BstrFindChar
+        | S::BstrRfindChar
+        | S::BstrFindStr
+        | S::BstrRfindStr
+        | S::BTreeMapIter
+        | S::BTreeMapIterNext
+        | S::BTreeMapIterNextBack
+        | S::BTreeMapIterSizeHint
+        | S::BTreeMapIterLen
+        | S::BTreeMapIterClone
+        | S::BTreeMapIterDefault
+        | S::BTreeMapKeys
+        | S::BTreeMapKeysNext
+        | S::BTreeMapKeysNextBack
+        | S::BTreeMapKeysSizeHint
+        | S::BTreeMapKeysLen
+        | S::BTreeMapKeysClone
+        | S::BTreeMapKeysDefault
+        | S::BTreeMapValues
+        | S::BTreeMapValuesNext
+        | S::BTreeMapValuesNextBack
+        | S::BTreeMapValuesSizeHint
+        | S::BTreeMapValuesLen
+        | S::BTreeMapValuesClone
+        | S::BTreeMapValuesDefault
+        | S::BTreeMapIntoIter
+        | S::BTreeMapIntoIterNext
+        | S::BTreeMapIntoIterNextBack
+        | S::BTreeMapIntoIterSizeHint
+        | S::BTreeMapIntoIterLen
+        | S::BTreeMapIntoIterDrop
+        | S::BTreeMapIntoIterDefault
+        | S::BTreeMapClone
+        | S::TypeIdEq
+        | S::TypeIdPartialEq
+        | S::TypeIdPartialNe
+        | S::RcNew
+        | S::RcClone
+        | S::RcDeref
+        | S::RcDrop
+        | S::RefCellNew
+        | S::RefCellBorrow
+        | S::RefCellBorrowMut
+        | S::RefCellIntoInner
+        | S::RefCellGetMut
+        | S::RefCellReplace
+        | S::RefCellRefDeref
+        | S::RefCellRefMutDeref
+        | S::RefCellRefMutDerefMut
+        | S::StrFromUtf16
+        | S::StrEncodeUtf16
+        | S::EncodeUtf16Next
+        | S::EncodeUtf16SizeHint
+        | S::EncodeUtf16Count
+        | S::VecFromEncodeUtf16
+        | S::VecExtendEncodeUtf16
+        | S::MutexNew
+        | S::MutexLock
+        | S::MutexTryLock
+        | S::MutexIntoInner
+        | S::MutexGetMut
+        | S::MutexIsPoisoned
+        | S::MutexClearPoison
+        | S::MutexGuardDeref
+        | S::MutexGuardDerefMut
+        | S::RwLockNew
+        | S::RwLockRead
+        | S::RwLockTryRead
+        | S::RwLockWrite
+        | S::RwLockTryWrite
+        | S::RwLockIntoInner
+        | S::RwLockGetMut
+        | S::RwLockIsPoisoned
+        | S::RwLockClearPoison
+        | S::RwLockReadGuardDeref
+        | S::RwLockWriteGuardDeref
+        | S::RwLockWriteGuardDerefMut
+        | S::StrFromUtf16Lossy
+        | S::StrEqIgnoreAsciiCase
+        | S::StrTrimAscii
+        | S::StrTrimAsciiStart
+        | S::StrTrimAsciiEnd
+        | S::StrReplace
+        | S::StrReplacen
+        | S::StrSplitOnce
+        | S::StrRsplitOnce
+        | S::StrChars
+        | S::CharsNext
+        | S::CharsNextBack
+        | S::CharsCount
+        | S::CharsAsStr
+        | S::CharsSizeHint
+        | S::SliceContainsU8
+        | S::SliceStartsWithU8
+        | S::SliceEndsWithU8
+        | S::RcFromStr
+        | S::RcFromString
+        | S::RcSameAlloc
+        | S::NativeStrPop
+        | S::SliceReverse
+        | S::SliceStartsWithU16
+        | S::SliceEndsWithU16
+        | S::SliceEqU16
+        | S::SliceCmpU16
+        | S::VecExtendFromVec
+        | S::PanicHasCustomHook
+        | S::PanicHookInstall
+        | S::SliceRevSwap
+        | S::SliceAlignTo
+        | S::SliceCmp
+        | S::PtrSwapNonOverlapping
+        | S::PartialOrdLt
+        | S::ZipNew => SoaStdOpAudit::CheckPolicy,
+    }
+}
+
 /// Returns `true` when `from -> to` is an unsizing coercion of an outer struct/smart-pointer
 /// (`&Outer -> &dyn Trait`, `Box<Outer> -> Box<dyn Trait>`, `Rc<Outer> -> Rc<dyn Trait>`,
 /// `Arc<Outer> -> Arc<dyn Trait>`) whose concrete target is NOT directly an SoA element, slice,
@@ -1418,7 +1752,18 @@ pub(super) fn audit_const_tree_with(
             && match tree {
                 ConstTree::Slice(elems) => elems.is_empty(),
                 ConstTree::SliceAddress { length, .. } => *length == 0,
-                _ => false,
+                ConstTree::Unit
+                | ConstTree::Scalar { .. }
+                | ConstTree::Str(_)
+                | ConstTree::Aggregate(_)
+                | ConstTree::Variant { .. }
+                | ConstTree::Reference(_)
+                | ConstTree::Global { .. }
+                | ConstTree::Address(_)
+                | ConstTree::Dyn { .. }
+                | ConstTree::StaticField { .. }
+                | ConstTree::StaticSlice { .. }
+                | ConstTree::ConstSlot { .. } => false,
             };
         if !is_top_empty {
             to_disqualify.insert(t);
@@ -1454,7 +1799,11 @@ pub(super) fn audit_const_tree_with(
             TypeKind::Adt {
                 kind: AdtKind::Union { .. },
                 ..
-            } if fields.is_empty() => {}
+            } => {
+                if !fields.is_empty() {
+                    cx.collect_container_or_ptr_mentions(ty, to_disqualify);
+                }
+            }
             TypeKind::Tuple(elems) => {
                 for (&elem, sub) in elems.iter().zip(fields) {
                     audit_const_tree_with(cx, sub, elem, depth + 1, to_disqualify);
@@ -1487,7 +1836,27 @@ pub(super) fn audit_const_tree_with(
                     audit_const_tree_with(cx, sub, upvar, depth + 1, to_disqualify);
                 }
             }
-            _ => {
+            TypeKind::Adt {
+                kind: AdtKind::Enum { .. } | AdtKind::Opaque,
+                ..
+            }
+            | TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Str
+            | TypeKind::Never
+            | TypeKind::Slice(_)
+            | TypeKind::Reference { .. }
+            | TypeKind::RawPointer { .. }
+            | TypeKind::Pattern(_)
+            | TypeKind::Opaque
+            | TypeKind::FnDef { .. }
+            | TypeKind::FnPtr { .. }
+            | TypeKind::Dynamic { .. }
+            | TypeKind::Coroutine(_)
+            | TypeKind::CoroutineClosure { .. }
+            | TypeKind::Foreign(_) => {
                 cx.collect_container_or_ptr_mentions(ty, to_disqualify);
             }
         },

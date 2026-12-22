@@ -636,23 +636,33 @@ pub(super) fn plan_chunks(
     })
 }
 
+/// Inputs for rendering and writing pre-planned split chunks in [`write_chunks`].
+pub(super) struct WriteChunksInput<'a> {
+    pub(super) dcx: &'a Sink,
+    pub(super) opts: &'a Opts,
+    pub(super) sources: &'a BTreeMap<String, String>,
+    pub(super) table: &'a BTreeMap<JsName, EmittedItem>,
+    pub(super) output: &'a Path,
+    pub(super) shared_name: &'a str,
+    pub(super) planned: &'a PlannedChunks,
+    pub(super) label: &'a str,
+    pub(super) lane: &'a LaneRun,
+}
+
 /// Print the primary and the other units with one rename map, returning the primary
 /// to the caller that writes it and publishes the deployment manifest.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "renders pre-planned split chunks from JIR-free EmittedItem table"
-)]
-pub(super) fn write_chunks(
-    dcx: &Sink,
-    opts: &Opts,
-    sources: &BTreeMap<String, String>,
-    table: &BTreeMap<JsName, EmittedItem>,
-    output: &Path,
-    shared_name: &str,
-    planned: &PlannedChunks,
-    label: &str,
-    lane: &LaneRun,
-) -> Option<(PrintedUnit, ArtifactManifest)> {
+pub(super) fn write_chunks(input: WriteChunksInput<'_>) -> Option<(PrintedUnit, ArtifactManifest)> {
+    let WriteChunksInput {
+        dcx,
+        opts,
+        sources,
+        table,
+        output,
+        shared_name,
+        planned,
+        label,
+        lane,
+    } = input;
     let primary = ChunkOwner::Entry(planned.primary);
     let chunk_ext = opts.chunk_ext().js_ext();
     let mut units: Vec<Unit<'_>> = Vec::with_capacity(planned.entries.len() + 1);

@@ -32,7 +32,6 @@ use crate::analysis::vocab::Mutability;
 use crate::item::LinkItem;
 use crate::jir::decline::Decline;
 use crate::lower::js::host::{DropGlueIndex, ItemIndex};
-use crate::lower::js::unsize::VtableIndex;
 use crate::lower::js::value;
 use crate::plan::native_types::NativeBody;
 
@@ -2011,24 +2010,33 @@ fn collect_static_and_vtable_str_items(
     (static_str_items, vtable_str_fns)
 }
 
+/// Borrowed whole-program inputs for [`compute_host_str_region`].
+pub(crate) struct HostStrRegionInput<'a, F> {
+    pub(crate) table: &'a BTreeMap<JsName, LinkItem>,
+    pub(crate) funcs: &'a BTreeMap<JsName, Result<F, Decline>>,
+    pub(crate) repr_bodies: &'a BTreeMap<JsName, NativeBody>,
+    pub(crate) item_index: &'a ItemIndex,
+    pub(crate) drop_glue: &'a DropGlueIndex,
+    pub(crate) native_string_enabled: bool,
+    pub(crate) native_vec_enabled: bool,
+    pub(crate) string_capacity_observed: bool,
+}
+
 /// Computes whether the program (or a cleanly partitioned region of it) can lower `&str` and
 /// `NativeString.s` as well-formed JS UTF-16 strings (`StrWireRepr::HostUtf16`).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "matches compute_fat_region signature called by compile driver and ThinLTO stage2"
-)]
 pub(crate) fn compute_host_str_region<F: Borrow<Func>>(
-    table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<F, Decline>>,
-    repr_bodies: &BTreeMap<JsName, NativeBody>,
-    item_index: &ItemIndex,
-    drop_glue: &DropGlueIndex,
-    _vtables: &VtableIndex,
-    _extra_roots: &[String],
-    native_string_enabled: bool,
-    native_vec_enabled: bool,
-    string_capacity_observed: bool,
+    input: HostStrRegionInput<'_, F>,
 ) -> HostStrRegion {
+    let HostStrRegionInput {
+        table,
+        funcs,
+        repr_bodies,
+        item_index,
+        drop_glue,
+        native_string_enabled,
+        native_vec_enabled,
+        string_capacity_observed,
+    } = input;
     if !native_string_enabled || string_capacity_observed || !env_enabled() {
         return HostStrRegion::Disabled;
     }
@@ -2723,18 +2731,16 @@ mod tests {
                 (export_name.clone(), Ok(caller)),
                 (helper_name.clone(), Ok(&helper_func)),
             ]);
-            compute_host_str_region(
+            compute_host_str_region(HostStrRegionInput {
                 table,
-                &funcs,
-                &BTreeMap::new(),
-                &ItemIndex::new(),
-                &DropGlueIndex::new(),
-                &VtableIndex::new(),
-                &[],
-                true,
-                true,
-                false,
-            )
+                funcs: &funcs,
+                repr_bodies: &BTreeMap::new(),
+                item_index: &ItemIndex::new(),
+                drop_glue: &DropGlueIndex::new(),
+                native_string_enabled: true,
+                native_vec_enabled: true,
+                string_capacity_observed: false,
+            })
         };
 
         // 1. Loop-varying conditional in-loop call to bridgeable `bytes_helper`: Pass 2 keeps

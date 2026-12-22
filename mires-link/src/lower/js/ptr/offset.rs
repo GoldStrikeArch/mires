@@ -25,6 +25,53 @@ use super::{
     WindowSlotExpr,
 };
 
+/// Request parameters for [`JsCx::try_build_windowed_chunk_slice`].
+struct WindowedChunkSliceReq<'e> {
+    result_val: Option<ValueId>,
+    data_val: Option<ValueId>,
+    pointee: TypeId,
+    element: TypeId,
+    arr_elem: TypeId,
+    length: u64,
+    data: &'e Expr,
+    meta: &'e Expr,
+}
+
+/// Request parameters for [`JsCx::build_fat_for_value`], bundling optional SSA provenance
+/// (`result_val`, `data_val`) and source pointer type (`data_ty`) with the fat-pointer halves.
+pub(in super::super) struct FatPtrBuildSpec {
+    result_val: Option<ValueId>,
+    data_val: Option<ValueId>,
+    pointee: TypeId,
+    mutable: bool,
+    data_ty: Option<TypeId>,
+    data: Expr,
+    meta: Expr,
+}
+
+impl FatPtrBuildSpec {
+    #[inline]
+    #[must_use]
+    pub(in super::super) fn with_data_ty(mut self, data_ty: Option<TypeId>) -> Self {
+        self.data_ty = data_ty;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub(in super::super) fn with_result_val(mut self, result_val: Option<ValueId>) -> Self {
+        self.result_val = result_val;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub(in super::super) fn with_data_val(mut self, data_val: Option<ValueId>) -> Self {
+        self.data_val = data_val;
+        self
+    }
+}
+
 impl<'a> JsCx<'a> {
     /// Computes `(p + count * size) >>> 0` (or `(p + count) >>> 0` when `size == 1`) for a
     /// World-2 linear address `p`.
@@ -606,32 +653,20 @@ impl<'a> JsCx<'a> {
         overlapping: bool,
         count_is_one: bool,
     ) -> Vec<Stmt> {
-        self.ptr_copy_val(
-            pointee,
-            dst,
-            src,
-            None,
-            None,
-            count,
-            overlapping,
-            count_is_one,
-        )
+        let dst = PtrOperand::from_expr(self, dst);
+        let src = PtrOperand::from_expr(self, src);
+        self.ptr_copy_val(pointee, dst, src, count, overlapping, count_is_one)
     }
 
-    /// `ValueId`-preserving variant of [`Self::ptr_copy`]: emits direct `__rt._w2_u8.copyWithin`
-    /// with exact `size_of(pointee)` byte scaling for `World2Linear` pointers, and passes element
-    /// stride `es` to `copy`/`copy_nonoverlapping` for `MixedStraddling` World-2 pointers.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "threads pointee, lowered/SSA dst+src endpoints, count, overlap, and const-one flag"
-    )]
+    /// [`PtrOperand`]-preserving variant of [`Self::ptr_copy`]: emits direct
+    /// `__rt._w2_u8.copyWithin` with exact `size_of(pointee)` byte scaling for `World2Linear`
+    /// pointers, and passes element stride `es` to `copy`/`copy_nonoverlapping` for
+    /// `MixedStraddling` World-2 pointers.
     pub(in super::super) fn ptr_copy_val(
         &mut self,
         pointee: TypeId,
-        dst: Expr,
-        src: Expr,
-        dst_val: Option<ValueId>,
-        src_val: Option<ValueId>,
+        dst: PtrOperand,
+        src: PtrOperand,
         count: Expr,
         overlapping: bool,
         count_is_one: bool,
@@ -640,11 +675,19 @@ impl<'a> JsCx<'a> {
             return Vec::new();
         }
         if let Some(layout) = self.soa_layout(pointee) {
-            return self.soa_ptr_copy(layout, dst, src, count, count_is_one);
+            return self.soa_ptr_copy(
+                layout,
+                dst.into_expr(),
+                src.into_expr(),
+                count,
+                count_is_one,
+            );
         }
         let size = size_of(self.table, pointee).unwrap_or(1);
-        let dst_w = self.ptr_summary_of_val_or_expr(dst_val, &dst).world;
-        let src_w = self.ptr_summary_of_val_or_expr(src_val, &src).world;
+        let dst_w = dst.world();
+        let src_w = src.world();
+        let dst = dst.into_expr();
+        let src = src.into_expr();
         if dst_w.is_world2_linear() && src_w.is_world2_linear() {
             if count == jsast::num(0) {
                 return Vec::new();
@@ -1000,6 +1043,26 @@ impl<'a> JsCx<'a> {
         jsast::arrow(Vec::new(), jsast::object(entries))
     }
 
+    /// Builds a [`FatPtrBuildSpec`] for [`Self::build_fat_for_value`].
+    #[inline]
+    #[must_use]
+    pub(in super::super) fn fat_ptr_spec(
+        pointee: TypeId,
+        mutable: bool,
+        data: Expr,
+        meta: Expr,
+    ) -> FatPtrBuildSpec {
+        FatPtrBuildSpec {
+            result_val: None,
+            data_val: None,
+            pointee,
+            mutable,
+            data_ty: None,
+            data,
+            meta,
+        }
+    }
+
     /// A fat pointer built from its two halves (`ptr.rs::build_fat`).
     ///
     /// `AggregateKind::RawPtr` accepts any thin pointer as its data operand, so rustc's MIR
@@ -1015,26 +1078,25 @@ impl<'a> JsCx<'a> {
         data: Expr,
         meta: Expr,
     ) -> Res<Expr> {
-        self.build_fat_for_value(None, None, pointee, mutable, data_ty, data, meta)
+        self.build_fat_for_value(
+            Self::fat_ptr_spec(pointee, mutable, data, meta).with_data_ty(data_ty),
+        )
     }
 
-    /// Per-SSA-value entry point for [`Self::build_fat`], enabling per-value chunk-slice windowing
-    /// and SSA provenance checks on `data_val` when called from `OpKind::SliceView`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "extends build_fat with optional SSA result/data ValueIds without altering public signature"
-    )]
-    fn try_build_windowed_chunk_slice(
-        &mut self,
-        result_val: Option<ValueId>,
-        data_val: Option<ValueId>,
-        pointee: TypeId,
-        element: TypeId,
-        arr_elem: TypeId,
-        length: u64,
-        data: &Expr,
-        meta: &Expr,
-    ) -> Option<Expr> {
+    /// Attempts to emit a Proxy-free windowed `{ $b, $o, $l, $w }` slice for a `&[[E; N]]`
+    /// chunk-slice construction when per-value/inter-procedural escape analysis proves it stays
+    /// windowed.
+    fn try_build_windowed_chunk_slice(&mut self, req: WindowedChunkSliceReq<'_>) -> Option<Expr> {
+        let WindowedChunkSliceReq {
+            result_val,
+            data_val,
+            pointee,
+            element,
+            arr_elem,
+            length,
+            data,
+            meta,
+        } = req;
         let table = self.table;
         if !(self.opts.is_optimized()
             && length > 0
@@ -1076,20 +1138,18 @@ impl<'a> JsCx<'a> {
         None
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "extends build_fat with optional SSA result/data ValueIds without altering public signature"
-    )]
-    pub(in super::super) fn build_fat_for_value(
-        &mut self,
-        result_val: Option<ValueId>,
-        data_val: Option<ValueId>,
-        pointee: TypeId,
-        mutable: bool,
-        data_ty: Option<TypeId>,
-        data: Expr,
-        meta: Expr,
-    ) -> Res<Expr> {
+    /// Per-SSA-value entry point for [`Self::build_fat`], enabling per-value chunk-slice windowing
+    /// and SSA provenance checks on `data_val` when called from `OpKind::SliceView`.
+    pub(in super::super) fn build_fat_for_value(&mut self, spec: FatPtrBuildSpec) -> Res<Expr> {
+        let FatPtrBuildSpec {
+            result_val,
+            data_val,
+            pointee,
+            mutable,
+            data_ty,
+            data,
+            meta,
+        } = spec;
         let table = self.table;
         let data_is_mut_str = data_ty.is_some_and(|dt| self.is_fat_str_ptr(dt));
         let (from_pointee, data) = if data_is_mut_str {
@@ -1146,9 +1206,18 @@ impl<'a> JsCx<'a> {
                         }
                         _ => data,
                     };
-                    if let Some(windowed) = self.try_build_windowed_chunk_slice(
-                        result_val, data_val, pointee, *element, arr_elem, length, &data, &meta,
-                    ) {
+                    if let Some(windowed) =
+                        self.try_build_windowed_chunk_slice(WindowedChunkSliceReq {
+                            result_val,
+                            data_val,
+                            pointee,
+                            element: *element,
+                            arr_elem,
+                            length,
+                            data: &data,
+                            meta: &meta,
+                        })
+                    {
                         return Ok(windowed);
                     }
                     Ok(shim_call(

@@ -8,6 +8,8 @@
 //! Both monolithic linking and ThinLTO Stage 1 emit identical canonical
 //! [`PtrWorldPartitionSummary`] graphs and run the exact same [`solve_ptr_world`] solver.
 
+#![deny(clippy::wildcard_enum_match_arm)]
+
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
 

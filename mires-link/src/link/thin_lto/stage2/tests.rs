@@ -118,20 +118,35 @@ fn const_u32(val: u32) -> Operand {
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "test fixture builder creates distinct crate objects with configurable linkage and inline hint"
-)]
-fn make_add_const_obj(
-    crate_name: &str,
+#[derive(Clone, Copy)]
+struct TestFnSpec<'a> {
+    crate_name: &'a str,
     crate_id: u64,
     local_hash: u64,
-    sym: &str,
-    debug_path: &str,
+    sym: &'a str,
+    debug_path: &'a str,
+}
+
+#[derive(Clone, Copy)]
+struct TestCalleeRef<'a> {
+    crate_id: u64,
+    local_hash: u64,
+    sym: &'a str,
+}
+
+fn make_add_const_obj(
+    spec: TestFnSpec<'_>,
     addend: u32,
     inline: InlineHint,
     linkage: Linkage,
 ) -> Vec<u8> {
+    let TestFnSpec {
+        crate_name,
+        crate_id,
+        local_hash,
+        sym,
+        debug_path,
+    } = spec;
     let mut interns = Interns::new();
     interns.intern_type(u32_desc());
     let path_id = interns.intern_str(debug_path);
@@ -317,20 +332,19 @@ fn make_app_obj(math_sym: &str, util_sym: &str) -> Vec<u8> {
     )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "test fixture builder constructs an exported wrapper calling a single callee"
-)]
-fn make_caller_obj(
-    crate_name: &str,
-    crate_id: u64,
-    local_hash: u64,
-    sym: &str,
-    debug_path: &str,
-    callee_crate_id: u64,
-    callee_local_hash: u64,
-    callee_sym: &str,
-) -> Vec<u8> {
+fn make_caller_obj(spec: TestFnSpec<'_>, callee: TestCalleeRef<'_>) -> Vec<u8> {
+    let TestFnSpec {
+        crate_name,
+        crate_id,
+        local_hash,
+        sym,
+        debug_path,
+    } = spec;
+    let TestCalleeRef {
+        crate_id: callee_crate_id,
+        local_hash: callee_local_hash,
+        sym: callee_sym,
+    } = callee;
     let mut interns = Interns::new();
     interns.intern_type(u32_desc());
     let entry_path = interns.intern_str(debug_path);
@@ -443,54 +457,51 @@ fn thin_lto_cold_vs_warm_bit_identical_lazy_decode_and_selective_invalidation() 
     //   completely independent of `crate_util`.
     let app_bytes = make_app_obj("math_add$h2", "util_bump$h3");
     let math_bytes = make_add_const_obj(
-        "crate_math",
-        2,
-        1,
-        "math_add$h2",
-        "crate_math::ops::add",
+        TestFnSpec {
+            crate_name: "crate_math",
+            crate_id: 2,
+            local_hash: 1,
+            sym: "math_add$h2",
+            debug_path: "crate_math::ops::add",
+        },
         7,
         InlineHint::Always,
         Linkage::internal(),
     );
-    let util_v1_bytes = make_add_const_obj(
-        "crate_util",
-        3,
-        1,
-        "util_bump$h3",
-        "crate_util::misc::bump",
-        11,
-        InlineHint::Never,
-        Linkage::internal(),
-    );
-    let util_v2_bytes = make_add_const_obj(
-        "crate_util",
-        3,
-        1,
-        "util_bump$h3",
-        "crate_util::misc::bump",
-        42,
-        InlineHint::Never,
-        Linkage::internal(),
-    );
+    let util_spec = TestFnSpec {
+        crate_name: "crate_util",
+        crate_id: 3,
+        local_hash: 1,
+        sym: "util_bump$h3",
+        debug_path: "crate_util::misc::bump",
+    };
+    let util_v1_bytes = make_add_const_obj(util_spec, 11, InlineHint::Never, Linkage::internal());
+    let util_v2_bytes = make_add_const_obj(util_spec, 42, InlineHint::Never, Linkage::internal());
     let leaf_bytes = make_add_const_obj(
-        "crate_leaf",
-        5,
-        1,
-        "leaf_bump$h5",
-        "crate_leaf::ops::bump",
+        TestFnSpec {
+            crate_name: "crate_leaf",
+            crate_id: 5,
+            local_hash: 1,
+            sym: "leaf_bump$h5",
+            debug_path: "crate_leaf::ops::bump",
+        },
         99,
         InlineHint::Never,
         Linkage::internal(),
     );
     let other_bytes = make_caller_obj(
-        "crate_other",
-        4,
-        1,
-        "other_entry",
-        "crate_other::api::entry",
-        5,
-        1,
-        "leaf_bump$h5",
+        TestFnSpec {
+            crate_name: "crate_other",
+            crate_id: 4,
+            local_hash: 1,
+            sym: "other_entry",
+            debug_path: "crate_other::api::entry",
+        },
+        TestCalleeRef {
+            crate_id: 5,
+            local_hash: 1,
+            sym: "leaf_bump$h5",
+        },
     );
 
     let app_o = dir.join("app.o");
@@ -711,22 +722,21 @@ fn thin_lto_es2018_bigint_hoisting_cold_equals_warm() {
         interns,
         &BTreeMap::new(),
     );
+    let sib_spec = TestFnSpec {
+        crate_name: "crate_sib",
+        crate_id: 11,
+        local_hash: 1,
+        sym: "sib_entry",
+        debug_path: "crate_sib::api::bump",
+    };
     let sibling_v1 = make_add_const_obj(
-        "crate_sib",
-        11,
-        1,
-        "sib_entry",
-        "crate_sib::api::bump",
+        sib_spec,
         3,
         InlineHint::Never,
         Linkage::exported(JsName::new("sib_entry".to_owned())),
     );
     let sibling_v2 = make_add_const_obj(
-        "crate_sib",
-        11,
-        1,
-        "sib_entry",
-        "crate_sib::api::bump",
+        sib_spec,
         9,
         InlineHint::Never,
         Linkage::exported(JsName::new("sib_entry".to_owned())),
@@ -1477,22 +1487,21 @@ fn thin_lto_enum_repr_and_pod_flat_end_to_end_cold_warm_and_unrelated_edit() {
         )
     };
 
+    let other_spec = TestFnSpec {
+        crate_name: "crate_other",
+        crate_id: 22,
+        local_hash: 1,
+        sym: "other_entry",
+        debug_path: "crate_other::api::bump",
+    };
     let other_v1 = make_add_const_obj(
-        "crate_other",
-        22,
-        1,
-        "other_entry",
-        "crate_other::api::bump",
+        other_spec,
         3,
         InlineHint::Never,
         Linkage::exported(JsName::new("other_entry".to_owned())),
     );
     let other_v2 = make_add_const_obj(
-        "crate_other",
-        22,
-        1,
-        "other_entry",
-        "crate_other::api::bump",
+        other_spec,
         17,
         InlineHint::Never,
         Linkage::exported(JsName::new("other_entry".to_owned())),

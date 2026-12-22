@@ -14,6 +14,8 @@
 //!    `!= 0`), the JIR lowerer can emit Proxy-free `__rt.scale(p, size)` instead of
 //!    `__rt.scale_scalar(p, size, kind)`.
 
+#![deny(clippy::wildcard_enum_match_arm)]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;

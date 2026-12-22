@@ -1933,14 +1933,16 @@ impl<'a> PhaseB1Opt<'a> {
         } else {
             crate::profile::time("lane.B2.abi_flat", || {
                 AbiPlan::plan_with_effects(
-                    self.stage_b1.world.table(),
-                    self.funcs.as_map(),
-                    self.core.opts,
-                    &abi_excluded,
-                    self.core.indexes.op_policy(),
-                    opaque_types,
-                    precomputed_effects,
-                    self.stage_b1.str_region.host_str_mask(),
+                    AbiPlan::input(
+                        self.stage_b1.world.table(),
+                        self.funcs.as_map(),
+                        self.core.opts,
+                        &abi_excluded,
+                        self.core.indexes.op_policy(),
+                    )
+                    .with_opaque_types(opaque_types)
+                    .with_precomputed_effects(precomputed_effects)
+                    .with_host_str(self.stage_b1.str_region.host_str_mask()),
                 )
             })
         };
@@ -2613,11 +2615,14 @@ impl<'a> PhaseCLowered<'a> {
                     self.core.world.table(),
                     self.core.reachable,
                     &clone_referenced,
-                    Some(&self.core.pod_flat),
-                    Some(&self.core.flat_i64_array),
-                    Some(self.core.heap.split_i64_fields()),
-                    Some(&self.result.final_soa_plan),
-                    (!committed_iter_types.is_empty()).then_some(committed_iter_types),
+                    crate::lower::js::value::FlatPlans {
+                        pod_flat: Some(&self.core.pod_flat),
+                        flat_i64_array: Some(&self.core.flat_i64_array),
+                        split_i64_fields: Some(self.core.heap.split_i64_fields()),
+                        soa: Some(&self.result.final_soa_plan),
+                        native_map_iters: (!committed_iter_types.is_empty())
+                            .then_some(committed_iter_types),
+                    },
                 )
             {
                 let inserted = self.core.world.register_item(make_generated_link_item(
@@ -3188,16 +3193,16 @@ impl LaneCore<'_> {
             && crate::analysis::host_str_region::env_enabled()
         {
             crate::analysis::host_str_region::compute_host_str_region(
-                table,
-                funcs,
-                repr_bodies,
-                &self.indexes.items,
-                &self.indexes.drop_glue,
-                &self.indexes.vtables,
-                self.opts.roots(),
-                self.indexes.heap().native_string_enabled(),
-                self.indexes.heap().native_vec_enabled(),
-                self.indexes.heap().string_capacity_observed(),
+                crate::analysis::host_str_region::HostStrRegionInput {
+                    table,
+                    funcs,
+                    repr_bodies,
+                    item_index: &self.indexes.items,
+                    drop_glue: &self.indexes.drop_glue,
+                    native_string_enabled: self.indexes.heap().native_string_enabled(),
+                    native_vec_enabled: self.indexes.heap().native_vec_enabled(),
+                    string_capacity_observed: self.indexes.heap().string_capacity_observed(),
+                },
             )
         } else {
             crate::analysis::host_str_region::HostStrRegion::Disabled
@@ -3378,14 +3383,16 @@ fn refresh_heap_analyses<F: Borrow<Func> + Sync>(
         pod_flat,
     );
     let analysis = crate::analysis::heap::analyze_reachable_with_str_prov_and_pod_flat_ex(
-        table,
-        funcs,
-        native_bodies,
-        opts,
-        byte_views,
-        str_prov.is_fat(),
-        str_prov.string_observed(),
-        pod_flat,
+        crate::analysis::heap::HeapAnalysisInput {
+            table,
+            funcs,
+            native_bodies,
+            opts,
+            byte_views,
+            fat_str: str_prov.is_fat(),
+            string_provenance_observed: str_prov.string_observed(),
+            pod_flat,
+        },
     );
     let mut snapshot = HeapSnapshot {
         byte_views,

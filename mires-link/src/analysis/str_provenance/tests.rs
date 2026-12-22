@@ -28,6 +28,49 @@ use super::{
     FatRegionConfig, FatStrRegion, StrProvenanceMode, StrProvenancePlan,
 };
 
+struct ItemSpec<'a> {
+    name: &'a str,
+    crate_name: &'a str,
+    crate_id: u64,
+    local_hash: u64,
+    linkage: Linkage,
+    refs: &'a [&'a str],
+}
+
+impl<'a> ItemSpec<'a> {
+    fn user(name: &'a str, local_hash: u64) -> Self {
+        Self {
+            name,
+            crate_name: "user",
+            crate_id: 99,
+            local_hash,
+            linkage: Linkage::internal(),
+            refs: &[],
+        }
+    }
+
+    fn core(name: &'a str, local_hash: u64) -> Self {
+        Self {
+            name,
+            crate_name: "core",
+            crate_id: 1,
+            local_hash,
+            linkage: Linkage::internal(),
+            refs: &[],
+        }
+    }
+
+    fn exported(mut self) -> Self {
+        self.linkage = Linkage::exported(JsName::new(self.name.to_owned()));
+        self
+    }
+
+    fn refs(mut self, refs: &'a [&'a str]) -> Self {
+        self.refs = refs;
+        self
+    }
+}
+
 struct FixtureBuilder {
     interns: Interns,
     u8_ty: TypeId,
@@ -239,30 +282,17 @@ impl FixtureBuilder {
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "test fixture builder specifies explicit LinkItem metadata fields"
-    )]
-    fn make_item(
-        &self,
-        name: &str,
-        crate_name: &str,
-        crate_id: u64,
-        local_hash: u64,
-        linkage: Linkage,
-        refs: &[&str],
-        func: Func,
-    ) -> (JsName, LinkItem, Func) {
-        let js_name = JsName::new(name.to_owned());
+    fn make_item(&self, spec: ItemSpec<'_>, func: Func) -> (JsName, LinkItem, Func) {
+        let js_name = JsName::new(spec.name.to_owned());
         let mut ref_set = BTreeSet::new();
-        for r in refs {
+        for r in spec.refs {
             ref_set.insert(JsName::new((*r).to_owned()));
         }
         let body = Body::Function(FnBody {
             item: ItemId {
                 definition: DefinitionId {
-                    crate_id,
-                    local_hash,
+                    crate_id: spec.crate_id,
+                    local_hash: spec.local_hash,
                 },
                 instantiation: 1,
             },
@@ -275,7 +305,7 @@ impl FixtureBuilder {
             js_name.clone(),
             Some(body.item()),
         )
-        .with_linkage(linkage.clone());
+        .with_linkage(spec.linkage.clone());
         let jir = LinkJir::from_decoded(
             summary,
             body,
@@ -288,9 +318,9 @@ impl FixtureBuilder {
             js: String::new(),
             refs: ref_set,
             zombies: Vec::new(),
-            linkage,
-            debug_path: name.to_owned(),
-            crate_name: crate_name.to_owned(),
+            linkage: spec.linkage,
+            debug_path: spec.name.to_owned(),
+            crate_name: spec.crate_name.to_owned(),
             synthesized: None,
             map: ItemMap::default(),
             dts: None,
@@ -434,15 +464,7 @@ fn direct_str_as_ptr_sub_triggers_fat_str() {
         ],
         RTerm::Return(Some(ValueId(6))),
     );
-    let item = fb.make_item(
-        "main",
-        "user",
-        99,
-        1,
-        Linkage::exported("main".into()),
-        &[],
-        func,
-    );
+    let item = fb.make_item(ItemSpec::user("main", 1).exported(), func);
     assert!(run_program(vec![item.clone()], StrProvenanceMode::Auto));
     assert!(!run_program(vec![item], StrProvenanceMode::Off));
 }
@@ -487,15 +509,7 @@ fn pest_ptr_eq_on_str_triggers_fat_str() {
         ],
         RTerm::Return(Some(ValueId(4))),
     );
-    let item = fb.make_item(
-        "main",
-        "user",
-        99,
-        1,
-        Linkage::exported("main".into()),
-        &[],
-        func,
-    );
+    let item = fb.make_item(ItemSpec::user("main", 1).exported(), func);
     assert!(run_program(vec![item], StrProvenanceMode::Auto));
 }
 
@@ -612,23 +626,12 @@ fn winnow_two_as_bytes_offset_from_triggers_fat_str() {
     );
     let items = vec![
         fb.make_item(
-            "main",
-            "user",
-            99,
-            1,
-            Linkage::exported("main".into()),
-            &["winnow_offset_from"],
+            ItemSpec::user("main", 1)
+                .exported()
+                .refs(&["winnow_offset_from"]),
             main_fn,
         ),
-        fb.make_item(
-            "winnow_offset_from",
-            "user",
-            99,
-            2,
-            Linkage::internal(),
-            &[],
-            offset_fn,
-        ),
+        fb.make_item(ItemSpec::user("winnow_offset_from", 2), offset_fn),
     ];
     assert!(run_program(items, StrProvenanceMode::Auto));
 }
@@ -765,24 +768,8 @@ fn single_as_bytes_slice_iter_does_not_trigger() {
         RTerm::Return(None),
     );
     let items = vec![
-        fb.make_item(
-            "main",
-            "user",
-            99,
-            1,
-            Linkage::exported("main".into()),
-            &[],
-            func,
-        ),
-        fb.make_item(
-            "core_dummy",
-            "core",
-            1,
-            0,
-            Linkage::internal(),
-            &[],
-            core_dummy,
-        ),
+        fb.make_item(ItemSpec::user("main", 1).exported(), func),
+        fb.make_item(ItemSpec::core("core_dummy", 0), core_dummy),
     ];
     assert!(!run_program(items.clone(), StrProvenanceMode::Auto));
     assert!(run_program(items, StrProvenanceMode::Fat));
@@ -933,32 +920,14 @@ fn memchr_single_slice_distance_and_align_does_not_trigger() {
 
     let items = vec![
         fb.make_item(
-            "main",
-            "user",
-            99,
-            1,
-            Linkage::exported("main".into()),
-            &["memchr_scan"],
+            ItemSpec::user("main", 1).exported().refs(&["memchr_scan"]),
             main_fn,
         ),
         fb.make_item(
-            "memchr_scan",
-            "user",
-            99,
-            2,
-            Linkage::internal(),
-            &["ptr_as_usize"],
+            ItemSpec::user("memchr_scan", 2).refs(&["ptr_as_usize"]),
             memchr_fn,
         ),
-        fb.make_item(
-            "ptr_as_usize",
-            "user",
-            99,
-            3,
-            Linkage::internal(),
-            &[],
-            as_usize_fn,
-        ),
+        fb.make_item(ItemSpec::user("ptr_as_usize", 3), as_usize_fn),
     ];
     assert!(!run_program(items, StrProvenanceMode::Auto));
 }
@@ -1026,15 +995,7 @@ fn serde_json_slice_read_struct_does_not_trigger() {
         ],
         RTerm::Return(Some(ValueId(6))),
     );
-    let item = fb.make_item(
-        "main",
-        "user",
-        99,
-        1,
-        Linkage::exported("main".into()),
-        &[],
-        func,
-    );
+    let item = fb.make_item(ItemSpec::user("main", 1).exported(), func);
     assert!(!run_program(vec![item], StrProvenanceMode::Auto));
 }
 
@@ -1098,23 +1059,12 @@ fn core_internal_provenance_does_not_trigger_normal_programs() {
     );
     let items = vec![
         fb.make_item(
-            "main",
-            "user",
-            99,
-            1,
-            Linkage::exported("main".into()),
-            &["core_str_internal"],
+            ItemSpec::user("main", 1)
+                .exported()
+                .refs(&["core_str_internal"]),
             main_fn,
         ),
-        fb.make_item(
-            "core_str_internal",
-            "core",
-            1,
-            10,
-            Linkage::internal(),
-            &[],
-            core_fn,
-        ),
+        fb.make_item(ItemSpec::core("core_str_internal", 10), core_fn),
     ];
     assert!(!run_program(items, StrProvenanceMode::Auto));
 }
@@ -1237,23 +1187,10 @@ fn build_fmt_arguments_test(args_crate_id: u64, taint_args_field: bool) -> bool 
     );
     let items = vec![
         fb.make_item(
-            "main",
-            "user",
-            99,
-            1,
-            Linkage::exported("main".into()),
-            &["core_noop"],
+            ItemSpec::user("main", 1).exported().refs(&["core_noop"]),
             main_fn,
         ),
-        fb.make_item(
-            "core_noop",
-            "core",
-            1,
-            10,
-            Linkage::internal(),
-            &[],
-            core_noop,
-        ),
+        fb.make_item(ItemSpec::core("core_noop", 10), core_noop),
     ];
     run_program(items, StrProvenanceMode::Auto)
 }
@@ -1403,15 +1340,9 @@ fn decoupled_str_prov_winnow_subslice_offset_does_not_observe_string() {
         ],
         RTerm::Return(Some(ValueId(8))),
     );
-    let plan = run_plan(vec![fb.make_item(
-        "main",
-        "user",
-        99,
-        1,
-        Linkage::exported("main".into()),
-        &[],
-        func,
-    )]);
+    let plan = run_plan(vec![
+        fb.make_item(ItemSpec::user("main", 1).exported(), func)
+    ]);
     assert!(
         plan.is_fat(),
         "winnow-style relative subslice offset must enable fat_str"
@@ -1463,15 +1394,9 @@ fn decoupled_str_prov_string_as_ptr_and_ptr_eq_fail_closed() {
         ],
         RTerm::Return(Some(ValueId(4))),
     );
-    let plan_eq = run_plan(vec![fb.make_item(
-        "main",
-        "user",
-        99,
-        1,
-        Linkage::exported("main".into()),
-        &[],
-        ptr_eq_fn,
-    )]);
+    let plan_eq = run_plan(vec![
+        fb.make_item(ItemSpec::user("main", 1).exported(), ptr_eq_fn)
+    ]);
     assert!(plan_eq.is_fat() && plan_eq.string_provenance_observed());
 
     // Case 2: `String` feeding relative `offset_from` -> `string_provenance_observed = true`.
@@ -1593,15 +1518,11 @@ fn decoupled_str_prov_string_as_ptr_and_ptr_eq_fail_closed() {
         ],
         RTerm::Return(Some(ValueId(8))),
     );
-    let plan_str = run_plan(vec![fb2.make_item(
-        "main",
-        "user",
-        99,
-        2,
-        Linkage::exported("main".into()),
-        &[],
-        str_from_string,
-    )]);
+    let plan_str =
+        run_plan(vec![fb2.make_item(
+            ItemSpec::user("main", 2).exported(),
+            str_from_string,
+        )]);
     assert!(
         plan_str.is_fat() && plan_str.string_provenance_observed(),
         "String-derived bytes reaching offset_from must fail closed"
@@ -1878,41 +1799,17 @@ fn fat_region_isolates_single_str_entry_shared_clones_and_large_exit_adapters() 
 
         run_region(vec![
             fb.make_item(
-                "main",
-                "user",
-                99,
-                1,
-                Linkage::exported("main".into()),
-                &["parse_entry", "shared_helper"],
+                ItemSpec::user("main", 1)
+                    .exported()
+                    .refs(&["parse_entry", "shared_helper"]),
                 main_fn,
             ),
             fb.make_item(
-                "parse_entry",
-                "user",
-                99,
-                2,
-                Linkage::internal(),
-                &["winnow_trigger", "shared_helper"],
+                ItemSpec::user("parse_entry", 2).refs(&["winnow_trigger", "shared_helper"]),
                 parse_fn,
             ),
-            fb.make_item(
-                "winnow_trigger",
-                "user",
-                99,
-                3,
-                Linkage::internal(),
-                &[],
-                trigger_fn,
-            ),
-            fb.make_item(
-                "shared_helper",
-                "user",
-                99,
-                4,
-                Linkage::internal(),
-                &[],
-                shared_fn,
-            ),
+            fb.make_item(ItemSpec::user("winnow_trigger", 3), trigger_fn),
+            fb.make_item(ItemSpec::user("shared_helper", 4), shared_fn),
         ])
     };
 
@@ -2051,15 +1948,9 @@ fn fat_region_ty_may_carry_str_excludes_owned_arc_str_and_fails_closed_on_export
         ],
         RTerm::Return(Some(ValueId(6))),
     );
-    let region = run_region(vec![fb.make_item(
-        "main",
-        "user",
-        99,
-        1,
-        Linkage::exported("main".into()),
-        &[],
-        exported_trigger,
-    )]);
+    let region = run_region(vec![
+        fb.make_item(ItemSpec::user("main", 1).exported(), exported_trigger)
+    ]);
     assert!(!region.is_enabled(), "exported trigger must fail closed");
 }
 
@@ -2303,43 +2194,17 @@ fn fat_region_follows_inlined_unsize_vtable_and_fails_closed_on_declined_method(
     );
 
     let (main_k, main_item, main_f) = fb.make_item(
-        "main",
-        "user",
-        99,
-        1,
-        Linkage::exported("main".into()),
-        &["fat_entry"],
+        ItemSpec::user("main", 1).exported().refs(&["fat_entry"]),
         main_fn,
     );
     // Deliberately pass `&[]` for `fat_entry`'s pre-inline `item.refs` so the vtable is
     // ONLY discoverable through `OpKind::Cast { PointerCoercion }`.
-    let (entry_k, entry_item, entry_f) = fb.make_item(
-        "fat_entry",
-        "user",
-        99,
-        2,
-        Linkage::internal(),
-        &[],
-        fat_entry_fn,
-    );
+    let (entry_k, entry_item, entry_f) = fb.make_item(ItemSpec::user("fat_entry", 2), fat_entry_fn);
     let (write_k, write_item, write_f) = fb.make_item(
-        "buf_write_str",
-        "user",
-        99,
-        3,
-        Linkage::internal(),
-        &["buf_push_str"],
+        ItemSpec::user("buf_write_str", 3).refs(&["buf_push_str"]),
         write_str_fn,
     );
-    let (push_k, push_item, push_f) = fb.make_item(
-        "buf_push_str",
-        "user",
-        99,
-        4,
-        Linkage::internal(),
-        &[],
-        push_str_fn,
-    );
+    let (push_k, push_item, push_f) = fb.make_item(ItemSpec::user("buf_push_str", 4), push_str_fn);
 
     let mut table = BTreeMap::new();
     table.insert(main_k.clone(), main_item);
@@ -2604,21 +2469,13 @@ fn region_fails_closed_when_bstr_static_transitively_references_fat_str_static()
         };
 
         let (main_k, main_item, main_f) = fb.make_item(
-            "main",
-            "user",
-            99,
-            1,
-            Linkage::exported("main".into()),
-            &["fat_entry", "OUTER_STATIC"],
+            ItemSpec::user("main", 1)
+                .exported()
+                .refs(&["fat_entry", "OUTER_STATIC"]),
             main_fn,
         );
         let (entry_k, entry_item, entry_f) = fb.make_item(
-            "fat_entry",
-            "user",
-            99,
-            2,
-            Linkage::internal(),
-            &["INNER_STR_STATIC"],
+            ItemSpec::user("fat_entry", 2).refs(&["INNER_STR_STATIC"]),
             fat_entry_fn,
         );
 
@@ -2821,41 +2678,21 @@ fn shared_clone_callee_propagates_transitively_into_shared_clones() {
     );
 
     let (main_k, main_item, main_f) = fb.make_item(
-        "main",
-        "user",
-        99,
-        1,
-        Linkage::exported("main".into()),
-        &["fat_entry", "shared_mid"],
+        ItemSpec::user("main", 1)
+            .exported()
+            .refs(&["fat_entry", "shared_mid"]),
         main_fn,
     );
     let (entry_k, entry_item, entry_f) = fb.make_item(
-        "fat_entry",
-        "user",
-        99,
-        2,
-        Linkage::internal(),
-        &["shared_mid"],
+        ItemSpec::user("fat_entry", 2).refs(&["shared_mid"]),
         fat_entry_fn,
     );
     let (mid_k, mid_item, mid_f) = fb.make_item(
-        "shared_mid",
-        "user",
-        99,
-        3,
-        Linkage::internal(),
-        &["shared_leaf"],
+        ItemSpec::user("shared_mid", 3).refs(&["shared_leaf"]),
         shared_mid_fn,
     );
-    let (leaf_k, leaf_item, leaf_f) = fb.make_item(
-        "shared_leaf",
-        "user",
-        99,
-        4,
-        Linkage::internal(),
-        &[],
-        shared_leaf_fn,
-    );
+    let (leaf_k, leaf_item, leaf_f) =
+        fb.make_item(ItemSpec::user("shared_leaf", 4), shared_leaf_fn);
 
     let mut table = BTreeMap::new();
     table.insert(main_k.clone(), main_item);
@@ -2964,15 +2801,7 @@ fn byte_loop_str_subslice_triggers_fat_decoupled_and_non_loop_stays_primitive() 
             },
         ]),
     };
-    let loop_item = fb.make_item(
-        "scan_loop",
-        "user",
-        99,
-        1,
-        Linkage::exported(JsName::from("scan_loop")),
-        &[],
-        loop_fn,
-    );
+    let loop_item = fb.make_item(ItemSpec::user("scan_loop", 1).exported(), loop_fn);
     let plan = run_plan(vec![loop_item]);
     assert!(
         matches!(plan, StrProvenancePlan::FatDecoupled { .. }),
@@ -3018,15 +2847,7 @@ fn byte_loop_str_subslice_triggers_fat_decoupled_and_non_loop_stays_primitive() 
         ],
         RTerm::Return(Some(ValueId(2))),
     );
-    let acyclic_item = fb.make_item(
-        "scan_once",
-        "user",
-        99,
-        2,
-        Linkage::exported(JsName::from("scan_once")),
-        &[],
-        acyclic_fn,
-    );
+    let acyclic_item = fb.make_item(ItemSpec::user("scan_once", 2).exported(), acyclic_fn);
     let plan_acyclic = run_plan(vec![acyclic_item]);
     assert_eq!(plan_acyclic, StrProvenancePlan::Primitive);
 }
@@ -3106,12 +2927,7 @@ fn non_loop_carried_str_subslice_loops_stay_primitive() {
         ]),
     };
     let item1 = fb.make_item(
-        "non_carried_loop",
-        "user",
-        99,
-        10,
-        Linkage::exported(JsName::from("non_carried_loop")),
-        &[],
+        ItemSpec::user("non_carried_loop", 10).exported(),
         non_carried_fn,
     );
     assert_eq!(
@@ -3283,12 +3099,7 @@ fn lines_like_diamond_merge_and_same_iter_cell_stay_primitive() {
         ]),
     };
     let item2 = fb.make_item(
-        "lines_like_loop",
-        "user",
-        99,
-        11,
-        Linkage::exported(JsName::from("lines_like_loop")),
-        &[],
+        ItemSpec::user("lines_like_loop", 11).exported(),
         lines_like_fn,
     );
     assert_eq!(
@@ -3395,12 +3206,7 @@ fn disjoint_subslice_and_as_bytes_loops_stay_primitive() {
         ]),
     };
     let item3 = fb.make_item(
-        "disjoint_loops",
-        "user",
-        99,
-        12,
-        Linkage::exported(JsName::from("disjoint_loops")),
-        &[],
+        ItemSpec::user("disjoint_loops", 12).exported(),
         disjoint_loops_fn,
     );
     assert_eq!(
@@ -3519,15 +3325,7 @@ fn loop_carried_cell_and_mut_ref_str_subslice_trigger_fat_decoupled() {
             },
         ]),
     };
-    let cell_item = fb.make_item(
-        "cell_loop",
-        "user",
-        99,
-        20,
-        Linkage::exported(JsName::from("cell_loop")),
-        &[],
-        cell_loop_fn,
-    );
+    let cell_item = fb.make_item(ItemSpec::user("cell_loop", 20).exported(), cell_loop_fn);
     let cell_plan = run_plan(vec![cell_item]);
     assert!(
         matches!(cell_plan, StrProvenancePlan::FatDecoupled { .. }),
@@ -3612,12 +3410,7 @@ fn loop_carried_cell_and_mut_ref_str_subslice_trigger_fat_decoupled() {
         ]),
     };
     let mut_ref_item = fb.make_item(
-        "mut_ref_loop",
-        "user",
-        99,
-        21,
-        Linkage::exported(JsName::from("mut_ref_loop")),
-        &[],
+        ItemSpec::user("mut_ref_loop", 21).exported(),
         mut_ref_loop_fn,
     );
     let mut_ref_plan = run_plan(vec![mut_ref_item]);
@@ -3806,15 +3599,7 @@ fn loop_carried_mut_parser_field_str_subslice_triggers_fat_decoupled() {
             },
         ]),
     };
-    let parser_item = fb.make_item(
-        "parser_loop",
-        "user",
-        99,
-        22,
-        Linkage::exported(JsName::from("parser_loop")),
-        &[],
-        parser_loop_fn,
-    );
+    let parser_item = fb.make_item(ItemSpec::user("parser_loop", 22).exported(), parser_loop_fn);
     let parser_plan = run_plan(vec![parser_item]);
     assert!(
         matches!(parser_plan, StrProvenancePlan::FatDecoupled { .. }),
@@ -3991,22 +3776,11 @@ fn unbounded_range_from_in_loop_interprocedural_as_bytes_triggers_fat_decoupled(
         ]),
     };
 
-    let helper_item = fb.make_item(
-        "scan_bytes",
-        "user",
-        99,
-        30,
-        Linkage::internal(),
-        &[],
-        make_helper(),
-    );
+    let helper_item = fb.make_item(ItemSpec::user("scan_bytes", 30), make_helper());
     let range_from_item = fb.make_item(
-        "suffix_loop",
-        "user",
-        99,
-        31,
-        Linkage::exported(JsName::from("suffix_loop")),
-        &["scan_bytes"],
+        ItemSpec::user("suffix_loop", 31)
+            .exported()
+            .refs(&["scan_bytes"]),
         make_loop(31, range_from_ty),
     );
     let suffix_plan = run_plan(vec![range_from_item, helper_item.clone()]);
@@ -4017,12 +3791,9 @@ fn unbounded_range_from_in_loop_interprocedural_as_bytes_triggers_fat_decoupled(
     assert!(!suffix_plan.string_provenance_observed());
 
     let bounded_item = fb.make_item(
-        "bounded_loop",
-        "user",
-        99,
-        32,
-        Linkage::exported(JsName::from("bounded_loop")),
-        &["scan_bytes"],
+        ItemSpec::user("bounded_loop", 32)
+            .exported()
+            .refs(&["scan_bytes"]),
         make_loop(32, range_ty),
     );
     let bounded_plan = run_plan(vec![bounded_item, helper_item]);
@@ -4328,40 +4099,18 @@ fn o1_len_and_byte_index_helpers_do_not_set_uses_bytes_or_trigger_fat_str() {
     );
 
     let items = vec![
+        fb.make_item(ItemSpec::core("core_as_bytes", 10), core_as_bytes_fn),
+        fb.make_item(ItemSpec::user("o1_cast_helper", 40), o1_cast_helper_fn),
         fb.make_item(
-            "core_as_bytes",
-            "core",
-            1,
-            10,
-            Linkage::internal(),
-            &[],
-            core_as_bytes_fn,
-        ),
-        fb.make_item(
-            "o1_cast_helper",
-            "user",
-            99,
-            40,
-            Linkage::internal(),
-            &[],
-            o1_cast_helper_fn,
-        ),
-        fb.make_item(
-            "o1_call_helper",
-            "user",
-            99,
-            41,
-            Linkage::internal(),
-            &["core_as_bytes"],
+            ItemSpec::user("o1_call_helper", 41).refs(&["core_as_bytes"]),
             o1_call_helper_fn,
         ),
         fb.make_item(
-            "o1_loop",
-            "user",
-            99,
-            42,
-            Linkage::exported(JsName::from("o1_loop")),
-            &["o1_cast_helper", "o1_call_helper", "core_as_bytes"],
+            ItemSpec::user("o1_loop", 42).exported().refs(&[
+                "o1_cast_helper",
+                "o1_call_helper",
+                "core_as_bytes",
+            ]),
             loop_fn,
         ),
     ];
@@ -4541,58 +4290,24 @@ fn slice_view_prefix_as_bytes_does_not_set_parent_param_uses_str_bytes() {
     );
 
     let items = vec![
+        fb.make_item(ItemSpec::user("consume_bytes", 50), consume_bytes_fn),
         fb.make_item(
-            "consume_bytes",
-            "user",
-            99,
-            50,
-            Linkage::internal(),
-            &[],
-            consume_bytes_fn,
-        ),
-        fb.make_item(
-            "scan_slice_view_prefix",
-            "user",
-            99,
-            51,
-            Linkage::internal(),
-            &["consume_bytes"],
+            ItemSpec::user("scan_slice_view_prefix", 51).refs(&["consume_bytes"]),
             slice_view_helper_fn,
         ),
+        fb.make_item(ItemSpec::user("prefix_wrapper", 54), prefix_wrapper_fn),
         fb.make_item(
-            "prefix_wrapper",
-            "user",
-            99,
-            54,
-            Linkage::internal(),
-            &[],
-            prefix_wrapper_fn,
-        ),
-        fb.make_item(
-            "scan_whole",
-            "user",
-            99,
-            55,
-            Linkage::internal(),
-            &["consume_bytes"],
+            ItemSpec::user("scan_whole", 55).refs(&["consume_bytes"]),
             scan_whole_fn,
         ),
         fb.make_item(
-            "scan_via_prefix_wrapper",
-            "user",
-            99,
-            56,
-            Linkage::internal(),
-            &["prefix_wrapper", "scan_whole"],
+            ItemSpec::user("scan_via_prefix_wrapper", 56).refs(&["prefix_wrapper", "scan_whole"]),
             scan_via_prefix_wrapper_fn,
         ),
         fb.make_item(
-            "prefix_loop",
-            "user",
-            99,
-            57,
-            Linkage::exported(JsName::from("prefix_loop")),
-            &["scan_slice_view_prefix", "scan_via_prefix_wrapper"],
+            ItemSpec::user("prefix_loop", 57)
+                .exported()
+                .refs(&["scan_slice_view_prefix", "scan_via_prefix_wrapper"]),
             loop_fn,
         ),
     ];
@@ -4705,31 +4420,12 @@ fn str_get_range_to_prefix_as_bytes_does_not_set_parent_param_uses_str_bytes() {
     );
 
     let items = vec![
+        fb.make_item(ItemSpec::user("consume_bytes", 50), consume_bytes_fn),
+        fb.make_item(ItemSpec::core("core_str_get", 52), core_str_get_fn),
         fb.make_item(
-            "consume_bytes",
-            "user",
-            99,
-            50,
-            Linkage::internal(),
-            &[],
-            consume_bytes_fn,
-        ),
-        fb.make_item(
-            "core_str_get",
-            "core",
-            1,
-            52,
-            Linkage::internal(),
-            &[],
-            core_str_get_fn,
-        ),
-        fb.make_item(
-            "scan_str_get_range_to",
-            "user",
-            99,
-            53,
-            Linkage::exported(JsName::from("scan_str_get_range_to")),
-            &["core_str_get", "consume_bytes"],
+            ItemSpec::user("scan_str_get_range_to", 53)
+                .exported()
+                .refs(&["core_str_get", "consume_bytes"]),
             str_get_helper_fn,
         ),
     ];
@@ -4866,30 +4562,17 @@ fn whole_param_as_bytes_direct_and_via_wrapper_triggers_fat_decoupled() {
 
     let direct_items = vec![
         fb.make_item(
-            "consume_bytes",
-            "user",
-            99,
-            60,
-            Linkage::internal(),
-            &[],
+            ItemSpec::user("consume_bytes", 60),
             consume_bytes_fn.clone(),
         ),
         fb.make_item(
-            "scan_direct",
-            "user",
-            99,
-            62,
-            Linkage::internal(),
-            &["consume_bytes"],
+            ItemSpec::user("scan_direct", 62).refs(&["consume_bytes"]),
             scan_direct_fn.clone(),
         ),
         fb.make_item(
-            "direct_loop",
-            "user",
-            99,
-            64,
-            Linkage::exported(JsName::from("direct_loop")),
-            &["scan_direct"],
+            ItemSpec::user("direct_loop", 64)
+                .exported()
+                .refs(&["scan_direct"]),
             make_loop(64, 62, scan_direct_name),
         ),
     ];
@@ -4907,49 +4590,20 @@ fn whole_param_as_bytes_direct_and_via_wrapper_triggers_fat_decoupled() {
     });
 
     let wrapped_items = vec![
+        fb.make_item(ItemSpec::user("consume_bytes", 60), consume_bytes_fn),
+        fb.make_item(ItemSpec::user("id_wrapper", 61), id_wrapper_fn),
         fb.make_item(
-            "consume_bytes",
-            "user",
-            99,
-            60,
-            Linkage::internal(),
-            &[],
-            consume_bytes_fn,
-        ),
-        fb.make_item(
-            "id_wrapper",
-            "user",
-            99,
-            61,
-            Linkage::internal(),
-            &[],
-            id_wrapper_fn,
-        ),
-        fb.make_item(
-            "scan_direct",
-            "user",
-            99,
-            62,
-            Linkage::internal(),
-            &["consume_bytes"],
+            ItemSpec::user("scan_direct", 62).refs(&["consume_bytes"]),
             scan_direct_fn,
         ),
         fb.make_item(
-            "scan_wrapped",
-            "user",
-            99,
-            63,
-            Linkage::internal(),
-            &["id_wrapper", "scan_direct"],
+            ItemSpec::user("scan_wrapped", 63).refs(&["id_wrapper", "scan_direct"]),
             scan_wrapped_fn,
         ),
         fb.make_item(
-            "wrapped_loop",
-            "user",
-            99,
-            65,
-            Linkage::exported(JsName::from("wrapped_loop")),
-            &["scan_wrapped"],
+            ItemSpec::user("wrapped_loop", 65)
+                .exported()
+                .refs(&["scan_wrapped"]),
             make_loop(65, 63, scan_wrapped_name),
         ),
     ];
@@ -5111,22 +4765,11 @@ fn byte_loop_slice_view_preserves_loop_carried_only_when_offset() {
         ValueId(7),
     );
 
-    let consume_item = fb.make_item(
-        "consume_bytes",
-        "user",
-        99,
-        70,
-        Linkage::internal(),
-        &[],
-        consume_bytes_fn,
-    );
+    let consume_item = fb.make_item(ItemSpec::user("consume_bytes", 70), consume_bytes_fn);
     let prefix_item = fb.make_item(
-        "prefix_slice_view_loop",
-        "user",
-        99,
-        71,
-        Linkage::exported(JsName::from("prefix_slice_view_loop")),
-        &["consume_bytes"],
+        ItemSpec::user("prefix_slice_view_loop", 71)
+            .exported()
+            .refs(&["consume_bytes"]),
         prefix_loop_fn,
     );
     assert_eq!(
@@ -5135,12 +4778,9 @@ fn byte_loop_slice_view_preserves_loop_carried_only_when_offset() {
     );
 
     let offset_item = fb.make_item(
-        "offset_slice_view_loop",
-        "user",
-        99,
-        72,
-        Linkage::exported(JsName::from("offset_slice_view_loop")),
-        &["consume_bytes"],
+        ItemSpec::user("offset_slice_view_loop", 72)
+            .exported()
+            .refs(&["consume_bytes"]),
         offset_loop_fn,
     );
     let offset_plan = run_plan(vec![offset_item, consume_item]);

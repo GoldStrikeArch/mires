@@ -219,14 +219,13 @@ pub(super) fn detect_func_monotone_demands<'a>(
 }
 
 fn is_u8_slice_ref_or_ptr(table: &TypeTable, ty: TypeId) -> bool {
-    let pointee = match value::kind(table, table.peeled(ty)) {
-        Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) => {
-            *pointee
-        }
-        _ => return false,
+    let Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) =
+        value::kind(table, table.peeled(ty))
+    else {
+        return false;
     };
     matches!(
-        value::kind(table, table.peeled(pointee)),
+        value::kind(table, table.peeled(*pointee)),
         Some(TypeKind::Slice(elem))
             if matches!(
                 value::kind(table, table.peeled(*elem)),
@@ -239,14 +238,13 @@ fn is_u8_slice_ref_or_ptr(table: &TypeTable, ty: TypeId) -> bool {
 }
 
 fn is_str_ref_or_ptr(table: &TypeTable, ty: TypeId) -> bool {
-    let pointee = match value::kind(table, table.peeled(ty)) {
-        Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) => {
-            *pointee
-        }
-        _ => return false,
+    let Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) =
+        value::kind(table, table.peeled(ty))
+    else {
+        return false;
     };
     matches!(
-        value::kind(table, table.peeled(pointee)),
+        value::kind(table, table.peeled(*pointee)),
         Some(TypeKind::Str)
     )
 }
@@ -381,15 +379,16 @@ fn root_key(root: Root) -> (u8, u32) {
 }
 
 fn is_str_to_u8_slice_cast(op: &Op, ty_table: &TypeTable) -> Option<ValueId> {
-    match &op.kind {
-        OpKind::Cast {
-            kind: CastKind::PtrToPtr | CastKind::Transmute,
-            v,
-            from,
-            to,
-        } if is_const_str_ref(ty_table, *from) && is_u8_slice_ref_or_ptr(ty_table, *to) => Some(*v),
-        _ => None,
-    }
+    let OpKind::Cast {
+        kind: CastKind::PtrToPtr | CastKind::Transmute,
+        v,
+        from,
+        to,
+    } = &op.kind
+    else {
+        return None;
+    };
+    (is_const_str_ref(ty_table, *from) && is_u8_slice_ref_or_ptr(ty_table, *to)).then_some(*v)
 }
 
 fn for_each_str_to_u8_sink<'a>(
@@ -482,20 +481,19 @@ fn is_dynamic_str_subslice_op(
     ty_table: &TypeTable,
 ) -> bool {
     match &op.kind {
-        OpKind::Cast {
-            kind: CastKind::PtrToPtr | CastKind::Transmute,
-            from,
-            to,
-            ..
-        } => is_u8_slice_ref_or_ptr(ty_table, *from) && is_str_ref_or_ptr(ty_table, *to),
+        OpKind::Cast { kind, from, to, .. } => {
+            matches!(kind, CastKind::PtrToPtr | CastKind::Transmute)
+                && is_u8_slice_ref_or_ptr(ty_table, *from)
+                && is_str_ref_or_ptr(ty_table, *to)
+        }
         OpKind::SliceView { .. } => op
             .result
             .and_then(|res| func.ty(res))
             .is_some_and(|r_ty| is_str_ref_or_ptr(ty_table, r_ty)),
-        OpKind::Call {
-            semantic:
-                CallSemantic::Standard(
-                    StandardOperation::StrIndex
+        OpKind::Call { semantic, .. } => matches!(
+            semantic,
+            CallSemantic::Standard(
+                StandardOperation::StrIndex
                     | StandardOperation::StrGet
                     | StandardOperation::StrSliceUnchecked
                     | StandardOperation::StrTrim
@@ -503,9 +501,8 @@ fn is_dynamic_str_subslice_op(
                     | StandardOperation::StrTrimEnd
                     | StandardOperation::StrStripPrefix
                     | StandardOperation::StrStripSuffix,
-                ),
-            ..
-        } => true,
+            )
+        ),
         OpKind::Intrinsic { name, args, .. } => {
             interns.str(*name) == Some("transmute")
                 && args
@@ -517,7 +514,31 @@ fn is_dynamic_str_subslice_op(
                     .and_then(|res| func.ty(res))
                     .is_some_and(|r_ty| is_str_ref_or_ptr(ty_table, r_ty))
         }
-        _ => false,
+        OpKind::Const(_)
+        | OpKind::Copy(_)
+        | OpKind::Move(_)
+        | OpKind::Aggregate { .. }
+        | OpKind::Repeat { .. }
+        | OpKind::Field { .. }
+        | OpKind::SetField { .. }
+        | OpKind::Discriminant(_)
+        | OpKind::SetDiscriminant { .. }
+        | OpKind::CellAlloc(_)
+        | OpKind::CellLoad(_)
+        | OpKind::CellStore { .. }
+        | OpKind::BorrowView { .. }
+        | OpKind::RawView { .. }
+        | OpKind::Deref(_)
+        | OpKind::StoreThrough { .. }
+        | OpKind::Binary { .. }
+        | OpKind::Unary { .. }
+        | OpKind::Host { .. }
+        | OpKind::Drop { .. }
+        | OpKind::Assert { .. }
+        | OpKind::SpillRead(_)
+        | OpKind::SpillWrite { .. }
+        | OpKind::NativeMap(_)
+        | OpKind::VtableEq { .. } => false,
     }
 }
 
@@ -582,7 +603,18 @@ pub(super) fn ty_carries_str_subslice(
                 stack.extend(coro.upvars.iter().copied());
                 stack.extend(coro.saved_locals.iter().map(|s| s.ty));
             }
-            _ => {}
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Str
+            | TypeKind::Never
+            | TypeKind::Pattern(_)
+            | TypeKind::Opaque
+            | TypeKind::FnDef { .. }
+            | TypeKind::FnPtr { .. }
+            | TypeKind::Dynamic { .. }
+            | TypeKind::Foreign(_) => {}
         }
     }
     // Every node in `visited` was fully expanded without reaching `is_str_ref_or_ptr`.
@@ -636,29 +668,52 @@ impl<'a> ByteLoopAnalyzer<'a> {
                 match &op.kind {
                     OpKind::Copy(v) | OpKind::Move(v) => direct_copy[r_i] = Some(*v),
                     OpKind::CellLoad(c) => raw_cell_load[r_i] = Some(*c),
-                    OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. }
+                    OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. } => {
                         if (path.is_empty() && matches!(root, Root::Cell(_)))
-                            || (matches!(root, Root::Value(_))
-                                && path.as_slice() == [Proj::Deref]) =>
-                    {
-                        raw_whole_ptr[r_i] = Some(*root);
+                            || (matches!(root, Root::Value(_)) && path.as_slice() == [Proj::Deref])
+                        {
+                            raw_whole_ptr[r_i] = Some(*root);
+                        }
                     }
-                    OpKind::Binary {
-                        op: BinaryOp::Offset,
-                        r,
-                        ..
-                    } if facts.int_consts.get(r.0 as usize).copied().flatten() != Some(0) => {
-                        ptr_is_offset[r_i] = true;
+                    OpKind::Binary { op: bop, r, .. } => {
+                        if *bop == BinaryOp::Offset
+                            && facts.int_consts.get(r.0 as usize).copied().flatten() != Some(0)
+                        {
+                            ptr_is_offset[r_i] = true;
+                        }
                     }
-                    OpKind::Intrinsic { name, args, .. }
+                    OpKind::Intrinsic { name, args, .. } => {
                         if matches!(af.interns.str(*name), Some("offset" | "arith_offset"))
-                            && args.get(1).and_then(|o| {
-                                facts.int_consts.get(o.0 as usize).copied().flatten()
-                            }) != Some(0) =>
-                    {
-                        ptr_is_offset[r_i] = true;
+                            && args
+                                .get(1)
+                                .and_then(|o| facts.int_consts.get(o.0 as usize).copied().flatten())
+                                != Some(0)
+                        {
+                            ptr_is_offset[r_i] = true;
+                        }
                     }
-                    _ => {}
+                    OpKind::Const(_)
+                    | OpKind::Aggregate { .. }
+                    | OpKind::Repeat { .. }
+                    | OpKind::Field { .. }
+                    | OpKind::SetField { .. }
+                    | OpKind::Discriminant(_)
+                    | OpKind::SetDiscriminant { .. }
+                    | OpKind::CellAlloc(_)
+                    | OpKind::CellStore { .. }
+                    | OpKind::SliceView { .. }
+                    | OpKind::Deref(_)
+                    | OpKind::StoreThrough { .. }
+                    | OpKind::Unary { .. }
+                    | OpKind::Cast { .. }
+                    | OpKind::Call { .. }
+                    | OpKind::Host { .. }
+                    | OpKind::Drop { .. }
+                    | OpKind::Assert { .. }
+                    | OpKind::SpillRead(_)
+                    | OpKind::SpillWrite { .. }
+                    | OpKind::NativeMap(_)
+                    | OpKind::VtableEq { .. } => {}
                 }
             }
         }
@@ -674,7 +729,32 @@ impl<'a> ByteLoopAnalyzer<'a> {
                     }
                     let src = match &op.kind {
                         OpKind::Copy(v) | OpKind::Move(v) | OpKind::Cast { v, .. } => *v,
-                        _ => continue,
+                        OpKind::Const(_)
+                        | OpKind::Aggregate { .. }
+                        | OpKind::Repeat { .. }
+                        | OpKind::Field { .. }
+                        | OpKind::SetField { .. }
+                        | OpKind::Discriminant(_)
+                        | OpKind::SetDiscriminant { .. }
+                        | OpKind::CellAlloc(_)
+                        | OpKind::CellLoad(_)
+                        | OpKind::CellStore { .. }
+                        | OpKind::BorrowView { .. }
+                        | OpKind::RawView { .. }
+                        | OpKind::SliceView { .. }
+                        | OpKind::Deref(_)
+                        | OpKind::StoreThrough { .. }
+                        | OpKind::Binary { .. }
+                        | OpKind::Unary { .. }
+                        | OpKind::Call { .. }
+                        | OpKind::Intrinsic { .. }
+                        | OpKind::Host { .. }
+                        | OpKind::Drop { .. }
+                        | OpKind::Assert { .. }
+                        | OpKind::SpillRead(_)
+                        | OpKind::SpillWrite { .. }
+                        | OpKind::NativeMap(_)
+                        | OpKind::VtableEq { .. } => continue,
                     };
                     if ptr_is_offset.get(src.0 as usize).copied().unwrap_or(false) {
                         ptr_is_offset[r_i] = true;
@@ -693,7 +773,7 @@ impl<'a> ByteLoopAnalyzer<'a> {
             for _ in 0..32 {
                 match direct_copy.get(cur.0 as usize).copied().flatten() {
                     Some(next) if next != cur => cur = next,
-                    _ => break,
+                    Some(_) | None => break,
                 }
             }
             *origin = cur;
@@ -776,6 +856,95 @@ impl<'a> ByteLoopAnalyzer<'a> {
         ty_carries_str_subslice(&self.interns.types, ty, &mut self.ty_str_cache)
     }
 
+    fn op_reads_root(&self, op: &Op, target_root: Root) -> bool {
+        match &op.kind {
+            OpKind::CellLoad(cell) => matches!(target_root, Root::Cell(c) if *cell == c),
+            OpKind::Deref(ptr) => self.resolve_root(*ptr) == target_root,
+            OpKind::Field { base, .. } => match target_root {
+                Root::Cell(c) => {
+                    self.def_cell_load.get(base.0 as usize).copied().flatten() == Some(c)
+                }
+                Root::Value(r) => {
+                    self.canonical_val(*base) == r || self.resolve_root(*base) == Root::Value(r)
+                }
+            },
+            OpKind::Const(_)
+            | OpKind::Copy(_)
+            | OpKind::Move(_)
+            | OpKind::Aggregate { .. }
+            | OpKind::Repeat { .. }
+            | OpKind::SetField { .. }
+            | OpKind::Discriminant(_)
+            | OpKind::SetDiscriminant { .. }
+            | OpKind::CellAlloc(_)
+            | OpKind::CellStore { .. }
+            | OpKind::BorrowView { .. }
+            | OpKind::RawView { .. }
+            | OpKind::SliceView { .. }
+            | OpKind::StoreThrough { .. }
+            | OpKind::Binary { .. }
+            | OpKind::Unary { .. }
+            | OpKind::Cast { .. }
+            | OpKind::Call { .. }
+            | OpKind::Intrinsic { .. }
+            | OpKind::Host { .. }
+            | OpKind::Drop { .. }
+            | OpKind::Assert { .. }
+            | OpKind::SpillRead(_)
+            | OpKind::SpillWrite { .. }
+            | OpKind::NativeMap(_)
+            | OpKind::VtableEq { .. } => false,
+        }
+    }
+
+    fn op_kills_root(&self, op: &Op, target_root: Root) -> bool {
+        if matches!(target_root, Root::Value(r) if op.result == Some(r)) {
+            return true;
+        }
+        match &op.kind {
+            OpKind::CellAlloc(cell) | OpKind::CellStore { cell, .. } => {
+                matches!(target_root, Root::Cell(c) if *cell == c)
+            }
+            OpKind::StoreThrough { ptr, .. } => match target_root {
+                Root::Cell(c) => {
+                    self.whole_root_ptr.get(ptr.0 as usize).copied().flatten()
+                        == Some(Root::Cell(c))
+                }
+                Root::Value(r) => {
+                    self.canonical_val(*ptr) == r
+                        || self.whole_root_ptr.get(ptr.0 as usize).copied().flatten()
+                            == Some(Root::Value(r))
+                }
+            },
+            OpKind::Const(_)
+            | OpKind::Copy(_)
+            | OpKind::Move(_)
+            | OpKind::Aggregate { .. }
+            | OpKind::Repeat { .. }
+            | OpKind::Field { .. }
+            | OpKind::SetField { .. }
+            | OpKind::Discriminant(_)
+            | OpKind::SetDiscriminant { .. }
+            | OpKind::CellLoad(_)
+            | OpKind::BorrowView { .. }
+            | OpKind::RawView { .. }
+            | OpKind::SliceView { .. }
+            | OpKind::Deref(_)
+            | OpKind::Binary { .. }
+            | OpKind::Unary { .. }
+            | OpKind::Cast { .. }
+            | OpKind::Call { .. }
+            | OpKind::Intrinsic { .. }
+            | OpKind::Host { .. }
+            | OpKind::Drop { .. }
+            | OpKind::Assert { .. }
+            | OpKind::SpillRead(_)
+            | OpKind::SpillWrite { .. }
+            | OpKind::NativeMap(_)
+            | OpKind::VtableEq { .. } => false,
+        }
+    }
+
     /// Returns whether a write to `target_root` at `(write_block, write_op_idx)` inside
     /// `target_scc` can reach a read of `target_root` inside `target_scc` after crossing a DFS
     /// back-edge (`rpo_pos[succ] <= rpo_pos[b]`) without first being killed by an unconditional
@@ -805,50 +974,12 @@ impl<'a> ByteLoopAnalyzer<'a> {
         while let Some((b, start_op, crossed)) = worklist.pop() {
             let mut killed = false;
             for op in self.func.blocks[b].all_ops().skip(start_op) {
-                let is_read = match target_root {
-                    Root::Cell(c) => match &op.kind {
-                        OpKind::CellLoad(cell) => *cell == c,
-                        OpKind::Deref(ptr) => self.resolve_root(*ptr) == Root::Cell(c),
-                        OpKind::Field { base, .. } => {
-                            self.def_cell_load.get(base.0 as usize).copied().flatten() == Some(c)
-                        }
-                        _ => false,
-                    },
-                    Root::Value(r) => match &op.kind {
-                        OpKind::Deref(ptr) => self.resolve_root(*ptr) == Root::Value(r),
-                        OpKind::Field { base, .. } => {
-                            self.canonical_val(*base) == r
-                                || self.resolve_root(*base) == Root::Value(r)
-                        }
-                        _ => false,
-                    },
-                };
-                if is_read && crossed {
+                if crossed && self.op_reads_root(op, target_root) {
                     reached_read = true;
                     break;
                 }
 
-                let is_kill = match target_root {
-                    Root::Cell(c) => match &op.kind {
-                        OpKind::CellAlloc(cell) | OpKind::CellStore { cell, .. } => *cell == c,
-                        OpKind::StoreThrough { ptr, .. } => {
-                            self.whole_root_ptr.get(ptr.0 as usize).copied().flatten()
-                                == Some(Root::Cell(c))
-                        }
-                        _ => false,
-                    },
-                    Root::Value(r) => {
-                        op.result == Some(r)
-                            || matches!(
-                                &op.kind,
-                                OpKind::StoreThrough { ptr, .. }
-                                    if self.canonical_val(*ptr) == r
-                                        || self.whole_root_ptr.get(ptr.0 as usize).copied().flatten()
-                                            == Some(Root::Value(r))
-                            )
-                    }
-                };
-                if is_kill {
+                if self.op_kills_root(op, target_root) {
                     killed = true;
                     break;
                 }
@@ -978,7 +1109,32 @@ impl<'a> ByteLoopAnalyzer<'a> {
                                 }
                             }
                         }
-                        _ => {}
+                        OpKind::Const(_)
+                        | OpKind::Copy(_)
+                        | OpKind::Move(_)
+                        | OpKind::Aggregate { .. }
+                        | OpKind::Repeat { .. }
+                        | OpKind::Field { .. }
+                        | OpKind::Discriminant(_)
+                        | OpKind::SetDiscriminant { .. }
+                        | OpKind::CellAlloc(_)
+                        | OpKind::CellLoad(_)
+                        | OpKind::BorrowView { .. }
+                        | OpKind::RawView { .. }
+                        | OpKind::SliceView { .. }
+                        | OpKind::Deref(_)
+                        | OpKind::Binary { .. }
+                        | OpKind::Unary { .. }
+                        | OpKind::Cast { .. }
+                        | OpKind::Call { .. }
+                        | OpKind::Intrinsic { .. }
+                        | OpKind::Host { .. }
+                        | OpKind::Drop { .. }
+                        | OpKind::Assert { .. }
+                        | OpKind::SpillRead(_)
+                        | OpKind::SpillWrite { .. }
+                        | OpKind::NativeMap(_)
+                        | OpKind::VtableEq { .. } => {}
                     }
 
                     // 2. Compute op result taint.
@@ -1067,20 +1223,16 @@ impl<'a> ByteLoopAnalyzer<'a> {
             } else {
                 LoopStrSubslice::InLoop
             };
-            match &op.kind {
-                OpKind::SliceView { ptr, .. } => {
-                    if self.ptr_is_offset[ptr.0 as usize] {
-                        produced = produced.max(val_state[ptr.0 as usize]);
+            if let OpKind::SliceView { ptr, .. } = &op.kind {
+                if self.ptr_is_offset[ptr.0 as usize] {
+                    produced = produced.max(val_state[ptr.0 as usize]);
+                }
+            } else if let OpKind::Call { args, .. } = &op.kind {
+                for &a in args {
+                    if self.val_ty_carries_str(a) {
+                        produced = produced.max(val_state[a.0 as usize]);
                     }
                 }
-                OpKind::Call { args, .. } => {
-                    for &a in args {
-                        if self.val_ty_carries_str(a) {
-                            produced = produced.max(val_state[a.0 as usize]);
-                        }
-                    }
-                }
-                _ => {}
             }
             return produced;
         }
@@ -1157,12 +1309,8 @@ impl<'a> ByteLoopAnalyzer<'a> {
                     LoopStrSubslice::None
                 }
             }
-            OpKind::Binary {
-                op: BinaryOp::Offset,
-                l,
-                ..
-            } => {
-                if self.val_ty_carries_str(res) {
+            OpKind::Binary { op: bop, l, .. } => {
+                if *bop == BinaryOp::Offset && self.val_ty_carries_str(res) {
                     val_state[l.0 as usize]
                 } else {
                     LoopStrSubslice::None
@@ -1181,7 +1329,22 @@ impl<'a> ByteLoopAnalyzer<'a> {
                     LoopStrSubslice::None
                 }
             }
-            _ => LoopStrSubslice::None,
+            OpKind::Const(_)
+            | OpKind::SetField { .. }
+            | OpKind::Discriminant(_)
+            | OpKind::SetDiscriminant { .. }
+            | OpKind::CellAlloc(_)
+            | OpKind::CellStore { .. }
+            | OpKind::SliceView { .. }
+            | OpKind::StoreThrough { .. }
+            | OpKind::Unary { .. }
+            | OpKind::Host { .. }
+            | OpKind::Drop { .. }
+            | OpKind::Assert { .. }
+            | OpKind::SpillRead(_)
+            | OpKind::SpillWrite { .. }
+            | OpKind::NativeMap(_)
+            | OpKind::VtableEq { .. } => LoopStrSubslice::None,
         }
     }
 }
@@ -1323,8 +1486,8 @@ impl ValueTransfer<bool> for BoolOriginTransfer<'_> {
         state: &DataflowState<bool>,
     ) -> bool {
         match &op.kind {
-            OpKind::Const(tree) if self.mode == BoolOriginMode::ConstOrStaticStr => {
-                tree_has_const_or_static_str(tree)
+            OpKind::Const(tree) => {
+                self.mode == BoolOriginMode::ConstOrStaticStr && tree_has_const_or_static_str(tree)
             }
             OpKind::Copy(v)
             | OpKind::Move(v)
@@ -1334,11 +1497,7 @@ impl ValueTransfer<bool> for BoolOriginTransfer<'_> {
             | OpKind::Cast { v, .. } => *state.val(*v),
             OpKind::CellLoad(c) => *state.cell(*c),
             OpKind::BorrowView { root, .. } | OpKind::RawView { root, .. } => *state.root(*root),
-            OpKind::Binary {
-                op: BinaryOp::Offset,
-                l,
-                ..
-            } => *state.val(*l),
+            OpKind::Binary { op: bop, l, .. } => *bop == BinaryOp::Offset && *state.val(*l),
             OpKind::Aggregate { fields, .. } => fields.iter().any(|f| *state.val(*f)),
             OpKind::Intrinsic { name, args, .. } => {
                 let name_ok = self.mode == BoolOriginMode::ConstOrStaticStr
@@ -1383,7 +1542,21 @@ impl ValueTransfer<bool> for BoolOriginTransfer<'_> {
                                 .any(|(i, a)| (mask & (1u64 << i)) != 0 && *state.val(*a))
                     })
             }
-            _ => false,
+            OpKind::Repeat { .. }
+            | OpKind::SetField { .. }
+            | OpKind::Discriminant(_)
+            | OpKind::SetDiscriminant { .. }
+            | OpKind::CellAlloc(_)
+            | OpKind::CellStore { .. }
+            | OpKind::StoreThrough { .. }
+            | OpKind::Unary { .. }
+            | OpKind::Host { .. }
+            | OpKind::Drop { .. }
+            | OpKind::Assert { .. }
+            | OpKind::SpillRead(_)
+            | OpKind::SpillWrite { .. }
+            | OpKind::NativeMap(_)
+            | OpKind::VtableEq { .. } => false,
         }
     }
 }
@@ -1475,31 +1648,33 @@ fn for_each_str_leaf_child(table: &TypeTable, peeled: TypeId, mut visit: impl Fn
     if is_const_str_ref(table, peeled) {
         return;
     }
-    match table.get(peeled).map(|d| &d.kind) {
-        Some(TypeKind::Str | TypeKind::Dynamic { .. }) | None => {}
-        Some(TypeKind::Reference { pointee, mutable }) => {
+    let Some(kind) = table.get(peeled).map(|d| &d.kind) else {
+        return;
+    };
+    match kind {
+        TypeKind::Reference { pointee, mutable } => {
             if !(*mutable && value::is_str(table, *pointee)) {
                 visit(table.peeled(*pointee));
             }
         }
-        Some(TypeKind::RawPointer { pointee, .. }) => visit(table.peeled(*pointee)),
-        Some(TypeKind::Closure { upvars, .. }) => {
+        TypeKind::RawPointer { pointee, .. } => visit(table.peeled(*pointee)),
+        TypeKind::Closure { upvars, .. } => {
             for &u in upvars {
                 visit(table.peeled(u));
             }
         }
-        Some(TypeKind::Slice(elem)) => visit(table.peeled(*elem)),
-        Some(TypeKind::Array { element, length }) => {
+        TypeKind::Slice(elem) => visit(table.peeled(*elem)),
+        TypeKind::Array { element, length } => {
             if *length > 0 {
                 visit(table.peeled(*element));
             }
         }
-        Some(TypeKind::Tuple(elems)) => {
+        TypeKind::Tuple(elems) => {
             for &e in elems {
                 visit(table.peeled(e));
             }
         }
-        Some(TypeKind::Adt { kind, args, .. }) => {
+        TypeKind::Adt { kind, args, .. } => {
             if is_owned_string(table, peeled) {
                 return;
             }
@@ -1528,7 +1703,20 @@ fn for_each_str_leaf_child(table: &TypeTable, peeled: TypeId, mut visit: impl Fn
                 }
             }
         }
-        _ => {}
+        TypeKind::Bool
+        | TypeKind::Char
+        | TypeKind::Integer { .. }
+        | TypeKind::Float(_)
+        | TypeKind::Str
+        | TypeKind::Never
+        | TypeKind::Pattern(_)
+        | TypeKind::Opaque
+        | TypeKind::FnDef { .. }
+        | TypeKind::FnPtr { .. }
+        | TypeKind::Dynamic { .. }
+        | TypeKind::Coroutine(_)
+        | TypeKind::CoroutineClosure { .. }
+        | TypeKind::Foreign(_) => {}
     }
 }
 
@@ -1540,19 +1728,20 @@ fn eval_str_leaf_count(
     if is_const_str_ref(table, peeled) {
         return StrLeafCount::One;
     }
-    match table.get(peeled).map(|d| &d.kind) {
-        Some(TypeKind::Str) => StrLeafCount::One,
-        Some(TypeKind::Reference { pointee, mutable }) => {
+    let Some(kind) = table.get(peeled).map(|d| &d.kind) else {
+        return StrLeafCount::Zero;
+    };
+    match kind {
+        TypeKind::Str => StrLeafCount::One,
+        TypeKind::Reference { pointee, mutable } => {
             if *mutable && value::is_str(table, *pointee) {
                 StrLeafCount::Zero
             } else {
                 lookup(table.peeled(*pointee))
             }
         }
-        Some(TypeKind::RawPointer { pointee, .. }) => {
-            lookup(table.peeled(*pointee)).many_if_nonzero()
-        }
-        Some(TypeKind::Closure { upvars, .. }) => {
+        TypeKind::RawPointer { pointee, .. } => lookup(table.peeled(*pointee)).many_if_nonzero(),
+        TypeKind::Closure { upvars, .. } => {
             let mut acc = StrLeafCount::Zero;
             for &u in upvars {
                 acc = acc.add(lookup(table.peeled(u)));
@@ -1562,9 +1751,9 @@ fn eval_str_leaf_count(
             }
             acc
         }
-        Some(TypeKind::Dynamic { .. }) => StrLeafCount::Many,
-        Some(TypeKind::Slice(elem)) => lookup(table.peeled(*elem)).many_if_nonzero(),
-        Some(TypeKind::Array { element, length }) => {
+        TypeKind::Dynamic { .. } => StrLeafCount::Many,
+        TypeKind::Slice(elem) => lookup(table.peeled(*elem)).many_if_nonzero(),
+        TypeKind::Array { element, length } => {
             if *length == 0 {
                 StrLeafCount::Zero
             } else {
@@ -1576,7 +1765,7 @@ fn eval_str_leaf_count(
                 }
             }
         }
-        Some(TypeKind::Tuple(elems)) => {
+        TypeKind::Tuple(elems) => {
             let mut acc = StrLeafCount::Zero;
             for &e in elems {
                 acc = acc.add(lookup(table.peeled(e)));
@@ -1586,7 +1775,7 @@ fn eval_str_leaf_count(
             }
             acc
         }
-        Some(TypeKind::Adt { kind, args, .. }) => {
+        TypeKind::Adt { kind, args, .. } => {
             if is_owned_string(table, peeled) {
                 StrLeafCount::Zero
             } else {
@@ -1637,7 +1826,18 @@ fn eval_str_leaf_count(
                 }
             }
         }
-        _ => StrLeafCount::Zero,
+        TypeKind::Bool
+        | TypeKind::Char
+        | TypeKind::Integer { .. }
+        | TypeKind::Float(_)
+        | TypeKind::Never
+        | TypeKind::Pattern(_)
+        | TypeKind::Opaque
+        | TypeKind::FnDef { .. }
+        | TypeKind::FnPtr { .. }
+        | TypeKind::Coroutine(_)
+        | TypeKind::CoroutineClosure { .. }
+        | TypeKind::Foreign(_) => StrLeafCount::Zero,
     }
 }
 
@@ -1816,12 +2016,11 @@ pub(super) fn check_multi_leaf_string_provenance<'a>(
         for &b_idx in af.facts.flow.reached_blocks() {
             for op in af.func.blocks[b_idx].all_ops() {
                 match &op.kind {
-                    OpKind::Call {
-                        callee: RCallee::Direct { link_name, .. },
-                        ..
-                    } => {
-                        if let Some(callee) = af.interns.str(*link_name) {
-                            direct_callees.push(callee);
+                    OpKind::Call { callee, .. } => {
+                        if let RCallee::Direct { link_name, .. } = callee {
+                            if let Some(callee) = af.interns.str(*link_name) {
+                                direct_callees.push(callee);
+                            }
                         }
                     }
                     OpKind::Const(tree) => {
@@ -1829,22 +2028,45 @@ pub(super) fn check_multi_leaf_string_provenance<'a>(
                             fn_ptrs.push(name);
                         });
                     }
-                    OpKind::Cast {
-                        kind: CastKind::PointerCoercion,
-                        v,
-                        ..
-                    } => {
-                        let ty = ty_table.peeled(af.func.values[*v].ty);
-                        if let Some(TypeKind::FnDef {
-                            instance: Some(d), ..
-                        }) = ty_table.get(ty).map(|d| &d.kind)
-                        {
-                            if let Some(name) = af.interns.str(d.link_name) {
-                                fn_ptrs.push(name);
+                    OpKind::Cast { kind, v, .. } => {
+                        if *kind == CastKind::PointerCoercion {
+                            let ty = ty_table.peeled(af.func.values[*v].ty);
+                            if let Some(TypeKind::FnDef {
+                                instance: Some(d), ..
+                            }) = ty_table.get(ty).map(|d| &d.kind)
+                            {
+                                if let Some(name) = af.interns.str(d.link_name) {
+                                    fn_ptrs.push(name);
+                                }
                             }
                         }
                     }
-                    _ => {}
+                    OpKind::Copy(_)
+                    | OpKind::Move(_)
+                    | OpKind::Aggregate { .. }
+                    | OpKind::Repeat { .. }
+                    | OpKind::Field { .. }
+                    | OpKind::SetField { .. }
+                    | OpKind::Discriminant(_)
+                    | OpKind::SetDiscriminant { .. }
+                    | OpKind::CellAlloc(_)
+                    | OpKind::CellLoad(_)
+                    | OpKind::CellStore { .. }
+                    | OpKind::BorrowView { .. }
+                    | OpKind::RawView { .. }
+                    | OpKind::SliceView { .. }
+                    | OpKind::Deref(_)
+                    | OpKind::StoreThrough { .. }
+                    | OpKind::Binary { .. }
+                    | OpKind::Unary { .. }
+                    | OpKind::Intrinsic { .. }
+                    | OpKind::Host { .. }
+                    | OpKind::Drop { .. }
+                    | OpKind::Assert { .. }
+                    | OpKind::SpillRead(_)
+                    | OpKind::SpillWrite { .. }
+                    | OpKind::NativeMap(_)
+                    | OpKind::VtableEq { .. } => {}
                 }
             }
         }

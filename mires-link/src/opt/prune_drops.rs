@@ -284,13 +284,14 @@ impl<'a> DropPruner<'a> {
         if !self.heap.has_disqualified_vecs() {
             return crate::analysis::heap::drop_targets_noop_native_vec_with_rcfree(
                 func,
-                table,
-                interns,
+                crate::analysis::vocab::Types { table, interns },
                 root,
                 path,
-                self.nstr,
-                true,
-                self.committed_rcfree,
+                crate::analysis::heap::NoopVecDropPolicy {
+                    native_string: self.nstr,
+                    native_vec_no_raw: true,
+                    committed_rcfree: self.committed_rcfree,
+                },
             );
         }
         let Some(mut cur) = func.root_ty(*root) else {

@@ -222,6 +222,30 @@ pub(super) fn scan_func_raw_allocs(
 
     // 2. Collect address-taken callees and summarize direct call sites whose return type can
     //    carry a raw byte pointer or struct containing a raw byte pointer.
+    collect_raw_alloc_call_sites_and_addr_taken(
+        cx,
+        &def_locs,
+        &cell_store_counts,
+        &block_in_deg,
+        &param_blocks,
+        &mut summary,
+    );
+
+    RawAllocLocalScan {
+        summary,
+        hard_escape,
+        has_candidate,
+    }
+}
+
+fn collect_raw_alloc_call_sites_and_addr_taken(
+    cx: &ByteViewFuncCx<'_>,
+    def_locs: &IndexVec<ValueId, Option<DefLoc>>,
+    cell_store_counts: &IndexVec<CellId, u32>,
+    block_in_deg: &IndexVec<RBlockId, u32>,
+    param_blocks: &BTreeMap<ValueId, RBlockId>,
+    summary: &mut RawAllocFnSummary,
+) {
     let mut addr_taken: BTreeSet<JsName> = BTreeSet::new();
     let mut has_closure_coercion = false;
     let mut has_host = false;
@@ -248,19 +272,20 @@ pub(super) fn scan_func_raw_allocs(
                         ControlFlow::<()>::Continue(())
                     });
                 }
-                OpKind::Cast { from, .. } => match value::kind(cx.table, cx.table.peeled(*from)) {
-                    Some(TypeKind::FnDef {
-                        instance: Some(d), ..
-                    }) => {
-                        if let Some(name) = cx.interns.str(d.link_name) {
-                            addr_taken.insert(JsName::from(name));
+                OpKind::Cast { from, .. } => {
+                    if let Some(from_kind) = value::kind(cx.table, cx.table.peeled(*from)) {
+                        if let TypeKind::FnDef {
+                            instance: Some(d), ..
+                        } = from_kind
+                        {
+                            if let Some(name) = cx.interns.str(d.link_name) {
+                                addr_taken.insert(JsName::from(name));
+                            }
+                        } else if matches!(from_kind, TypeKind::Closure { .. }) {
+                            has_closure_coercion = true;
                         }
                     }
-                    Some(TypeKind::Closure { .. }) => {
-                        has_closure_coercion = true;
-                    }
-                    _ => {}
-                },
+                }
                 OpKind::Host { .. } => {
                     has_host = true;
                 }
@@ -332,9 +357,9 @@ pub(super) fn scan_func_raw_allocs(
                                     loc,
                                     res,
                                     RawAllocCarrier::DirectPtr,
-                                    &cell_store_counts,
-                                    &block_in_deg,
-                                    &param_blocks,
+                                    cell_store_counts,
+                                    block_in_deg,
+                                    param_blocks,
                                 )
                             } else {
                                 CallSiteHandling::EscapesUninitialized
@@ -352,9 +377,9 @@ pub(super) fn scan_func_raw_allocs(
                                     loc,
                                     res,
                                     RawAllocCarrier::StructField { adt_def, field_idx },
-                                    &cell_store_counts,
-                                    &block_in_deg,
-                                    &param_blocks,
+                                    cell_store_counts,
+                                    block_in_deg,
+                                    param_blocks,
                                 );
                                 let slot = entry
                                     .1
@@ -363,10 +388,36 @@ pub(super) fn scan_func_raw_allocs(
                                 *slot = slot.merge(field_h);
                             }
                         }
-                        _ => {}
+                        RCallee::Indirect { .. }
+                        | RCallee::Virtual { .. }
+                        | RCallee::Runtime { .. }
+                        | RCallee::Nop => {}
                     }
                 }
-                _ => {}
+                OpKind::Copy(_)
+                | OpKind::Move(_)
+                | OpKind::Aggregate { .. }
+                | OpKind::Repeat { .. }
+                | OpKind::Field { .. }
+                | OpKind::SetField { .. }
+                | OpKind::Discriminant(_)
+                | OpKind::SetDiscriminant { .. }
+                | OpKind::CellAlloc(_)
+                | OpKind::CellLoad(_)
+                | OpKind::CellStore { .. }
+                | OpKind::BorrowView { .. }
+                | OpKind::RawView { .. }
+                | OpKind::SliceView { .. }
+                | OpKind::Deref(_)
+                | OpKind::StoreThrough { .. }
+                | OpKind::Binary { .. }
+                | OpKind::Unary { .. }
+                | OpKind::Drop { .. }
+                | OpKind::Assert { .. }
+                | OpKind::SpillRead(_)
+                | OpKind::SpillWrite { .. }
+                | OpKind::NativeMap(_)
+                | OpKind::VtableEq { .. } => {}
             }
         }
     }
@@ -388,12 +439,6 @@ pub(super) fn scan_func_raw_allocs(
             if_struct_fields: fields.into_iter().map(|((d, f), h)| (d, f, h)).collect(),
         })
         .collect();
-
-    RawAllocLocalScan {
-        summary,
-        hard_escape,
-        has_candidate,
-    }
 }
 
 /// Whole-program & ThinLTO shared verification for `js_catch_unwind(trampoline, scaled_arg)`.
@@ -602,40 +647,56 @@ fn type_may_carry_raw_alloc(
             continue;
         };
         match &desc.kind {
-            TypeKind::Adt {
-                kind: AdtKind::Enum { variants, .. },
-                ..
-            } if is_alloc_wrapper_ty(table, interns, peeled, std_crate_ids) => {
-                for v in variants {
-                    for f in &v.fields {
+            TypeKind::Adt { def, kind, .. } => match kind {
+                AdtKind::Enum { variants, .. }
+                    if is_alloc_wrapper_ty(table, interns, peeled, std_crate_ids) =>
+                {
+                    for v in variants {
+                        for f in &v.fields {
+                            if !table.is_zst(f.ty) {
+                                work.push((f.ty, depth + 1));
+                            }
+                        }
+                    }
+                }
+                AdtKind::Struct { fields, .. }
+                    if is_alloc_wrapper_ty(table, interns, peeled, std_crate_ids) =>
+                {
+                    for f in fields {
                         if !table.is_zst(f.ty) {
                             work.push((f.ty, depth + 1));
                         }
                     }
                 }
-            }
-            TypeKind::Adt {
-                kind: AdtKind::Struct { fields, .. },
-                ..
-            } if is_alloc_wrapper_ty(table, interns, peeled, std_crate_ids) => {
-                for f in fields {
-                    if !table.is_zst(f.ty) {
-                        work.push((f.ty, depth + 1));
+                AdtKind::Struct { fields, .. } => {
+                    for (idx, f) in fields.iter().enumerate() {
+                        if field_ty_is_byte_ptr_carrier(table, interns, f.ty, std_crate_ids, 0) {
+                            struct_fields.insert((*def, idx as u32));
+                        }
                     }
                 }
-            }
-            TypeKind::Adt {
-                def,
-                kind: AdtKind::Struct { fields, .. },
-                ..
-            } => {
-                for (idx, f) in fields.iter().enumerate() {
-                    if field_ty_is_byte_ptr_carrier(table, interns, f.ty, std_crate_ids, 0) {
-                        struct_fields.insert((*def, idx as u32));
-                    }
-                }
-            }
-            _ => {}
+                AdtKind::Enum { .. } | AdtKind::Union { .. } | AdtKind::Opaque => {}
+            },
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Str
+            | TypeKind::Never
+            | TypeKind::Tuple(_)
+            | TypeKind::Array { .. }
+            | TypeKind::Slice(_)
+            | TypeKind::Reference { .. }
+            | TypeKind::RawPointer { .. }
+            | TypeKind::Pattern(_)
+            | TypeKind::Opaque
+            | TypeKind::FnDef { .. }
+            | TypeKind::FnPtr { .. }
+            | TypeKind::Dynamic { .. }
+            | TypeKind::Closure { .. }
+            | TypeKind::Coroutine(_)
+            | TypeKind::CoroutineClosure { .. }
+            | TypeKind::Foreign(_) => {}
         }
     }
 
@@ -663,22 +724,39 @@ fn field_ty_is_byte_ptr_carrier(
         return false;
     };
     match &desc.kind {
-        TypeKind::Adt {
-            kind: AdtKind::Struct { fields, .. },
-            ..
-        } => fields
-            .iter()
-            .filter(|f| !table.is_zst(f.ty))
-            .any(|f| field_ty_is_byte_ptr_carrier(table, interns, f.ty, std_crate_ids, depth + 1)),
-        TypeKind::Adt {
-            kind: AdtKind::Enum { variants, .. },
-            ..
-        } => variants.iter().any(|v| {
-            v.fields.iter().filter(|f| !table.is_zst(f.ty)).any(|f| {
-                field_ty_is_byte_ptr_carrier(table, interns, f.ty, std_crate_ids, depth + 1)
-            })
-        }),
-        _ => false,
+        TypeKind::Adt { kind, .. } => match kind {
+            AdtKind::Struct { fields, .. } => {
+                fields.iter().filter(|f| !table.is_zst(f.ty)).any(|f| {
+                    field_ty_is_byte_ptr_carrier(table, interns, f.ty, std_crate_ids, depth + 1)
+                })
+            }
+            AdtKind::Enum { variants, .. } => variants.iter().any(|v| {
+                v.fields.iter().filter(|f| !table.is_zst(f.ty)).any(|f| {
+                    field_ty_is_byte_ptr_carrier(table, interns, f.ty, std_crate_ids, depth + 1)
+                })
+            }),
+            AdtKind::Union { .. } | AdtKind::Opaque => false,
+        },
+        TypeKind::Bool
+        | TypeKind::Char
+        | TypeKind::Integer { .. }
+        | TypeKind::Float(_)
+        | TypeKind::Str
+        | TypeKind::Never
+        | TypeKind::Tuple(_)
+        | TypeKind::Array { .. }
+        | TypeKind::Slice(_)
+        | TypeKind::Reference { .. }
+        | TypeKind::RawPointer { .. }
+        | TypeKind::Pattern(_)
+        | TypeKind::Opaque
+        | TypeKind::FnDef { .. }
+        | TypeKind::FnPtr { .. }
+        | TypeKind::Dynamic { .. }
+        | TypeKind::Closure { .. }
+        | TypeKind::Coroutine(_)
+        | TypeKind::CoroutineClosure { .. }
+        | TypeKind::Foreign(_) => false,
     }
 }
 
@@ -911,7 +989,9 @@ fn classify_alloc_flow(
                         {
                             safe_uses.insert((op_key, v));
                         }
-                        _ if cx.is_ptr_to_usize_zero_check(op, v) => {
+                        OpKind::Cast { .. } | OpKind::Intrinsic { .. }
+                            if cx.is_ptr_to_usize_zero_check(op, v) =>
+                        {
                             safe_uses.insert((op_key, v));
                         }
                         OpKind::Field { base, field, .. } if *base == v => {
@@ -981,7 +1061,7 @@ fn classify_alloc_flow(
                                             }
                                         }
                                     }
-                                    _ => {}
+                                    DerivedKind::BytePtr => {}
                                 }
                             } else {
                                 safe_uses.insert((op_key, v));
@@ -1191,7 +1271,27 @@ fn classify_alloc_flow(
                                 safe_uses.insert((op_key, v));
                             }
                         }
-                        _ => {}
+                        OpKind::Const(_)
+                        | OpKind::Repeat { .. }
+                        | OpKind::Field { .. }
+                        | OpKind::SetField { .. }
+                        | OpKind::SetDiscriminant { .. }
+                        | OpKind::CellAlloc(_)
+                        | OpKind::CellLoad(_)
+                        | OpKind::CellStore { .. }
+                        | OpKind::BorrowView { .. }
+                        | OpKind::RawView { .. }
+                        | OpKind::SliceView { .. }
+                        | OpKind::Deref(_)
+                        | OpKind::StoreThrough { .. }
+                        | OpKind::Binary { .. }
+                        | OpKind::Unary { .. }
+                        | OpKind::Host { .. }
+                        | OpKind::Assert { .. }
+                        | OpKind::SpillRead(_)
+                        | OpKind::SpillWrite { .. }
+                        | OpKind::NativeMap(_)
+                        | OpKind::VtableEq { .. } => {}
                     }
                 }
             }
@@ -1374,7 +1474,55 @@ fn op_escapes_fresh(
             ..
         } => sets.may_cells.contains(cell),
         OpKind::CellLoad(cell) => sets.may_cells.contains(cell) && cx.cell_has_view[*cell],
-        _ => false,
+        OpKind::Drop {
+            root: Root::Cell(cell),
+            glue:
+                mires_object::jir::semantic::DropGlue::Direct(_)
+                | mires_object::jir::semantic::DropGlue::Dynamic,
+            ..
+        } => sets.may_cells.contains(cell),
+        OpKind::Const(_)
+        | OpKind::Copy(_)
+        | OpKind::Move(_)
+        | OpKind::Aggregate { .. }
+        | OpKind::Repeat { .. }
+        | OpKind::Field { .. }
+        | OpKind::SetField { .. }
+        | OpKind::Discriminant(_)
+        | OpKind::SetDiscriminant { .. }
+        | OpKind::CellAlloc(_)
+        | OpKind::CellStore { .. }
+        | OpKind::BorrowView {
+            root: Root::Value(_),
+            ..
+        }
+        | OpKind::RawView {
+            root: Root::Value(_),
+            ..
+        }
+        | OpKind::SliceView { .. }
+        | OpKind::Deref(_)
+        | OpKind::StoreThrough { .. }
+        | OpKind::Binary { .. }
+        | OpKind::Unary { .. }
+        | OpKind::Cast { .. }
+        | OpKind::Call { .. }
+        | OpKind::Intrinsic { .. }
+        | OpKind::Host { .. }
+        | OpKind::Drop {
+            root: Root::Value(_),
+            ..
+        }
+        | OpKind::Drop {
+            root: Root::Cell(_),
+            glue: mires_object::jir::semantic::DropGlue::None,
+            ..
+        }
+        | OpKind::Assert { .. }
+        | OpKind::SpillRead(_)
+        | OpKind::SpillWrite { .. }
+        | OpKind::NativeMap(_)
+        | OpKind::VtableEq { .. } => false,
     }
 }
 
@@ -1596,9 +1744,37 @@ fn is_guaranteed_byte_init_barrier(
                 }
                 false
             }
-            _ => false,
+            RCallee::Foreign { .. }
+            | RCallee::Indirect { .. }
+            | RCallee::Virtual { .. }
+            | RCallee::Nop => false,
         },
-        _ => false,
+        OpKind::Const(_)
+        | OpKind::Copy(_)
+        | OpKind::Move(_)
+        | OpKind::Aggregate { .. }
+        | OpKind::Repeat { .. }
+        | OpKind::Field { .. }
+        | OpKind::SetField { .. }
+        | OpKind::Discriminant(_)
+        | OpKind::SetDiscriminant { .. }
+        | OpKind::CellAlloc(_)
+        | OpKind::CellLoad(_)
+        | OpKind::CellStore { .. }
+        | OpKind::BorrowView { .. }
+        | OpKind::RawView { .. }
+        | OpKind::SliceView { .. }
+        | OpKind::Deref(_)
+        | OpKind::Binary { .. }
+        | OpKind::Unary { .. }
+        | OpKind::Cast { .. }
+        | OpKind::Host { .. }
+        | OpKind::Drop { .. }
+        | OpKind::Assert { .. }
+        | OpKind::SpillRead(_)
+        | OpKind::SpillWrite { .. }
+        | OpKind::NativeMap(_)
+        | OpKind::VtableEq { .. } => false,
     }
 }
 
@@ -1706,26 +1882,50 @@ fn is_provably_nonzero_count(cx: &ByteViewFuncCx<'_>, val: ValueId) -> bool {
                     }
                 }
             }
-            _ => {}
+            OpKind::Const(_)
+            | OpKind::Aggregate { .. }
+            | OpKind::Repeat { .. }
+            | OpKind::Field { .. }
+            | OpKind::SetField { .. }
+            | OpKind::Discriminant(_)
+            | OpKind::SetDiscriminant { .. }
+            | OpKind::CellAlloc(_)
+            | OpKind::CellLoad(_)
+            | OpKind::CellStore { .. }
+            | OpKind::BorrowView { .. }
+            | OpKind::RawView { .. }
+            | OpKind::SliceView { .. }
+            | OpKind::Deref(_)
+            | OpKind::StoreThrough { .. }
+            | OpKind::Binary { .. }
+            | OpKind::Unary { .. }
+            | OpKind::Cast { .. }
+            | OpKind::Call { .. }
+            | OpKind::Host { .. }
+            | OpKind::Drop { .. }
+            | OpKind::Assert { .. }
+            | OpKind::SpillRead(_)
+            | OpKind::SpillWrite { .. }
+            | OpKind::NativeMap(_)
+            | OpKind::VtableEq { .. } => {}
         }
     }
     false
 }
 
 fn unsigned_int_max(table: &TypeTable, ty: TypeId) -> Option<u128> {
-    match value::kind(table, table.peeled(ty)) {
-        Some(TypeKind::Integer {
-            signed: false,
-            width,
-        }) => {
-            let bits = width.bits();
-            if bits == 128 {
-                Some(u128::MAX)
-            } else {
-                Some((1u128 << bits) - 1)
-            }
-        }
-        _ => None,
+    let Some(TypeKind::Integer {
+        signed: false,
+        width,
+    }) = value::kind(table, table.peeled(ty))
+    else {
+        return None;
+    };
+    let bits = width.bits();
+    if bits == 128 {
+        Some(u128::MAX)
+    } else {
+        Some((1u128 << bits) - 1)
     }
 }
 
@@ -1797,7 +1997,33 @@ fn is_provably_bounded_at_most(
             r,
             ..
         } => cx.u_consts[*r].is_some_and(|m| m >= 1 && (m - 1) <= bound),
-        _ => false,
+        OpKind::Const(_)
+        | OpKind::Aggregate { .. }
+        | OpKind::Repeat { .. }
+        | OpKind::Field { .. }
+        | OpKind::SetField { .. }
+        | OpKind::Discriminant(_)
+        | OpKind::SetDiscriminant { .. }
+        | OpKind::CellAlloc(_)
+        | OpKind::CellLoad(_)
+        | OpKind::CellStore { .. }
+        | OpKind::BorrowView { .. }
+        | OpKind::RawView { .. }
+        | OpKind::SliceView { .. }
+        | OpKind::Deref(_)
+        | OpKind::StoreThrough { .. }
+        | OpKind::Binary { .. }
+        | OpKind::Unary { .. }
+        | OpKind::Cast { .. }
+        | OpKind::Call { .. }
+        | OpKind::Intrinsic { .. }
+        | OpKind::Host { .. }
+        | OpKind::Drop { .. }
+        | OpKind::Assert { .. }
+        | OpKind::SpillRead(_)
+        | OpKind::SpillWrite { .. }
+        | OpKind::NativeMap(_)
+        | OpKind::VtableEq { .. } => false,
     }
 }
 
@@ -1977,6 +2203,6 @@ fn classify_raw_alloc_helper_call(
             }
             HelperStep::Escape
         }
-        _ => HelperStep::Escape,
+        RCallee::Indirect { .. } | RCallee::Virtual { .. } => HelperStep::Escape,
     }
 }

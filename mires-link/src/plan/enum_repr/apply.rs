@@ -395,7 +395,26 @@ fn rewrite_const_tree(
                     changed |= rewrite_const_tree(sub, u_ty, types, erasures, depth + 1);
                 }
             }
-            _ => {}
+            TypeKind::Adt {
+                kind: AdtKind::Opaque,
+                ..
+            }
+            | TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Str
+            | TypeKind::Never
+            | TypeKind::Slice(_)
+            | TypeKind::Reference { .. }
+            | TypeKind::RawPointer { .. }
+            | TypeKind::Pattern(_)
+            | TypeKind::Opaque
+            | TypeKind::FnDef { .. }
+            | TypeKind::FnPtr { .. }
+            | TypeKind::Dynamic { .. }
+            | TypeKind::Coroutine(_)
+            | TypeKind::Foreign(_) => {}
         },
         ConstTree::ConstSlot { elements, .. } => {
             if let TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } =
@@ -435,7 +454,23 @@ fn rewrite_const_tree(
                         _ => Some(pointee),
                     }
                 }
-                _ => None,
+                TypeKind::Bool
+                | TypeKind::Char
+                | TypeKind::Integer { .. }
+                | TypeKind::Float(_)
+                | TypeKind::Str
+                | TypeKind::Never
+                | TypeKind::Tuple(_)
+                | TypeKind::Adt { .. }
+                | TypeKind::Pattern(_)
+                | TypeKind::Opaque
+                | TypeKind::FnDef { .. }
+                | TypeKind::FnPtr { .. }
+                | TypeKind::Dynamic { .. }
+                | TypeKind::Closure { .. }
+                | TypeKind::Coroutine(_)
+                | TypeKind::CoroutineClosure { .. }
+                | TypeKind::Foreign(_) => None,
             };
             if let Some(e) = elem_ty {
                 for sub in elems.iter_mut() {

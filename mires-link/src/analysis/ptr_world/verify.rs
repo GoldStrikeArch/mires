@@ -362,24 +362,34 @@ impl<'a, I: PtrItemLookup> PtrWorldVerifier<'a, I> {
             OpKind::StoreThrough { ptr, v } => {
                 self.verify_pointee_access(*ptr, *v, "store", "store of")
             }
-            OpKind::Binary {
-                op: BinaryOp::Offset,
-                l,
-                ..
-            } => {
-                if let Some(res) = op.result {
-                    self.check_edge(
-                        self.fn_world.summary_of(*l),
-                        self.fn_world.summary_of(res),
-                        "BinaryOp::Offset",
-                    )?;
+            OpKind::Binary { op: bop, l, .. } => {
+                if *bop == BinaryOp::Offset {
+                    if let Some(res) = op.result {
+                        self.check_edge(
+                            self.fn_world.summary_of(*l),
+                            self.fn_world.summary_of(res),
+                            "BinaryOp::Offset",
+                        )?;
+                    }
                 }
                 Ok(())
             }
             OpKind::Cast { kind, v, from, to } => self.verify_cast(kind, *v, *from, *to, op.result),
             OpKind::Call { .. } => self.verify_call(bid, op_idx, op),
             OpKind::Intrinsic { name, args, .. } => self.verify_intrinsic(*name, args, op.result),
-            _ => Ok(()),
+            OpKind::Repeat { .. }
+            | OpKind::Discriminant(_)
+            | OpKind::SetDiscriminant { .. }
+            | OpKind::CellAlloc(_)
+            | OpKind::CellStore { .. }
+            | OpKind::Unary { .. }
+            | OpKind::Host { .. }
+            | OpKind::Drop { .. }
+            | OpKind::Assert { .. }
+            | OpKind::SpillRead(_)
+            | OpKind::SpillWrite { .. }
+            | OpKind::NativeMap(_)
+            | OpKind::VtableEq { .. } => Ok(()),
         }
     }
 
@@ -598,25 +608,30 @@ impl<'a, I: PtrItemLookup> PtrWorldVerifier<'a, I> {
             | CastKind::PointerCoercion
             | CastKind::Subtype
             | CastKind::DynUpcast { .. }
-            | CastKind::Transmute
-                if is_direct_ptr_or_ref(table, from) && is_direct_ptr_or_ref(table, to) =>
-            {
-                self.check_edge(self.fn_world.summary_of(v), rs, "ptr Cast")?;
-                if rs.scalar_only_raw_alloc {
-                    if let (Some(fpt), Some(tpt)) =
-                        (value::pointee_of(table, from), value::pointee_of(table, to))
-                    {
-                        if !ty_is_numeric_raw_u8_pointee(table, fpt)
-                            || !ty_is_numeric_raw_u8_pointee(table, tpt)
+            | CastKind::Transmute => {
+                if is_direct_ptr_or_ref(table, from) && is_direct_ptr_or_ref(table, to) {
+                    self.check_edge(self.fn_world.summary_of(v), rs, "ptr Cast")?;
+                    if rs.scalar_only_raw_alloc {
+                        if let (Some(fpt), Some(tpt)) =
+                            (value::pointee_of(table, from), value::pointee_of(table, to))
                         {
-                            return Err(self.err(format!(
-                                "scalar_only_raw_alloc ptr cast between non-numeric pointees {fpt:?} -> {tpt:?}"
-                            )));
+                            if !ty_is_numeric_raw_u8_pointee(table, fpt)
+                                || !ty_is_numeric_raw_u8_pointee(table, tpt)
+                            {
+                                return Err(self.err(format!(
+                                    "scalar_only_raw_alloc ptr cast between non-numeric pointees {fpt:?} -> {tpt:?}"
+                                )));
+                            }
                         }
                     }
                 }
             }
-            _ => {}
+            CastKind::PointerExposeProvenance
+            | CastKind::IntToInt
+            | CastKind::FloatToInt
+            | CastKind::FloatToFloat
+            | CastKind::IntToFloat
+            | CastKind::FnPtrToPtr => {}
         }
         Ok(())
     }

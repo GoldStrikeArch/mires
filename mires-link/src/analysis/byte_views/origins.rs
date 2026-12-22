@@ -55,10 +55,38 @@ pub(super) fn collect_zero_consts(
                 OpKind::Const(ConstTree::Scalar { bits: 0, .. }) => {
                     zeros[res] = true;
                 }
-                OpKind::Copy(v) | OpKind::Move(v) if zeros[*v] => {
-                    zeros[res] = true;
+                OpKind::Copy(v) | OpKind::Move(v) => {
+                    if zeros[*v] {
+                        zeros[res] = true;
+                    }
                 }
-                _ => {}
+                OpKind::Const(_)
+                | OpKind::Aggregate { .. }
+                | OpKind::Repeat { .. }
+                | OpKind::Field { .. }
+                | OpKind::SetField { .. }
+                | OpKind::Discriminant(_)
+                | OpKind::SetDiscriminant { .. }
+                | OpKind::CellAlloc(_)
+                | OpKind::CellLoad(_)
+                | OpKind::CellStore { .. }
+                | OpKind::BorrowView { .. }
+                | OpKind::RawView { .. }
+                | OpKind::SliceView { .. }
+                | OpKind::Deref(_)
+                | OpKind::StoreThrough { .. }
+                | OpKind::Binary { .. }
+                | OpKind::Unary { .. }
+                | OpKind::Cast { .. }
+                | OpKind::Call { .. }
+                | OpKind::Intrinsic { .. }
+                | OpKind::Host { .. }
+                | OpKind::Drop { .. }
+                | OpKind::Assert { .. }
+                | OpKind::SpillRead(_)
+                | OpKind::SpillWrite { .. }
+                | OpKind::NativeMap(_)
+                | OpKind::VtableEq { .. } => {}
             }
         }
     }
@@ -79,13 +107,13 @@ pub(super) fn collect_unsigned_consts(
             let Some(res) = op.result else { continue };
             let res_ty = func.values[res].ty;
             match &op.kind {
-                OpKind::Const(ConstTree::Scalar { bits, .. })
+                OpKind::Const(ConstTree::Scalar { bits, .. }) => {
                     if matches!(
                         value::kind(ty_table, ty_table.peeled(res_ty)),
                         Some(TypeKind::Integer { signed: false, .. })
-                    ) =>
-                {
-                    map[res] = Some(*bits);
+                    ) {
+                        map[res] = Some(*bits);
+                    }
                 }
                 OpKind::Copy(v) | OpKind::Move(v) => {
                     if let Some(c) = map[*v] {
@@ -118,7 +146,33 @@ pub(super) fn collect_unsigned_consts(
                         }
                     }
                 }
-                _ => {}
+                OpKind::Const(_)
+                | OpKind::Aggregate { .. }
+                | OpKind::Repeat { .. }
+                | OpKind::Field { .. }
+                | OpKind::SetField { .. }
+                | OpKind::Discriminant(_)
+                | OpKind::SetDiscriminant { .. }
+                | OpKind::CellAlloc(_)
+                | OpKind::CellLoad(_)
+                | OpKind::CellStore { .. }
+                | OpKind::BorrowView { .. }
+                | OpKind::RawView { .. }
+                | OpKind::SliceView { .. }
+                | OpKind::Deref(_)
+                | OpKind::StoreThrough { .. }
+                | OpKind::Binary { .. }
+                | OpKind::Unary { .. }
+                | OpKind::Cast { .. }
+                | OpKind::Call { .. }
+                | OpKind::Intrinsic { .. }
+                | OpKind::Host { .. }
+                | OpKind::Drop { .. }
+                | OpKind::Assert { .. }
+                | OpKind::SpillRead(_)
+                | OpKind::SpillWrite { .. }
+                | OpKind::NativeMap(_)
+                | OpKind::VtableEq { .. } => {}
             }
         }
     }
@@ -159,26 +213,49 @@ pub(super) fn collect_value_uses<'a>(
                     ..
                 } => {
                     cell_has_view[*cell] = true;
-                }
-                _ => {}
-            }
-            if let Some(res) = op.result {
-                match &op.kind {
-                    OpKind::CellLoad(cell) => {
+                    if let Some(res) = op.result {
                         cell_reads[*cell].push(res);
                     }
-                    OpKind::BorrowView {
-                        root: Root::Cell(cell),
-                        ..
-                    }
-                    | OpKind::RawView {
-                        root: Root::Cell(cell),
-                        ..
-                    } => {
+                }
+                OpKind::CellLoad(cell) => {
+                    if let Some(res) = op.result {
                         cell_reads[*cell].push(res);
                     }
-                    _ => {}
                 }
+                OpKind::Const(_)
+                | OpKind::Copy(_)
+                | OpKind::Move(_)
+                | OpKind::Aggregate { .. }
+                | OpKind::Repeat { .. }
+                | OpKind::Field { .. }
+                | OpKind::SetField { .. }
+                | OpKind::Discriminant(_)
+                | OpKind::SetDiscriminant { .. }
+                | OpKind::CellAlloc(_)
+                | OpKind::CellStore { .. }
+                | OpKind::BorrowView {
+                    root: Root::Value(_),
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Value(_),
+                    ..
+                }
+                | OpKind::SliceView { .. }
+                | OpKind::Deref(_)
+                | OpKind::StoreThrough { .. }
+                | OpKind::Binary { .. }
+                | OpKind::Unary { .. }
+                | OpKind::Cast { .. }
+                | OpKind::Call { .. }
+                | OpKind::Intrinsic { .. }
+                | OpKind::Host { .. }
+                | OpKind::Drop { .. }
+                | OpKind::Assert { .. }
+                | OpKind::SpillRead(_)
+                | OpKind::SpillWrite { .. }
+                | OpKind::NativeMap(_)
+                | OpKind::VtableEq { .. } => {}
             }
         }
         match &block.term {
@@ -418,10 +495,12 @@ fn collect_origin_graph(
                         }
                     }
                 }
-                OpKind::Cast { v, from, to, .. } if same_byte_ptr_sign(table, *from, *to) => {
-                    if let Some(res) = op.result {
-                        if !scale_map.contains_key(&res) {
-                            derived_ops.push((res, DerivedOp::CopyOf(*v)));
+                OpKind::Cast { v, from, to, .. } => {
+                    if same_byte_ptr_sign(table, *from, *to) {
+                        if let Some(res) = op.result {
+                            if !scale_map.contains_key(&res) {
+                                derived_ops.push((res, DerivedOp::CopyOf(*v)));
+                            }
                         }
                     }
                 }
@@ -432,7 +511,32 @@ fn collect_origin_graph(
                         }
                     }
                 }
-                _ => {}
+                OpKind::Const(_)
+                | OpKind::Aggregate { .. }
+                | OpKind::Repeat { .. }
+                | OpKind::Field { .. }
+                | OpKind::SetField { .. }
+                | OpKind::Discriminant(_)
+                | OpKind::SetDiscriminant { .. }
+                | OpKind::BorrowView { .. }
+                | OpKind::RawView {
+                    root: Root::Value(_),
+                    ..
+                }
+                | OpKind::SliceView { .. }
+                | OpKind::Deref(_)
+                | OpKind::StoreThrough { .. }
+                | OpKind::Binary { .. }
+                | OpKind::Unary { .. }
+                | OpKind::Call { .. }
+                | OpKind::Intrinsic { .. }
+                | OpKind::Host { .. }
+                | OpKind::Drop { .. }
+                | OpKind::Assert { .. }
+                | OpKind::SpillRead(_)
+                | OpKind::SpillWrite { .. }
+                | OpKind::NativeMap(_)
+                | OpKind::VtableEq { .. } => {}
             }
         }
         for (target, args) in block.term.edges() {

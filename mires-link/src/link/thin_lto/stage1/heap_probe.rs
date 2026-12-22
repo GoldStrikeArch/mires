@@ -961,14 +961,16 @@ pub(super) fn run_stage1_tier_a_isolation(
 
     let empty_native_bodies = BTreeMap::new();
     let result = crate::analysis::heap::run_exact_tier_a_isolation(
-        table,
-        prebuilt_funcs,
-        &empty_native_bodies,
-        opts,
-        byte_views,
-        str_prov.is_fat(),
-        str_prov.string_observed(),
-        Some(pod_flat),
+        crate::analysis::heap::HeapAnalysisInput {
+            table,
+            funcs: prebuilt_funcs,
+            native_bodies: &empty_native_bodies,
+            opts,
+            byte_views,
+            fat_str: str_prov.is_fat(),
+            string_provenance_observed: str_prov.string_observed(),
+            pod_flat: Some(pod_flat),
+        },
     );
 
     for (hook, prev) in saved_hook_refs {

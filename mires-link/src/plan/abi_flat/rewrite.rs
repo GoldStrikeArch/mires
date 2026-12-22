@@ -399,15 +399,17 @@ fn emit_mut_enum_entry_rebuilds(
         let origin = func.values[entry.orig_param].origin;
         let (join, agg_init) = emit_mut_enum_rebuild_switch(
             func,
-            types,
-            interns,
-            emit_dynamic_witness,
-            idx as u32,
-            &entry.shape,
-            cur_block,
-            entry.tag_param,
-            &entry.payload_params,
-            origin,
+            MutEnumRebuildSite {
+                types,
+                interns,
+                emit_dynamic_witness,
+                site_id: idx as u32,
+                shape: &entry.shape,
+                switch_block: cur_block,
+                tag_val: entry.tag_param,
+                payload_vals: &entry.payload_params,
+                origin,
+            },
         );
         func.blocks[join].plain_ops.push(Op {
             result: Some(entry.orig_param),
@@ -831,24 +833,35 @@ impl MutEnumEmit<'_> {
     }
 }
 
-/// Emits a switch rebuilding an enum aggregate from `(tag_val, payload_vals)` into a fresh `join`
-/// block, returning `(join_block, rebuilt_enum_value)`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "threads optional type/interns tables and dynamic witness metadata for MutEnum rebuild switches"
-)]
-fn emit_mut_enum_rebuild_switch(
-    func: &mut Func,
-    types: Option<&TypeTable>,
-    interns: Option<&Interns>,
+struct MutEnumRebuildSite<'a> {
+    types: Option<&'a TypeTable>,
+    interns: Option<&'a Interns>,
     emit_dynamic_witness: bool,
     site_id: u32,
-    shape: &MutEnumShape,
+    shape: &'a MutEnumShape,
     switch_block: RBlockId,
     tag_val: ValueId,
-    payload_vals: &[ValueId],
+    payload_vals: &'a [ValueId],
     origin: OriginId,
+}
+
+/// Emits a switch rebuilding an enum aggregate from `(tag_val, payload_vals)` into a fresh `join`
+/// block, returning `(join_block, rebuilt_enum_value)`.
+fn emit_mut_enum_rebuild_switch(
+    func: &mut Func,
+    site: MutEnumRebuildSite<'_>,
 ) -> (RBlockId, ValueId) {
+    let MutEnumRebuildSite {
+        types,
+        interns,
+        emit_dynamic_witness,
+        site_id,
+        shape,
+        switch_block,
+        tag_val,
+        payload_vals,
+        origin,
+    } = site;
     let k = shape.variants.len();
     let join = push_block(func);
     let mut arms = Vec::with_capacity(k);
@@ -1044,15 +1057,17 @@ pub(crate) fn rewrite_calls_with_dynamic_witness(
             let origin = op.origin;
             let orig_args = args.clone();
             let (flat_args, pointers) = rewrite_call_args(
-                func,
-                &mut cur_block,
+                CallRewriteCx {
+                    func,
+                    cur_block: &mut cur_block,
+                    table,
+                    interns,
+                    emit_dynamic_witness,
+                    shadow_site_id: &mut shadow_site_id,
+                    origin,
+                },
                 &sig,
                 &orig_args,
-                table,
-                interns,
-                emit_dynamic_witness,
-                &mut shadow_site_id,
-                origin,
             );
 
             let outs = sig.out_fields();
@@ -1078,7 +1093,7 @@ pub(crate) fn rewrite_calls_with_dynamic_witness(
             }
 
             if !outs.is_empty() {
-                let mut copy_back = CopyBackCx {
+                let mut copy_back = CallRewriteCx {
                     func,
                     cur_block: &mut cur_block,
                     table,
@@ -1087,7 +1102,7 @@ pub(crate) fn rewrite_calls_with_dynamic_witness(
                     shadow_site_id: &mut shadow_site_id,
                     origin,
                 };
-                copy_back.emit(&sig, &outs, primary, &pointers);
+                copy_back.emit_copy_back(&sig, &outs, primary, &pointers);
             }
         }
         match orig_term {
@@ -1108,15 +1123,17 @@ pub(crate) fn rewrite_calls_with_dynamic_witness(
                     let origin = op.origin;
                     let orig_args = args.clone();
                     let (flat_args, pointers) = rewrite_call_args(
-                        func,
-                        &mut cur_block,
+                        CallRewriteCx {
+                            func,
+                            cur_block: &mut cur_block,
+                            table,
+                            interns,
+                            emit_dynamic_witness,
+                            shadow_site_id: &mut shadow_site_id,
+                            origin,
+                        },
                         &sig,
                         &orig_args,
-                        table,
-                        interns,
-                        emit_dynamic_witness,
-                        &mut shadow_site_id,
-                        origin,
                     );
 
                     let outs = sig.out_fields();
@@ -1172,7 +1189,7 @@ pub(crate) fn rewrite_calls_with_dynamic_witness(
             emit_aggregate_result_rebuild(func, cur_block, result, aggregate, first, post.origin);
         }
         if !post.outs.is_empty() {
-            let mut copy_back = CopyBackCx {
+            let mut copy_back = CallRewriteCx {
                 func,
                 cur_block: &mut cur_block,
                 table,
@@ -1181,7 +1198,7 @@ pub(crate) fn rewrite_calls_with_dynamic_witness(
                 shadow_site_id: &mut shadow_site_id,
                 origin: post.origin,
             };
-            copy_back.emit(&post.sig, &post.outs, post.primary, &post.pointers);
+            copy_back.emit_copy_back(&post.sig, &post.outs, post.primary, &post.pointers);
         }
         func.blocks[cur_block].plain_ops.extend(orig_normal_ops);
         func.blocks[cur_block].term = orig_normal_term;
@@ -1263,21 +1280,20 @@ fn rewrite_by_value_ref_uses(func: &mut Func, rewrites: &[(ValueId, TypeId)]) {
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "rewrites flat call arguments and threads optional dynamic witness metadata for MutEnum extracts"
-)]
 fn rewrite_call_args(
-    func: &mut Func,
-    cur_block: &mut RBlockId,
+    cx: CallRewriteCx<'_>,
     sig: &FlatSig,
     args: &[ValueId],
-    table: Option<&TypeTable>,
-    interns: Option<&Interns>,
-    emit_dynamic_witness: bool,
-    shadow_site_id: &mut u32,
-    origin: OriginId,
 ) -> (Vec<ValueId>, BTreeMap<usize, ValueId>) {
+    let CallRewriteCx {
+        func,
+        cur_block,
+        table,
+        interns,
+        emit_dynamic_witness,
+        shadow_site_id,
+        origin,
+    } = cx;
     let mut flat_args: Vec<ValueId> = Vec::new();
     let mut pointers: BTreeMap<usize, ValueId> = BTreeMap::new();
     for (position, arg) in args.iter().enumerate() {
@@ -1484,7 +1500,7 @@ fn emit_aggregate_result_rebuild(
     });
 }
 
-struct CopyBackCx<'a> {
+struct CallRewriteCx<'a> {
     func: &'a mut Func,
     cur_block: &'a mut RBlockId,
     table: Option<&'a TypeTable>,
@@ -1494,8 +1510,8 @@ struct CopyBackCx<'a> {
     origin: OriginId,
 }
 
-impl CopyBackCx<'_> {
-    fn emit(
+impl CallRewriteCx<'_> {
+    fn emit_copy_back(
         &mut self,
         sig: &FlatSig,
         outs: &[(usize, u32)],
@@ -1559,15 +1575,17 @@ impl CopyBackCx<'_> {
                     out_cursor += 1 + shape.payload_tys.len();
                     let (join, rebuilt) = emit_mut_enum_rebuild_switch(
                         self.func,
-                        Some(types),
-                        self.interns,
-                        self.emit_dynamic_witness,
-                        *self.shadow_site_id,
-                        &shape,
-                        *self.cur_block,
-                        out_tag,
-                        out_payloads,
-                        origin,
+                        MutEnumRebuildSite {
+                            types: Some(types),
+                            interns: self.interns,
+                            emit_dynamic_witness: self.emit_dynamic_witness,
+                            site_id: *self.shadow_site_id,
+                            shape: &shape,
+                            switch_block: *self.cur_block,
+                            tag_val: out_tag,
+                            payload_vals: out_payloads,
+                            origin,
+                        },
                     );
                     *self.shadow_site_id = self.shadow_site_id.wrapping_add(1);
                     self.func.blocks[join].plain_ops.push(Op {

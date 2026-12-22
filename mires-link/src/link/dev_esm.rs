@@ -167,21 +167,31 @@ impl<'a> DefaultExport<'a> {
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "matches FinalizedProgram::emit inputs directly"
-)]
-pub(super) fn emit_dev_esm(
-    dcx: &Sink,
-    opts: &Opts,
-    sources: &BTreeMap<String, String>,
-    table: &BTreeMap<JsName, EmittedItem>,
-    reachable: &[JsName],
-    stubs: &[EmittedItem],
-    layout: &[FinalizedStep],
-    out_path: &Path,
-    test_main: Option<&str>,
-) -> DevEsmOutput {
+/// Inputs for emitting a partitioned dev-ESM program in [`emit_dev_esm`].
+pub(super) struct DevEsmEmitInput<'a> {
+    pub(super) dcx: &'a Sink,
+    pub(super) opts: &'a Opts,
+    pub(super) sources: &'a BTreeMap<String, String>,
+    pub(super) table: &'a BTreeMap<JsName, EmittedItem>,
+    pub(super) reachable: &'a [JsName],
+    pub(super) stubs: &'a [EmittedItem],
+    pub(super) layout: &'a [FinalizedStep],
+    pub(super) out_path: &'a Path,
+    pub(super) test_main: Option<&'a str>,
+}
+
+pub(super) fn emit_dev_esm(input: DevEsmEmitInput<'_>) -> DevEsmOutput {
+    let DevEsmEmitInput {
+        dcx,
+        opts,
+        sources,
+        table,
+        reachable,
+        stubs,
+        layout,
+        out_path,
+        test_main,
+    } = input;
     let out_dir = out_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -224,17 +234,18 @@ pub(super) fn emit_dev_esm(
 
     let has_globals = !globals_indices.is_empty();
     let entry = build_entry_barrel(
-        dcx,
-        opts,
-        stem,
-        &parts_dir_name,
-        &source_items,
-        &owner_of,
-        &partition_list,
-        has_globals,
-        test_main,
-        &mut graph.globals_exports,
-        &mut graph.part_exports,
+        EntryBarrelSpec {
+            dcx,
+            opts,
+            stem,
+            parts_dir_name: &parts_dir_name,
+            source_items: &source_items,
+            owner_of: &owner_of,
+            partition_list: &partition_list,
+            has_globals,
+            test_main,
+        },
+        &mut graph,
     );
 
     finalize_module_exports(&source_items, &scans, &mut graph);
@@ -1362,23 +1373,35 @@ struct EntryBarrel {
     uses_rt: bool,
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "coordinates entry imports, class synthesis, exports, and test_main"
-)]
-fn build_entry_barrel<'a>(
-    dcx: &Sink,
-    opts: &Opts,
-    stem: &str,
-    parts_dir_name: &str,
-    source_items: &[SourceItem<'a>],
-    owner_of: &HashMap<&'a str, ModuleOwner>,
-    partition_list: &[(String, Vec<usize>)],
+struct EntryBarrelSpec<'a, 'b> {
+    dcx: &'b Sink,
+    opts: &'b Opts,
+    stem: &'b str,
+    parts_dir_name: &'b str,
+    source_items: &'b [SourceItem<'a>],
+    owner_of: &'b HashMap<&'a str, ModuleOwner>,
+    partition_list: &'b [(String, Vec<usize>)],
     has_globals: bool,
-    test_main: Option<&str>,
-    globals_exports: &mut Vec<&'a str>,
-    part_exports: &mut [Vec<&'a str>],
+    test_main: Option<&'b str>,
+}
+
+fn build_entry_barrel<'a>(
+    spec: EntryBarrelSpec<'a, '_>,
+    graph: &mut CrossModuleGraph<'a>,
 ) -> EntryBarrel {
+    let EntryBarrelSpec {
+        dcx,
+        opts,
+        stem,
+        parts_dir_name,
+        source_items,
+        owner_of,
+        partition_list,
+        has_globals,
+        test_main,
+    } = spec;
+    let globals_exports = &mut graph.globals_exports;
+    let part_exports = &mut graph.part_exports;
     let mut exported_items: Vec<&'a EmittedItem> = source_items
         .iter()
         .filter(|src| src.item.linkage.is_exported())
@@ -2159,17 +2182,17 @@ mod tests {
 
         let dcx = Sink::new();
         let opts = dev_esm_opts(RuntimeDelivery::Inline, false);
-        let out = emit_dev_esm(
-            &dcx,
-            &opts,
-            &BTreeMap::new(),
-            &table,
-            &reachable,
-            &[],
-            &layout,
-            &out_path,
-            None,
-        );
+        let out = emit_dev_esm(DevEsmEmitInput {
+            dcx: &dcx,
+            opts: &opts,
+            sources: &BTreeMap::new(),
+            table: &table,
+            reachable: &reachable,
+            stubs: &[],
+            layout: &layout,
+            out_path: &out_path,
+            test_main: None,
+        });
         assert_eq!(dcx.errors(), 0);
         assert_eq!(out.stats.total_partitions, 3);
         assert_eq!(out.stats.written_partitions, 3);
@@ -2221,17 +2244,17 @@ mod tests {
 
         let dcx = Sink::new();
         let opts = dev_esm_opts(RuntimeDelivery::Inline, false);
-        let out = emit_dev_esm(
-            &dcx,
-            &opts,
-            &BTreeMap::new(),
-            &table,
-            &reachable,
-            &[],
-            &layout,
-            &out_path,
-            None,
-        );
+        let out = emit_dev_esm(DevEsmEmitInput {
+            dcx: &dcx,
+            opts: &opts,
+            sources: &BTreeMap::new(),
+            table: &table,
+            reachable: &reachable,
+            stubs: &[],
+            layout: &layout,
+            out_path: &out_path,
+            test_main: None,
+        });
         assert_eq!(dcx.errors(), 0);
         assert_eq!(out.stats.total_partitions, 2);
 
@@ -2367,17 +2390,17 @@ mod tests {
 
         let dcx = Sink::new();
         let opts = dev_esm_opts(RuntimeDelivery::Inline, false);
-        let out = emit_dev_esm(
-            &dcx,
-            &opts,
-            &BTreeMap::new(),
-            &table,
-            &reachable,
-            &[dead_stub],
-            &layout,
-            &out_path,
-            None,
-        );
+        let out = emit_dev_esm(DevEsmEmitInput {
+            dcx: &dcx,
+            opts: &opts,
+            sources: &BTreeMap::new(),
+            table: &table,
+            reachable: &reachable,
+            stubs: &[dead_stub],
+            layout: &layout,
+            out_path: &out_path,
+            test_main: None,
+        });
         assert_eq!(dcx.errors(), 0);
         assert_eq!(out.stats.total_partitions, 2);
         assert!(dir.join("prog.parts").join("runtime.mjs").is_file());
@@ -2460,17 +2483,17 @@ mod tests {
         let (table1, reach1, layout1) =
             make_program("function part_a_fn() {\n  void __rt.box;\n  return 10;\n}\n");
         let dcx1 = Sink::new();
-        let out1 = emit_dev_esm(
-            &dcx1,
-            &opts,
-            &BTreeMap::new(),
-            &table1,
-            &reach1,
-            &[],
-            &layout1,
-            &out_path,
-            None,
-        );
+        let out1 = emit_dev_esm(DevEsmEmitInput {
+            dcx: &dcx1,
+            opts: &opts,
+            sources: &BTreeMap::new(),
+            table: &table1,
+            reachable: &reach1,
+            stubs: &[],
+            layout: &layout1,
+            out_path: &out_path,
+            test_main: None,
+        });
         assert_eq!(dcx1.errors(), 0);
         assert_eq!(out1.stats.total_partitions, 3);
         assert_eq!(out1.stats.written_partitions, 3);
@@ -2496,17 +2519,17 @@ mod tests {
         let (table2, reach2, layout2) =
             make_program("function part_a_fn() {\n  void __rt.box;\n  return 42;\n}\n");
         let dcx2 = Sink::new();
-        let out2 = emit_dev_esm(
-            &dcx2,
-            &opts,
-            &BTreeMap::new(),
-            &table2,
-            &reach2,
-            &[],
-            &layout2,
-            &out_path,
-            None,
-        );
+        let out2 = emit_dev_esm(DevEsmEmitInput {
+            dcx: &dcx2,
+            opts: &opts,
+            sources: &BTreeMap::new(),
+            table: &table2,
+            reachable: &reach2,
+            stubs: &[],
+            layout: &layout2,
+            out_path: &out_path,
+            test_main: None,
+        });
         assert_eq!(dcx2.errors(), 0);
         assert_eq!(out2.stats.total_partitions, 3);
         assert_eq!(out2.stats.written_partitions, 1);
@@ -2640,17 +2663,17 @@ mod tests {
         let (table1, reach1, layout1) =
             make_mapped("function alpha() {\n  return beta() + 1;\n}\n");
         let dcx1 = Sink::new();
-        let out1 = emit_dev_esm(
-            &dcx1,
-            &opts_sm,
-            &sources,
-            &table1,
-            &reach1,
-            &[],
-            &layout1,
-            &out_path,
-            None,
-        );
+        let out1 = emit_dev_esm(DevEsmEmitInput {
+            dcx: &dcx1,
+            opts: &opts_sm,
+            sources: &sources,
+            table: &table1,
+            reachable: &reach1,
+            stubs: &[],
+            layout: &layout1,
+            out_path: &out_path,
+            test_main: None,
+        });
         assert_eq!(dcx1.errors(), 0);
         assert_eq!(out1.stats.written_partitions, 2);
 
@@ -2698,17 +2721,17 @@ mod tests {
         let (table2, reach2, layout2) =
             make_mapped("function alpha() {\n  return beta() + 99;\n}\n");
         let dcx2 = Sink::new();
-        let out2 = emit_dev_esm(
-            &dcx2,
-            &opts_sm,
-            &sources,
-            &table2,
-            &reach2,
-            &[],
-            &layout2,
-            &out_path,
-            None,
-        );
+        let out2 = emit_dev_esm(DevEsmEmitInput {
+            dcx: &dcx2,
+            opts: &opts_sm,
+            sources: &sources,
+            table: &table2,
+            reachable: &reach2,
+            stubs: &[],
+            layout: &layout2,
+            out_path: &out_path,
+            test_main: None,
+        });
         assert_eq!(dcx2.errors(), 0);
         assert_eq!(out2.stats.written_partitions, 1);
         assert_eq!(out2.stats.unchanged_partitions, 1);
@@ -2727,17 +2750,17 @@ mod tests {
         // Turning source_map off rewrites files without sourceMappingURL and removes stale `.map`s.
         let opts_no_sm = dev_esm_opts(RuntimeDelivery::None, false);
         let dcx3 = Sink::new();
-        let out3 = emit_dev_esm(
-            &dcx3,
-            &opts_no_sm,
-            &sources,
-            &table2,
-            &reach2,
-            &[],
-            &layout2,
-            &out_path,
-            None,
-        );
+        let out3 = emit_dev_esm(DevEsmEmitInput {
+            dcx: &dcx3,
+            opts: &opts_no_sm,
+            sources: &sources,
+            table: &table2,
+            reachable: &reach2,
+            stubs: &[],
+            layout: &layout2,
+            out_path: &out_path,
+            test_main: None,
+        });
         assert_eq!(dcx3.errors(), 0);
         assert_eq!(out3.stats.written_partitions, 2);
         assert!(!map_a.exists());
@@ -2876,17 +2899,17 @@ mod tests {
 
         let dcx = Sink::new();
         let opts = dev_esm_opts(RuntimeDelivery::None, false);
-        let out = emit_dev_esm(
-            &dcx,
-            &opts,
-            &BTreeMap::new(),
-            &table,
-            &reachable,
-            &[],
-            &layout,
-            &out_path,
-            Some("my_test_main$h0000000000000005"),
-        );
+        let out = emit_dev_esm(DevEsmEmitInput {
+            dcx: &dcx,
+            opts: &opts,
+            sources: &BTreeMap::new(),
+            table: &table,
+            reachable: &reachable,
+            stubs: &[],
+            layout: &layout,
+            out_path: &out_path,
+            test_main: Some("my_test_main$h0000000000000005"),
+        });
         assert_eq!(dcx.errors(), 0);
         // Stale file must be removed cleanly.
         assert!(!stale_part.exists());
@@ -2947,17 +2970,17 @@ mod tests {
         let layout = layout_for(&ordered);
 
         let dcx = Sink::new();
-        let out = emit_dev_esm(
-            &dcx,
-            &opts,
-            &BTreeMap::new(),
-            &table,
-            &reachable,
-            &[],
-            &layout,
-            &out_path,
-            None,
-        );
+        let out = emit_dev_esm(DevEsmEmitInput {
+            dcx: &dcx,
+            opts: &opts,
+            sources: &BTreeMap::new(),
+            table: &table,
+            reachable: &reachable,
+            stubs: &[],
+            layout: &layout,
+            out_path: &out_path,
+            test_main: None,
+        });
         assert_eq!(dcx.errors(), 0);
         // Synthetic `__rt` import must not force a `globals.mjs` file.
         assert!(!dir.join("app.parts").join("globals.mjs").exists());
@@ -3023,17 +3046,17 @@ mod tests {
         let opts = dev_esm_opts(RuntimeDelivery::None, false);
 
         let dcx_a = Sink::new();
-        let out_a = emit_dev_esm(
-            &dcx_a,
-            &opts,
-            &BTreeMap::new(),
-            &table_a,
-            &reach_a,
-            &[],
-            &layout_a,
-            &bin_a,
-            None,
-        );
+        let out_a = emit_dev_esm(DevEsmEmitInput {
+            dcx: &dcx_a,
+            opts: &opts,
+            sources: &BTreeMap::new(),
+            table: &table_a,
+            reachable: &reach_a,
+            stubs: &[],
+            layout: &layout_a,
+            out_path: &bin_a,
+            test_main: None,
+        });
         assert_eq!(dcx_a.errors(), 0);
         // `arrow_helper` is non-hoisted so only `def_fn` lands in a partition.
         assert_eq!(out_a.stats.total_partitions, 1);
@@ -3053,17 +3076,17 @@ mod tests {
         let ordered_b: Vec<&EmittedItem> = reach_b.iter().map(|n| &table_b[n]).collect();
         let layout_b = layout_for(&ordered_b);
         let dcx_b = Sink::new();
-        let out_b = emit_dev_esm(
-            &dcx_b,
-            &opts,
-            &BTreeMap::new(),
-            &table_b,
-            &reach_b,
-            &[],
-            &layout_b,
-            &bin_b,
-            None,
-        );
+        let out_b = emit_dev_esm(DevEsmEmitInput {
+            dcx: &dcx_b,
+            opts: &opts,
+            sources: &BTreeMap::new(),
+            table: &table_b,
+            reachable: &reach_b,
+            stubs: &[],
+            layout: &layout_b,
+            out_path: &bin_b,
+            test_main: None,
+        });
         assert_eq!(dcx_b.errors(), 0);
         assert!(dir.join("bin_a.parts").is_dir());
         assert!(dir.join("bin_b.parts").is_dir());
@@ -3141,17 +3164,17 @@ mod tests {
         ))];
         let dcx = Sink::new();
         let opts = dev_esm_opts(RuntimeDelivery::Inline, false);
-        let _ = emit_dev_esm(
-            &dcx,
-            &opts,
-            &BTreeMap::new(),
-            &table,
-            &reachable,
-            &[],
-            &layout,
-            &out_path,
-            None,
-        );
+        let _ = emit_dev_esm(DevEsmEmitInput {
+            dcx: &dcx,
+            opts: &opts,
+            sources: &BTreeMap::new(),
+            table: &table,
+            reachable: &reachable,
+            stubs: &[],
+            layout: &layout,
+            out_path: &out_path,
+            test_main: None,
+        });
         assert!(dcx.errors() >= 1);
 
         let _ = fs::remove_dir_all(&dir);

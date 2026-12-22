@@ -1952,13 +1952,10 @@ fn phase1d_read_array_chunk_slice_array_ref_and_non_byte_sfp() {
     let win16 = ptr::window_slot(jsast::id("buf"), jsast::id("off"), 16);
     let fat_v3 = cx_pv
         .build_fat_for_value(
-            Some(ValueId(3)),
-            Some(ValueId(2)),
-            t_slice_arr16,
-            false,
-            Some(t_raw_arr16),
-            win16.clone(),
-            jsast::id("n"),
+            JsCx::fat_ptr_spec(t_slice_arr16, false, win16.clone(), jsast::id("n"))
+                .with_data_ty(Some(t_raw_arr16))
+                .with_result_val(Some(ValueId(3)))
+                .with_data_val(Some(ValueId(2))),
         )
         .expect("v3");
     assert_eq!(
@@ -1968,13 +1965,10 @@ fn phase1d_read_array_chunk_slice_array_ref_and_non_byte_sfp() {
     );
     let fat_v6 = cx_pv
         .build_fat_for_value(
-            Some(ValueId(6)),
-            Some(ValueId(5)),
-            t_slice_wrap16,
-            false,
-            Some(t_raw_wrap16),
-            jsast::id("v5"),
-            jsast::id("n"),
+            JsCx::fat_ptr_spec(t_slice_wrap16, false, jsast::id("v5"), jsast::id("n"))
+                .with_data_ty(Some(t_raw_wrap16))
+                .with_result_val(Some(ValueId(6)))
+                .with_data_val(Some(ValueId(5))),
         )
         .expect("v6");
     assert_eq!(
@@ -1984,13 +1978,10 @@ fn phase1d_read_array_chunk_slice_array_ref_and_non_byte_sfp() {
     );
     let fat_v9 = cx_pv
         .build_fat_for_value(
-            Some(ValueId(9)),
-            Some(ValueId(2)),
-            t_slice_arr16,
-            false,
-            Some(t_raw_arr16),
-            win16,
-            jsast::id("n"),
+            JsCx::fat_ptr_spec(t_slice_arr16, false, win16, jsast::id("n"))
+                .with_data_ty(Some(t_raw_arr16))
+                .with_result_val(Some(ValueId(9)))
+                .with_data_val(Some(ValueId(2))),
         )
         .expect("v9");
     assert!(
@@ -2369,13 +2360,10 @@ fn interprocedural_windowed_chunk_slice_call_and_abi_flat_fail_closed() {
             );
             let expr = cx
                 .build_fat_for_value(
-                    Some(ValueId(2)),
-                    Some(ValueId(0)),
-                    t_slice_arr16,
-                    false,
-                    Some(t_raw_arr16),
-                    win_data.clone(),
-                    jsast::id("n"),
+                    JsCx::fat_ptr_spec(t_slice_arr16, false, win_data.clone(), jsast::id("n"))
+                        .with_data_ty(Some(t_raw_arr16))
+                        .with_result_val(Some(ValueId(2)))
+                        .with_data_val(Some(ValueId(0))),
                 )
                 .expect("build_fat");
             jsast::expr_to_string(&expr)

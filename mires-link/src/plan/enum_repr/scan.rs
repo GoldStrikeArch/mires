@@ -94,9 +94,12 @@ pub(super) fn build_drop_glue_by_ty<'a>(
                 .summary()
                 .and_then(|s| s.thin())
                 .and_then(|t| t.drop_glue_ty())
-                .or_else(|| match item.jir.semantic()? {
-                    BodySemantic::DropGlue { ty, .. } => Some(ty),
-                    _ => None,
+                .or_else(|| {
+                    if let BodySemantic::DropGlue { ty, .. } = item.jir.semantic()? {
+                        Some(ty)
+                    } else {
+                        None
+                    }
                 })?;
             Some((peel_global(ty, global_types), item.name.as_str()))
         })
@@ -446,6 +449,107 @@ pub(crate) fn is_representation_opaque_runtime(callee: &Callee, interns: &Intern
     interns
         .str(*member)
         .is_some_and(mires_runtime::rt_helper::is_repr_opaque_sysroot_member)
+}
+
+/// Classification of representation-opaque `mires.host.*` intrinsics whose JS wrappers store a
+/// Rust value, closure environment, or coroutine future opaquely without inspecting its layout.
+///
+/// Exhaustive over [`HostIntrinsic`] so any newly added intrinsic fails closed (`None`, treated as
+/// a JS host boundary) until explicitly classified here.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum OpaqueHostMarker {
+    ModuleInit,
+    ImportChunk,
+    BoxNew,
+    BoxBorrow,
+    BoxVal,
+    BoxUnary,
+    CallbackScoped,
+    SingleClosure {
+        closure_idx: usize,
+        expected_args: usize,
+        check_drop: bool,
+    },
+    AsyncDriver {
+        is_promise: bool,
+    },
+}
+
+pub(super) fn classify_opaque_host_intrinsic(intrinsic: HostIntrinsic) -> Option<OpaqueHostMarker> {
+    use HostIntrinsic as H;
+    match intrinsic {
+        H::Init | H::Once => Some(OpaqueHostMarker::ModuleInit),
+        H::ImportChunk => Some(OpaqueHostMarker::ImportChunk),
+        H::BoxNew => Some(OpaqueHostMarker::BoxNew),
+        H::BoxRef | H::BoxMut => Some(OpaqueHostMarker::BoxBorrow),
+        H::BoxVal => Some(OpaqueHostMarker::BoxVal),
+        H::BoxTake | H::BoxDrop | H::BoxAlive => Some(OpaqueHostMarker::BoxUnary),
+        H::CallbackScoped | H::CallbackScopedMut | H::CallbackScopedOnce => {
+            Some(OpaqueHostMarker::CallbackScoped)
+        }
+        H::Callback0
+        | H::Callback1
+        | H::Callback2
+        | H::Callback3
+        | H::Callback4
+        | H::CallbackOnce
+        | H::CallbackDisposable
+        | H::Try => Some(OpaqueHostMarker::SingleClosure {
+            closure_idx: 0,
+            expected_args: 1,
+            check_drop: true,
+        }),
+        H::CallbackMut | H::Task => Some(OpaqueHostMarker::SingleClosure {
+            closure_idx: 0,
+            expected_args: 1,
+            check_drop: false,
+        }),
+        H::Settled => Some(OpaqueHostMarker::SingleClosure {
+            closure_idx: 1,
+            expected_args: 2,
+            check_drop: false,
+        }),
+        H::FuturePromise => Some(OpaqueHostMarker::AsyncDriver { is_promise: true }),
+        H::Spawn => Some(OpaqueHostMarker::AsyncDriver { is_promise: false }),
+        // Non-opaque host intrinsics (including `RawToJs`/`RawFromJs`, which pass raw Rust values
+        // directly as `JsValue`, and `Map(_)`, which is handled separately above) fail closed.
+        H::Undefined
+        | H::Null
+        | H::IsUndefined
+        | H::IsNull
+        | H::Truthy
+        | H::StrictEq
+        | H::Add
+        | H::IsBoolean
+        | H::IsNumber
+        | H::IsBigInt
+        | H::IsString
+        | H::IsFunction
+        | H::IsObject
+        | H::IsError
+        | H::IsInteger
+        | H::BigIntRange
+        | H::Erase
+        | H::Read
+        | H::BadRead
+        | H::Invoke
+        | H::Construct
+        | H::Throw
+        | H::Abort
+        | H::Uint8ArrayFromBytes
+        | H::Uint8ArrayLength
+        | H::Uint8ArrayIntoBytes
+        | H::ObjLit
+        | H::ArrLit
+        | H::SlotGet
+        | H::SlotSet
+        | H::PropGet
+        | H::PropSet
+        | H::VecArr
+        | H::RawToJs
+        | H::RawFromJs
+        | H::Map(_) => None,
+    }
 }
 
 /// Immutable whole-program indexes shared across parallel chunk workers during
@@ -961,7 +1065,17 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
                 }
                 self.scan_call(call, item_is_offered, local, interns, smi);
             }
-            _ => {}
+            Terminator::Drop {
+                glue: DropGlue::None | DropGlue::Dynamic,
+                ..
+            }
+            | Terminator::Goto(_)
+            | Terminator::Return
+            | Terminator::Unreachable
+            | Terminator::UnwindResume
+            | Terminator::UnwindTerminate(_)
+            | Terminator::FalseEdge { .. }
+            | Terminator::FalseUnwind { .. } => {}
         }
     }
 
@@ -1040,8 +1154,8 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
             }
         }
 
-        let is_internal_foreign = match &call.callee {
-            Callee::Foreign { symbol, .. } => interns.str(*symbol).is_some_and(|sym| {
+        let is_internal_foreign = if let Callee::Foreign { symbol, .. } = &call.callee {
+            interns.str(*symbol).is_some_and(|sym| {
                 self.ctx.table.get(sym).is_some_and(|target| {
                     target.kind == ItemKind::Alloc
                         || (target.kind == ItemKind::Fn
@@ -1049,8 +1163,9 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
                             && !target.linkage.is_exported()
                             && target.dts.is_none())
                 })
-            }),
-            _ => false,
+            })
+        } else {
+            false
         };
 
         let is_host_boundary = matches!(call.semantic, CallSemantic::Host(_))
@@ -1058,24 +1173,23 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
             || (matches!(call.callee, Callee::Runtime { .. })
                 && !is_representation_opaque_runtime(&call.callee, interns));
 
-        let is_non_offered_direct = match &call.callee {
-            Callee::Direct(target) => {
-                let target_name = self
-                    .ctx
-                    .items_by_id
-                    .get(&target.item)
-                    .copied()
-                    .or_else(|| interns.str(target.link_name));
-                !target_name.is_some_and(|n| {
-                    self.ctx.offered_set.contains(n)
-                        || self
-                            .ctx
-                            .table
-                            .get(n)
-                            .is_some_and(|t| t.kind == ItemKind::Alloc)
-                })
-            }
-            _ => false,
+        let is_non_offered_direct = if let Callee::Direct(target) = &call.callee {
+            let target_name = self
+                .ctx
+                .items_by_id
+                .get(&target.item)
+                .copied()
+                .or_else(|| interns.str(target.link_name));
+            !target_name.is_some_and(|n| {
+                self.ctx.offered_set.contains(n)
+                    || self
+                        .ctx
+                        .table
+                        .get(n)
+                        .is_some_and(|t| t.kind == ItemKind::Alloc)
+            })
+        } else {
+            false
         };
 
         if is_host_boundary {
@@ -1173,7 +1287,25 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
                 });
                 target_name.is_some_and(|name| self.ctx.offered_set.contains(name))
             }
-            _ => false,
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Str
+            | TypeKind::Never
+            | TypeKind::Tuple(_)
+            | TypeKind::Array { .. }
+            | TypeKind::Slice(_)
+            | TypeKind::Reference { .. }
+            | TypeKind::RawPointer { .. }
+            | TypeKind::Adt { .. }
+            | TypeKind::Pattern(_)
+            | TypeKind::Opaque
+            | TypeKind::FnPtr { .. }
+            | TypeKind::Dynamic { .. }
+            | TypeKind::Coroutine(_)
+            | TypeKind::CoroutineClosure { .. }
+            | TypeKind::Foreign(_) => false,
         }
     }
 
@@ -1203,189 +1335,123 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
                 });
                 target_name.is_some_and(|name| self.ctx.offered_set.contains(name))
             }
-            _ => false,
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Str
+            | TypeKind::Never
+            | TypeKind::Tuple(_)
+            | TypeKind::Array { .. }
+            | TypeKind::Slice(_)
+            | TypeKind::Reference { .. }
+            | TypeKind::RawPointer { .. }
+            | TypeKind::Adt { .. }
+            | TypeKind::Pattern(_)
+            | TypeKind::Opaque
+            | TypeKind::FnPtr { .. }
+            | TypeKind::Dynamic { .. }
+            | TypeKind::Coroutine(_)
+            | TypeKind::CoroutineClosure { .. }
+            | TypeKind::Foreign(_) => false,
         }
     }
 
-    /// Handles representation-opaque `HostBox<T>` markers (`boxnew`, `boxref`, `boxmut`,
-    /// `boxval`, `boxtake`, `boxdrop`, `boxalive`). Returns `Some(true)` if proven repr-opaque,
-    /// `Some(false)` if a fail-closed check failed, or `None` for non-`HostBox` intrinsics.
-    /// (`rawtojs` / `rawfromjs` pass raw Rust values directly as `JsValue` and MUST remain
-    /// excluded.)
-    fn handle_host_box_marker(
-        &self,
-        intrinsic: HostIntrinsic,
-        call: &Call,
-        interns: &Interns,
-    ) -> Option<bool> {
-        match intrinsic {
-            HostIntrinsic::BoxNew if matches!(call.arguments.len(), 1 | 2) => {
-                let val_ty = call.arguments[0].ty;
-                let val_peeled = peel_global(val_ty, self.ctx.global_types);
-                let Some(val_desc) = lookup_desc(val_ty, &interns.types, self.ctx.global_types)
-                    .or_else(|| self.ctx.global_types.get(&val_peeled))
-                else {
-                    return Some(false);
-                };
-                let peeled_needs_drop = self
-                    .ctx
-                    .global_types
-                    .get(&val_peeled)
-                    .is_some_and(|d| d.layout.needs_drop());
-                if val_desc.layout.needs_drop() || peeled_needs_drop {
-                    let Some(&glue_name) = self
-                        .ctx
-                        .drop_glue_by_ty
-                        .get(&val_ty)
-                        .or_else(|| self.ctx.drop_glue_by_ty.get(&val_peeled))
-                    else {
-                        return Some(false);
-                    };
-                    if !self.ctx.offered_set.contains(glue_name) {
-                        return Some(false);
-                    }
-                }
-                Some(true)
+    fn check_host_box_new(&self, val_ty: TypeId, interns: &Interns) -> bool {
+        let val_peeled = peel_global(val_ty, self.ctx.global_types);
+        let Some(val_desc) = lookup_desc(val_ty, &interns.types, self.ctx.global_types)
+            .or_else(|| self.ctx.global_types.get(&val_peeled))
+        else {
+            return false;
+        };
+        let peeled_needs_drop = self
+            .ctx
+            .global_types
+            .get(&val_peeled)
+            .is_some_and(|d| d.layout.needs_drop());
+        if val_desc.layout.needs_drop() || peeled_needs_drop {
+            let Some(&glue_name) = self
+                .ctx
+                .drop_glue_by_ty
+                .get(&val_ty)
+                .or_else(|| self.ctx.drop_glue_by_ty.get(&val_peeled))
+            else {
+                return false;
+            };
+            if !self.ctx.offered_set.contains(glue_name) {
+                return false;
             }
-            HostIntrinsic::BoxRef | HostIntrinsic::BoxMut if call.arguments.len() == 2 => {
-                Some(self.is_offered_box_borrow_callee(call.arguments[1].ty, interns))
-            }
-            HostIntrinsic::BoxVal if call.arguments.len() == 1 => {
-                if let Callee::Direct(target) = &call.callee {
-                    let target_name = self
-                        .ctx
-                        .items_by_id
-                        .get(&target.item)
-                        .copied()
-                        .or_else(|| interns.str(target.link_name));
-                    if target_name.is_some_and(|name| {
-                        self.ctx.table.contains_key(name) && !self.ctx.offered_set.contains(name)
-                    }) {
-                        return Some(false);
-                    }
-                }
-                Some(true)
-            }
-            HostIntrinsic::BoxTake | HostIntrinsic::BoxDrop | HostIntrinsic::BoxAlive
-                if call.arguments.len() == 1 =>
-            {
-                Some(true)
-            }
-            _ => None,
         }
+        true
     }
 
-    /// Handles closure-taking and async-driver `mires.host.*` markers whose JS host wrappers store
-    /// a Rust closure environment or coroutine future opaquely without inspecting its captured
-    /// fields or saved locals.
-    fn handle_opaque_host_marker(
+    fn check_host_box_val(&self, call: &Call, interns: &Interns) -> bool {
+        if let Callee::Direct(target) = &call.callee {
+            let target_name = self
+                .ctx
+                .items_by_id
+                .get(&target.item)
+                .copied()
+                .or_else(|| interns.str(target.link_name));
+            if target_name.is_some_and(|name| {
+                self.ctx.table.contains_key(name) && !self.ctx.offered_set.contains(name)
+            }) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn handle_scoped_two_closure_marker(&mut self, call: &Call) -> bool {
+        let Some((f_body, f_interns)) = self.resolve_offered_closure(call.arguments[0].ty, false)
+        else {
+            return false;
+        };
+        let Some((s_body, s_interns)) = self.resolve_offered_closure(call.arguments[1].ty, false)
+        else {
+            return false;
+        };
+        for &inp in f_body.signature.arguments.iter().skip(1) {
+            self.walk_both(inp, f_interns);
+        }
+        self.walk_both(f_body.signature.result, f_interns);
+        for &inp in s_body.signature.arguments.iter().skip(1) {
+            self.walk_both(inp, s_interns);
+        }
+        true
+    }
+
+    fn handle_single_closure_marker(
         &mut self,
-        intrinsic: HostIntrinsic,
+        call: &Call,
+        closure_idx: usize,
+        check_drop: bool,
+        interns: &'a Interns,
+    ) -> bool {
+        let Some((c_body, c_interns)) =
+            self.resolve_offered_closure(call.arguments[closure_idx].ty, check_drop)
+        else {
+            return false;
+        };
+        for (i, arg) in call.arguments.iter().enumerate() {
+            if i != closure_idx {
+                self.walk_both(arg.ty, interns);
+            }
+        }
+        self.walk_both(call.destination.ty, interns);
+        for &inp in c_body.signature.arguments.iter().skip(1) {
+            self.walk_both(inp, c_interns);
+        }
+        self.walk_both(c_body.signature.result, c_interns);
+        true
+    }
+
+    fn handle_async_driver_marker(
+        &mut self,
+        is_promise: bool,
         call: &Call,
         interns: &'a Interns,
     ) -> bool {
-        // 0. Module-level constant hoisting (`init`, `once`) and dynamic chunk loading
-        // (`importchunk`). `init`/`once` invoke an offered zero-capture Rust initializer whose
-        // return value flows directly back to Rust without crossing the JS host boundary.
-        if matches!(intrinsic, HostIntrinsic::Init | HostIntrinsic::Once)
-            && call.arguments.len() == 1
-        {
-            return self.is_offered_module_init_callee(call.arguments[0].ty, interns);
-        }
-        if intrinsic == HostIntrinsic::ImportChunk && call.arguments.len() == 1 {
-            self.walk_both(call.arguments[0].ty, interns);
-            self.walk_both(call.destination.ty, interns);
-            return true;
-        }
-        if let Some(handled) = self.handle_host_box_marker(intrinsic, call, interns) {
-            return handled;
-        }
-
-        // 1a. Scoped two-closure markers: JS receives `(f, scope)` and returns `scope(wrapped)`
-        // verbatim back to the offered Rust caller without inspecting `Out`.
-        if matches!(
-            intrinsic,
-            HostIntrinsic::CallbackScoped
-                | HostIntrinsic::CallbackScopedMut
-                | HostIntrinsic::CallbackScopedOnce
-        ) && call.arguments.len() == 2
-        {
-            let Some((f_body, f_interns)) =
-                self.resolve_offered_closure(call.arguments[0].ty, false)
-            else {
-                return false;
-            };
-            let Some((s_body, s_interns)) =
-                self.resolve_offered_closure(call.arguments[1].ty, false)
-            else {
-                return false;
-            };
-            for &inp in f_body.signature.arguments.iter().skip(1) {
-                self.walk_both(inp, f_interns);
-            }
-            self.walk_both(f_body.signature.result, f_interns);
-            for &inp in s_body.signature.arguments.iter().skip(1) {
-                self.walk_both(inp, s_interns);
-            }
-            return true;
-        }
-
-        // 1b. Single-closure markers: JS receives `(...$a) => body(env, ...$a)`.
-        let closure_idx = match intrinsic {
-            HostIntrinsic::Callback0
-            | HostIntrinsic::Callback1
-            | HostIntrinsic::Callback2
-            | HostIntrinsic::Callback3
-            | HostIntrinsic::Callback4
-            | HostIntrinsic::CallbackOnce
-            | HostIntrinsic::CallbackMut
-            | HostIntrinsic::CallbackDisposable
-            | HostIntrinsic::Task
-            | HostIntrinsic::Try
-                if call.arguments.len() == 1 =>
-            {
-                Some(0usize)
-            }
-            HostIntrinsic::Settled if call.arguments.len() == 2 => Some(1usize),
-            _ => None,
-        };
-        if let Some(c_idx) = closure_idx {
-            let check_drop = matches!(
-                intrinsic,
-                HostIntrinsic::Try
-                    | HostIntrinsic::Callback0
-                    | HostIntrinsic::Callback1
-                    | HostIntrinsic::Callback2
-                    | HostIntrinsic::Callback3
-                    | HostIntrinsic::Callback4
-                    | HostIntrinsic::CallbackOnce
-                    | HostIntrinsic::CallbackDisposable
-            );
-            let Some((c_body, c_interns)) =
-                self.resolve_offered_closure(call.arguments[c_idx].ty, check_drop)
-            else {
-                return false;
-            };
-
-            for (i, arg) in call.arguments.iter().enumerate() {
-                if i != c_idx {
-                    self.walk_both(arg.ty, interns);
-                }
-            }
-            self.walk_both(call.destination.ty, interns);
-            for &inp in c_body.signature.arguments.iter().skip(1) {
-                self.walk_both(inp, c_interns);
-            }
-            self.walk_both(c_body.signature.result, c_interns);
-            return true;
-        }
-
-        // 2. Async-driver markers: JS stores `state.future` opaquely.
-        let is_promise = match intrinsic {
-            HostIntrinsic::FuturePromise => true,
-            HostIntrinsic::Spawn => false,
-            _ => return false,
-        };
         if call.arguments.len() != 1 {
             return false;
         }
@@ -1445,6 +1511,60 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
         true
     }
 
+    /// Handles closure-taking, `HostBox<T>`, module-init, and async-driver `mires.host.*` markers
+    /// whose JS host wrappers store a Rust value, closure environment, or coroutine future opaquely
+    /// without inspecting its layout.
+    fn handle_opaque_host_marker(
+        &mut self,
+        intrinsic: HostIntrinsic,
+        call: &Call,
+        interns: &'a Interns,
+    ) -> bool {
+        let Some(marker) = classify_opaque_host_intrinsic(intrinsic) else {
+            return false;
+        };
+        match marker {
+            OpaqueHostMarker::ModuleInit => {
+                call.arguments.len() == 1
+                    && self.is_offered_module_init_callee(call.arguments[0].ty, interns)
+            }
+            OpaqueHostMarker::ImportChunk => {
+                if call.arguments.len() != 1 {
+                    return false;
+                }
+                self.walk_both(call.arguments[0].ty, interns);
+                self.walk_both(call.destination.ty, interns);
+                true
+            }
+            OpaqueHostMarker::BoxNew => {
+                matches!(call.arguments.len(), 1 | 2)
+                    && self.check_host_box_new(call.arguments[0].ty, interns)
+            }
+            OpaqueHostMarker::BoxBorrow => {
+                call.arguments.len() == 2
+                    && self.is_offered_box_borrow_callee(call.arguments[1].ty, interns)
+            }
+            OpaqueHostMarker::BoxVal => {
+                call.arguments.len() == 1 && self.check_host_box_val(call, interns)
+            }
+            OpaqueHostMarker::BoxUnary => call.arguments.len() == 1,
+            OpaqueHostMarker::CallbackScoped => {
+                call.arguments.len() == 2 && self.handle_scoped_two_closure_marker(call)
+            }
+            OpaqueHostMarker::SingleClosure {
+                closure_idx,
+                expected_args,
+                check_drop,
+            } => {
+                call.arguments.len() == expected_args
+                    && self.handle_single_closure_marker(call, closure_idx, check_drop, interns)
+            }
+            OpaqueHostMarker::AsyncDriver { is_promise } => {
+                self.handle_async_driver_marker(is_promise, call, interns)
+            }
+        }
+    }
+
     fn is_offered_internal_static(&self, target: &StaticRef, interns: &Interns) -> bool {
         let Some(name_str) = interns.str(target.link_name) else {
             return false;
@@ -1484,7 +1604,13 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
             Constant::Memory(tree) => {
                 self.scan_const_tree(tree, op.ty, local, interns, 0);
             }
-            _ => {}
+            Constant::Pointer {
+                target: GlobalReference::Type(_),
+                ..
+            }
+            | Constant::ZeroSized
+            | Constant::Scalar { .. }
+            | Constant::String(_) => {}
         }
     }
 
@@ -1532,7 +1658,30 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
                                         kind: AdtKind::Enum { variants, .. },
                                         ..
                                     } => variants.first()?.fields.as_slice(),
-                                    _ => return None,
+                                    TypeKind::Adt {
+                                        kind: AdtKind::Opaque,
+                                        ..
+                                    }
+                                    | TypeKind::Bool
+                                    | TypeKind::Char
+                                    | TypeKind::Integer { .. }
+                                    | TypeKind::Float(_)
+                                    | TypeKind::Str
+                                    | TypeKind::Never
+                                    | TypeKind::Tuple(_)
+                                    | TypeKind::Array { .. }
+                                    | TypeKind::Slice(_)
+                                    | TypeKind::Reference { .. }
+                                    | TypeKind::RawPointer { .. }
+                                    | TypeKind::Pattern(_)
+                                    | TypeKind::Opaque
+                                    | TypeKind::FnDef { .. }
+                                    | TypeKind::FnPtr { .. }
+                                    | TypeKind::Dynamic { .. }
+                                    | TypeKind::Closure { .. }
+                                    | TypeKind::Coroutine(_)
+                                    | TypeKind::CoroutineClosure { .. }
+                                    | TypeKind::Foreign(_) => return None,
                                 };
                                 fields.iter().find_map(|f| {
                                     let fname = match f.key {
@@ -1559,7 +1708,24 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
                                 Some(*element)
                             }
                             TypeKind::Tuple(elems) => elems.get(*idx as usize).copied(),
-                            _ => None,
+                            TypeKind::Bool
+                            | TypeKind::Char
+                            | TypeKind::Integer { .. }
+                            | TypeKind::Float(_)
+                            | TypeKind::Str
+                            | TypeKind::Never
+                            | TypeKind::Reference { .. }
+                            | TypeKind::RawPointer { .. }
+                            | TypeKind::Adt { .. }
+                            | TypeKind::Pattern(_)
+                            | TypeKind::Opaque
+                            | TypeKind::FnDef { .. }
+                            | TypeKind::FnPtr { .. }
+                            | TypeKind::Dynamic { .. }
+                            | TypeKind::Closure { .. }
+                            | TypeKind::Coroutine(_)
+                            | TypeKind::CoroutineClosure { .. }
+                            | TypeKind::Foreign(_) => None,
                         });
                     let Some(next_ty) = next else {
                         self.record_sig_edges(s_interns);
@@ -1648,7 +1814,23 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
                             }
                             _ => Some(pointee),
                         },
-                        _ => None,
+                        TypeKind::Bool
+                        | TypeKind::Char
+                        | TypeKind::Integer { .. }
+                        | TypeKind::Float(_)
+                        | TypeKind::Str
+                        | TypeKind::Never
+                        | TypeKind::Tuple(_)
+                        | TypeKind::Adt { .. }
+                        | TypeKind::Pattern(_)
+                        | TypeKind::Opaque
+                        | TypeKind::FnDef { .. }
+                        | TypeKind::FnPtr { .. }
+                        | TypeKind::Dynamic { .. }
+                        | TypeKind::Closure { .. }
+                        | TypeKind::Coroutine(_)
+                        | TypeKind::CoroutineClosure { .. }
+                        | TypeKind::Foreign(_) => None,
                     };
                     if let Some(e) = elem_ty {
                         for elem in elems {
@@ -1658,65 +1840,7 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
                 }
             }
             ConstTree::Aggregate(fields) => {
-                let peeled = peel_global(ty, self.ctx.global_types);
-                if let Some(desc) = lookup_desc(peeled, local, self.ctx.global_types) {
-                    let valid_erased_newtype = matches!(
-                        &desc.kind,
-                        TypeKind::Adt {
-                            kind: AdtKind::Struct { fields: sfields, .. },
-                            ..
-                        } if fields.len() == sfields.len()
-                            && single_non_zst_field(sfields, self.ctx.global_types).is_some()
-                    );
-                    if !valid_erased_newtype {
-                        self.out.mark_direct(ty, TypeEscapeFlags::NEWTYPE_PINNED);
-                        self.out
-                            .mark_direct(peeled, TypeEscapeFlags::NEWTYPE_PINNED);
-                    }
-                    match &desc.kind {
-                        TypeKind::Array { element, .. } => {
-                            let elem = *element;
-                            for f in fields {
-                                self.scan_const_tree(f, elem, local, interns, depth + 1);
-                            }
-                        }
-                        TypeKind::Tuple(elems) => {
-                            for (f, &e_ty) in fields.iter().zip(elems) {
-                                self.scan_const_tree(f, e_ty, local, interns, depth + 1);
-                            }
-                        }
-                        TypeKind::Adt {
-                            kind:
-                                AdtKind::Struct { fields: af, .. } | AdtKind::Union { fields: af, .. },
-                            ..
-                        } => {
-                            for (f, fd) in fields.iter().zip(af) {
-                                self.scan_const_tree(f, fd.ty, local, interns, depth + 1);
-                            }
-                        }
-                        TypeKind::Adt {
-                            kind: AdtKind::Enum { variants, .. },
-                            ..
-                        } => {
-                            if let Some(v) = variants.first() {
-                                for (f, fd) in fields.iter().zip(&v.fields) {
-                                    self.scan_const_tree(f, fd.ty, local, interns, depth + 1);
-                                }
-                            }
-                        }
-                        TypeKind::Closure { upvars, .. }
-                        | TypeKind::CoroutineClosure { upvars, .. } => {
-                            for (f, &u_ty) in fields.iter().zip(upvars) {
-                                self.scan_const_tree(f, u_ty, local, interns, depth + 1);
-                            }
-                        }
-                        _ => {}
-                    }
-                } else {
-                    self.out.mark_direct(ty, TypeEscapeFlags::NEWTYPE_PINNED);
-                    self.out
-                        .mark_direct(peeled, TypeEscapeFlags::NEWTYPE_PINNED);
-                }
+                self.scan_const_aggregate(fields, ty, local, interns, depth);
             }
             ConstTree::ConstSlot { elements, .. } => {
                 let peeled = peel_global(ty, self.ctx.global_types);
@@ -1791,6 +1915,94 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
             } => {}
         }
     }
+
+    fn scan_const_aggregate(
+        &mut self,
+        fields: &[ConstTree],
+        ty: TypeId,
+        local: &TypeTable,
+        interns: &'a Interns,
+        depth: u32,
+    ) {
+        let peeled = peel_global(ty, self.ctx.global_types);
+        let Some(desc) = lookup_desc(peeled, local, self.ctx.global_types) else {
+            self.out.mark_direct(ty, TypeEscapeFlags::NEWTYPE_PINNED);
+            self.out
+                .mark_direct(peeled, TypeEscapeFlags::NEWTYPE_PINNED);
+            return;
+        };
+        let valid_erased_newtype = matches!(
+            &desc.kind,
+            TypeKind::Adt {
+                kind: AdtKind::Struct {
+                    fields: sfields, ..
+                },
+                ..
+            } if fields.len() == sfields.len()
+                && single_non_zst_field(sfields, self.ctx.global_types).is_some()
+        );
+        if !valid_erased_newtype {
+            self.out.mark_direct(ty, TypeEscapeFlags::NEWTYPE_PINNED);
+            self.out
+                .mark_direct(peeled, TypeEscapeFlags::NEWTYPE_PINNED);
+        }
+        match &desc.kind {
+            TypeKind::Array { element, .. } => {
+                let elem = *element;
+                for f in fields {
+                    self.scan_const_tree(f, elem, local, interns, depth + 1);
+                }
+            }
+            TypeKind::Tuple(elems) => {
+                for (f, &e_ty) in fields.iter().zip(elems) {
+                    self.scan_const_tree(f, e_ty, local, interns, depth + 1);
+                }
+            }
+            TypeKind::Adt {
+                kind: AdtKind::Struct { fields: af, .. } | AdtKind::Union { fields: af, .. },
+                ..
+            } => {
+                for (f, fd) in fields.iter().zip(af) {
+                    self.scan_const_tree(f, fd.ty, local, interns, depth + 1);
+                }
+            }
+            TypeKind::Adt {
+                kind: AdtKind::Enum { variants, .. },
+                ..
+            } => {
+                if let Some(v) = variants.first() {
+                    for (f, fd) in fields.iter().zip(&v.fields) {
+                        self.scan_const_tree(f, fd.ty, local, interns, depth + 1);
+                    }
+                }
+            }
+            TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
+                for (f, &u_ty) in fields.iter().zip(upvars) {
+                    self.scan_const_tree(f, u_ty, local, interns, depth + 1);
+                }
+            }
+            TypeKind::Adt {
+                kind: AdtKind::Opaque,
+                ..
+            }
+            | TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Str
+            | TypeKind::Never
+            | TypeKind::Slice(_)
+            | TypeKind::Reference { .. }
+            | TypeKind::RawPointer { .. }
+            | TypeKind::Pattern(_)
+            | TypeKind::Opaque
+            | TypeKind::FnDef { .. }
+            | TypeKind::FnPtr { .. }
+            | TypeKind::Dynamic { .. }
+            | TypeKind::Coroutine(_)
+            | TypeKind::Foreign(_) => {}
+        }
+    }
 }
 
 pub(super) fn option_ref_inner_pointee(
@@ -1810,10 +2022,10 @@ pub(super) fn option_ref_inner_pointee(
         [mires_object::jir::types::FieldIdx(0)]
     .ty;
     let ref_desc = lookup_desc(peel_global(some_field, global), local, global)?;
-    match ref_desc.kind {
-        TypeKind::Reference { pointee, .. } => Some(pointee),
-        _ => None,
-    }
+    let TypeKind::Reference { pointee, .. } = ref_desc.kind else {
+        return None;
+    };
+    Some(pointee)
 }
 
 pub(super) fn slice_of_ref_pointee(
@@ -1830,10 +2042,10 @@ pub(super) fn slice_of_ref_pointee(
         return None;
     };
     let elem_desc = lookup_desc(peel_global(elem, global), local, global)?;
-    match elem_desc.kind {
-        TypeKind::Reference { pointee, .. } => Some(pointee),
-        _ => None,
-    }
+    let TypeKind::Reference { pointee, .. } = elem_desc.kind else {
+        return None;
+    };
+    Some(pointee)
 }
 
 pub(super) fn reachable_mir_blocks(body: &Body, fold_runtime_checks: bool) -> BTreeSet<BlockId> {
@@ -1869,7 +2081,14 @@ pub(super) fn reachable_mir_blocks(body: &Body, fold_runtime_checks: bool) -> BT
                                     OperandKind::Constant(Constant::Scalar { bits, .. }) => {
                                         const_locals.insert(destination.local, *bits);
                                     }
-                                    _ => {
+                                    OperandKind::Copy(_)
+                                    | OperandKind::Move(_)
+                                    | OperandKind::Constant(
+                                        Constant::ZeroSized
+                                        | Constant::String(_)
+                                        | Constant::Pointer { .. }
+                                        | Constant::Memory(_),
+                                    ) => {
                                         const_locals.remove(&destination.local);
                                     }
                                 },
@@ -1879,7 +2098,14 @@ pub(super) fn reachable_mir_blocks(body: &Body, fold_runtime_checks: bool) -> BT
                                     const_locals.remove(&destination.local);
                                     const_locals.remove(&place.local);
                                 }
-                                _ => {
+                                Rvalue::Repeat { .. }
+                                | Rvalue::Cast { .. }
+                                | Rvalue::Binary { .. }
+                                | Rvalue::Unary { .. }
+                                | Rvalue::Discriminant(_)
+                                | Rvalue::Aggregate { .. }
+                                | Rvalue::CopyForDeref(_)
+                                | Rvalue::WrapUnsafeBinder(_) => {
                                     const_locals.remove(&destination.local);
                                 }
                             }
@@ -1890,7 +2116,11 @@ pub(super) fn reachable_mir_blocks(body: &Body, fold_runtime_checks: bool) -> BT
                     StatementKind::CopyNonOverlapping { .. } => {
                         const_locals.clear();
                     }
-                    _ => {}
+                    StatementKind::SetDiscriminant { .. }
+                    | StatementKind::StorageLive(_)
+                    | StatementKind::StorageDead(_)
+                    | StatementKind::Assume(_)
+                    | StatementKind::Nop => {}
                 }
             }
         }
@@ -1914,10 +2144,19 @@ pub(super) fn reachable_mir_blocks(body: &Body, fold_runtime_checks: bool) -> BT
                     match &discriminant.kind {
                         OperandKind::RuntimeCheck(v) => Some(u128::from(*v)),
                         OperandKind::Constant(Constant::Scalar { bits, .. }) => Some(*bits),
-                        OperandKind::Copy(p) | OperandKind::Move(p) if p.projection.is_empty() => {
-                            const_locals.get(&p.local).copied()
+                        OperandKind::Copy(p) | OperandKind::Move(p) => {
+                            if p.projection.is_empty() {
+                                const_locals.get(&p.local).copied()
+                            } else {
+                                None
+                            }
                         }
-                        _ => None,
+                        OperandKind::Constant(
+                            Constant::ZeroSized
+                            | Constant::String(_)
+                            | Constant::Pointer { .. }
+                            | Constant::Memory(_),
+                        ) => None,
                     }
                 } else {
                     None
@@ -1964,12 +2203,13 @@ pub(super) fn reachable_mir_blocks(body: &Body, fold_runtime_checks: bool) -> BT
                 let proven_ok = fold_runtime_checks
                     && match &condition.kind {
                         OperandKind::RuntimeCheck(v) => *v == *expected,
-                        OperandKind::Copy(p) | OperandKind::Move(p) if p.projection.is_empty() => {
-                            const_locals
-                                .get(&p.local)
-                                .is_some_and(|&bits| (bits != 0) == *expected)
+                        OperandKind::Copy(p) | OperandKind::Move(p) => {
+                            p.projection.is_empty()
+                                && const_locals
+                                    .get(&p.local)
+                                    .is_some_and(|&bits| (bits != 0) == *expected)
                         }
-                        _ => false,
+                        OperandKind::Constant(_) => false,
                     };
                 if !proven_ok {
                     push_unwind(*unwind, &mut work);

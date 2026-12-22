@@ -2593,14 +2593,16 @@ fn stage1_precise_fat_str_proves_false_on_non_str_sink_and_caches_hint() {
     );
     let cold_runner = CountingStrProvLowerer::new();
     let cold_plan = solve_stage1_full_for_test(
-        &dcx,
         &mut cold_table,
-        &reach,
-        &opts,
-        None,
+        Stage1RunInput {
+            dcx: &dcx,
+            reachable: &reach,
+            opts: &opts,
+            bigint_prefix: None,
+            cgu_map: &cgu,
+            cache: Some(&cache),
+        },
         StrProvenanceMode::Auto,
-        &cgu,
-        Some(&cache),
         &cold_runner,
     );
     assert!(
@@ -2622,14 +2624,16 @@ fn stage1_precise_fat_str_proves_false_on_non_str_sink_and_caches_hint() {
     }
     let warm_runner = CountingStrProvLowerer::new();
     let warm_plan = solve_stage1_full_for_test(
-        &dcx,
         &mut warm_table,
-        &warm_reach,
-        &opts,
-        None,
+        Stage1RunInput {
+            dcx: &dcx,
+            reachable: &warm_reach,
+            opts: &opts,
+            bigint_prefix: None,
+            cgu_map: &cgu,
+            cache: Some(&cache),
+        },
         StrProvenanceMode::Auto,
-        &cgu,
-        Some(&cache),
         &warm_runner,
     );
     assert!(!warm_plan.fat_str());
@@ -2849,14 +2853,16 @@ fn stage1_precise_fat_str_proves_false_on_non_str_sink_and_caches_hint() {
     }
     let leak_runner_v1 = CountingStrProvLowerer::new();
     let leak_plan_v1 = solve_stage1_full_for_test(
-        &dcx,
         &mut leak_v1,
-        &leak_reach,
-        &opts,
-        None,
+        Stage1RunInput {
+            dcx: &dcx,
+            reachable: &leak_reach,
+            opts: &opts,
+            bigint_prefix: None,
+            cgu_map: &cgu,
+            cache: Some(&cache),
+        },
         StrProvenanceMode::Auto,
-        &cgu,
-        Some(&cache),
         &leak_runner_v1,
     );
     assert!(
@@ -2878,14 +2884,16 @@ fn stage1_precise_fat_str_proves_false_on_non_str_sink_and_caches_hint() {
     }
     let leak_runner_warm = CountingStrProvLowerer::new();
     let leak_plan_warm = solve_stage1_full_for_test(
-        &dcx,
         &mut leak_v1_warm,
-        &leak_reach_warm,
-        &opts,
-        None,
+        Stage1RunInput {
+            dcx: &dcx,
+            reachable: &leak_reach_warm,
+            opts: &opts,
+            bigint_prefix: None,
+            cgu_map: &cgu,
+            cache: Some(&cache),
+        },
         StrProvenanceMode::Auto,
-        &cgu,
-        Some(&cache),
         &leak_runner_warm,
     );
     assert_eq!(leak_plan_warm.str_prov, StrProvState::FatObserved);
@@ -2908,14 +2916,16 @@ fn stage1_precise_fat_str_proves_false_on_non_str_sink_and_caches_hint() {
     }
     let leak_runner_v2 = CountingStrProvLowerer::new();
     let leak_plan_v2 = solve_stage1_full_with_limit_for_test(
-        &dcx,
         &mut leak_v2,
-        &leak_reach_v2,
-        &opts,
-        None,
+        Stage1RunInput {
+            dcx: &dcx,
+            reachable: &leak_reach_v2,
+            opts: &opts,
+            bigint_prefix: None,
+            cgu_map: &cgu,
+            cache: Some(&cache),
+        },
         StrProvenanceMode::Auto,
-        &cgu,
-        Some(&cache),
         &leak_runner_v2,
         1,
     );
@@ -3275,14 +3285,16 @@ fn stage1_repr_facts_cache_hits_without_decode_and_isolates_unrelated_partition_
     let pid_repr = partition_id_for(&cold_table["repr_worker$h1"]);
     let pid_other = partition_id_for(&cold_table["other_fn"]);
     let cold_plan = solve_stage1_full_for_test(
-        &dcx,
         &mut cold_table,
-        &reach,
-        &opts,
-        None,
+        Stage1RunInput {
+            dcx: &dcx,
+            reachable: &reach,
+            opts: &opts,
+            bigint_prefix: None,
+            cgu_map: &cgu,
+            cache: Some(&cache),
+        },
         StrProvenanceMode::Auto,
-        &cgu,
-        Some(&cache),
         &runner,
     );
     assert!(matches!(
@@ -3307,14 +3319,16 @@ fn stage1_repr_facts_cache_hits_without_decode_and_isolates_unrelated_partition_
     // Warm Stage 1 on fresh lazy table: ZERO items decoded, identical repr plans & full_keys!
     let (mut warm_table, warm_reach) = load_lazy_table(&[&repr_bytes, &other_v1]);
     let warm_plan = solve_stage1_full_for_test(
-        &dcx,
         &mut warm_table,
-        &warm_reach,
-        &opts,
-        None,
+        Stage1RunInput {
+            dcx: &dcx,
+            reachable: &warm_reach,
+            opts: &opts,
+            bigint_prefix: None,
+            cgu_map: &cgu,
+            cache: Some(&cache),
+        },
         StrProvenanceMode::Auto,
-        &cgu,
-        Some(&cache),
         &runner,
     );
     assert!(
@@ -3343,14 +3357,16 @@ fn stage1_repr_facts_cache_hits_without_decode_and_isolates_unrelated_partition_
     // Edit unrelated `crate_other` (v2): `crate_repr` stays UNDECODED & keeps its full_key!
     let (mut v2_table, v2_reach) = load_lazy_table(&[&repr_bytes, &other_v2]);
     let v2_plan = solve_stage1_full_for_test(
-        &dcx,
         &mut v2_table,
-        &v2_reach,
-        &opts,
-        None,
+        Stage1RunInput {
+            dcx: &dcx,
+            reachable: &v2_reach,
+            opts: &opts,
+            bigint_prefix: None,
+            cgu_map: &cgu,
+            cache: Some(&cache),
+        },
         StrProvenanceMode::Auto,
-        &cgu,
-        Some(&cache),
         &runner,
     );
     assert!(
@@ -4027,14 +4043,16 @@ fn stage1_heap_facts_solves_exact_heap_plan_caches_warm_and_isolates_unrelated_b
     let pid_clean = partition_id_for(&cold_table["clean_fn"]);
     let pid_other = partition_id_for(&cold_table["other_bar"]);
     let cold_plan = solve_stage1_full_for_test(
-        &dcx,
         &mut cold_table,
-        &cold_reach,
-        &opts,
-        None,
+        Stage1RunInput {
+            dcx: &dcx,
+            reachable: &cold_reach,
+            opts: &opts,
+            bigint_prefix: None,
+            cgu_map: &cgu,
+            cache: Some(&cache),
+        },
         StrProvenanceMode::Auto,
-        &cgu,
-        Some(&cache),
         &runner,
     );
     assert!(cold_plan.heap.typed_heap_enabled());
@@ -4060,14 +4078,16 @@ fn stage1_heap_facts_solves_exact_heap_plan_caches_warm_and_isolates_unrelated_b
         item.allocator_provider = AllocatorProvider::Default;
     }
     let warm_plan = solve_stage1_full_for_test(
-        &dcx,
         &mut warm_table,
-        &warm_reach,
-        &opts,
-        None,
+        Stage1RunInput {
+            dcx: &dcx,
+            reachable: &warm_reach,
+            opts: &opts,
+            bigint_prefix: None,
+            cgu_map: &cgu,
+            cache: Some(&cache),
+        },
         StrProvenanceMode::Auto,
-        &cgu,
-        Some(&cache),
         &runner,
     );
     assert!(
@@ -4089,14 +4109,16 @@ fn stage1_heap_facts_solves_exact_heap_plan_caches_warm_and_isolates_unrelated_b
         item.allocator_provider = AllocatorProvider::Default;
     }
     let v2_plan = solve_stage1_full_for_test(
-        &dcx,
         &mut v2_table,
-        &v2_reach,
-        &opts,
-        None,
+        Stage1RunInput {
+            dcx: &dcx,
+            reachable: &v2_reach,
+            opts: &opts,
+            bigint_prefix: None,
+            cgu_map: &cgu,
+            cache: Some(&cache),
+        },
         StrProvenanceMode::Auto,
-        &cgu,
-        Some(&cache),
         &runner,
     );
     assert!(
@@ -4456,14 +4478,16 @@ fn stage1_fat_decoupled_relative_str_offset_caches_state_hint_and_keeps_native_s
     }
     let cold_runner = CountingStrProvLowerer::new();
     let cold_plan = solve_stage1_full_for_test(
-        &dcx,
         &mut cold_table,
-        &cold_reach,
-        &opts,
-        None,
+        Stage1RunInput {
+            dcx: &dcx,
+            reachable: &cold_reach,
+            opts: &opts,
+            bigint_prefix: None,
+            cgu_map: &cgu,
+            cache: Some(&cache),
+        },
         StrProvenanceMode::Auto,
-        &cgu,
-        Some(&cache),
         &cold_runner,
     );
     assert_eq!(cold_plan.str_prov, StrProvState::FatDecoupled);
@@ -4489,14 +4513,16 @@ fn stage1_fat_decoupled_relative_str_offset_caches_state_hint_and_keeps_native_s
     }
     let warm_runner = CountingStrProvLowerer::new();
     let warm_plan = solve_stage1_full_for_test(
-        &dcx,
         &mut warm_table,
-        &warm_reach,
-        &opts,
-        None,
+        Stage1RunInput {
+            dcx: &dcx,
+            reachable: &warm_reach,
+            opts: &opts,
+            bigint_prefix: None,
+            cgu_map: &cgu,
+            cache: Some(&cache),
+        },
         StrProvenanceMode::Auto,
-        &cgu,
-        Some(&cache),
         &warm_runner,
     );
     assert_eq!(warm_plan.str_prov, StrProvState::FatDecoupled);
@@ -4745,14 +4771,16 @@ fn whole_program_b1_active_enables_for_bounded_release_size_and_speed_profiles()
     let runner = CountingStrProvLowerer::new();
 
     let fast_plan = solve_stage1_full_for_test(
-        &dcx,
         &mut table.clone(),
-        &reach,
-        &Opts::for_profile(Profile::ReleaseFast),
-        None,
+        Stage1RunInput {
+            dcx: &dcx,
+            reachable: &reach,
+            opts: &Opts::for_profile(Profile::ReleaseFast),
+            bigint_prefix: None,
+            cgu_map: &cgu,
+            cache: None,
+        },
         StrProvenanceMode::Auto,
-        &cgu,
-        None,
         &runner,
     );
     assert!(
@@ -4761,14 +4789,16 @@ fn whole_program_b1_active_enables_for_bounded_release_size_and_speed_profiles()
     );
 
     let size_plan = solve_stage1_full_for_test(
-        &dcx,
         &mut table.clone(),
-        &reach,
-        &Opts::for_profile(Profile::ReleaseSize),
-        None,
+        Stage1RunInput {
+            dcx: &dcx,
+            reachable: &reach,
+            opts: &Opts::for_profile(Profile::ReleaseSize),
+            bigint_prefix: None,
+            cgu_map: &cgu,
+            cache: None,
+        },
         StrProvenanceMode::Auto,
-        &cgu,
-        None,
         &runner,
     );
     assert!(
@@ -4780,14 +4810,16 @@ fn whole_program_b1_active_enables_for_bounded_release_size_and_speed_profiles()
     assert!(!size_plan.b1_plan.may_run_soa());
 
     let speed_plan = solve_stage1_full_for_test(
-        &dcx,
         &mut table.clone(),
-        &reach,
-        &Opts::for_profile(Profile::ReleaseSpeed),
-        None,
+        Stage1RunInput {
+            dcx: &dcx,
+            reachable: &reach,
+            opts: &Opts::for_profile(Profile::ReleaseSpeed),
+            bigint_prefix: None,
+            cgu_map: &cgu,
+            cache: None,
+        },
         StrProvenanceMode::Auto,
-        &cgu,
-        None,
         &runner,
     );
     assert!(
@@ -4796,14 +4828,16 @@ fn whole_program_b1_active_enables_for_bounded_release_size_and_speed_profiles()
     );
 
     let large_size_plan = solve_stage1_full_with_limit_for_test(
-        &dcx,
         &mut table,
-        &reach,
-        &Opts::for_profile(Profile::ReleaseSize),
-        None,
+        Stage1RunInput {
+            dcx: &dcx,
+            reachable: &reach,
+            opts: &Opts::for_profile(Profile::ReleaseSize),
+            bigint_prefix: None,
+            cgu_map: &cgu,
+            cache: None,
+        },
         StrProvenanceMode::Auto,
-        &cgu,
-        None,
         &runner,
         0,
     );

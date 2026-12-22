@@ -30,12 +30,6 @@ impl<'a> TypeTableKey<'a> {
     pub(crate) fn of(table: &'a TypeTable) -> Self {
         Self::new(table)
     }
-
-    /// Raw address value for bridging legacy unbranded tables.
-    #[inline]
-    pub(crate) const fn as_usize(self) -> usize {
-        self.0
-    }
 }
 
 /// Lifetime-branded identity key for a borrowed [`Interns`] allocation.

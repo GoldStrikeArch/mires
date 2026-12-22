@@ -80,7 +80,7 @@ pub use containers::{
     is_noop_global_vec_drop_glue_with_rcfree, is_string_drop_glue, is_unsafe_cell_descriptor,
     is_vec_len_field, native_vec_drop_glue_elem, native_vec_ta_kind, peeled_typed_array_kind,
     ta_zero_is_numeric_zero, ty_effectively_needs_drop, ty_effectively_needs_drop_for_heap,
-    view_final_struct_field,
+    view_final_struct_field, NoopVecDropPolicy,
 };
 
 use array_identity::{compute_identity_free_array_params, compute_windowed_chunk_slice_params};
@@ -1966,6 +1966,28 @@ pub fn analyze_reachable_with_str_prov<F: std::borrow::Borrow<Func> + Sync>(
     .plan
 }
 
+/// Borrowed whole-program inputs for [`analyze_reachable_with_str_prov_and_pod_flat_ex`] and
+/// `run_exact_tier_a_isolation`.
+pub struct HeapAnalysisInput<'a, F> {
+    pub table: &'a BTreeMap<JsName, LinkItem>,
+    pub funcs: &'a BTreeMap<JsName, Result<F, Decline>>,
+    pub native_bodies: &'a BTreeMap<JsName, NativeBody>,
+    pub opts: &'a Opts,
+    pub byte_views: ByteViewPlan,
+    pub fat_str: bool,
+    pub string_provenance_observed: bool,
+    pub pod_flat: Option<&'a PodFlatPlan>,
+}
+
+impl<F> Clone for HeapAnalysisInput<'_, F> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<F> Copy for HeapAnalysisInput<'_, F> {}
+
 /// Computes the whole-program [`HeapAnalysis`]: the [`HeapPlan`] consumed by JIR lowering plus
 /// whether every remaining `__rt.box(x)` call in the reachable program can safely lower to
 /// `{ $b: [x], $o: 0 }`.
@@ -1985,7 +2007,7 @@ pub fn analyze_reachable_with_str_prov_ex<F: std::borrow::Borrow<Func> + Sync>(
     fat_str: bool,
     string_provenance_observed: bool,
 ) -> HeapAnalysis {
-    analyze_reachable_with_str_prov_and_pod_flat_ex(
+    analyze_reachable_with_str_prov_and_pod_flat_ex(HeapAnalysisInput {
         table,
         funcs,
         native_bodies,
@@ -1993,26 +2015,25 @@ pub fn analyze_reachable_with_str_prov_ex<F: std::borrow::Borrow<Func> + Sync>(
         byte_views,
         fat_str,
         string_provenance_observed,
-        None,
-    )
+        pod_flat: None,
+    })
 }
 
 /// Computes the whole-program [`HeapAnalysis`], threading selected [`PodFlatPlan`] flat byte
 /// structs/tuples into Tier-A isolation, box tracking, and array/chunk-slice analyses.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "whole-program heap analysis entry threads program tables, options, byte-views, str provenance, and PodFlatPlan"
-)]
 pub fn analyze_reachable_with_str_prov_and_pod_flat_ex<F: std::borrow::Borrow<Func> + Sync>(
-    table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<F, Decline>>,
-    native_bodies: &BTreeMap<JsName, NativeBody>,
-    opts: &Opts,
-    byte_views: ByteViewPlan,
-    fat_str: bool,
-    string_provenance_observed: bool,
-    pod_flat: Option<&PodFlatPlan>,
+    input: HeapAnalysisInput<'_, F>,
 ) -> HeapAnalysis {
+    let HeapAnalysisInput {
+        table,
+        funcs,
+        native_bodies,
+        opts,
+        byte_views,
+        fat_str,
+        string_provenance_observed,
+        pod_flat,
+    } = input;
     let allocator_provider = table
         .values()
         .fold(AllocatorProvider::Unknown, |acc, item| {
@@ -2247,23 +2268,22 @@ pub fn analyze_reachable_with_str_prov_and_pod_flat_ex<F: std::borrow::Borrow<Fu
 }
 
 /// Runs exact whole-program Tier-A allocator and byte-retype isolation verification
-/// ([`verify_tier_a_isolation`]) over `table` + `funcs` and returns
+/// ([`verify_tier_a_isolation`]) over `input.table` + `input.funcs` and returns
 /// `(eff_non_rc_raw_alloc, byte_buf_retyped_on_tier_a)` for feeding into
 /// [`partition_facts::solve_heap_and_byte_views_from_partition_facts`].
-#[expect(
-    clippy::too_many_arguments,
-    reason = "exact Tier-A isolation entry threads program tables, options, byte-views, str provenance, and PodFlatPlan"
-)]
 pub(crate) fn run_exact_tier_a_isolation<F: std::borrow::Borrow<Func> + Sync>(
-    table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<F, Decline>>,
-    native_bodies: &BTreeMap<JsName, NativeBody>,
-    opts: &Opts,
-    byte_views: ByteViewPlan,
-    fat_str: bool,
-    string_provenance_observed: bool,
-    pod_flat: Option<&PodFlatPlan>,
+    input: HeapAnalysisInput<'_, F>,
 ) -> (bool, bool) {
+    let HeapAnalysisInput {
+        table,
+        funcs,
+        native_bodies,
+        opts,
+        byte_views,
+        fat_str,
+        string_provenance_observed,
+        pod_flat,
+    } = input;
     let mut skip_rc_alloc_slice = true;
     let mut skip_native_string = !fat_str || !string_provenance_observed;
     let mut skip_native_vec = true;
@@ -2984,7 +3004,7 @@ impl<'a, F: std::borrow::Borrow<Func>> HeapReachState<'a, F> {
         let jir_ref = &jir_items;
         let tail_ref = &tail_ptr_maps;
         let safe_refs = &safe_field_ref_params;
-        let partials: Vec<JirScanChunk> = crate::par::map(&chunks, |range| {
+        let partials: Vec<JirScanChunk<'_>> = crate::par::map(&chunks, |range| {
             let mut local = JirScanChunk::default();
             for &(_, item, func, interns) in &jir_ref[range.clone()] {
                 let is_drop_glue =
@@ -3021,7 +3041,7 @@ impl<'a, F: std::borrow::Borrow<Func>> HeapReachState<'a, F> {
         }
     }
 
-    fn merge_jir_scan_chunk(&mut self, partial: JirScanChunk) {
+    fn merge_jir_scan_chunk(&mut self, partial: JirScanChunk<'_>) {
         self.box_acc.merge(partial.box_acc);
         self.flags.merge(partial.flags);
         self.flags.merge_world2(partial.world2_flags);
@@ -3079,7 +3099,7 @@ impl<'a, F: std::borrow::Borrow<Func>> HeapReachState<'a, F> {
 }
 
 #[derive(Default)]
-struct JirScanChunk {
+struct JirScanChunk<'a> {
     box_acc: BoxScanAcc,
     flags: HeapReachFlags,
     vec_internally_accessed: TrackedSet<TypeId>,
@@ -3089,7 +3109,7 @@ struct JirScanChunk {
     addr_taken_items: BTreeSet<JsName>,
     packed_arr_candidates: BTreeSet<TypeId>,
     packed_arr_disqualified: BTreeSet<TypeId>,
-    embedded_arr_vec_cache: EmbeddedArrVecCache,
+    embedded_arr_vec_cache: EmbeddedArrVecCache<'a>,
 }
 
 struct JirItemScanCtx<'a> {
@@ -3101,7 +3121,7 @@ struct JirItemScanCtx<'a> {
     skip_native_vec: bool,
 }
 
-fn scan_jir_item_into_chunk(ctx: JirItemScanCtx<'_>, local: &mut JirScanChunk) {
+fn scan_jir_item_into_chunk<'a>(ctx: JirItemScanCtx<'a>, local: &mut JirScanChunk<'a>) {
     scan_func_for_conversion_hooks_and_addr_taken(
         ctx.func,
         ctx.interns,

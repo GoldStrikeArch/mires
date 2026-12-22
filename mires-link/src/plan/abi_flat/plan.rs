@@ -1902,15 +1902,49 @@ pub fn plan_excluding_with_fat_str<F: Borrow<Func> + Sync>(
         None => InterceptedOpPolicy::baseline().with_fat_str(fat_str),
     };
     AbiPlan::plan_with_effects(
-        table,
-        funcs,
-        opts,
-        excluded,
-        op_policy,
-        opaque_types,
-        None,
-        bstr_abi::HostStrMask::None,
+        AbiPlan::input(table, funcs, opts, excluded, op_policy).with_opaque_types(opaque_types),
     )
+}
+
+/// Borrowed whole-program or partition-local inputs for flat-ABI planning.
+pub(crate) struct AbiPlanInput<'a, F> {
+    pub(crate) table: &'a BTreeMap<JsName, LinkItem>,
+    pub(crate) funcs: &'a BTreeMap<JsName, Result<F, Decline>>,
+    pub(crate) opts: &'a Opts,
+    pub(crate) excluded: &'a BTreeSet<ItemId>,
+    pub(crate) op_policy: InterceptedOpPolicy,
+    pub(crate) opaque_types: Option<&'a BTreeSet<TypeId>>,
+    pub(crate) precomputed_effects: Option<&'a Summaries>,
+    pub(crate) host_str: bstr_abi::HostStrMask<'a>,
+}
+
+impl<'a, F> AbiPlanInput<'a, F> {
+    pub(crate) fn with_opaque_types(mut self, opaque_types: Option<&'a BTreeSet<TypeId>>) -> Self {
+        self.opaque_types = opaque_types;
+        self
+    }
+
+    pub(crate) fn with_precomputed_effects(
+        mut self,
+        precomputed_effects: Option<&'a Summaries>,
+    ) -> Self {
+        self.precomputed_effects = precomputed_effects;
+        self
+    }
+
+    pub(crate) fn with_host_str(mut self, host_str: bstr_abi::HostStrMask<'a>) -> Self {
+        self.host_str = host_str;
+        self
+    }
+}
+
+/// Partition ownership and pre-allocated global spill/sentinel naming for
+/// [`AbiPlan::plan_partition_local`].
+pub(crate) struct PartitionAbiScope<'a> {
+    pub(crate) partition_owned: &'a BTreeSet<JsName>,
+    pub(crate) local_only_callees: &'a BTreeSet<JsName>,
+    pub(crate) fixed_spill_prefix: &'a str,
+    pub(crate) fixed_sentinel_err: &'a JsName,
 }
 
 enum PlanScope<'a> {
@@ -1924,53 +1958,68 @@ enum PlanScope<'a> {
 }
 
 impl AbiPlan {
-    /// Plans the flat ABI, reusing precomputed whole-program `effects` summaries from Phase O when
-    /// available instead of recomputing callgraph + effects from scratch.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors plan_core with explicit precomputed effects and HostStrMask"
-    )]
-    pub(crate) fn plan_with_effects<F: Borrow<Func> + Sync>(
-        table: &BTreeMap<JsName, LinkItem>,
-        funcs: &BTreeMap<JsName, Result<F, Decline>>,
-        opts: &Opts,
-        excluded: &BTreeSet<ItemId>,
+    /// Builds baseline [`AbiPlanInput`] with optional opaque types, precomputed effects, and
+    /// `HostStrMask` defaulted to empty/none.
+    pub(crate) fn input<'a, F>(
+        table: &'a BTreeMap<JsName, LinkItem>,
+        funcs: &'a BTreeMap<JsName, Result<F, Decline>>,
+        opts: &'a Opts,
+        excluded: &'a BTreeSet<ItemId>,
         op_policy: InterceptedOpPolicy,
-        opaque_types: Option<&BTreeSet<TypeId>>,
-        precomputed_effects: Option<&Summaries>,
-        host_str: bstr_abi::HostStrMask<'_>,
-    ) -> AbiPlan {
-        Self::plan_core(
+    ) -> AbiPlanInput<'a, F> {
+        AbiPlanInput {
             table,
             funcs,
+            opts,
+            excluded,
+            op_policy,
+            opaque_types: None,
+            precomputed_effects: None,
+            host_str: bstr_abi::HostStrMask::None,
+        }
+    }
+
+    /// Builds a [`PartitionAbiScope`] for [`AbiPlan::plan_partition_local`].
+    pub(crate) fn partition_scope<'a>(
+        partition_owned: &'a BTreeSet<JsName>,
+        local_only_callees: &'a BTreeSet<JsName>,
+        fixed_spill_prefix: &'a str,
+        fixed_sentinel_err: &'a JsName,
+    ) -> PartitionAbiScope<'a> {
+        PartitionAbiScope {
+            partition_owned,
+            local_only_callees,
+            fixed_spill_prefix,
+            fixed_sentinel_err,
+        }
+    }
+
+    /// Plans the flat ABI, reusing precomputed whole-program `effects` summaries from Phase O when
+    /// available instead of recomputing callgraph + effects from scratch.
+    pub(crate) fn plan_with_effects<F: Borrow<Func> + Sync>(input: AbiPlanInput<'_, F>) -> AbiPlan {
+        Self::plan_core(input, PlanScope::WholeProgram)
+    }
+
+    pub(crate) fn plan_partition_local<F: Borrow<Func> + Sync>(
+        input: AbiPlanInput<'_, F>,
+        partition: PartitionAbiScope<'_>,
+    ) -> AbiPlan {
+        let AbiPlanInput {
+            table,
+            funcs: part_funcs,
             opts,
             excluded,
             op_policy,
             opaque_types,
             precomputed_effects,
             host_str,
-            PlanScope::WholeProgram,
-        )
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "partition-local ABI planner mirrors plan_with_effects with partition ownership and pre-allocated global spill/sentinel names"
-    )]
-    pub(crate) fn plan_partition_local<F: Borrow<Func> + Sync>(
-        table: &BTreeMap<JsName, LinkItem>,
-        part_funcs: &BTreeMap<JsName, Result<F, Decline>>,
-        partition_owned: &BTreeSet<JsName>,
-        local_only_callees: &BTreeSet<JsName>,
-        fixed_spill_prefix: &str,
-        fixed_sentinel_err: &JsName,
-        opts: &Opts,
-        excluded: &BTreeSet<ItemId>,
-        op_policy: InterceptedOpPolicy,
-        opaque_types: Option<&BTreeSet<TypeId>>,
-        precomputed_effects: Option<&Summaries>,
-        host_str: bstr_abi::HostStrMask<'_>,
-    ) -> AbiPlan {
+        } = input;
+        let PartitionAbiScope {
+            partition_owned,
+            local_only_callees,
+            fixed_spill_prefix,
+            fixed_sentinel_err,
+        } = partition;
         if !crate::opt::pass_config::PassConfig::from_opts(opts).flat_abi() {
             return AbiPlan::default();
         }
@@ -1987,14 +2036,16 @@ impl AbiPlan {
             }
         }
         Self::plan_core(
-            table,
-            &owned_funcs,
-            opts,
-            &effective_excluded,
-            op_policy,
-            opaque_types,
-            precomputed_effects,
-            host_str,
+            AbiPlanInput {
+                table,
+                funcs: &owned_funcs,
+                opts,
+                excluded: &effective_excluded,
+                op_policy,
+                opaque_types,
+                precomputed_effects,
+                host_str,
+            },
             PlanScope::Partition {
                 partition_owned,
                 local_only_callees,
@@ -2004,21 +2055,20 @@ impl AbiPlan {
         )
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "shared planner core parameterized by PlanScope to avoid duplicating ABI planning logic"
-    )]
     fn plan_core<F: Borrow<Func> + Sync>(
-        table: &BTreeMap<JsName, LinkItem>,
-        funcs: &BTreeMap<JsName, Result<F, Decline>>,
-        opts: &Opts,
-        excluded: &BTreeSet<ItemId>,
-        op_policy: InterceptedOpPolicy,
-        opaque_types: Option<&BTreeSet<TypeId>>,
-        precomputed_effects: Option<&Summaries>,
-        host_str: bstr_abi::HostStrMask<'_>,
+        input: AbiPlanInput<'_, F>,
         scope: PlanScope<'_>,
     ) -> AbiPlan {
+        let AbiPlanInput {
+            table,
+            funcs,
+            opts,
+            excluded,
+            op_policy,
+            opaque_types,
+            precomputed_effects,
+            host_str,
+        } = input;
         if !crate::opt::pass_config::PassConfig::from_opts(opts).flat_abi() {
             return AbiPlan::default();
         }
@@ -6747,18 +6797,19 @@ mod partition_local_tests {
             .with_flat_abi(true);
 
         let plan = AbiPlan::plan_partition_local(
-            &table,
-            &part_funcs,
-            &partition_owned,
-            &local_only_callees,
-            "$r0_",
-            &fixed_sentinel,
-            &opts,
-            &BTreeSet::new(),
-            InterceptedOpPolicy::baseline(),
-            None,
-            None,
-            bstr_abi::HostStrMask::None,
+            AbiPlan::input(
+                &table,
+                &part_funcs,
+                &opts,
+                &BTreeSet::new(),
+                InterceptedOpPolicy::baseline(),
+            ),
+            AbiPlan::partition_scope(
+                &partition_owned,
+                &local_only_callees,
+                "$r0_",
+                &fixed_sentinel,
+            ),
         );
 
         // 1. Local-only callee is rewritten in-place (not cloned).

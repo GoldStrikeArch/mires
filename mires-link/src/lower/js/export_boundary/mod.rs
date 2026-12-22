@@ -84,6 +84,17 @@ impl BoundaryCx<'_> {
     }
 }
 
+/// Specification for synthesizing one JavaScript export wrapper function via
+/// [`FinalizedMarshalPool::build_export_wrapper_named_with_checks`].
+pub struct ExportWrapperSpec<'a> {
+    pub export_name: &'a str,
+    pub inner_name: &'a str,
+    pub sig: &'a Signature,
+    pub param_names: Option<&'a [String]>,
+    pub loc_arg: Option<(String, Expr)>,
+    pub boundary_checks: bool,
+}
+
 #[cfg_attr(
     not(test),
     expect(
@@ -131,13 +142,15 @@ pub(super) fn build_export_wrapper_in_pool(
     let boundary_checks = pool.boundary_checks();
     build_export_wrapper_in_pool_with_checks(
         cx,
-        export_name,
-        inner_name,
-        sig,
-        param_names,
-        loc_arg,
+        ExportWrapperSpec {
+            export_name,
+            inner_name,
+            sig,
+            param_names,
+            loc_arg,
+            boundary_checks,
+        },
         pool,
-        boundary_checks,
     )
 }
 
@@ -165,20 +178,19 @@ pub(crate) fn format_boundary_export_name(export_name: &str) -> Cow<'_, str> {
     Cow::Borrowed(export_name)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "synthesizes one wrapper function with per-export boundary_checks override"
-)]
 pub(super) fn build_export_wrapper_in_pool_with_checks(
     cx: &BoundaryCx<'_>,
-    export_name: &str,
-    inner_name: &str,
-    sig: &Signature,
-    param_names: Option<&[String]>,
-    loc_arg: Option<(String, Expr)>,
+    spec: ExportWrapperSpec<'_>,
     pool: &mut FinalizedMarshalPool,
-    boundary_checks: bool,
 ) -> Option<Stmt> {
+    let ExportWrapperSpec {
+        export_name,
+        inner_name,
+        sig,
+        param_names,
+        loc_arg,
+        boundary_checks,
+    } = spec;
     if !needs_js_export_wrapper_with_checks(cx, sig, boundary_checks) {
         return None;
     }

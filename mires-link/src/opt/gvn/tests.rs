@@ -3054,10 +3054,12 @@ fn pure_js_string_gvn_folds_redundant_bounds_and_sweeps_dead_char_code_at() {
     let mut dce_witnesses = Vec::new();
     dce::run_scoped_with_workspace_and_interns(
         &mut func,
-        &interns.types,
-        Some(interns),
-        &dce::Options::default(),
-        dce::DceScope::default(),
+        dce::DceRunEnv {
+            table: &interns.types,
+            interns: Some(interns),
+            options: dce::Options::default(),
+            scope: dce::DceScope::default(),
+        },
         &mut fresh_cache,
         &mut dce_witnesses,
         &mut dce_ws,
@@ -3181,10 +3183,12 @@ fn non_js_string_and_bigint_index_extern_ops_fail_closed_in_gvn_dce_and_effects(
         let mut bad_ws = dce::DceWorkspace::default();
         dce::run_scoped_with_workspace_and_interns(
             &mut bad_func,
-            &interns.types,
-            Some(interns),
-            &dce::Options::default(),
-            dce::DceScope::default(),
+            dce::DceRunEnv {
+                table: &interns.types,
+                interns: Some(interns),
+                options: dce::Options::default(),
+                scope: dce::DceScope::default(),
+            },
             &mut fresh_cache,
             &mut bad_w,
             &mut bad_ws,

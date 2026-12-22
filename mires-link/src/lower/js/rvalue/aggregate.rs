@@ -213,7 +213,10 @@ impl<'a> JsCx<'a> {
                     let result_val =
                         self.infer_raw_ptr_aggregate_result(ty, *pointee, data_val, meta_val);
                     self.build_fat_for_value(
-                        result_val, data_val, *pointee, true, data_ty, data, meta,
+                        Self::fat_ptr_spec(*pointee, true, data, meta)
+                            .with_data_ty(data_ty)
+                            .with_result_val(result_val)
+                            .with_data_val(data_val),
                     )
                 }
             }

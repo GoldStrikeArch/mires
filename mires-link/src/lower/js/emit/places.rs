@@ -1130,14 +1130,12 @@ impl<'a> JsCx<'a> {
         } else if matches!(value::kind(table, pointee), Some(TypeKind::Dynamic { .. })) {
             Ok(shim_call(ShimHelper::DynFromRaw, vec![data, len]))
         } else {
+            let mutable = self.is_fat_str_ptr(result_ty);
             self.build_fat_for_value(
-                Some(result),
-                Some(pointer),
-                pointee,
-                self.is_fat_str_ptr(result_ty),
-                Some(pointer_ty),
-                data,
-                len,
+                Self::fat_ptr_spec(pointee, mutable, data, len)
+                    .with_data_ty(Some(pointer_ty))
+                    .with_result_val(Some(result))
+                    .with_data_val(Some(pointer)),
             )
         }
     }

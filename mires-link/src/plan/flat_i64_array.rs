@@ -3704,21 +3704,28 @@ mod tests {
         interns
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "unit-test LinkItem/Func fixture builder"
-    )]
-    fn mk_fn_item(
-        name: &str,
+    struct FnItemSpec<'a> {
+        name: &'a str,
         item_hash: u64,
-        interns: Arc<Interns>,
         args: Vec<TypeId>,
         result: TypeId,
         exported: bool,
         ops: Vec<Op>,
         values: Vec<TypeId>,
         cells: Vec<TypeId>,
-    ) -> (JsName, LinkItem, Func) {
+    }
+
+    fn mk_fn_item(interns: Arc<Interns>, spec: FnItemSpec<'_>) -> (JsName, LinkItem, Func) {
+        let FnItemSpec {
+            name,
+            item_hash,
+            args,
+            result,
+            exported,
+            ops,
+            values,
+            cells,
+        } = spec;
         let js_name = JsName::new(name.to_owned());
         let item_id = ItemId {
             definition: DefinitionId {
@@ -3953,15 +3960,17 @@ mod tests {
             I64,              // 10
         ];
         let (n, item, func) = mk_fn_item(
-            "compress",
-            1,
             interns.clone(),
-            vec![MUT_STATE_STRUCT, MUT_ARR4, USIZE],
-            UNIT,
-            false,
-            ops,
-            values,
-            vec![ARR_U64_8],
+            FnItemSpec {
+                name: "compress",
+                item_hash: 1,
+                args: vec![MUT_STATE_STRUCT, MUT_ARR4, USIZE],
+                result: UNIT,
+                exported: false,
+                ops,
+                values,
+                cells: vec![ARR_U64_8],
+            },
         );
         let plan = run_plan(vec![(n, item, Some(func))]);
         assert_eq!(
@@ -3993,15 +4002,17 @@ mod tests {
         {
             let interns = Arc::new(base_interns());
             let (n, item, func) = mk_fn_item(
-                "exported_api",
-                10,
                 interns.clone(),
-                vec![REF_ARR8],
-                UNIT,
-                true,
-                Vec::new(),
-                vec![REF_ARR8],
-                Vec::new(),
+                FnItemSpec {
+                    name: "exported_api",
+                    item_hash: 10,
+                    args: vec![REF_ARR8],
+                    result: UNIT,
+                    exported: true,
+                    ops: Vec::new(),
+                    values: vec![REF_ARR8],
+                    cells: Vec::new(),
+                },
             );
             let plan = run_plan(vec![(n, item, Some(func))]);
             assert!(!plan.contains(&interns.types, ARR_U64_8));
@@ -4045,15 +4056,17 @@ mod tests {
                 },
             ];
             let (n, item, func) = mk_fn_item(
-                "coerce_escape",
-                11,
                 interns.clone(),
-                vec![REF_ARR8],
-                UNIT,
-                false,
-                ops,
-                vec![REF_ARR8, REF_SLICE_U64],
-                Vec::new(),
+                FnItemSpec {
+                    name: "coerce_escape",
+                    item_hash: 11,
+                    args: vec![REF_ARR8],
+                    result: UNIT,
+                    exported: false,
+                    ops,
+                    values: vec![REF_ARR8, REF_SLICE_U64],
+                    cells: Vec::new(),
+                },
             );
             let plan = run_plan(vec![(n, item, Some(func))]);
             assert!(!plan.contains(&interns.types, ARR_U64_8));
@@ -4103,15 +4116,17 @@ mod tests {
                 },
             ];
             let (n, item, func) = mk_fn_item(
-                "elem_escape",
-                12,
                 interns.clone(),
-                vec![MUT_ARR8],
-                UNIT,
-                false,
-                ops,
-                vec![MUT_ARR8, MUT_U64],
-                Vec::new(),
+                FnItemSpec {
+                    name: "elem_escape",
+                    item_hash: 12,
+                    args: vec![MUT_ARR8],
+                    result: UNIT,
+                    exported: false,
+                    ops,
+                    values: vec![MUT_ARR8, MUT_U64],
+                    cells: Vec::new(),
+                },
             );
             let plan = run_plan(vec![(n, item, Some(func))]);
             assert!(!plan.contains(&interns.types, ARR_U64_8));
@@ -4138,15 +4153,17 @@ mod tests {
                 origin: OriginId(0),
             }];
             let (n, item, func) = mk_fn_item(
-                "intrinsic_touch",
-                13,
                 interns.clone(),
-                vec![REF_ARR8],
-                UNIT,
-                false,
-                ops,
-                vec![REF_ARR8, ARR_U64_8],
-                Vec::new(),
+                FnItemSpec {
+                    name: "intrinsic_touch",
+                    item_hash: 13,
+                    args: vec![REF_ARR8],
+                    result: UNIT,
+                    exported: false,
+                    ops,
+                    values: vec![REF_ARR8, ARR_U64_8],
+                    cells: Vec::new(),
+                },
             );
             let plan = run_plan(vec![(n, item, Some(func))]);
             assert!(
@@ -4170,15 +4187,17 @@ mod tests {
                 origin: OriginId(0),
             }];
             let (n, item, func) = mk_fn_item(
-                "struct_raw_cast",
-                14,
                 interns.clone(),
-                vec![MUT_STATE_STRUCT],
-                UNIT,
-                false,
-                ops,
-                vec![MUT_STATE_STRUCT, RAW_U8],
-                Vec::new(),
+                FnItemSpec {
+                    name: "struct_raw_cast",
+                    item_hash: 14,
+                    args: vec![MUT_STATE_STRUCT],
+                    result: UNIT,
+                    exported: false,
+                    ops,
+                    values: vec![MUT_STATE_STRUCT, RAW_U8],
+                    cells: Vec::new(),
+                },
             );
             let plan = run_plan(vec![(n, item, Some(func))]);
             assert!(!plan.contains(&interns.types, ARR_U64_8));
@@ -4218,15 +4237,17 @@ mod tests {
             });
             let interns = Arc::new(interns_raw);
             let (n, item, func) = mk_fn_item(
-                "uses_union",
-                15,
                 interns.clone(),
-                vec![],
-                UNIT,
-                false,
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
+                FnItemSpec {
+                    name: "uses_union",
+                    item_hash: 15,
+                    args: vec![],
+                    result: UNIT,
+                    exported: false,
+                    ops: Vec::new(),
+                    values: Vec::new(),
+                    cells: Vec::new(),
+                },
             );
             let plan = run_plan(vec![(n, item, Some(func))]);
             assert!(!plan.contains(&interns.types, ARR_U64_8));
@@ -4237,15 +4258,17 @@ mod tests {
         {
             let interns = Arc::new(base_interns());
             let (fn_name, fn_item, fn_func) = mk_fn_item(
-                "internal_fn",
-                16,
                 interns.clone(),
-                vec![],
-                UNIT,
-                false,
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
+                FnItemSpec {
+                    name: "internal_fn",
+                    item_hash: 16,
+                    args: vec![],
+                    result: UNIT,
+                    exported: false,
+                    ops: Vec::new(),
+                    values: Vec::new(),
+                    cells: Vec::new(),
+                },
             );
             let vt_name = JsName::new("vtable_state".to_owned());
             let vt_body = Body::Vtable(VtableBody {
@@ -4494,15 +4517,17 @@ mod tests {
                 U64,           // 12
             ];
             let (n, item, func) = mk_fn_item(
-                "readonly_slice_iter",
-                21,
                 interns.clone(),
-                vec![REF_ARR8, USIZE],
-                UNIT,
-                false,
-                ops,
-                values,
-                Vec::new(),
+                FnItemSpec {
+                    name: "readonly_slice_iter",
+                    item_hash: 21,
+                    args: vec![REF_ARR8, USIZE],
+                    result: UNIT,
+                    exported: false,
+                    ops,
+                    values,
+                    cells: Vec::new(),
+                },
             );
             let plan = run_plan(vec![(n, item, Some(func))]);
             assert!(
@@ -4542,15 +4567,17 @@ mod tests {
             ];
             let values = vec![MUT_ARR8, USIZE, MUT_SLICE_U64, REF_U64, U64];
             let (n, item, func) = mk_fn_item(
-                "mut_slice_coerce",
-                22,
                 interns.clone(),
-                vec![MUT_ARR8, USIZE],
-                UNIT,
-                false,
-                ops,
-                values,
-                Vec::new(),
+                FnItemSpec {
+                    name: "mut_slice_coerce",
+                    item_hash: 22,
+                    args: vec![MUT_ARR8, USIZE],
+                    result: UNIT,
+                    exported: false,
+                    ops,
+                    values,
+                    cells: Vec::new(),
+                },
             );
             let plan = run_plan(vec![(n, item, Some(func))]);
             assert!(
@@ -4594,15 +4621,17 @@ mod tests {
             ];
             let values = vec![REF_ARR8, U64, REF_SLICE_U64, MUT_RAW_U64];
             let (n, item, func) = mk_fn_item(
-                "store_through_coerced",
-                23,
                 interns.clone(),
-                vec![REF_ARR8, U64],
-                UNIT,
-                false,
-                ops,
-                values,
-                Vec::new(),
+                FnItemSpec {
+                    name: "store_through_coerced",
+                    item_hash: 23,
+                    args: vec![REF_ARR8, U64],
+                    result: UNIT,
+                    exported: false,
+                    ops,
+                    values,
+                    cells: Vec::new(),
+                },
             );
             let plan = run_plan(vec![(n, item, Some(func))]);
             assert!(
@@ -4659,15 +4688,17 @@ mod tests {
             ];
             let values = vec![REF_ARR8, REF_SLICE_U64, RAW_U64];
             let (n, item, func) = mk_fn_item(
-                "escaping_raw_ptr",
-                24,
                 interns.clone(),
-                vec![REF_ARR8],
-                UNIT,
-                false,
-                ops,
-                values,
-                Vec::new(),
+                FnItemSpec {
+                    name: "escaping_raw_ptr",
+                    item_hash: 24,
+                    args: vec![REF_ARR8],
+                    result: UNIT,
+                    exported: false,
+                    ops,
+                    values,
+                    cells: Vec::new(),
+                },
             );
             let plan = run_plan(vec![(n, item, Some(func))]);
             assert!(
@@ -5198,15 +5229,17 @@ mod tests {
                 U64,              // 28
             ];
             let (n, item, mut func) = mk_fn_item(
-                "zip_iter_loop",
-                31,
                 interns.clone(),
-                vec![CLOSURE_ENV, MUT_ARR8, USIZE],
-                UNIT,
-                false,
-                entry_ops,
-                values,
-                Vec::new(),
+                FnItemSpec {
+                    name: "zip_iter_loop",
+                    item_hash: 31,
+                    args: vec![CLOSURE_ENV, MUT_ARR8, USIZE],
+                    result: UNIT,
+                    exported: false,
+                    ops: entry_ops,
+                    values,
+                    cells: Vec::new(),
+                },
             );
             func.blocks[RBlockId(0)].term =
                 RTerm::Goto(BlockTarget::new(RBlockId(1), vec![ValueId(17)]));
@@ -5299,15 +5332,17 @@ mod tests {
                 },
             ];
             let (n, item, func) = mk_fn_item(
-                "escaping_iter_call",
-                32,
                 interns.clone(),
-                vec![REF_ARR8],
-                UNIT,
-                false,
-                ops,
-                vec![REF_ARR8, REF_SLICE_U64, RAW_U64, NONNULL_U64, ITER_U64],
-                Vec::new(),
+                FnItemSpec {
+                    name: "escaping_iter_call",
+                    item_hash: 32,
+                    args: vec![REF_ARR8],
+                    result: UNIT,
+                    exported: false,
+                    ops,
+                    values: vec![REF_ARR8, REF_SLICE_U64, RAW_U64, NONNULL_U64, ITER_U64],
+                    cells: Vec::new(),
+                },
             );
             let plan = run_plan(vec![(n, item, Some(func))]);
             assert!(
@@ -5395,15 +5430,17 @@ mod tests {
                 },
             ];
             let (n, item, func) = mk_fn_item(
-                "non_none_drop_wrapper",
-                33,
                 interns.clone(),
-                vec![REF_ARR8],
-                UNIT,
-                false,
-                ops,
-                vec![REF_ARR8, REF_SLICE_U64, RAW_U64, NONNULL_U64, ITER_U64],
-                vec![ITER_U64],
+                FnItemSpec {
+                    name: "non_none_drop_wrapper",
+                    item_hash: 33,
+                    args: vec![REF_ARR8],
+                    result: UNIT,
+                    exported: false,
+                    ops,
+                    values: vec![REF_ARR8, REF_SLICE_U64, RAW_U64, NONNULL_U64, ITER_U64],
+                    cells: vec![ITER_U64],
+                },
             );
             let plan = run_plan(vec![(n, item, Some(func))]);
             assert!(
@@ -5452,15 +5489,17 @@ mod tests {
                 },
             ];
             let (n, item, func) = mk_fn_item(
-                "cross_slice_ptr_diff",
-                34,
                 interns.clone(),
-                vec![REF_ARR8, RAW_U64],
-                UNIT,
-                false,
-                ops,
-                vec![REF_ARR8, RAW_U64, REF_SLICE_U64, RAW_U64, USIZE],
-                Vec::new(),
+                FnItemSpec {
+                    name: "cross_slice_ptr_diff",
+                    item_hash: 34,
+                    args: vec![REF_ARR8, RAW_U64],
+                    result: UNIT,
+                    exported: false,
+                    ops,
+                    values: vec![REF_ARR8, RAW_U64, REF_SLICE_U64, RAW_U64, USIZE],
+                    cells: Vec::new(),
+                },
             );
             let plan = run_plan(vec![(n, item, Some(func))]);
             assert!(
@@ -5515,15 +5554,17 @@ mod tests {
                 },
             ];
             let (n, item, mut func) = mk_fn_item(
-                "return_iter_wrapper",
-                35,
                 interns.clone(),
-                vec![REF_ARR8],
-                ITER_U64,
-                false,
-                ops,
-                vec![REF_ARR8, REF_SLICE_U64, RAW_U64, NONNULL_U64, ITER_U64],
-                Vec::new(),
+                FnItemSpec {
+                    name: "return_iter_wrapper",
+                    item_hash: 35,
+                    args: vec![REF_ARR8],
+                    result: ITER_U64,
+                    exported: false,
+                    ops,
+                    values: vec![REF_ARR8, REF_SLICE_U64, RAW_U64, NONNULL_U64, ITER_U64],
+                    cells: Vec::new(),
+                },
             );
             func.blocks[RBlockId(0)].term = RTerm::Return(Some(ValueId(4)));
             let plan = run_plan(vec![(n, item, Some(func))]);
@@ -5679,15 +5720,17 @@ mod tests {
                 U64,             // 12
             ];
             let (n, item, func) = mk_fn_item(
-                "mut_iter_cell_step",
-                36,
                 interns.clone(),
-                vec![REF_ARR8, USIZE],
-                UNIT,
-                false,
-                ops,
-                values,
-                vec![ITER_U64],
+                FnItemSpec {
+                    name: "mut_iter_cell_step",
+                    item_hash: 36,
+                    args: vec![REF_ARR8, USIZE],
+                    result: UNIT,
+                    exported: false,
+                    ops,
+                    values,
+                    cells: vec![ITER_U64],
+                },
             );
             let plan = run_plan(vec![(n, item, Some(func))]);
             assert!(
@@ -5821,15 +5864,17 @@ mod tests {
                 },
             ];
             let (n, item, func) = mk_fn_item(
-                "from_fn_assume_init",
-                41,
                 interns.clone(),
-                vec![ARR_MU_U64_16],
-                ARR_U64_16,
-                false,
-                ops,
-                vec![ARR_MU_U64_16, ARR_U64_16],
-                Vec::new(),
+                FnItemSpec {
+                    name: "from_fn_assume_init",
+                    item_hash: 41,
+                    args: vec![ARR_MU_U64_16],
+                    result: ARR_U64_16,
+                    exported: false,
+                    ops,
+                    values: vec![ARR_MU_U64_16, ARR_U64_16],
+                    cells: Vec::new(),
+                },
             );
             let plan = run_plan(vec![(n, item, Some(func))]);
             assert!(
@@ -5859,15 +5904,17 @@ mod tests {
                 origin: OriginId(0),
             }];
             let (n, item, func) = mk_fn_item(
-                "reverse_transmute",
-                42,
                 interns.clone(),
-                vec![ARR_U64_16],
-                ARR_MU_U64_16,
-                false,
-                ops,
-                vec![ARR_U64_16, ARR_MU_U64_16],
-                Vec::new(),
+                FnItemSpec {
+                    name: "reverse_transmute",
+                    item_hash: 42,
+                    args: vec![ARR_U64_16],
+                    result: ARR_MU_U64_16,
+                    exported: false,
+                    ops,
+                    values: vec![ARR_U64_16, ARR_MU_U64_16],
+                    cells: Vec::new(),
+                },
             );
             let plan = run_plan(vec![(n, item, Some(func))]);
             assert!(
@@ -5931,15 +5978,17 @@ mod tests {
                 },
             ];
             mk_fn_item(
-                "bad_disqualifier",
-                901,
                 interns.clone(),
-                vec![REF_ARR8],
-                UNIT,
-                false,
-                ops,
-                vec![REF_ARR8, REF_SLICE_U64],
-                Vec::new(),
+                FnItemSpec {
+                    name: "bad_disqualifier",
+                    item_hash: 901,
+                    args: vec![REF_ARR8],
+                    result: UNIT,
+                    exported: false,
+                    ops,
+                    values: vec![REF_ARR8, REF_SLICE_U64],
+                    cells: Vec::new(),
+                },
             )
         };
         let mk_vtable_item = || {
@@ -5995,15 +6044,17 @@ mod tests {
                     root_cells: Vec<TypeId>,
                     include_vtable: bool| {
             let (root_name, mut root_item, root_func) = mk_fn_item(
-                "entry_root",
-                900,
                 interns.clone(),
-                Vec::new(),
-                UNIT,
-                true,
-                root_ops,
-                root_values,
-                root_cells,
+                FnItemSpec {
+                    name: "entry_root",
+                    item_hash: 900,
+                    args: Vec::new(),
+                    result: UNIT,
+                    exported: true,
+                    ops: root_ops,
+                    values: root_values,
+                    cells: root_cells,
+                },
             );
             let (bad_name, bad_item, bad_func) = mk_bad_fn();
             // Stale pre-O `item.refs` always points to `bad_disqualifier`!

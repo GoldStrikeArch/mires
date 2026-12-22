@@ -310,16 +310,16 @@ pub(crate) fn rewrite_collection_with_config_and_rcfree(
     let validated = validate_collection_desc_with_rcfree(cx, kind, map_ty, committed_rcfree)?;
     let mut helpers = BTreeSet::new();
     let mut refs = BTreeSet::new();
-    let statements = emit_collection_op(
+    let statements = emit_collection_op(CollectionOpCall {
         cx,
         kind,
         op,
         storage,
         cfg,
-        &validated,
-        &mut helpers,
-        &mut refs,
-    )?;
+        validated: &validated,
+        helpers: &mut helpers,
+        refs: &mut refs,
+    })?;
     let parameters = (0..expected_params)
         .map(|i| format!("$native{i}"))
         .collect();
@@ -331,20 +331,31 @@ pub(crate) fn rewrite_collection_with_config_and_rcfree(
     })
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "pub(super) entrypoint shared with btree.rs; delegates immediately to CollectionEmitter"
-)]
+/// Arguments to [`emit_collection_op`].
+pub(super) struct CollectionOpCall<'a, 'b> {
+    pub(super) cx: &'b LowerCx<'a>,
+    pub(super) kind: NativeCollectionKind,
+    pub(super) op: MapOp,
+    pub(super) storage: MapStorage,
+    pub(super) cfg: MapLowerConfig,
+    pub(super) validated: &'b ValidatedCollection<'a>,
+    pub(super) helpers: &'b mut BTreeSet<ShimHelper>,
+    pub(super) refs: &'b mut BTreeSet<JsName>,
+}
+
 pub(super) fn emit_collection_op(
-    cx: &LowerCx<'_>,
-    kind: NativeCollectionKind,
-    op: MapOp,
-    storage: MapStorage,
-    cfg: MapLowerConfig,
-    validated: &ValidatedCollection<'_>,
-    helpers: &mut BTreeSet<ShimHelper>,
-    refs: &mut BTreeSet<JsName>,
+    call: CollectionOpCall<'_, '_>,
 ) -> Result<Vec<Stmt>, SemanticDecline> {
+    let CollectionOpCall {
+        cx,
+        kind,
+        op,
+        storage,
+        cfg,
+        validated,
+        helpers,
+        refs,
+    } = call;
     match storage {
         MapStorage::Tier1(layout) => {
             if cfg.preserve_key {

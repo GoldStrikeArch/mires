@@ -49,7 +49,6 @@ pub(super) fn ty_may_carry_str(table: &TypeTable, ty: TypeId) -> bool {
             // Bare unsized `str` (behind `&mut str`, `*const str`, `*mut str`, `Box<str>`,
             // `Rc<str>`, `Arc<str>`, or a DST struct tail) always uses fat-slice representation in
             // both modes; only shared `&str` (`is_const_str_ptr` above) changes across `R`/`!R`.
-            TypeKind::Str => {}
             TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
                 stack.push(*pointee);
             }
@@ -80,7 +79,16 @@ pub(super) fn ty_may_carry_str(table: &TypeTable, ty: TypeId) -> bool {
                 stack.extend(coro.upvars.iter().copied());
                 stack.extend(coro.saved_locals.iter().map(|s| s.ty));
             }
-            _ => {}
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Str
+            | TypeKind::Never
+            | TypeKind::Pattern(_)
+            | TypeKind::Opaque
+            | TypeKind::FnDef { .. }
+            | TypeKind::Foreign(_) => {}
         }
     }
     false
@@ -137,7 +145,7 @@ fn collect_const_region_refs<'a>(
                     statics.insert(name);
                 }
             }
-            _ => {}
+            ConstTreeRef::Global(GlobalReference::Type(_)) => {}
         }
         ControlFlow::<()>::Continue(())
     });
@@ -320,30 +328,28 @@ fn collect_func_region_refs<'a, 'n>(
         for &b_idx in af.facts.flow.reached_blocks() {
             for op in af.func.blocks[b_idx].all_ops() {
                 match &op.kind {
-                    OpKind::Call {
-                        callee: RCallee::Direct { link_name, .. },
-                        ..
-                    } => {
-                        if let Some(callee) = af.interns.str(*link_name) {
-                            if by_name.contains_key(callee) {
-                                callees.insert(callee);
-                            } else if !native_bodies.is_empty() {
-                                if let Some((rk, _)) = native_bodies.get_key_value(callee) {
-                                    repr_refs.insert(rk.as_str());
+                    OpKind::Call { callee, .. } => {
+                        if let RCallee::Direct { link_name, .. } = callee {
+                            if let Some(callee) = af.interns.str(*link_name) {
+                                if by_name.contains_key(callee) {
+                                    callees.insert(callee);
+                                } else if !native_bodies.is_empty() {
+                                    if let Some((rk, _)) = native_bodies.get_key_value(callee) {
+                                        repr_refs.insert(rk.as_str());
+                                    }
                                 }
                             }
                         }
                     }
-                    OpKind::Drop {
-                        glue: DropGlue::Direct(target),
-                        ..
-                    } => {
-                        if let Some(callee) = af.interns.str(target.link_name) {
-                            if by_name.contains_key(callee) {
-                                callees.insert(callee);
-                            } else if !native_bodies.is_empty() {
-                                if let Some((rk, _)) = native_bodies.get_key_value(callee) {
-                                    repr_refs.insert(rk.as_str());
+                    OpKind::Drop { glue, .. } => {
+                        if let DropGlue::Direct(target) = glue {
+                            if let Some(callee) = af.interns.str(target.link_name) {
+                                if by_name.contains_key(callee) {
+                                    callees.insert(callee);
+                                } else if !native_bodies.is_empty() {
+                                    if let Some((rk, _)) = native_bodies.get_key_value(callee) {
+                                        repr_refs.insert(rk.as_str());
+                                    }
                                 }
                             }
                         }
@@ -362,33 +368,53 @@ fn collect_func_region_refs<'a, 'n>(
                             vtables.insert(name);
                         }
                     }
-                    OpKind::Cast {
-                        kind: CastKind::PointerCoercion,
-                        v,
-                        from,
-                        to,
-                    } => {
-                        let src_ty = af.func.values[*v].ty;
-                        let peeled_src = ty_table.peeled(src_ty);
-                        if let Some(TypeKind::FnDef {
-                            instance: Some(d), ..
-                        }) = ty_table.get(peeled_src).map(|d| &d.kind)
-                        {
-                            if let Some(name) = af.interns.str(d.link_name) {
-                                fn_ptrs.insert(name);
+                    OpKind::Cast { kind, v, from, to } => {
+                        if *kind == CastKind::PointerCoercion {
+                            let src_ty = af.func.values[*v].ty;
+                            let peeled_src = ty_table.peeled(src_ty);
+                            if let Some(TypeKind::FnDef {
+                                instance: Some(d), ..
+                            }) = ty_table.get(peeled_src).map(|d| &d.kind)
+                            {
+                                if let Some(name) = af.interns.str(d.link_name) {
+                                    fn_ptrs.insert(name);
+                                }
                             }
+                            collect_unsize_vtables(
+                                ty_table,
+                                vtables_index,
+                                all_vtable_names,
+                                *from,
+                                *to,
+                                &mut vtables,
+                                0,
+                            );
                         }
-                        collect_unsize_vtables(
-                            ty_table,
-                            vtables_index,
-                            all_vtable_names,
-                            *from,
-                            *to,
-                            &mut vtables,
-                            0,
-                        );
                     }
-                    _ => {}
+                    OpKind::Copy(_)
+                    | OpKind::Move(_)
+                    | OpKind::Aggregate { .. }
+                    | OpKind::Repeat { .. }
+                    | OpKind::Field { .. }
+                    | OpKind::SetField { .. }
+                    | OpKind::Discriminant(_)
+                    | OpKind::SetDiscriminant { .. }
+                    | OpKind::CellAlloc(_)
+                    | OpKind::CellLoad(_)
+                    | OpKind::CellStore { .. }
+                    | OpKind::BorrowView { .. }
+                    | OpKind::RawView { .. }
+                    | OpKind::SliceView { .. }
+                    | OpKind::Deref(_)
+                    | OpKind::StoreThrough { .. }
+                    | OpKind::Binary { .. }
+                    | OpKind::Unary { .. }
+                    | OpKind::Intrinsic { .. }
+                    | OpKind::Host { .. }
+                    | OpKind::Assert { .. }
+                    | OpKind::SpillRead(_)
+                    | OpKind::SpillWrite { .. }
+                    | OpKind::NativeMap(_) => {}
                 }
             }
         }

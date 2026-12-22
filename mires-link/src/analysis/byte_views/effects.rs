@@ -94,7 +94,24 @@ impl<'a> ByteViewFuncCx<'a> {
                         self.is_multiple_of_rec(*l, elem_size, seen)
                             && self.is_multiple_of_rec(*r, elem_size, seen)
                     }
-                    _ => false,
+                    BinaryOp::AddWithOverflow
+                    | BinaryOp::SubWithOverflow
+                    | BinaryOp::MulWithOverflow
+                    | BinaryOp::Div
+                    | BinaryOp::Rem
+                    | BinaryOp::BitXor
+                    | BinaryOp::BitAnd
+                    | BinaryOp::BitOr
+                    | BinaryOp::Shr
+                    | BinaryOp::ShrUnchecked
+                    | BinaryOp::Eq
+                    | BinaryOp::Lt
+                    | BinaryOp::Le
+                    | BinaryOp::Ne
+                    | BinaryOp::Ge
+                    | BinaryOp::Gt
+                    | BinaryOp::Cmp
+                    | BinaryOp::Offset => false,
                 }
             }
             OpKind::Field { base, field: 0, .. } => {
@@ -117,7 +134,32 @@ impl<'a> ByteViewFuncCx<'a> {
                 }
                 false
             }
-            _ => false,
+            OpKind::Const(_)
+            | OpKind::Aggregate { .. }
+            | OpKind::Repeat { .. }
+            | OpKind::Field { .. }
+            | OpKind::SetField { .. }
+            | OpKind::Discriminant(_)
+            | OpKind::SetDiscriminant { .. }
+            | OpKind::CellAlloc(_)
+            | OpKind::CellLoad(_)
+            | OpKind::CellStore { .. }
+            | OpKind::BorrowView { .. }
+            | OpKind::RawView { .. }
+            | OpKind::SliceView { .. }
+            | OpKind::Deref(_)
+            | OpKind::StoreThrough { .. }
+            | OpKind::Unary { .. }
+            | OpKind::Cast { .. }
+            | OpKind::Call { .. }
+            | OpKind::Intrinsic { .. }
+            | OpKind::Host { .. }
+            | OpKind::Drop { .. }
+            | OpKind::Assert { .. }
+            | OpKind::SpillRead(_)
+            | OpKind::SpillWrite { .. }
+            | OpKind::NativeMap(_)
+            | OpKind::VtableEq { .. } => false,
         }
     }
 
@@ -148,7 +190,33 @@ impl<'a> ByteViewFuncCx<'a> {
                             ..
                         } if (*l == v && self.zero_consts[*r])
                             || (*r == v && self.zero_consts[*l]) => {}
-                        _ => return false,
+                        OpKind::Const(_)
+                        | OpKind::Aggregate { .. }
+                        | OpKind::Repeat { .. }
+                        | OpKind::Field { .. }
+                        | OpKind::SetField { .. }
+                        | OpKind::Discriminant(_)
+                        | OpKind::SetDiscriminant { .. }
+                        | OpKind::CellAlloc(_)
+                        | OpKind::CellLoad(_)
+                        | OpKind::CellStore { .. }
+                        | OpKind::BorrowView { .. }
+                        | OpKind::RawView { .. }
+                        | OpKind::SliceView { .. }
+                        | OpKind::Deref(_)
+                        | OpKind::StoreThrough { .. }
+                        | OpKind::Binary { .. }
+                        | OpKind::Unary { .. }
+                        | OpKind::Cast { .. }
+                        | OpKind::Call { .. }
+                        | OpKind::Intrinsic { .. }
+                        | OpKind::Host { .. }
+                        | OpKind::Drop { .. }
+                        | OpKind::Assert { .. }
+                        | OpKind::SpillRead(_)
+                        | OpKind::SpillWrite { .. }
+                        | OpKind::NativeMap(_)
+                        | OpKind::VtableEq { .. } => return false,
                     },
                 }
             }
@@ -165,16 +233,24 @@ impl<'a> ByteViewFuncCx<'a> {
         };
         let is_ptr_to_int = match &op.kind {
             OpKind::Cast {
-                kind: CastKind::PointerExposeProvenance,
-                v: src,
-                ..
-            } => *src == v,
-            OpKind::Cast {
-                kind: CastKind::Transmute,
+                kind,
                 v: src,
                 from,
                 to,
-            } => *src == v && is_thin_ptr_to_usize(self.table, *from, *to),
+            } => match kind {
+                CastKind::PointerExposeProvenance => *src == v,
+                CastKind::Transmute => *src == v && is_thin_ptr_to_usize(self.table, *from, *to),
+                CastKind::PointerWithExposedProvenance
+                | CastKind::PointerCoercion
+                | CastKind::IntToInt
+                | CastKind::FloatToInt
+                | CastKind::FloatToFloat
+                | CastKind::IntToFloat
+                | CastKind::PtrToPtr
+                | CastKind::FnPtrToPtr
+                | CastKind::Subtype
+                | CastKind::DynUpcast { .. } => false,
+            },
             OpKind::Intrinsic {
                 name, args, types, ..
             } => {
@@ -190,7 +266,33 @@ impl<'a> ByteViewFuncCx<'a> {
                         is_thin_ptr_to_usize(self.table, from, to)
                     }
             }
-            _ => false,
+            OpKind::Const(_)
+            | OpKind::Copy(_)
+            | OpKind::Move(_)
+            | OpKind::Aggregate { .. }
+            | OpKind::Repeat { .. }
+            | OpKind::Field { .. }
+            | OpKind::SetField { .. }
+            | OpKind::Discriminant(_)
+            | OpKind::SetDiscriminant { .. }
+            | OpKind::CellAlloc(_)
+            | OpKind::CellLoad(_)
+            | OpKind::CellStore { .. }
+            | OpKind::BorrowView { .. }
+            | OpKind::RawView { .. }
+            | OpKind::SliceView { .. }
+            | OpKind::Deref(_)
+            | OpKind::StoreThrough { .. }
+            | OpKind::Binary { .. }
+            | OpKind::Unary { .. }
+            | OpKind::Call { .. }
+            | OpKind::Host { .. }
+            | OpKind::Drop { .. }
+            | OpKind::Assert { .. }
+            | OpKind::SpillRead(_)
+            | OpKind::SpillWrite { .. }
+            | OpKind::NativeMap(_)
+            | OpKind::VtableEq { .. } => false,
         };
         is_ptr_to_int && self.only_used_for_zero_equality(res)
     }
@@ -236,8 +338,35 @@ impl<'a> ByteViewFuncCx<'a> {
                             ..
                         } if (*l == v && self.is_null_or_zero_const(*r))
                             || (*r == v && self.is_null_or_zero_const(*l)) => {}
-                        _ if self.is_ptr_to_usize_zero_check(op, v) => {}
-                        _ => return false,
+                        OpKind::Cast { .. } | OpKind::Intrinsic { .. }
+                            if self.is_ptr_to_usize_zero_check(op, v) => {}
+                        OpKind::Const(_)
+                        | OpKind::Aggregate { .. }
+                        | OpKind::Repeat { .. }
+                        | OpKind::Field { .. }
+                        | OpKind::SetField { .. }
+                        | OpKind::Discriminant(_)
+                        | OpKind::SetDiscriminant { .. }
+                        | OpKind::CellAlloc(_)
+                        | OpKind::CellLoad(_)
+                        | OpKind::CellStore { .. }
+                        | OpKind::BorrowView { .. }
+                        | OpKind::RawView { .. }
+                        | OpKind::SliceView { .. }
+                        | OpKind::Deref(_)
+                        | OpKind::StoreThrough { .. }
+                        | OpKind::Binary { .. }
+                        | OpKind::Unary { .. }
+                        | OpKind::Cast { .. }
+                        | OpKind::Call { .. }
+                        | OpKind::Intrinsic { .. }
+                        | OpKind::Host { .. }
+                        | OpKind::Drop { .. }
+                        | OpKind::Assert { .. }
+                        | OpKind::SpillRead(_)
+                        | OpKind::SpillWrite { .. }
+                        | OpKind::NativeMap(_)
+                        | OpKind::VtableEq { .. } => return false,
                     },
                 }
             }
@@ -362,17 +491,46 @@ impl<'a> ByteViewFuncCx<'a> {
             };
             match &op.kind {
                 OpKind::Copy(v) | OpKind::Move(v) => cur = *v,
-                OpKind::Cast {
-                    kind:
-                        CastKind::PointerWithExposedProvenance
-                        | CastKind::PtrToPtr
-                        | CastKind::PointerCoercion
-                        | CastKind::IntToInt
-                        | CastKind::Transmute,
-                    v,
-                    ..
-                } => cur = *v,
-                _ => return false,
+                OpKind::Cast { kind, v, .. } => match kind {
+                    CastKind::PointerWithExposedProvenance
+                    | CastKind::PtrToPtr
+                    | CastKind::PointerCoercion
+                    | CastKind::IntToInt
+                    | CastKind::Transmute => cur = *v,
+                    CastKind::PointerExposeProvenance
+                    | CastKind::FloatToInt
+                    | CastKind::FloatToFloat
+                    | CastKind::IntToFloat
+                    | CastKind::FnPtrToPtr
+                    | CastKind::Subtype
+                    | CastKind::DynUpcast { .. } => return false,
+                },
+                OpKind::Const(_)
+                | OpKind::Aggregate { .. }
+                | OpKind::Repeat { .. }
+                | OpKind::Field { .. }
+                | OpKind::SetField { .. }
+                | OpKind::Discriminant(_)
+                | OpKind::SetDiscriminant { .. }
+                | OpKind::CellAlloc(_)
+                | OpKind::CellLoad(_)
+                | OpKind::CellStore { .. }
+                | OpKind::BorrowView { .. }
+                | OpKind::RawView { .. }
+                | OpKind::SliceView { .. }
+                | OpKind::Deref(_)
+                | OpKind::StoreThrough { .. }
+                | OpKind::Binary { .. }
+                | OpKind::Unary { .. }
+                | OpKind::Call { .. }
+                | OpKind::Intrinsic { .. }
+                | OpKind::Host { .. }
+                | OpKind::Drop { .. }
+                | OpKind::Assert { .. }
+                | OpKind::SpillRead(_)
+                | OpKind::SpillWrite { .. }
+                | OpKind::NativeMap(_)
+                | OpKind::VtableEq { .. } => return false,
             }
         }
         false
@@ -606,7 +764,7 @@ impl<'a> ByteViewFuncCx<'a> {
                 }
                 CallEffect::Escape
             }
-            _ => CallEffect::Escape,
+            RCallee::Indirect { .. } | RCallee::Virtual { .. } => CallEffect::Escape,
         }
     }
 }
@@ -742,10 +900,10 @@ pub(super) fn same_byte_ptr_or_slice_to_byte_ptr(
     else {
         return false;
     };
-    let from_elem = match value::kind(table, table.peeled(fp)) {
-        Some(TypeKind::Slice(e)) => table.peeled(*e),
-        _ => return false,
+    let Some(TypeKind::Slice(e)) = value::kind(table, table.peeled(fp)) else {
+        return false;
     };
+    let from_elem = table.peeled(*e);
     matches!(
         (
             value::kind(table, from_elem),

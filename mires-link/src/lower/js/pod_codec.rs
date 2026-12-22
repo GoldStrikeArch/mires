@@ -16,6 +16,8 @@ use mires_object::jir::types::{
 };
 use mires_runtime::rt_helper::ShimHelper;
 
+use crate::analysis::vocab::Types;
+
 use super::ast_util::rt_member_expr;
 use super::unsize::POINTER_BITS;
 use super::{value, JsCx};
@@ -292,6 +294,14 @@ fn niche_field_offset_and_width_at(
     matches!(bits, 8 | 16 | 32 | 64 | 128).then_some((offset, bits))
 }
 
+/// Borrowed context threaded through recursive POD layout classification.
+#[derive(Clone, Copy)]
+struct PodClassifyCx<'a> {
+    types: Types<'a>,
+    policy: ThinPtrPolicy,
+    pod_flat: Option<&'a crate::plan::pod_flat::PodFlatPlan>,
+}
+
 /// Classifies `ty` into a recursive [`PodNode`] layout tree, or `None` if `ty` has an
 /// unrepresentable / non-POD shape (unsized, fat pointer, non-transparent union, multi-payload
 /// enum, native `Vec`/`String`/`BTreeMap` carrier, or missing field offsets).
@@ -302,7 +312,12 @@ pub(crate) fn classify_pod_with_pod_flat(
     policy: ThinPtrPolicy,
     pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
 ) -> Option<PodNode> {
-    classify_pod_at(table, interns, ty, policy, 0, pod_flat)
+    let cx = PodClassifyCx {
+        types: Types { table, interns },
+        policy,
+        pod_flat,
+    };
+    classify_pod_at(cx, ty, 0)
 }
 
 #[cfg(test)]
@@ -315,17 +330,12 @@ pub(crate) fn classify_pod(
     classify_pod_with_pod_flat(table, interns, ty, policy, None)
 }
 
-fn classify_pod_at(
-    table: &TypeTable,
-    interns: &Interns,
-    ty: TypeId,
-    policy: ThinPtrPolicy,
-    depth: usize,
-    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
-) -> Option<PodNode> {
+fn classify_pod_at(cx: PodClassifyCx<'_>, ty: TypeId, depth: usize) -> Option<PodNode> {
     if depth >= MAX_POD_DEPTH {
         return None;
     }
+    let Types { table, interns } = cx.types;
+    let policy = cx.policy;
     let peeled = table.peeled(ty);
     let desc = table.get(peeled)?;
     if !desc.layout.is_sized() {
@@ -341,7 +351,7 @@ fn classify_pod_at(
         return None;
     }
 
-    if let Some(layout) = pod_flat.and_then(|p| p.get(table, peeled)) {
+    if let Some(layout) = cx.pod_flat.and_then(|p| p.get(table, peeled)) {
         if layout.len != total_size {
             return None;
         }
@@ -396,7 +406,7 @@ fn classify_pod_at(
             if elem_size.checked_mul(*length) != Some(total_size) {
                 return None;
             }
-            let elem = classify_pod_at(table, interns, *element, policy, depth + 1, pod_flat)?;
+            let elem = classify_pod_at(cx, *element, depth + 1)?;
             Some(PodNode::Array {
                 elem: Box::new(elem),
                 elem_size,
@@ -428,7 +438,7 @@ fn classify_pod_at(
                     }
                     _ => i as u32,
                 };
-                let node = classify_pod_at(table, interns, fdesc.ty, policy, depth + 1, pod_flat)?;
+                let node = classify_pod_at(cx, fdesc.ty, depth + 1)?;
                 fields.push(PodField {
                     access: PodFieldAccess::Index(idx),
                     offset: fdesc.offset,
@@ -458,7 +468,7 @@ fn classify_pod_at(
                 if fdesc.offset.checked_add(fsize)? > total_size {
                     return None;
                 }
-                let node = classify_pod_at(table, interns, fdesc.ty, policy, depth + 1, pod_flat)?;
+                let node = classify_pod_at(cx, fdesc.ty, depth + 1)?;
                 fields.push(PodField {
                     access: PodFieldAccess::Name(key),
                     offset: fdesc.offset,
@@ -476,35 +486,26 @@ fn classify_pod_at(
                 },
             ..
         } => classify_pod_enum(
-            table,
-            interns,
+            cx,
             peeled,
             total_size,
             variants.as_slice(),
             tag_layout,
-            policy,
             depth,
-            pod_flat,
         ),
         _ => None,
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "enum POD classifier factored out of classify_pod_at to keep both concise"
-)]
 fn classify_pod_enum(
-    table: &TypeTable,
-    interns: &Interns,
+    cx: PodClassifyCx<'_>,
     peeled: TypeId,
     total_size: u64,
     variants: &[VariantDescriptor],
     tag_layout: &EnumTagLayout,
-    policy: ThinPtrPolicy,
     depth: usize,
-    pod_flat: Option<&crate::plan::pod_flat::PodFlatPlan>,
 ) -> Option<PodNode> {
+    let Types { table, interns } = cx.types;
     let enum_repr = table.enum_repr(peeled);
     if let Some(EnumRepr::Wire(WireEnumRepr::Number { width, signed })) = enum_repr {
         if u64::from(width.bytes()) == total_size {
@@ -583,7 +584,7 @@ fn classify_pod_enum(
         if fdesc.offset.checked_add(fsize)? > total_size {
             return None;
         }
-        let node = classify_pod_at(table, interns, fdesc.ty, policy, depth + 1, pod_flat)?;
+        let node = classify_pod_at(cx, fdesc.ty, depth + 1)?;
         untagged_fields.push(PodNicheField {
             key: fdesc.key,
             offset: fdesc.offset,

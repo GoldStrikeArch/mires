@@ -122,18 +122,16 @@ pub(super) fn plan_and_screen_miss_partitions(
             });
         let abi_excluded = local_excluded_owned.as_ref().unwrap_or(base_abi_excluded);
         let candidate = AbiPlan::plan_partition_local(
-            table,
-            part_funcs,
-            &part_owned,
-            &work.slice.local_only_callees,
-            &plan.spill_prefix,
-            &plan.sentinel_err,
-            env.opts,
-            abi_excluded,
-            op_policy,
-            opaque_types.as_ref(),
-            Some(&part_effects),
-            host_str,
+            AbiPlan::input(table, part_funcs, env.opts, abi_excluded, op_policy)
+                .with_opaque_types(opaque_types.as_ref())
+                .with_precomputed_effects(Some(&part_effects))
+                .with_host_str(host_str),
+            AbiPlan::partition_scope(
+                &part_owned,
+                &work.slice.local_only_callees,
+                &plan.spill_prefix,
+                &plan.sentinel_err,
+            ),
         );
         if candidate.is_empty() {
             candidate

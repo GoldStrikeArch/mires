@@ -13,7 +13,8 @@ use crate::jsast;
 use crate::lower::bstr::{self, Crossing};
 use crate::lower::js::constant::{resolve_location_field_keys, LocationKeysOutcome};
 use crate::lower::js::export_boundary::{
-    format_boundary_export_name, needs_js_export_wrapper_with_checks, BoundaryCx, MarshalRecorder,
+    format_boundary_export_name, needs_js_export_wrapper_with_checks, BoundaryCx,
+    ExportWrapperSpec, MarshalRecorder,
 };
 use crate::lower::js::value;
 use crate::lower::StrWireRepr;
@@ -377,12 +378,14 @@ pub(super) fn js_export_facades(
             .map(|dts| dts.params.iter().map(|p| p.name.clone()).collect());
         if let Some(decl) = pool.build_export_wrapper_named_with_checks(
             &boundary,
-            name.as_str(),
-            inner.as_str(),
-            signature,
-            param_names.as_deref(),
-            loc_arg,
-            *checks,
+            ExportWrapperSpec {
+                export_name: name.as_str(),
+                inner_name: inner.as_str(),
+                sig: signature,
+                param_names: param_names.as_deref(),
+                loc_arg,
+                boundary_checks: *checks,
+            },
         ) {
             reserved_inners.insert(inner.clone());
             facades.push((name.clone(), inner, decl));

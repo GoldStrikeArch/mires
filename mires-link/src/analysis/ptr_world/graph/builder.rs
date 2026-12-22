@@ -226,21 +226,52 @@ impl<'a, I: PtrItemLookup> LocalUfBuilder<'a, I> {
                         OpKind::Copy(src) | OpKind::Move(src) => {
                             self.pointee_targets.get(src).copied()
                         }
-                        OpKind::Cast {
-                            kind:
-                                CastKind::PtrToPtr
-                                | CastKind::PointerCoercion
-                                | CastKind::Subtype
-                                | CastKind::DynUpcast { .. },
-                            v,
-                            from,
-                            to,
-                        } if is_direct_ptr_or_ref(table, *from)
-                            && is_direct_ptr_or_ref(table, *to) =>
-                        {
-                            self.pointee_targets.get(v).copied()
-                        }
-                        _ => None,
+                        OpKind::Cast { kind, v, from, to } => match kind {
+                            CastKind::PtrToPtr
+                            | CastKind::PointerCoercion
+                            | CastKind::Subtype
+                            | CastKind::DynUpcast { .. } => {
+                                if is_direct_ptr_or_ref(table, *from)
+                                    && is_direct_ptr_or_ref(table, *to)
+                                {
+                                    self.pointee_targets.get(v).copied()
+                                } else {
+                                    None
+                                }
+                            }
+                            CastKind::PointerExposeProvenance
+                            | CastKind::PointerWithExposedProvenance
+                            | CastKind::IntToInt
+                            | CastKind::FloatToInt
+                            | CastKind::FloatToFloat
+                            | CastKind::IntToFloat
+                            | CastKind::FnPtrToPtr
+                            | CastKind::Transmute => None,
+                        },
+                        OpKind::Const(_)
+                        | OpKind::Aggregate { .. }
+                        | OpKind::Repeat { .. }
+                        | OpKind::Field { .. }
+                        | OpKind::SetField { .. }
+                        | OpKind::Discriminant(_)
+                        | OpKind::SetDiscriminant { .. }
+                        | OpKind::CellAlloc(_)
+                        | OpKind::CellLoad(_)
+                        | OpKind::CellStore { .. }
+                        | OpKind::SliceView { .. }
+                        | OpKind::Deref(_)
+                        | OpKind::StoreThrough { .. }
+                        | OpKind::Binary { .. }
+                        | OpKind::Unary { .. }
+                        | OpKind::Call { .. }
+                        | OpKind::Intrinsic { .. }
+                        | OpKind::Host { .. }
+                        | OpKind::Drop { .. }
+                        | OpKind::Assert { .. }
+                        | OpKind::SpillRead(_)
+                        | OpKind::SpillWrite { .. }
+                        | OpKind::NativeMap(_)
+                        | OpKind::VtableEq { .. } => None,
                     };
                     if let Some(pt) = found {
                         self.pointee_targets.insert(res, pt);
@@ -647,7 +678,28 @@ impl<'a, I: PtrItemLookup> LocalUfBuilder<'a, I> {
                         .add_flag(self.uf.val(r), |f| f.set(ComponentFlags::HAS_W2_DEMAND));
                 }
             }
-            _ => {}
+            BinaryOp::Add
+            | BinaryOp::AddUnchecked
+            | BinaryOp::AddWithOverflow
+            | BinaryOp::Sub
+            | BinaryOp::SubUnchecked
+            | BinaryOp::SubWithOverflow
+            | BinaryOp::Mul
+            | BinaryOp::MulUnchecked
+            | BinaryOp::MulWithOverflow
+            | BinaryOp::Div
+            | BinaryOp::Rem
+            | BinaryOp::Shl
+            | BinaryOp::ShlUnchecked
+            | BinaryOp::Shr
+            | BinaryOp::ShrUnchecked
+            | BinaryOp::Eq
+            | BinaryOp::Lt
+            | BinaryOp::Le
+            | BinaryOp::Ne
+            | BinaryOp::Ge
+            | BinaryOp::Gt
+            | BinaryOp::Cmp => {}
         }
     }
 
@@ -1346,10 +1398,17 @@ impl<'a, I: PtrItemLookup> LocalUfBuilder<'a, I> {
                     }
                 }
             }
-            RTerm::Throw(Some(v)) if self.value_carries_ptr(*v) => {
-                self.uf.link_node(self.uf.val(*v), PtrNode::OpaqueExternal);
+            RTerm::Throw(Some(v)) => {
+                if self.value_carries_ptr(*v) {
+                    self.uf.link_node(self.uf.val(*v), PtrNode::OpaqueExternal);
+                }
             }
-            _ => {}
+            RTerm::Return(None)
+            | RTerm::Throw(None)
+            | RTerm::Goto(_)
+            | RTerm::Switch { .. }
+            | RTerm::Unreachable
+            | RTerm::Invoke { .. } => {}
         }
 
         let func = self.func;
@@ -1618,10 +1677,14 @@ fn resolve_borrow_pointee_target(
             }
             None
         }
-        Proj::Index(_) | Proj::ConstantIndex { .. } if end < path.len() => {
-            field_node_for_type(table, base_ty, None, 0).map(PointeeTarget::Node)
+        Proj::Index(_) | Proj::ConstantIndex { .. } => {
+            if end < path.len() {
+                field_node_for_type(table, base_ty, None, 0).map(PointeeTarget::Node)
+            } else {
+                None
+            }
         }
-        _ => None,
+        Proj::Subslice { .. } | Proj::Downcast { .. } => None,
     }
 }
 

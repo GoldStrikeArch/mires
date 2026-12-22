@@ -197,7 +197,10 @@ impl<F: std::borrow::Borrow<Func>> ReachPolicy<JsName> for ByteViewReachPolicy<'
                                         reachable_refs.insert(s);
                                     }
                                 }
-                                _ => {}
+                                RCallee::Indirect { .. }
+                                | RCallee::Virtual { .. }
+                                | RCallee::Runtime { .. }
+                                | RCallee::Nop => {}
                             }
                         }
                         OpKind::Intrinsic {
@@ -247,18 +250,19 @@ impl<F: std::borrow::Borrow<Func>> ReachPolicy<JsName> for ByteViewReachPolicy<'
                             }
                         }
                         OpKind::Cast { kind, from, to, .. } => {
-                            match value::kind(&interns.types, interns.types.peeled(*from)) {
-                                Some(TypeKind::FnDef {
+                            if let Some(from_kind) =
+                                value::kind(&interns.types, interns.types.peeled(*from))
+                            {
+                                if let TypeKind::FnDef {
                                     instance: Some(d), ..
-                                }) => {
+                                } = from_kind
+                                {
                                     if let Some(s) = interns.str(d.link_name) {
                                         reachable_refs.insert(s);
                                     }
-                                }
-                                Some(TypeKind::Closure { .. }) => {
+                                } else if matches!(from_kind, TypeKind::Closure { .. }) {
                                     has_closure_coercion = true;
                                 }
-                                _ => {}
                             }
                             if *kind == CastKind::PointerCoercion {
                                 collect_unsize_vtables_with(
@@ -276,7 +280,32 @@ impl<F: std::borrow::Borrow<Func>> ReachPolicy<JsName> for ByteViewReachPolicy<'
                         OpKind::Host { .. } => {
                             has_host = true;
                         }
-                        _ => {}
+                        OpKind::Copy(_)
+                        | OpKind::Move(_)
+                        | OpKind::Aggregate { .. }
+                        | OpKind::Repeat { .. }
+                        | OpKind::Field { .. }
+                        | OpKind::SetField { .. }
+                        | OpKind::Discriminant(_)
+                        | OpKind::SetDiscriminant { .. }
+                        | OpKind::CellAlloc(_)
+                        | OpKind::CellLoad(_)
+                        | OpKind::CellStore { .. }
+                        | OpKind::BorrowView { .. }
+                        | OpKind::RawView { .. }
+                        | OpKind::SliceView { .. }
+                        | OpKind::Deref(_)
+                        | OpKind::StoreThrough { .. }
+                        | OpKind::Binary { .. }
+                        | OpKind::Unary { .. }
+                        | OpKind::Drop {
+                            glue: DropGlue::None | DropGlue::Dynamic,
+                            ..
+                        }
+                        | OpKind::Assert { .. }
+                        | OpKind::SpillRead(_)
+                        | OpKind::SpillWrite { .. }
+                        | OpKind::NativeMap(_) => {}
                     }
                 }
             }
@@ -377,7 +406,26 @@ pub(crate) fn reachable_blocks(func: &Func, ty_table: &TypeTable) -> BTreeSet<RB
                                 BinaryOp::Le => Some(u128::from(lv <= rv)),
                                 BinaryOp::Gt => Some(u128::from(lv > rv)),
                                 BinaryOp::Ge => Some(u128::from(lv >= rv)),
-                                _ => None,
+                                BinaryOp::Add
+                                | BinaryOp::AddUnchecked
+                                | BinaryOp::AddWithOverflow
+                                | BinaryOp::Sub
+                                | BinaryOp::SubUnchecked
+                                | BinaryOp::SubWithOverflow
+                                | BinaryOp::Mul
+                                | BinaryOp::MulUnchecked
+                                | BinaryOp::MulWithOverflow
+                                | BinaryOp::Div
+                                | BinaryOp::Rem
+                                | BinaryOp::BitXor
+                                | BinaryOp::BitAnd
+                                | BinaryOp::BitOr
+                                | BinaryOp::Shl
+                                | BinaryOp::ShlUnchecked
+                                | BinaryOp::Shr
+                                | BinaryOp::ShrUnchecked
+                                | BinaryOp::Cmp
+                                | BinaryOp::Offset => None,
                             };
                             if let Some(c) = folded {
                                 consts[res] = Some(c);
@@ -385,7 +433,35 @@ pub(crate) fn reachable_blocks(func: &Func, ty_table: &TypeTable) -> BTreeSet<RB
                         }
                     }
                 }
-                _ => {}
+                OpKind::Const(_)
+                | OpKind::Aggregate { .. }
+                | OpKind::Repeat { .. }
+                | OpKind::Field { .. }
+                | OpKind::SetField { .. }
+                | OpKind::Discriminant(_)
+                | OpKind::SetDiscriminant { .. }
+                | OpKind::CellAlloc(_)
+                | OpKind::CellLoad(_)
+                | OpKind::CellStore { .. }
+                | OpKind::BorrowView { .. }
+                | OpKind::RawView { .. }
+                | OpKind::SliceView { .. }
+                | OpKind::Deref(_)
+                | OpKind::StoreThrough { .. }
+                | OpKind::Unary {
+                    op: UnaryOp::Neg | UnaryOp::PtrMetadata,
+                    ..
+                }
+                | OpKind::Cast { .. }
+                | OpKind::Call { .. }
+                | OpKind::Intrinsic { .. }
+                | OpKind::Host { .. }
+                | OpKind::Drop { .. }
+                | OpKind::Assert { .. }
+                | OpKind::SpillRead(_)
+                | OpKind::SpillWrite { .. }
+                | OpKind::NativeMap(_)
+                | OpKind::VtableEq { .. } => {}
             }
         }
     }

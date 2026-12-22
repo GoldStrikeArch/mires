@@ -89,14 +89,18 @@ fn dedup_shard(shard: Vec<(usize, LinkItem, u32)>, collect_conflicts: bool) -> S
                 }
                 let decision = crate::jir::summary::merge_duplicates(left, right);
                 apply_duplicate(
-                    orig_idx,
                     existing,
                     existing_rank,
-                    item,
-                    item_rank,
+                    IncomingDuplicate {
+                        orig_idx,
+                        item,
+                        rank: item_rank,
+                    },
                     decision,
-                    &mut collisions,
-                    collect_conflicts.then_some(&mut conflicts),
+                    DuplicateApplyCx {
+                        collisions: &mut collisions,
+                        conflicts: collect_conflicts.then_some(&mut conflicts),
+                    },
                 );
             }
             // No summary on one side (for example, a link-synthesized item): fall back to printed
@@ -322,6 +326,17 @@ fn merge_metadata_fast(target: &mut LinkItem, other: &LinkItem) {
     target.merge_duplicate_metadata(other);
 }
 
+struct IncomingDuplicate {
+    orig_idx: usize,
+    item: LinkItem,
+    rank: u32,
+}
+
+struct DuplicateApplyCx<'a> {
+    collisions: &'a mut Vec<CollisionInfo>,
+    conflicts: Option<&'a mut Vec<(usize, ConflictRecord)>>,
+}
+
 /// Acts on one [`MergeDecision`], folding the loser's metadata into the winner either way.
 ///
 /// A cleanup obligation survives deduplication. Between two bodies,
@@ -331,20 +346,22 @@ fn merge_metadata_fast(target: &mut LinkItem, other: &LinkItem) {
 /// from MIR that had lost its cleanup paths. If that copy is reachable its zombie fails the link,
 /// which is the fail-closed outcome; nothing of the losing body is folded in, because
 /// [`LinkItem::merge_duplicate_metadata`] would hand it the cleanup-free body.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "per-shard merge accumulator threads collision/conflict buffers without allocating a wrapper per item"
-)]
 fn apply_duplicate(
-    orig_idx: usize,
     existing: &mut LinkItem,
     existing_rank: &mut u32,
-    item: LinkItem,
-    item_rank: u32,
+    incoming: IncomingDuplicate,
     decision: MergeDecision,
-    collisions: &mut Vec<CollisionInfo>,
-    conflicts: Option<&mut Vec<(usize, ConflictRecord)>>,
+    cx: DuplicateApplyCx<'_>,
 ) {
+    let IncomingDuplicate {
+        orig_idx,
+        item,
+        rank: item_rank,
+    } = incoming;
+    let DuplicateApplyCx {
+        collisions,
+        conflicts,
+    } = cx;
     if !matches!(decision, MergeDecision::Error(_)) {
         let owes = |item: &LinkItem| declined_cleanup(item) || cleanup_body(item);
         if declined_cleanup(&item) && !owes(existing) {

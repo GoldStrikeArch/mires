@@ -534,6 +534,20 @@ fn plan_of(func: &Func, named: &[(u32, &str)]) -> Plan {
     plan
 }
 
+struct RetargetedLowerOpts<'a> {
+    deps: &'a [&'a str],
+    call_retargets: &'a crate::lower::CallRetargets,
+}
+
+impl Default for RetargetedLowerOpts<'_> {
+    fn default() -> Self {
+        Self {
+            deps: &[],
+            call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+        }
+    }
+}
+
 fn lower(
     interns: &Interns,
     name: &str,
@@ -546,29 +560,30 @@ fn lower(
     lower_retargeted(
         interns,
         name,
-        deps,
         body,
         func,
         plan,
         region,
-        crate::lower::EMPTY_CALL_RETARGETS,
+        RetargetedLowerOpts {
+            deps,
+            ..RetargetedLowerOpts::default()
+        },
     )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "test helper threads explicit fixture overrides"
-)]
 fn lower_retargeted(
     interns: &Interns,
     name: &str,
-    deps: &[&str],
     body: &Body,
     func: &Func,
     plan: &Plan,
     region: Region<BlockPayload, RScrut>,
-    call_retargets: &crate::lower::CallRetargets,
+    overrides: RetargetedLowerOpts<'_>,
 ) -> String {
+    let RetargetedLowerOpts {
+        deps,
+        call_retargets,
+    } = overrides;
     let opts = Opts::default();
     let name = JsName::new(name.to_owned());
     let summary = summary(deps);
@@ -2454,12 +2469,14 @@ fn a_private_version_retargets_only_the_direct_call_spelling() {
     let js = lower_retargeted(
         &interns,
         "caller$h2",
-        &["callee$h1$n1"],
         &body,
         &func,
         &plan,
         straight(&func),
-        &retargets,
+        RetargetedLowerOpts {
+            deps: &["callee$h1$n1"],
+            call_retargets: &retargets,
+        },
     );
     assert!(js.contains("callee$h1$n1()"), "{js}");
     assert!(!js.contains("callee$h1()"), "{js}");
@@ -3908,11 +3925,21 @@ fn one_fact(
     interns.intern_source_fact(mires_object::jir::origin::SourceFact { file, line, col })
 }
 
+struct LowerWithOpts<'a> {
+    items: &'a super::host::ItemIndex,
+    vtables: &'a super::unsize::VtableIndex,
+}
+
+impl Default for LowerWithOpts<'_> {
+    fn default() -> Self {
+        Self {
+            items: super::host::EMPTY_ITEMS,
+            vtables: &super::unsize::EMPTY_VTABLES,
+        }
+    }
+}
+
 /// Lowers a function with an item index and a vtable index behind it.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "test helper threads explicit fixture overrides"
-)]
 fn lower_with(
     interns: &Interns,
     name: &str,
@@ -3920,9 +3947,9 @@ fn lower_with(
     func: &Func,
     plan: &Plan,
     region: Region<BlockPayload, RScrut>,
-    items: &super::host::ItemIndex,
-    vtables: &super::unsize::VtableIndex,
+    overrides: LowerWithOpts<'_>,
 ) -> String {
+    let LowerWithOpts { items, vtables } = overrides;
     let opts = Opts::default();
     let js_name = JsName::new(name.to_owned());
     let summary = summary(&[]);
@@ -4088,8 +4115,10 @@ fn a_call_inside_a_track_caller_body_forwards_its_own_location() {
         &func,
         &plan,
         straight(&func),
-        &items,
-        &super::unsize::EMPTY_VTABLES,
+        LowerWithOpts {
+            items: &items,
+            ..LowerWithOpts::default()
+        },
     );
     assert_eq!(
         js,
@@ -4114,8 +4143,10 @@ fn a_call_inside_a_track_caller_body_forwards_its_own_location() {
         &zero,
         &plan,
         straight(&zero),
-        &items,
-        &super::unsize::EMPTY_VTABLES,
+        LowerWithOpts {
+            items: &items,
+            ..LowerWithOpts::default()
+        },
     );
     assert_eq!(js, "function f(x) {\n  return g$h0000000000000002();\n}\n");
 }
@@ -4253,12 +4284,14 @@ fn a_direct_drop_calls_the_selected_glue_with_a_reference_to_the_place() {
     let js = lower_retargeted(
         &interns,
         "f",
-        &[],
         &body,
         &func,
         &plan,
         straight(&func),
-        &retargets,
+        RetargetedLowerOpts {
+            call_retargets: &retargets,
+            ..RetargetedLowerOpts::default()
+        },
     );
     assert_eq!(
         js,
@@ -5750,8 +5783,7 @@ fn i64_pair_fast_ops_mul_rotate_and_div_u32_fast_path() {
         &func,
         &plan,
         straight(&func),
-        super::host::EMPTY_ITEMS,
-        &super::unsize::EMPTY_VTABLES,
+        LowerWithOpts::default(),
     );
     assert!(
         !js.contains(super::i64_pair::HELPER_MUL),
@@ -5816,8 +5848,7 @@ fn ptr_str_len_folding_bytes_str_fusion_and_single_eval_byte_ptr() {
         &f0,
         &p0,
         straight(&f0),
-        super::host::EMPTY_ITEMS,
-        &super::unsize::EMPTY_VTABLES,
+        LowerWithOpts::default(),
     );
     assert!(
         js0.contains("return 5;") && !js0.contains("str_len"),
@@ -5900,8 +5931,7 @@ fn ptr_str_len_folding_bytes_str_fusion_and_single_eval_byte_ptr() {
         &f1,
         &p1,
         straight(&f1),
-        super::host::EMPTY_ITEMS,
-        &super::unsize::EMPTY_VTABLES,
+        LowerWithOpts::default(),
     );
     assert_eq!(
         js1.matches("__rt.bstr_bytes(").count(),
@@ -6146,8 +6176,7 @@ fn simplify_addr_zero_eq_lowers_to_ptr_is_null() {
         &func,
         &plan,
         straight(&func),
-        super::host::EMPTY_ITEMS,
-        &super::unsize::EMPTY_VTABLES,
+        LowerWithOpts::default(),
     );
     assert!(!js.contains("__rt.addr("), "{js}");
     assert!(js.contains("__rt.ptr_is_null("), "{js}");
@@ -6305,8 +6334,7 @@ fn simplify_addr_align_mask_lowers_bitand_and_rem() {
         &func,
         &plan,
         straight(&func),
-        super::host::EMPTY_ITEMS,
-        &super::unsize::EMPTY_VTABLES,
+        LowerWithOpts::default(),
     );
     assert!(!js.contains("__rt.addr("), "expected zero addr mints: {js}");
     assert!(js.contains("__rt.ptr_align_mask("), "{js}");
@@ -6361,8 +6389,7 @@ fn simplify_addr_align_mask_lowers_bitand_and_rem() {
         &func_big,
         &plan_big,
         straight(&func_big),
-        super::host::EMPTY_ITEMS,
-        &super::unsize::EMPTY_VTABLES,
+        LowerWithOpts::default(),
     );
     assert!(
         js_big.contains("__rt.addr(") && !js_big.contains("__rt.ptr_align_mask("),
@@ -6408,8 +6435,7 @@ fn simplify_addr_align_mask_lowers_bitand_and_rem() {
         &func_dyn,
         &plan_dyn,
         straight(&func_dyn),
-        super::host::EMPTY_ITEMS,
-        &super::unsize::EMPTY_VTABLES,
+        LowerWithOpts::default(),
     );
     assert!(
         js_dyn.contains("<= 15")
@@ -7792,8 +7818,7 @@ fn slice_view_unwindows_raw_array_pointer_for_slice_and_str() {
         &func,
         &plan,
         straight(&func),
-        super::host::EMPTY_ITEMS,
-        &super::unsize::EMPTY_VTABLES,
+        LowerWithOpts::default(),
     );
     assert!(
         js.contains("__rt.slice_from_parts(__rt.unwindow("),
@@ -7832,8 +7857,7 @@ fn slice_view_unwindows_raw_array_pointer_for_slice_and_str() {
         &func2,
         &plan2,
         straight(&func2),
-        super::host::EMPTY_ITEMS,
-        &super::unsize::EMPTY_VTABLES,
+        LowerWithOpts::default(),
     );
     assert_eq!(
         js2.matches("__rt.unwindow(").count(),
@@ -7889,8 +7913,7 @@ fn slice_view_unwindows_raw_array_pointer_for_slice_and_str() {
         &func3,
         &plan3,
         straight(&func3),
-        super::host::EMPTY_ITEMS,
-        &super::unsize::EMPTY_VTABLES,
+        LowerWithOpts::default(),
     );
     assert!(
         js3.contains("__rt.slice_from_parts(__rt.thin(") && !js3.contains("unscale"),
@@ -12992,8 +13015,7 @@ fn ssa_ptr_to_int_addr_diff_lowers_same_stride_and_rejects_escapes_and_effects()
             &f,
             &pl,
             straight(&f),
-            super::host::EMPTY_ITEMS,
-            &super::unsize::EMPTY_VTABLES,
+            LowerWithOpts::default(),
         );
         assert!(
             js.contains("__rt.addr_diff(p1, p2)") && !js.contains("__rt.addr("),
@@ -13077,8 +13099,7 @@ fn ssa_ptr_to_int_addr_diff_lowers_same_stride_and_rejects_escapes_and_effects()
             &f,
             &pl,
             straight(&f),
-            super::host::EMPTY_ITEMS,
-            &super::unsize::EMPTY_VTABLES,
+            LowerWithOpts::default(),
         );
         assert!(
             js.contains("__rt.addr_diff($v0, $v1, 12) | 0") && !js.contains("__rt.addr("),
@@ -13139,8 +13160,7 @@ fn ssa_ptr_to_int_addr_diff_lowers_same_stride_and_rejects_escapes_and_effects()
             &f,
             &pl,
             straight(&f),
-            super::host::EMPTY_ITEMS,
-            &super::unsize::EMPTY_VTABLES,
+            LowerWithOpts::default(),
         );
         assert!(
             js.contains("__rt.addr_diff(") && !js.contains("__rt.addr("),
@@ -13209,8 +13229,7 @@ fn ssa_ptr_to_int_addr_diff_lowers_same_stride_and_rejects_escapes_and_effects()
             &f,
             &pl,
             straight(&f),
-            super::host::EMPTY_ITEMS,
-            &super::unsize::EMPTY_VTABLES,
+            LowerWithOpts::default(),
         );
         assert!(
             js.contains("__rt.addr(") && !js.contains("__rt.addr_diff("),
@@ -13282,8 +13301,7 @@ fn ssa_ptr_to_int_addr_diff_lowers_same_stride_and_rejects_escapes_and_effects()
             &f,
             &pl,
             straight(&f),
-            super::host::EMPTY_ITEMS,
-            &super::unsize::EMPTY_VTABLES,
+            LowerWithOpts::default(),
         );
         assert!(
             js.contains("__rt.addr(") && !js.contains("__rt.addr_diff("),
@@ -13341,8 +13359,7 @@ fn ssa_ptr_to_int_addr_diff_lowers_same_stride_and_rejects_escapes_and_effects()
             &f,
             &pl,
             straight(&f),
-            super::host::EMPTY_ITEMS,
-            &super::unsize::EMPTY_VTABLES,
+            LowerWithOpts::default(),
         );
         assert!(
             js.contains("__rt.addr(") && !js.contains("__rt.addr_diff("),
@@ -13449,8 +13466,7 @@ fn ssa_ptr_to_int_align_mask_lowers_multi_use_and_neg_and_rejects_wide_masks_or_
             &f,
             &pl,
             straight(&f),
-            super::host::EMPTY_ITEMS,
-            &super::unsize::EMPTY_VTABLES,
+            LowerWithOpts::default(),
         );
         assert!(
             js.contains("__rt.ptr_align_mask($v0, 4, 7)")
@@ -13518,8 +13534,7 @@ fn ssa_ptr_to_int_align_mask_lowers_multi_use_and_neg_and_rejects_wide_masks_or_
             &f,
             &pl,
             straight(&f),
-            super::host::EMPTY_ITEMS,
-            &super::unsize::EMPTY_VTABLES,
+            LowerWithOpts::default(),
         );
         assert!(
             js.contains("__rt.ptr_align_mask($v0, 4, 15)") && !js.contains("__rt.addr("),
@@ -13574,8 +13589,7 @@ fn ssa_ptr_to_int_align_mask_lowers_multi_use_and_neg_and_rejects_wide_masks_or_
             &f,
             &pl,
             straight(&f),
-            super::host::EMPTY_ITEMS,
-            &super::unsize::EMPTY_VTABLES,
+            LowerWithOpts::default(),
         );
         assert!(
             js.contains("__rt.addr(") && !js.contains("__rt.ptr_align_mask("),
@@ -13647,8 +13661,7 @@ fn ssa_ptr_to_int_zero_eq_lowers_materialized_null_and_non_16_const_and_rejects_
             &f,
             &pl,
             straight(&f),
-            super::host::EMPTY_ITEMS,
-            &super::unsize::EMPTY_VTABLES,
+            LowerWithOpts::default(),
         );
         assert!(
             js.contains("__rt.ptr_is_null(p, 4)") && !js.contains("__rt.addr("),
@@ -13705,8 +13718,7 @@ fn ssa_ptr_to_int_zero_eq_lowers_materialized_null_and_non_16_const_and_rejects_
             &f,
             &pl,
             straight(&f),
-            super::host::EMPTY_ITEMS,
-            &super::unsize::EMPTY_VTABLES,
+            LowerWithOpts::default(),
         );
         assert!(
             js.contains("__rt.ptr_align_mask(p, 1, 15) === 15") && !js.contains("a = __rt.addr("),
@@ -13803,8 +13815,7 @@ fn ssa_ptr_to_int_zero_eq_lowers_materialized_null_and_non_16_const_and_rejects_
             &f,
             &pl,
             straight(&f),
-            super::host::EMPTY_ITEMS,
-            &super::unsize::EMPTY_VTABLES,
+            LowerWithOpts::default(),
         );
         assert!(
             js.contains("__rt.addr(") && !js.contains("__rt.ptr_is_null("),
@@ -13873,8 +13884,7 @@ fn ssa_ptr_to_int_zero_eq_lowers_materialized_null_and_non_16_const_and_rejects_
             &f,
             &pl,
             straight(&f),
-            super::host::EMPTY_ITEMS,
-            &super::unsize::EMPTY_VTABLES,
+            LowerWithOpts::default(),
         );
         assert!(
             js.contains("__rt.addr(") && !js.contains("__rt.ptr_is_null("),

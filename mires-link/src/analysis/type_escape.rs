@@ -33,22 +33,7 @@ use crate::item::{JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::jir::repr::{Func, OpKind};
 use crate::opts::Opts;
-use crate::ptr_key::{InternsKey as BrandedInternsKey, TypeTableKey as BrandedTypeTableKey};
-
-/// Identity key for a borrowed [`TypeTable`] allocation during a single immutable pass.
-///
-/// Used solely to deduplicate per-table caches/indices across items sharing one `Arc<Interns>`
-/// without repeating raw pointer-to-`usize` casts.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub(crate) struct TypeTableKey(usize);
-
-impl TypeTableKey {
-    /// Returns the identity key for `table`.
-    #[inline]
-    pub(crate) fn of(table: &TypeTable) -> Self {
-        Self(BrandedTypeTableKey::new(table).as_usize())
-    }
-}
+use crate::ptr_key::InternsKey as BrandedInternsKey;
 
 pub(crate) use crate::analysis::heap::TrackedSet;
 

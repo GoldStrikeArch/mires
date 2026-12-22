@@ -432,23 +432,31 @@ enum BodyWorkResult<'a> {
     },
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "read-only context slices extracted for Sync parallel body collection"
-)]
+struct CollectBodyCx<'a, 'b, 'p> {
+    index: &'a PartitionIndex<'a>,
+    excluded: &'a BTreeSet<ItemId>,
+    ineligible: &'a BTreeSet<ItemId>,
+    pinned_by_tracked_caller: &'a BTreeSet<ItemId>,
+    layout: ZeroOffsetLayoutMode,
+    native_vec_enabled: bool,
+    clone_sources: LookupSet<&'p str>,
+    recursive_callees: &'b LookupSet<ItemId>,
+    plan: &'p PlannedAbi,
+}
+
 fn collect_one_body<'a>(
     work: &BodyWorkItem<'a, '_>,
-    index: &'a PartitionIndex<'a>,
-    excluded: &BTreeSet<ItemId>,
-    ineligible: &BTreeSet<ItemId>,
-    pinned_by_tracked_caller: &BTreeSet<ItemId>,
-    chunked: bool,
-    native_vec_enabled: bool,
-    slice_pooling_possible: bool,
-    clone_sources: &LookupSet<&str>,
-    recursive_callees: &LookupSet<ItemId>,
-    plan: &PlannedAbi,
+    cx: &CollectBodyCx<'a, '_, '_>,
 ) -> BodyWorkResult<'a> {
+    let index = cx.index;
+    let excluded = cx.excluded;
+    let ineligible = cx.ineligible;
+    let pinned_by_tracked_caller = cx.pinned_by_tracked_caller;
+    let chunked = cx.layout.is_chunked();
+    let native_vec_enabled = cx.native_vec_enabled;
+    let clone_sources = &cx.clone_sources;
+    let recursive_callees = cx.recursive_callees;
+    let plan = cx.plan;
     match *work {
         BodyWorkItem::Canonical { entry_idx, func } => {
             let entry = &index.entries[entry_idx];
@@ -523,14 +531,16 @@ fn collect_one_body<'a>(
                 RetZeroMode::Disallowed
             };
             let body = build_off_zero_body(
-                name,
-                func.item,
-                trust_own_params,
-                native_vec_enabled,
-                slice_pooling_possible,
-                ret_mode,
-                func,
-                types,
+                OffZeroBodySpec {
+                    name,
+                    item: func.item,
+                    trust_own_params,
+                    native_vec_enabled,
+                    layout: cx.layout,
+                    ret_mode,
+                    func,
+                    types,
+                },
                 recursive_callees,
                 plan,
             );
@@ -587,14 +597,16 @@ fn collect_one_body<'a>(
                 RetZeroMode::Disallowed
             };
             let body = build_off_zero_body(
-                clone_name,
-                clone_item,
-                trust_own_params,
-                native_vec_enabled,
-                slice_pooling_possible,
-                clone_ret_mode,
-                func,
-                types,
+                OffZeroBodySpec {
+                    name: clone_name,
+                    item: clone_item,
+                    trust_own_params,
+                    native_vec_enabled,
+                    layout: cx.layout,
+                    ret_mode: clone_ret_mode,
+                    func,
+                    types,
+                },
                 recursive_callees,
                 plan,
             );
@@ -612,7 +624,6 @@ fn collect_bodies<'a, F: std::borrow::Borrow<Func>>(
     reachable: Option<&LookupSet<ItemId>>,
     recursive_callees: &LookupSet<ItemId>,
 ) -> CollectedBodies<'a> {
-    let clone_sources: LookupSet<&str> = plan.clones().values().map(JsName::as_str).collect();
     let mut work: Vec<BodyWorkItem<'a, '_>> =
         Vec::with_capacity(ctx.index.entries.len() + plan.clones().len());
 
@@ -656,28 +667,18 @@ fn collect_bodies<'a, F: std::borrow::Borrow<Func>>(
         });
     }
 
-    let index = ctx.index;
-    let excluded = ctx.excluded;
-    let ineligible = ctx.ineligible;
-    let pinned_by_tracked_caller = ctx.pinned_by_tracked_caller;
-    let chunked = ctx.layout.is_chunked();
-    let native_vec_enabled = ctx.native_vec_enabled;
-    let slice_pooling_possible = ctx.layout.slice_pooling_possible();
-    let run_one = |item: &BodyWorkItem<'a, '_>| {
-        collect_one_body(
-            item,
-            index,
-            excluded,
-            ineligible,
-            pinned_by_tracked_caller,
-            chunked,
-            native_vec_enabled,
-            slice_pooling_possible,
-            &clone_sources,
-            recursive_callees,
-            plan,
-        )
+    let collect_cx = CollectBodyCx {
+        index: ctx.index,
+        excluded: ctx.excluded,
+        ineligible: ctx.ineligible,
+        pinned_by_tracked_caller: ctx.pinned_by_tracked_caller,
+        layout: ctx.layout,
+        native_vec_enabled: ctx.native_vec_enabled,
+        clone_sources: plan.clones().values().map(JsName::as_str).collect(),
+        recursive_callees,
+        plan,
     };
+    let run_one = |item: &BodyWorkItem<'a, '_>| collect_one_body(item, &collect_cx);
     let results = if work.len() > 32 && crate::par::num_threads() > 1 {
         crate::par::map(&work, run_one)
     } else {
@@ -1458,14 +1459,16 @@ fn clone_mixed_zero_offset_slices<'a, F: std::borrow::Borrow<Func>>(
                 ret_zero.insert(synth_id);
             }
             let clone_body = build_off_zero_body(
-                &clone_name,
-                synth_id,
-                true,
-                ctx.native_vec_enabled,
-                ctx.layout.slice_pooling_possible(),
-                RetZeroMode::Disallowed,
-                func,
-                types,
+                OffZeroBodySpec {
+                    name: &clone_name,
+                    item: synth_id,
+                    trust_own_params: true,
+                    native_vec_enabled: ctx.native_vec_enabled,
+                    layout: ctx.layout,
+                    ret_mode: RetZeroMode::Disallowed,
+                    func,
+                    types,
+                },
                 recursive_callees,
                 plan,
             );
@@ -1669,22 +1672,34 @@ fn receiver_is_native_global_vec(body: &OffZeroBody<'_>, args: &[ValueId]) -> bo
         })
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal zero-offset body builder"
-)]
-fn build_off_zero_body<'a>(
-    name: &JsName,
+#[derive(Clone, Copy)]
+struct OffZeroBodySpec<'a, 'b> {
+    name: &'b JsName,
     item: ItemId,
     trust_own_params: bool,
     native_vec_enabled: bool,
-    slice_pooling_possible: bool,
+    layout: ZeroOffsetLayoutMode,
     ret_mode: RetZeroMode,
     func: &'a Func,
     types: &'a TypeTable,
+}
+
+fn build_off_zero_body<'a>(
+    spec: OffZeroBodySpec<'a, '_>,
     recursive_callees: &LookupSet<ItemId>,
     plan: &PlannedAbi,
 ) -> OffZeroBody<'a> {
+    let OffZeroBodySpec {
+        name,
+        item,
+        trust_own_params,
+        native_vec_enabled,
+        layout,
+        ret_mode,
+        func,
+        types,
+    } = spec;
+    let slice_pooling_possible = layout.slice_pooling_possible();
     let mut tracked_slices = Vec::new();
     let mut tracked_ptrs = Vec::new();
     let mut ty_cache: [Option<(TypeId, ValuePtrClass)>; 64] = [None; 64];

@@ -76,12 +76,12 @@ pub(super) use zero::{
 /// Bundled whole-program flat-layout plans threaded through clone, container, uninit, and zero
 /// synthesizers in `value.rs`.
 #[derive(Clone, Copy, Default)]
-pub(super) struct FlatPlans<'a> {
-    pub(super) pod_flat: Option<&'a crate::plan::pod_flat::PodFlatPlan>,
-    pub(super) flat_i64_array: Option<&'a crate::plan::flat_i64_array::FlatI64ArrayPlan>,
-    pub(super) split_i64_fields: Option<&'a BTreeSet<(TypeId, u32)>>,
-    pub(super) soa: Option<&'a crate::plan::soa_vec::SoaPlan>,
-    pub(super) native_map_iters: Option<&'a BTreeSet<TypeId>>,
+pub struct FlatPlans<'a> {
+    pub pod_flat: Option<&'a crate::plan::pod_flat::PodFlatPlan>,
+    pub flat_i64_array: Option<&'a crate::plan::flat_i64_array::FlatI64ArrayPlan>,
+    pub split_i64_fields: Option<&'a BTreeSet<(TypeId, u32)>>,
+    pub soa: Option<&'a crate::plan::soa_vec::SoaPlan>,
+    pub native_map_iters: Option<&'a BTreeSet<TypeId>>,
 }
 
 impl<'a> FlatPlans<'a> {

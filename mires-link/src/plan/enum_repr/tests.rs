@@ -3674,15 +3674,18 @@ fn const_tree_aggregate_newtype_erasure_executes_in_node_and_respects_guards() {
     let rewritten = table[&fn_name].jir.body().unwrap();
     let blocks = &rewritten.as_fn().unwrap().blocks;
     let stmts = &blocks[BlockId(0)].statements;
-    let const_tree_at = |idx: usize| match &stmts[idx].kind {
-        StatementKind::Assign {
+    let const_tree_at = |idx: usize| {
+        let StatementKind::Assign {
             value: Rvalue::Use(op),
             ..
-        } => match &op.kind {
-            OperandKind::Constant(Constant::Memory(tree)) => tree.clone(),
-            other => panic!("expected memory const at stmt {idx}, got {other:?}"),
-        },
-        other => panic!("expected assign at stmt {idx}, got {other:?}"),
+        } = &stmts[idx].kind
+        else {
+            panic!("expected assign at stmt {idx}, got {:?}", stmts[idx].kind);
+        };
+        let OperandKind::Constant(Constant::Memory(tree)) = &op.kind else {
+            panic!("expected memory const at stmt {idx}, got {:?}", op.kind);
+        };
+        tree.clone()
     };
     assert_eq!(
         const_tree_at(0),
@@ -5232,7 +5235,7 @@ fn splits_float_keys_on_internal_int_tag_enums_and_fails_closed_on_boundary_and_
                     .iter()
                     .map(|f| match f.key {
                         FieldKey::Name(s) => interns.str(s).unwrap().to_owned(),
-                        _ => String::new(),
+                        FieldKey::Index(_) | FieldKey::Transparent => String::new(),
                     })
                     .collect()
             })

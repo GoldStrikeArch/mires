@@ -33,7 +33,7 @@ use mires_object::jir::types::{
 use mires_object::opts::{EcmaTarget, MinifyMode, OptimizerConfig, Opts};
 
 use crate::analysis::byte_views::ByteViewPlan;
-use crate::lower::js::host::{DropGlueIndex, ItemEntry, ItemIndex};
+use crate::lower::js::host::{DropGlueIndex, ItemEntry, ItemIndex, EMPTY_DROP_GLUE, EMPTY_ITEMS};
 use crate::lower::js::unsize::EMPTY_VTABLES;
 use crate::lower::{
     lower_item, LowerInput, LoweringPhase, StrWireRepr, WholeProgramPlans, EMPTY_CALL_RETARGETS,
@@ -724,6 +724,28 @@ fn make_fn(
     }
 }
 
+struct FastDevDiffOpts<'a> {
+    origins: Option<&'a OriginTable>,
+    str_repr: StrWireRepr,
+    track_panic_unwind: bool,
+    deps: Vec<JsName>,
+    items: &'a ItemIndex,
+    drop_glue: &'a DropGlueIndex,
+}
+
+impl Default for FastDevDiffOpts<'_> {
+    fn default() -> Self {
+        Self {
+            origins: None,
+            str_repr: StrWireRepr::Bytes,
+            track_panic_unwind: false,
+            deps: Vec::new(),
+            items: EMPTY_ITEMS,
+            drop_glue: EMPTY_DROP_GLUE,
+        }
+    }
+}
+
 fn run_both(
     name: &str,
     fn_body: &FnBody,
@@ -733,29 +755,35 @@ fn run_both(
     fat_str: bool,
     deps: Vec<JsName>,
 ) -> (FastDevItem, String) {
-    let items = ItemIndex::new();
-    let drop_glue = DropGlueIndex::new();
     run_both_ex(
-        name, fn_body, interns, origins, opts, fat_str, false, deps, &items, &drop_glue,
+        name,
+        fn_body,
+        interns,
+        opts,
+        FastDevDiffOpts {
+            origins,
+            str_repr: StrWireRepr::from_fat(fat_str),
+            deps,
+            ..FastDevDiffOpts::default()
+        },
     )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "test harness helper forwarding full FastDevInput/LowerInput options"
-)]
 fn run_both_ex(
     name: &str,
     fn_body: &FnBody,
     interns: &Interns,
-    origins: Option<&OriginTable>,
     opts: &Opts,
-    fat_str: bool,
-    track_panic_unwind: bool,
-    deps: Vec<JsName>,
-    items: &ItemIndex,
-    drop_glue: &DropGlueIndex,
+    diff: FastDevDiffOpts<'_>,
 ) -> (FastDevItem, String) {
+    let FastDevDiffOpts {
+        origins,
+        str_repr,
+        track_panic_unwind,
+        deps,
+        items,
+        drop_glue,
+    } = diff;
     let js_name = JsName::new(name.to_owned());
     let mut summary = ItemSummary::synthetic_available(js_name.clone(), Some(fn_body.item));
     summary.deps = deps;
@@ -783,7 +811,6 @@ fn run_both_ex(
         },
     );
 
-    let str_repr = StrWireRepr::from_fat(fat_str);
     let fast = match try_lower_fn(&FastDevInput {
         name: &js_name,
         body: fn_body,
@@ -848,7 +875,7 @@ fn run_both_ex(
         },
     )
     .expect("full lower_item must succeed");
-    if !fat_str {
+    if str_repr.is_bytes() {
         let _ = crate::lower::bstr::rewrite(&mut lowered.decl, opts);
     }
     let mut ref_prefix = String::new();
@@ -3954,8 +3981,6 @@ fn diff_unwind_cleanup_resume_and_terminate() {
         ],
     );
 
-    let items = ItemIndex::new();
-    let drop_glue = DropGlueIndex::new();
     for track_unwind in [false, true] {
         let name = if track_unwind {
             "unwind_call_tracked"
@@ -3966,13 +3991,11 @@ fn diff_unwind_cleanup_resume_and_terminate() {
             name,
             &call_cleanup,
             &interns,
-            None,
             &opts,
-            false,
-            track_unwind,
-            vec![],
-            &items,
-            &drop_glue,
+            FastDevDiffOpts {
+                track_panic_unwind: track_unwind,
+                ..FastDevDiffOpts::default()
+            },
         );
         assert!(fast.refs.contains("might_throw"));
         assert!(fast.refs.contains("drop_point"));
@@ -4085,13 +4108,11 @@ for (const mode of [0, 1, 2, 3, 4, 5, 6]) {
         "drop_abi_term",
         &drop_abi_term,
         &interns,
-        None,
         &opts,
-        false,
-        true,
-        vec![],
-        &items,
-        &drop_glue,
+        FastDevDiffOpts {
+            track_panic_unwind: true,
+            ..FastDevDiffOpts::default()
+        },
     );
     run_node_diff(
         "drop_abi_term",
@@ -4180,13 +4201,12 @@ if (!deepEq(fp2, rp2) || fp2.y !== 52) throw new Error("cleanup drop_point_2 did
         "assert_cleanup_lang",
         &assert_cleanup,
         &interns,
-        Some(&origins),
         &opts,
-        false,
-        false,
-        vec![panic_div.clone()],
-        &items,
-        &drop_glue,
+        FastDevDiffOpts {
+            origins: Some(&origins),
+            deps: vec![panic_div.clone()],
+            ..FastDevDiffOpts::default()
+        },
     );
     assert!(fast_lang.refs.contains(panic_div.as_str()));
     run_node_diff(
@@ -4211,13 +4231,11 @@ if (!deepEq(fErr, rErr) || fp.x !== 11 || rp.x !== 11) throw new Error("Assert L
         "assert_cleanup_abort",
         &assert_cleanup,
         &interns,
-        Some(&origins),
         &opts,
-        false,
-        false,
-        vec![],
-        &items,
-        &drop_glue,
+        FastDevDiffOpts {
+            origins: Some(&origins),
+            ..FastDevDiffOpts::default()
+        },
     );
     run_node_diff(
         "assert_cleanup_abort",
@@ -4338,7 +4356,6 @@ fn diff_track_caller_and_spread_abi() {
             standard: None,
         },
     );
-    let drop_glue = DropGlueIndex::new();
 
     // 1. #[track_caller] fn forwarding $loc via Forward, None (ItemIndex), and reading via caller_location intrinsic
     let mut tc_body = make_fn(
@@ -4460,13 +4477,11 @@ fn diff_track_caller_and_spread_abi() {
         "tc_forwarder",
         &tc_body,
         &interns,
-        None,
         &opts,
-        false,
-        false,
-        vec![],
-        &items,
-        &drop_glue,
+        FastDevDiffOpts {
+            items: &items,
+            ..FastDevDiffOpts::default()
+        },
     );
     assert!(fast.refs.contains("tc_callee"));
     assert!(fast.refs.contains("plain_callee"));
@@ -4530,13 +4545,11 @@ function plain_callee(x) { if (arguments.length !== 1) throw new Error("plain_ca
         "tc_site_caller",
         &site_caller,
         &interns,
-        None,
         &opts,
-        false,
-        false,
-        vec![],
-        &items,
-        &drop_glue,
+        FastDevDiffOpts {
+            items: &items,
+            ..FastDevDiffOpts::default()
+        },
     );
     assert!(fast.js.contains(long_path));
     run_node_diff(
@@ -4649,13 +4662,11 @@ function plain_callee(x) { if (arguments.length !== 1) throw new Error("plain_ca
         "spread2_tc",
         &spread2_tc,
         &interns,
-        None,
         &opts,
-        false,
-        false,
-        vec![],
-        &items,
-        &drop_glue,
+        FastDevDiffOpts {
+            items: &items,
+            ..FastDevDiffOpts::default()
+        },
     );
     run_node_diff(
         "spread2_tc",

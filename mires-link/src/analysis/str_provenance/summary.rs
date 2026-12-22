@@ -92,30 +92,53 @@ pub(super) fn collect_func_summary_deps<'a>(af: &ActiveFunc<'a>) -> (Vec<&'a str
     for &b_idx in af.facts.flow.reached_blocks() {
         for op in af.func.blocks[b_idx].all_ops() {
             match &op.kind {
-                OpKind::Call {
-                    callee: RCallee::Direct { link_name, .. },
-                    ..
-                } => {
-                    if let Some(callee) = af.interns.str(*link_name) {
-                        direct_callees.push(callee);
-                    }
-                }
-                OpKind::Cast {
-                    kind: CastKind::PointerCoercion,
-                    from,
-                    ..
-                } => {
-                    if let Some(TypeKind::FnDef {
-                        instance: Some(inst),
-                        ..
-                    }) = value::kind(ty_table, ty_table.peeled(*from))
-                    {
-                        if let Some(target) = af.interns.str(inst.link_name) {
-                            coerced_fns.push(target);
+                OpKind::Call { callee, .. } => {
+                    if let RCallee::Direct { link_name, .. } = callee {
+                        if let Some(callee) = af.interns.str(*link_name) {
+                            direct_callees.push(callee);
                         }
                     }
                 }
-                _ => {}
+                OpKind::Cast { kind, from, .. } => {
+                    if *kind == CastKind::PointerCoercion {
+                        if let Some(TypeKind::FnDef {
+                            instance: Some(inst),
+                            ..
+                        }) = value::kind(ty_table, ty_table.peeled(*from))
+                        {
+                            if let Some(target) = af.interns.str(inst.link_name) {
+                                coerced_fns.push(target);
+                            }
+                        }
+                    }
+                }
+                OpKind::Const(_)
+                | OpKind::Copy(_)
+                | OpKind::Move(_)
+                | OpKind::Aggregate { .. }
+                | OpKind::Repeat { .. }
+                | OpKind::Field { .. }
+                | OpKind::SetField { .. }
+                | OpKind::Discriminant(_)
+                | OpKind::SetDiscriminant { .. }
+                | OpKind::CellAlloc(_)
+                | OpKind::CellLoad(_)
+                | OpKind::CellStore { .. }
+                | OpKind::BorrowView { .. }
+                | OpKind::RawView { .. }
+                | OpKind::SliceView { .. }
+                | OpKind::Deref(_)
+                | OpKind::StoreThrough { .. }
+                | OpKind::Binary { .. }
+                | OpKind::Unary { .. }
+                | OpKind::Intrinsic { .. }
+                | OpKind::Host { .. }
+                | OpKind::Drop { .. }
+                | OpKind::Assert { .. }
+                | OpKind::SpillRead(_)
+                | OpKind::SpillWrite { .. }
+                | OpKind::NativeMap(_)
+                | OpKind::VtableEq { .. } => {}
             }
         }
     }
@@ -148,36 +171,59 @@ fn build_summary_dependents(
         for &b_idx in af.facts.flow.reached_blocks() {
             for op in af.func.blocks[b_idx].all_ops() {
                 match &op.kind {
-                    OpKind::Call {
-                        callee: RCallee::Direct { link_name, .. },
-                        ..
-                    } => {
-                        if let Some(callee_idx) =
-                            af.interns.str(*link_name).and_then(|s| summaries.idx_of(s))
-                        {
-                            direct_callees.push(callee_idx);
-                        }
-                    }
-                    OpKind::Cast {
-                        kind: CastKind::PointerCoercion,
-                        from,
-                        ..
-                    } if can_obs => {
-                        if let Some(TypeKind::FnDef {
-                            instance: Some(inst),
-                            ..
-                        }) = value::kind(ty_table, ty_table.peeled(*from))
-                        {
-                            if let Some(target_idx) = af
-                                .interns
-                                .str(inst.link_name)
-                                .and_then(|s| summaries.idx_of(s))
+                    OpKind::Call { callee, .. } => {
+                        if let RCallee::Direct { link_name, .. } = callee {
+                            if let Some(callee_idx) =
+                                af.interns.str(*link_name).and_then(|s| summaries.idx_of(s))
                             {
-                                coerced_fns.push(target_idx);
+                                direct_callees.push(callee_idx);
                             }
                         }
                     }
-                    _ => {}
+                    OpKind::Cast { kind, from, .. } => {
+                        if can_obs && *kind == CastKind::PointerCoercion {
+                            if let Some(TypeKind::FnDef {
+                                instance: Some(inst),
+                                ..
+                            }) = value::kind(ty_table, ty_table.peeled(*from))
+                            {
+                                if let Some(target_idx) = af
+                                    .interns
+                                    .str(inst.link_name)
+                                    .and_then(|s| summaries.idx_of(s))
+                                {
+                                    coerced_fns.push(target_idx);
+                                }
+                            }
+                        }
+                    }
+                    OpKind::Const(_)
+                    | OpKind::Copy(_)
+                    | OpKind::Move(_)
+                    | OpKind::Aggregate { .. }
+                    | OpKind::Repeat { .. }
+                    | OpKind::Field { .. }
+                    | OpKind::SetField { .. }
+                    | OpKind::Discriminant(_)
+                    | OpKind::SetDiscriminant { .. }
+                    | OpKind::CellAlloc(_)
+                    | OpKind::CellLoad(_)
+                    | OpKind::CellStore { .. }
+                    | OpKind::BorrowView { .. }
+                    | OpKind::RawView { .. }
+                    | OpKind::SliceView { .. }
+                    | OpKind::Deref(_)
+                    | OpKind::StoreThrough { .. }
+                    | OpKind::Binary { .. }
+                    | OpKind::Unary { .. }
+                    | OpKind::Intrinsic { .. }
+                    | OpKind::Host { .. }
+                    | OpKind::Drop { .. }
+                    | OpKind::Assert { .. }
+                    | OpKind::SpillRead(_)
+                    | OpKind::SpillWrite { .. }
+                    | OpKind::NativeMap(_)
+                    | OpKind::VtableEq { .. } => {}
                 }
             }
         }
@@ -465,22 +511,6 @@ impl FuncSummary {
     }
 }
 
-fn is_addr_pair_op(op: BinaryOp) -> bool {
-    matches!(
-        op,
-        BinaryOp::Sub
-            | BinaryOp::SubUnchecked
-            | BinaryOp::SubWithOverflow
-            | BinaryOp::Eq
-            | BinaryOp::Ne
-            | BinaryOp::Lt
-            | BinaryOp::Le
-            | BinaryOp::Gt
-            | BinaryOp::Ge
-            | BinaryOp::Cmp
-    )
-}
-
 /// Precomputed per-function scalar constants, null-pointer flags, SSA/cell alias flow graph, and
 /// reverse use lists over reachable blocks.
 pub(super) struct FuncFacts {
@@ -516,17 +546,31 @@ impl FuncFacts {
                 });
                 if let Some(res) = op.result {
                     let r = res.0 as usize;
-                    match &op.kind {
-                        OpKind::Const(ConstTree::Scalar { bits, .. }) => {
-                            int_consts[r] = Some(*bits);
-                            if *bits == 0 {
+                    if let OpKind::Const(tree) = &op.kind {
+                        match tree {
+                            ConstTree::Scalar { bits, .. } => {
+                                int_consts[r] = Some(*bits);
+                                if *bits == 0 {
+                                    null_ptrs[r] = true;
+                                }
+                            }
+                            ConstTree::Address(0) => {
                                 null_ptrs[r] = true;
                             }
+                            ConstTree::Unit
+                            | ConstTree::Str(_)
+                            | ConstTree::Aggregate(_)
+                            | ConstTree::Variant { .. }
+                            | ConstTree::Reference(_)
+                            | ConstTree::Slice(_)
+                            | ConstTree::Global { .. }
+                            | ConstTree::Address(_)
+                            | ConstTree::Dyn { .. }
+                            | ConstTree::SliceAddress { .. }
+                            | ConstTree::StaticField { .. }
+                            | ConstTree::StaticSlice { .. }
+                            | ConstTree::ConstSlot { .. } => {}
                         }
-                        OpKind::Const(ConstTree::Address(0)) => {
-                            null_ptrs[r] = true;
-                        }
-                        _ => {}
                     }
                 }
             }
@@ -588,7 +632,45 @@ impl FuncFacts {
                             v,
                             ..
                         } => *v,
-                        _ => continue,
+                        OpKind::Cast {
+                            kind:
+                                CastKind::PointerExposeProvenance
+                                | CastKind::PointerCoercion
+                                | CastKind::FloatToInt
+                                | CastKind::FloatToFloat
+                                | CastKind::IntToFloat
+                                | CastKind::FnPtrToPtr
+                                | CastKind::Transmute
+                                | CastKind::Subtype
+                                | CastKind::DynUpcast { .. },
+                            ..
+                        }
+                        | OpKind::Const(_)
+                        | OpKind::Aggregate { .. }
+                        | OpKind::Repeat { .. }
+                        | OpKind::Field { .. }
+                        | OpKind::SetField { .. }
+                        | OpKind::Discriminant(_)
+                        | OpKind::SetDiscriminant { .. }
+                        | OpKind::CellAlloc(_)
+                        | OpKind::CellLoad(_)
+                        | OpKind::CellStore { .. }
+                        | OpKind::BorrowView { .. }
+                        | OpKind::RawView { .. }
+                        | OpKind::SliceView { .. }
+                        | OpKind::Deref(_)
+                        | OpKind::StoreThrough { .. }
+                        | OpKind::Binary { .. }
+                        | OpKind::Unary { .. }
+                        | OpKind::Call { .. }
+                        | OpKind::Intrinsic { .. }
+                        | OpKind::Host { .. }
+                        | OpKind::Drop { .. }
+                        | OpKind::Assert { .. }
+                        | OpKind::SpillRead(_)
+                        | OpKind::SpillWrite { .. }
+                        | OpKind::NativeMap(_)
+                        | OpKind::VtableEq { .. } => continue,
                     };
                     let r = res.0 as usize;
                     let vi = src.0 as usize;
@@ -659,85 +741,138 @@ pub(super) fn classify_exposed_addr_uses(
                 continue;
             };
             match &op.kind {
-                OpKind::Copy(v) | OpKind::Move(v) if *v == cur => {
-                    if let Some(res) = op.result {
-                        if visited.insert((res, must_mask)) {
-                            queue.push_back((res, must_mask));
+                OpKind::Copy(v) | OpKind::Move(v) => {
+                    if *v == cur {
+                        if let Some(res) = op.result {
+                            if visited.insert((res, must_mask)) {
+                                queue.push_back((res, must_mask));
+                            }
                         }
-                    }
-                }
-                OpKind::Cast {
-                    kind: CastKind::IntToInt,
-                    v,
-                    ..
-                } if *v == cur => {
-                    if let Some(res) = op.result {
-                        if visited.insert((res, must_mask)) {
-                            queue.push_back((res, must_mask));
-                        }
-                    }
-                }
-                OpKind::Unary {
-                    op: UnaryOp::Neg,
-                    v,
-                    ..
-                } if *v == cur => {
-                    if let Some(res) = op.result {
-                        if visited.insert((res, true)) {
-                            queue.push_back((res, true));
-                        }
-                    }
-                }
-                OpKind::Binary {
-                    op: BinaryOp::BitAnd,
-                    l,
-                    r,
-                    ..
-                } => {
-                    let other = if *l == cur { *r } else { *l };
-                    if facts.int_consts[other.0 as usize].is_some_and(|c| c <= 63) {
-                        // Pure small-alignment mask (up to 64-byte alignment): destroys address
-                        // provenance. Do not traverse further uses.
                     } else {
                         escapes_or_solo = true;
                         has_non_return_obs = true;
                     }
                 }
-                OpKind::Binary {
-                    op: BinaryOp::Rem,
-                    l,
-                    r,
-                    ..
-                } if !must_mask && *l == cur => {
-                    if facts.int_consts[r.0 as usize]
-                        .is_some_and(|c| (1..=64).contains(&c) && c.is_power_of_two())
-                    {
-                        // Pure power-of-two alignment modulo <= 64.
+                OpKind::Cast { kind, v, .. } => {
+                    if *kind == CastKind::IntToInt && *v == cur {
+                        if let Some(res) = op.result {
+                            if visited.insert((res, must_mask)) {
+                                queue.push_back((res, must_mask));
+                            }
+                        }
                     } else {
                         escapes_or_solo = true;
                         has_non_return_obs = true;
                     }
                 }
-                OpKind::Binary {
-                    op: BinaryOp::Eq | BinaryOp::Ne,
-                    l,
-                    r,
-                    ..
-                } if !must_mask => {
-                    let other = if *l == cur { *r } else { *l };
-                    if facts.int_consts[other.0 as usize] == Some(0) {
-                        // Null check `(ptr as usize) == 0` / `!= 0`: not provenance.
+                OpKind::Unary { op: uop, v, .. } => {
+                    if *uop == UnaryOp::Neg && *v == cur {
+                        if let Some(res) = op.result {
+                            if visited.insert((res, true)) {
+                                queue.push_back((res, true));
+                            }
+                        }
                     } else {
+                        escapes_or_solo = true;
                         has_non_return_obs = true;
-                        pair_partners.push(other);
                     }
                 }
-                OpKind::Binary { op: bop, l, r, .. } if !must_mask && is_addr_pair_op(*bop) => {
-                    let other = if *l == cur { *r } else { *l };
-                    has_non_return_obs = true;
-                    pair_partners.push(other);
-                }
-                _ => {
+                OpKind::Binary { op: bop, l, r, .. } => match bop {
+                    BinaryOp::BitAnd => {
+                        let other = if *l == cur { *r } else { *l };
+                        if facts.int_consts[other.0 as usize].is_some_and(|c| c <= 63) {
+                            // Pure small-alignment mask (up to 64-byte alignment): destroys address
+                            // provenance. Do not traverse further uses.
+                        } else {
+                            escapes_or_solo = true;
+                            has_non_return_obs = true;
+                        }
+                    }
+                    BinaryOp::Rem => {
+                        if !must_mask
+                            && *l == cur
+                            && facts.int_consts[r.0 as usize]
+                                .is_some_and(|c| (1..=64).contains(&c) && c.is_power_of_two())
+                        {
+                            // Pure power-of-two alignment modulo <= 64.
+                        } else {
+                            escapes_or_solo = true;
+                            has_non_return_obs = true;
+                        }
+                    }
+                    BinaryOp::Eq | BinaryOp::Ne => {
+                        if !must_mask {
+                            let other = if *l == cur { *r } else { *l };
+                            if facts.int_consts[other.0 as usize] == Some(0) {
+                                // Null check `(ptr as usize) == 0` / `!= 0`: not provenance.
+                            } else {
+                                has_non_return_obs = true;
+                                pair_partners.push(other);
+                            }
+                        } else {
+                            escapes_or_solo = true;
+                            has_non_return_obs = true;
+                        }
+                    }
+                    BinaryOp::Sub
+                    | BinaryOp::SubUnchecked
+                    | BinaryOp::SubWithOverflow
+                    | BinaryOp::Lt
+                    | BinaryOp::Le
+                    | BinaryOp::Gt
+                    | BinaryOp::Ge
+                    | BinaryOp::Cmp => {
+                        if !must_mask {
+                            let other = if *l == cur { *r } else { *l };
+                            has_non_return_obs = true;
+                            pair_partners.push(other);
+                        } else {
+                            escapes_or_solo = true;
+                            has_non_return_obs = true;
+                        }
+                    }
+                    BinaryOp::Add
+                    | BinaryOp::AddUnchecked
+                    | BinaryOp::AddWithOverflow
+                    | BinaryOp::Mul
+                    | BinaryOp::MulUnchecked
+                    | BinaryOp::MulWithOverflow
+                    | BinaryOp::Div
+                    | BinaryOp::BitXor
+                    | BinaryOp::BitOr
+                    | BinaryOp::Shl
+                    | BinaryOp::ShlUnchecked
+                    | BinaryOp::Shr
+                    | BinaryOp::ShrUnchecked
+                    | BinaryOp::Offset => {
+                        escapes_or_solo = true;
+                        has_non_return_obs = true;
+                    }
+                },
+                OpKind::Const(_)
+                | OpKind::Aggregate { .. }
+                | OpKind::Repeat { .. }
+                | OpKind::Field { .. }
+                | OpKind::SetField { .. }
+                | OpKind::Discriminant(_)
+                | OpKind::SetDiscriminant { .. }
+                | OpKind::CellAlloc(_)
+                | OpKind::CellLoad(_)
+                | OpKind::CellStore { .. }
+                | OpKind::BorrowView { .. }
+                | OpKind::RawView { .. }
+                | OpKind::SliceView { .. }
+                | OpKind::Deref(_)
+                | OpKind::StoreThrough { .. }
+                | OpKind::Call { .. }
+                | OpKind::Intrinsic { .. }
+                | OpKind::Host { .. }
+                | OpKind::Drop { .. }
+                | OpKind::Assert { .. }
+                | OpKind::SpillRead(_)
+                | OpKind::SpillWrite { .. }
+                | OpKind::NativeMap(_)
+                | OpKind::VtableEq { .. } => {
                     escapes_or_solo = true;
                     has_non_return_obs = true;
                 }
@@ -782,7 +917,10 @@ fn is_o1_byte_elem_ref(func: &Func, facts: &FuncFacts, elem_ref: ValueId) -> boo
                 return false;
             };
             match &op.kind {
-                OpKind::Copy(v) | OpKind::Move(v) if *v == cur => {
+                OpKind::Copy(v) | OpKind::Move(v) => {
+                    if *v != cur {
+                        return false;
+                    }
                     let Some(res) = op.result else {
                         return false;
                     };
@@ -793,16 +931,48 @@ fn is_o1_byte_elem_ref(func: &Func, facts: &FuncFacts, elem_ref: ValueId) -> boo
                         queue.push_back(res);
                     }
                 }
-                OpKind::Deref(v) if *v == cur => {}
-                OpKind::Drop {
-                    root: Root::Value(v),
-                    path,
-                    glue: DropGlue::None,
-                } if *v == cur
-                    && !path
-                        .iter()
-                        .any(|p| matches!(p, Proj::Index(idx) if *idx == cur)) => {}
-                _ => return false,
+                OpKind::Deref(v) => {
+                    if *v != cur {
+                        return false;
+                    }
+                }
+                OpKind::Drop { root, path, glue } => {
+                    if !matches!(
+                        (root, glue),
+                        (Root::Value(v), DropGlue::None)
+                            if *v == cur
+                                && !path
+                                    .iter()
+                                    .any(|p| matches!(p, Proj::Index(idx) if *idx == cur))
+                    ) {
+                        return false;
+                    }
+                }
+                OpKind::Const(_)
+                | OpKind::Aggregate { .. }
+                | OpKind::Repeat { .. }
+                | OpKind::Field { .. }
+                | OpKind::SetField { .. }
+                | OpKind::Discriminant(_)
+                | OpKind::SetDiscriminant { .. }
+                | OpKind::CellAlloc(_)
+                | OpKind::CellLoad(_)
+                | OpKind::CellStore { .. }
+                | OpKind::BorrowView { .. }
+                | OpKind::RawView { .. }
+                | OpKind::SliceView { .. }
+                | OpKind::StoreThrough { .. }
+                | OpKind::Binary { .. }
+                | OpKind::Unary { .. }
+                | OpKind::Cast { .. }
+                | OpKind::Call { .. }
+                | OpKind::Intrinsic { .. }
+                | OpKind::Host { .. }
+                | OpKind::Assert { .. }
+                | OpKind::SpillRead(_)
+                | OpKind::SpillWrite { .. }
+                | OpKind::NativeMap(_)
+                | OpKind::VtableEq { .. } => return false,
             }
         }
     }
@@ -835,7 +1005,10 @@ pub(super) fn is_o1_non_materializing_byte_slice(
                 return false;
             };
             match &op.kind {
-                OpKind::Copy(v) | OpKind::Move(v) if *v == cur => {
+                OpKind::Copy(v) | OpKind::Move(v) => {
+                    if *v != cur {
+                        return false;
+                    }
                     let Some(res) = op.result else {
                         return false;
                     };
@@ -846,18 +1019,20 @@ pub(super) fn is_o1_non_materializing_byte_slice(
                         queue.push_back(res);
                     }
                 }
-                OpKind::Unary {
-                    op: UnaryOp::PtrMetadata,
-                    v,
-                    ..
-                } if *v == cur => {
+                OpKind::Unary { op: uop, v, .. } => {
+                    if *uop != UnaryOp::PtrMetadata || *v != cur {
+                        return false;
+                    }
                     has_use = true;
                 }
                 OpKind::BorrowView {
-                    root: Root::Value(v),
+                    root,
                     path,
-                    mutable: false,
-                } if *v == cur => {
+                    mutable,
+                } => {
+                    if *mutable || !matches!(root, Root::Value(v) if *v == cur) {
+                        return false;
+                    }
                     let is_elem_index = match path.as_slice() {
                         [Proj::Deref, Proj::Index(idx)] => *idx != cur,
                         [Proj::Deref, Proj::ConstantIndex { .. }] => true,
@@ -874,14 +1049,38 @@ pub(super) fn is_o1_non_materializing_byte_slice(
                     }
                     has_use = true;
                 }
-                OpKind::Drop {
-                    root: Root::Value(v),
-                    path,
-                    glue: DropGlue::None,
-                } if *v == cur && path.is_empty() => {
+                OpKind::Drop { root, path, glue } => {
+                    if !path.is_empty()
+                        || !matches!((root, glue), (Root::Value(v), DropGlue::None) if *v == cur)
+                    {
+                        return false;
+                    }
                     has_use = true;
                 }
-                _ => return false,
+                OpKind::Const(_)
+                | OpKind::Aggregate { .. }
+                | OpKind::Repeat { .. }
+                | OpKind::Field { .. }
+                | OpKind::SetField { .. }
+                | OpKind::Discriminant(_)
+                | OpKind::SetDiscriminant { .. }
+                | OpKind::CellAlloc(_)
+                | OpKind::CellLoad(_)
+                | OpKind::CellStore { .. }
+                | OpKind::RawView { .. }
+                | OpKind::SliceView { .. }
+                | OpKind::Deref(_)
+                | OpKind::StoreThrough { .. }
+                | OpKind::Binary { .. }
+                | OpKind::Cast { .. }
+                | OpKind::Call { .. }
+                | OpKind::Intrinsic { .. }
+                | OpKind::Host { .. }
+                | OpKind::Assert { .. }
+                | OpKind::SpillRead(_)
+                | OpKind::SpillWrite { .. }
+                | OpKind::NativeMap(_)
+                | OpKind::VtableEq { .. } => return false,
             }
         }
     }

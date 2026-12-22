@@ -84,11 +84,13 @@ pub(super) fn install_enum_clone_helpers<'a>(
             world.table,
             scan_items,
             clone_referenced,
-            plans.pod_flat,
-            plans.flat_i64_array,
-            plans.split_i64_fields,
-            plans.soa,
-            plans.native_map_iters,
+            crate::lower::js::value::FlatPlans {
+                pod_flat: plans.pod_flat,
+                flat_i64_array: plans.flat_i64_array,
+                split_i64_fields: plans.split_i64_fields,
+                soa: plans.soa,
+                native_map_iters: plans.native_map_iters,
+            },
         )
     {
         world.defined.insert(helper_name.clone());

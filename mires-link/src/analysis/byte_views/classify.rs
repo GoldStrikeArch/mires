@@ -223,26 +223,48 @@ pub(super) fn analyze_func_with_raw_alloc(
                         }
                     }
                 }
-                OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. }
-                    if !in_stdlib_alloc =>
-                {
-                    if let Some(res) = op.result {
-                        let res_ty = func.values[res].ty;
-                        if is_byte_ptr_or_rawvec_inner(ty_table, interns, res_ty, std_crate_ids) {
-                            if let Some(elem_size) = root_wide_vec_elem_size(
-                                func,
-                                ty_table,
-                                interns,
-                                root,
-                                path,
-                                std_crate_ids,
-                            ) {
-                                wide_rawvec_byte_ptrs.push((res, elem_size));
+                OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. } => {
+                    if !in_stdlib_alloc {
+                        if let Some(res) = op.result {
+                            let res_ty = func.values[res].ty;
+                            if is_byte_ptr_or_rawvec_inner(ty_table, interns, res_ty, std_crate_ids)
+                            {
+                                if let Some(elem_size) = root_wide_vec_elem_size(
+                                    func,
+                                    ty_table,
+                                    interns,
+                                    root,
+                                    path,
+                                    std_crate_ids,
+                                ) {
+                                    wide_rawvec_byte_ptrs.push((res, elem_size));
+                                }
                             }
                         }
                     }
                 }
-                _ => {}
+                OpKind::Const(_)
+                | OpKind::Copy(_)
+                | OpKind::Move(_)
+                | OpKind::Aggregate { .. }
+                | OpKind::Repeat { .. }
+                | OpKind::SetField { .. }
+                | OpKind::Discriminant(_)
+                | OpKind::SetDiscriminant { .. }
+                | OpKind::CellAlloc(_)
+                | OpKind::CellLoad(_)
+                | OpKind::CellStore { .. }
+                | OpKind::Deref(_)
+                | OpKind::StoreThrough { .. }
+                | OpKind::Binary { .. }
+                | OpKind::Unary { .. }
+                | OpKind::Host { .. }
+                | OpKind::Drop { .. }
+                | OpKind::Assert { .. }
+                | OpKind::SpillRead(_)
+                | OpKind::SpillWrite { .. }
+                | OpKind::NativeMap(_)
+                | OpKind::VtableEq { .. } => {}
             }
         }
     }
@@ -446,7 +468,36 @@ impl<'a> ByteViewFuncCx<'a> {
                             glue: DropGlue::None,
                             ..
                         } => {}
-                        _ => return false,
+                        OpKind::Const(_)
+                        | OpKind::Aggregate { .. }
+                        | OpKind::Repeat { .. }
+                        | OpKind::Field { .. }
+                        | OpKind::SetField { .. }
+                        | OpKind::Discriminant(_)
+                        | OpKind::SetDiscriminant { .. }
+                        | OpKind::CellAlloc(_)
+                        | OpKind::CellLoad(_)
+                        | OpKind::CellStore { .. }
+                        | OpKind::BorrowView { .. }
+                        | OpKind::RawView { .. }
+                        | OpKind::SliceView { .. }
+                        | OpKind::Deref(_)
+                        | OpKind::StoreThrough { .. }
+                        | OpKind::Binary { .. }
+                        | OpKind::Unary { .. }
+                        | OpKind::Cast { .. }
+                        | OpKind::Call { .. }
+                        | OpKind::Intrinsic { .. }
+                        | OpKind::Host { .. }
+                        | OpKind::Drop {
+                            glue: DropGlue::Direct(_) | DropGlue::Dynamic,
+                            ..
+                        }
+                        | OpKind::Assert { .. }
+                        | OpKind::SpillRead(_)
+                        | OpKind::SpillWrite { .. }
+                        | OpKind::NativeMap(_)
+                        | OpKind::VtableEq { .. } => return false,
                     },
                 }
             }
@@ -489,7 +540,32 @@ impl<'a> ByteViewFuncCx<'a> {
                     path,
                     ..
                 } if !path.iter().any(|p| matches!(p, Proj::Deref)) => cur = *v,
-                _ => return None,
+                OpKind::Const(_)
+                | OpKind::Aggregate { .. }
+                | OpKind::Repeat { .. }
+                | OpKind::Field { .. }
+                | OpKind::SetField { .. }
+                | OpKind::Discriminant(_)
+                | OpKind::SetDiscriminant { .. }
+                | OpKind::CellAlloc(_)
+                | OpKind::CellLoad(_)
+                | OpKind::CellStore { .. }
+                | OpKind::BorrowView { .. }
+                | OpKind::RawView { .. }
+                | OpKind::SliceView { .. }
+                | OpKind::Deref(_)
+                | OpKind::StoreThrough { .. }
+                | OpKind::Binary { .. }
+                | OpKind::Unary { .. }
+                | OpKind::Call { .. }
+                | OpKind::Intrinsic { .. }
+                | OpKind::Host { .. }
+                | OpKind::Drop { .. }
+                | OpKind::Assert { .. }
+                | OpKind::SpillRead(_)
+                | OpKind::SpillWrite { .. }
+                | OpKind::NativeMap(_)
+                | OpKind::VtableEq { .. } => return None,
             }
         }
         None
@@ -552,7 +628,32 @@ pub(super) fn trace_to_whole_local_scalar_cell_in(
                 });
                 return is_local_alloc.then_some(*cell);
             }
-            _ => return None,
+            OpKind::Const(_)
+            | OpKind::Aggregate { .. }
+            | OpKind::Repeat { .. }
+            | OpKind::Field { .. }
+            | OpKind::SetField { .. }
+            | OpKind::Discriminant(_)
+            | OpKind::SetDiscriminant { .. }
+            | OpKind::CellAlloc(_)
+            | OpKind::CellLoad(_)
+            | OpKind::CellStore { .. }
+            | OpKind::BorrowView { .. }
+            | OpKind::RawView { .. }
+            | OpKind::SliceView { .. }
+            | OpKind::Deref(_)
+            | OpKind::StoreThrough { .. }
+            | OpKind::Binary { .. }
+            | OpKind::Unary { .. }
+            | OpKind::Call { .. }
+            | OpKind::Intrinsic { .. }
+            | OpKind::Host { .. }
+            | OpKind::Drop { .. }
+            | OpKind::Assert { .. }
+            | OpKind::SpillRead(_)
+            | OpKind::SpillWrite { .. }
+            | OpKind::NativeMap(_)
+            | OpKind::VtableEq { .. } => return None,
         }
     }
     None
@@ -577,12 +678,10 @@ pub(super) fn classify_local_scalar_byte_copy_in(
     let LocalScalarByteCopyCx {
         func,
         table,
-        interns,
         reached,
         def_map,
         uses,
-        u_consts,
-        scalar_origins,
+        ..
     } = *cx;
     let ScalarOrigin::Int {
         width: width @ (WideIntWidth::W16 | WideIntWidth::W32 | WideIntWidth::W64),
@@ -608,24 +707,24 @@ pub(super) fn classify_local_scalar_byte_copy_in(
             continue;
         }
         for op in block.all_ops() {
-            match &op.kind {
-                OpKind::BorrowView {
-                    root: Root::Cell(c),
-                    path,
-                    ..
-                }
-                | OpKind::RawView {
-                    root: Root::Cell(c),
-                    path,
-                    ..
-                } if *c == cell => {
+            if let OpKind::BorrowView {
+                root: Root::Cell(c),
+                path,
+                ..
+            }
+            | OpKind::RawView {
+                root: Root::Cell(c),
+                path,
+                ..
+            } = &op.kind
+            {
+                if *c == cell {
                     if !path.is_empty() {
                         return None;
                     }
                     let res = op.result?;
                     cell_views.push(res);
                 }
-                _ => {}
             }
         }
     }
@@ -664,9 +763,40 @@ pub(super) fn classify_local_scalar_byte_copy_in(
                     {
                         sibling_casts.insert(op.result?);
                     }
-                    _ => return None,
+                    OpKind::Const(_)
+                    | OpKind::Aggregate { .. }
+                    | OpKind::Repeat { .. }
+                    | OpKind::Field { .. }
+                    | OpKind::SetField { .. }
+                    | OpKind::Discriminant(_)
+                    | OpKind::SetDiscriminant { .. }
+                    | OpKind::CellAlloc(_)
+                    | OpKind::CellLoad(_)
+                    | OpKind::CellStore { .. }
+                    | OpKind::BorrowView { .. }
+                    | OpKind::RawView { .. }
+                    | OpKind::SliceView { .. }
+                    | OpKind::Deref(_)
+                    | OpKind::StoreThrough { .. }
+                    | OpKind::Binary { .. }
+                    | OpKind::Unary { .. }
+                    | OpKind::Cast { .. }
+                    | OpKind::Call { .. }
+                    | OpKind::Intrinsic { .. }
+                    | OpKind::Host { .. }
+                    | OpKind::Drop { .. }
+                    | OpKind::Assert { .. }
+                    | OpKind::SpillRead(_)
+                    | OpKind::SpillWrite { .. }
+                    | OpKind::NativeMap(_)
+                    | OpKind::VtableEq { .. } => return None,
                 },
-                _ => return None,
+                UseSite::EdgeArg(_)
+                | UseSite::Return
+                | UseSite::SwitchZero
+                | UseSite::OtherTerm => {
+                    return None;
+                }
             }
         }
     }
@@ -674,80 +804,9 @@ pub(super) fn classify_local_scalar_byte_copy_in(
         return None;
     }
 
-    let verify_cast = |target_cast: ValueId| -> Option<(RBlockId, LocalScalarByteCopyKind, u64)> {
-        // Follow `target_cast` across trivial copies / same-sign byte-ptr casts and verify EVERY
-        // terminal use is a single `copy_nonoverlapping` with a non-scaled byte ptr (`count == W`
-        // for `LoadFromBytes`, `1 <= count <= W` for `StoreToBytes`).
-        let mut visited = BTreeSet::new();
-        let mut queue = vec![target_cast];
-        let mut found: Option<(RBlockId, LocalScalarByteCopyKind, u64)> = None;
-        while let Some(v) = queue.pop() {
-            if !visited.insert(v) {
-                continue;
-            }
-            for site in &uses[v] {
-                match site {
-                    UseSite::Op(op) => match &op.kind {
-                        OpKind::Copy(_) | OpKind::Move(_) => {
-                            queue.push(op.result?);
-                        }
-                        OpKind::Cast { from, to, .. } if same_byte_ptr_sign(table, *from, *to) => {
-                            queue.push(op.result?);
-                        }
-                        OpKind::Intrinsic { name, args, .. }
-                            if interns.str(*name) == Some("copy_nonoverlapping")
-                                && args.len() >= 3 =>
-                        {
-                            let count = u64::try_from(u_consts[args[2]]?).ok()?;
-                            let src = args[0];
-                            let dst = args[1];
-                            if src == v && dst == v {
-                                return None;
-                            }
-                            let kind = if dst == v {
-                                if count != byte_width
-                                    || scalar_origins[src].is_some()
-                                    || !is_byte_ptr(table, func.values[src].ty)
-                                {
-                                    return None;
-                                }
-                                LocalScalarByteCopyKind::LoadFromBytes
-                            } else if src == v {
-                                if count == 0
-                                    || count > byte_width
-                                    || scalar_origins[dst].is_some()
-                                    || !is_byte_ptr(table, func.values[dst].ty)
-                                {
-                                    return None;
-                                }
-                                LocalScalarByteCopyKind::StoreToBytes
-                            } else {
-                                return None;
-                            };
-                            if found.is_some() {
-                                return None;
-                            }
-                            let target_ptr = std::ptr::from_ref(*op);
-                            let copy_block =
-                                func.blocks.iter_enumerated().find_map(|(bid, b)| {
-                                    (reached.contains(&bid)
-                                        && b.all_ops().any(|o| std::ptr::from_ref(o) == target_ptr))
-                                    .then_some(bid)
-                                })?;
-                            found = Some((copy_block, kind, count));
-                        }
-                        _ => return None,
-                    },
-                    _ => return None,
-                }
-            }
-        }
-        found
-    };
-
     let mut result_info = None;
     for sibling in sibling_casts {
-        let info = verify_cast(sibling)?;
+        let info = verify_local_scalar_byte_copy_cast(cx, sibling, byte_width)?;
         if sibling == cast_val {
             result_info = Some(info);
         }
@@ -763,6 +822,120 @@ pub(super) fn classify_local_scalar_byte_copy_in(
         width: byte_width,
         copy_count,
     })
+}
+
+/// Follows `target_cast` across trivial copies and same-sign byte-ptr casts and verifies every
+/// terminal use is a single `copy_nonoverlapping` with a non-scaled byte ptr (`count == W` for
+/// `LoadFromBytes`, `1 <= count <= W` for `StoreToBytes`).
+fn verify_local_scalar_byte_copy_cast(
+    cx: &LocalScalarByteCopyCx<'_>,
+    target_cast: ValueId,
+    byte_width: u64,
+) -> Option<(RBlockId, LocalScalarByteCopyKind, u64)> {
+    let LocalScalarByteCopyCx {
+        func,
+        table,
+        interns,
+        reached,
+        uses,
+        u_consts,
+        scalar_origins,
+        ..
+    } = *cx;
+    let mut visited = BTreeSet::new();
+    let mut queue = vec![target_cast];
+    let mut found: Option<(RBlockId, LocalScalarByteCopyKind, u64)> = None;
+    while let Some(v) = queue.pop() {
+        if !visited.insert(v) {
+            continue;
+        }
+        for site in &uses[v] {
+            match site {
+                UseSite::Op(op) => match &op.kind {
+                    OpKind::Copy(_) | OpKind::Move(_) => {
+                        queue.push(op.result?);
+                    }
+                    OpKind::Cast { from, to, .. } if same_byte_ptr_sign(table, *from, *to) => {
+                        queue.push(op.result?);
+                    }
+                    OpKind::Intrinsic { name, args, .. }
+                        if interns.str(*name) == Some("copy_nonoverlapping") && args.len() >= 3 =>
+                    {
+                        let count = u64::try_from(u_consts[args[2]]?).ok()?;
+                        let src = args[0];
+                        let dst = args[1];
+                        if src == v && dst == v {
+                            return None;
+                        }
+                        let kind = if dst == v {
+                            if count != byte_width
+                                || scalar_origins[src].is_some()
+                                || !is_byte_ptr(table, func.values[src].ty)
+                            {
+                                return None;
+                            }
+                            LocalScalarByteCopyKind::LoadFromBytes
+                        } else if src == v {
+                            if count == 0
+                                || count > byte_width
+                                || scalar_origins[dst].is_some()
+                                || !is_byte_ptr(table, func.values[dst].ty)
+                            {
+                                return None;
+                            }
+                            LocalScalarByteCopyKind::StoreToBytes
+                        } else {
+                            return None;
+                        };
+                        if found.is_some() {
+                            return None;
+                        }
+                        let target_ptr = std::ptr::from_ref(*op);
+                        let copy_block = func.blocks.iter_enumerated().find_map(|(bid, b)| {
+                            (reached.contains(&bid)
+                                && b.all_ops().any(|o| std::ptr::from_ref(o) == target_ptr))
+                            .then_some(bid)
+                        })?;
+                        found = Some((copy_block, kind, count));
+                    }
+                    OpKind::Const(_)
+                    | OpKind::Aggregate { .. }
+                    | OpKind::Repeat { .. }
+                    | OpKind::Field { .. }
+                    | OpKind::SetField { .. }
+                    | OpKind::Discriminant(_)
+                    | OpKind::SetDiscriminant { .. }
+                    | OpKind::CellAlloc(_)
+                    | OpKind::CellLoad(_)
+                    | OpKind::CellStore { .. }
+                    | OpKind::BorrowView { .. }
+                    | OpKind::RawView { .. }
+                    | OpKind::SliceView { .. }
+                    | OpKind::Deref(_)
+                    | OpKind::StoreThrough { .. }
+                    | OpKind::Binary { .. }
+                    | OpKind::Unary { .. }
+                    | OpKind::Cast { .. }
+                    | OpKind::Call { .. }
+                    | OpKind::Intrinsic { .. }
+                    | OpKind::Host { .. }
+                    | OpKind::Drop { .. }
+                    | OpKind::Assert { .. }
+                    | OpKind::SpillRead(_)
+                    | OpKind::SpillWrite { .. }
+                    | OpKind::NativeMap(_)
+                    | OpKind::VtableEq { .. } => return None,
+                },
+                UseSite::EdgeArg(_)
+                | UseSite::Return
+                | UseSite::SwitchZero
+                | UseSite::OtherTerm => {
+                    return None;
+                }
+            }
+        }
+    }
+    found
 }
 
 /// Identifies all verified non-escaping local-scalar `from_le_bytes` / `to_le_bytes`
@@ -971,7 +1144,7 @@ pub(super) fn direct_alloc_callee_kind(
             }
             None
         }
-        _ => None,
+        RCallee::Indirect { .. } | RCallee::Virtual { .. } | RCallee::Nop => None,
     }
 }
 
@@ -989,17 +1162,35 @@ pub(super) fn is_byte_int(table: &TypeTable, ty: TypeId) -> bool {
 /// `f32`/`f64`, and `None` for non-scalar types.
 pub(super) fn scalar_view_origin(table: &TypeTable, ty: TypeId) -> Option<ScalarView> {
     let peeled = table.peeled(ty);
-    match value::kind(table, peeled) {
-        Some(TypeKind::Integer { signed, width }) => {
+    match value::kind(table, peeled)? {
+        TypeKind::Integer { signed, width } => {
             let width = WideIntWidth::from_bits(width.bits())?;
             Some(ScalarView::IntOrChar(ScalarOrigin::Int {
                 width,
                 signed: *signed,
             }))
         }
-        Some(TypeKind::Char) => Some(ScalarView::IntOrChar(ScalarOrigin::Char)),
-        Some(TypeKind::Float(FloatWidth::F32 | FloatWidth::F64)) => Some(ScalarView::Float),
-        _ => None,
+        TypeKind::Char => Some(ScalarView::IntOrChar(ScalarOrigin::Char)),
+        TypeKind::Float(FloatWidth::F32 | FloatWidth::F64) => Some(ScalarView::Float),
+        TypeKind::Float(FloatWidth::F16 | FloatWidth::F128)
+        | TypeKind::Bool
+        | TypeKind::Str
+        | TypeKind::Never
+        | TypeKind::Tuple(_)
+        | TypeKind::Array { .. }
+        | TypeKind::Slice(_)
+        | TypeKind::Reference { .. }
+        | TypeKind::RawPointer { .. }
+        | TypeKind::Adt { .. }
+        | TypeKind::Pattern(_)
+        | TypeKind::Opaque
+        | TypeKind::FnDef { .. }
+        | TypeKind::FnPtr { .. }
+        | TypeKind::Dynamic { .. }
+        | TypeKind::Closure { .. }
+        | TypeKind::Coroutine(_)
+        | TypeKind::CoroutineClosure { .. }
+        | TypeKind::Foreign(_) => None,
     }
 }
 
@@ -1011,10 +1202,31 @@ pub(super) fn is_byte_slice_or_str_ptr(table: &TypeTable, ty: TypeId) -> bool {
     let Some(p) = value::pointee_of(table, ty) else {
         return false;
     };
-    match value::kind(table, table.peeled(p)) {
-        Some(TypeKind::Slice(e)) => is_byte_int(table, *e),
-        Some(TypeKind::Str) => true,
-        _ => false,
+    let Some(kind) = value::kind(table, table.peeled(p)) else {
+        return false;
+    };
+    match kind {
+        TypeKind::Slice(e) => is_byte_int(table, *e),
+        TypeKind::Str => true,
+        TypeKind::Bool
+        | TypeKind::Char
+        | TypeKind::Integer { .. }
+        | TypeKind::Float(_)
+        | TypeKind::Never
+        | TypeKind::Tuple(_)
+        | TypeKind::Array { .. }
+        | TypeKind::Reference { .. }
+        | TypeKind::RawPointer { .. }
+        | TypeKind::Adt { .. }
+        | TypeKind::Pattern(_)
+        | TypeKind::Opaque
+        | TypeKind::FnDef { .. }
+        | TypeKind::FnPtr { .. }
+        | TypeKind::Dynamic { .. }
+        | TypeKind::Closure { .. }
+        | TypeKind::Coroutine(_)
+        | TypeKind::CoroutineClosure { .. }
+        | TypeKind::Foreign(_) => false,
     }
 }
 
@@ -1034,8 +1246,11 @@ pub(super) fn ptr_pointee_is_wide_or_erased(
     if pod_flat.is_some_and(|pf| pf.contains(table, peeled)) {
         return false;
     }
-    match value::kind(table, peeled) {
-        Some(TypeKind::Slice(e) | TypeKind::Array { element: e, .. }) => {
+    let Some(kind) = value::kind(table, peeled) else {
+        return value::size_of(table, peeled).is_none_or(|s| s != 1);
+    };
+    match kind {
+        TypeKind::Slice(e) | TypeKind::Array { element: e, .. } => {
             let ep = table.peeled(*e);
             if pod_flat.is_some_and(|pf| pf.contains(table, ep)) {
                 false
@@ -1043,8 +1258,25 @@ pub(super) fn ptr_pointee_is_wide_or_erased(
                 value::size_of(table, ep).is_none_or(|s| s != 1)
             }
         }
-        Some(TypeKind::Str) => false,
-        _ => value::size_of(table, peeled).is_none_or(|s| s != 1),
+        TypeKind::Str => false,
+        TypeKind::Bool
+        | TypeKind::Char
+        | TypeKind::Integer { .. }
+        | TypeKind::Float(_)
+        | TypeKind::Never
+        | TypeKind::Tuple(_)
+        | TypeKind::Reference { .. }
+        | TypeKind::RawPointer { .. }
+        | TypeKind::Adt { .. }
+        | TypeKind::Pattern(_)
+        | TypeKind::Opaque
+        | TypeKind::FnDef { .. }
+        | TypeKind::FnPtr { .. }
+        | TypeKind::Dynamic { .. }
+        | TypeKind::Closure { .. }
+        | TypeKind::Coroutine(_)
+        | TypeKind::CoroutineClosure { .. }
+        | TypeKind::Foreign(_) => value::size_of(table, peeled).is_none_or(|s| s != 1),
     }
 }
 
@@ -1123,24 +1355,28 @@ pub(super) fn classify_cast(
             eff_from_pod_byte = Some(layout.elem.signed());
             break;
         }
-        match value::kind(table, eff_from) {
-            Some(TypeKind::Slice(e) | TypeKind::Array { element: e, .. }) => {
-                eff_from = table.peeled(*e);
-            }
-            _ => break,
-        }
+        let Some(TypeKind::Slice(e) | TypeKind::Array { element: e, .. }) =
+            value::kind(table, eff_from)
+        else {
+            break;
+        };
+        eff_from = table.peeled(*e);
     }
     let eff_from_size = if eff_from_pod_byte.is_some() {
         Some(1)
     } else {
         value::size_of(table, eff_from)
     };
-    let eff_from_byte_signed = eff_from_pod_byte.or_else(|| match value::kind(table, eff_from) {
-        Some(TypeKind::Integer {
+    let eff_from_byte_signed = eff_from_pod_byte.or_else(|| {
+        if let Some(TypeKind::Integer {
             signed,
             width: IntWidth::W8,
-        }) => Some(*signed),
-        _ => None,
+        }) = value::kind(table, eff_from)
+        {
+            Some(*signed)
+        } else {
+            None
+        }
     });
 
     // Wide scalar (or array of wide scalars) or homogeneous-byte aggregate -> byte-integer array
@@ -1398,7 +1634,10 @@ pub(super) fn root_wide_vec_elem_size(
             Proj::Field { ty: field_ty, .. } => {
                 ty = *field_ty;
             }
-            _ => return None,
+            Proj::Index(_)
+            | Proj::ConstantIndex { .. }
+            | Proj::Subslice { .. }
+            | Proj::Downcast { .. } => return None,
         }
         if let Some(sz) = wide_vec_or_rawvec_elem_size(table, interns, ty, std_crate_ids) {
             return Some(sz);

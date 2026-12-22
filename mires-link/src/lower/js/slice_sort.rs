@@ -18,7 +18,7 @@ use crate::jir::decline::Decline;
 use crate::opt::dynamic_witness::{self, WitnessPass};
 
 use super::super::{LowerInput, LoweringPhase};
-use super::function::{finish, LoweredOutput};
+use super::function::{finish, FinishOutputs, LoweredOutput};
 
 #[cfg(test)]
 use super::super::LoweredItem;
@@ -295,17 +295,7 @@ pub(super) fn try_lower_slice_sort_verified(
     };
     if sig.elem_desc.layout.is_zst() {
         let decl = jsast::function(input.name.as_str(), sig.params, vec![jsast::ret_void()]);
-        return finish(
-            input,
-            phase,
-            decl,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            &super::loop_opt::ImmutableSliceFacts::default(),
-            std::collections::BTreeMap::new(),
-        )
-        .map(Some);
+        return finish(input, phase, decl, FinishOutputs::default()).map(Some);
     }
     let Some(cmp_name) = resolve_slice_sort_cmp_name(input, func, phase, sig.capture_count) else {
         return Ok(None);
@@ -339,17 +329,7 @@ pub(super) fn try_lower_slice_sort_verified(
         )
     };
     let decl = jsast::function(input.name.as_str(), sig.params, body);
-    finish(
-        input,
-        phase,
-        decl,
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        &super::loop_opt::ImmutableSliceFacts::default(),
-        std::collections::BTreeMap::new(),
-    )
-    .map(Some)
+    finish(input, phase, decl, FinishOutputs::default()).map(Some)
 }
 
 /// Verifies that the leading `cmp_args` passed to `SliceSortCmp` trace 1:1 in exact order to

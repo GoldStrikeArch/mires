@@ -15,7 +15,7 @@ use mires_object::jir::types::{
 };
 
 use crate::analysis::byte_views::reachable_blocks;
-use crate::analysis::type_escape::TypeTableKey as LegacyTypeTableKey;
+use crate::analysis::vocab::Types;
 use crate::item::{JsName, LinkItem};
 use crate::lower::js::value;
 use crate::ptr_key::TypeTableKey;
@@ -1408,6 +1408,14 @@ pub fn is_vec_len_field(table: &TypeTable, interns: &Interns, ty: TypeId, field:
         .is_some_and(|f| matches!(f.key, FieldKey::Name(id) if interns.str(id) == Some("len")))
 }
 
+/// Native-container drop-elision policy for [`drop_targets_noop_native_vec_with_rcfree`].
+#[derive(Clone, Copy)]
+pub struct NoopVecDropPolicy<'a> {
+    pub native_string: bool,
+    pub native_vec_no_raw: bool,
+    pub committed_rcfree: &'a BTreeSet<TypeId>,
+}
+
 /// Whether `OpKind::Drop` is a complete no-op under `native_vec_enabled` (either dropping `.buf`
 /// on `Vec<T, Global>` or dropping a `Vec<T, Global>` whose element `T` effectively needs no drop).
 pub fn drop_targets_noop_native_vec(
@@ -1419,32 +1427,33 @@ pub fn drop_targets_noop_native_vec(
     native_string: bool,
     native_vec_no_raw: bool,
 ) -> bool {
+    let empty_rcfree = BTreeSet::new();
     drop_targets_noop_native_vec_with_rcfree(
         func,
-        table,
-        interns,
+        Types { table, interns },
         root,
         path,
-        native_string,
-        native_vec_no_raw,
-        &BTreeSet::new(),
+        NoopVecDropPolicy {
+            native_string,
+            native_vec_no_raw,
+            committed_rcfree: &empty_rcfree,
+        },
     )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "mirrors drop_targets_noop_native_vec with committed rcfree set"
-)]
 pub fn drop_targets_noop_native_vec_with_rcfree(
     func: &Func,
-    table: &TypeTable,
-    interns: &Interns,
+    types: Types<'_>,
     root: &Root,
     path: &[Proj],
-    native_string: bool,
-    native_vec_no_raw: bool,
-    committed_rcfree: &BTreeSet<TypeId>,
+    policy: NoopVecDropPolicy<'_>,
 ) -> bool {
+    let Types { table, interns } = types;
+    let NoopVecDropPolicy {
+        native_string,
+        native_vec_no_raw,
+        committed_rcfree,
+    } = policy;
     let (ty, crosses_vec_buf) =
         place_ty_and_forbidden_field_proj(func, table, root, path, |cur, field| {
             is_direct_global_vec_ty(table, cur) && !is_vec_len_field(table, interns, cur, field)
@@ -1771,11 +1780,11 @@ fn peel_simple_wrapper_to_leaf(table: &TypeTable, mut ty: TypeId) -> Option<Type
     Some(ty)
 }
 
-/// Memoizes [`collect_embedded_arr_vecs`] per `(TypeTableKey, TypeId)` across functions in a
+/// Memoizes [`collect_embedded_arr_vecs`] per `(TypeTableKey<'a>, TypeId)` across functions in a
 /// single immutable scan.
 #[derive(Default)]
-pub(super) struct EmbeddedArrVecCache {
-    entries: HashMap<(LegacyTypeTableKey, TypeId), Vec<TypeId>>,
+pub(super) struct EmbeddedArrVecCache<'a> {
+    entries: HashMap<(TypeTableKey<'a>, TypeId), Vec<TypeId>>,
 }
 
 pub(super) fn collect_embedded_arr_vecs(
@@ -1798,17 +1807,17 @@ pub(super) fn collect_embedded_arr_vecs(
     );
 }
 
-pub(super) fn collect_embedded_arr_vecs_cached(
-    table: &TypeTable,
+pub(super) fn collect_embedded_arr_vecs_cached<'a>(
+    table: &'a TypeTable,
     interns: &Interns,
     ty: TypeId,
-    cache: &mut EmbeddedArrVecCache,
+    cache: &mut EmbeddedArrVecCache<'a>,
     out: &mut BTreeSet<TypeId>,
 ) {
     let Some(root) = peel_simple_wrapper_to_leaf(table, ty) else {
         return;
     };
-    let key = (LegacyTypeTableKey::of(table), root);
+    let key = (TypeTableKey::of(table), root);
     let found = cache.entries.entry(key).or_insert_with(|| {
         let mut local = BTreeSet::new();
         table.visit_types(
@@ -1872,12 +1881,12 @@ fn record_place_arr_vec_field_crossings(
 /// Avoiding a blanket `TypeWalk::ThroughPointers` on `ConstTree::Variant { fields: [] }` (e.g.
 /// `Option::None` or fieldless enum variants) and empty `&[]` slices prevents recursive AST enums
 /// from transitively disqualifying every `Vec` in the program from dense `PACKED_ELEMENTS` storage.
-fn collect_const_arr_vecs(
-    table: &TypeTable,
+fn collect_const_arr_vecs<'a>(
+    table: &'a TypeTable,
     interns: &Interns,
     tree: &ConstTree,
     ty: TypeId,
-    cache: &mut EmbeddedArrVecCache,
+    cache: &mut EmbeddedArrVecCache<'a>,
     out: &mut BTreeSet<TypeId>,
     depth: usize,
 ) {
@@ -1998,13 +2007,13 @@ fn collect_const_arr_vecs(
     }
 }
 
-pub(super) fn scan_func_for_packed_arr_vecs_cached(
+pub(super) fn scan_func_for_packed_arr_vecs_cached<'a>(
     func: &Func,
-    table: &TypeTable,
+    table: &'a TypeTable,
     interns: &Interns,
     candidates: &mut BTreeSet<TypeId>,
     disqualified: &mut BTreeSet<TypeId>,
-    cache: &mut EmbeddedArrVecCache,
+    cache: &mut EmbeddedArrVecCache<'a>,
 ) {
     use mires_object::jir::semantic::StandardOperation as SO;
 

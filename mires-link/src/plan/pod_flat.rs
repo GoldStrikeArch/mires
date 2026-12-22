@@ -1623,20 +1623,29 @@ mod tests {
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "unit-test LinkItem/Func fixture builder"
-    )]
-    fn mk_fn_item(
-        name: &str,
+    struct FnItemSpec<'a> {
+        name: &'a str,
         item_hash: u64,
-        interns: std::sync::Arc<Interns>,
         args: Vec<TypeId>,
         result: TypeId,
         exported: bool,
         ops: Vec<Op>,
         values: Vec<TypeId>,
+    }
+
+    fn mk_fn_item(
+        interns: std::sync::Arc<Interns>,
+        spec: FnItemSpec<'_>,
     ) -> (JsName, LinkItem, Func) {
+        let FnItemSpec {
+            name,
+            item_hash,
+            args,
+            result,
+            exported,
+            ops,
+            values,
+        } = spec;
         let js_name = JsName::new(name.to_owned());
         let item_id = ItemId {
             definition: DefinitionId {
@@ -1847,14 +1856,16 @@ mod tests {
 
         let interns = std::sync::Arc::new(interns);
         let (name, item, func) = mk_fn_item(
-            "internal_fn",
-            1,
             interns.clone(),
-            vec![t_even8],
-            t_unit,
-            false,
-            Vec::new(),
-            vec![t_even8],
+            FnItemSpec {
+                name: "internal_fn",
+                item_hash: 1,
+                args: vec![t_even8],
+                result: t_unit,
+                exported: false,
+                ops: Vec::new(),
+                values: vec![t_even8],
+            },
         );
         let plan = run_plan(vec![(name, item, Some(func))]);
 
@@ -2020,14 +2031,16 @@ mod tests {
             },
         };
         let (name, item, func) = mk_fn_item(
-            "internal_fn",
-            1,
             interns.clone(),
-            vec![t_ptr_alone1],
-            t_unit,
-            false,
-            vec![cast_op],
-            vec![t_ptr_alone1, t_ptr_u8],
+            FnItemSpec {
+                name: "internal_fn",
+                item_hash: 1,
+                args: vec![t_ptr_alone1],
+                result: t_unit,
+                exported: false,
+                ops: vec![cast_op],
+                values: vec![t_ptr_alone1, t_ptr_u8],
+            },
         );
         let plan = run_plan(vec![(name, item, Some(func))]);
         assert!(!plan.contains(&interns.types, t_padded_u16));
@@ -2076,14 +2089,16 @@ mod tests {
                 vec![t_ptr_pair]
             };
             let (name, item, func) = mk_fn_item(
-                "pair_fn",
-                1,
                 interns.clone(),
-                vec![t_ptr_pair],
-                t_unit,
-                false,
-                ops,
-                values,
+                FnItemSpec {
+                    name: "pair_fn",
+                    item_hash: 1,
+                    args: vec![t_ptr_pair],
+                    result: t_unit,
+                    exported: false,
+                    ops,
+                    values,
+                },
             );
             (run_plan(vec![(name, item, Some(func))]), interns, t_pair)
         };
@@ -2267,14 +2282,16 @@ mod tests {
             }),
         };
         let (fn_name, fn_item, func) = mk_fn_item(
-            "reader",
-            2,
             interns.clone(),
-            Vec::new(),
-            t_unit,
-            false,
-            vec![static_field_op],
-            vec![t_u8],
+            FnItemSpec {
+                name: "reader",
+                item_hash: 2,
+                args: Vec::new(),
+                result: t_unit,
+                exported: false,
+                ops: vec![static_field_op],
+                values: vec![t_u8],
+            },
         );
 
         let plan = run_plan(vec![
@@ -2414,14 +2431,16 @@ mod tests {
         };
 
         let (exp_name, exp_item, exp_func) = mk_fn_item(
-            "exported_api",
-            3,
             interns.clone(),
-            vec![t_exp_bad],
-            t_unit,
-            true,
-            Vec::new(),
-            vec![t_exp_bad],
+            FnItemSpec {
+                name: "exported_api",
+                item_hash: 3,
+                args: vec![t_exp_bad],
+                result: t_unit,
+                exported: true,
+                ops: Vec::new(),
+                values: vec![t_exp_bad],
+            },
         );
 
         let plan = run_plan(vec![

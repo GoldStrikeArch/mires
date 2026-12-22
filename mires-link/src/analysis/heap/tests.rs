@@ -10504,16 +10504,18 @@ fn world2_auto_routing_signals_and_partition_facts_parity() {
         } else {
             crate::opts::Opts::default()
         };
-        let mono = analyze_reachable_with_str_prov_and_pod_flat_ex(
-            &table,
-            &funcs,
-            &BTreeMap::new(),
-            &opts,
-            bv,
-            false,
-            false,
-            None,
-        );
+        let empty_native_bodies = BTreeMap::new();
+        let heap_input = HeapAnalysisInput {
+            table: &table,
+            funcs: &funcs,
+            native_bodies: &empty_native_bodies,
+            opts: &opts,
+            byte_views: bv,
+            fat_str: false,
+            string_provenance_observed: false,
+            pod_flat: None,
+        };
+        let mono = analyze_reachable_with_str_prov_and_pod_flat_ex(heap_input);
         // Split across two partitions and round-trip through wire bytes to verify ThinLTO parity.
         let p0 = partition_facts::scan_partition_heap_facts(
             &table,
@@ -10534,16 +10536,7 @@ fn world2_auto_routing_signals_and_partition_facts_parity() {
         let p1_rt = partition_facts::PartitionHeapFacts::from_wire_bytes(&p1.to_wire_bytes())
             .expect("wire round-trip p1");
         let iso_override = if opt {
-            let iso = run_exact_tier_a_isolation(
-                &table,
-                &funcs,
-                &BTreeMap::new(),
-                &opts,
-                bv,
-                false,
-                false,
-                None,
-            );
+            let iso = run_exact_tier_a_isolation(heap_input);
             Some(iso)
         } else {
             None

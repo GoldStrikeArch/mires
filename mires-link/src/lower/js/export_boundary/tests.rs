@@ -26,7 +26,8 @@ use super::{
     lower_codec_to_js_body, lower_export_out_body, lower_marshal_from_js_body,
     lower_marshal_from_js_body_with_checks, lower_marshal_from_json_body, lower_marshal_to_js_body,
     lower_marshal_to_json_body, needs_js_export_wrapper, needs_js_export_wrapper_with_checks,
-    needs_js_to_rust, needs_rust_to_js, BoundaryCx, FinalizedMarshalPool, MarshalRecorder,
+    needs_js_to_rust, needs_rust_to_js, BoundaryCx, ExportWrapperSpec, FinalizedMarshalPool,
+    MarshalRecorder,
 };
 
 /// Applies JS↔Rust boundary marshaling to a lowered `BodySemantic::JsExport` function body in
@@ -5977,12 +5978,14 @@ fn export_vec_u8_uint8array_json_codec_array_char_tuple_struct_and_field_error_p
     let w_pt_unchecked = pool
         .build_export_wrapper_named_with_checks(
             &cx,
-            "rt_pt_unchecked",
-            "inner_id",
-            &sig_pt,
-            None,
-            None,
-            false,
+            ExportWrapperSpec {
+                export_name: "rt_pt_unchecked",
+                inner_name: "inner_id",
+                sig: &sig_pt,
+                param_names: None,
+                loc_arg: None,
+                boundary_checks: false,
+            },
         )
         .expect("unchecked tuple struct wrapper");
     let w_nt = pool
@@ -6535,12 +6538,14 @@ fn class_export_boundary_errors_demangle_constructor_and_member_names() {
     let wrapper = pool
         .build_export_wrapper_named_with_checks(
             &cx,
-            "__mires_cls$Counter$new",
-            "inner_ctor",
-            &sig,
-            Some(&param_names),
-            None,
-            true,
+            ExportWrapperSpec {
+                export_name: "__mires_cls$Counter$new",
+                inner_name: "inner_ctor",
+                sig: &sig,
+                param_names: Some(param_names.as_slice()),
+                loc_arg: None,
+                boundary_checks: true,
+            },
         )
         .expect("checked constructor wrapper");
     let mut stmts: Vec<Stmt> = pool.finish().into_iter().map(|(_, s)| s).collect();

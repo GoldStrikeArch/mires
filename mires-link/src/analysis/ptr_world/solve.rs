@@ -166,7 +166,17 @@ fn expand_vtable_edges(summary: &PtrWorldPartitionSummary) -> Vec<(PtrNode, PtrN
         PtrNode::FnRet { item } => {
             fn_ret_items.insert(item);
         }
-        _ => {}
+        PtrNode::ParamPointee { .. }
+        | PtrNode::RetPointee { .. }
+        | PtrNode::AdtField { .. }
+        | PtrNode::AnonField { .. }
+        | PtrNode::IndirectPointee { .. }
+        | PtrNode::Static { .. }
+        | PtrNode::AllocSite { .. }
+        | PtrNode::LocalClass { .. }
+        | PtrNode::IndirectSig { .. }
+        | PtrNode::DynVtableSlot { .. }
+        | PtrNode::OpaqueExternal => {}
     };
     for &(a, b) in &summary.edges {
         register_fn_node(a);

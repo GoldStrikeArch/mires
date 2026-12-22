@@ -69,7 +69,32 @@ pub(super) fn for_each_func_referenced_type(func: &Func, mut f: impl FnMut(TypeI
                         f(ty);
                     }
                 }
-                _ => {}
+                OpKind::Const(_)
+                | OpKind::Copy(_)
+                | OpKind::Move(_)
+                | OpKind::Repeat { .. }
+                | OpKind::Field { .. }
+                | OpKind::SetField { .. }
+                | OpKind::Discriminant(_)
+                | OpKind::SetDiscriminant { .. }
+                | OpKind::CellAlloc(_)
+                | OpKind::CellLoad(_)
+                | OpKind::CellStore { .. }
+                | OpKind::BorrowView { .. }
+                | OpKind::RawView { .. }
+                | OpKind::SliceView { .. }
+                | OpKind::Deref(_)
+                | OpKind::StoreThrough { .. }
+                | OpKind::Binary { .. }
+                | OpKind::Unary { .. }
+                | OpKind::Call { .. }
+                | OpKind::Host { .. }
+                | OpKind::Drop { .. }
+                | OpKind::Assert { .. }
+                | OpKind::SpillRead(_)
+                | OpKind::SpillWrite { .. }
+                | OpKind::NativeMap(_)
+                | OpKind::VtableEq { .. } => {}
             }
         }
     }
@@ -368,28 +393,58 @@ fn func_may_touch_soa_candidates(func: &Func, touching_types: &HashSet<TypeId>) 
     for block in &func.blocks {
         for op in block.all_ops() {
             match &op.kind {
-                OpKind::Aggregate { ty, .. } if touching_types.contains(ty) => return true,
-                OpKind::Cast { from, to, .. }
-                    if touching_types.contains(from) || touching_types.contains(to) =>
-                {
-                    return true;
+                OpKind::Aggregate { ty, .. } => {
+                    if touching_types.contains(ty) {
+                        return true;
+                    }
                 }
-                OpKind::Intrinsic { types, .. }
-                    if types.iter().any(|t| touching_types.contains(t)) =>
-                {
-                    return true;
+                OpKind::Cast { from, to, .. } => {
+                    if touching_types.contains(from) || touching_types.contains(to) {
+                        return true;
+                    }
+                }
+                OpKind::Intrinsic { types, .. } => {
+                    if types.iter().any(|t| touching_types.contains(t)) {
+                        return true;
+                    }
                 }
                 OpKind::BorrowView { path, .. }
                 | OpKind::RawView { path, .. }
-                | OpKind::Drop { path, .. }
-                    if path.iter().any(
-                        |p| matches!(p, Proj::Field { ty, .. } if touching_types.contains(ty)),
-                    ) =>
-                {
-                    return true;
+                | OpKind::Drop { path, .. } => {
+                    if path
+                        .iter()
+                        .any(|p| matches!(p, Proj::Field { ty, .. } if touching_types.contains(ty)))
+                    {
+                        return true;
+                    }
                 }
-                OpKind::Const(tree) if const_tree_has_fn_global(tree) => return true,
-                _ => {}
+                OpKind::Const(tree) => {
+                    if const_tree_has_fn_global(tree) {
+                        return true;
+                    }
+                }
+                OpKind::Copy(_)
+                | OpKind::Move(_)
+                | OpKind::Repeat { .. }
+                | OpKind::Field { .. }
+                | OpKind::SetField { .. }
+                | OpKind::Discriminant(_)
+                | OpKind::SetDiscriminant { .. }
+                | OpKind::CellAlloc(_)
+                | OpKind::CellLoad(_)
+                | OpKind::CellStore { .. }
+                | OpKind::SliceView { .. }
+                | OpKind::Deref(_)
+                | OpKind::StoreThrough { .. }
+                | OpKind::Binary { .. }
+                | OpKind::Unary { .. }
+                | OpKind::Call { .. }
+                | OpKind::Host { .. }
+                | OpKind::Assert { .. }
+                | OpKind::SpillRead(_)
+                | OpKind::SpillWrite { .. }
+                | OpKind::NativeMap(_)
+                | OpKind::VtableEq { .. } => {}
             }
         }
     }
@@ -441,6 +496,26 @@ pub(super) fn refine_live_for_soa<F: std::borrow::Borrow<Func>, V: ReprBodyAudit
     visited
 }
 
+/// Whole-program borrowed inputs for Phase 2 SoA auditing.
+pub(super) struct SoaAuditInputs<'a, F, V> {
+    pub(super) table: &'a BTreeMap<JsName, LinkItem>,
+    pub(super) funcs: &'a BTreeMap<JsName, Result<F, Decline>>,
+    pub(super) repr_bodies: &'a BTreeMap<JsName, V>,
+    pub(super) effective_live: &'a BTreeSet<JsName>,
+    pub(super) opts: &'a Opts,
+    pub(super) heap: &'a HeapPlan,
+    pub(super) pod_flat: Option<&'a PodFlatPlan>,
+}
+
+impl<F, V> Clone for SoaAuditInputs<'_, F, V> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<F, V> Copy for SoaAuditInputs<'_, F, V> {}
+
 struct CollectedLiveAuditItems<'a> {
     universes: Vec<(&'a Interns, &'a JsName)>,
     slice_sort_fns: Vec<(&'a JsName, &'a Func, &'a TypeTable)>,
@@ -448,11 +523,7 @@ struct CollectedLiveAuditItems<'a> {
 }
 
 fn collect_live_audit_items<'a, F: std::borrow::Borrow<Func>, V>(
-    table: &'a BTreeMap<JsName, LinkItem>,
-    funcs: &'a BTreeMap<JsName, Result<F, Decline>>,
-    repr_bodies: &BTreeMap<JsName, V>,
-    effective_live: &'a BTreeSet<JsName>,
-    opts: &Opts,
+    inputs: SoaAuditInputs<'a, F, V>,
     op_policy: InterceptedOpPolicy,
     state: &mut CandidateSet,
 ) -> CollectedLiveAuditItems<'a> {
@@ -462,24 +533,32 @@ fn collect_live_audit_items<'a, F: std::borrow::Borrow<Func>, V>(
     let mut slice_sort_fns: Vec<(&'a JsName, &'a Func, &'a TypeTable)> = Vec::new();
     let mut fn_items: Vec<(&'a JsName, &'a Func, &'a Interns, usize)> = Vec::new();
 
-    for name in effective_live {
+    for name in inputs.effective_live {
         if state.candidates.is_empty() {
             break;
         }
-        let Some(item) = table.get(name) else {
+        let Some(item) = inputs.table.get(name) else {
             continue;
         };
-        if repr_bodies.contains_key(name) {
+        if inputs.repr_bodies.contains_key(name) {
             continue;
         }
         if item.kind == ItemKind::Static {
-            audit_static_item(name, item, table, opts, op_policy, debug, state);
+            audit_static_item(
+                name,
+                item,
+                inputs.table,
+                inputs.opts,
+                op_policy,
+                debug,
+                state,
+            );
             continue;
         }
         if item.kind != ItemKind::Fn {
             continue;
         }
-        let Some(Ok(func)) = funcs.get(name) else {
+        let Some(Ok(func)) = inputs.funcs.get(name) else {
             continue;
         };
         let func: &'a Func = func.borrow();
@@ -510,20 +589,11 @@ fn collect_live_audit_items<'a, F: std::borrow::Borrow<Func>, V>(
     }
 }
 
-struct DeadDeallocInput<'a, F, V> {
-    table: &'a BTreeMap<JsName, LinkItem>,
-    funcs: &'a BTreeMap<JsName, Result<F, Decline>>,
-    repr_bodies: &'a BTreeMap<JsName, V>,
-    effective_live: &'a BTreeSet<JsName>,
-    opts: &'a Opts,
-    heap: &'a HeapPlan,
-    op_policy: InterceptedOpPolicy,
-}
-
 /// Identifies pure dealloc-only helper callees (e.g. `RawVec::deallocate`) reachable ONLY from
 /// `boxed_slice_drop_fns`, which become dead when `Box<[T]>::drop` lowers to an empty no-op.
 fn collect_dead_dealloc_helpers<'a, F: std::borrow::Borrow<Func>, V: ReprBodyAudit>(
-    input: &DeadDeallocInput<'a, F, V>,
+    input: SoaAuditInputs<'a, F, V>,
+    op_policy: InterceptedOpPolicy,
     fn_items: &[(&'a JsName, &'a Func, &'a Interns, usize)],
     fn_lookup: &HashMap<&'a str, (&'a Func, &'a Interns)>,
     boxed_slice_drop_fns: &BTreeMap<JsName, TypeId>,
@@ -536,7 +606,7 @@ fn collect_dead_dealloc_helpers<'a, F: std::borrow::Borrow<Func>, V: ReprBodyAud
 
     let policy = PostOFuncRefPolicy::Soa {
         heap: input.heap,
-        op_policy: input.op_policy,
+        op_policy,
     };
     let vtables = build_vtable_ref_map(input.table);
     let mut called_by_non_noop: HashSet<&'a str> = HashSet::new();
@@ -616,43 +686,21 @@ fn collect_dead_dealloc_helpers<'a, F: std::borrow::Borrow<Func>, V: ReprBodyAud
     dead_dealloc_helpers
 }
 
-/// Phase 2: whole-program fail-closed audit across every effective-live item.
-pub(super) fn audit_live_items<F: std::borrow::Borrow<Func>, V: ReprBodyAudit>(
-    table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<F, Decline>>,
-    repr_bodies: &BTreeMap<JsName, V>,
-    effective_live: &BTreeSet<JsName>,
-    opts: &Opts,
-    heap: &HeapPlan,
+/// Phase 2: whole-program fail-closed audit across every effective-live item, with optional
+/// [`PodFlatPlan`] exclusions threaded into cross-crate consistency checks.
+pub(super) fn audit_live_items_with_pod_flat<F: std::borrow::Borrow<Func>, V: ReprBodyAudit>(
+    inputs: SoaAuditInputs<'_, F, V>,
     state: &mut CandidateSet,
 ) {
-    audit_live_items_with_pod_flat(
+    let SoaAuditInputs {
         table,
         funcs,
         repr_bodies,
         effective_live,
         opts,
         heap,
-        None,
-        state,
-    );
-}
-
-/// Phase 2 with optional [`PodFlatPlan`] exclusions threaded into cross-crate consistency checks.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "whole-program SoA audit threads link tables, live set, heap plan, and PodFlatPlan"
-)]
-pub(super) fn audit_live_items_with_pod_flat<F: std::borrow::Borrow<Func>, V: ReprBodyAudit>(
-    table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<F, Decline>>,
-    repr_bodies: &BTreeMap<JsName, V>,
-    effective_live: &BTreeSet<JsName>,
-    opts: &Opts,
-    heap: &HeapPlan,
-    pod_flat: Option<&PodFlatPlan>,
-    state: &mut CandidateSet,
-) {
+        pod_flat,
+    } = inputs;
     let debug = soa_debug();
 
     // 2a. Whole-program item-boundary audit via shared `TypeEscapeAudit` (exports, roots,
@@ -704,15 +752,7 @@ pub(super) fn audit_live_items_with_pod_flat<F: std::borrow::Borrow<Func>, V: Re
         universes,
         slice_sort_fns,
         fn_items,
-    } = collect_live_audit_items(
-        table,
-        funcs,
-        repr_bodies,
-        effective_live,
-        opts,
-        op_policy,
-        state,
-    );
+    } = collect_live_audit_items(inputs, op_policy, state);
     if state.candidates.is_empty() {
         return;
     }
@@ -775,15 +815,8 @@ pub(super) fn audit_live_items_with_pod_flat<F: std::borrow::Borrow<Func>, V: Re
     }
 
     let dead_dealloc_helpers = collect_dead_dealloc_helpers(
-        &DeadDeallocInput {
-            table,
-            funcs,
-            repr_bodies,
-            effective_live,
-            opts,
-            heap,
-            op_policy,
-        },
+        inputs,
+        op_policy,
         &fn_items,
         &fn_lookup,
         &boxed_slice_drop_fns,
@@ -1106,7 +1139,29 @@ impl AggregateExtractor<'_> {
                 },
                 desc.aggregate_fields(),
             ),
-            _ => {
+            TypeKind::Adt {
+                kind: AdtKind::Union { .. } | AdtKind::Enum { .. } | AdtKind::Opaque,
+                ..
+            }
+            | TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Str
+            | TypeKind::Never
+            | TypeKind::Array { .. }
+            | TypeKind::Slice(_)
+            | TypeKind::Reference { .. }
+            | TypeKind::RawPointer { .. }
+            | TypeKind::Pattern(_)
+            | TypeKind::Opaque
+            | TypeKind::FnDef { .. }
+            | TypeKind::FnPtr { .. }
+            | TypeKind::Dynamic { .. }
+            | TypeKind::Closure { .. }
+            | TypeKind::Coroutine(_)
+            | TypeKind::CoroutineClosure { .. }
+            | TypeKind::Foreign(_) => {
                 self.visiting.remove(&agg_ty);
                 return None;
             }
@@ -1563,7 +1618,15 @@ impl<'a, 'b> DeallocBodyChecker<'a, 'b> {
                     OpKind::Call {
                         callee, semantic, ..
                     } => self.check_call_op(callee, semantic, interns, depth),
-                    _ => false,
+                    OpKind::SetField { .. }
+                    | OpKind::SetDiscriminant { .. }
+                    | OpKind::StoreThrough { .. }
+                    | OpKind::Host { .. }
+                    | OpKind::Assert { .. }
+                    | OpKind::SpillRead(_)
+                    | OpKind::SpillWrite { .. }
+                    | OpKind::NativeMap(_)
+                    | OpKind::VtableEq { .. } => false,
                 };
                 if !ok {
                     if self.debug {
@@ -1616,58 +1679,58 @@ impl<'a, 'b> DeallocBodyChecker<'a, 'b> {
             RCallee::Foreign { symbol, .. } => interns
                 .str(*symbol)
                 .is_some_and(|s| matches!(s, "__rust_dealloc" | "__rdl_dealloc")),
-            RCallee::Runtime {
-                member,
-                sysroot: true,
-            } => interns.str(*member).is_some_and(|m| {
-                matches!(
-                    m,
-                    "sfp"
-                        | "slice_from_parts"
-                        | "offset"
-                        | "offset_from"
-                        | "thin"
-                        | "addr"
-                        | "unwindow"
-                        | "unwindow_slice"
-                        | "prefix"
-                        | "unproject"
-                        | "erase"
-                        | "unref"
-                        | "dealloc"
-                        | "t_dealloc"
-                        | "t_dealloc_maybe"
-                )
-            }),
-            RCallee::Direct { link_name, .. } if depth > 0 => {
-                interns.str(*link_name).is_some_and(|target| {
-                    let Some((key, target_item)) = self.table.get_key_value(target) else {
-                        return false;
-                    };
-                    if matches!(
-                        target_item.jir.semantic(),
-                        Some(BodySemantic::Standard(
-                            StandardOperation::TypedDealloc
-                                | StandardOperation::TypedDeallocRaw
-                                | StandardOperation::BoxDrop
-                        ))
-                    ) {
-                        return true;
-                    }
-                    if !self.visiting.insert(key.as_str()) {
-                        return false;
-                    }
-                    let nested_ok =
-                        self.fn_lookup
-                            .get(target)
-                            .is_some_and(|&(callee_func, callee_interns)| {
-                                self.check(callee_func, callee_interns, depth - 1, target)
-                            });
-                    self.visiting.remove(key.as_str());
-                    nested_ok
-                })
+            RCallee::Runtime { member, sysroot } => {
+                *sysroot
+                    && interns.str(*member).is_some_and(|m| {
+                        matches!(
+                            m,
+                            "sfp"
+                                | "slice_from_parts"
+                                | "offset"
+                                | "offset_from"
+                                | "thin"
+                                | "addr"
+                                | "unwindow"
+                                | "unwindow_slice"
+                                | "prefix"
+                                | "unproject"
+                                | "erase"
+                                | "unref"
+                                | "dealloc"
+                                | "t_dealloc"
+                                | "t_dealloc_maybe"
+                        )
+                    })
             }
-            _ => false,
+            RCallee::Direct { link_name, .. } => {
+                depth > 0
+                    && interns.str(*link_name).is_some_and(|target| {
+                        let Some((key, target_item)) = self.table.get_key_value(target) else {
+                            return false;
+                        };
+                        if matches!(
+                            target_item.jir.semantic(),
+                            Some(BodySemantic::Standard(
+                                StandardOperation::TypedDealloc
+                                    | StandardOperation::TypedDeallocRaw
+                                    | StandardOperation::BoxDrop
+                            ))
+                        ) {
+                            return true;
+                        }
+                        if !self.visiting.insert(key.as_str()) {
+                            return false;
+                        }
+                        let nested_ok = self.fn_lookup.get(target).is_some_and(
+                            |&(callee_func, callee_interns)| {
+                                self.check(callee_func, callee_interns, depth - 1, target)
+                            },
+                        );
+                        self.visiting.remove(key.as_str());
+                        nested_ok
+                    })
+            }
+            RCallee::Indirect { .. } | RCallee::Virtual { .. } => false,
         }
     }
 }
@@ -1733,6 +1796,284 @@ pub(super) fn collect_soa_container_or_ptr_mentions(
     );
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum VecTySource {
+    Result,
+    FirstArgByValue,
+    FirstArgPointee,
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "exhaustive StandardOperation match required by wildcard_enum_match_arm"
+)]
+fn call_vec_ty_source(operation: StandardOperation) -> VecTySource {
+    use StandardOperation as S;
+    match operation {
+        S::NativeVecNew
+        | S::NativeVecWithCapacity
+        | S::NativeVecFromElemZeroed
+        | S::NativeVecFromArray
+        | S::NativeVecFromRawParts => VecTySource::Result,
+        S::NativeVecIntoBoxedSlice => VecTySource::FirstArgByValue,
+        S::VecNew
+        | S::VecWithCapacity
+        | S::VecLen
+        | S::VecCapacity
+        | S::VecPush
+        | S::VecClear
+        | S::VecReserve
+        | S::VecAsSlice
+        | S::VecAsMutSlice
+        | S::VecPop
+        | S::VecIsEmpty
+        | S::VecRemove
+        | S::VecIndex
+        | S::VecIndexMut
+        | S::VecDrop
+        | S::StringNew
+        | S::StringWithCapacity
+        | S::StringLen
+        | S::StringCapacity
+        | S::StringPush
+        | S::StringPushStr
+        | S::StringClear
+        | S::StringAsStr
+        | S::StringDrop
+        | S::SliceSwap
+        | S::StringFmtWriteStr
+        | S::StringFmtWriteChar
+        | S::StringFmtWriteFmt
+        | S::F64SpecToString
+        | S::IntToString
+        | S::BoolToString
+        | S::CharToString
+        | S::FormatArgumentNewDisplay
+        | S::FormatArgsNew
+        | S::FormatArgsToString
+        | S::BoxDrop
+        | S::StrLen
+        | S::StrIsCharBoundary
+        | S::StrStartsWith
+        | S::StrEndsWith
+        | S::StrFind
+        | S::StrRFind
+        | S::StrContains
+        | S::StrIndex
+        | S::StrEq
+        | S::StrCmp
+        | S::StrStripPrefix
+        | S::StrStripSuffix
+        | S::StrTrim
+        | S::StrTrimStart
+        | S::StrTrimEnd
+        | S::StrGet
+        | S::StrPartialCmp
+        | S::StrIsAscii
+        | S::SliceIsAscii
+        | S::FormatArgumentNewLowerHex
+        | S::FormatArgumentNewUpperHex
+        | S::F64FromStr
+        | S::F32FromStr
+        | S::SliceSort
+        | S::SliceSortCmp
+        | S::StrToLowercase
+        | S::StrToUppercase
+        | S::StrByteAt
+        | S::StrSliceUnchecked
+        | S::VecPushMut
+        | S::VecReserveExact
+        | S::VecShrinkToFit
+        | S::VecTruncate
+        | S::VecResize
+        | S::VecSwapRemove
+        | S::VecFromElem
+        | S::VecExtendFromSlice
+        | S::VecClone
+        | S::SliceToVec
+        | S::VecRangeIndex
+        | S::VecRangeIndexMut
+        | S::VecFromBoxArray
+        | S::VecIter
+        | S::VecIterMut
+        | S::VecReplace
+        | S::VecMemSwap
+        | S::BTreeMapNew
+        | S::BTreeMapLen
+        | S::BTreeMapIsEmpty
+        | S::BTreeMapClear
+        | S::BTreeMapContainsKey
+        | S::BTreeMapGet
+        | S::BTreeMapGetMut
+        | S::BTreeMapInsert
+        | S::BTreeMapRemove
+        | S::BTreeMapDrop
+        | S::TypedAlloc
+        | S::TypedRealloc
+        | S::TypedDealloc
+        | S::BoxNew
+        | S::TypedDeallocRaw
+        | S::NativeStrNew
+        | S::NativeStrWithCapacity
+        | S::NativeStrFromStr
+        | S::NativeStrAsStr
+        | S::NativeStrLen
+        | S::NativeStrCapacity
+        | S::NativeStrPushStr
+        | S::NativeStrPush
+        | S::NativeStrClear
+        | S::NativeStrTruncate
+        | S::NativeStrReserve
+        | S::NativeStrShrinkTo
+        | S::NativeStrFromVec
+        | S::NativeStrIntoBytes
+        | S::NativeStrReplaceSlice
+        | S::NativeStrExtendWithin
+        | S::NativeStrCloneFrom
+        | S::NativeStrToAsciiLowercase
+        | S::NativeStrToAsciiUppercase
+        | S::NativeStrRepeat
+        | S::BstrEq
+        | S::BstrCmp
+        | S::BstrStartsWith
+        | S::BstrEndsWith
+        | S::BstrContains
+        | S::BstrFindChar
+        | S::BstrRfindChar
+        | S::BstrFindStr
+        | S::BstrRfindStr
+        | S::RcAllocSlice
+        | S::ArcAllocSlice
+        | S::NativeVecCapacity
+        | S::NativeVecAsPtr
+        | S::NativeVecAsMutPtr
+        | S::NativeVecAsSlice
+        | S::NativeVecAsMutSlice
+        | S::NativeVecReserve
+        | S::NativeVecReserveExact
+        | S::NativeVecTryReserve
+        | S::NativeVecTryReserveExact
+        | S::NativeVecShrinkTo
+        | S::NativeVecTryShrinkTo
+        | S::NativeVecGrowOne
+        | S::NativeVecPush
+        | S::NativeVecPushMut
+        | S::NativeVecPop
+        | S::BTreeMapIter
+        | S::BTreeMapIterNext
+        | S::BTreeMapIterNextBack
+        | S::BTreeMapIterSizeHint
+        | S::BTreeMapIterLen
+        | S::BTreeMapIterClone
+        | S::BTreeMapIterDefault
+        | S::BTreeMapKeys
+        | S::BTreeMapKeysNext
+        | S::BTreeMapKeysNextBack
+        | S::BTreeMapKeysSizeHint
+        | S::BTreeMapKeysLen
+        | S::BTreeMapKeysClone
+        | S::BTreeMapKeysDefault
+        | S::BTreeMapValues
+        | S::BTreeMapValuesNext
+        | S::BTreeMapValuesNextBack
+        | S::BTreeMapValuesSizeHint
+        | S::BTreeMapValuesLen
+        | S::BTreeMapValuesClone
+        | S::BTreeMapValuesDefault
+        | S::BTreeMapIntoIter
+        | S::BTreeMapIntoIterNext
+        | S::BTreeMapIntoIterNextBack
+        | S::BTreeMapIntoIterSizeHint
+        | S::BTreeMapIntoIterLen
+        | S::BTreeMapIntoIterDrop
+        | S::BTreeMapIntoIterDefault
+        | S::BTreeMapClone
+        | S::TypeIdEq
+        | S::TypeIdPartialEq
+        | S::TypeIdPartialNe
+        | S::RcNew
+        | S::RcClone
+        | S::RcDeref
+        | S::RcDrop
+        | S::RefCellNew
+        | S::RefCellBorrow
+        | S::RefCellBorrowMut
+        | S::RefCellIntoInner
+        | S::RefCellGetMut
+        | S::RefCellReplace
+        | S::RefCellRefDeref
+        | S::RefCellRefMutDeref
+        | S::RefCellRefMutDerefMut
+        | S::StrFromUtf16
+        | S::StrEncodeUtf16
+        | S::EncodeUtf16Next
+        | S::EncodeUtf16SizeHint
+        | S::EncodeUtf16Count
+        | S::VecFromEncodeUtf16
+        | S::VecExtendEncodeUtf16
+        | S::MutexNew
+        | S::MutexLock
+        | S::MutexTryLock
+        | S::MutexIntoInner
+        | S::MutexGetMut
+        | S::MutexIsPoisoned
+        | S::MutexClearPoison
+        | S::MutexGuardDeref
+        | S::MutexGuardDerefMut
+        | S::RwLockNew
+        | S::RwLockRead
+        | S::RwLockTryRead
+        | S::RwLockWrite
+        | S::RwLockTryWrite
+        | S::RwLockIntoInner
+        | S::RwLockGetMut
+        | S::RwLockIsPoisoned
+        | S::RwLockClearPoison
+        | S::RwLockReadGuardDeref
+        | S::RwLockWriteGuardDeref
+        | S::RwLockWriteGuardDerefMut
+        | S::StrFromUtf16Lossy
+        | S::StrEqIgnoreAsciiCase
+        | S::StrTrimAscii
+        | S::StrTrimAsciiStart
+        | S::StrTrimAsciiEnd
+        | S::StrReplace
+        | S::StrReplacen
+        | S::StrSplitOnce
+        | S::StrRsplitOnce
+        | S::StrChars
+        | S::CharsNext
+        | S::CharsNextBack
+        | S::CharsCount
+        | S::CharsAsStr
+        | S::CharsSizeHint
+        | S::SliceContainsU8
+        | S::SliceStartsWithU8
+        | S::SliceEndsWithU8
+        | S::RcFromVec
+        | S::RcFromSliceCopy
+        | S::RcFromBox
+        | S::RcFromStr
+        | S::RcFromString
+        | S::RcSameAlloc
+        | S::NativeStrPop
+        | S::SliceReverse
+        | S::SliceStartsWithU16
+        | S::SliceEndsWithU16
+        | S::SliceEqU16
+        | S::SliceCmpU16
+        | S::VecExtendFromVec
+        | S::PanicHasCustomHook
+        | S::PanicHookInstall
+        | S::SliceRevSwap
+        | S::SliceAlignTo
+        | S::SliceCmp
+        | S::PtrSwapNonOverlapping
+        | S::PartialOrdLt
+        | S::ZipNew => VecTySource::FirstArgPointee,
+    }
+}
+
 /// Resolves the `Vec<T, Global>` type targeted by a `StandardOperation` call.
 pub(super) fn call_vec_ty(
     func: &Func,
@@ -1741,20 +2082,16 @@ pub(super) fn call_vec_ty(
     operation: StandardOperation,
     args: &[ValueId],
 ) -> Option<TypeId> {
-    match operation {
-        StandardOperation::NativeVecNew
-        | StandardOperation::NativeVecWithCapacity
-        | StandardOperation::NativeVecFromElemZeroed
-        | StandardOperation::NativeVecFromArray
-        | StandardOperation::NativeVecFromRawParts => {
+    match call_vec_ty_source(operation) {
+        VecTySource::Result => {
             let res = op.result?;
             Some(func.values.get(res)?.ty)
         }
-        StandardOperation::NativeVecIntoBoxedSlice => {
+        VecTySource::FirstArgByValue => {
             let &v0 = args.first()?;
             Some(func.values.get(v0)?.ty)
         }
-        _ => {
+        VecTySource::FirstArgPointee => {
             let &v0 = args.first()?;
             let arg_ty = func.values.get(v0)?.ty;
             value::pointee_of(types, arg_ty)

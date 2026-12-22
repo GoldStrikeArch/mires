@@ -52,6 +52,15 @@ pub(crate) struct DceScope {
     pub skip_payload_merge: bool,
 }
 
+/// Read-only IR context and pass configuration for [`run_scoped_with_workspace_and_interns`].
+#[derive(Clone, Copy)]
+pub(crate) struct DceRunEnv<'a> {
+    pub(crate) table: &'a TypeTable,
+    pub(crate) interns: Option<&'a Interns>,
+    pub(crate) options: Options<'a>,
+    pub(crate) scope: DceScope,
+}
+
 /// Per-subpass change summary returned by [`run_scoped_with`].
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct DceRunOutcome {
@@ -957,10 +966,12 @@ pub(crate) fn run_tracked_with_interns(
     let mut fresh_cache = FreshOwnedTypeCache::default();
     run_scoped_with_workspace_and_interns_tracked(
         func,
-        table,
-        Some(interns),
-        options,
-        DceScope::default(),
+        DceRunEnv {
+            table,
+            interns: Some(interns),
+            options: *options,
+            scope: DceScope::default(),
+        },
         &mut fresh_cache,
         witnesses,
         &mut workspace,
@@ -979,10 +990,12 @@ pub(crate) fn run_with_workspace(
     let mut fresh_cache = FreshOwnedTypeCache::default();
     run_scoped_with_workspace_and_interns(
         func,
-        table,
-        None,
-        options,
-        DceScope::default(),
+        DceRunEnv {
+            table,
+            interns: None,
+            options: *options,
+            scope: DceScope::default(),
+        },
         &mut fresh_cache,
         witnesses,
         workspace,
@@ -1004,10 +1017,12 @@ pub(crate) fn run_scoped_with(
     let mut workspace = DceWorkspace::default();
     run_scoped_with_workspace_and_interns(
         func,
-        table,
-        None,
-        options,
-        scope,
+        DceRunEnv {
+            table,
+            interns: None,
+            options: *options,
+            scope,
+        },
         fresh_cache,
         witnesses,
         &mut workspace,
@@ -1027,10 +1042,12 @@ pub(crate) fn run_scoped_with_workspace(
 ) -> DceRunOutcome {
     run_scoped_with_workspace_and_interns(
         func,
-        table,
-        None,
-        options,
-        scope,
+        DceRunEnv {
+            table,
+            interns: None,
+            options: *options,
+            scope,
+        },
         fresh_cache,
         witnesses,
         workspace,
@@ -1124,31 +1141,15 @@ fn run_pre_comparison_folds(
     round
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal DCE driver threads func, type table, optional interns, options, scope, fresh-type cache, witness log, and scratch workspace"
-)]
 pub(crate) fn run_scoped_with_workspace_and_interns(
     func: &mut Func,
-    table: &TypeTable,
-    interns: Option<&Interns>,
-    options: &Options<'_>,
-    scope: DceScope,
+    env: DceRunEnv<'_>,
     fresh_cache: &mut FreshOwnedTypeCache,
     witnesses: &mut Vec<ClosedWitness>,
     workspace: &mut DceWorkspace,
 ) -> DceRunOutcome {
     let (outcome, _) = FuncMut::track(func, |fm| {
-        run_scoped_with_workspace_and_interns_tracked(
-            fm,
-            table,
-            interns,
-            options,
-            scope,
-            fresh_cache,
-            witnesses,
-            workspace,
-        )
+        run_scoped_with_workspace_and_interns_tracked(fm, env, fresh_cache, witnesses, workspace)
     });
     outcome
 }
@@ -1348,20 +1349,19 @@ fn run_dce_round_folds(
     (round, cfg_mutated, deleted_any)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal DCE driver threads func, type table, optional interns, options, scope, fresh-type cache, witness log, and scratch workspace"
-)]
 pub(crate) fn run_scoped_with_workspace_and_interns_tracked(
     func: &mut FuncMut<'_>,
-    table: &TypeTable,
-    interns: Option<&Interns>,
-    options: &Options<'_>,
-    scope: DceScope,
+    env: DceRunEnv<'_>,
     fresh_cache: &mut FreshOwnedTypeCache,
     witnesses: &mut Vec<ClosedWitness>,
     workspace: &mut DceWorkspace,
 ) -> DceRunOutcome {
+    let DceRunEnv {
+        table,
+        interns,
+        options,
+        scope,
+    } = env;
     let policy = options.policy();
     let DceWorkspace {
         round: cache,

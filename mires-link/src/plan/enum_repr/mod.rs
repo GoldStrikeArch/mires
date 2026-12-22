@@ -5,6 +5,8 @@
 //! A null niche requires ruling out null throughout the payload, including
 //! transparent wrappers and inner enums that may already use that niche.
 
+#![deny(clippy::wildcard_enum_match_arm)]
+
 mod analyze;
 mod apply;
 pub mod partition_facts;

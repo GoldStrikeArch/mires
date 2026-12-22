@@ -39,7 +39,7 @@ pub(crate) use emit::is_namer_name;
 pub(crate) use emit::EmittedItem;
 pub(crate) use facades::{collect_panic_location_context, item_caller_location_def};
 
-use chunks::{write_chunks, LinkTarget, ResolvedLinkConfig};
+use chunks::{write_chunks, LinkTarget, ResolvedLinkConfig, WriteChunksInput};
 use classes::ExportWireName;
 #[cfg(test)]
 use dedup_items::dedup;
@@ -2196,10 +2196,17 @@ impl FinalizedProgram<'_> {
                 test_main,
             } => {
                 let out = crate::profile::time("link.dev_esm", || {
-                    dev_esm::emit_dev_esm(
-                        dcx, &opts, sources, &table, &reachable, &stubs, &layout, out_path,
+                    dev_esm::emit_dev_esm(dev_esm::DevEsmEmitInput {
+                        dcx,
+                        opts: &opts,
+                        sources,
+                        table: &table,
+                        reachable: &reachable,
+                        stubs: &stubs,
+                        layout: &layout,
+                        out_path,
                         test_main,
-                    )
+                    })
                 });
                 write_sidecar_reports(dcx, &opts, &conflicts, &lane_run);
                 {
@@ -2220,17 +2227,17 @@ impl FinalizedProgram<'_> {
                 let Some(planned) = planned else {
                     return String::new();
                 };
-                let Some((mut printed, deployment)) = write_chunks(
+                let Some((mut printed, deployment)) = write_chunks(WriteChunksInput {
                     dcx,
-                    &opts,
+                    opts: &opts,
                     sources,
-                    &table,
+                    table: &table,
                     output,
-                    &shared_name,
-                    &planned,
+                    shared_name: &shared_name,
+                    planned: &planned,
                     label,
-                    &lane_run,
-                ) else {
+                    lane: &lane_run,
+                }) else {
                     return String::new();
                 };
                 write_sidecar_reports(dcx, &opts, &conflicts, &lane_run);
@@ -4645,17 +4652,17 @@ assert.strictEqual(get_drops(), 2);
         .expect("plan split program");
         let emitted_table =
             convert_table_ref_to_emitted(&table, &partition::CguPartitionMap::default());
-        let (_, deployment) = write_chunks(
-            &dcx,
-            &cfg.opts,
-            &BTreeMap::new(),
-            &emitted_table,
+        let (_, deployment) = write_chunks(WriteChunksInput {
+            dcx: &dcx,
+            opts: &cfg.opts,
+            sources: &BTreeMap::new(),
+            table: &emitted_table,
             output,
             shared_name,
-            &planned,
-            "app",
-            &compile::LaneRun::default(),
-        )
+            planned: &planned,
+            label: "app",
+            lane: &compile::LaneRun::default(),
+        })
         .expect("split program");
         assert_eq!(dcx.errors(), 0);
         assert_eq!(deployment.entries["counter"].kind, EntryKind::Entry);
@@ -4746,17 +4753,17 @@ assert.strictEqual(get_drops(), 2);
         .expect("plan split program");
         let emitted_multi =
             convert_table_ref_to_emitted(&multi_table, &partition::CguPartitionMap::default());
-        let (_, mjs_deployment) = write_chunks(
-            &dcx,
-            &cfg.opts,
-            &BTreeMap::new(),
-            &emitted_multi,
+        let (_, mjs_deployment) = write_chunks(WriteChunksInput {
+            dcx: &dcx,
+            opts: &cfg.opts,
+            sources: &BTreeMap::new(),
+            table: &emitted_multi,
             output,
             shared_name,
-            &planned,
-            "app",
-            &compile::LaneRun::default(),
-        )
+            planned: &planned,
+            label: "app",
+            lane: &compile::LaneRun::default(),
+        })
         .expect("split program");
         assert_eq!(dcx.errors(), 0);
         assert!(mjs_dir.join("counter.mjs").exists());

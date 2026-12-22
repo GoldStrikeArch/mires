@@ -2,6 +2,8 @@
 //! distinction, so observing pointer identity or a parent offset can require a fat
 //! slice. For cursors derived from the same buffer, subtraction cancels the base.
 
+#![deny(clippy::wildcard_enum_match_arm)]
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::ControlFlow;
 
@@ -752,7 +754,7 @@ fn harvest_probe_stdlib_adt_crates(interns: &Interns, out: &mut BTreeSet<u64>) {
                     .fields
                     .as_slice(),
             ),
-            _ => None,
+            AdtKind::Enum { .. } | AdtKind::Opaque => None,
         };
         if let Some(fields) = fields {
             for field in fields {
@@ -886,7 +888,10 @@ fn collect_restricted_reachable_items<F: std::borrow::Borrow<Func>>(
                                         reachable_refs.insert(s);
                                     }
                                 }
-                                _ => {}
+                                RCallee::Indirect { .. }
+                                | RCallee::Virtual { .. }
+                                | RCallee::Runtime { .. }
+                                | RCallee::Nop => {}
                             }
                         }
                         OpKind::Intrinsic {
@@ -919,12 +924,11 @@ fn collect_restricted_reachable_items<F: std::borrow::Borrow<Func>>(
                                 }
                             }
                         }
-                        OpKind::Drop {
-                            glue: DropGlue::Direct(target),
-                            ..
-                        } => {
-                            if let Some(s) = interns.str(target.link_name) {
-                                reachable_refs.insert(s);
+                        OpKind::Drop { glue, .. } => {
+                            if let DropGlue::Direct(target) = glue {
+                                if let Some(s) = interns.str(target.link_name) {
+                                    reachable_refs.insert(s);
+                                }
                             }
                         }
                         OpKind::Const(c) => {
@@ -946,18 +950,17 @@ fn collect_restricted_reachable_items<F: std::borrow::Borrow<Func>>(
                             }
                         }
                         OpKind::Cast { kind, from, to, .. } => {
-                            match value::kind(&interns.types, interns.types.peeled(*from)) {
-                                Some(TypeKind::FnDef {
-                                    instance: Some(d), ..
-                                }) => {
-                                    if let Some(s) = interns.str(d.link_name) {
-                                        reachable_refs.insert(s);
-                                    }
+                            let from_kind =
+                                value::kind(&interns.types, interns.types.peeled(*from));
+                            if let Some(TypeKind::FnDef {
+                                instance: Some(d), ..
+                            }) = from_kind
+                            {
+                                if let Some(s) = interns.str(d.link_name) {
+                                    reachable_refs.insert(s);
                                 }
-                                Some(TypeKind::Closure { .. }) => {
-                                    has_closure_coercion = true;
-                                }
-                                _ => {}
+                            } else if matches!(from_kind, Some(TypeKind::Closure { .. })) {
+                                has_closure_coercion = true;
                             }
                             if *kind == CastKind::PointerCoercion {
                                 collect_unsize_vtables_with(
@@ -975,7 +978,28 @@ fn collect_restricted_reachable_items<F: std::borrow::Borrow<Func>>(
                         OpKind::Host { .. } => {
                             has_host = true;
                         }
-                        _ => {}
+                        OpKind::Copy(_)
+                        | OpKind::Move(_)
+                        | OpKind::Aggregate { .. }
+                        | OpKind::Repeat { .. }
+                        | OpKind::Field { .. }
+                        | OpKind::SetField { .. }
+                        | OpKind::Discriminant(_)
+                        | OpKind::SetDiscriminant { .. }
+                        | OpKind::CellAlloc(_)
+                        | OpKind::CellLoad(_)
+                        | OpKind::CellStore { .. }
+                        | OpKind::BorrowView { .. }
+                        | OpKind::RawView { .. }
+                        | OpKind::SliceView { .. }
+                        | OpKind::Deref(_)
+                        | OpKind::StoreThrough { .. }
+                        | OpKind::Binary { .. }
+                        | OpKind::Unary { .. }
+                        | OpKind::Assert { .. }
+                        | OpKind::SpillRead(_)
+                        | OpKind::SpillWrite { .. }
+                        | OpKind::NativeMap(_) => {}
                     }
                 }
             }
@@ -1433,9 +1457,10 @@ fn is_owned_string(table: &TypeTable, ty: TypeId) -> bool {
 
 fn is_string_or_ref_string(table: &TypeTable, ty: TypeId) -> bool {
     let peeled = table.peeled(ty);
-    let inner = match value::kind(table, peeled) {
-        Some(TypeKind::Reference { pointee, .. }) => table.peeled(*pointee),
-        _ => peeled,
+    let inner = if let Some(TypeKind::Reference { pointee, .. }) = value::kind(table, peeled) {
+        table.peeled(*pointee)
+    } else {
+        peeled
     };
     table
         .get(inner)
@@ -1476,6 +1501,49 @@ mod probe_tests {
 
     const CORE_CRATE_ID: u64 = 1;
     const USER_CRATE_ID: u64 = 99;
+
+    struct ItemSpec<'a> {
+        name: &'a str,
+        crate_name: &'a str,
+        crate_id: u64,
+        local_hash: u64,
+        linkage: Linkage,
+        refs: &'a [&'a str],
+    }
+
+    impl<'a> ItemSpec<'a> {
+        fn user(name: &'a str, local_hash: u64) -> Self {
+            Self {
+                name,
+                crate_name: "user",
+                crate_id: USER_CRATE_ID,
+                local_hash,
+                linkage: Linkage::internal(),
+                refs: &[],
+            }
+        }
+
+        fn core(name: &'a str, local_hash: u64) -> Self {
+            Self {
+                name,
+                crate_name: "core",
+                crate_id: CORE_CRATE_ID,
+                local_hash,
+                linkage: Linkage::internal(),
+                refs: &[],
+            }
+        }
+
+        fn exported(mut self) -> Self {
+            self.linkage = Linkage::exported(JsName::new(self.name.to_owned()));
+            self
+        }
+
+        fn refs(mut self, refs: &'a [&'a str]) -> Self {
+            self.refs = refs;
+            self
+        }
+    }
 
     struct ProbeFixture {
         interns: Interns,
@@ -1607,28 +1675,18 @@ mod probe_tests {
             }
         }
 
-        #[expect(
-            clippy::too_many_arguments,
-            reason = "test fixture builder specifies explicit LinkItem metadata fields"
-        )]
-        fn make_item(
-            &self,
-            name: &str,
-            crate_name: &str,
-            crate_id: u64,
-            local_hash: u64,
-            linkage: Linkage,
-            refs: &[&str],
-            func: Func,
-        ) -> (JsName, LinkItem, Func) {
-            let js_name = JsName::new(name.to_owned());
-            let ref_set: BTreeSet<JsName> =
-                refs.iter().map(|r| JsName::new((*r).to_owned())).collect();
+        fn make_item(&self, spec: ItemSpec<'_>, func: Func) -> (JsName, LinkItem, Func) {
+            let js_name = JsName::new(spec.name.to_owned());
+            let ref_set: BTreeSet<JsName> = spec
+                .refs
+                .iter()
+                .map(|r| JsName::new((*r).to_owned()))
+                .collect();
             let body = Body::Function(FnBody {
                 item: ItemId {
                     definition: DefinitionId {
-                        crate_id,
-                        local_hash,
+                        crate_id: spec.crate_id,
+                        local_hash: spec.local_hash,
                     },
                     instantiation: 1,
                 },
@@ -1638,7 +1696,7 @@ mod probe_tests {
                 signature: func.sig.clone(),
             });
             let summary = ItemSummary::synthetic_available(js_name.clone(), Some(body.item()))
-                .with_linkage(linkage.clone());
+                .with_linkage(spec.linkage.clone());
             let jir = LinkJir::from_decoded(
                 summary,
                 body,
@@ -1651,9 +1709,9 @@ mod probe_tests {
                 js: String::new(),
                 refs: ref_set,
                 zombies: Vec::new(),
-                linkage,
-                debug_path: format!("{crate_name}::{name}"),
-                crate_name: crate_name.to_owned(),
+                linkage: spec.linkage,
+                debug_path: format!("{}::{}", spec.crate_name, spec.name),
+                crate_name: spec.crate_name.to_owned(),
                 synthesized: None,
                 map: ItemMap::default(),
                 dts: None,
@@ -1933,59 +1991,26 @@ mod probe_tests {
         );
 
         let (main_k, main_it, main_f) = fb.make_item(
-            "main",
-            "user",
-            USER_CRATE_ID,
-            1,
-            Linkage::exported("main".into()),
-            &["decoy_sink", "str_caller"],
+            ItemSpec::user("main", 1)
+                .exported()
+                .refs(&["decoy_sink", "str_caller"]),
             main_fn,
         );
-        let (decoy_k, decoy_it, decoy_f) = fb.make_item(
-            "decoy_sink",
-            "user",
-            USER_CRATE_ID,
-            2,
-            Linkage::internal(),
-            &[],
-            decoy_fn,
-        );
+        let (decoy_k, decoy_it, decoy_f) = fb.make_item(ItemSpec::user("decoy_sink", 2), decoy_fn);
         let (caller_k, caller_it, caller_f) = fb.make_item(
-            "str_caller",
-            "user",
-            USER_CRATE_ID,
-            3,
-            Linkage::internal(),
-            &["core_str_as_bytes", "u8_slice_sink", "unrelated_undecoded"],
+            ItemSpec::user("str_caller", 3).refs(&[
+                "core_str_as_bytes",
+                "u8_slice_sink",
+                "unrelated_undecoded",
+            ]),
             caller_fn,
         );
-        let (as_bytes_k, as_bytes_it, as_bytes_f) = fb.make_item(
-            "core_str_as_bytes",
-            "core",
-            CORE_CRATE_ID,
-            4,
-            Linkage::internal(),
-            &[],
-            as_bytes_fn,
-        );
-        let (sink_k, sink_it, sink_f) = fb.make_item(
-            "u8_slice_sink",
-            "user",
-            USER_CRATE_ID,
-            5,
-            Linkage::internal(),
-            &[],
-            u8_sink_fn,
-        );
-        let (undec_k, undec_it, undec_f) = fb.make_item(
-            "unrelated_undecoded",
-            "user",
-            USER_CRATE_ID,
-            6,
-            Linkage::internal(),
-            &[],
-            undecoded_fn,
-        );
+        let (as_bytes_k, as_bytes_it, as_bytes_f) =
+            fb.make_item(ItemSpec::core("core_str_as_bytes", 4), as_bytes_fn);
+        let (sink_k, sink_it, sink_f) =
+            fb.make_item(ItemSpec::user("u8_slice_sink", 5), u8_sink_fn);
+        let (undec_k, undec_it, undec_f) =
+            fb.make_item(ItemSpec::user("unrelated_undecoded", 6), undecoded_fn);
 
         let mut table = BTreeMap::new();
         table.insert(main_k.clone(), main_it);
@@ -2101,50 +2126,23 @@ mod probe_tests {
         );
 
         let (main_k, main_it, main_f) = fb.make_item(
-            "main",
-            "user",
-            USER_CRATE_ID,
-            1,
-            Linkage::exported("main".into()),
-            &["pair_caller"],
+            ItemSpec::user("main", 1).exported().refs(&["pair_caller"]),
             main_fn,
         );
         let (caller_k, caller_it, caller_f) = fb.make_item(
-            "pair_caller",
-            "user",
-            USER_CRATE_ID,
-            2,
-            Linkage::internal(),
-            &["core_str_as_bytes", "u8_pair_sink", "unrelated_undecoded"],
+            ItemSpec::user("pair_caller", 2).refs(&[
+                "core_str_as_bytes",
+                "u8_pair_sink",
+                "unrelated_undecoded",
+            ]),
             caller_fn,
         );
-        let (as_bytes_k, as_bytes_it, as_bytes_f) = fb.make_item(
-            "core_str_as_bytes",
-            "core",
-            CORE_CRATE_ID,
-            3,
-            Linkage::internal(),
-            &[],
-            as_bytes_fn,
-        );
-        let (sink_k, sink_it, sink_f) = fb.make_item(
-            "u8_pair_sink",
-            "user",
-            USER_CRATE_ID,
-            4,
-            Linkage::internal(),
-            &[],
-            pair_sink_fn,
-        );
-        let (undec_k, undec_it, undec_f) = fb.make_item(
-            "unrelated_undecoded",
-            "user",
-            USER_CRATE_ID,
-            5,
-            Linkage::internal(),
-            &[],
-            undecoded_fn,
-        );
+        let (as_bytes_k, as_bytes_it, as_bytes_f) =
+            fb.make_item(ItemSpec::core("core_str_as_bytes", 3), as_bytes_fn);
+        let (sink_k, sink_it, sink_f) =
+            fb.make_item(ItemSpec::user("u8_pair_sink", 4), pair_sink_fn);
+        let (undec_k, undec_it, undec_f) =
+            fb.make_item(ItemSpec::user("unrelated_undecoded", 5), undecoded_fn);
 
         let mut table = BTreeMap::new();
         table.insert(main_k.clone(), main_it);
@@ -2319,77 +2317,35 @@ mod probe_tests {
         );
 
         let (main_k, main_it, main_f) = fb.make_item(
-            "main",
-            "user",
-            USER_CRATE_ID,
-            1,
-            Linkage::exported("main".into()),
-            &[
+            ItemSpec::user("main", 1).exported().refs(&[
                 "decoy_slice_sink",
                 "decoy_raw_sink",
                 "same_origin_caller",
                 "non_monotone_caller",
-            ],
+            ]),
             main_fn,
         );
-        let (slice_sink_k, slice_sink_it, slice_sink_f) = fb.make_item(
-            "decoy_slice_sink",
-            "user",
-            USER_CRATE_ID,
-            2,
-            Linkage::internal(),
-            &[],
-            slice_sink_fn,
-        );
-        let (raw_sink_k, raw_sink_it, raw_sink_f) = fb.make_item(
-            "decoy_raw_sink",
-            "user",
-            USER_CRATE_ID,
-            3,
-            Linkage::internal(),
-            &[],
-            raw_sink_fn,
-        );
+        let (slice_sink_k, slice_sink_it, slice_sink_f) =
+            fb.make_item(ItemSpec::user("decoy_slice_sink", 2), slice_sink_fn);
+        let (raw_sink_k, raw_sink_it, raw_sink_f) =
+            fb.make_item(ItemSpec::user("decoy_raw_sink", 3), raw_sink_fn);
         let (same_k, same_it, same_f) = fb.make_item(
-            "same_origin_caller",
-            "user",
-            USER_CRATE_ID,
-            4,
-            Linkage::internal(),
-            &["core_str_as_bytes", "decoy_slice_sink"],
+            ItemSpec::user("same_origin_caller", 4)
+                .refs(&["core_str_as_bytes", "decoy_slice_sink"]),
             same_origin_fn,
         );
-        let (as_bytes_k, as_bytes_it, as_bytes_f) = fb.make_item(
-            "core_str_as_bytes",
-            "core",
-            CORE_CRATE_ID,
-            5,
-            Linkage::internal(),
-            &[],
-            as_bytes_fn,
-        );
+        let (as_bytes_k, as_bytes_it, as_bytes_f) =
+            fb.make_item(ItemSpec::core("core_str_as_bytes", 5), as_bytes_fn);
         let (non_mono_k, non_mono_it, non_mono_f) = fb.make_item(
-            "non_monotone_caller",
-            "user",
-            USER_CRATE_ID,
-            6,
-            Linkage::internal(),
-            &[
+            ItemSpec::user("non_monotone_caller", 6).refs(&[
                 "core_str_as_bytes",
                 "opaque_passthrough",
                 "decoy_slice_sink",
-            ],
+            ]),
             non_monotone_fn,
         );
-        let (opaque_k, opaque_it, opaque_f) = fb.make_item(
-            "opaque_passthrough",
-            "user",
-            USER_CRATE_ID,
-            7,
-            Linkage::internal(),
-            &[],
-            opaque_fn,
-        );
+        let (opaque_k, opaque_it, opaque_f) =
+            fb.make_item(ItemSpec::user("opaque_passthrough", 7), opaque_fn);
 
         let mut table = BTreeMap::new();
         table.insert(main_k.clone(), main_it);
@@ -2518,50 +2474,21 @@ mod probe_tests {
         );
 
         let (main_k, main_it, main_f) = fb.make_item(
-            "main",
-            "user",
-            USER_CRATE_ID,
-            1,
-            Linkage::exported("main".into()),
-            &["str_caller"],
+            ItemSpec::user("main", 1).exported().refs(&["str_caller"]),
             main_fn,
         );
         let (caller_k, caller_it, caller_f) = fb.make_item(
-            "str_caller",
-            "user",
-            USER_CRATE_ID,
-            2,
-            Linkage::internal(),
-            &["core_str_as_bytes", "u8_sink_with_assert"],
+            ItemSpec::user("str_caller", 2).refs(&["core_str_as_bytes", "u8_sink_with_assert"]),
             caller_fn,
         );
-        let (as_bytes_k, as_bytes_it, as_bytes_f) = fb.make_item(
-            "core_str_as_bytes",
-            "core",
-            CORE_CRATE_ID,
-            3,
-            Linkage::internal(),
-            &[],
-            as_bytes_fn,
-        );
+        let (as_bytes_k, as_bytes_it, as_bytes_f) =
+            fb.make_item(ItemSpec::core("core_str_as_bytes", 3), as_bytes_fn);
         let (sink_k, sink_it, sink_f) = fb.make_item(
-            "u8_sink_with_assert",
-            "user",
-            USER_CRATE_ID,
-            4,
-            Linkage::internal(),
-            &["core_panic_stub"],
+            ItemSpec::user("u8_sink_with_assert", 4).refs(&["core_panic_stub"]),
             sink_with_assert_fn,
         );
-        let (panic_k, mut panic_it, _panic_f) = fb.make_item(
-            "core_panic_stub",
-            "core",
-            CORE_CRATE_ID,
-            5,
-            Linkage::internal(),
-            &[],
-            panic_fn,
-        );
+        let (panic_k, mut panic_it, _panic_f) =
+            fb.make_item(ItemSpec::core("core_panic_stub", 5), panic_fn);
 
         let mut panic_thin = ThinSummary::new(
             ThinFlags::IS_DIVERGING,

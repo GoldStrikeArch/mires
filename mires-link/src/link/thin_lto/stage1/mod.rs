@@ -417,70 +417,26 @@ pub(crate) fn solve_stage1_with_cgu(
 /// Deterministic test entry point exercising the full Stage 1 repr-facts + precise `fat_str` +
 /// cached `PartitionHeapFacts` pipeline with an explicit [`StrProvenanceMode`].
 #[cfg(test)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "deterministic Stage 1 test entry point with explicit mode, cache, and runner"
-)]
 pub(crate) fn solve_stage1_full_for_test(
-    dcx: &Sink,
     table: &mut BTreeMap<JsName, LinkItem>,
-    reachable: &[JsName],
-    opts: &Opts,
-    bigint_prefix: Option<&str>,
+    input: Stage1RunInput<'_>,
     str_prov_mode: StrProvenanceMode,
-    cgu_map: &CguPartitionMap,
-    cache: Option<&PartitionCache>,
     runner: &dyn ThinLtoLowerer,
 ) -> ThinLtoPlan {
-    solve_stage1_full_with_mode(
-        table,
-        Stage1RunInput {
-            dcx,
-            reachable,
-            opts,
-            bigint_prefix,
-            cgu_map,
-            cache,
-        },
-        str_prov_mode,
-        runner,
-        MAX_FULL_STRPROV_ITEMS,
-    )
+    solve_stage1_full_with_mode(table, input, str_prov_mode, runner, MAX_FULL_STRPROV_ITEMS)
 }
 
 /// Deterministic test entry point with an explicit `max_full_strprov_items` cutoff so tests can
 /// exercise large-program (>25k items) probe & monotonic witness paths with tiny fixtures.
 #[cfg(test)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "deterministic Stage 1 test entry point with explicit cutoff, mode, cache, and runner"
-)]
 pub(crate) fn solve_stage1_full_with_limit_for_test(
-    dcx: &Sink,
     table: &mut BTreeMap<JsName, LinkItem>,
-    reachable: &[JsName],
-    opts: &Opts,
-    bigint_prefix: Option<&str>,
+    input: Stage1RunInput<'_>,
     str_prov_mode: StrProvenanceMode,
-    cgu_map: &CguPartitionMap,
-    cache: Option<&PartitionCache>,
     runner: &dyn ThinLtoLowerer,
     max_full_strprov_items: usize,
 ) -> ThinLtoPlan {
-    solve_stage1_full_with_mode(
-        table,
-        Stage1RunInput {
-            dcx,
-            reachable,
-            opts,
-            bigint_prefix,
-            cgu_map,
-            cache,
-        },
-        str_prov_mode,
-        runner,
-        max_full_strprov_items,
-    )
+    solve_stage1_full_with_mode(table, input, str_prov_mode, runner, max_full_strprov_items)
 }
 
 /// Deterministic test-only Stage 1 summary-only entry point with an explicit [`StrProvenanceMode`].

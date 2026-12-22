@@ -149,14 +149,16 @@ impl Stage2HeapState {
             Some(&plan.pod_flat),
         );
         let analysis = crate::analysis::heap::analyze_reachable_with_str_prov_and_pod_flat_ex(
-            table,
-            funcs,
-            repr_bodies,
-            opts,
-            byte_views,
-            plan.str_prov.is_fat(),
-            plan.str_prov.string_observed(),
-            Some(&plan.pod_flat),
+            crate::analysis::heap::HeapAnalysisInput {
+                table,
+                funcs,
+                native_bodies: repr_bodies,
+                opts,
+                byte_views,
+                fat_str: plan.str_prov.is_fat(),
+                string_provenance_observed: plan.str_prov.string_observed(),
+                pod_flat: Some(&plan.pod_flat),
+            },
         );
         (byte_views, analysis)
     }
@@ -1623,16 +1625,20 @@ impl ThinLtoMissRunner<'_> {
             let all_refs =
                 collect_all_pre_abi_refs(&collected.part_pre_abi, &collected.extra_pre_abi);
             crate::analysis::host_str_region::compute_host_str_region(
-                self.table,
-                &all_refs,
-                &repr.bodies,
-                &work.item_index,
-                &work.drop_glue_index,
-                &work.vtable_index,
-                self.opts.roots(),
-                work.eff_heap.snapshot.heap.native_string_enabled(),
-                work.eff_heap.snapshot.heap.native_vec_enabled(),
-                work.eff_heap.snapshot.heap.string_capacity_observed(),
+                crate::analysis::host_str_region::HostStrRegionInput {
+                    table: self.table,
+                    funcs: &all_refs,
+                    repr_bodies: &repr.bodies,
+                    item_index: &work.item_index,
+                    drop_glue: &work.drop_glue_index,
+                    native_string_enabled: work.eff_heap.snapshot.heap.native_string_enabled(),
+                    native_vec_enabled: work.eff_heap.snapshot.heap.native_vec_enabled(),
+                    string_capacity_observed: work
+                        .eff_heap
+                        .snapshot
+                        .heap
+                        .string_capacity_observed(),
+                },
             )
         });
         let mut fat_env = FatRegionEnv {

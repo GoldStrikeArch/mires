@@ -365,15 +365,14 @@ impl Intrinsic<'_, '_> {
         let data_ty = self.arg_ty(0)?;
         let data = self.arg(0)?;
         let meta = self.arg(1)?;
-        Ok(Outcome::Value(self.cx.build_fat_for_value(
-            self.result,
-            self.args.first().copied(),
-            pointee,
-            fat_str,
-            Some(data_ty),
-            data,
-            meta,
-        )?))
+        Ok(Outcome::Value(
+            self.cx.build_fat_for_value(
+                JsCx::fat_ptr_spec(pointee, fat_str, data, meta)
+                    .with_data_ty(Some(data_ty))
+                    .with_result_val(self.result)
+                    .with_data_val(self.args.first().copied()),
+            )?,
+        ))
     }
 
     /// `slice_get_unchecked(slice, index)`: a pointer to one element of a slice.

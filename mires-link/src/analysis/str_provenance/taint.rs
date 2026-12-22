@@ -76,7 +76,7 @@ fn is_fmt_arguments_template_field(
     };
     let field_name = |key: FieldKey| match key {
         FieldKey::Name(id) => interns.str(id),
-        _ => None,
+        FieldKey::Index(_) | FieldKey::Transparent => None,
     };
     field_name(f0.key) == Some("template") && field_name(f1.key) == Some("args")
 }
@@ -89,25 +89,25 @@ fn is_raw_ptr(table: &TypeTable, ty: TypeId) -> bool {
 }
 
 fn is_byte_slice_ref(table: &TypeTable, ty: TypeId) -> bool {
-    match value::kind(table, table.peeled(ty)) {
-        Some(TypeKind::Reference { pointee, .. }) => matches!(
-            value::kind(table, table.peeled(*pointee)),
-            Some(TypeKind::Slice(elem)) if table.byte_element(*elem)
-        ),
-        _ => false,
-    }
+    let Some(TypeKind::Reference { pointee, .. }) = value::kind(table, table.peeled(ty)) else {
+        return false;
+    };
+    matches!(
+        value::kind(table, table.peeled(*pointee)),
+        Some(TypeKind::Slice(elem)) if table.byte_element(*elem)
+    )
 }
 
 fn is_byte_slice_ref_or_ptr(table: &TypeTable, ty: TypeId) -> bool {
-    match value::kind(table, table.peeled(ty)) {
-        Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) => {
-            matches!(
-                value::kind(table, table.peeled(*pointee)),
-                Some(TypeKind::Slice(elem)) if table.byte_element(*elem)
-            )
-        }
-        _ => false,
-    }
+    let Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) =
+        value::kind(table, table.peeled(ty))
+    else {
+        return false;
+    };
+    matches!(
+        value::kind(table, table.peeled(*pointee)),
+        Some(TypeKind::Slice(elem)) if table.byte_element(*elem)
+    )
 }
 
 fn is_str_bytes_carrier(table: &TypeTable, ty: TypeId, std_crate_ids: &BTreeSet<u64>) -> bool {
@@ -115,20 +115,31 @@ fn is_str_bytes_carrier(table: &TypeTable, ty: TypeId, std_crate_ids: &BTreeSet<
     if is_const_str_ref(table, peeled) || is_owned_string(table, peeled) {
         return false;
     }
-    match value::kind(table, peeled) {
-        Some(TypeKind::Adt { def, .. }) => std_crate_ids.contains(&def.crate_id),
-        Some(
-            TypeKind::Bool
-            | TypeKind::Char
-            | TypeKind::Integer { .. }
-            | TypeKind::Float(_)
-            | TypeKind::Never
-            | TypeKind::FnDef { .. }
-            | TypeKind::FnPtr { .. }
-            | TypeKind::Foreign(_),
-        ) => false,
-        Some(TypeKind::Tuple(elems)) => !elems.is_empty(),
-        _ => true,
+    let Some(kind) = value::kind(table, peeled) else {
+        return true;
+    };
+    match kind {
+        TypeKind::Adt { def, .. } => std_crate_ids.contains(&def.crate_id),
+        TypeKind::Bool
+        | TypeKind::Char
+        | TypeKind::Integer { .. }
+        | TypeKind::Float(_)
+        | TypeKind::Never
+        | TypeKind::FnDef { .. }
+        | TypeKind::FnPtr { .. }
+        | TypeKind::Foreign(_) => false,
+        TypeKind::Tuple(elems) => !elems.is_empty(),
+        TypeKind::Str
+        | TypeKind::Array { .. }
+        | TypeKind::Slice(_)
+        | TypeKind::Reference { .. }
+        | TypeKind::RawPointer { .. }
+        | TypeKind::Pattern(_)
+        | TypeKind::Opaque
+        | TypeKind::Dynamic { .. }
+        | TypeKind::Closure { .. }
+        | TypeKind::Coroutine(_)
+        | TypeKind::CoroutineClosure { .. } => true,
     }
 }
 
@@ -154,16 +165,36 @@ fn is_offset_from_intrinsic(name: &str) -> bool {
 
 fn is_str_raw_transmute_target(table: &TypeTable, to: TypeId) -> bool {
     let peeled = table.peeled(to);
-    match value::kind(table, peeled) {
-        Some(TypeKind::RawPointer { .. } | TypeKind::Integer { .. }) => true,
-        Some(TypeKind::Tuple(elems)) => elems.iter().any(|e| {
+    let Some(kind) = value::kind(table, peeled) else {
+        return false;
+    };
+    match kind {
+        TypeKind::RawPointer { .. } | TypeKind::Integer { .. } => true,
+        TypeKind::Tuple(elems) => elems.iter().any(|e| {
             is_raw_ptr(table, *e)
                 || matches!(
                     value::kind(table, table.peeled(*e)),
                     Some(TypeKind::Integer { .. })
                 )
         }),
-        _ => false,
+        TypeKind::Bool
+        | TypeKind::Char
+        | TypeKind::Float(_)
+        | TypeKind::Str
+        | TypeKind::Never
+        | TypeKind::Array { .. }
+        | TypeKind::Slice(_)
+        | TypeKind::Reference { .. }
+        | TypeKind::Adt { .. }
+        | TypeKind::Pattern(_)
+        | TypeKind::Opaque
+        | TypeKind::FnDef { .. }
+        | TypeKind::FnPtr { .. }
+        | TypeKind::Dynamic { .. }
+        | TypeKind::Closure { .. }
+        | TypeKind::Coroutine(_)
+        | TypeKind::CoroutineClosure { .. }
+        | TypeKind::Foreign(_) => false,
     }
 }
 
@@ -629,12 +660,10 @@ impl<P: StrTaintPolicy> ValueTransfer<TaintPair<P::Taint>> for StrTaintTransfer<
             OpKind::SliceView { ptr, .. } => {
                 val = state.val(*ptr).val;
             }
-            OpKind::Binary {
-                op: BinaryOp::Offset,
-                l,
-                ..
-            } => {
-                val = state.val(*l).val;
+            OpKind::Binary { op: bop, l, .. } => {
+                if *bop == BinaryOp::Offset {
+                    val = state.val(*l).val;
+                }
             }
             OpKind::Aggregate { ty, fields, .. } => {
                 let mut allow_str_bytes: Option<bool> = None;
@@ -677,7 +706,15 @@ impl<P: StrTaintPolicy> ValueTransfer<TaintPair<P::Taint>> for StrTaintTransfer<
                     CastKind::Transmute => {
                         val = transfer_str_cast::<P>(ty_table, *from, *to, vt, site, true);
                     }
-                    _ => {
+                    CastKind::PointerWithExposedProvenance
+                    | CastKind::PointerCoercion
+                    | CastKind::FloatToInt
+                    | CastKind::FloatToFloat
+                    | CastKind::IntToFloat
+                    | CastKind::PtrToPtr
+                    | CastKind::FnPtrToPtr
+                    | CastKind::Subtype
+                    | CastKind::DynUpcast { .. } => {
                         val = transfer_str_cast::<P>(ty_table, *from, *to, vt, site, false);
                     }
                 }
@@ -699,51 +736,64 @@ impl<P: StrTaintPolicy> ValueTransfer<TaintPair<P::Taint>> for StrTaintTransfer<
                 }
                 _ => {}
             },
-            OpKind::Call {
-                callee: RCallee::Direct { link_name, .. },
-                args,
-                ..
-            } => {
-                if let Some(csum) = self
-                    .summaries
-                    .and_then(|s| self.interns.str(*link_name).and_then(|n| s.get(n)))
-                {
-                    if csum.has_return_flow() {
-                        if csum.returns_str_raw {
-                            val.join(&P::local_str_raw(site));
-                        }
-                        if (csum.param_ret_str_raw
-                            | csum.param_ret_str_bytes
-                            | csum.param_ret_passthrough
-                            | csum.param_ret_addr)
-                            != 0
-                        {
-                            for (i, a) in args.iter().enumerate().take(64) {
-                                let bit = 1u64 << i;
-                                let at = state.val(*a).val;
-                                let a_ty = func.values[*a].ty;
-                                if csum.param_ret_str_raw & bit != 0
-                                    && P::call_arg_qualifies(at, a_ty, ty_table)
-                                {
-                                    val.join(&P::str_raw(at, site));
-                                }
-                                if csum.param_ret_str_bytes & bit != 0
-                                    && P::call_arg_qualifies(at, a_ty, ty_table)
-                                {
-                                    val.join(&P::str_bytes(at, site));
-                                }
-                                if csum.param_ret_passthrough & bit != 0 {
-                                    val.join(&at);
-                                }
-                                if csum.param_ret_addr & bit != 0 {
-                                    addr.join(&at);
+            OpKind::Call { callee, args, .. } => {
+                if let RCallee::Direct { link_name, .. } = callee {
+                    if let Some(csum) = self
+                        .summaries
+                        .and_then(|s| self.interns.str(*link_name).and_then(|n| s.get(n)))
+                    {
+                        if csum.has_return_flow() {
+                            if csum.returns_str_raw {
+                                val.join(&P::local_str_raw(site));
+                            }
+                            if (csum.param_ret_str_raw
+                                | csum.param_ret_str_bytes
+                                | csum.param_ret_passthrough
+                                | csum.param_ret_addr)
+                                != 0
+                            {
+                                for (i, a) in args.iter().enumerate().take(64) {
+                                    let bit = 1u64 << i;
+                                    let at = state.val(*a).val;
+                                    let a_ty = func.values[*a].ty;
+                                    if csum.param_ret_str_raw & bit != 0
+                                        && P::call_arg_qualifies(at, a_ty, ty_table)
+                                    {
+                                        val.join(&P::str_raw(at, site));
+                                    }
+                                    if csum.param_ret_str_bytes & bit != 0
+                                        && P::call_arg_qualifies(at, a_ty, ty_table)
+                                    {
+                                        val.join(&P::str_bytes(at, site));
+                                    }
+                                    if csum.param_ret_passthrough & bit != 0 {
+                                        val.join(&at);
+                                    }
+                                    if csum.param_ret_addr & bit != 0 {
+                                        addr.join(&at);
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
-            _ => {}
+            OpKind::Const(_)
+            | OpKind::Repeat { .. }
+            | OpKind::SetField { .. }
+            | OpKind::Discriminant(_)
+            | OpKind::SetDiscriminant { .. }
+            | OpKind::CellAlloc(_)
+            | OpKind::CellStore { .. }
+            | OpKind::StoreThrough { .. }
+            | OpKind::Unary { .. }
+            | OpKind::Host { .. }
+            | OpKind::Drop { .. }
+            | OpKind::Assert { .. }
+            | OpKind::SpillRead(_)
+            | OpKind::SpillWrite { .. }
+            | OpKind::NativeMap(_)
+            | OpKind::VtableEq { .. } => {}
         }
 
         val = P::normalize_result(val, res_ty, ty_table, self.std_crate_ids);
@@ -883,60 +933,93 @@ pub(super) fn dispatch_op_sinks<S: ProvenanceOpSink>(
     sink: &mut S,
 ) -> ControlFlow<S::Break> {
     match &op.kind {
-        OpKind::Cast {
-            kind: CastKind::PointerExposeProvenance,
-            v,
-            ..
-        } => {
-            if let Some(res) = op.result {
-                sink.on_exposed_addr(*v, res)?;
+        OpKind::Cast { kind, v, .. } => {
+            if *kind == CastKind::PointerExposeProvenance {
+                if let Some(res) = op.result {
+                    sink.on_exposed_addr(*v, res)?;
+                }
+            } else {
+                sink.on_other_op(op)?;
             }
         }
         OpKind::Binary {
             op: bop, l, r, ty, ..
-        } if sink.wants_observations() && is_ptr_cmp_op(*bop) && is_raw_ptr(ty_table, *ty) => {
-            sink.on_pair(*l, *r, true, true, "raw pointer comparison")?;
+        } => {
+            if sink.wants_observations() && is_ptr_cmp_op(*bop) && is_raw_ptr(ty_table, *ty) {
+                sink.on_pair(*l, *r, true, true, "raw pointer comparison")?;
+            } else {
+                sink.on_other_op(op)?;
+            }
         }
         OpKind::Intrinsic {
             name: iname, args, ..
-        } if sink.wants_observations() => {
-            if let Some(s) = interns.str(*iname) {
-                if is_offset_from_intrinsic(s) && args.len() >= 2 {
-                    sink.on_pair(args[0], args[1], false, false, s)?;
+        } => {
+            if sink.wants_observations() {
+                if let Some(s) = interns.str(*iname) {
+                    if is_offset_from_intrinsic(s) && args.len() >= 2 {
+                        sink.on_pair(args[0], args[1], false, false, s)?;
+                    }
                 }
+            } else {
+                sink.on_other_op(op)?;
             }
         }
-        OpKind::Call {
-            callee: RCallee::Direct { link_name, .. },
-            args,
-            ..
-        } => {
-            let callee_opt = interns.str(*link_name);
-            let callee_name = callee_opt.unwrap_or("<direct>");
-            let Some(csum) = summaries.and_then(|s| callee_opt.and_then(|n| s.get(n))) else {
-                return sink.on_unsummarized_direct_call(callee_name, args);
-            };
-            if sink.wants_observations() {
-                if csum.param_solo_obs != 0 {
-                    for (i, &a) in args.iter().enumerate().take(64) {
-                        if csum.param_solo_obs & (1u64 << i) != 0 {
-                            sink.on_call_solo_arg(callee_name, i, a)?;
+        OpKind::Call { callee, args, .. } => {
+            if let RCallee::Direct { link_name, .. } = callee {
+                let callee_opt = interns.str(*link_name);
+                let callee_name = callee_opt.unwrap_or("<direct>");
+                let Some(csum) = summaries.and_then(|s| callee_opt.and_then(|n| s.get(n))) else {
+                    return sink.on_unsummarized_direct_call(callee_name, args);
+                };
+                if sink.wants_observations() {
+                    if csum.param_solo_obs != 0 {
+                        for (i, &a) in args.iter().enumerate().take(64) {
+                            if csum.param_solo_obs & (1u64 << i) != 0 {
+                                sink.on_call_solo_arg(callee_name, i, a)?;
+                            }
+                        }
+                    }
+                    for &(i, j) in &csum.param_pair_obs {
+                        if let (Some(&ai), Some(&aj)) = (args.get(i as usize), args.get(j as usize))
+                        {
+                            sink.on_call_pair(callee_name, i, ai, j, aj)?;
                         }
                     }
                 }
-                for &(i, j) in &csum.param_pair_obs {
-                    if let (Some(&ai), Some(&aj)) = (args.get(i as usize), args.get(j as usize)) {
-                        sink.on_call_pair(callee_name, i, ai, j, aj)?;
+                if csum.param_ret_addr != 0 {
+                    if let Some(res) = op.result {
+                        sink.on_call_ret_addr(callee_name, csum.param_ret_addr, args, res)?;
                     }
                 }
-            }
-            if csum.param_ret_addr != 0 {
-                if let Some(res) = op.result {
-                    sink.on_call_ret_addr(callee_name, csum.param_ret_addr, args, res)?;
-                }
+            } else {
+                sink.on_other_op(op)?;
             }
         }
-        _ => sink.on_other_op(op)?,
+        OpKind::Const(_)
+        | OpKind::Copy(_)
+        | OpKind::Move(_)
+        | OpKind::Aggregate { .. }
+        | OpKind::Repeat { .. }
+        | OpKind::Field { .. }
+        | OpKind::SetField { .. }
+        | OpKind::Discriminant(_)
+        | OpKind::SetDiscriminant { .. }
+        | OpKind::CellAlloc(_)
+        | OpKind::CellLoad(_)
+        | OpKind::CellStore { .. }
+        | OpKind::BorrowView { .. }
+        | OpKind::RawView { .. }
+        | OpKind::SliceView { .. }
+        | OpKind::Deref(_)
+        | OpKind::StoreThrough { .. }
+        | OpKind::Unary { .. }
+        | OpKind::Host { .. }
+        | OpKind::Drop { .. }
+        | OpKind::Assert { .. }
+        | OpKind::SpillRead(_)
+        | OpKind::SpillWrite { .. }
+        | OpKind::NativeMap(_)
+        | OpKind::VtableEq { .. } => sink.on_other_op(op)?,
     }
     ControlFlow::Continue(())
 }
@@ -1029,6 +1112,96 @@ impl SummarySink<'_> {
                     pair_label,
                 );
             }
+        }
+    }
+    fn record_non_std_str_bytes_obs(
+        &mut self,
+        af: &ActiveFunc<'_>,
+        op: &Op,
+        whole_ty_cache: &mut BTreeMap<TypeId, bool>,
+        whole_str_params: &mut Option<IndexVec<ValueId, WholeParamMask>>,
+    ) {
+        match &op.kind {
+            OpKind::Cast { kind, v, from, to } => {
+                if matches!(kind, CastKind::PtrToPtr | CastKind::Transmute)
+                    && is_const_str_ref(self.ty_table, *from)
+                    && is_byte_slice_ref_or_ptr(self.ty_table, *to)
+                    && !op.result.is_some_and(|res| {
+                        is_o1_non_materializing_byte_slice(self.func, self.facts, res)
+                    })
+                {
+                    let wp = whole_str_params.get_or_insert_with(|| {
+                        propagate_whole_str_params(af, self.facts, self.summaries, whole_ty_cache)
+                    });
+                    self.out.param_uses_str_bytes |= wp[*v].0;
+                }
+            }
+            OpKind::Call { callee, args, .. } => {
+                if let RCallee::Direct { link_name, .. } = callee {
+                    if let Some(csum) = self
+                        .summaries
+                        .and_then(|s| self.interns.str(*link_name).and_then(|n| s.get(n)))
+                    {
+                        let ret_mask = effective_param_ret_str_bytes(
+                            op,
+                            self.func,
+                            self.facts,
+                            self.ty_table,
+                            csum.param_ret_str_bytes,
+                        );
+                        let use_mask = csum.param_uses_str_bytes;
+                        if (ret_mask | use_mask) != 0 {
+                            for (i, &a) in args.iter().enumerate().take(64) {
+                                let bit = 1u64 << i;
+                                if (use_mask & bit) != 0
+                                    || ((ret_mask & bit) != 0
+                                        && is_const_str_ref(self.ty_table, self.func.values[a].ty))
+                                {
+                                    let wp = whole_str_params.get_or_insert_with(|| {
+                                        propagate_whole_str_params(
+                                            af,
+                                            self.facts,
+                                            self.summaries,
+                                            whole_ty_cache,
+                                        )
+                                    });
+                                    self.out.param_uses_str_bytes |= wp[a].0;
+                                }
+                            }
+                        }
+                        if csum.has_unbounded_subslice_as_bytes {
+                            self.out.has_unbounded_subslice_as_bytes = true;
+                        }
+                    }
+                }
+            }
+            OpKind::Const(_)
+            | OpKind::Copy(_)
+            | OpKind::Move(_)
+            | OpKind::Aggregate { .. }
+            | OpKind::Repeat { .. }
+            | OpKind::Field { .. }
+            | OpKind::SetField { .. }
+            | OpKind::Discriminant(_)
+            | OpKind::SetDiscriminant { .. }
+            | OpKind::CellAlloc(_)
+            | OpKind::CellLoad(_)
+            | OpKind::CellStore { .. }
+            | OpKind::BorrowView { .. }
+            | OpKind::RawView { .. }
+            | OpKind::SliceView { .. }
+            | OpKind::Deref(_)
+            | OpKind::StoreThrough { .. }
+            | OpKind::Binary { .. }
+            | OpKind::Unary { .. }
+            | OpKind::Intrinsic { .. }
+            | OpKind::Host { .. }
+            | OpKind::Drop { .. }
+            | OpKind::Assert { .. }
+            | OpKind::SpillRead(_)
+            | OpKind::SpillWrite { .. }
+            | OpKind::NativeMap(_)
+            | OpKind::VtableEq { .. } => {}
         }
     }
 }
@@ -1205,72 +1378,12 @@ pub(super) fn collect_summary_obs(
             let prev_solo = sink.out.param_solo_obs;
             let _ = dispatch_op_sinks(interns, ty_table, summaries, op, &mut sink);
             if collect_obs && !is_std {
-                match &op.kind {
-                    OpKind::Cast {
-                        kind: CastKind::PtrToPtr | CastKind::Transmute,
-                        v,
-                        from,
-                        to,
-                    } if is_const_str_ref(ty_table, *from)
-                        && is_byte_slice_ref_or_ptr(ty_table, *to) =>
-                    {
-                        if !op
-                            .result
-                            .is_some_and(|res| is_o1_non_materializing_byte_slice(func, facts, res))
-                        {
-                            let wp = whole_str_params.get_or_insert_with(|| {
-                                propagate_whole_str_params(
-                                    af,
-                                    facts,
-                                    summaries,
-                                    &mut whole_ty_cache,
-                                )
-                            });
-                            sink.out.param_uses_str_bytes |= wp[*v].0;
-                        }
-                    }
-                    OpKind::Call {
-                        callee: RCallee::Direct { link_name, .. },
-                        args,
-                        ..
-                    } => {
-                        if let Some(csum) =
-                            summaries.and_then(|s| interns.str(*link_name).and_then(|n| s.get(n)))
-                        {
-                            let ret_mask = effective_param_ret_str_bytes(
-                                op,
-                                func,
-                                facts,
-                                ty_table,
-                                csum.param_ret_str_bytes,
-                            );
-                            let use_mask = csum.param_uses_str_bytes;
-                            if (ret_mask | use_mask) != 0 {
-                                for (i, &a) in args.iter().enumerate().take(64) {
-                                    let bit = 1u64 << i;
-                                    if (use_mask & bit) != 0
-                                        || ((ret_mask & bit) != 0
-                                            && is_const_str_ref(ty_table, func.values[a].ty))
-                                    {
-                                        let wp = whole_str_params.get_or_insert_with(|| {
-                                            propagate_whole_str_params(
-                                                af,
-                                                facts,
-                                                summaries,
-                                                &mut whole_ty_cache,
-                                            )
-                                        });
-                                        sink.out.param_uses_str_bytes |= wp[a].0;
-                                    }
-                                }
-                            }
-                            if csum.has_unbounded_subslice_as_bytes {
-                                sink.out.has_unbounded_subslice_as_bytes = true;
-                            }
-                        }
-                    }
-                    _ => {}
-                }
+                sink.record_non_std_str_bytes_obs(
+                    af,
+                    op,
+                    &mut whole_ty_cache,
+                    &mut whole_str_params,
+                );
             }
             if verbose
                 && prev_solo == 0
@@ -1429,59 +1542,81 @@ fn func_has_unbounded_subslice_to_bytes(
             let block = &func.blocks[b_idx];
             for op in block.all_ops() {
                 match &op.kind {
-                    OpKind::CellStore { cell, v } if val_t[v.0 as usize] => {
-                        if !cell_t[cell.0 as usize] {
+                    OpKind::CellStore { cell, v } => {
+                        if val_t[v.0 as usize] && !cell_t[cell.0 as usize] {
                             cell_t[cell.0 as usize] = true;
                             changed = true;
                         }
                     }
-                    OpKind::Cast {
-                        kind: CastKind::PtrToPtr | CastKind::Transmute,
-                        v,
-                        from,
-                        to,
-                    } if val_t[v.0 as usize]
-                        && is_const_str_ref(ty_table, *from)
-                        && is_byte_slice_ref_or_ptr(ty_table, *to) =>
-                    {
-                        if !op
-                            .result
-                            .is_some_and(|res| is_o1_non_materializing_byte_slice(func, facts, res))
+                    OpKind::Cast { kind, v, from, to } => {
+                        if matches!(kind, CastKind::PtrToPtr | CastKind::Transmute)
+                            && val_t[v.0 as usize]
+                            && is_const_str_ref(ty_table, *from)
+                            && is_byte_slice_ref_or_ptr(ty_table, *to)
+                            && !op.result.is_some_and(|res| {
+                                is_o1_non_materializing_byte_slice(func, facts, res)
+                            })
                         {
                             return true;
                         }
                     }
-                    OpKind::Call {
-                        callee: RCallee::Direct { link_name, .. },
-                        args,
-                        ..
-                    } => {
-                        if let Some(csum) =
-                            summaries.and_then(|s| interns.str(*link_name).and_then(|n| s.get(n)))
-                        {
-                            let ret_mask = effective_param_ret_str_bytes(
-                                op,
-                                func,
-                                facts,
-                                ty_table,
-                                csum.param_ret_str_bytes,
-                            );
-                            let use_mask = csum.param_uses_str_bytes;
-                            if (ret_mask | use_mask) != 0 {
-                                for (i, &a) in args.iter().enumerate().take(64) {
-                                    let bit = 1u64 << i;
-                                    if val_t[a.0 as usize]
-                                        && ((use_mask & bit) != 0
-                                            || ((ret_mask & bit) != 0
-                                                && is_const_str_ref(ty_table, func.values[a].ty)))
-                                    {
-                                        return true;
+                    OpKind::Call { callee, args, .. } => {
+                        if let RCallee::Direct { link_name, .. } = callee {
+                            if let Some(csum) = summaries
+                                .and_then(|s| interns.str(*link_name).and_then(|n| s.get(n)))
+                            {
+                                let ret_mask = effective_param_ret_str_bytes(
+                                    op,
+                                    func,
+                                    facts,
+                                    ty_table,
+                                    csum.param_ret_str_bytes,
+                                );
+                                let use_mask = csum.param_uses_str_bytes;
+                                if (ret_mask | use_mask) != 0 {
+                                    for (i, &a) in args.iter().enumerate().take(64) {
+                                        let bit = 1u64 << i;
+                                        if val_t[a.0 as usize]
+                                            && ((use_mask & bit) != 0
+                                                || ((ret_mask & bit) != 0
+                                                    && is_const_str_ref(
+                                                        ty_table,
+                                                        func.values[a].ty,
+                                                    )))
+                                        {
+                                            return true;
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                    _ => {}
+                    OpKind::Const(_)
+                    | OpKind::Copy(_)
+                    | OpKind::Move(_)
+                    | OpKind::Aggregate { .. }
+                    | OpKind::Repeat { .. }
+                    | OpKind::Field { .. }
+                    | OpKind::SetField { .. }
+                    | OpKind::Discriminant(_)
+                    | OpKind::SetDiscriminant { .. }
+                    | OpKind::CellAlloc(_)
+                    | OpKind::CellLoad(_)
+                    | OpKind::BorrowView { .. }
+                    | OpKind::RawView { .. }
+                    | OpKind::SliceView { .. }
+                    | OpKind::Deref(_)
+                    | OpKind::StoreThrough { .. }
+                    | OpKind::Binary { .. }
+                    | OpKind::Unary { .. }
+                    | OpKind::Intrinsic { .. }
+                    | OpKind::Host { .. }
+                    | OpKind::Drop { .. }
+                    | OpKind::Assert { .. }
+                    | OpKind::SpillRead(_)
+                    | OpKind::SpillWrite { .. }
+                    | OpKind::NativeMap(_)
+                    | OpKind::VtableEq { .. } => {}
                 }
                 if let Some(res) = op.result {
                     let next = match &op.kind {
@@ -1498,7 +1633,26 @@ fn func_has_unbounded_subslice_to_bytes(
                             fields.iter().any(|f| val_t[f.0 as usize])
                         }
                         OpKind::Cast { v, .. } => val_t[v.0 as usize],
-                        _ => false,
+                        OpKind::Const(_)
+                        | OpKind::Repeat { .. }
+                        | OpKind::SetField { .. }
+                        | OpKind::Discriminant(_)
+                        | OpKind::SetDiscriminant { .. }
+                        | OpKind::CellAlloc(_)
+                        | OpKind::CellStore { .. }
+                        | OpKind::SliceView { .. }
+                        | OpKind::StoreThrough { .. }
+                        | OpKind::Binary { .. }
+                        | OpKind::Unary { .. }
+                        | OpKind::Call { .. }
+                        | OpKind::Intrinsic { .. }
+                        | OpKind::Host { .. }
+                        | OpKind::Drop { .. }
+                        | OpKind::Assert { .. }
+                        | OpKind::SpillRead(_)
+                        | OpKind::SpillWrite { .. }
+                        | OpKind::NativeMap(_)
+                        | OpKind::VtableEq { .. } => false,
                     };
                     if next && !val_t[res.0 as usize] {
                         val_t[res.0 as usize] = true;
@@ -1697,42 +1851,69 @@ impl ValueTransfer<WholeParamMask> for WholeParamTransfer<'_> {
             | OpKind::Deref(v)
             | OpKind::Field { base: v, .. } => *state.val(*v),
             OpKind::CellLoad(c) => *state.cell(*c),
-            OpKind::BorrowView { root, path, .. }
-                if !path.iter().any(|p| matches!(p, Proj::Subslice { .. })) =>
-            {
-                *state.root(*root)
+            OpKind::BorrowView { root, path, .. } => {
+                if !path.iter().any(|p| matches!(p, Proj::Subslice { .. })) {
+                    *state.root(*root)
+                } else {
+                    WholeParamMask(0)
+                }
             }
             OpKind::Aggregate { fields, .. } => {
                 WholeParamMask(fields.iter().fold(0u64, |acc, &f| acc | state.val(f).0))
             }
-            OpKind::Cast {
-                kind: CastKind::Subtype | CastKind::PointerCoercion,
-                v,
-                ..
-            } => *state.val(*v),
+            OpKind::Cast { kind, v, .. } => {
+                if matches!(kind, CastKind::Subtype | CastKind::PointerCoercion) {
+                    *state.val(*v)
+                } else {
+                    WholeParamMask(0)
+                }
+            }
             OpKind::Call {
-                callee: RCallee::Direct { link_name, .. },
+                callee,
                 args,
                 semantic,
                 ..
-            } if !is_subslicing_str_call_semantic(semantic) => {
+            } => {
                 let mut mask = 0u64;
-                if let Some(csum) = self
-                    .summaries
-                    .and_then(|s| self.interns.str(*link_name).and_then(|n| s.get(n)))
-                {
-                    let ret_mask = csum.param_ret_whole_str;
-                    if ret_mask != 0 {
-                        for (i, &a) in args.iter().enumerate().take(64) {
-                            if (ret_mask & (1u64 << i)) != 0 {
-                                mask |= state.val(a).0;
+                if !is_subslicing_str_call_semantic(semantic) {
+                    if let RCallee::Direct { link_name, .. } = callee {
+                        if let Some(csum) = self
+                            .summaries
+                            .and_then(|s| self.interns.str(*link_name).and_then(|n| s.get(n)))
+                        {
+                            let ret_mask = csum.param_ret_whole_str;
+                            if ret_mask != 0 {
+                                for (i, &a) in args.iter().enumerate().take(64) {
+                                    if (ret_mask & (1u64 << i)) != 0 {
+                                        mask |= state.val(a).0;
+                                    }
+                                }
                             }
                         }
                     }
                 }
                 WholeParamMask(mask)
             }
-            _ => WholeParamMask(0),
+            OpKind::Const(_)
+            | OpKind::Repeat { .. }
+            | OpKind::SetField { .. }
+            | OpKind::Discriminant(_)
+            | OpKind::SetDiscriminant { .. }
+            | OpKind::CellAlloc(_)
+            | OpKind::CellStore { .. }
+            | OpKind::RawView { .. }
+            | OpKind::SliceView { .. }
+            | OpKind::StoreThrough { .. }
+            | OpKind::Binary { .. }
+            | OpKind::Unary { .. }
+            | OpKind::Intrinsic { .. }
+            | OpKind::Host { .. }
+            | OpKind::Drop { .. }
+            | OpKind::Assert { .. }
+            | OpKind::SpillRead(_)
+            | OpKind::SpillWrite { .. }
+            | OpKind::NativeMap(_)
+            | OpKind::VtableEq { .. } => WholeParamMask(0),
         }
     }
 }

@@ -11,7 +11,7 @@ use super::super::super::value::{self, is_slot_pointee, size_of, CLONE_PARAM};
 use super::super::super::{pod_codec, rvalue, shim_call, JsCx, Res};
 use super::super::cast_aggregate::{
     has_distinct_indirect_field_shape, is_distinct_homogeneous_bytes_pair,
-    is_distinct_homogeneous_elems_pair,
+    is_distinct_homogeneous_elems_pair, AggregateCastPair, InitAggPtrCast,
 };
 use super::super::offset::{extract_window_ptr_add, extract_window_slot};
 use super::super::read_write::is_typed_array_of;
@@ -541,6 +541,14 @@ impl<'a> JsCx<'a> {
             depth,
             materialization,
         } = *cast;
+        let pair = AggregateCastPair {
+            from_pointee,
+            to_pointee,
+            from,
+            to,
+            from_size,
+            to_size,
+        };
         let table = self.table;
         // Equal-size tagged-enum -> offset-0 payload pointer cast (e.g. `Option<String>::as_slice`
         // under `-O`, where rustc folds `(self as *const Option<String>).byte_add(0).cast::<String>()`
@@ -561,18 +569,13 @@ impl<'a> JsCx<'a> {
         if table.is_indirect(from) && has_zero_len_array_of(table, from, to) {
             let p_id = jsast::id("$p");
             let fallback = self
-                .cast_initialized_aggregate_ptr(
-                    from_pointee,
-                    to_pointee,
-                    from,
-                    to,
-                    from_size,
-                    to_size,
-                    p_id,
+                .cast_initialized_aggregate_ptr(InitAggPtrCast {
+                    pair,
+                    value: p_id,
                     depth,
-                    false,
-                    CastMaterialization::Materialized,
-                )?
+                    allow_temp: false,
+                    materialization: CastMaterialization::Materialized,
+                })?
                 .map(|body| jsast::arrow(vec!["$p".to_owned()], body))
                 .unwrap_or_else(jsast::null);
             return Ok(Some(shim_call(
@@ -585,18 +588,13 @@ impl<'a> JsCx<'a> {
                 ],
             )));
         }
-        if let Some(expr) = self.cast_initialized_aggregate_ptr(
-            from_pointee,
-            to_pointee,
-            from,
-            to,
-            from_size,
-            to_size,
-            value.clone(),
+        if let Some(expr) = self.cast_initialized_aggregate_ptr(InitAggPtrCast {
+            pair,
+            value: value.clone(),
             depth,
-            materialization != CastMaterialization::Callback,
+            allow_temp: materialization != CastMaterialization::Callback,
             materialization,
-        )? {
+        })? {
             // For `MaybeUninit<Agg> -> *mut T` with no offset-0 prefix or equal-size POD view
             // (where `cast_initialized_aggregate_ptr` only matched byte-scaling), still allow
             // uninitialized scratch allocation while keeping initialized values on `scale`.
@@ -620,18 +618,13 @@ impl<'a> JsCx<'a> {
                 && self.zero_offset_field(from, to).is_none()
             {
                 let fallback = self
-                    .cast_initialized_aggregate_ptr(
-                        from_pointee,
-                        to_pointee,
-                        from,
-                        to,
-                        from_size,
-                        to_size,
-                        jsast::id("$p"),
+                    .cast_initialized_aggregate_ptr(InitAggPtrCast {
+                        pair,
+                        value: jsast::id("$p"),
                         depth,
-                        false,
-                        CastMaterialization::Materialized,
-                    )?
+                        allow_temp: false,
+                        materialization: CastMaterialization::Materialized,
+                    })?
                     .map(|body| jsast::arrow(vec!["$p".to_owned()], body))
                     .unwrap_or_else(jsast::null);
                 return Ok(Some(shim_call(

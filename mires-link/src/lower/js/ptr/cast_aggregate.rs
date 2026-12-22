@@ -31,13 +31,22 @@ use super::{
 };
 
 #[derive(Clone, Copy)]
-struct AggregateCastPair {
-    from_pointee: TypeId,
-    to_pointee: TypeId,
-    from: TypeId,
-    to: TypeId,
-    from_size: u64,
-    to_size: u64,
+pub(super) struct AggregateCastPair {
+    pub(super) from_pointee: TypeId,
+    pub(super) to_pointee: TypeId,
+    pub(super) from: TypeId,
+    pub(super) to: TypeId,
+    pub(super) from_size: u64,
+    pub(super) to_size: u64,
+}
+
+/// Request parameters for [`JsCx::cast_initialized_aggregate_ptr`].
+pub(super) struct InitAggPtrCast {
+    pub(super) pair: AggregateCastPair,
+    pub(super) value: Expr,
+    pub(super) depth: u32,
+    pub(super) allow_temp: bool,
+    pub(super) materialization: super::cast::CastMaterialization,
 }
 
 fn build_reshape_to_tail_iife(
@@ -1186,31 +1195,25 @@ impl<'a> JsCx<'a> {
         Ok(None)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "pub(super) cast-matrix entry called by lower/js/ptr/cast/emit.rs with precomputed pointee sizes"
-    )]
     pub(super) fn cast_initialized_aggregate_ptr(
         &mut self,
-        from_pointee: TypeId,
-        to_pointee: TypeId,
-        from: TypeId,
-        to: TypeId,
-        from_size: u64,
-        to_size: u64,
-        value: Expr,
-        depth: u32,
-        allow_temp: bool,
-        materialization: super::cast::CastMaterialization,
+        req: InitAggPtrCast,
     ) -> Res<Option<Expr>> {
-        let cast = AggregateCastPair {
+        let InitAggPtrCast {
+            pair: cast,
+            value,
+            depth,
+            allow_temp,
+            materialization,
+        } = req;
+        let AggregateCastPair {
             from_pointee,
-            to_pointee,
             from,
             to,
             from_size,
             to_size,
-        };
+            ..
+        } = cast;
         let table = self.table;
         // Null/sentinel-niche enum (e.g. `Option<String>`, `Option<Vec<T>>`) stores its `Some`
         // payload directly in the same slot, so casting between `*const Option<T>` and `*const T`
@@ -3449,6 +3452,29 @@ mod tests {
             );
         }
 
+        fn init_agg_cast(
+            from: TypeId,
+            to: TypeId,
+            from_size: u64,
+            to_size: u64,
+            value: Expr,
+        ) -> InitAggPtrCast {
+            InitAggPtrCast {
+                pair: AggregateCastPair {
+                    from_pointee: from,
+                    to_pointee: to,
+                    from,
+                    to,
+                    from_size,
+                    to_size,
+                },
+                value,
+                depth: 0,
+                allow_temp: true,
+                materialization: CastMaterialization::AllowDeferred,
+            }
+        }
+
         pub fn check_uc_and_pair_casts(
             interns: &Interns,
             s_load: mires_object::jir::interns::StrId,
@@ -3535,18 +3561,7 @@ mod tests {
 
             let boxed_self = shim_call(ShimHelper::Box, vec![jsast::id("self")]);
             let res_boxed = cx_raw_bytes
-                .cast_initialized_aggregate_ptr(
-                    T_UC_U8,
-                    T_U8,
-                    T_UC_U8,
-                    T_U8,
-                    1,
-                    1,
-                    boxed_self,
-                    0,
-                    true,
-                    CastMaterialization::AllowDeferred,
-                )
+                .cast_initialized_aggregate_ptr(init_agg_cast(T_UC_U8, T_U8, 1, 1, boxed_self))
                 .unwrap()
                 .expect("non-arithmetic UnsafeCell<u8> -> u8 cast");
             let js_boxed = jsast::expr_to_string(&res_boxed);
@@ -3620,18 +3635,7 @@ mod tests {
                 (PtrProp::ByteOff.as_str(), jsast::num(0.0)),
             ]);
             let res_esc_field = cx_esc_raw
-                .cast_initialized_aggregate_ptr(
-                    T_UC_U8,
-                    T_U8,
-                    T_UC_U8,
-                    T_U8,
-                    1,
-                    1,
-                    field_slot,
-                    0,
-                    true,
-                    CastMaterialization::AllowDeferred,
-                )
+                .cast_initialized_aggregate_ptr(init_agg_cast(T_UC_U8, T_U8, 1, 1, field_slot))
                 .unwrap()
                 .expect("escaping field UnsafeCell<u8> -> u8");
             let js_esc_field = jsast::expr_to_string(&res_esc_field);
@@ -3642,18 +3646,7 @@ mod tests {
 
             let arr_slot = ptr::slot(jsast::id("arr"), jsast::num(0.0));
             let res_esc_arr = cx_esc_raw
-                .cast_initialized_aggregate_ptr(
-                    T_UC_U8,
-                    T_U8,
-                    T_UC_U8,
-                    T_U8,
-                    1,
-                    1,
-                    arr_slot,
-                    0,
-                    true,
-                    CastMaterialization::AllowDeferred,
-                )
+                .cast_initialized_aggregate_ptr(init_agg_cast(T_UC_U8, T_U8, 1, 1, arr_slot))
                 .unwrap()
                 .expect("escaping array UnsafeCell<u8> -> u8");
             let js_esc_arr = jsast::expr_to_string(&res_esc_arr);
@@ -3679,18 +3672,13 @@ mod tests {
                 },
             );
             let res_wrap = cx_esc_clean
-                .cast_initialized_aggregate_ptr(
-                    T_WRAP_ARR1,
-                    T_U8,
+                .cast_initialized_aggregate_ptr(init_agg_cast(
                     T_WRAP_ARR1,
                     T_U8,
                     1,
                     1,
                     jsast::id("p"),
-                    0,
-                    true,
-                    CastMaterialization::AllowDeferred,
-                )
+                ))
                 .unwrap()
                 .expect("1-byte Wrap([UnsafeCell<u8>; 1]) -> u8");
             let js_wrap = jsast::expr_to_string(&res_wrap);
@@ -3700,18 +3688,13 @@ mod tests {
             );
 
             let res_pair_raw = cx_esc_raw
-                .cast_initialized_aggregate_ptr(
-                    T_PAIR_U8,
-                    T_U8,
+                .cast_initialized_aggregate_ptr(init_agg_cast(
                     T_PAIR_U8,
                     T_U8,
                     2,
                     1,
                     jsast::id("p"),
-                    0,
-                    true,
-                    CastMaterialization::AllowDeferred,
-                )
+                ))
                 .unwrap()
                 .expect("Pair -> u8 under RawByteDerefs");
             let js_pair_raw = jsast::expr_to_string(&res_pair_raw);
@@ -3721,18 +3704,13 @@ mod tests {
             );
 
             let res_pair_clean = cx_esc_clean
-                .cast_initialized_aggregate_ptr(
-                    T_PAIR_U8,
-                    T_U8,
+                .cast_initialized_aggregate_ptr(init_agg_cast(
                     T_PAIR_U8,
                     T_U8,
                     2,
                     1,
                     jsast::id("p"),
-                    0,
-                    true,
-                    CastMaterialization::AllowDeferred,
-                )
+                ))
                 .unwrap()
                 .expect("Pair -> u8 under ByteViewPlan::None");
             let js_pair_clean = jsast::expr_to_string(&res_pair_clean);
@@ -3893,18 +3871,7 @@ mod tests {
                 (ptr::FIELD_OWNED, jsast::num(1.0)),
             ]);
             let cas_field_expr = cx_cas
-                .cast_initialized_aggregate_ptr(
-                    T_ATOMIC_U8,
-                    T_U8,
-                    T_ATOMIC_U8,
-                    T_U8,
-                    1,
-                    1,
-                    cas_field,
-                    0,
-                    true,
-                    CastMaterialization::AllowDeferred,
-                )
+                .cast_initialized_aggregate_ptr(init_agg_cast(T_ATOMIC_U8, T_U8, 1, 1, cas_field))
                 .unwrap()
                 .expect("AtomicU8 -> u8 field cast");
             let cas_field_js = jsast::expr_to_string(&cas_field_expr);
@@ -3913,18 +3880,13 @@ mod tests {
                 "AtomicU8 field cast must emit zero-Proxy `_0` slot fast path with conditional fallback: {cas_field_js}"
             );
             let cas_param_expr = cx_cas
-                .cast_initialized_aggregate_ptr(
-                    T_ATOMIC_U8,
-                    T_U8,
+                .cast_initialized_aggregate_ptr(init_agg_cast(
                     T_ATOMIC_U8,
                     T_U8,
                     1,
                     1,
                     jsast::id("p"),
-                    0,
-                    true,
-                    CastMaterialization::AllowDeferred,
-                )
+                ))
                 .unwrap()
                 .expect("AtomicU8 -> u8 param cast");
             let cas_param_js = jsast::expr_to_string(&cas_param_expr);
@@ -3954,18 +3916,13 @@ mod tests {
             );
             assert!(cx_load_i8.prefers_non_arithmetic_byte_struct_cast(T_ALIGN1_I8, T_I8));
             let load_i8_expr = cx_load_i8
-                .cast_initialized_aggregate_ptr(
-                    T_ALIGN1_I8,
-                    T_I8,
+                .cast_initialized_aggregate_ptr(init_agg_cast(
                     T_ALIGN1_I8,
                     T_I8,
                     1,
                     1,
                     jsast::id("p"),
-                    0,
-                    true,
-                    CastMaterialization::AllowDeferred,
-                )
+                ))
                 .unwrap()
                 .expect("ReadOnly Align1<i8> -> i8 param cast");
             let load_i8_js = jsast::expr_to_string(&load_i8_expr);

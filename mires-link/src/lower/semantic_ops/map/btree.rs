@@ -16,7 +16,7 @@ use super::classify::{
     collection_ty_from_sig, validate_collection_desc, value_is_provably_non_undefined,
     CloneValKind, IterFamily, IterReceiver,
 };
-use super::collection::emit_collection_op;
+use super::collection::{emit_collection_op, CollectionOpCall};
 use super::key_layout::{
     check_iter_struct_return, check_ordered_config, check_preserve_key_match, check_usize_return,
     classify_clone_val, expected_iter_item_payload, iter_family_of, iter_kv, lookup_key_lowering,
@@ -280,19 +280,19 @@ fn emit_btree_registry_op(
 ) -> Result<Vec<Stmt>, SemanticDecline> {
     let (map_ty, _) = collection_ty_from_sig(cx, op)?;
     let validated = validate_collection_desc(cx, NativeCollectionKind::BTreeMap, map_ty)?;
-    emit_collection_op(
+    emit_collection_op(CollectionOpCall {
         cx,
-        NativeCollectionKind::BTreeMap,
+        kind: NativeCollectionKind::BTreeMap,
         op,
-        MapStorage::JsMap {
+        storage: MapStorage::JsMap {
             values,
             iter: JsMapIterMode::Live,
         },
         cfg,
-        &validated,
+        validated: &validated,
         helpers,
         refs,
-    )
+    })
 }
 
 pub(in super::super) fn btree_map_new(

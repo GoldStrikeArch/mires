@@ -1035,13 +1035,13 @@ fn rejects_stack_ref_escape_and_unsizing_and_raw_parts_and_export_and_escaping_b
         let s_ext = f.interns.intern_str("takes_bool_ref");
         let bool_view = func.blocks[RBlockId(0)]
             .all_ops()
-            .find_map(|op| match &op.kind {
-                OpKind::BorrowView { path, .. }
-                    if matches!(path.last(), Some(Proj::Field { field: 3, .. })) =>
-                {
-                    op.result
+            .find_map(|op| {
+                if let OpKind::BorrowView { path, .. } = &op.kind {
+                    if matches!(path.last(), Some(Proj::Field { field: 3, .. })) {
+                        return op.result;
+                    }
                 }
-                _ => None,
+                None
             })
             .expect("steiner borrow");
         func.blocks[RBlockId(0)].plain_ops.push(Op {
