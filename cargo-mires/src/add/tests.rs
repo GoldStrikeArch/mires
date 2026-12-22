@@ -819,10 +819,12 @@ fn preserves_package_json_key_order_and_indentation() {
 
 #[test]
 fn next_steps_use_package_flag_in_workspace_and_manifest_path_for_standalone_subdir() {
-    // 1. Cargo workspace member (`crates/rules`) -> `-p rules`.
-    let ws = temp_dir("ws-next-steps");
+    let outer = temp_dir("ws-next-steps");
+    let ws = outer.join("ledger");
     let rules_dir = ws.join("crates").join("rules");
+    let sibling_dir = ws.join("crates").join("other");
     fs::create_dir_all(rules_dir.join("src")).unwrap();
+    fs::create_dir_all(sibling_dir.join("src")).unwrap();
     fs::write(
         ws.join("Cargo.toml"),
         "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*\"]\nexclude = [\"standalone\"]\n",
@@ -834,16 +836,26 @@ fn next_steps_use_package_flag_in_workspace_and_manifest_path_for_standalone_sub
     )
     .unwrap();
     fs::write(rules_dir.join("src").join("lib.rs"), "").unwrap();
+    fs::write(
+        sibling_dir.join("Cargo.toml"),
+        "[package]\nname = \"other\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
 
-    let rust_opts = AddCliOptions {
-        path: rules_dir,
+    // 1a. Invoked from virtual workspace root -> `-p rules`.
+    let rel_from_ws = PathBuf::from("crates").join("rules");
+    let ws_root_opts = AddCliOptions {
+        path: rel_from_ws,
         ..AddCliOptions::default()
     };
-    let ws_report = add_to_project(&rust_opts).unwrap();
+    let ws_report = add_to_project_with_cwd(&ws_root_opts, &ws).unwrap();
     assert_eq!(ws_report.package_name.as_deref(), Some("rules"));
-    assert!(ws_report.in_workspace);
     assert_eq!(
-        next_steps_lines(&ws_report, &rust_opts),
+        ws_report.workspace_membership,
+        WorkspaceMembership::SameWorkspace
+    );
+    assert_eq!(
+        next_steps_lines(&ws_report, &ws_root_opts),
         vec![
             "cargo test -p rules",
             "cargo mires test -p rules",
@@ -852,7 +864,7 @@ fn next_steps_use_package_flag_in_workspace_and_manifest_path_for_standalone_sub
     );
     let vite_opts = AddCliOptions {
         vite: true,
-        ..rust_opts.clone()
+        ..ws_root_opts.clone()
     };
     assert_eq!(
         next_steps_lines(&ws_report, &vite_opts),
@@ -860,7 +872,7 @@ fn next_steps_use_package_flag_in_workspace_and_manifest_path_for_standalone_sub
     );
     let esbuild_opts = AddCliOptions {
         esbuild: true,
-        ..rust_opts
+        ..ws_root_opts
     };
     assert_eq!(
         next_steps_lines(&ws_report, &esbuild_opts),
@@ -871,7 +883,105 @@ fn next_steps_use_package_flag_in_workspace_and_manifest_path_for_standalone_sub
         ]
     );
 
-    // 2. Excluded crate inside a workspace is treated as standalone.
+    // 1b. Invoked from inside a workspace member directory (target member or sibling) -> `-p rules`.
+    let member_dot_opts = AddCliOptions {
+        path: PathBuf::from("."),
+        ..AddCliOptions::default()
+    };
+    let member_report = add_to_project_with_cwd(&member_dot_opts, &rules_dir).unwrap();
+    assert_eq!(
+        member_report.workspace_membership,
+        WorkspaceMembership::SameWorkspace
+    );
+    assert_eq!(
+        next_steps_lines(&member_report, &member_dot_opts),
+        vec![
+            "cargo test -p rules",
+            "cargo mires test -p rules",
+            "cargo mires build -p rules --release --npm",
+        ]
+    );
+    let sibling_rel_opts = AddCliOptions {
+        path: PathBuf::from("..").join("rules"),
+        ..AddCliOptions::default()
+    };
+    let sibling_report = add_to_project_with_cwd(&sibling_rel_opts, &sibling_dir).unwrap();
+    assert_eq!(
+        sibling_report.workspace_membership,
+        WorkspaceMembership::SameWorkspace
+    );
+    assert_eq!(
+        next_steps_lines(&sibling_report, &sibling_rel_opts),
+        vec![
+            "cargo test -p rules",
+            "cargo mires test -p rules",
+            "cargo mires build -p rules --release --npm",
+        ]
+    );
+
+    // 1c. Invoked from outside the workspace (no Cargo project in cwd) -> `--manifest-path`.
+    let rel_from_outer = PathBuf::from("ledger").join("crates").join("rules");
+    let outside_opts = AddCliOptions {
+        path: rel_from_outer.clone(),
+        ..AddCliOptions::default()
+    };
+    let outside_report = add_to_project_with_cwd(&outside_opts, &outer).unwrap();
+    assert_eq!(outside_report.package_name.as_deref(), Some("rules"));
+    assert_eq!(
+        outside_report.workspace_membership,
+        WorkspaceMembership::ExternalWorkspace
+    );
+    let expected_rel_manifest = rel_from_outer.join("Cargo.toml").display().to_string();
+    assert_eq!(
+        next_steps_lines(&outside_report, &outside_opts),
+        vec![
+            format!("cargo test --manifest-path {expected_rel_manifest}"),
+            format!("cargo mires test --manifest-path {expected_rel_manifest}"),
+            format!("cargo mires build --manifest-path {expected_rel_manifest} --release --npm"),
+        ]
+    );
+    let outside_vite_opts = AddCliOptions {
+        vite: true,
+        ..outside_opts
+    };
+    assert_eq!(
+        next_steps_lines(&outside_report, &outside_vite_opts),
+        vec![
+            "npm install".to_owned(),
+            format!("cargo mires types --manifest-path {expected_rel_manifest}"),
+            "npm run dev".to_owned(),
+        ]
+    );
+
+    // 1d. Invoked from a different Cargo workspace -> `--manifest-path`.
+    let other_ws = outer.join("other-ws");
+    fs::create_dir_all(&other_ws).unwrap();
+    fs::write(
+        other_ws.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = []\n",
+    )
+    .unwrap();
+    let other_ws_opts = AddCliOptions {
+        path: rules_dir.clone(),
+        ..AddCliOptions::default()
+    };
+    let other_ws_report = add_to_project_with_cwd(&other_ws_opts, &other_ws).unwrap();
+    assert_eq!(
+        other_ws_report.workspace_membership,
+        WorkspaceMembership::ExternalWorkspace
+    );
+    let expected_abs_manifest = rules_dir.join("Cargo.toml").display().to_string();
+    assert_eq!(
+        next_steps_lines(&other_ws_report, &other_ws_opts),
+        vec![
+            format!("cargo test --manifest-path {expected_abs_manifest}"),
+            format!("cargo mires test --manifest-path {expected_abs_manifest}"),
+            format!("cargo mires build --manifest-path {expected_abs_manifest} --release --npm"),
+        ]
+    );
+
+    // 2. Excluded crate inside a workspace is treated as standalone, and running from inside
+    // an excluded crate targeting a workspace member also uses `--manifest-path`.
     let excluded_dir = ws.join("standalone");
     fs::create_dir_all(excluded_dir.join("src")).unwrap();
     fs::write(
@@ -880,12 +990,24 @@ fn next_steps_use_package_flag_in_workspace_and_manifest_path_for_standalone_sub
     )
     .unwrap();
     let excluded_opts = AddCliOptions {
-        path: excluded_dir,
+        path: excluded_dir.clone(),
         ..AddCliOptions::default()
     };
-    let excluded_report = add_to_project(&excluded_opts).unwrap();
+    let excluded_report = add_to_project_with_cwd(&excluded_opts, &ws).unwrap();
     assert_eq!(excluded_report.package_name.as_deref(), Some("standalone"));
-    assert!(!excluded_report.in_workspace);
+    assert_eq!(
+        excluded_report.workspace_membership,
+        WorkspaceMembership::Standalone
+    );
+    let from_excluded_opts = AddCliOptions {
+        path: PathBuf::from("..").join("crates").join("rules"),
+        ..AddCliOptions::default()
+    };
+    let from_excluded_report = add_to_project_with_cwd(&from_excluded_opts, &excluded_dir).unwrap();
+    assert_eq!(
+        from_excluded_report.workspace_membership,
+        WorkspaceMembership::ExternalWorkspace
+    );
 
     // 3. Standalone crate in a subdirectory -> `--manifest-path <dir>/Cargo.toml`.
     let solo = temp_dir("standalone-next-steps");
@@ -899,9 +1021,12 @@ fn next_steps_use_package_flag_in_workspace_and_manifest_path_for_standalone_sub
         path: solo.clone(),
         ..AddCliOptions::default()
     };
-    let solo_report = add_to_project(&solo_opts).unwrap();
+    let solo_report = add_to_project_with_cwd(&solo_opts, &outer).unwrap();
     assert_eq!(solo_report.package_name.as_deref(), Some("solo"));
-    assert!(!solo_report.in_workspace);
+    assert_eq!(
+        solo_report.workspace_membership,
+        WorkspaceMembership::Standalone
+    );
     let expected_manifest = solo.join("Cargo.toml").display().to_string();
     assert_eq!(
         next_steps_lines(&solo_report, &solo_opts),
@@ -928,7 +1053,7 @@ fn next_steps_use_package_flag_in_workspace_and_manifest_path_for_standalone_sub
     let cwd_report = AddReport {
         root: PathBuf::from("."),
         package_name: Some("solo".to_owned()),
-        in_workspace: false,
+        workspace_membership: WorkspaceMembership::Standalone,
         actions: Vec::new(),
         has_existing_exports: true,
     };
@@ -951,7 +1076,7 @@ fn next_steps_use_package_flag_in_workspace_and_manifest_path_for_standalone_sub
         vec!["npm install", "cargo mires types", "npm run dev"]
     );
 
-    let _ = fs::remove_dir_all(&ws);
+    let _ = fs::remove_dir_all(&outer);
     let _ = fs::remove_dir_all(&solo);
 }
 

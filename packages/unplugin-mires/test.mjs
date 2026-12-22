@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import { createRequire } from "node:module";
@@ -21,6 +21,7 @@ import {
 import { miresEsbuildPlugin } from "./esbuild.mjs";
 import {
   createWithMires,
+  extractChunkNamesFromRustSource,
   getMiresTurbopackAliases,
   getMiresTurbopackConfig,
   withMires,
@@ -2368,6 +2369,550 @@ test("MiresWebpackPlugin recovers from watch-mode initial and rebuild compile fa
     assert.ok(prodPlugin.session.getWatchedDirPaths().has(fx.srcDir));
     prodHarness.shutdown();
   } finally {
+    tmp.cleanup();
+  }
+});
+
+test("cold-start Turbopack failure discovers chunk attributes from Rust sources without cache or explicit chunks option", () => {
+  const tmp = makeTempWorkspace();
+  const prevNodeEnv = process.env.NODE_ENV;
+  try {
+    // 1. Unit-level Rust attribute scanner checks: multiline, qualified paths, cfg_attr,
+    //    raw strings, and ignoring comments/doc-comments/strings/other attributes.
+    const sampleRust = [
+      "// #[js_export(chunk = \"commented_line\")]",
+      "/// #[js_export(chunk = \"doc_example\")]",
+      "/* #[js_export(chunk = \"block_outer\")] /* #[component(export, chunk = \"nested_block\")] */ */",
+      'const S: &str = "#[js_export(chunk = \\"in_string\\")]";',
+      'const RAW: &str = r#"#[js_export(chunk = "in_raw_string")]"#;',
+      "const CH: char = '\"';",
+      "fn lifetime<'a>(x: &'a str) -> &'a str { x }",
+      '#[serde(chunk = "not_mires")]',
+      '#[js_export(name = "formatStatus", chunk = "logic")]',
+      "pub fn format_status() {}",
+      "#[mires_react::component(\n  export,\n  chunk = \"ui-panel\",\n)]",
+      "pub fn Panel() {}",
+      '#[cfg_attr(target_arch = "wasm32", ::mires::js_export(raw, chunk = r#"worker_1"#))]',
+      "pub fn worker() {}",
+      "",
+    ].join("\n");
+    assert.deepEqual(extractChunkNamesFromRustSource(sampleRust), [
+      "logic",
+      "ui-panel",
+      "worker_1",
+    ]);
+
+    // 2. End-to-end cold-start getMiresTurbopackConfig with NO build-cache.json and NO chunks option.
+    const fx = writeFixtureArtifacts(tmp.dir, { withReactImport: true });
+    const logicPath = path.join(fx.outDir, "logic.mjs");
+    fs.writeFileSync(
+      logicPath,
+      'export function formatStatus(n) { return `${n} updates`; }\n',
+      "utf8"
+    );
+    fs.writeFileSync(
+      fx.rsFile,
+      [
+        "#[js_export(\n  name = \"formatStatus\",\n  chunk = \"logic\",\n)]",
+        "pub fn format_status(n: i32) -> String { let bad: i32 = false; format!(\"{n}\") }",
+        "",
+      ].join("\n"),
+      "utf8"
+    );
+    // Nested module under src/ should also be scanned, while target/ and node_modules/ must be ignored.
+    const nestedDir = path.join(fx.srcDir, "panels");
+    fs.mkdirSync(nestedDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(nestedDir, "mod.rs"),
+      '#[component(export, chunk = "counter")]\npub fn Counter() {}\n',
+      "utf8"
+    );
+    const ignoredTargetSrc = path.join(fx.srcDir, "target");
+    const ignoredNodeMods = path.join(fx.srcDir, "node_modules");
+    fs.mkdirSync(ignoredTargetSrc, { recursive: true });
+    fs.mkdirSync(ignoredNodeMods, { recursive: true });
+    fs.writeFileSync(
+      path.join(ignoredTargetSrc, "fake.rs"),
+      '#[js_export(chunk = "from_target")]\npub fn x() {}\n',
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(ignoredNodeMods, "fake.rs"),
+      '#[js_export(chunk = "from_node_modules")]\npub fn y() {}\n',
+      "utf8"
+    );
+
+    const reportWithLogic = {
+      ...fx.report,
+      chunks: [
+        ...fx.report.chunks,
+        { name: "logic", kind: "entry", path: logicPath, source_map: null, dts: null },
+      ],
+    };
+
+    const modeFile = path.join(tmp.dir, "cold-chunk-mode.txt");
+    fs.writeFileSync(modeFile, "fail", "utf8");
+    const mockBin = path.join(tmp.dir, "fake-cargo-cold-chunks.mjs");
+    fs.writeFileSync(
+      mockBin,
+      [
+        'import fs from "node:fs";',
+        `const modeFile = ${JSON.stringify(modeFile)};`,
+        `const report = ${JSON.stringify(reportWithLogic)};`,
+        'if (fs.readFileSync(modeFile, "utf8").trim() === "fail") {',
+        '  console.error("error[E0308]: mismatched types");',
+        "  process.exit(101);",
+        "}",
+        "console.log(JSON.stringify(report));",
+        "",
+      ].join("\n"),
+      "utf8"
+    );
+
+    process.env.NODE_ENV = "development";
+    const devCfg = getMiresTurbopackConfig({
+      crateDir: tmp.dir,
+      projectRoot: tmp.dir,
+      cargoMiresBin: [process.execPath, mockBin],
+    });
+
+    assert.ok(devCfg.resolveAlias["virtual:mires"], "entry alias must exist");
+    assert.ok(
+      devCfg.resolveAlias["virtual:mires/logic"],
+      "cold start failure must discover #[js_export(..., chunk = \"logic\")]"
+    );
+    assert.ok(
+      devCfg.resolveAlias["virtual:mires/counter"],
+      "cold start failure must discover nested #[component(export, chunk = \"counter\")]"
+    );
+    assert.equal(devCfg.resolveAlias["virtual:mires/from_target"], undefined);
+    assert.equal(devCfg.resolveAlias["virtual:mires/from_node_modules"], undefined);
+
+    // Repair Rust error -> turbopack-loader serves virtual:mires/logic cleanly without restarting!
+    fs.writeFileSync(modeFile, "ok", "utf8");
+    const ruleLoader = devCfg.rules["*.mires-entry.mjs"].loaders[0];
+    const turboLoader = require(
+      path.isAbsolute(ruleLoader.loader)
+        ? ruleLoader.loader
+        : path.resolve(tmp.dir, ruleLoader.loader)
+    );
+    const logicSentinel = path.resolve(tmp.dir, devCfg.resolveAlias["virtual:mires/logic"]);
+    let logicCode = null;
+    turboLoader.call(
+      {
+        resourcePath: logicSentinel,
+        getOptions: () => ruleLoader.options,
+        addDependency() {},
+        addContextDependency() {},
+        callback(err, code) {
+          assert.equal(err, null);
+          logicCode = code;
+        },
+      },
+      fs.readFileSync(logicSentinel, "utf8")
+    );
+    assert.match(logicCode, /export function formatStatus/);
+
+    // discoverChunks: "off" skips source attribute scanning on cold failure.
+    fs.writeFileSync(modeFile, "fail", "utf8");
+    fs.rmSync(path.join(tmp.dir, "target", "mires-turbopack"), { recursive: true, force: true });
+    const offCfg = getMiresTurbopackConfig({
+      crateDir: tmp.dir,
+      projectRoot: tmp.dir,
+      discoverChunks: "off",
+      cargoMiresBin: [process.execPath, mockBin],
+    });
+    assert.equal(offCfg.resolveAlias["virtual:mires/logic"], undefined);
+  } finally {
+    if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevNodeEnv;
+    tmp.cleanup();
+  }
+});
+
+test("turbopack-loader.cjs uses emitError fallback in dev to keep Turbopack chunk graph stable across errors and recovers live", () => {
+  const tmp = makeTempWorkspace();
+  const prevNodeEnv = process.env.NODE_ENV;
+  try {
+    const fx = writeFixtureArtifacts(tmp.dir, { withReactImport: true });
+    const countFile = path.join(tmp.dir, "emit-err-count.txt");
+    const labelFile = path.join(tmp.dir, "emit-err-label.txt");
+    fs.writeFileSync(countFile, "0", "utf8");
+    fs.writeFileSync(labelFile, "Initial", "utf8");
+
+    const mockBin = path.join(tmp.dir, "fake-cargo-emit-err.mjs");
+    fs.writeFileSync(
+      mockBin,
+      [
+        'import fs from "node:fs";',
+        `const countFile = ${JSON.stringify(countFile)};`,
+        `const labelFile = ${JSON.stringify(labelFile)};`,
+        `const rsFile = ${JSON.stringify(fx.rsFile)};`,
+        `const programPath = ${JSON.stringify(fx.programPath)};`,
+        `const report = ${JSON.stringify(fx.report)};`,
+        'const prev = Number(fs.readFileSync(countFile, "utf8") || "0");',
+        'fs.writeFileSync(countFile, String(prev + 1), "utf8");',
+        'const src = fs.readFileSync(rsFile, "utf8");',
+        'if (src.includes("BROKEN_1")) {',
+        '  console.error("error[E0308]: first type mismatch");',
+        "  process.exit(101);",
+        "}",
+        'if (src.includes("BROKEN_2")) {',
+        '  console.error("error[E0277]: second trait mismatch");',
+        "  process.exit(101);",
+        "}",
+        'const label = fs.readFileSync(labelFile, "utf8").trim();',
+        'fs.writeFileSync(programPath, `import * as React from "react";\\nexport function Btn() { return React ? ${JSON.stringify(label)} : ""; }\\n//# sourceMappingURL=demo.mjs.map\\n`, "utf8");',
+        "console.log(JSON.stringify(report));",
+        "",
+      ].join("\n"),
+      "utf8"
+    );
+
+    process.env.NODE_ENV = "development";
+    const turboCfg = getMiresTurbopackConfig({
+      crateDir: tmp.dir,
+      projectRoot: tmp.dir,
+      cargoMiresBin: [process.execPath, mockBin],
+    });
+    const ruleLoader = turboCfg.rules["*.mires-entry.mjs"].loaders[0];
+    const turboLoader = require(
+      path.isAbsolute(ruleLoader.loader)
+        ? ruleLoader.loader
+        : path.resolve(tmp.dir, ruleLoader.loader)
+    );
+    const entrySentinel = path.resolve(tmp.dir, turboCfg.resolveAlias["virtual:mires"]);
+    const sentinelSrc = fs.readFileSync(entrySentinel, "utf8");
+
+    const runWithEmitError = (ctxOverrides = {}) => {
+      const emittedErrors = [];
+      const deps = [];
+      const ctxDeps = [];
+      let callbackRes = null;
+      let thrown = null;
+      try {
+        turboLoader.call(
+          {
+            resourcePath: entrySentinel,
+            mode: "development",
+            getOptions: () => ruleLoader.options,
+            addDependency: (d) => deps.push(d),
+            addContextDependency: (d) => ctxDeps.push(d),
+            emitError: (e) => emittedErrors.push(e),
+            callback: (err, code, map) => {
+              if (err) throw err;
+              callbackRes = { code, map };
+            },
+            ...ctxOverrides,
+          },
+          sentinelSrc
+        );
+      } catch (err) {
+        thrown = err;
+      }
+      return { res: callbackRes, emittedErrors, thrown, deps, ctxDeps };
+    };
+
+    // 1. Initial load succeeds from startup cache.
+    const init = runWithEmitError();
+    assert.equal(init.thrown, null);
+    assert.equal(init.emittedErrors.length, 0);
+    assert.ok(init.res.code.startsWith('"use client";\n'));
+    assert.match(init.res.code, /"Initial"/);
+
+    // 2. First warm compile error emits error via this.emitError AND returns the previous emitted
+    //    module (with "use client" preserved) so Turbopack does not replace it with an importless
+    //    MODULE_UNPARSABLE stub and re-split chunks.
+    fs.writeFileSync(fx.rsFile, "fn broken() { BROKEN_1 }\n", "utf8");
+    const err1 = runWithEmitError();
+    assert.equal(err1.thrown, null, "dev warm error should report via emitError instead of throwing");
+    assert.equal(err1.emittedErrors.length, 1);
+    assert.match(err1.emittedErrors[0].message, /first type mismatch/);
+    assert.ok(err1.res.code.startsWith('"use client";\n'), "fallback must preserve use client directive");
+    assert.match(err1.res.code, /import \* as React from "react"/);
+    assert.match(err1.res.code, /"Initial"/);
+    assert.ok(err1.deps.includes(fx.rsFile));
+    assert.ok(err1.ctxDeps.includes(fx.srcDir));
+
+    // Cache file marks failed: true while retaining lastGoodReport for consecutive errors.
+    const cacheAfterErr1 = JSON.parse(fs.readFileSync(ruleLoader.options.cacheFile, "utf8"));
+    assert.equal(cacheAfterErr1.failed, true);
+    assert.equal(cacheAfterErr1.report, null);
+    assert.equal(cacheAfterErr1.lastGoodReport.program, fx.programPath);
+
+    // 3. Consecutive compile error still keeps lastGoodReport and reports the new error via emitError.
+    fs.writeFileSync(fx.rsFile, "fn broken2() { BROKEN_2 }\n", "utf8");
+    const err2 = runWithEmitError();
+    assert.equal(err2.thrown, null);
+    assert.equal(err2.emittedErrors.length, 1);
+    assert.match(err2.emittedErrors[0].message, /second trait mismatch/);
+    assert.ok(err2.res.code.startsWith('"use client";\n'));
+
+    // 4. Production mode MUST still throw even when emitError and lastGoodReport exist.
+    const prodFail = runWithEmitError({ mode: "production" });
+    assert.ok(prodFail.thrown, "production mode must throw on Rust compile error");
+    assert.match(prodFail.thrown.message, /second trait mismatch/);
+    assert.equal(prodFail.emittedErrors.length, 0);
+
+    // 5. Fixing src/lib.rs rebuilds cleanly with zero emittedErrors and returns updated code.
+    fs.writeFileSync(labelFile, "Fixed", "utf8");
+    fs.writeFileSync(fx.rsFile, "// fixed rust\n", "utf8");
+    const fixed = runWithEmitError();
+    assert.equal(fixed.thrown, null);
+    assert.equal(fixed.emittedErrors.length, 0);
+    assert.ok(fixed.res.code.startsWith('"use client";\n'));
+    assert.match(fixed.res.code, /"Fixed"/);
+
+    // 6. Cold-start compile error (no lastGoodReport) MUST still throw even with emitError.
+    fs.rmSync(ruleLoader.options.cacheFile, { force: true });
+    fs.writeFileSync(fx.rsFile, "fn cold_broken() { BROKEN_1 }\n", "utf8");
+    const coldFail = runWithEmitError({
+      getOptions: () => ({ ...ruleLoader.options, configKey: "cold-no-prior-report" }),
+    });
+    assert.ok(coldFail.thrown, "cold-start failure with no prior good build must throw");
+    assert.match(coldFail.thrown.message, /first type mismatch/);
+    assert.equal(coldFail.emittedErrors.length, 0);
+  } finally {
+    if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevNodeEnv;
+    tmp.cleanup();
+  }
+});
+
+test("turbopack-loader.cjs serializes concurrent worker builds to prevent source-map truncation races and duplicate builds", async () => {
+  const tmp = makeTempWorkspace();
+  try {
+    const fx = writeFixtureArtifacts(tmp.dir, { withReactImport: false });
+    const countFile = path.join(tmp.dir, "concurrent-count.txt");
+    fs.writeFileSync(countFile, "0", "utf8");
+
+    // Mock cargo-mires intentionally truncates the source map, sleeps 80ms, then finishes writing it.
+    // Without cross-process locking, two concurrent workers overwrite each other's map mid-read.
+    const mockBin = path.join(tmp.dir, "fake-cargo-concurrent.mjs");
+    fs.writeFileSync(
+      mockBin,
+      [
+        'import fs from "node:fs";',
+        `const countFile = ${JSON.stringify(countFile)};`,
+        `const mapPath = ${JSON.stringify(fx.programMapPath)};`,
+        `const report = ${JSON.stringify(fx.report)};`,
+        'const prev = Number(fs.readFileSync(countFile, "utf8") || "0");',
+        'fs.writeFileSync(countFile, String(prev + 1), "utf8");',
+        'fs.writeFileSync(mapPath, "{truncated", "utf8");',
+        "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 80);",
+        'fs.writeFileSync(mapPath, JSON.stringify({ version: 3, file: "demo.mjs", sources: ["src/lib.rs"], names: ["compute"], mappings: "AAAA" }), "utf8");',
+        "console.log(JSON.stringify(report));",
+        "",
+      ].join("\n"),
+      "utf8"
+    );
+
+    const turboCfg = getMiresTurbopackConfig({
+      crateDir: tmp.dir,
+      projectRoot: tmp.dir,
+      cargoMiresBin: [process.execPath, mockBin],
+    });
+    assert.equal(Number(fs.readFileSync(countFile, "utf8")), 1);
+
+    // Edit src/lib.rs to invalidate the cache, then launch 2 separate Node worker processes at once.
+    fs.writeFileSync(fx.rsFile, "// concurrent edit\n", "utf8");
+    const ruleLoader = turboCfg.rules["*.mires-entry.mjs"].loaders[0];
+    const loaderAbs = path.isAbsolute(ruleLoader.loader)
+      ? ruleLoader.loader
+      : path.resolve(tmp.dir, ruleLoader.loader);
+    const entrySentinel = path.resolve(tmp.dir, turboCfg.resolveAlias["virtual:mires"]);
+
+    const workerScript = [
+      'const fs = require("node:fs");',
+      `const loader = require(${JSON.stringify(loaderAbs)});`,
+      `const opts = ${JSON.stringify(ruleLoader.options)};`,
+      `const sentinel = ${JSON.stringify(entrySentinel)};`,
+      'let result = null;',
+      "loader.call({",
+      "  resourcePath: sentinel,",
+      "  getOptions: () => opts,",
+      "  addDependency() {},",
+      "  addContextDependency() {},",
+      "  callback(err, code, map) {",
+      "    if (err) throw err;",
+      "    result = { hasCompute: code.includes('export function compute'), mappings: map && map.mappings };",
+      "  },",
+      "}, fs.readFileSync(sentinel, 'utf8'));",
+      "console.log(JSON.stringify(result));",
+      "",
+    ].join("\n");
+
+    const runWorker = () =>
+      new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, ["-e", workerScript], {
+          cwd: tmp.dir,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        let out = "";
+        let err = "";
+        child.stdout.on("data", (d) => { out += d.toString(); });
+        child.stderr.on("data", (d) => { err += d.toString(); });
+        child.on("close", (code) => {
+          if (code !== 0) reject(new Error(`worker exited ${code}:\n${err}`));
+          else resolve(JSON.parse(out.trim()));
+        });
+      });
+
+    const [w1, w2] = await Promise.all([runWorker(), runWorker()]);
+    assert.deepEqual(w1, { hasCompute: true, mappings: "AAAA" });
+    assert.deepEqual(w2, { hasCompute: true, mappings: "AAAA" });
+    assert.equal(
+      Number(fs.readFileSync(countFile, "utf8")),
+      2,
+      "second concurrent worker must wait on build lock and hit freshly written cache instead of double-building"
+    );
+  } finally {
+    tmp.cleanup();
+  }
+});
+
+test("monorepo turbopack.root auto-detection and out-of-root dependency guarding prevent Turbopack root crashes", () => {
+  const tmp = makeTempWorkspace();
+  const prevTurbo = process.env.TURBOPACK;
+  const origWarn = console.warn;
+  const warnings = [];
+  console.warn = (...args) => warnings.push(args.join(" "));
+  try {
+    process.env.TURBOPACK = "1";
+    const webDir = path.join(tmp.dir, "paths", "web");
+    const sharedDir = path.join(tmp.dir, "paths", "shared");
+    const sharedSrc = path.join(sharedDir, "src");
+    const sharedCargo = path.join(sharedDir, "Cargo.toml");
+    const sharedRs = path.join(sharedSrc, "lib.rs");
+    fs.mkdirSync(sharedSrc, { recursive: true });
+    fs.writeFileSync(sharedCargo, '[package]\nname = "shared"\n', "utf8");
+    fs.writeFileSync(sharedRs, 'pub fn heading() -> &\'static str { "hi" }\n', "utf8");
+
+    const fx = writeFixtureArtifacts(webDir, { withReactImport: false });
+    const reportWithSibling = {
+      ...fx.report,
+      dep_files: [...fx.report.dep_files, sharedCargo, sharedRs, sharedSrc],
+    };
+
+    const mockBin = path.join(tmp.dir, "fake-cargo-mono-root.mjs");
+    fs.writeFileSync(
+      mockBin,
+      `console.log(${JSON.stringify(JSON.stringify(reportWithSibling))});\n`,
+      "utf8"
+    );
+
+    // 1. In-root app (no external crate or dep_files) does NOT set turbopack.root.
+    const inRootMock = path.join(tmp.dir, "fake-cargo-in-root.mjs");
+    fs.writeFileSync(
+      inRootMock,
+      `console.log(${JSON.stringify(JSON.stringify(fx.report))});\n`,
+      "utf8"
+    );
+    const inRootCfg = withMires(
+      {},
+      {
+        crateDir: webDir,
+        projectRoot: webDir,
+        cargoMiresBin: [process.execPath, inRootMock],
+      }
+    );
+    assert.equal(inRootCfg.turbopack.root, undefined);
+    assert.equal(warnings.length, 0);
+
+    // 2. Sibling Cargo path dep (`../shared`) with NO user-configured `turbopack.root`:
+    //    `withMires` auto-sets `turbopack.root` to the common parent (`paths/`) and watches `../shared`!
+    const autoCfg = withMires(
+      {},
+      {
+        crateDir: webDir,
+        projectRoot: webDir,
+        cargoMiresBin: [process.execPath, mockBin],
+      }
+    );
+    const expectedCommonParent = fs.realpathSync(path.join(tmp.dir, "paths"));
+    assert.equal(autoCfg.turbopack.root, expectedCommonParent);
+    assert.equal(warnings.length, 0);
+
+    const autoLoaderRule = autoCfg.turbopack.rules["*.mires-entry.mjs"].loaders[0];
+    assert.equal(autoLoaderRule.options.turbopackRoot, expectedCommonParent);
+    const turboLoader = require(
+      path.isAbsolute(autoLoaderRule.loader)
+        ? autoLoaderRule.loader
+        : path.resolve(webDir, autoLoaderRule.loader)
+    );
+    const autoSentinel = path.resolve(webDir, autoCfg.turbopack.resolveAlias["virtual:mires"]);
+    const autoDeps = [];
+    const autoCtxDeps = [];
+    turboLoader.call(
+      {
+        resourcePath: autoSentinel,
+        getOptions: () => autoLoaderRule.options,
+        addDependency: (d) => autoDeps.push(d),
+        addContextDependency: (d) => autoCtxDeps.push(d),
+        callback() {},
+      },
+      fs.readFileSync(autoSentinel, "utf8")
+    );
+    assert.ok(autoDeps.includes(sharedCargo), "sibling Cargo.toml must be watched when auto root covers it");
+    assert.ok(autoDeps.includes(sharedRs));
+    assert.ok(autoCtxDeps.includes(sharedSrc));
+
+    // 3. Explicit narrower user `turbopack.root` (`paths/web`):
+    //    `withMires` preserves the user's root, emits a clear one-time warning with the exact
+    //    `turbopack: { root: ... }` snippet, AND `turbopack-loader.cjs` skips out-of-root deps so
+    //    Turbopack does not fail the route with HTTP 500.
+    const narrowCfg = withMires(
+      { turbopack: { root: webDir } },
+      {
+        crateDir: webDir,
+        projectRoot: webDir,
+        cargoMiresBin: [process.execPath, mockBin],
+      }
+    );
+    assert.equal(narrowCfg.turbopack.root, webDir, "must preserve explicit user turbopack.root");
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /lies outside turbopack\.root/);
+    assert.ok(
+      warnings[0].includes(JSON.stringify(expectedCommonParent)),
+      `warning must include suggested common parent root: ${warnings[0]}`
+    );
+
+    const narrowLoaderRule = narrowCfg.turbopack.rules["*.mires-entry.mjs"].loaders[0];
+    const narrowSentinel = path.resolve(webDir, narrowCfg.turbopack.resolveAlias["virtual:mires"]);
+    const narrowDeps = [];
+    const narrowCtxDeps = [];
+    turboLoader.call(
+      {
+        resourcePath: narrowSentinel,
+        getOptions: () => narrowLoaderRule.options,
+        addDependency: (d) => narrowDeps.push(d),
+        addContextDependency: (d) => narrowCtxDeps.push(d),
+        callback() {},
+      },
+      fs.readFileSync(narrowSentinel, "utf8")
+    );
+    assert.ok(narrowDeps.includes(fx.rsFile), "in-root Rust files must still be watched");
+    assert.ok(narrowCtxDeps.includes(fx.srcDir), "in-root src/ dir must still be watched");
+    assert.ok(!narrowDeps.includes(sharedCargo), "out-of-root Cargo.toml must not crash Turbopack");
+    assert.ok(!narrowDeps.includes(sharedRs), "out-of-root .rs file must not crash Turbopack");
+    assert.ok(!narrowCtxDeps.includes(sharedSrc), "out-of-root dir must not crash Turbopack");
+    // Loader warning should also fire once (not spam on repeated loads).
+    const warnCountAfterFirstLoad = warnings.length;
+    turboLoader.call(
+      {
+        resourcePath: narrowSentinel,
+        getOptions: () => narrowLoaderRule.options,
+        addDependency() {},
+        addContextDependency() {},
+        callback() {},
+      },
+      fs.readFileSync(narrowSentinel, "utf8")
+    );
+    assert.equal(warnings.length, warnCountAfterFirstLoad, "out-of-root warning must be deduplicated");
+  } finally {
+    console.warn = origWarn;
+    if (prevTurbo === undefined) delete process.env.TURBOPACK;
+    else process.env.TURBOPACK = prevTurbo;
     tmp.cleanup();
   }
 });

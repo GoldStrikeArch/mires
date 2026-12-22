@@ -34,7 +34,16 @@ export interface MiresNextWebpackConfig {
   [key: string]: unknown;
 }
 
+export interface MiresNextTurbopackConfig {
+  root?: string;
+  resolveAlias?: Record<string, string>;
+  rules?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
 export interface MiresNextConfig {
+  outputFileTracingRoot?: string;
+  turbopack?: MiresNextTurbopackConfig;
   webpack?: (
     config: MiresNextWebpackConfig,
     context: MiresNextWebpackContext
@@ -78,11 +87,19 @@ export function getMiresTurbopackAliases(
 ): Record<string, string>;
 
 /**
- * Returns a Next.js 15/16 `turbopack` config (`resolveAlias` + `rules`) backed by
+ * Extracts `chunk = "<name>"` declarations from `#[js_export(...)]` and `#[component(...)]`
+ * attributes in Rust source code (including `#[cfg_attr(..., ...)]` wrappers).
+ */
+export function extractChunkNamesFromRustSource(source: string): string[];
+
+/**
+ * Returns a Next.js 15/16 `turbopack` config (`resolveAlias` + `rules`, plus `root` when a
+ * monorepo crate or local Cargo path dependency lies outside `projectRoot`) backed by
  * `turbopack-loader.cjs` with live Rust source dependency tracking for both `virtual:mires`
  * and `virtual:mires/<chunk>` without double-building on startup.
  */
 export function getMiresTurbopackConfig(miresOptions?: MiresNextBundlerOptions): {
+  root?: string;
   resolveAlias: Record<string, string>;
   rules: Record<string, unknown>;
 };

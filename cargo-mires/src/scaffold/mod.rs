@@ -86,9 +86,51 @@ impl DependencySpecs {
         })
     }
 
+    pub(crate) fn mires_react_spec(&self, include_ssr: bool) -> String {
+        if !include_ssr {
+            return self.mires_react.clone();
+        }
+        if let Some(inner) = self
+            .mires_react
+            .strip_prefix('{')
+            .and_then(|s| s.strip_suffix('}'))
+        {
+            format!("{{ {}, features = [\"ssr\"] }}", inner.trim())
+        } else {
+            format!("{{ version = {}, features = [\"ssr\"] }}", self.mires_react)
+        }
+    }
+
     pub(crate) fn nextjs_config(&self, crate_dir: &str, expr: &str, typescript: bool) -> String {
+        self.nextjs_config_with_chunks(crate_dir, expr, typescript, &[])
+    }
+
+    pub(crate) fn nextjs_config_with_chunks(
+        &self,
+        crate_dir: &str,
+        expr: &str,
+        typescript: bool,
+        chunks: &[(&str, &str)],
+    ) -> String {
         let phase = if typescript { "phase: string" } else { "phase" };
         let crate_dir = json_escape_str(crate_dir);
+        let chunks_opt = if chunks.is_empty() {
+            String::new()
+        } else {
+            let entries = chunks
+                .iter()
+                .map(|(name, export)| {
+                    let key = if is_plain_js_ident(name) {
+                        (*name).to_owned()
+                    } else {
+                        json_escape_str(name)
+                    };
+                    format!("{key}: {}", json_escape_str(export))
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("\n    chunks: {{ {entries} }},")
+        };
         let extra = self.js_plugin_extra_options("    ");
         format!(
             r#"const miresNextConfig = {expr};
@@ -104,7 +146,7 @@ export default async function ({phase}) {{
 
   const {{ withMires }} = await import("unplugin-mires/next");
   return withMires(config, {{
-    crateDir: {crate_dir},{extra}
+    crateDir: {crate_dir},{chunks_opt}{extra}
   }});
 }}
 "#
@@ -166,6 +208,15 @@ fn toml_path_dep(path: &Path) -> String {
 
 pub(super) fn json_escape_str(value: &str) -> String {
     serde_json::to_string(value).expect("invariant: serializing Rust &str to JSON cannot fail")
+}
+
+fn is_plain_js_ident(value: &str) -> bool {
+    let mut chars = value.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || matches!(first, '_' | '$'))
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$'))
 }
 
 /// Validate a Cargo package name for scaffolded projects.

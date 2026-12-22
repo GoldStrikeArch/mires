@@ -103,7 +103,7 @@ fn build_codec_schema(
             let mut variants = Vec::new();
             let mut fields = Vec::new();
             for variant in &data.variants {
-                let vopts = parse_js_variant_opts(&variant.attrs)?;
+                let vopts = parse_js_variant_opts(variant)?;
                 let rust_variant = strip_raw_ident(&variant.ident);
                 let v_js_name = resolve_js_name(
                     &variant.ident,
@@ -527,7 +527,7 @@ fn expand_external_variant_to_js(
     container_rename: Option<RenameRule>,
     rt: &TokenStream,
 ) -> syn::Result<TokenStream> {
-    let vopts = parse_js_variant_opts(&variant.attrs)?;
+    let vopts = parse_js_variant_opts(variant)?;
     let vident = &variant.ident;
     let vname = resolve_js_name(
         vident,
@@ -580,7 +580,7 @@ fn expand_tagged_enum_to_js(
 ) -> syn::Result<TokenStream> {
     let mut arms = Vec::with_capacity(data.variants.len());
     for variant in &data.variants {
-        let vopts = parse_js_variant_opts(&variant.attrs)?;
+        let vopts = parse_js_variant_opts(variant)?;
         let vident = &variant.ident;
         let vname = resolve_js_name(
             vident,
@@ -666,7 +666,7 @@ fn expand_enum_from_js(
     let mut unit_arms = Vec::new();
     let mut payload_checks = Vec::new();
     for variant in &data.variants {
-        let vopts = parse_js_variant_opts(&variant.attrs)?;
+        let vopts = parse_js_variant_opts(variant)?;
         let vident = &variant.ident;
         let vname = resolve_js_name(
             vident,
@@ -740,7 +740,7 @@ fn expand_tagged_enum_from_js(
 ) -> syn::Result<TokenStream> {
     let mut arms = Vec::with_capacity(data.variants.len());
     for variant in &data.variants {
-        let vopts = parse_js_variant_opts(&variant.attrs)?;
+        let vopts = parse_js_variant_opts(variant)?;
         let vident = &variant.ident;
         let vname = resolve_js_name(
             vident,
@@ -1073,6 +1073,104 @@ mod tests {
                 e_from.contains(&format!("\"{expected_variant}\"")),
                 "{raw}: {e_from}"
             );
+        }
+    }
+
+    #[test]
+    fn unit_enum_variant_allows_empty_js_rename_and_round_trips_schema() {
+        use mires_marker_abi::export::parse_export_schema;
+
+        // Matches Base UI / shadcn string-literal unions such as
+        // `type InteractionType = '' | 'mouse' | 'touch' | 'pen' | 'keyboard'`.
+        let src = r#"
+            pub enum InteractionType {
+                #[js(rename = "")]
+                Empty,
+                #[js(rename = "mouse")]
+                Mouse,
+                #[js(rename = "touch")]
+                Touch,
+                #[js(rename = "pen")]
+                Pen,
+                #[js(rename = "keyboard")]
+                Keyboard,
+            }
+        "#;
+        let (to_js, from_js) = derive_both(src).expect("unit enum with empty rename succeeds");
+        syn::parse_file(&to_js).expect("ToJs expansion parses as valid Rust");
+        syn::parse_file(&from_js).expect("FromJs expansion parses as valid Rust");
+        assert!(
+            to_js.contains(r#"Self :: Empty => :: mires :: __export :: JsValue :: erase ("")"#),
+            "{to_js}"
+        );
+        assert!(
+            from_js.contains(r#""" => :: core :: result :: Result :: Ok (Self :: Empty)"#),
+            "{from_js}"
+        );
+
+        let derive: DeriveInput = syn::parse2(src.parse().unwrap()).unwrap();
+        let opts = parse_js_container_opts(&derive.attrs).unwrap();
+        let schema = build_codec_schema(&derive, &opts).unwrap();
+        let encoded = encode_export_schema(&schema);
+        let decoded = parse_export_schema(&encoded).expect("empty variant rename schema parses");
+        assert_eq!(decoded, schema);
+        assert_eq!(decoded.variant_js_name("Empty"), Some(""));
+        assert_eq!(decoded.variant_js_name("Mouse"), Some("mouse"));
+
+        // Internally tagged unit variant with `rename = ""` also works.
+        let tagged_src = r#"
+            #[js(tag = "kind")]
+            pub enum Dir {
+                #[js(rename = "")]
+                Empty,
+                #[js(rename = "ltr")]
+                Ltr,
+                #[js(rename = "rtl")]
+                Rtl,
+            }
+        "#;
+        let (tagged_to, tagged_from) =
+            derive_both(tagged_src).expect("internally tagged unit variant allows empty rename");
+        syn::parse_file(&tagged_to).expect("tagged ToJs expansion parses");
+        syn::parse_file(&tagged_from).expect("tagged FromJs expansion parses");
+        assert!(
+            tagged_to.contains(
+                r#"__mires_obj . set ("kind" , :: mires :: __export :: JsValue :: erase (""))"#
+            ),
+            "{tagged_to}"
+        );
+        assert!(
+            tagged_from.contains(r#""" => :: core :: result :: Result :: Ok (Self :: Empty)"#),
+            "{tagged_from}"
+        );
+    }
+
+    #[test]
+    fn rejects_empty_js_rename_on_non_unit_variants_and_fields() {
+        for (src, expected) in [
+            (
+                r#"pub enum Bad { #[js(rename = "")] Tuple(i32) }"#,
+                "`rename` on a non-unit enum variant must not be empty",
+            ),
+            (
+                r#"pub enum Bad { #[js(rename = "")] Struct { x: i32 } }"#,
+                "`rename` on a non-unit enum variant must not be empty",
+            ),
+            (
+                r#"#[js(tag = "kind")] pub enum Bad { #[js(rename = "")] Struct { x: i32 } }"#,
+                "`rename` on a non-unit enum variant must not be empty",
+            ),
+            (
+                r#"pub struct Bad { #[js(rename = "")] pub x: i32 }"#,
+                "`rename` on a field must not be empty",
+            ),
+            (
+                r#"pub enum Bad { Data { #[js(rename = "")] x: i32 } }"#,
+                "`rename` on a field must not be empty",
+            ),
+        ] {
+            let err = derive_both(src).unwrap_err();
+            assert!(err.contains(expected), "for `{src}` got `{err}`");
         }
     }
 }

@@ -129,6 +129,9 @@ impl<'a> ResolvedLinkConfig<'a> {
     /// Combines explicit `-Cllvm-args=js-chunk` flags with attribute-discovered `Linkage::chunk`
     /// entries in `table` and validates split-output requirements upfront.
     ///
+    /// When `test_main` is `Some(_)`, chunk discovery and splitting are disabled so a `--test`
+    /// harness always links as a single executable ES module exporting `main()`.
+    ///
     /// Returns `None` after reporting diagnostics if any chunk declaration is invalid, conflicting,
     /// missing an output path in split mode, or collides with the unsplit output path.
     pub(super) fn resolve(
@@ -136,7 +139,27 @@ impl<'a> ResolvedLinkConfig<'a> {
         opts: &Opts,
         table: &BTreeMap<JsName, LinkItem>,
         output: Option<&'a Path>,
+        test_main: Option<&str>,
     ) -> Option<Self> {
+        if let Some(main_sym) = test_main {
+            let mut effective = opts
+                .clone()
+                .with_discover_chunks(DiscoverChunks::Off)
+                .try_with_chunks(Vec::new())
+                .expect("empty chunk list satisfies EsmConfig invariants");
+            if table.contains_key(main_sym)
+                && !effective.roots().iter().any(|root| root == main_sym)
+            {
+                let mut roots = effective.roots().to_vec();
+                roots.push(main_sym.to_owned());
+                effective = effective.with_roots(roots);
+            }
+            return Some(Self {
+                opts: effective,
+                target: LinkTarget::Single { output },
+            });
+        }
+
         let esm = opts.module();
         let discover = !matches!(esm.discover_chunks(), DiscoverChunks::Off);
 

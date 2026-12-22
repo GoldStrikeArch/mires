@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -7,6 +8,7 @@ import {
   createMiresBuildSession,
   DEFAULT_VIRTUAL_ID,
   normalizeVirtualId,
+  resolveFrom,
   toPosixRelativeImport,
 } from "./core.mjs";
 import { MiresWebpackPlugin } from "./webpack.mjs";
@@ -16,6 +18,9 @@ const TURBOPACK_LOADER_PATH = path.join(
   "turbopack-loader.cjs"
 );
 const TURBOPACK_ENTRY_SUFFIX = ".mires-entry.mjs";
+const IGNORED_SCAN_DIRS = new Set(["target", "node_modules", ".git", ".next"]);
+const VALID_CHUNK_NAME_RE = /^[A-Za-z0-9_$-]+$/;
+const warnedOutOfRootConfigs = new Set();
 
 function normalizeNextMiresOptions(miresOptions = {}) {
   const normalized = { ...miresOptions };
@@ -40,7 +45,24 @@ function canonicalPath(targetPath) {
   try {
     return fs.realpathSync(abs);
   } catch {
-    return abs;
+    // Walk up to the deepest existing ancestor so symlinks like /var -> /private/var
+    // resolve consistently even for not-yet-created paths.
+    const tail = [];
+    let cur = abs;
+    while (true) {
+      const parent = path.dirname(cur);
+      if (parent === cur) {
+        return abs;
+      }
+      tail.push(path.basename(cur));
+      cur = parent;
+      try {
+        const realAncestor = fs.realpathSync(cur);
+        return path.join(realAncestor, ...tail.reverse());
+      } catch {
+        // continue walking up
+      }
+    }
   }
 }
 
@@ -49,6 +71,480 @@ function isPathInsideDir(parentDir, targetPath) {
   const resolvedTarget = canonicalPath(targetPath);
   const rel = path.relative(resolvedParent, resolvedTarget);
   return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+function isPathInsideOrEqualDir(parentDir, targetPath) {
+  const resolvedParent = canonicalPath(parentDir);
+  const resolvedTarget = canonicalPath(targetPath);
+  const rel = path.relative(resolvedParent, resolvedTarget);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
+function commonAncestorDir(paths) {
+  if (!Array.isArray(paths) || paths.length === 0) {
+    return null;
+  }
+  const canonicals = paths.map((p) => canonicalPath(p));
+  const firstParsed = path.parse(canonicals[0]);
+  const root = firstParsed.root;
+  const rootLower = root.toLowerCase();
+  let prefix = canonicals[0].slice(root.length).split(path.sep).filter(Boolean);
+
+  for (let i = 1; i < canonicals.length; i += 1) {
+    const parsed = path.parse(canonicals[i]);
+    if (parsed.root.toLowerCase() !== rootLower) {
+      return null;
+    }
+    const segs = canonicals[i].slice(parsed.root.length).split(path.sep).filter(Boolean);
+    let shared = 0;
+    const limit = Math.min(prefix.length, segs.length);
+    while (shared < limit && prefix[shared] === segs[shared]) {
+      shared += 1;
+    }
+    prefix = prefix.slice(0, shared);
+  }
+
+  return prefix.length > 0 ? path.join(root, ...prefix) : root;
+}
+
+function isSafeAutoTurbopackRoot(candidateDir, projectRoot) {
+  const candidate = canonicalPath(candidateDir);
+  const project = canonicalPath(projectRoot);
+  if (candidate === project || !isPathInsideOrEqualDir(candidate, project)) {
+    return false;
+  }
+  if (path.dirname(candidate) === candidate) {
+    return false;
+  }
+  try {
+    const homeDir = canonicalPath(os.homedir());
+    if (isPathInsideOrEqualDir(candidate, homeDir)) {
+      return false;
+    }
+  } catch {
+    // ignore unavailable homedir
+  }
+  try {
+    const tmpDir = canonicalPath(os.tmpdir());
+    if (isPathInsideOrEqualDir(candidate, tmpDir)) {
+      return false;
+    }
+  } catch {
+    // ignore unavailable tmpdir
+  }
+  return true;
+}
+
+function formatOutOfRootWarning(currentRoot, outsidePaths, suggestedRoot, hasOutputFileTracingRoot) {
+  const sample = outsidePaths[0];
+  const extra = outsidePaths.length > 1 ? ` (and ${outsidePaths.length - 1} more)` : "";
+  const rootField = hasOutputFileTracingRoot ? "outputFileTracingRoot / turbopack.root" : "turbopack.root";
+  const snippet = suggestedRoot
+    ? `Set \`turbopack: { root: ${JSON.stringify(suggestedRoot)} }\` in your Next.js config` +
+      (hasOutputFileTracingRoot
+        ? ` (and align \`outputFileTracingRoot\` to ${JSON.stringify(suggestedRoot)})`
+        : "")
+    : "Set `turbopack.root` in your Next.js config to a common parent directory enclosing both your Next.js app and Rust crate dependencies";
+  return (
+    `[unplugin-mires] Rust crate dependency "${sample}"${extra} lies outside ${rootField} ("${currentRoot}"). ` +
+    `Skipping Turbopack file watching for out-of-root Rust dependencies to avoid a Turbopack root error. ` +
+    `${snippet} to enable live Rust rebuilds across those paths.`
+  );
+}
+
+function isRustIdentStart(ch) {
+  const c = ch.charCodeAt(0);
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
+}
+
+function isRustIdentPart(ch) {
+  const c = ch.charCodeAt(0);
+  return (
+    (c >= 65 && c <= 90) ||
+    (c >= 97 && c <= 122) ||
+    (c >= 48 && c <= 57) ||
+    c === 95
+  );
+}
+
+function skipRustTrivia(src, pos) {
+  const len = src.length;
+  let i = pos;
+  while (i < len) {
+    const ch = src[i];
+    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n" || ch === "\uFEFF") {
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && i + 1 < len && src[i + 1] === "/") {
+      i += 2;
+      while (i < len && src[i] !== "\n" && src[i] !== "\r") {
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "/" && i + 1 < len && src[i + 1] === "*") {
+      i += 2;
+      let depth = 1;
+      while (i < len && depth > 0) {
+        if (src[i] === "/" && i + 1 < len && src[i + 1] === "*") {
+          depth += 1;
+          i += 2;
+        } else if (src[i] === "*" && i + 1 < len && src[i + 1] === "/") {
+          depth -= 1;
+          i += 2;
+        } else {
+          i += 1;
+        }
+      }
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
+function readRustRawString(src, pos) {
+  const len = src.length;
+  let i = pos;
+  if ((src[i] === "b" || src[i] === "c") && i + 1 < len && src[i + 1] === "r") {
+    i += 2;
+  } else if (src[i] === "r") {
+    i += 1;
+  } else {
+    return null;
+  }
+  let hashes = 0;
+  while (i < len && src[i] === "#") {
+    hashes += 1;
+    i += 1;
+  }
+  if (i >= len || src[i] !== '"') {
+    return null;
+  }
+  i += 1;
+  const contentStart = i;
+  while (i < len) {
+    if (src[i] === '"') {
+      let matched = 0;
+      while (matched < hashes && i + 1 + matched < len && src[i + 1 + matched] === "#") {
+        matched += 1;
+      }
+      if (matched === hashes) {
+        return { value: src.slice(contentStart, i), next: i + 1 + hashes };
+      }
+    }
+    i += 1;
+  }
+  return { value: null, next: len };
+}
+
+function readRustQuotedString(src, pos) {
+  const len = src.length;
+  let i = pos;
+  if ((src[i] === "b" || src[i] === "c") && i + 1 < len && src[i + 1] === '"') {
+    i += 1;
+  }
+  if (i >= len || src[i] !== '"') {
+    return null;
+  }
+  i += 1;
+  let out = "";
+  while (i < len) {
+    const ch = src[i];
+    if (ch === "\\") {
+      if (i + 1 < len) {
+        out += src[i + 1];
+        i += 2;
+        continue;
+      }
+      return { value: null, next: len };
+    }
+    if (ch === '"') {
+      return { value: out, next: i + 1 };
+    }
+    out += ch;
+    i += 1;
+  }
+  return { value: null, next: len };
+}
+
+function skipRustCharLiteral(src, pos) {
+  const len = src.length;
+  let i = pos;
+  if (src[i] === "b" && i + 1 < len && src[i + 1] === "'") {
+    i += 1;
+  }
+  if (i >= len || src[i] !== "'") {
+    return null;
+  }
+  if (i + 1 < len && src[i + 1] === "\\") {
+    i += 2;
+    while (i < len && src[i] !== "'" && src[i] !== "\n" && src[i] !== "\r") {
+      if (src[i] === "\\" && i + 1 < len) {
+        i += 2;
+      } else {
+        i += 1;
+      }
+    }
+    return i < len && src[i] === "'" ? i + 1 : i;
+  }
+  if (i + 2 < len && src[i + 1] !== "'" && src[i + 1] !== "\n" && src[i + 1] !== "\r" && src[i + 2] === "'") {
+    return i + 3;
+  }
+  return null;
+}
+
+function skipRustStringOrChar(src, pos) {
+  const raw = readRustRawString(src, pos);
+  if (raw) {
+    return raw.next;
+  }
+  const quoted = readRustQuotedString(src, pos);
+  if (quoted) {
+    return quoted.next;
+  }
+  const chEnd = skipRustCharLiteral(src, pos);
+  if (chEnd !== null) {
+    return chEnd;
+  }
+  return null;
+}
+
+function readBalancedGroup(src, openPos, openChar, closeChar) {
+  const len = src.length;
+  if (openPos >= len || src[openPos] !== openChar) {
+    return null;
+  }
+  let i = openPos + 1;
+  let depth = 1;
+  while (i < len && depth > 0) {
+    const nextTrivia = skipRustTrivia(src, i);
+    if (nextTrivia !== i) {
+      i = nextTrivia;
+      continue;
+    }
+    const afterLit = skipRustStringOrChar(src, i);
+    if (afterLit !== null) {
+      i = afterLit;
+      continue;
+    }
+    const ch = src[i];
+    if (ch === openChar) {
+      depth += 1;
+    } else if (ch === closeChar) {
+      depth -= 1;
+      if (depth === 0) {
+        return { body: src.slice(openPos + 1, i), next: i + 1 };
+      }
+    }
+    i += 1;
+  }
+  return null;
+}
+
+function splitTopLevelMetaItems(body) {
+  const items = [];
+  const len = body.length;
+  let i = 0;
+  let start = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let braceDepth = 0;
+
+  while (i < len) {
+    const nextTrivia = skipRustTrivia(body, i);
+    if (nextTrivia !== i) {
+      i = nextTrivia;
+      continue;
+    }
+    const afterLit = skipRustStringOrChar(body, i);
+    if (afterLit !== null) {
+      i = afterLit;
+      continue;
+    }
+    const ch = body[i];
+    if (ch === "(") parenDepth += 1;
+    else if (ch === ")") parenDepth = Math.max(0, parenDepth - 1);
+    else if (ch === "[") bracketDepth += 1;
+    else if (ch === "]") bracketDepth = Math.max(0, bracketDepth - 1);
+    else if (ch === "{") braceDepth += 1;
+    else if (ch === "}") braceDepth = Math.max(0, braceDepth - 1);
+    else if (ch === "," && parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
+      items.push(body.slice(start, i));
+      start = i + 1;
+    }
+    i += 1;
+  }
+  if (start < len) {
+    items.push(body.slice(start));
+  }
+  return items;
+}
+
+function extractChunkNamesFromAttributeBody(attrBody, outSet) {
+  let i = skipRustTrivia(attrBody, 0);
+  const len = attrBody.length;
+  if (i >= len) {
+    return;
+  }
+
+  // Parse attribute path: optional leading `::`, then `seg (:: seg)*`.
+  let lastSeg = "";
+  if (attrBody[i] === ":" && i + 1 < len && attrBody[i + 1] === ":") {
+    i = skipRustTrivia(attrBody, i + 2);
+  }
+  while (i < len && isRustIdentStart(attrBody[i])) {
+    const segStart = i;
+    i += 1;
+    while (i < len && isRustIdentPart(attrBody[i])) {
+      i += 1;
+    }
+    lastSeg = attrBody.slice(segStart, i);
+    const afterSeg = skipRustTrivia(attrBody, i);
+    if (afterSeg + 1 < len && attrBody[afterSeg] === ":" && attrBody[afterSeg + 1] === ":") {
+      i = skipRustTrivia(attrBody, afterSeg + 2);
+      continue;
+    }
+    i = afterSeg;
+    break;
+  }
+
+  if (i >= len || attrBody[i] !== "(") {
+    return;
+  }
+  const group = readBalancedGroup(attrBody, i, "(", ")");
+  if (!group) {
+    return;
+  }
+
+  if (lastSeg === "cfg_attr") {
+    const items = splitTopLevelMetaItems(group.body);
+    for (let idx = 1; idx < items.length; idx += 1) {
+      extractChunkNamesFromAttributeBody(items[idx], outSet);
+    }
+    return;
+  }
+
+  if (lastSeg !== "js_export" && lastSeg !== "component") {
+    return;
+  }
+
+  for (const item of splitTopLevelMetaItems(group.body)) {
+    let pos = skipRustTrivia(item, 0);
+    if (pos >= item.length || !isRustIdentStart(item[pos])) {
+      continue;
+    }
+    const keyStart = pos;
+    pos += 1;
+    while (pos < item.length && isRustIdentPart(item[pos])) {
+      pos += 1;
+    }
+    if (item.slice(keyStart, pos) !== "chunk") {
+      continue;
+    }
+    pos = skipRustTrivia(item, pos);
+    if (pos >= item.length || item[pos] !== "=" || item[pos + 1] === "=") {
+      continue;
+    }
+    pos = skipRustTrivia(item, pos + 1);
+    const str = readRustRawString(item, pos) ?? readRustQuotedString(item, pos);
+    if (str && typeof str.value === "string") {
+      const candidate = str.value.trim();
+      if (candidate.length > 0 && VALID_CHUNK_NAME_RE.test(candidate)) {
+        outSet.add(candidate);
+      }
+    }
+  }
+}
+
+export function extractChunkNamesFromRustSource(source) {
+  const names = new Set();
+  if (typeof source !== "string" || source.length === 0) {
+    return [];
+  }
+  const len = source.length;
+  let i = 0;
+
+  while (i < len) {
+    const nextTrivia = skipRustTrivia(source, i);
+    if (nextTrivia !== i) {
+      i = nextTrivia;
+      continue;
+    }
+    const afterLit = skipRustStringOrChar(source, i);
+    if (afterLit !== null) {
+      i = afterLit;
+      continue;
+    }
+    if (source[i] === "#") {
+      const afterHash = skipRustTrivia(source, i + 1);
+      if (afterHash < len && source[afterHash] === "[") {
+        const attrGroup = readBalancedGroup(source, afterHash, "[", "]");
+        if (attrGroup) {
+          extractChunkNamesFromAttributeBody(attrGroup.body, names);
+          i = attrGroup.next;
+          continue;
+        }
+      }
+    }
+    i += 1;
+  }
+
+  return Array.from(names).sort((a, b) => a.localeCompare(b));
+}
+
+function collectRustSourceFiles(dirPath, outFiles, depth = 0) {
+  if (depth > 16) {
+    return;
+  }
+  let entries;
+  try {
+    entries = fs.readdirSync(dirPath, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  entries.sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of entries) {
+    if (entry.name.startsWith(".")) {
+      continue;
+    }
+    const full = path.join(dirPath, entry.name);
+    if (entry.isDirectory()) {
+      if (!IGNORED_SCAN_DIRS.has(entry.name)) {
+        collectRustSourceFiles(full, outFiles, depth + 1);
+      }
+    } else if (entry.isFile() && entry.name.endsWith(".rs")) {
+      outFiles.push(full);
+    }
+  }
+}
+
+function discoverChunkNamesFromCrate(crateDir, manifestPath) {
+  const srcDirs = new Set([path.join(crateDir, "src")]);
+  if (typeof manifestPath === "string" && manifestPath.trim().length > 0) {
+    const manifestAbs = resolveFrom(crateDir, manifestPath.trim());
+    srcDirs.add(path.join(path.dirname(manifestAbs), "src"));
+  }
+
+  const rsFiles = [];
+  for (const srcDir of srcDirs) {
+    collectRustSourceFiles(srcDir, rsFiles);
+  }
+  rsFiles.sort((a, b) => a.localeCompare(b));
+
+  const discovered = new Set();
+  for (const rsFile of rsFiles) {
+    try {
+      const source = fs.readFileSync(rsFile, "utf8");
+      for (const name of extractChunkNamesFromRustSource(source)) {
+        discovered.add(name);
+      }
+    } catch {
+      // ignore unreadable source file
+    }
+  }
+  return Array.from(discovered).sort((a, b) => a.localeCompare(b));
 }
 
 function writeSentinelIfChanged(filePath, content) {
@@ -94,12 +590,7 @@ function collectDeclaredChunkNames(chunksOption) {
   return names;
 }
 
-/**
- * Returns Next.js 15/16 `turbopack` config (`resolveAlias` + `rules`) backed by
- * `turbopack-loader.cjs`, giving live `.rs` / `Cargo.toml` dependency watching in Turbopack
- * for both `virtual:mires` and every `virtual:mires/<chunk>` without double-building on startup.
- */
-export function getMiresTurbopackConfig(miresOptions = {}) {
+function buildMiresTurbopackConfig(miresOptions = {}, rootContext = {}) {
   const normalized = normalizeNextMiresOptions(miresOptions);
   const projectRoot = path.resolve(normalized.projectRoot ?? process.cwd());
   const virtualId = normalizeVirtualId(normalized.virtualId, "next-plugin-mires");
@@ -184,16 +675,26 @@ export function getMiresTurbopackConfig(miresOptions = {}) {
         chunkNames.add(name);
       }
     }
-  } else if (Array.isArray(prevCachedEntry?.report?.chunks)) {
-    for (const chunk of prevCachedEntry.report.chunks) {
-      if (
-        chunk &&
-        typeof chunk === "object" &&
-        chunk.kind !== "shared" &&
-        typeof chunk.name === "string" &&
-        chunk.name.trim().length > 0
-      ) {
-        chunkNames.add(chunk.name.trim());
+  } else {
+    if (Array.isArray(prevCachedEntry?.report?.chunks)) {
+      for (const chunk of prevCachedEntry.report.chunks) {
+        if (
+          chunk &&
+          typeof chunk === "object" &&
+          chunk.kind !== "shared" &&
+          typeof chunk.name === "string" &&
+          chunk.name.trim().length > 0
+        ) {
+          chunkNames.add(chunk.name.trim());
+        }
+      }
+    }
+    if (normalized.discoverChunks !== "off") {
+      for (const discovered of discoverChunkNamesFromCrate(
+        resolvedCrateDir,
+        normalized.manifestPath
+      )) {
+        chunkNames.add(discovered);
       }
     }
   }
@@ -211,6 +712,12 @@ export function getMiresTurbopackConfig(miresOptions = {}) {
     aliases[`${virtualId}/${chunkName}`] = toPosixRelativeImport(projectRoot, chunkSentinel);
   }
 
+  const prevDepFiles = Array.isArray(prevCachedEntry?.report?.dep_files)
+    ? prevCachedEntry.report.dep_files
+    : Array.isArray(prevCachedEntry?.lastDepFiles)
+      ? prevCachedEntry.lastDepFiles
+      : [];
+
   try {
     if (report) {
       fs.writeFileSync(
@@ -224,11 +731,6 @@ export function getMiresTurbopackConfig(miresOptions = {}) {
         "utf8"
       );
     } else {
-      const prevDepFiles = Array.isArray(prevCachedEntry?.report?.dep_files)
-        ? prevCachedEntry.report.dep_files
-        : Array.isArray(prevCachedEntry?.lastDepFiles)
-          ? prevCachedEntry.lastDepFiles
-          : [];
       fs.writeFileSync(
         cacheFile,
         JSON.stringify({
@@ -243,6 +745,52 @@ export function getMiresTurbopackConfig(miresOptions = {}) {
     }
   } catch {
     // Non-fatal: loader falls back to invoking cargo-mires directly if cache write fails.
+  }
+
+  // Detect out-of-root crates and Cargo path dependencies (e.g. monorepo `../shared`) so
+  // Turbopack either receives a safe common-ancestor `root` automatically or skips out-of-root
+  // `addDependency` calls with a clear one-time warning instead of failing routes with HTTP 500.
+  const knownInputPaths = [resolvedCrateDir];
+  if (typeof normalized.manifestPath === "string" && normalized.manifestPath.trim().length > 0) {
+    const manifestAbs = resolveFrom(resolvedCrateDir, normalized.manifestPath.trim());
+    knownInputPaths.push(manifestAbs, path.dirname(manifestAbs));
+  }
+  const activeDepFiles = Array.isArray(report?.dep_files) ? report.dep_files : prevDepFiles;
+  for (const dep of activeDepFiles) {
+    if (typeof dep === "string" && dep.length > 0) {
+      knownInputPaths.push(path.resolve(dep));
+    }
+  }
+
+  const configuredRoot =
+    typeof rootContext.existingRoot === "string" && rootContext.existingRoot.trim().length > 0
+      ? path.resolve(projectRoot, rootContext.existingRoot.trim())
+      : null;
+  const baselineRoot = configuredRoot ?? projectRoot;
+  const outsidePaths = knownInputPaths.filter((p) => !isPathInsideOrEqualDir(baselineRoot, p));
+
+  let autoRoot;
+  let effectiveTurbopackRoot = baselineRoot;
+  if (outsidePaths.length > 0) {
+    const suggestedRoot = commonAncestorDir([baselineRoot, ...outsidePaths]);
+    if (!configuredRoot && suggestedRoot && isSafeAutoTurbopackRoot(suggestedRoot, projectRoot)) {
+      autoRoot = suggestedRoot;
+      effectiveTurbopackRoot = autoRoot;
+    } else {
+      const warnKey = `${configKey}\0${canonicalPath(baselineRoot)}\0${suggestedRoot ?? ""}`;
+      if (!warnedOutOfRootConfigs.has(warnKey)) {
+        warnedOutOfRootConfigs.add(warnKey);
+        console.warn(
+          formatOutOfRootWarning(
+            baselineRoot,
+            outsidePaths,
+            suggestedRoot,
+            rootContext.hasOutputFileTracingRoot === true
+          )
+        );
+      }
+      effectiveTurbopackRoot = baselineRoot;
+    }
   }
 
   const loaderOptions = compactDefined({
@@ -281,6 +829,7 @@ export function getMiresTurbopackConfig(miresOptions = {}) {
     env: normalized.env,
     cacheFile,
     configKey,
+    turbopackRoot: effectiveTurbopackRoot,
   });
 
   let turbopackLoader = TURBOPACK_LOADER_PATH;
@@ -294,6 +843,7 @@ export function getMiresTurbopackConfig(miresOptions = {}) {
   }
 
   return {
+    ...(autoRoot ? { root: autoRoot } : {}),
     resolveAlias: aliases,
     rules: {
       [`*${entrySuffix}`]: {
@@ -306,6 +856,16 @@ export function getMiresTurbopackConfig(miresOptions = {}) {
       },
     },
   };
+}
+
+/**
+ * Returns Next.js 15/16 `turbopack` config (`resolveAlias` + `rules`, plus `root` when a
+ * monorepo crate or local Cargo path dependency lies outside `projectRoot`) backed by
+ * `turbopack-loader.cjs`, giving live `.rs` / `Cargo.toml` dependency watching in Turbopack
+ * for both `virtual:mires` and every `virtual:mires/<chunk>` without double-building on startup.
+ */
+export function getMiresTurbopackConfig(miresOptions = {}) {
+  return buildMiresTurbopackConfig(miresOptions);
 }
 
 /**
@@ -325,11 +885,23 @@ export function withMires(nextConfig = {}, miresOptions = {}) {
     const id = normalizeVirtualId(effectiveOptions.virtualId, "next-plugin-mires");
     // Older scaffolds already installed their own aliases via getMiresTurbopackConfig.
     if (!Object.hasOwn(turbo.resolveAlias ?? {}, id)) {
-      const generated = getMiresTurbopackConfig(effectiveOptions);
+      const hasOutputFileTracingRoot =
+        typeof nextConfig.outputFileTracingRoot === "string" &&
+        nextConfig.outputFileTracingRoot.trim().length > 0;
+      const existingRoot = hasOutputFileTracingRoot
+        ? nextConfig.outputFileTracingRoot
+        : typeof turbo.root === "string" && turbo.root.trim().length > 0
+          ? turbo.root
+          : null;
+      const generated = buildMiresTurbopackConfig(effectiveOptions, {
+        existingRoot,
+        hasOutputFileTracingRoot,
+      });
       nextConfig = {
         ...nextConfig,
         turbopack: {
           ...turbo,
+          ...(generated.root && !existingRoot ? { root: generated.root } : {}),
           resolveAlias: { ...generated.resolveAlias, ...turbo.resolveAlias },
           rules: { ...generated.rules, ...turbo.rules },
         },

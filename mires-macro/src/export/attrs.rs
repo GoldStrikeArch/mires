@@ -10,7 +10,7 @@ use syn::{
 
 use crate::attr_common::{
     parse_rename_rule, parse_required_str, reject_flag_value, set_once, try_parse_crate_attr,
-    JsFieldOpts, JsVariantOpts,
+    validate_js_variant_rename, JsFieldOpts, JsVariantOpts,
 };
 use crate::is_js_ident;
 
@@ -767,7 +767,10 @@ pub(super) fn parse_field_export_attr(attr: &Attribute) -> syn::Result<JsFieldOp
 }
 
 /// Parses a variant-level `#[js_export(..)]` attribute into [`JsVariantOpts`].
-pub(super) fn parse_variant_export_attr(attr: &Attribute) -> syn::Result<JsVariantOpts> {
+pub(super) fn parse_variant_export_attr(
+    attr: &Attribute,
+    fields: &syn::Fields,
+) -> syn::Result<JsVariantOpts> {
     attr.parse_args_with(|input: ParseStream<'_>| {
         let mut out = JsVariantOpts::default();
         parse_export_entries(input, |input| {
@@ -781,13 +784,16 @@ pub(super) fn parse_variant_export_attr(attr: &Attribute) -> syn::Result<JsVaria
             }
             let key: Ident = input.parse()?;
             match key.to_string().as_str() {
-                "rename" => parse_rename_attr(
-                    &mut out.rename,
-                    key.span(),
-                    input,
-                    "duplicate `rename` in variant `#[js_export(..)]`",
-                    validate_js_variant_name,
-                ),
+                "rename" => {
+                    parse_rename_attr(
+                        &mut out.rename,
+                        key.span(),
+                        input,
+                        "duplicate `rename` in variant `#[js_export(..)]`",
+                        |_, _| Ok(()),
+                    )?;
+                    validate_js_variant_rename(fields, out.rename.as_ref())
+                }
                 "rename_all" => parse_rename_all_attr(
                     &mut out.rename_all,
                     key.span(),
@@ -819,17 +825,6 @@ pub(super) fn parse_variant_export_attr(attr: &Attribute) -> syn::Result<JsVaria
         })?;
         Ok(out)
     })
-}
-
-/// Validates an enum variant JS tag string (allows arbitrary non-empty strings like `"ping-pong"`).
-pub(super) fn validate_js_variant_name(name: &str, span: Span) -> syn::Result<()> {
-    if name.is_empty() {
-        return Err(syn::Error::new(
-            span,
-            "`rename` on an enum variant must not be empty",
-        ));
-    }
-    Ok(())
 }
 
 /// Whether `name` is a valid JavaScript object property key for a struct/enum field, permitting

@@ -8,13 +8,15 @@ use mires_marker_abi::export::{
 };
 use proc_macro2::{Span, TokenStream};
 use quote::quote;
-use syn::{spanned::Spanned, Attribute, Fields, Generics, Ident, ItemEnum, ItemStruct, Type};
+use syn::{
+    spanned::Spanned, Attribute, Fields, Generics, Ident, ItemEnum, ItemStruct, Type, Variant,
+};
 
 use crate::attr_common::{
     cfg_conjuncts, cfg_sets_contradict, const_join_cfg_str_expr, emit_schema_const_expr,
     extract_cfg_attrs, for_each_derive_ident, parse_one_js_field_attr, parse_one_js_variant_attr,
-    strip_raw_ident, take_js_container_opts, AttrParseOutcome, CfgAtom, JsFieldOpts, JsVariantOpts,
-    UnknownJsEntry,
+    strip_raw_ident, take_js_container_opts, validate_js_variant_rename, AttrParseOutcome, CfgAtom,
+    JsFieldOpts, JsVariantOpts, UnknownJsEntry,
 };
 
 use super::attrs::{
@@ -37,13 +39,13 @@ pub(super) fn has_js_codec_derive(attrs: &[Attribute]) -> bool {
 
 /// Extracts variant-level `rename` / `rename_all` from `#[js_export(..)]` and `#[js(..)]`.
 pub(super) fn take_variant_export_attr(
-    attrs: &mut Vec<Attribute>,
+    variant: &mut Variant,
     keep_js_attrs: bool,
 ) -> syn::Result<JsVariantOpts> {
     let mut out = JsVariantOpts::default();
     let mut seen_export_attr = false;
-    let mut kept = Vec::with_capacity(attrs.len());
-    for attr in attrs.drain(..) {
+    let mut kept = Vec::with_capacity(variant.attrs.len());
+    for attr in variant.attrs.drain(..) {
         let is_js_export = attr
             .path()
             .segments
@@ -57,7 +59,7 @@ pub(super) fn take_variant_export_attr(
                 ));
             }
             seen_export_attr = true;
-            let parsed = parse_variant_export_attr(&attr)?;
+            let parsed = parse_variant_export_attr(&attr, &variant.fields)?;
             if parsed.is_empty() {
                 return Err(syn::Error::new(
                     attr.span(),
@@ -70,6 +72,7 @@ pub(super) fn take_variant_export_attr(
         if attr.path().is_ident("js") && matches!(attr.meta, syn::Meta::List(_)) {
             let mut here = JsVariantOpts::default();
             let outcome = parse_one_js_variant_attr(&attr, &mut here, UnknownJsEntry::Preserve)?;
+            validate_js_variant_rename(&variant.fields, here.rename.as_ref())?;
             let strip = !keep_js_attrs && outcome == AttrParseOutcome::RecognizedOnly;
             merge_variant_attr(&mut out, here)?;
             if !strip {
@@ -79,7 +82,7 @@ pub(super) fn take_variant_export_attr(
         }
         kept.push(attr);
     }
-    *attrs = kept;
+    variant.attrs = kept;
     Ok(out)
 }
 
@@ -529,7 +532,7 @@ pub(super) fn expand_export_enum(
     let mut seen_variant_names: BTreeMap<String, Vec<BTreeSet<CfgAtom>>> = BTreeMap::new();
 
     for variant in &mut item_enum.variants {
-        let vopts = take_variant_export_attr(&mut variant.attrs, keep_js_attrs)?;
+        let vopts = take_variant_export_attr(variant, keep_js_attrs)?;
         let variant_cfgs = extract_cfg_attrs(&variant.attrs);
         let variant_clean = strip_raw_ident(&variant.ident);
         let (js_variant, variant_span) = match vopts.rename {

@@ -872,6 +872,12 @@ impl<'a> EmitContext<'a> {
                     optional,
                     readonly,
                 } => {
+                    if name.is_empty() {
+                        self.sink.warnings.push(format!(
+                            "skipped property with empty JS key on interface `{struct_name}`"
+                        ));
+                        continue;
+                    }
                     if !seen_js_keys.insert(name.clone()) {
                         continue;
                     }
@@ -908,6 +914,12 @@ impl<'a> EmitContext<'a> {
                 } => {
                     // Optional interface methods (e.g. `onHover?(ev: Event): void`) are callback
                     // fields on JS options objects so builders can configure them ergonomically.
+                    if name.is_empty() {
+                        self.sink.warnings.push(format!(
+                            "skipped optional method with empty JS key on interface `{struct_name}`"
+                        ));
+                        continue;
+                    }
                     if !seen_js_keys.insert(name.clone()) {
                         continue;
                     }

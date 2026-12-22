@@ -1128,7 +1128,9 @@ fn rest_props_internal_and_exported_components_expand_cleanly() {
         "{all_opt}"
     );
 
-    // Exported rest-only component (zero declared props) uses RawExportPropsOnlyExt and omits empty *Props struct.
+    // Exported rest-only component (zero declared props) omits public Rust `pub struct NativeBtnProps`
+    // while emitting a private `#[cfg(mires)]` carrier inside `const _: () = { ... }` so `.d.mts`
+    // exports `export type NativeBtnProps = ...` via `RawExportPropsWithExt`.
     let rest_only = expand_ok(
         "export",
         r#"pub fn NativeBtn(#[props(html = "button")] rest: RestProps) -> Element {
@@ -1136,11 +1138,15 @@ fn rest_props_internal_and_exported_components_expand_cleanly() {
         }"#,
     );
     assert!(
-        !rest_only.contains("struct NativeBtnProps"),
-        "rest-only exported component must not emit an empty NativeBtnProps struct:\n{rest_only}"
+        !rest_only.contains("pub struct NativeBtnProps"),
+        "rest-only exported component must not emit a public Rust NativeBtnProps struct:\n{rest_only}"
     );
     assert!(
-        rest_only.contains("props : :: core :: option :: Option < :: mires_react :: __private :: RawExportPropsOnlyExt < :: mires_react :: __private :: RestButtonAttrs , > >"),
+        rest_only.contains("struct NativeBtnProps { }"),
+        "rest-only exported component must emit private TS alias carrier struct NativeBtnProps:\n{rest_only}"
+    );
+    assert!(
+        rest_only.contains("props : :: core :: option :: Option < :: mires_react :: __private :: RawExportPropsWithExt < NativeBtnProps , :: mires_react :: __private :: RestButtonAttrs , > >"),
         "{rest_only}"
     );
     assert!(
@@ -1152,6 +1158,44 @@ fn rest_props_internal_and_exported_components_expand_cleanly() {
             "props : :: core :: option :: Option < :: mires_react :: __private :: RestProps >"
         ),
         "{rest_only}"
+    );
+
+    // Rest-only component with custom export name (`export = "CustomSvgIcon"`) and `#[props(svg)]`
+    // names its private TS alias carrier `CustomSvgIconProps`.
+    let rest_only_renamed_svg = expand_ok(
+        r#"export = "CustomSvgIcon""#,
+        r#"pub fn RawSvg(#[props(svg)] rest: RestProps) -> Element {
+            rsx! { <svg {...rest} /> }
+        }"#,
+    );
+    assert!(
+        !rest_only_renamed_svg.contains("pub struct CustomSvgIconProps"),
+        "{rest_only_renamed_svg}"
+    );
+    assert!(
+        rest_only_renamed_svg.contains("struct CustomSvgIconProps { }"),
+        "{rest_only_renamed_svg}"
+    );
+    assert!(
+        rest_only_renamed_svg.contains(
+            "RawExportPropsWithExt < CustomSvgIconProps , :: mires_react :: __private :: RestSvgAttrs , >"
+        ),
+        "{rest_only_renamed_svg}"
+    );
+
+    // Rest-only component with untyped `#[prop(rest)]` emits `RestAnyAttrs` carrier.
+    let rest_only_any = expand_ok(
+        "export",
+        r#"pub fn AnyBox(#[prop(rest)] rest: RestProps) -> Element {
+            rsx! { <div {...rest} /> }
+        }"#,
+    );
+    assert!(
+        rest_only_any.contains("struct AnyBoxProps { }")
+            && rest_only_any.contains(
+                "RawExportPropsWithExt < AnyBoxProps , :: mires_react :: __private :: RestAnyAttrs , >"
+            ),
+        "{rest_only_any}"
     );
 
     // Rest parameter placed before declared params + `no_memo` + `#[prop(rest, svg)]`.

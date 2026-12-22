@@ -126,6 +126,11 @@ fn scaffolds_all_templates_with_new_and_mires_path() {
                 !lib_rs.contains("renderGreetingHtml") && !lib_rs.contains("render_to_string"),
                 "default client-only vite-react starter must omit SSR export to keep react-dom/server out of browser bundles"
             );
+            let cargo_toml = fs::read_to_string(dest.join("Cargo.toml")).unwrap();
+            assert!(
+                !cargo_toml.contains(r#"features = ["ssr"]"#),
+                "default client-only vite-react starter must not enable mires-react/ssr:\n{cargo_toml}"
+            );
             let vite_env = fs::read_to_string(dest.join("src").join("vite-env.d.ts")).unwrap();
             assert!(
                 !vite_env.contains("declare module \"virtual:mires\""),
@@ -172,6 +177,10 @@ fn scaffolds_all_templates_with_new_and_mires_path() {
             assert!(next_cfg.contains("await import(\"unplugin-mires/next\")"));
             assert!(next_cfg.contains("export default async function (phase)"));
             assert!(next_cfg.contains(r#"crateDir: ".","#));
+            assert!(
+                next_cfg.contains(r#"chunks: { logic: "formatStatus" }"#),
+                "Next.js starter must declare logic chunk for Turbopack clean-start recovery:\n{next_cfg}"
+            );
             let next_pkg: serde_json::Value =
                 serde_json::from_str(&fs::read_to_string(dest.join("package.json")).unwrap())
                     .expect("Next.js package.json must be valid JSON");
@@ -215,7 +224,7 @@ fn scaffolds_all_templates_with_new_and_mires_path() {
         let _ = fs::remove_dir_all(dest.parent().unwrap());
     }
 
-    // Opt-in `--ssr` adds the `renderGreetingHtml` SSR chunk export to `vite-react`.
+    // Opt-in `--ssr` adds the `renderGreetingHtml` SSR chunk export and enables `mires-react/ssr`.
     let ssr_dest = temp_dir("vite-ssr").join("sample-vite-ssr");
     scaffold_project(&ScaffoldCliOptions {
         mode: ScaffoldMode::New,
@@ -230,7 +239,30 @@ fn scaffolds_all_templates_with_new_and_mires_path() {
     let ssr_lib = fs::read_to_string(ssr_dest.join("src").join("lib.rs")).unwrap();
     assert!(ssr_lib.contains("renderGreetingHtml"));
     assert!(ssr_lib.contains("chunk = \"ssr\""));
+    let ssr_cargo = fs::read_to_string(ssr_dest.join("Cargo.toml")).unwrap();
+    assert!(
+        ssr_cargo.contains(r#", features = ["ssr"] }"#),
+        "vite-react --ssr with --mires-path must enable mires-react/ssr:\n{ssr_cargo}"
+    );
     let _ = fs::remove_dir_all(ssr_dest.parent().unwrap());
+
+    let ssr_registry_dest = temp_dir("vite-ssr-reg").join("sample-vite-ssr-reg");
+    scaffold_project(&ScaffoldCliOptions {
+        mode: ScaffoldMode::New,
+        path: ssr_registry_dest.clone(),
+        name: None,
+        template: ScaffoldTemplate::ViteReact,
+        mires_path: None,
+        ssr: true,
+        force: false,
+    })
+    .unwrap();
+    let ssr_registry_cargo = fs::read_to_string(ssr_registry_dest.join("Cargo.toml")).unwrap();
+    assert!(
+        ssr_registry_cargo.contains(r#"mires-react = { version = "0.2", features = ["ssr"] }"#),
+        "vite-react --ssr without --mires-path must enable mires-react/ssr:\n{ssr_registry_cargo}"
+    );
+    let _ = fs::remove_dir_all(ssr_registry_dest.parent().unwrap());
 
     let _ = fs::remove_dir_all(&fake_root);
 }

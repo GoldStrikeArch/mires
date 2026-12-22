@@ -1905,6 +1905,12 @@ impl<'a> EmitContext<'a> {
                 | TsInterfaceMember::ConstructSignature { .. } => continue,
             };
 
+            if name.is_empty() {
+                self.sink.warnings.push(format!(
+                    "skipped React prop with empty JS key on `{js_path}`"
+                ));
+                continue;
+            }
             // `key` is reserved by React & handled automatically by `rsx!`.
             if name == "key" || !seen_js_keys.insert(name.to_owned()) {
                 continue;

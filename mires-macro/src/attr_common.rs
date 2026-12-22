@@ -1349,6 +1349,27 @@ pub(crate) fn take_js_container_opts(
     Ok(out)
 }
 
+/// Validates an enum variant's explicit `rename = ".."` value against its field shape.
+///
+/// Unit variants serialize as bare string literals (or tag field values), where `""` is a valid
+/// JavaScript/TypeScript string literal (e.g. `"" | "mouse" | "touch"`). Non-unit variants use
+/// the variant name as a wrapper object property key in externally-tagged representations and
+/// therefore require a non-empty name.
+pub(crate) fn validate_js_variant_rename(
+    fields: &syn::Fields,
+    rename: Option<&(Span, String)>,
+) -> syn::Result<()> {
+    if let Some((span, value)) = rename {
+        if value.is_empty() && !matches!(fields, syn::Fields::Unit) {
+            return Err(syn::Error::new(
+                *span,
+                "`rename` on a non-unit enum variant must not be empty",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Parses one variant-level `#[js(..)]` attribute into `out`.
 pub(crate) fn parse_one_js_variant_attr(
     attr: &Attribute,
@@ -1367,14 +1388,7 @@ pub(crate) fn parse_one_js_variant_attr(
                             "duplicate `rename` in `#[js(..)]`",
                         ));
                     }
-                    let value = val.value();
-                    if value.is_empty() {
-                        return Err(syn::Error::new(
-                            val.span(),
-                            "`rename` on an enum variant must not be empty",
-                        ));
-                    }
-                    out.rename = Some((val.span(), value));
+                    out.rename = Some((val.span(), val.value()));
                     outcome.note_recognized();
                 }
                 "rename_all" => {
@@ -1415,8 +1429,10 @@ pub(crate) fn parse_one_js_variant_attr(
 }
 
 /// Strictly parses variant-level `#[js(..)]` attributes for `#[derive(ToJs, FromJs)]`.
-pub(crate) fn parse_js_variant_opts(attrs: &[Attribute]) -> syn::Result<JsVariantOpts> {
-    parse_all_js_attrs(attrs, parse_one_js_variant_attr)
+pub(crate) fn parse_js_variant_opts(variant: &syn::Variant) -> syn::Result<JsVariantOpts> {
+    let opts = parse_all_js_attrs(&variant.attrs, parse_one_js_variant_attr)?;
+    validate_js_variant_rename(&variant.fields, opts.rename.as_ref())?;
+    Ok(opts)
 }
 
 /// Parses one field-level `#[js(..)]` attribute into `out`.
@@ -1431,10 +1447,17 @@ pub(crate) fn parse_one_js_field_attr(
         match entry {
             JsSchemaEntry::KeyVal(key, val) => match key.to_string().as_str() {
                 "rename" => {
+                    let value = val.value();
+                    if value.is_empty() {
+                        return Err(syn::Error::new(
+                            val.span(),
+                            "`rename` on a field must not be empty",
+                        ));
+                    }
                     set_once(
                         &mut out.rename,
                         val.span(),
-                        (val.span(), val.value()),
+                        (val.span(), value),
                         "rename",
                         "js",
                     )?;

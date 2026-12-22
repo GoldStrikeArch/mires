@@ -54,12 +54,25 @@ impl ActionStatus {
     }
 }
 
+/// How the target crate relates to a Cargo workspace and the caller's current directory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WorkspaceMembership {
+    /// Standalone crate (or workspace root itself / excluded from any enclosing workspace).
+    Standalone,
+    /// Member of an enclosing workspace, and the invocation directory is inside that same
+    /// workspace (so `cargo ... -p <pkg>` resolves directly).
+    SameWorkspace,
+    /// Member of an enclosing workspace, but invoked from outside it (no Cargo project, a
+    /// different workspace, or an excluded/nested sub-workspace), so `--manifest-path` is needed.
+    ExternalWorkspace,
+}
+
 /// Complete report returned by [`add_to_project`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AddReport {
     pub root: PathBuf,
     pub package_name: Option<String>,
-    pub in_workspace: bool,
+    pub workspace_membership: WorkspaceMembership,
     pub actions: Vec<AddAction>,
     pub has_existing_exports: bool,
 }
@@ -143,10 +156,13 @@ pub(super) fn next_steps_lines(report: &AddReport, opts: &AddCliOptions) -> Vec<
 }
 
 fn cargo_target_flag(report: &AddReport) -> String {
-    if report.in_workspace {
-        if let Some(pkg) = &report.package_name {
-            return format!(" -p {pkg}");
+    match report.workspace_membership {
+        WorkspaceMembership::SameWorkspace => {
+            if let Some(pkg) = &report.package_name {
+                return format!(" -p {pkg}");
+            }
         }
+        WorkspaceMembership::Standalone | WorkspaceMembership::ExternalWorkspace => {}
     }
     if is_current_dir_path(&report.root) {
         return String::new();
@@ -156,7 +172,7 @@ fn cargo_target_flag(report: &AddReport) -> String {
 }
 
 fn is_current_dir_path(path: &Path) -> bool {
-    path.as_os_str().is_empty() || path == Path::new(".") || path == Path::new("./")
+    path.components().all(|c| matches!(c, Component::CurDir))
 }
 
 fn format_shell_path(path: &Path) -> String {
@@ -182,23 +198,29 @@ pub(super) struct PlannedWrite {
 /// (such as a computed `vite.config.*` plugins list or CommonJS config) leaves every manifest
 /// untouched.
 pub fn add_to_project(opts: &AddCliOptions) -> Result<AddReport> {
-    let root = if opts.path.as_os_str().is_empty() {
+    let cwd = env::current_dir().map_err(|err| io_err("failed to read current directory", err))?;
+    add_to_project_with_cwd(opts, &cwd)
+}
+
+pub(super) fn add_to_project_with_cwd(opts: &AddCliOptions, cwd: &Path) -> Result<AddReport> {
+    let display_root = if opts.path.as_os_str().is_empty() {
         PathBuf::from(".")
     } else {
         opts.path.clone()
     };
-    if !root.is_dir() {
+    let fs_root = resolve_lexical_abs_with_cwd(&display_root, cwd);
+    if !fs_root.is_dir() {
         return Err(MiresError::Cli(format!(
             "directory `{}` does not exist (use `cargo mires new` to create a new project)",
-            root.display()
+            display_root.display()
         )));
     }
 
-    let cargo_toml_path = root.join("Cargo.toml");
+    let cargo_toml_path = fs_root.join("Cargo.toml");
     if !cargo_toml_path.is_file() {
         return Err(MiresError::Config(format!(
             "no `Cargo.toml` found in `{}` (run `cargo init --lib` or `cargo mires new` first)",
-            root.display()
+            display_root.display()
         )));
     }
 
@@ -217,12 +239,12 @@ pub fn add_to_project(opts: &AddCliOptions) -> Result<AddReport> {
         let members = crate::metadata::workspace_member_dirs(&cargo_toml_path);
         let paths = members
             .iter()
-            .map(|m| format!("`{}`", root.join(m).display()))
+            .map(|m| format!("`{}`", display_root.join(m).display()))
             .collect::<Vec<_>>();
         let hint = match members.first() {
             Some(first) => format!(
                 "For example, run `cargo mires add \"{}\"`. Members: {}",
-                root.join(first).display(),
+                display_root.join(first).display(),
                 paths.join(", ")
             ),
             None => "Pass the path to a member crate, for example `cargo mires add crates/client`."
@@ -234,9 +256,9 @@ pub fn add_to_project(opts: &AddCliOptions) -> Result<AddReport> {
     }
 
     let package_name = parse_package_name(&old_cargo);
-    let in_workspace = find_enclosing_workspace_root(&root, &old_cargo)?.is_some();
+    let workspace_membership = inspect_workspace_membership(&fs_root, &old_cargo, cwd);
 
-    let has_src_lib = root.join("src").join("lib.rs").is_file();
+    let has_src_lib = fs_root.join("src").join("lib.rs").is_file();
     let (new_cargo, cargo_notes) = patch_cargo_toml(
         &old_cargo,
         &deps,
@@ -267,11 +289,7 @@ pub fn add_to_project(opts: &AddCliOptions) -> Result<AddReport> {
     // 2. Plan JS bundler integration (walking up parent directories when the Rust crate lives in a
     // subfolder of an existing JS app).
     let wants_js_bundler = opts.vite || opts.nextjs || opts.esbuild;
-    let js_location = if wants_js_bundler {
-        Some(locate_js_project_root(&root, opts)?)
-    } else {
-        None
-    };
+    let js_location = wants_js_bundler.then(|| locate_js_project_root(&fs_root, opts));
 
     if let Some(js_loc) = &js_location {
         let vite_react =
@@ -320,7 +338,7 @@ pub fn add_to_project(opts: &AddCliOptions) -> Result<AddReport> {
         )?;
         if js_loc.crate_dir_posix != "." {
             plan_gitignore_update(
-                &root,
+                &fs_root,
                 GitignoreRequirements {
                     mires_env_dts: false,
                     target_dir: true,
@@ -331,7 +349,7 @@ pub fn add_to_project(opts: &AddCliOptions) -> Result<AddReport> {
         }
     } else {
         plan_gitignore_update(
-            &root,
+            &fs_root,
             GitignoreRequirements {
                 mires_env_dts: true,
                 target_dir: false,
@@ -359,24 +377,47 @@ pub fn add_to_project(opts: &AddCliOptions) -> Result<AddReport> {
         }
     }
 
-    let has_existing_exports = crate_has_mires_exports(&root);
+    if display_root != fs_root {
+        for action in &mut actions {
+            if let Ok(rel) = action.path.strip_prefix(&fs_root) {
+                action.path = display_root.join(rel);
+            }
+        }
+    }
+
+    let has_existing_exports = crate_has_mires_exports(&fs_root);
     Ok(AddReport {
-        root,
+        root: display_root,
         package_name,
-        in_workspace,
+        workspace_membership,
         actions,
         has_existing_exports,
     })
 }
 
-fn find_enclosing_workspace_root(
-    crate_root: &Path,
+fn inspect_workspace_membership(
+    abs_crate: &Path,
     crate_cargo_toml: &str,
-) -> Result<Option<PathBuf>> {
-    if has_toml_table(crate_cargo_toml, &["workspace"]) {
-        return Ok(None);
+    cwd: &Path,
+) -> WorkspaceMembership {
+    let Some((ws_root, ws_toml)) = find_enclosing_workspace_root(abs_crate, crate_cargo_toml)
+    else {
+        return WorkspaceMembership::Standalone;
+    };
+    if is_cwd_in_workspace(cwd, &ws_root, &ws_toml) {
+        WorkspaceMembership::SameWorkspace
+    } else {
+        WorkspaceMembership::ExternalWorkspace
     }
-    let abs_crate = resolve_lexical_abs(crate_root)?;
+}
+
+fn find_enclosing_workspace_root(
+    abs_crate: &Path,
+    crate_cargo_toml: &str,
+) -> Option<(PathBuf, String)> {
+    if has_toml_table(crate_cargo_toml, &["workspace"]) {
+        return None;
+    }
     for ancestor in abs_crate.ancestors().skip(1) {
         let candidate = ancestor.join("Cargo.toml");
         if candidate.is_file() {
@@ -388,9 +429,9 @@ fn find_enclosing_workspace_root(
                         .map(path_to_posix_rel)
                         .unwrap_or_default();
                     if workspace_excludes_rel_path(&text, &rel_posix) {
-                        return Ok(None);
+                        return None;
                     }
-                    return Ok(Some(ancestor.to_path_buf()));
+                    return Some((ancestor.to_path_buf(), text));
                 }
             }
         }
@@ -398,16 +439,48 @@ fn find_enclosing_workspace_root(
             break;
         }
     }
-    Ok(None)
+    None
 }
 
-fn resolve_lexical_abs(path: &Path) -> Result<PathBuf> {
+fn is_cwd_in_workspace(cwd: &Path, ws_root: &Path, ws_cargo_toml: &str) -> bool {
+    let canon_ws = canonicalize_or_lexical(ws_root);
+    let canon_cwd = canonicalize_or_lexical(cwd);
+    if !canon_cwd.starts_with(&canon_ws) {
+        return false;
+    }
+    for ancestor in canon_cwd.ancestors() {
+        if ancestor == canon_ws {
+            break;
+        }
+        let candidate = ancestor.join("Cargo.toml");
+        if candidate.is_file() {
+            if let Ok(text) = fs::read_to_string(&candidate) {
+                if has_toml_table(&text, &["workspace"]) {
+                    return false;
+                }
+            }
+            let rel_posix = ancestor
+                .strip_prefix(&canon_ws)
+                .ok()
+                .map(path_to_posix_rel)
+                .unwrap_or_default();
+            if workspace_excludes_rel_path(ws_cargo_toml, &rel_posix) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn canonicalize_or_lexical(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| normalize_lexical(path))
+}
+
+fn resolve_lexical_abs_with_cwd(path: &Path, cwd: &Path) -> PathBuf {
     if path.is_absolute() {
-        Ok(normalize_lexical(path))
+        normalize_lexical(path)
     } else {
-        let cwd =
-            env::current_dir().map_err(|err| io_err("failed to read current directory", err))?;
-        Ok(normalize_lexical(&cwd.join(path)))
+        normalize_lexical(&cwd.join(path))
     }
 }
 
@@ -426,9 +499,7 @@ pub(super) struct JsProjectLocation {
     pub(super) crate_dir_posix: String,
 }
 
-fn locate_js_project_root(crate_root: &Path, opts: &AddCliOptions) -> Result<JsProjectLocation> {
-    let abs_crate = resolve_lexical_abs(crate_root)?;
-
+fn locate_js_project_root(abs_crate: &Path, opts: &AddCliOptions) -> JsProjectLocation {
     let mut found_js_root: Option<PathBuf> = None;
     for ancestor in abs_crate.ancestors() {
         if dir_has_js_project_markers(ancestor, opts) {
@@ -442,10 +513,10 @@ fn locate_js_project_root(crate_root: &Path, opts: &AddCliOptions) -> Result<JsP
     }
 
     match found_js_root {
-        Some(js_abs) if js_abs == abs_crate => Ok(JsProjectLocation {
-            js_root: crate_root.to_path_buf(),
+        Some(js_abs) if js_abs == abs_crate => JsProjectLocation {
+            js_root: abs_crate.to_path_buf(),
             crate_dir_posix: ".".to_owned(),
-        }),
+        },
         Some(js_abs) => {
             let rel = abs_crate
                 .strip_prefix(&js_abs)
@@ -456,15 +527,15 @@ fn locate_js_project_root(crate_root: &Path, opts: &AddCliOptions) -> Result<JsP
             } else {
                 format!("./{posix}")
             };
-            Ok(JsProjectLocation {
+            JsProjectLocation {
                 js_root: js_abs,
                 crate_dir_posix,
-            })
+            }
         }
-        None => Ok(JsProjectLocation {
-            js_root: crate_root.to_path_buf(),
+        None => JsProjectLocation {
+            js_root: abs_crate.to_path_buf(),
             crate_dir_posix: ".".to_owned(),
-        }),
+        },
     }
 }
 

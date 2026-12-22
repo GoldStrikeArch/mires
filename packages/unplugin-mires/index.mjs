@@ -15,6 +15,7 @@ import {
 import miresEsbuildPlugin from "./esbuild.mjs";
 import withMires, {
   createWithMires,
+  extractChunkNamesFromRustSource,
   getMiresTurbopackAliases,
   getMiresTurbopackConfig,
 } from "./next.mjs";
@@ -35,6 +36,7 @@ export {
   DEFAULT_VIRTUAL_ID,
   defaultDtsShimFilename,
   DTS_SHIM_HEADER,
+  extractChunkNamesFromRustSource,
   extractErrorLocation,
   extractMiresComponentFactories,
   extractReactComponentExports,

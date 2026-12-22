@@ -1800,8 +1800,23 @@ fn unified_export_schema_rejects_invalid_variant_and_field_forms() {
     for (attr, item, expected) in [
         (
             "",
-            r#"pub enum E { #[js(rename = "")] A }"#,
-            "`rename` on an enum variant must not be empty",
+            r#"pub enum E { #[js(rename = "")] A(i32) }"#,
+            "`rename` on a non-unit enum variant must not be empty",
+        ),
+        (
+            "",
+            r#"pub enum E { #[js_export(rename = "")] A { x: i32 } }"#,
+            "`rename` on a non-unit enum variant must not be empty",
+        ),
+        (
+            "",
+            r#"pub enum E { #[js(rename = "")] A, #[js_export(rename = "")] B }"#,
+            "duplicate JavaScript enum variant name ``",
+        ),
+        (
+            "",
+            r#"pub struct S { #[js(rename = "")] x: i32 }"#,
+            "`rename` on a field must not be empty",
         ),
         (
             "",
@@ -1860,6 +1875,53 @@ fn unified_export_schema_rejects_invalid_variant_and_field_forms() {
             "expected `{expected}` for `#[js_export({attr})]` on `{item}`, got `{err}`"
         );
     }
+}
+
+#[test]
+fn unified_export_schema_allows_empty_rename_on_unit_enum_variants() {
+    let standalone = expand_str(
+        "",
+        r#"
+        pub enum Dir {
+            #[js(rename = "")]
+            Empty,
+            #[js_export(rename = "ltr")]
+            Ltr,
+            #[js(rename = "rtl")]
+            Rtl,
+        }
+        "#,
+    )
+    .expect("standalone #[js_export] unit enum allows empty rename");
+    let schema = extract_schema_const(&standalone).expect("export schema emitted");
+    assert_eq!(schema.variant_js_name("Empty"), Some(""));
+    assert_eq!(schema.variant_js_name("Ltr"), Some("ltr"));
+    assert_eq!(schema.variant_js_name("Rtl"), Some("rtl"));
+    assert!(
+        !standalone.contains(r#"rename = """#),
+        "standalone #[js_export] strips #[js(rename = \"\")] from item:\n{standalone}"
+    );
+
+    let derived = expand_str(
+        "",
+        r#"
+        #[derive(ToJs, FromJs)]
+        pub enum InteractionType {
+            #[js(rename = "")]
+            Empty,
+            #[js(rename = "mouse")]
+            Mouse,
+        }
+        "#,
+    )
+    .expect("#[js_export] + #[derive(ToJs, FromJs)] preserves empty unit variant rename");
+    assert!(
+        derived.contains(r#"# [js (rename = "")]"#),
+        "derived item must preserve #[js(rename = \"\")]:\n{derived}"
+    );
+    let d_schema = extract_schema_const(&derived).expect("derived export schema emitted");
+    assert_eq!(d_schema.variant_js_name("Empty"), Some(""));
+    assert_eq!(d_schema.variant_js_name("Mouse"), Some("mouse"));
 }
 
 #[test]

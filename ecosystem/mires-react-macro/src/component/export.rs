@@ -386,7 +386,8 @@ pub(super) fn emit_export_props_wrapper(ctx: &ExportWrapperCtx<'_>) -> TokenStre
 
     let wrapper_fn_mires = emit_export_mires_wrapper(
         ctx,
-        has_declared.then_some(&props_struct_ident),
+        &props_struct_ident,
+        has_declared,
         &wrapper_ident,
         &js_export_fn_attr,
         &plans,
@@ -429,7 +430,8 @@ pub(super) fn emit_export_props_wrapper(ctx: &ExportWrapperCtx<'_>) -> TokenStre
 
 fn emit_export_mires_wrapper(
     ctx: &ExportWrapperCtx<'_>,
-    props_struct_ident: Option<&Ident>,
+    props_struct_ident: &Ident,
+    has_declared: bool,
     wrapper_ident: &Ident,
     js_export_fn_attr: &TokenStream,
     plans: &[ExportParamPlan<'_>],
@@ -458,28 +460,44 @@ fn emit_export_mires_wrapper(
         })
         .collect();
 
-    let raw_props_ty = match (props_struct_ident, rest_kind) {
-        (Some(props_ident), None) => {
-            quote! { ::mires_react::__private::RawExportProps<#props_ident> }
-        }
-        (Some(props_ident), Some(kind)) => {
+    let (rest_only_props_carrier, raw_props_ty) = match (has_declared, rest_kind) {
+        (true, None) => (
+            quote! {},
+            quote! { ::mires_react::__private::RawExportProps<#props_struct_ident> },
+        ),
+        (true, Some(kind)) => {
             let marker = kind.ts_marker_ident();
-            quote! {
-                ::mires_react::__private::RawExportPropsWithExt<
-                    #props_ident,
-                    ::mires_react::__private::#marker,
-                >
-            }
+            (
+                quote! {},
+                quote! {
+                    ::mires_react::__private::RawExportPropsWithExt<
+                        #props_struct_ident,
+                        ::mires_react::__private::#marker,
+                    >
+                },
+            )
         }
-        (None, Some(kind)) => {
+        (false, Some(kind)) => {
             let marker = kind.ts_marker_ident();
-            quote! {
-                ::mires_react::__private::RawExportPropsOnlyExt<
-                    ::mires_react::__private::#marker,
-                >
-            }
+            (
+                quote! {
+                    #[cfg(mires)]
+                    #[allow(
+                        non_camel_case_types,
+                        dead_code,
+                        reason = "zero-field TS props alias carrier for rest-only exported React component"
+                    )]
+                    struct #props_struct_ident {}
+                },
+                quote! {
+                    ::mires_react::__private::RawExportPropsWithExt<
+                        #props_struct_ident,
+                        ::mires_react::__private::#marker,
+                    >
+                },
+            )
         }
-        (None, None) => unreachable!("zero-param exports bypass emit_export_props_wrapper"),
+        (false, None) => unreachable!("zero-param exports bypass emit_export_props_wrapper"),
     };
 
     let (param_sig, raw_obj_init, raw_extracts) = if all_optional {
@@ -650,6 +668,8 @@ fn emit_export_mires_wrapper(
             reason = "mires target cfg"
         )]
         const _: () = {
+            #rest_only_props_carrier
+
             #[cfg(mires)]
             #[allow(
                 non_snake_case,

@@ -41,15 +41,60 @@ fn validate_items(items: &[syn::Item], full_code: &str) {
                     .iter()
                     .any(|a| a.path().is_ident("js_interface"));
                 if has_js_iface {
-                    assert!(
-                        matches!(item_struct.fields, syn::Fields::Named(_)),
-                        "#[js_interface] struct `{}` must have named fields\n\n{full_code}",
-                        item_struct.ident
-                    );
+                    let syn::Fields::Named(named) = &item_struct.fields else {
+                        panic!(
+                            "#[js_interface] struct `{}` must have named fields\n\n{full_code}",
+                            item_struct.ident
+                        );
+                    };
+                    for field in &named.named {
+                        assert_no_empty_js_rename(
+                            &field.attrs,
+                            &format!(
+                                "#[js_interface] field `{}.{}`",
+                                item_struct.ident,
+                                field
+                                    .ident
+                                    .as_ref()
+                                    .map_or_else(String::new, ToString::to_string)
+                            ),
+                            full_code,
+                        );
+                    }
+                }
+            }
+            syn::Item::Enum(item_enum) => {
+                for variant in &item_enum.variants {
+                    if !matches!(variant.fields, syn::Fields::Unit) {
+                        assert_no_empty_js_rename(
+                            &variant.attrs,
+                            &format!(
+                                "non-unit enum variant `{}::{}`",
+                                item_enum.ident, variant.ident
+                            ),
+                            full_code,
+                        );
+                    }
                 }
             }
             _ => {}
         }
+    }
+}
+
+fn assert_no_empty_js_rename(attrs: &[syn::Attribute], context: &str, full_code: &str) {
+    for attr in attrs {
+        if !attr.path().is_ident("js") {
+            continue;
+        }
+        let tokens = match &attr.meta {
+            syn::Meta::List(list) => list.tokens.to_string(),
+            _ => continue,
+        };
+        assert!(
+            !tokens.contains(r#"rename = """#),
+            "{context} emitted invalid empty `#[js(rename = \"\")]`\n\n{full_code}"
+        );
     }
 }
 
@@ -141,6 +186,22 @@ impl syn::parse::Parse for ExternComponentsSyntaxCheck {
                     sig.ident.span(),
                     "`extern_components!` does not support lifetime parameters",
                 ));
+            }
+            for input_arg in &sig.inputs {
+                if let syn::FnArg::Typed(pat_ty) = input_arg {
+                    for attr in &pat_ty.attrs {
+                        if attr.path().is_ident("js") {
+                            if let syn::Meta::List(list) = &attr.meta {
+                                if list.tokens.to_string().contains(r#"rename = """#) {
+                                    return Err(syn::Error::new(
+                                        sig.ident.span(),
+                                        "`extern_components!` parameter must not emit empty `#[js(rename = \"\")]`",
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
             }
             let _ = input.parse::<syn::Token![;]>()?;
         }
@@ -4838,5 +4899,101 @@ fn generic_defaults_substituted_on_components_and_preserved_on_structs_and_hooks
             .contains("pub fn fetch<TResult>(&self, url: &str) -> TypedPromise<TResult>;"),
         "{}",
         out.code
+    );
+}
+
+#[test]
+fn empty_string_union_literals_and_empty_object_keys_emit_valid_bindings() {
+    // 1. Shadcn / Base UI string-literal unions containing `""` (e.g. `InteractionType` and `Dir`)
+    //    emit unit enum variants with `#[js(rename = "")]`, `as_str`, and `from_js_str`.
+    // 2. Empty string property keys in interfaces, `Record<"" | "a", ...>`, and React props are
+    //    skipped with warnings instead of emitting invalid `#[js(rename = "")]` on fields/props.
+    let dts = r#"
+        import * as React from "react";
+
+        export type InteractionType = "" | "mouse" | "touch" | "pen" | "keyboard";
+        export type Dir = "" | "ltr" | "rtl";
+
+        export interface DialogEventDetails {
+            interactionType: InteractionType;
+            dir?: Dir;
+            "": string;
+            ""?: () => void;
+            label: string;
+        }
+
+        export interface PopoverProps {
+            interactionType?: InteractionType;
+            dir?: Dir;
+            "": string;
+            open?: boolean;
+        }
+
+        export declare const Popover: React.FC<PopoverProps>;
+        export declare const RecordComp: React.FC<Record<"" | "active", number>>;
+    "#;
+
+    let out = generate_from_dts(
+        dts,
+        &BindgenOptions {
+            module: Some("@/components/ui/dialog".to_owned()),
+            use_mires_react: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("empty string union and empty key bindings succeed");
+
+    assert_valid_generated_rust(&out.code);
+
+    for expected in [
+        "#[derive(Clone, Copy, Debug, PartialEq, Eq, ToJs, FromJs)]\npub enum InteractionType {",
+        "    #[js(rename = \"\")]\n    Empty,",
+        "    #[js(rename = \"mouse\")]\n    Mouse,",
+        "Self::Empty => \"\",",
+        "\"\" => ::core::option::Option::Some(Self::Empty),",
+        "pub enum Dir {",
+        "    #[js(rename = \"ltr\")]\n    Ltr,",
+        "    #[js(rename = \"rtl\")]\n    Rtl,",
+        "pub label: JsString,",
+        "active: f64,",
+        "open: Option<bool>,",
+        "interaction_type: Option<InteractionType>,",
+        "dir: Option<Dir>,",
+    ] {
+        assert!(
+            out.code.contains(expected),
+            "missing `{expected}` in:\n{}",
+            out.code
+        );
+    }
+
+    // Only the two unit enum variants (`InteractionType::Empty` and `Dir::Empty`) may have
+    // `#[js(rename = "")]`; interfaces and React props must skip empty keys with warnings.
+    assert_eq!(
+        out.code.matches(r#"#[js(rename = "")]"#).count(),
+        2,
+        "unexpected empty rename count:\n{}",
+        out.code
+    );
+    assert!(
+        out.warnings
+            .iter()
+            .any(|w| w.contains("empty JS key") && w.contains("DialogEventDetails")),
+        "missing interface empty-key warning: {:?}",
+        out.warnings
+    );
+    assert!(
+        out.warnings
+            .iter()
+            .any(|w| w.contains("empty JS key") && w.contains("Popover")),
+        "missing React prop empty-key warning: {:?}",
+        out.warnings
+    );
+    assert!(
+        out.warnings
+            .iter()
+            .any(|w| w.contains("empty JS key") && w.contains("RecordComp")),
+        "missing RecordComp empty-key warning: {:?}",
+        out.warnings
     );
 }

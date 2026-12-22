@@ -1,14 +1,20 @@
 #!/usr/bin/env bash
 # End-to-end React parity verification across `dev`, `release-speed`, and `release-size` profiles.
 #
-# Catches optimizer-only regressions in `react_memo` and verifies new React ergonomics end-to-end:
+# Catches optimizer-only regressions in `react_memo` and verifies React ergonomics end-to-end:
 #   1. HTML `{...spread}` with reactive state updates (must not freeze in release-speed/release-size)
 #   2. HTML >12 props with static prefix + reactive overflow prop/children (same mutation-stability invariant)
 #   3. `Option<Callback<MouseEvent>>` passed directly to HTML `on_click` (`Some` and `None`)
 #   4. Opt-in `RestProps` (`#[props(html = "button")]` and `#[prop(rest)]`) forwarding Radix `asChild`-style
 #      props (`aria-*`, `data-*`, `disabled`, `onPointerEnter`, `ref`) without leaking declared props,
 #      plus internal Rust RSX callers using mixed-in HTML setters
-#   5. Strict `tsc --noEmit --strict --exactOptionalPropertyTypes` on generated `.d.mts`
+#   5. Comprehensive `react_memo` mutation/freeze parity suite (49 components comparing `dev` vs
+#      `release-speed` and `release-size` step-by-step): `Style::new().set(...)` without spread,
+#      conditional/nested/loop spreads, builder chains, mutated `JsObject`/`JsArray` locals,
+#      stale event handler closures, >16 children, host-mutated / identity-stable hook objects
+#      (`useForm`/`useVirt`/`useStore`/`useSyncExternalStore`), `use_reducer`, `use_effect`, `Rc<RefCell>`
+#   6. Strict `tsc --noEmit --strict --exactOptionalPropertyTypes` on generated `.d.mts` (including
+#      `ActionButtonProps` carrying forwarded button attributes)
 
 set -euo pipefail
 unset CARGO_INCREMENTAL
@@ -56,11 +62,142 @@ EOF
 
 cp "$root/Cargo.lock" "$crate_dir/Cargo.lock"
 
+cat >"$crate_dir/host.mjs" <<'EOF'
+import { useState, useRef, useSyncExternalStore } from "react";
+
+export function mutate(o, n) {
+  o["data-n"] = n;
+  o.n = undefined;
+  o.title = "t" + n;
+}
+export function useBag(n) {
+  useState(0);
+  return { title: "b" + n, "data-n": n };
+}
+export function useStableBag(n) {
+  const r = useRef({});
+  r.current["data-n"] = n;
+  return r.current;
+}
+export const readBag = (o) => o["data-n"];
+export const pushTo = (a, n) => {
+  a.push(" ", n);
+};
+
+// Zero-network react-hook-form-shaped hook returning a referentially stable object whose
+// values/errors/formState mutate in place across renders.
+export function useForm(opts) {
+  const [, bump] = useState(0);
+  const ref = useRef(null);
+  if (ref.current === null) {
+    const values = { ...(opts?.defaultValues ?? {}) };
+    const rules = {};
+    const formState = { errors: {}, isDirty: false };
+    const notify = () => bump((x) => x + 1);
+    ref.current = {
+      formState,
+      getValues(k) {
+        return values[k];
+      },
+      watch(k) {
+        return values[k];
+      },
+      setValue(k, v) {
+        values[k] = v;
+        formState.isDirty = true;
+        notify();
+      },
+      register(k, rule) {
+        if (rule) rules[k] = rule;
+        return { name: k };
+      },
+      trigger() {
+        for (const [k, rule] of Object.entries(rules)) {
+          if (rule?.required && !values[k]) {
+            formState.errors[k] = { message: rule.required };
+          } else {
+            delete formState.errors[k];
+          }
+        }
+        formState.isDirty = true;
+        notify();
+      },
+    };
+  }
+  return ref.current;
+}
+
+export function useVirt(n) {
+  const r = useRef(null);
+  r.current ??= {
+    options: { count: 0 },
+    getTotalSize() {
+      return this.options.count * 10;
+    },
+  };
+  r.current.options = { count: n };
+  return r.current;
+}
+
+const S = {
+  items: ["a"],
+  f: null,
+  inc() {
+    this.items.push("x");
+    if (this.f) this.f();
+  },
+};
+export function useStore() {
+  const [, f] = useState(0);
+  S.f = () => f((x) => x + 1);
+  return S;
+}
+
+let N = 0;
+const L = new Set();
+export const ext = () => N;
+export const bump = () => {
+  N += 1;
+  L.forEach((l) => l());
+};
+export const useTick = () =>
+  useSyncExternalStore(
+    (l) => {
+      L.add(l);
+      return () => L.delete(l);
+    },
+    () => N
+  );
+EOF
+
 cat >"$crate_dir/src/lib.rs" <<'EOF'
 #![forbid(unsafe_code)]
+#![allow(non_snake_case)]
+
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use mires::prelude::*;
 use mires_react::prelude::*;
+
+extern_components! {
+    module = "react";
+    #[js(name = "Fragment")]
+    pub fn Frag(children: ReactNode);
+}
+
+js_bindings! {
+    #[js(module = "./host.mjs", call = "mutate")] fn mutate(o: JsObject, n: i32);
+    #[js(module = "./host.mjs", call = "useBag")] fn use_bag(n: i32) -> JsObject;
+    #[js(module = "./host.mjs", call = "useStableBag")] fn use_stable_bag(n: i32) -> JsObject;
+    #[js(module = "./host.mjs", call = "readBag")] fn read_bag(o: JsObject) -> i32;
+    #[js(module = "./host.mjs", call = "pushTo")] fn push_to(o: JsValue, n: i32);
+    #[js(module = "./host.mjs", call = "useForm")] fn use_form(o: JsValue) -> JsValue;
+    #[js(module = "./host.mjs", call = "useVirt")] fn use_virt(n: i32) -> JsValue;
+    #[js(module = "./host.mjs", call = "useStore")] fn use_store() -> JsValue;
+    #[js(module = "./host.mjs", call = "ext")] fn ext() -> i32;
+    #[js(module = "./host.mjs", call = "bump")] fn bump();
+    #[js(module = "./host.mjs", call = "useTick")] fn use_tick() -> i32;
+}
 
 /// Repro for release-build `{...spread}` freeze: `obj0()` + `Object.assign` + reactive children.
 #[component(export)]
@@ -180,6 +317,145 @@ pub fn InternalHost(
         />
     }
 }
+
+macro_rules! parity_case {
+    ($name:ident, |$n:ident| $body:expr) => {
+        #[component(export)]
+        pub fn $name() -> Element {
+            let (st, set_n) = use_state(|| 0_i32);
+            let $n = st.get();
+            let inner = $body;
+            rsx! {
+                <section>
+                    <button type="button" on_click={move |_| set_n.update(|x| *x + 1)}>"+"</button>
+                    {inner}
+                </section>
+            }
+        }
+    };
+}
+
+// Comprehensive reactive-mutation & freeze parity matrix (dev vs release-speed vs release-size).
+parity_case!(Plain, |n| rsx! { <p id="x">{n}</p> });
+parity_case!(SpreadStatic, |n| rsx! { <p {...js!({ id: "x" })}>{n}</p> });
+parity_case!(SpreadDynAttr, |n| rsx! { <p {...js!({ title: #{n} })}>{format!("t{n}")}</p> });
+parity_case!(SpreadNested, |n| rsx! { <div {...js!({ id: "x" })}><b><i>{n}</i></b></div> });
+parity_case!(SpreadTwice, |n| rsx! { <p {...js!({ id: "a" })} data-n={n} {...js!({ lang: "en" })}>"z"</p> });
+parity_case!(SpreadExtern, |n| rsx! { <Frag {...js!({})}>{n}</Frag> });
+parity_case!(SpreadHandler, |n| {
+    let (o, set_o) = use_state(|| -1_i32);
+    rsx! {
+        <div>
+            <button type="button" class="inner" {...js!({ id: "h" })} on_click={move |_| set_o.set(n)}>"cap"</button>
+            <output>{o.get()}</output>
+        </div>
+    }
+});
+parity_case!(SpreadForm, |n| rsx! { <form {...js!({ id: "f" })}><input name="q" read_only value={n.to_string()} /><output>{n}</output></form> });
+parity_case!(SpreadCond, |n| if n % 2 == 0 { rsx! { <p {...js!({ id: "even" })}>{n}</p> } } else { rsx! { <b {...js!({ id: "odd" })}>{n}</b> } });
+parity_case!(SpreadLoop, |n| rsx! { <ul>{(0..=n).map(|i| rsx! { <li key={i} {...js!({ lang: "en" })}>{i * n}</li> }).collect::<Vec<_>>()}</ul> });
+parity_case!(Attrs12, |n| rsx! { <p id="x" class="c" lang="en" dir="ltr" role="note" data-a="1" data-b="2" data-c="3" data-d="4" data-e="5" data-f="6" data-g="7">{n}</p> });
+parity_case!(Attrs14, |n| rsx! { <p id="x" class="c" lang="en" dir="ltr" role="note" data-a="1" data-b="2" data-c="3" data-d="4" data-e="5" data-f="6" data-g="7" data-h="8" title={format!("t{n}")}>{n}</p> });
+parity_case!(Kids17, |n| rsx! { <p><i>"1"</i><i>"2"</i><i>"3"</i><i>"4"</i><i>"5"</i><i>"6"</i><i>"7"</i><i>"8"</i><i>"9"</i><i>"a"</i><i>"b"</i><i>"c"</i><i>"d"</i><i>"e"</i><i>"f"</i><i>"g"</i><i>{n}</i></p> });
+parity_case!(ObjSet, |n| { let o = JsObject::new(); o.set("id", "x"); o.set("title", n); rsx! { <p {...o}>"o"</p> } });
+parity_case!(ObjHostMutate, |n| { let o = JsObject::new(); mutate(o, n); rsx! { <p {...o}>"m"</p> } });
+parity_case!(ObjHostMutateRead, |n| { let o = js!({ k: 1 }); let o: JsObject = JsObject::from_value_unchecked(o); mutate(o, n); rsx! { <p>{read_bag(o)}</p> } });
+parity_case!(ObjRawEl, |n| { let o = JsObject::new(); o.set("children", n); create_element_raw("p", o) });
+parity_case!(ObjMutAfter, |n| { let o = JsObject::new(); let e = rsx! { <p {...o}>"a"</p> }; o.set("title", n); rsx! { <div {...o}>{e}</div> } });
+parity_case!(ArrPush, |n| { let a = js!([1, 2]); push_to(a, n); ReactNode::from_value(a).into_react_node_el() });
+parity_case!(HookBag, |n| { let b = use_bag(n); rsx! { <p {...b}>{read_bag(b)}</p> } });
+parity_case!(HookStableBag, |n| { let b = use_stable_bag(n); rsx! { <p>{read_bag(b)}</p> } });
+parity_case!(StyleDyn, |n| rsx! { <p style={Style::new().set("width", format!("{n}px")).set("color", "red")}>"s"</p> });
+parity_case!(StyleObj, |n| { let s = JsObject::new(); mutate(s, n); s.set("height", format!("{n}px").as_str()); rsx! { <p style={Style::from_object(s)}>"s"</p> } });
+parity_case!(RustMut, |n| { let mut v = vec![1, 2]; v.push(n); v[0] += n; rsx! { <p>{format!("{v:?}")}</p> } });
+parity_case!(HelperEl, |n| helper(js!({ id: "x" }), n));
+parity_case!(ChildComp, |n| rsx! { <Child n={n} tag="t" /> });
+parity_case!(RestUse, |n| rsx! { <Resty label="L" title={format!("t{n}")} aria-label="al" data-n={n}>{n}</Resty> });
+parity_case!(RestWith, |n| { let r = RestProps::new().with("title", n); r.set("lang", "en"); rsx! { <Resty label="W" {...r} /> } });
+parity_case!(CloneOpt, |n| { let cb: Option<Callback<MouseEvent>> = None; rsx! { <button type="button" class="z" on_click={cb} {...js!({ id: "x" })}>{n}</button> } });
+parity_case!(RhfWatch, |n| { let f = use_form(js!({ defaultValues: { q: "a" } })); let _ = n; rsx! { <div><button type="button" class="inner" on_click={move |_| { js!(#{f}.setValue("q", #{f}.getValues("q") + "z")); }}>"w"</button><output>{js!(#{f}.watch("q"))}</output></div> } });
+parity_case!(RhfState, |n| { let f = use_form(js!({ defaultValues: { q: "" } })); let _ = n; rsx! { <form><input {...js!(#{f}.register("q", { required: "req" }))} /><button type="button" class="inner" on_click={move |_| { js!(#{f}.trigger()); }}>"v"</button><output>{js!(#{f}.formState.errors.q?.message ?? "none")}</output><i>{js!(String(#{f}.formState.isDirty))}</i></form> } });
+parity_case!(Virt, |n| { let v = use_virt(n); rsx! { <ul>{js!(#{v}.getTotalSize())}"/"{js!(#{v}.options.count)}</ul> } });
+parity_case!(Store, |n| { let s = use_store(); let _ = n; rsx! { <div><button type="button" class="inner" on_click={move |_| { js!(#{s}.inc()); }}>"i"</button><p>{js!(#{s}.items.length)}":"{js!(#{s}.items.join(","))}</p></div> } });
+parity_case!(ExtRead, |n| { let t = use_tick(); let _ = (n, t); rsx! { <div><button type="button" class="inner" on_click={|_| bump()}>"b"</button><p>{ext()}</p></div> } });
+parity_case!(Input, |n| { let (v, set_v) = use_state(|| String::from("a")); let _ = n; rsx! { <div><input value={v.get()} on_change={move |e: ChangeEvent| set_v.set(e.target_value())} {...js!({ name: "q" })} /><button type="button" class="inner" on_click={move |_| set_v.update(|s| format!("{s}b"))}>"t"</button><output>{v.get()}</output></div> } });
+parity_case!(Reducer, |n| { let (s, d) = use_reducer(|s: &Vec<i32>, a: &i32| { let mut v = s.clone(); v.push(*a); v }, || vec![0]); rsx! { <div {...js!({ id: "r" })}><button type="button" class="inner" on_click={move |_| d.dispatch(n)}>"d"</button><output>{format!("{:?}", s.get())}</output></div> } });
+parity_case!(CallbackChild, |n| { let (o, set_o) = use_state(|| -1); let cb = use_callback(move |x: i32| set_o.set(x + n), n); rsx! { <div><Kid n={n} on_pick={cb} /><output>{o.get()}</output></div> } });
+parity_case!(MemoVal, |n| { let m = use_memo(move || (0..=n).map(|x| x * 2).collect::<Vec<_>>(), n); let e = use_memo(move || n / 2, n); rsx! { <p {...js!({ lang: "en" })}>{format!("{:?}", m.get())}{e.get()}</p> } });
+parity_case!(MapMut, |n| { let mut h: HashMap<String, i32> = HashMap::new(); for i in 0..=n { *h.entry(format!("k{}", i % 2)).or_default() += i; } let mut k: Vec<_> = h.into_iter().collect(); k.sort(); rsx! { <p {...js!({ lang: "en" })}>{format!("{k:?}")}</p> } });
+parity_case!(RcCell, |n| { let r = Rc::new(RefCell::new(String::new())); let r2 = r.clone(); for i in 0..=n { r2.borrow_mut().push_str(&i.to_string()); } rsx! { <p {...js!({ title: #{r.borrow().as_str()} })}>{r.borrow().clone()}</p> } });
+parity_case!(ObjArr, |n| { let mut a = JsArray::<JsValue>::new(); for i in 0..=n { a.push(js!(#{i} + "")); } let o = JsObject::new(); o.set("children", a.as_value()); o.set("data-n", n); rsx! { <p {...o} /> } });
+parity_case!(Effect, |n| { let (e, set_e) = use_state(|| 0); use_effect(move || set_e.set(n * 10), n); rsx! { <p {...js!({ lang: "en" })}>{e.get()}</p> } });
+parity_case!(Attrs13Handler, |n| { let (o, set_o) = use_state(|| -1); rsx! { <div><button type="button" class="inner" id="x" lang="en" dir="ltr" role="button" data-a="1" data-b="2" data-c="3" data-d="4" data-e="5" data-f="6" data-g="7" on_click={move |_| set_o.set(n)}>"h"</button><output>{o.get()}</output></div> } });
+parity_case!(CondObj, |n| { let o = JsObject::new(); if n > 1 { o.set("title", "big"); } else { o.set("lang", "en"); } let p = if n % 2 == 0 { o } else { js!({ id: "odd" }).read::<JsObject>() }; rsx! { <p {...p}>"c"</p> } });
+parity_case!(Deep, |n| rsx! { <div {...js!({ id: "a" })}><div {...js!({ id: "b" })}><Wrap><b {...js!({ id: "c" })}>{n}</b></Wrap></div></div> });
+parity_case!(Fragm, |n| rsx! { <><i {...js!({ id: "a" })}>{n}</i><i>"s"</i></> });
+parity_case!(StyleCond, |n| rsx! { <p style={Style::new().set_if(n > 1, "color", "red").set("opacity", if n > 0 { "1" } else { "0.5" })} class={classes!("a", if n > 0 { "b" } else { "c" })}>"s"</p> });
+
+#[inline(never)]
+fn helper(o: JsValue, n: i32) -> Element {
+    rsx! { <p {...o}><b>{n}</b></p> }
+}
+
+trait NodeEl {
+    fn into_react_node_el(self) -> Element;
+}
+
+impl NodeEl for ReactNode {
+    fn into_react_node_el(self) -> Element {
+        rsx! { <p>{self}</p> }
+    }
+}
+
+#[component]
+pub fn Child(n: i32, tag: String) -> Element {
+    rsx! { <p {...js!({ id: "c" })}>{tag}{n}</p> }
+}
+
+#[component]
+pub fn Resty(
+    label: String,
+    #[prop(default = ReactNode::empty())] children: ReactNode,
+    #[props(html = "button")] rest: RestProps,
+) -> Element {
+    rsx! { <button type="button" class="r" {...rest}>{label}{children}</button> }
+}
+
+#[component]
+pub fn Kid(n: i32, on_pick: Callback<i32>) -> Element {
+    rsx! { <button type="button" class="inner" {...js!({ id: "k" })} on_click={move |_| on_pick.emit(100 * n)}>{n}</button> }
+}
+
+#[component]
+pub fn Wrap(children: ReactNode) -> Element {
+    rsx! { <span {...js!({ id: "w" })}>{children}</span> }
+}
+
+#[component(export)]
+pub fn SharedRc() -> Element {
+    let (n, set_n) = use_state(|| 0_i32);
+    let log = use_ref(|| Rc::new(RefCell::new(Vec::<i32>::new())));
+    let l = log.with_mut(|r| r.clone());
+    l.borrow_mut().push(n.get());
+    let s = format!("{:?}", l.borrow());
+    rsx! {
+        <section>
+            <button type="button" on_click={move |_| set_n.update(|x| *x + 1)}>"+"</button>
+            <p {...js!({ id: "x" })}>{s}</p>
+        </section>
+    }
+}
+
+#[component(export, no_memo)]
+pub fn NoMemo() -> Element {
+    let (n, set_n) = use_state(|| 0_i32);
+    rsx! {
+        <section>
+            <button type="button" on_click={move |_| set_n.update(|x| *x + 1)}>"+"</button>
+            <p {...js!({ id: "x" })}>{n.get()}</p>
+        </section>
+    }
+}
 EOF
 
 echo "==> Building react_release_parity across dev, release-speed, and release-size"
@@ -226,6 +502,17 @@ EOF
 cat >"$harness_dir/react.mjs" <<'EOF'
 let currentInstance = null;
 let hookCursor = 0;
+let pendingEffects = [];
+
+function depsEqual(prev, next) {
+  if (!Array.isArray(prev) || !Array.isArray(next) || prev.length !== next.length) {
+    return false;
+  }
+  for (let i = 0; i < prev.length; i += 1) {
+    if (!Object.is(prev[i], next[i])) return false;
+  }
+  return true;
+}
 
 export function __withInstance(instance, fn) {
   const prev = currentInstance;
@@ -238,6 +525,15 @@ export function __withInstance(instance, fn) {
     currentInstance = prev;
     hookCursor = prevCursor;
   }
+}
+
+export function __flushEffects() {
+  const batch = pendingEffects;
+  pendingEffects = [];
+  for (const run of batch) {
+    run();
+  }
+  return batch.length > 0;
 }
 
 export function __nextHook(init) {
@@ -257,30 +553,89 @@ export function useState(initial) {
   }));
   const inst = currentInstance;
   const setState = (next) => {
-    slot.value = typeof next === "function" ? next(slot.value) : next;
-    if (inst.onUpdate) inst.onUpdate();
+    const nextVal = typeof next === "function" ? next(slot.value) : next;
+    if (!Object.is(nextVal, slot.value)) {
+      slot.value = nextVal;
+      if (!inst.unmounted && inst.onUpdate) inst.onUpdate();
+    }
   };
   return [slot.value, setState];
+}
+
+export function useReducer(reducer, initialArg, init) {
+  const slot = __nextHook(() => ({
+    value: typeof init === "function" ? init(initialArg) : initialArg,
+    reducer,
+  }));
+  slot.reducer = reducer;
+  const inst = currentInstance;
+  const dispatch = (action) => {
+    const nextVal = slot.reducer(slot.value, action);
+    if (!Object.is(nextVal, slot.value)) {
+      slot.value = nextVal;
+      if (!inst.unmounted && inst.onUpdate) inst.onUpdate();
+    }
+  };
+  return [slot.value, dispatch];
 }
 
 export function useRef(initial) {
   return __nextHook(() => ({ current: initial }));
 }
 
-export function useMemo(fn) {
-  return fn();
+export function useMemo(fn, deps) {
+  const slot = __nextHook(() => ({ init: false, deps: undefined, value: undefined }));
+  if (!slot.init || deps === undefined || !depsEqual(slot.deps, deps)) {
+    slot.value = fn();
+    slot.deps = deps;
+    slot.init = true;
+  }
+  return slot.value;
 }
 
-export function useCallback(fn) {
-  return fn;
+export function useCallback(fn, deps) {
+  return useMemo(() => fn, deps);
 }
 
 export function useId() {
   return ":r0:";
 }
 
-export function useEffect() {}
-export function useLayoutEffect() {}
+export function useEffect(effect, deps) {
+  const slot = __nextHook(() => ({ mounted: false, deps: undefined, cleanup: undefined }));
+  const inst = currentInstance;
+  if (!slot.mounted || deps === undefined || !depsEqual(slot.deps, deps)) {
+    pendingEffects.push(() => {
+      if (inst.unmounted) return;
+      if (typeof slot.cleanup === "function") {
+        slot.cleanup();
+      }
+      slot.deps = deps;
+      slot.mounted = true;
+      slot.cleanup = effect();
+    });
+  }
+}
+
+export function useLayoutEffect(effect, deps) {
+  useEffect(effect, deps);
+}
+
+export function useSyncExternalStore(subscribe, getSnapshot) {
+  const slot = __nextHook(() => ({ subscribed: false, unsub: null }));
+  const inst = currentInstance;
+  if (!slot.subscribed) {
+    slot.subscribed = true;
+    slot.unsub = subscribe(() => {
+      if (!inst.unmounted && inst.onUpdate) inst.onUpdate();
+    });
+    if (typeof slot.unsub === "function") {
+      inst.cleanups.push(slot.unsub);
+    }
+  }
+  return getSnapshot();
+}
+
 export const Fragment = Symbol.for("react.fragment");
 EOF
 
@@ -332,47 +687,102 @@ moduleApi.register(pathToFileURL(path.join(harnessDir, "loader.mjs")).href, {
   data: { harnessDir },
 });
 
-const { __withInstance } = await import("react");
+const { __withInstance, __flushEffects, Fragment } = await import("react");
+
+function cleanupInstance(inst) {
+  inst.unmounted = true;
+  for (const fn of inst.cleanups ?? []) {
+    fn();
+  }
+  for (const hook of inst.hooks ?? []) {
+    if (hook && typeof hook.cleanup === "function") {
+      hook.cleanup();
+    }
+  }
+}
 
 function createTreeRenderer(rootComp) {
   const instances = new Map();
   let latestProps = {};
   let latestTree = null;
+  let active = false;
+  let dirty = false;
+
+  function renderChildren(rawChildren, baseKey) {
+    if (rawChildren === undefined || rawChildren === null || typeof rawChildren === "boolean") {
+      return [];
+    }
+    if (Array.isArray(rawChildren)) {
+      return rawChildren.flatMap((c, i) => {
+        const n = renderNode(c, `${baseKey}[${i}]`);
+        return Array.isArray(n) ? n : n ? [n] : [];
+      });
+    }
+    const n = renderNode(rawChildren, `${baseKey}[0]`);
+    return Array.isArray(n) ? n : n ? [n] : [];
+  }
 
   function renderNode(el, pathKey) {
     if (el === null || el === undefined || typeof el === "boolean") return null;
     if (typeof el === "string" || typeof el === "number") return { kind: "text", text: String(el) };
-    if (Array.isArray(el)) return el.map((c, i) => renderNode(c, `${pathKey}[${i}]`)).filter(Boolean);
+    if (Array.isArray(el)) {
+      return el.flatMap((c, i) => {
+        const n = renderNode(c, `${pathKey}[${i}]`);
+        return Array.isArray(n) ? n : n ? [n] : [];
+      });
+    }
+    if (typeof el === "object" && el.type === Fragment) {
+      return renderChildren(el.props?.children, `${pathKey}/Fragment`);
+    }
     if (typeof el === "object" && typeof el.type === "function") {
       let inst = instances.get(pathKey);
       if (!inst || inst.type !== el.type) {
-        inst = { type: el.type, hooks: [], onUpdate: () => rerender() };
+        if (inst) cleanupInstance(inst);
+        inst = {
+          type: el.type,
+          hooks: [],
+          cleanups: [],
+          unmounted: false,
+          onUpdate: () => rerender(),
+        };
         instances.set(pathKey, inst);
       }
       const rendered = __withInstance(inst, () => el.type(el.props));
       return renderNode(rendered, `${pathKey}>fn`);
     }
     if (typeof el === "object" && typeof el.type === "string") {
-      const rawChildren = el.props?.children;
-      const children =
-        rawChildren === undefined
-          ? []
-          : Array.isArray(rawChildren)
-            ? rawChildren.flatMap((c, i) => {
-                const n = renderNode(c, `${pathKey}/${el.type}[${i}]`);
-                return Array.isArray(n) ? n : n ? [n] : [];
-              })
-            : (() => {
-                const n = renderNode(rawChildren, `${pathKey}/${el.type}[0]`);
-                return Array.isArray(n) ? n : n ? [n] : [];
-              })();
-      return { kind: "element", tag: el.type, props: el.props ?? {}, children };
+      const children = renderChildren(el.props?.children, `${pathKey}/${el.type}`);
+      return {
+        kind: "element",
+        tag: el.type,
+        key: el.key ?? null,
+        props: el.props ?? {},
+        children,
+      };
     }
     return null;
   }
 
   function rerender() {
-    latestTree = renderNode({ type: rootComp, props: latestProps }, "root");
+    if (active) {
+      dirty = true;
+      return latestTree;
+    }
+    active = true;
+    try {
+      let passes = 0;
+      do {
+        dirty = false;
+        latestTree = renderNode({ type: rootComp, props: latestProps }, "root");
+        __flushEffects();
+        passes += 1;
+        if (passes > 16) {
+          throw new Error("createTreeRenderer exceeded 16 synchronous rerender passes");
+        }
+      } while (dirty);
+    } finally {
+      active = false;
+    }
     return latestTree;
   }
 
@@ -380,6 +790,12 @@ function createTreeRenderer(rootComp) {
     render(props) {
       latestProps = props;
       return rerender();
+    },
+    unmount() {
+      for (const inst of instances.values()) {
+        cleanupInstance(inst);
+      }
+      instances.clear();
     },
     get tree() {
       return latestTree;
@@ -389,6 +805,7 @@ function createTreeRenderer(rootComp) {
 
 function textOf(node) {
   if (!node) return "";
+  if (Array.isArray(node)) return node.map(textOf).join("");
   if (node.kind === "text") return node.text;
   return (node.children ?? []).map(textOf).join("");
 }
@@ -396,13 +813,119 @@ function textOf(node) {
 function byTestId(node, id) {
   const found = [];
   (function walk(cur) {
-    if (!cur || cur.kind !== "element") return;
+    if (!cur) return;
+    if (Array.isArray(cur)) {
+      for (const item of cur) walk(item);
+      return;
+    }
+    if (cur.kind !== "element") return;
     if (cur.props["data-testid"] === id) found.push(cur);
     for (const c of cur.children) walk(c);
   })(node);
   assert.equal(found.length, 1, `expected 1 element with data-testid="${id}", got ${found.length}`);
   return found[0];
 }
+
+function findInnerButton(node) {
+  if (!node) return null;
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      const hit = findInnerButton(item);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  if (node.kind !== "element") return null;
+  if (node.tag === "button" && (node.props.className === "inner" || node.props.class === "inner")) {
+    return node;
+  }
+  for (const c of node.children ?? []) {
+    const hit = findInnerButton(c);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function serializeValue(val) {
+  if (val === undefined) return "undefined";
+  if (val === null) return "null";
+  if (typeof val === "function") return "[fn]";
+  if (typeof val === "symbol") return val.toString();
+  if (typeof val !== "object") return JSON.stringify(val);
+  if (Array.isArray(val)) return `[${val.map(serializeValue).join(",")}]`;
+  const keys = Object.keys(val).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${serializeValue(val[k])}`).join(",")}}`;
+}
+
+function serializeNode(node) {
+  if (!node) return "";
+  if (Array.isArray(node)) return node.map(serializeNode).join("");
+  if (node.kind === "text") return node.text;
+  const attrs = [];
+  if (node.key !== null && node.key !== undefined) {
+    attrs.push(`key=${JSON.stringify(node.key)}`);
+  }
+  for (const k of Object.keys(node.props ?? {}).sort()) {
+    if (k === "children") continue;
+    attrs.push(`${k}=${serializeValue(node.props[k])}`);
+  }
+  const open = attrs.length > 0 ? `<${node.tag} ${attrs.join(" ")}>` : `<${node.tag}>`;
+  return `${open}${(node.children ?? []).map(serializeNode).join("")}</${node.tag}>`;
+}
+
+const PARITY_MATRIX_COMPONENTS = [
+  "Plain",
+  "SpreadStatic",
+  "SpreadDynAttr",
+  "SpreadNested",
+  "SpreadTwice",
+  "SpreadExtern",
+  "SpreadHandler",
+  "SpreadForm",
+  "SpreadCond",
+  "SpreadLoop",
+  "Attrs12",
+  "Attrs14",
+  "Kids17",
+  "ObjSet",
+  "ObjHostMutate",
+  "ObjHostMutateRead",
+  "ObjRawEl",
+  "ObjMutAfter",
+  "ArrPush",
+  "HookBag",
+  "HookStableBag",
+  "StyleDyn",
+  "StyleObj",
+  "RustMut",
+  "HelperEl",
+  "ChildComp",
+  "RestUse",
+  "RestWith",
+  "CloneOpt",
+  "SharedRc",
+  "NoMemo",
+  "RhfWatch",
+  "RhfState",
+  "Virt",
+  "Store",
+  "ExtRead",
+  "Input",
+  "Reducer",
+  "CallbackChild",
+  "MemoVal",
+  "MapMut",
+  "RcCell",
+  "ObjArr",
+  "Effect",
+  "Attrs13Handler",
+  "CondObj",
+  "Deep",
+  "Fragm",
+  "StyleCond",
+];
+
+const devSnapshots = {};
 
 for (const profile of ["dev", "release-speed", "release-size"]) {
   const report = JSON.parse(fs.readFileSync(path.join(tmpDir, `report-${profile}.json`), "utf8"));
@@ -541,6 +1064,46 @@ for (const profile of ["dev", "release-speed", "release-size"]) {
     assert.deepEqual(pressed, ["Inner"], `${profile}: Rust internal ActionButton click`);
   }
 
+  // 7. Comprehensive 49-component mutation/freeze parity matrix (step-by-step dev vs optimized).
+  for (const name of PARITY_MATRIX_COMPONENTS) {
+    const Comp = mod[name];
+    assert.equal(typeof Comp, "function", `${profile}: missing exported parity component ${name}`);
+    const r = createTreeRenderer(Comp);
+    const steps = [];
+    r.render({});
+    for (let step = 0; step < 4; step += 1) {
+      if (step > 0) {
+        assert.equal(r.tree?.tag, "section", `${profile} ${name}: expected outer <section>`);
+        const incBtn = r.tree.children[0];
+        assert.equal(incBtn?.tag, "button", `${profile} ${name}: expected primary increment <button>`);
+        incBtn.props.onClick({});
+        const innerBtn = findInnerButton(r.tree.children.slice(1));
+        if (innerBtn) {
+          innerBtn.props.onClick({});
+        }
+      }
+      steps.push(serializeNode(r.tree));
+    }
+    r.unmount();
+
+    if (profile === "dev") {
+      assert.ok(
+        new Set(steps).size > 1,
+        `dev ${name}: parity fixture never changed across 4 steps: ${steps[0]}`
+      );
+      devSnapshots[name] = steps;
+    } else {
+      const expected = devSnapshots[name];
+      for (let step = 0; step < steps.length; step += 1) {
+        assert.equal(
+          steps[step],
+          expected[step],
+          `${profile} ${name} diverged from dev at step ${step}`
+        );
+      }
+    }
+  }
+
   console.log(`PARITY_${profile.toUpperCase().replace("-", "_")}_OK`);
 }
 EOF
@@ -635,10 +1198,15 @@ EOF
 cat >"$ts_dir/check.tsx" <<'EOF'
 import {
   ActionButton,
+  type ActionButtonProps,
   OptionalClickButton,
   RestCard,
   SpreadCounter,
 } from "./react_release_parity.mjs";
+
+const p: ActionButtonProps = { label: "Save", disabled: true };
+const okProps = <ActionButton {...p} />;
+void okProps;
 
 const ok1 = (
   <ActionButton

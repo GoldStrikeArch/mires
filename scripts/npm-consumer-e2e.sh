@@ -4,6 +4,7 @@
 #   2. Build a real Rust library + React component crate with `--release --npm` containing:
 #        - `Option<u32>` without `skip_if_none` (own key emitted as `undefined`)
 #        - `Option<String>` with `#[js_export(skip_if_none)]` (key omitted on `None`)
+#        - `&[u32]` export accepting both `Uint32Array` and `number[]` under strict TS + Node
 #        - A server-safe `chunk = "logic"` export alongside a `"use client"` React entry with `RestProps`
 #   3. Pack a real `.tgz` tarball with `npm pack` from `target/mires/`.
 #   4. Unpack the tarball into an isolated consumer directory with ZERO Cargo/Rust files and
@@ -60,13 +61,13 @@ cat >"$bad_dir/src/lib.rs" <<'EOF'
 use mires::prelude::*;
 
 js_bindings! {
-    #[js(module = "@/components/Widgets", name = "formatWidget")]
+    #[js(module = "@/components/Widgets", call = "formatWidget")]
     fn format_widget(name: &str) -> JsString;
 }
 
 #[js_export]
 pub fn render_widget(name: &str) -> String {
-    format_widget(name).to_string()
+    format_widget(name).to_rust_string()
 }
 EOF
 
@@ -84,8 +85,10 @@ if [ "$bad_status" -eq 0 ]; then
 	echo "npm-consumer-e2e.sh: expected --npm build with '@/components/Widgets' to fail" >&2
 	exit 1
 fi
-if ! printf '%s\n' "$bad_out" | grep -q '@/components/Widgets'; then
-	echo "npm-consumer-e2e.sh: expected error mentioning '@/components/Widgets', got:" >&2
+if ! printf '%s\n' "$bad_out" | grep -q '@/components/Widgets' \
+	|| ! printf '%s\n' "$bad_out" | grep -q 'non-portable' \
+	|| ! printf '%s\n' "$bad_out" | grep -q 'app-local path alias'; then
+	echo "npm-consumer-e2e.sh: expected portable npm import rejection for '@/components/Widgets' (non-portable / app-local path alias), got:" >&2
 	printf '%s\n' "$bad_out" >&2
 	exit 1
 fi
@@ -150,6 +153,11 @@ pub fn preview(text: &str, max_len: usize) -> LinePreview {
             note: Some("trimmed".to_owned()),
         }
     }
+}
+
+#[js_export(name = "sumU32", chunk = "logic")]
+pub fn sum_u32(xs: &[u32]) -> u32 {
+    xs.iter().copied().sum()
 }
 
 #[component(export)]
@@ -353,9 +361,13 @@ EOF
 
 cat >"$consumer_dir/check.tsx" <<'EOF'
 import { RestActionButton } from "demo-npm-pkg";
-import { preview, type LinePreview } from "demo-npm-pkg/logic";
+import { preview, sumU32, type LinePreview } from "demo-npm-pkg/logic";
 
 const line: LinePreview = preview("coffee", 10);
+const sumFromTypedArray: number = sumU32(new Uint32Array([1, 2, 3]));
+const sumFromArray: number = sumU32([1, 2, 3]);
+void sumFromTypedArray;
+void sumFromArray;
 
 // Sound check: explicit undefined guard passes under --exactOptionalPropertyTypes.
 if (line.overflow !== undefined) {
@@ -401,7 +413,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { __withInstance } from "react";
 import { RestActionButton } from "demo-npm-pkg";
-import { preview } from "demo-npm-pkg/logic";
+import { preview, sumU32 } from "demo-npm-pkg/logic";
 
 const pkgRoot = path.resolve("node_modules/demo-npm-pkg");
 const pkgJson = JSON.parse(fs.readFileSync(path.join(pkgRoot, "package.json"), "utf8"));
@@ -421,6 +433,8 @@ const longLine = preview("espresso-roast", 8);
 assert.equal(longLine.text, "espresso");
 assert.equal(longLine.overflow, 6);
 assert.equal(longLine.note, "trimmed");
+assert.equal(sumU32(new Uint32Array([1, 2, 3])), 6);
+assert.equal(sumU32([1, 2, 3]), 6);
 
 // Render the packaged React component with forwarded RestProps + state updates.
 const pressed = [];

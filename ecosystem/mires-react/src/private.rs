@@ -300,8 +300,10 @@ impl<T> Copy for RawExportProps<T> {}
 /// Zero-copy opaque wrapper carrying a JS props object typed as `T` intersected with pass-through
 /// attributes `E` (`T&Omit<E, keyof T>`) in TypeScript `.d.mts` output.
 ///
-/// Uses `&` without surrounding spaces so `backend/src/dts.rs` inlines the intersection at the
-/// component signature instead of hoisting an internal `RawExportPropsWithExt` type alias.
+/// `backend/src/dts.rs` recognizes this structural-extension template and hoists `T`'s exported
+/// `*Props` alias directly as `{ ...ownFields } & Omit<E, "k1" | "k2">` (or `E` for zero-field
+/// rest-only carriers) so callers importing `export type FooProps` receive the complete component
+/// props without leaking an internal helper alias.
 #[mires::js_opaque(ts = "T&Omit<E, keyof T>")]
 pub struct RawExportPropsWithExt<T, E>(mires::HostHandle, core::marker::PhantomData<fn(T, E)>);
 

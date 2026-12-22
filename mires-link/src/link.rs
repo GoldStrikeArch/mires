@@ -955,16 +955,31 @@ impl<'a> DedupedTable<'a> {
         let mut table =
             dedup_with_source_ranks(dcx, inputs.items, &inputs.source_ranks, conflicts.as_mut());
         if let Some(main_sym) = test_main {
+            // Test harnesses always link as a single executable module: strip chunk tags so
+            // `#[js_export(chunk = "...")]` items compile, optimize, and hash identically to
+            // ordinary exports.
+            for item in table.values_mut() {
+                item.linkage.clear_chunk();
+            }
             if let Some(item) = table.get_mut(main_sym) {
                 let sym = JsName::new(main_sym.to_owned());
                 if main_sym == "main" {
                     item.linkage.promote_to_exported(sym);
                 } else {
-                    item.linkage.ensure_fixed_name(sym);
+                    match &item.linkage {
+                        crate::item::Linkage::Internal => {
+                            item.linkage = crate::item::Linkage::rooted(sym);
+                        }
+                        crate::item::Linkage::Fixed { name } => {
+                            item.linkage = crate::item::Linkage::rooted(name.clone());
+                        }
+                        crate::item::Linkage::Rooted { .. }
+                        | crate::item::Linkage::Exported { .. } => {}
+                    }
                 }
             }
         }
-        let config = ResolvedLinkConfig::resolve(dcx, opts, &table, path)?;
+        let config = ResolvedLinkConfig::resolve(dcx, opts, &table, path, test_main)?;
         insert_weak_fallbacks(&mut table, &config.opts);
         Some(Self {
             table,
@@ -1705,6 +1720,10 @@ impl<'a> LoweredProgram<'a> {
                 shared_name,
                 chunks,
             } => {
+                debug_assert!(
+                    self.test_main.is_none(),
+                    "test_main must always resolve to LinkTarget::Single"
+                );
                 // The partition owns all split layouts, including the primary module. An item
                 // reachable from the primary may actually need to be initialized in shared.
                 let planned = chunks::plan_chunks(
@@ -4598,8 +4617,8 @@ assert.strictEqual(get_drops(), 2);
         let off_opts = Opts::default().with_discover_chunks(DiscoverChunks::Off);
         assert!(!is_chunked(&off_opts, &table));
         let dcx = Sink::new();
-        let cfg =
-            ResolvedLinkConfig::resolve(&dcx, &off_opts, &table, None).expect("valid off opts");
+        let cfg = ResolvedLinkConfig::resolve(&dcx, &off_opts, &table, None, None)
+            .expect("valid off opts");
         assert_eq!(dcx.errors(), 0);
         assert!(!cfg.is_split());
         assert!(cfg.opts.chunks().is_empty());
@@ -4611,12 +4630,12 @@ assert.strictEqual(get_drops(), 2);
             .with_runtime(RuntimeDelivery::None);
         assert!(is_chunked(&esm_opts, &table));
         let dcx_no_out = Sink::new();
-        assert!(ResolvedLinkConfig::resolve(&dcx_no_out, &esm_opts, &table, None).is_none());
+        assert!(ResolvedLinkConfig::resolve(&dcx_no_out, &esm_opts, &table, None, None).is_none());
         assert_eq!(dcx_no_out.errors(), 1);
 
         let out_path = dir.join("app.js");
         let dcx = Sink::new();
-        let cfg = ResolvedLinkConfig::resolve(&dcx, &esm_opts, &table, Some(&out_path))
+        let cfg = ResolvedLinkConfig::resolve(&dcx, &esm_opts, &table, Some(&out_path), None)
             .expect("discovered chunks");
         assert_eq!(dcx.errors(), 0);
         assert_eq!(
@@ -4681,7 +4700,7 @@ assert.strictEqual(get_drops(), 2);
             )])
             .unwrap();
         let dcx = Sink::new();
-        let cfg = ResolvedLinkConfig::resolve(&dcx, &dedup_opts, &table, Some(&out_path))
+        let cfg = ResolvedLinkConfig::resolve(&dcx, &dedup_opts, &table, Some(&out_path), None)
             .expect("dedup succeeds");
         assert_eq!(dcx.errors(), 0);
         assert_eq!(cfg.opts.chunks().len(), 2);
@@ -4696,7 +4715,8 @@ assert.strictEqual(get_drops(), 2);
             .unwrap();
         let dcx = Sink::new();
         assert!(
-            ResolvedLinkConfig::resolve(&dcx, &conflict_opts, &table, Some(&out_path)).is_none()
+            ResolvedLinkConfig::resolve(&dcx, &conflict_opts, &table, Some(&out_path), None)
+                .is_none()
         );
         assert_eq!(dcx.errors(), 1);
 
@@ -4706,10 +4726,14 @@ assert.strictEqual(get_drops(), 2);
             .try_with_shared_chunk(crate::opts::ChunkName::parse("counter").unwrap())
             .unwrap();
         let dcx = Sink::new();
-        assert!(
-            ResolvedLinkConfig::resolve(&dcx, &shared_clash_opts, &table, Some(&out_path))
-                .is_none()
-        );
+        assert!(ResolvedLinkConfig::resolve(
+            &dcx,
+            &shared_clash_opts,
+            &table,
+            Some(&out_path),
+            None
+        )
+        .is_none());
         assert_eq!(dcx.errors(), 1);
 
         // 7. Two different exported items claiming the same discovered chunk name group cleanly
@@ -4728,7 +4752,7 @@ assert.strictEqual(get_drops(), 2);
         fs::create_dir_all(&mjs_dir).unwrap();
         let mjs_out = mjs_dir.join("app.mjs");
         let dcx = Sink::new();
-        let cfg = ResolvedLinkConfig::resolve(&dcx, &mjs_opts, &multi_table, Some(&mjs_out))
+        let cfg = ResolvedLinkConfig::resolve(&dcx, &mjs_opts, &multi_table, Some(&mjs_out), None)
             .expect("multi-root chunk");
         assert_eq!(dcx.errors(), 0);
         assert_eq!(cfg.opts.chunks().len(), 1);
@@ -5953,5 +5977,501 @@ assert.strictEqual(get_drops(), 2);
             dcx.errors() >= 1,
             "wasm-bindgen `wbg` external import must fail the link with actionable advice"
         );
+    }
+
+    #[test]
+    fn test_main_with_chunked_js_export_emits_single_esm_unit_exporting_main() {
+        use std::process::Command;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use mires_jsast::artifact::{manifest_path, ValidatedManifest, VerifiedManifest};
+
+        use crate::opts::{ChunkExt, ChunkName, MinifyMode};
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "mires-link-test-main-chunked-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        if dir.exists() {
+            fs::remove_dir_all(&dir).unwrap();
+        }
+        fs::create_dir_all(&dir).unwrap();
+
+        let main_sym = "next_app$main$h0123456789abcdef";
+        let make_items = || -> Vec<LinkItem> {
+            let mut helper = duplicate(
+                "format_helper",
+                "function format_helper(ready) { return ready ? 'ready' : 'idle'; }\n",
+                Some(1),
+                Some(1),
+            );
+            helper.linkage = Linkage::internal();
+
+            let mut format_status = duplicate(
+                "formatStatus",
+                "function formatStatus(ready) { return 'status:' + format_helper(ready); }\n",
+                Some(2),
+                Some(2),
+            );
+            format_status
+                .refs
+                .insert(JsName::new("format_helper".to_owned()));
+            format_status.linkage =
+                Linkage::exported("formatStatus".into()).with_chunk("logic".to_owned());
+
+            let mut test_main_item = duplicate(
+                main_sym,
+                &format!("function {main_sym}() {{ return formatStatus(true); }}\n"),
+                Some(3),
+                Some(3),
+            );
+            test_main_item
+                .refs
+                .insert(JsName::new("formatStatus".to_owned()));
+            test_main_item.linkage = Linkage::internal();
+
+            vec![helper, format_status, test_main_item]
+        };
+
+        // 1. `ResolvedLinkConfig::resolve` always selects `LinkTarget::Single` when `test_main`
+        //    is present, even with `DiscoverChunks::Auto`, no output path, explicit `--chunk`,
+        //    or colliding chunk/shared names, without emitting spurious chunk diagnostics.
+        let table: BTreeMap<JsName, LinkItem> = make_items()
+            .into_iter()
+            .map(|item| (item.name.clone(), item))
+            .collect();
+        let auto_opts = Opts::default()
+            .with_discover_chunks(DiscoverChunks::Auto)
+            .with_runtime(RuntimeDelivery::None);
+        let dcx = Sink::new();
+        let cfg = ResolvedLinkConfig::resolve(&dcx, &auto_opts, &table, None, Some(main_sym))
+            .expect("test_main must skip chunk discovery even without output path");
+        assert_eq!(dcx.errors(), 0);
+        assert!(!cfg.is_split());
+        assert_eq!(cfg.opts.discover_chunks(), DiscoverChunks::Off);
+        assert!(cfg.opts.chunks().is_empty());
+        assert!(cfg.opts.roots().iter().any(|root| root == main_sym));
+        assert!(!is_chunked(&cfg.opts, &table));
+
+        let explicit_opts = auto_opts
+            .clone()
+            .try_with_chunks(vec![(
+                ChunkName::parse("logic").unwrap(),
+                "formatStatus".to_owned(),
+            )])
+            .unwrap()
+            .try_with_shared_chunk(ChunkName::parse("shared").unwrap())
+            .unwrap();
+        let colliding_out = dir.join("logic.mjs");
+        let dcx = Sink::new();
+        let cfg = ResolvedLinkConfig::resolve(
+            &dcx,
+            &explicit_opts,
+            &table,
+            Some(&colliding_out),
+            Some(main_sym),
+        )
+        .expect("test_main must ignore explicit chunks and colliding output names");
+        assert_eq!(dcx.errors(), 0);
+        assert!(!cfg.is_split());
+        assert_eq!(cfg.opts.discover_chunks(), DiscoverChunks::Off);
+        assert!(cfg.opts.chunks().is_empty());
+
+        // 2. Full single-unit link with default `DiscoverChunks::Auto` emits one ESM unit
+        //    exporting `main()`, pins and roots `test_main`, and writes no chunk sidecars.
+        let single_dir = dir.join("single");
+        fs::create_dir_all(&single_dir).unwrap();
+        let out_path = single_dir.join("test_bin.mjs");
+        let dcx = Sink::new();
+        let emitted = resolve(
+            &dcx,
+            &auto_opts.clone().with_chunk_ext(ChunkExt::Mjs),
+            &BTreeMap::new(),
+            make_items(),
+            "next_app",
+            Some(&out_path),
+            Some(main_sym),
+        );
+        assert_eq!(dcx.errors(), 0);
+        fs::write(&out_path, emitted.as_bytes()).unwrap();
+        assert!(
+            emitted.contains(&format!("function {main_sym}(")),
+            "expected test_main definition:\n{emitted}"
+        );
+        assert!(
+            emitted.contains(&format!(
+                "export function main() {{ return {main_sym}(); }}"
+            )),
+            "expected synthesized main() export:\n{emitted}"
+        );
+        assert!(
+            emitted.contains("function formatStatus("),
+            "expected chunked export body in single unit:\n{emitted}"
+        );
+        for forbidden in [
+            "logic.js",
+            "logic.mjs",
+            "shared.js",
+            "shared.mjs",
+            "shared.runtime.js",
+            "shared.runtime.mjs",
+        ] {
+            assert!(
+                !single_dir.join(forbidden).exists(),
+                "test harness must not emit split chunk `{forbidden}`"
+            );
+        }
+        let validated = ValidatedManifest::read(&manifest_path(&out_path)).unwrap();
+        assert_eq!(validated.manifest().entries.len(), 1);
+        assert!(validated.manifest().artifacts["test_bin.mjs"]
+            .exports
+            .contains("main"));
+        VerifiedManifest::read_and_verify(&manifest_path(&out_path), &single_dir)
+            .expect("single-unit test manifest must verify");
+
+        // 3. Explicit `--chunk` + minification keeps `test_main` pinned, minifies internals,
+        //    emits no chunks, and executes `main()` end-to-end in Node.
+        let min_dir = dir.join("minified");
+        fs::create_dir_all(&min_dir).unwrap();
+        let min_out = min_dir.join("test_min.mjs");
+        let min_opts = explicit_opts
+            .with_chunk_ext(ChunkExt::Mjs)
+            .with_minify(MinifyMode::All)
+            .with_comments(false);
+        let dcx = Sink::new();
+        let min_emitted = resolve(
+            &dcx,
+            &min_opts,
+            &BTreeMap::new(),
+            make_items(),
+            "next_app",
+            Some(&min_out),
+            Some(main_sym),
+        );
+        assert_eq!(dcx.errors(), 0);
+        fs::write(&min_out, min_emitted.as_bytes()).unwrap();
+        assert!(
+            min_emitted.contains(&format!("function {main_sym}(")),
+            "test_main must remain pinned under minification:\n{min_emitted}"
+        );
+        assert!(
+            !min_emitted.contains("format_helper"),
+            "internal helper should still minify:\n{min_emitted}"
+        );
+        assert!(
+            min_emitted.contains(&format!(
+                "export function main() {{ return {main_sym}(); }}"
+            )),
+            "expected synthesized main() export in minified output:\n{min_emitted}"
+        );
+        assert!(!min_dir.join("logic.mjs").exists());
+        assert!(!min_dir.join("shared.mjs").exists());
+
+        // 4. `js-dev-modules=on` also routes through `LinkTarget::Single` (`DevEsm`) and exports
+        //    `main()` without splitting into named chunks.
+        let dev_dir = dir.join("dev_esm");
+        fs::create_dir_all(&dev_dir).unwrap();
+        let dev_out = dev_dir.join("test_dev.mjs");
+        let dev_opts = auto_opts
+            .clone()
+            .with_chunk_ext(ChunkExt::Mjs)
+            .with_dev_modules(true);
+        let dcx = Sink::new();
+        let dev_emitted = resolve(
+            &dcx,
+            &dev_opts,
+            &BTreeMap::new(),
+            make_items(),
+            "next_app",
+            Some(&dev_out),
+            Some(main_sym),
+        );
+        assert_eq!(dcx.errors(), 0);
+        fs::write(&dev_out, dev_emitted.as_bytes()).unwrap();
+        assert!(
+            dev_emitted.contains(&format!(
+                "export function main() {{ return {main_sym}(); }}"
+            )),
+            "expected synthesized main() export in dev_esm output:\n{dev_emitted}"
+        );
+        assert!(!dev_dir.join("logic.mjs").exists());
+        assert!(!dev_dir.join("shared.mjs").exists());
+
+        // 5. Verify all three emitted test harnesses execute `main()` and call the chunked export.
+        let runner = dir.join("run.mjs");
+        fs::write(
+            &runner,
+            "import assert from 'node:assert';\n\
+             import { main as singleMain } from './single/test_bin.mjs';\n\
+             import { main as minMain } from './minified/test_min.mjs';\n\
+             import { main as devMain } from './dev_esm/test_dev.mjs';\n\
+             assert.strictEqual(singleMain(), 'status:ready');\n\
+             assert.strictEqual(minMain(), 'status:ready');\n\
+             assert.strictEqual(devMain(), 'status:ready');\n",
+        )
+        .unwrap();
+        let out = Command::new("node")
+            .arg(&runner)
+            .output()
+            .expect("node executable must be available");
+        assert!(
+            out.status.success(),
+            "node test_main check failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+
+        // 6. `process_rlib_linkage` with `test_main.is_some()` demotes non-reexported chunked
+        //    dependency exports cleanly to `Linkage::Fixed` (callable by tests without chunking).
+        let mut rlib_items = vec![{
+            let mut item = duplicate(
+                "formatStatus",
+                "function formatStatus(ready) { return ready ? 'ready' : 'idle'; }\n",
+                Some(10),
+                Some(10),
+            );
+            item.linkage = Linkage::exported("formatStatus".into()).with_chunk("logic".to_owned());
+            item
+        }];
+        let mut demoted = BTreeSet::new();
+        process_rlib_linkage(
+            Path::new("libnext_app-01234567.rlib"),
+            &mut rlib_items,
+            &auto_opts,
+            Some(main_sym),
+            &mut demoted,
+        );
+        assert_eq!(
+            rlib_items[0].linkage,
+            Linkage::fixed("formatStatus".into()),
+            "non-reexported rlib chunked export must demote to fixed linkage for test callers"
+        );
+        assert!(rlib_items[0].linkage.chunk().is_none());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn test_main_runs_jir_chunked_export_identically_to_non_chunked_export() {
+        use std::process::Command;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use mires_jsast::artifact::{manifest_path, VerifiedManifest};
+
+        use crate::item::ObjectIdentity;
+        use crate::opts::{ChunkExt, OptimizerConfig};
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "mires-link-test-main-jir-chunked-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        if dir.exists() {
+            fs::remove_dir_all(&dir).unwrap();
+        }
+        fs::create_dir_all(&dir).unwrap();
+
+        let main_sym = "starter$main$h0123456789abcdef";
+        let write_crate_obj = |path: &Path, chunk: Option<&str>| {
+            let export_linkage = match chunk {
+                Some(chunk_name) => {
+                    Linkage::exported("formatStatus".into()).with_chunk(chunk_name.to_owned())
+                }
+                None => Linkage::exported("formatStatus".into()),
+            };
+            let (items, interns) = test_jir_i32_object_items(&[
+                TestJirFnSpec {
+                    name: "formatStatus",
+                    kind: TestJirFnKind::Const(42),
+                    linkage: export_linkage,
+                    debug_path: "starter::format_status",
+                    dts: None,
+                },
+                TestJirFnSpec {
+                    name: main_sym,
+                    kind: TestJirFnKind::Call("formatStatus"),
+                    linkage: Linkage::internal(),
+                    debug_path: "starter::main",
+                    dts: None,
+                },
+            ]);
+            let obj = crate::item::write_object(
+                &items,
+                "starter",
+                &ObjectIdentity::default(),
+                interns,
+                &BTreeMap::new(),
+            );
+            fs::write(path, obj).unwrap();
+        };
+
+        let chunked_obj = dir.join("starter_chunked.rcgu.o");
+        let plain_obj = dir.join("starter_plain.rcgu.o");
+        write_crate_obj(&chunked_obj, Some("logic"));
+        write_crate_obj(&plain_obj, None);
+
+        for (mode_label, optimizer) in [
+            ("dev", OptimizerConfig::default()),
+            ("opt", OptimizerConfig::on()),
+        ] {
+            let chunked_dir = dir.join(format!("{mode_label}_chunked"));
+            let plain_dir = dir.join(format!("{mode_label}_plain"));
+            fs::create_dir_all(&chunked_dir).unwrap();
+            fs::create_dir_all(&plain_dir).unwrap();
+
+            let chunked_out = chunked_dir.join("test.mjs");
+            let plain_out = plain_dir.join("test.mjs");
+            let opts = Opts::default()
+                .with_discover_chunks(DiscoverChunks::Auto)
+                .with_chunk_ext(ChunkExt::Mjs)
+                .with_runtime(RuntimeDelivery::None)
+                .with_optimizer(optimizer)
+                .with_roots(vec![main_sym.to_owned()]);
+
+            let chunked_manifest = Manifest {
+                version: crate::manifest::MANIFEST_VERSION,
+                crate_name: "starter".to_owned(),
+                objects: vec![chunked_obj.clone()],
+                sources: Vec::new(),
+                crate_type: "bin".to_owned(),
+                output: Some(chunked_out.clone()),
+                rlibs: Vec::new(),
+                opts: opts.clone(),
+            };
+            let plain_manifest = Manifest {
+                version: crate::manifest::MANIFEST_VERSION,
+                crate_name: "starter".to_owned(),
+                objects: vec![plain_obj.clone()],
+                sources: Vec::new(),
+                crate_type: "bin".to_owned(),
+                output: Some(plain_out.clone()),
+                rlibs: Vec::new(),
+                opts,
+            };
+
+            assert_eq!(
+                run_with_test_main(&chunked_manifest, Some(main_sym)),
+                0,
+                "{mode_label}: chunked test_main link must succeed"
+            );
+            assert_eq!(
+                run_with_test_main(&plain_manifest, Some(main_sym)),
+                0,
+                "{mode_label}: plain test_main link must succeed"
+            );
+
+            assert!(!chunked_dir.join("logic.mjs").exists());
+            assert!(!chunked_dir.join("shared.mjs").exists());
+
+            let chunked_js = fs::read_to_string(&chunked_out).unwrap();
+            let plain_js = fs::read_to_string(&plain_out).unwrap();
+            assert_eq!(
+                chunked_js, plain_js,
+                "{mode_label}: chunked #[js_export] under test_main must emit identical JS to non-chunked"
+            );
+            assert!(
+                chunked_js.contains(&format!(
+                    "export function main() {{ return {main_sym}(); }}"
+                )),
+                "{mode_label}: expected synthesized main() export:\n{chunked_js}"
+            );
+            VerifiedManifest::read_and_verify(&manifest_path(&chunked_out), &chunked_dir)
+                .expect("chunked test_main manifest must verify");
+        }
+
+        // Also confirm a re-exported dependency `.rlib` containing a chunked export links into
+        // one unit with `main()` when `test_main` is set.
+        let rlib_dir = dir.join("reexport_rlib");
+        fs::create_dir_all(&rlib_dir).unwrap();
+        let dep_rlib = rlib_dir.join("libdep_logic-a1b2c3d4.rlib");
+        let (dep_items, dep_interns) = test_jir_i32_object_items(&[TestJirFnSpec {
+            name: "formatStatus",
+            kind: TestJirFnKind::Const(77),
+            linkage: Linkage::exported("formatStatus".into()).with_chunk("logic".to_owned()),
+            debug_path: "dep_logic::format_status",
+            dts: None,
+        }]);
+        fs::write(
+            &dep_rlib,
+            make_test_rlib_bytes("dep_logic", &dep_items, dep_interns),
+        )
+        .unwrap();
+
+        let test_obj = rlib_dir.join("integration.rcgu.o");
+        let (test_items, test_interns) = test_jir_i32_object_items(&[
+            TestJirFnSpec {
+                name: "starter$unused$h0000000000000000",
+                kind: TestJirFnKind::Const(0),
+                linkage: Linkage::internal(),
+                debug_path: "starter::unused",
+                dts: None,
+            },
+            TestJirFnSpec {
+                name: main_sym,
+                kind: TestJirFnKind::Call("formatStatus"),
+                linkage: Linkage::internal(),
+                debug_path: "starter::main",
+                dts: None,
+            },
+        ]);
+        fs::write(
+            &test_obj,
+            crate::item::write_object(
+                &test_items,
+                "starter",
+                &ObjectIdentity::default(),
+                test_interns,
+                &BTreeMap::new(),
+            ),
+        )
+        .unwrap();
+        let rlib_out = rlib_dir.join("integration.mjs");
+        let rlib_manifest = Manifest {
+            version: crate::manifest::MANIFEST_VERSION,
+            crate_name: "starter".to_owned(),
+            objects: vec![test_obj],
+            sources: Vec::new(),
+            crate_type: "bin".to_owned(),
+            output: Some(rlib_out.clone()),
+            rlibs: vec![dep_rlib],
+            opts: Opts::default()
+                .with_discover_chunks(DiscoverChunks::Auto)
+                .with_chunk_ext(ChunkExt::Mjs)
+                .with_runtime(RuntimeDelivery::None)
+                .with_reexport_crates(vec!["dep_logic".to_owned()]),
+        };
+        assert_eq!(run_with_test_main(&rlib_manifest, Some(main_sym)), 0);
+        assert!(!rlib_dir.join("logic.mjs").exists());
+        assert!(!rlib_dir.join("shared.mjs").exists());
+        VerifiedManifest::read_and_verify(&manifest_path(&rlib_out), &rlib_dir)
+            .expect("reexported-rlib test_main manifest must verify");
+
+        let runner = dir.join("run_jir.mjs");
+        fs::write(
+            &runner,
+            "import assert from 'node:assert';\n\
+             import { main as devMain } from './dev_chunked/test.mjs';\n\
+             import { main as optMain } from './opt_chunked/test.mjs';\n\
+             import { main as rlibMain } from './reexport_rlib/integration.mjs';\n\
+             assert.strictEqual(devMain(), 42);\n\
+             assert.strictEqual(optMain(), 42);\n\
+             assert.strictEqual(rlibMain(), 77);\n",
+        )
+        .unwrap();
+        let out = Command::new("node")
+            .arg(&runner)
+            .output()
+            .expect("node executable must be available");
+        assert!(
+            out.status.success(),
+            "node JIR test_main check failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

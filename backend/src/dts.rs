@@ -49,9 +49,10 @@ pub(crate) enum DtsRenderMode {
     /// Raw internal Rust-to-JS value model (never applies `#[js_export]` wire schemas or
     /// boundary marshaling).
     Raw,
-    /// Marshaled `#[js_export]` boundary surface (`string` for `String`, `T[]` for `Vec<T>`/`&[T]`,
-    /// optional `Option<T>` parameters/fields, unwrapped `Result<T, E>` with `@throws`, native
-    /// host types, export schemas, and JSDoc comments).
+    /// Marshaled `#[js_export]` boundary surface (`string` for `String`, `T[]` for `Vec<T>`,
+    /// `readonly T[]` (plus matching JS `TypedArray` for 8/16/32-bit ints & floats) for input
+    /// `&[T]`, optional `Option<T>` parameters/fields, unwrapped `Result<T, E>` with `@throws`,
+    /// native host types, export schemas, and JSDoc comments).
     JsExport,
 }
 
@@ -82,6 +83,13 @@ enum DtsDirection {
 impl DtsDirection {
     fn default_field_is_optional(self) -> bool {
         matches!(self, Self::Input)
+    }
+
+    fn flip(self) -> Self {
+        match self {
+            Self::Input => Self::Output,
+            Self::Output => Self::Input,
+        }
     }
 }
 
@@ -274,7 +282,8 @@ impl<'tcx> DtsState<'tcx> {
 ///
 /// Under [`DtsRenderMode::JsExport`] (`#[js_export]` / `link_section = "mires.export.v1"`), the
 /// generated TypeScript describes the marshaled JavaScript boundary surface (`string` for
-/// `String`, `T[]` for `Vec<T>`/`&[T]`, `T | undefined` / `field?: T | undefined` (or `field?: T`
+/// `String`, `T[]` for `Vec<T>`, `readonly T[]` (plus matching JS `TypedArray` for 8/16/32-bit
+/// ints & floats) for input `&[T]`, `T | undefined` / `field?: T | undefined` (or `field?: T`
 /// with `skip_if_none`) for `Option<T>`, unwrapped
 /// `T` with `@throws` for top-level `Result<T, E>`, and native types for `JsValue`/`JsString`/
 /// `JsArray`). Under [`DtsRenderMode::Raw`], the signature reflects the raw internal value model
@@ -677,13 +686,90 @@ fn format_int_discriminant(
     }
 }
 
-/// Formats `inner` as a TypeScript array type, parenthesizing unions, intersections, and function
-/// types.
+/// Formats `inner` as a TypeScript array type, parenthesizing unions, intersections, function
+/// types, and `readonly` array/tuple types so element precedence stays exact.
 fn ts_array_type(inner: String) -> String {
-    if inner.contains(" | ") || inner.contains(" & ") || inner.contains(" => ") {
+    if inner.contains(" | ")
+        || inner.contains(" & ")
+        || inner.contains(" => ")
+        || inner.starts_with("readonly ")
+    {
         format!("({inner})[]")
     } else {
         format!("{inner}[]")
+    }
+}
+
+/// Formats `inner` as a TypeScript `readonly` array type for borrowed input slices `&[T]`.
+fn ts_readonly_array_type(inner: String) -> String {
+    format!("readonly {}", ts_array_type(inner))
+}
+
+/// Maps a primitive integer `(signed, width)` to the exact JavaScript `TypedArray` constructor
+/// accepted by `mires-link`'s `export_boundary::emit_in::exact_primitive_ta_kind`, or `None` when
+/// checked marshaling only accepts plain JS `Array`s (`u64`/`i64`/`u128`/`i128` reject
+/// `BigUint64Array`/`BigInt64Array`).
+fn primitive_int_typed_array_ctor(
+    signed: bool,
+    width: mires_object::jir::types::IntWidth,
+) -> Option<&'static str> {
+    use mires_object::jir::types::IntWidth;
+    match (signed, width) {
+        (false, IntWidth::W8) => Some("Uint8Array"),
+        (true, IntWidth::W8) => Some("Int8Array"),
+        (false, IntWidth::W16) => Some("Uint16Array"),
+        (true, IntWidth::W16) => Some("Int16Array"),
+        (false, IntWidth::W32) => Some("Uint32Array"),
+        (true, IntWidth::W32) => Some("Int32Array"),
+        (_, IntWidth::W64 | IntWidth::W128) => None,
+    }
+}
+
+/// Resolves the exact JS `TypedArray` constructor accepted at runtime for a borrowed slice `&[elem]`.
+fn slice_typed_array_ctor<'tcx>(tcx: TyCtxt<'tcx>, elem: Ty<'tcx>) -> Option<&'static str> {
+    if matches!(
+        elem.kind(),
+        ty::Adt(def, _) if classify_boundary(tcx, def.did()) != BoundaryKind::None
+    ) {
+        return None;
+    }
+    let peeled = crate::value::peel_transparent(tcx, elem);
+    if let Some((signed, width)) = crate::value::int_info(tcx, peeled) {
+        return primitive_int_typed_array_ctor(signed, width);
+    }
+    match peeled.kind() {
+        ty::Float(ty::FloatTy::F32) => Some("Float32Array"),
+        ty::Float(ty::FloatTy::F64) => Some("Float64Array"),
+        _ => None,
+    }
+}
+
+/// Formats a borrowed immutable slice `&[T]` on `#[js_export]` boundaries.
+///
+/// - In input position (`slice_js_to_rust`): accepts `readonly T[]` plus the exact matching JS
+///   `TypedArray` when `elem` is a supported 8/16/32-bit integer or IEEE-754 float (with
+///   `Uint8Array` leading for `&[u8]`).
+/// - In output position (`slice_rust_to_js`): emits `Uint8Array` for `&[u8]` and plain `T[]` for
+///   every other element type.
+fn format_borrowed_slice_ts(
+    direction: DtsDirection,
+    elem_ts: String,
+    ta_ctor: Option<&'static str>,
+) -> String {
+    let numeric_ta = if elem_ts == "number" { ta_ctor } else { None };
+    match direction {
+        DtsDirection::Input => {
+            let readonly_arr = ts_readonly_array_type(elem_ts);
+            match numeric_ta {
+                Some("Uint8Array") => format!("Uint8Array | {readonly_arr}"),
+                Some(ctor) => format!("{readonly_arr} | {ctor}"),
+                None => readonly_arr,
+            }
+        }
+        DtsDirection::Output => match numeric_ta {
+            Some("Uint8Array") => "Uint8Array".to_owned(),
+            _ => ts_array_type(elem_ts),
+        },
     }
 }
 
@@ -887,9 +973,11 @@ fn ts_host_box_type<'tcx>(
 }
 
 /// Formats a callable `(Args, Ret)` generic type (`JsFn` / `DisposableCallback`) as
-/// `(arg0: A, ...) => Ret`.
+/// `(arg0: A, ...) => Ret`, flipping [`DtsDirection`] for contravariant parameter positions.
 fn ts_fn_type<'tcx>(state: &mut DtsState<'tcx>, args: ty::GenericArgs<'tcx>, depth: u32) -> String {
     let mut type_args = args.types();
+    let saved_dir = state.direction;
+    state.direction = saved_dir.flip();
     let params_ts = match type_args.next() {
         Some(args_ty) => match args_ty.kind() {
             ty::Tuple(elems) => elems
@@ -902,6 +990,7 @@ fn ts_fn_type<'tcx>(state: &mut DtsState<'tcx>, args: ty::GenericArgs<'tcx>, dep
         },
         None => String::new(),
     };
+    state.direction = saved_dir;
     let ret_ts = match type_args.next() {
         Some(ret_ty) => ts_return_or_void(state, ret_ty, depth + 1),
         None => "void".to_owned(),
@@ -1046,11 +1135,9 @@ fn ts_type<'tcx>(state: &mut DtsState<'tcx>, ty: Ty<'tcx>, depth: u32) -> String
         ty::Ref(_, pointee, mutbl) => {
             if is_js_export && !mutbl.is_mut() {
                 if let ty::Slice(elem) = pointee.kind() {
-                    if matches!(elem.kind(), ty::Uint(ty::UintTy::U8)) {
-                        return "Uint8Array".to_owned();
-                    }
+                    let ta_ctor = slice_typed_array_ctor(tcx, elem);
                     let elem_ts = ts_type(state, elem, depth + 1);
-                    return ts_array_type(elem_ts);
+                    return format_borrowed_slice_ts(state.direction, elem_ts, ta_ctor);
                 }
             }
             match crate::value::is_slot(tcx, ty)
@@ -1185,6 +1272,173 @@ fn generic_interface_decl(
     }
 }
 
+/// Recognizes a `#[js_opaque]` structural-extension template of the form
+/// `<Base> & Omit<<Ext>, keyof <Base>>` (with optional whitespace around `&`, `<`, `,`, `>`),
+/// returning `(base_param_idx, ext_param_idx)` when both name distinct generic type parameters.
+fn parse_struct_omit_ext_template(
+    template: &str,
+    param_names: &[String],
+) -> Option<(usize, usize)> {
+    let trimmed = template.trim();
+    let (lhs, rhs) = trimmed.split_once('&')?;
+    let base_name = lhs.trim();
+    if base_name.is_empty() {
+        return None;
+    }
+    let omit_inner = rhs
+        .trim()
+        .strip_prefix("Omit")?
+        .trim_start()
+        .strip_prefix('<')?
+        .strip_suffix('>')?;
+    let (ext_part, keyof_part) = omit_inner.split_once(',')?;
+    let ext_name = ext_part.trim();
+    let keyof_target = keyof_part.trim().strip_prefix("keyof")?;
+    if !keyof_target.starts_with(char::is_whitespace) || keyof_target.trim() != base_name {
+        return None;
+    }
+    let base_idx = param_names
+        .iter()
+        .position(|name| !name.is_empty() && name == base_name)?;
+    let ext_idx = param_names
+        .iter()
+        .position(|name| !name.is_empty() && name == ext_name)?;
+    (base_idx != ext_idx).then_some((base_idx, ext_idx))
+}
+
+/// Normalizes bare `&` intersection operators (outside string/template literals) to `" & "`
+/// so compact `#[js_opaque]` intersection templates render idiomatically in `.d.mts` output.
+fn format_ts_intersection_spacing(ty: &str) -> String {
+    let bytes = ty.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len + 4);
+    let mut i = 0;
+    while i < len {
+        let b = bytes[i];
+        if matches!(b, b'"' | b'\'' | b'`') {
+            let quote = b;
+            let start = i;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' {
+                    i += 1;
+                    if i < len {
+                        let escaped = ty[i..].chars().next().expect("valid utf-8 boundary");
+                        i += escaped.len_utf8();
+                    }
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                let next = ty[i..].chars().next().expect("valid utf-8 boundary");
+                i += next.len_utf8();
+            }
+            out.push_str(&ty[start..i]);
+            continue;
+        }
+        if b == b'&' {
+            if !out.ends_with(' ') && !out.is_empty() {
+                out.push(' ');
+            }
+            out.push('&');
+            if i + 1 < len && bytes[i + 1] != b' ' {
+                out.push(' ');
+            }
+            i += 1;
+            continue;
+        }
+        let ch = ty[i..].chars().next().expect("valid utf-8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Formats the RHS body of an extended named props alias:
+/// - with own fields: `{ ... } & Omit<Ext, "k1" | "k2">`
+/// - with zero own fields (rest-only): `Ext`
+fn format_struct_omit_ext_body(
+    members: &[DocumentedText],
+    js_keys: &[String],
+    ext_ts: &str,
+) -> String {
+    debug_assert_eq!(members.len(), js_keys.len());
+    if members.is_empty() {
+        return ext_ts.to_owned();
+    }
+    let own_obj = object_with_docs(members);
+    let omit_keys = js_keys
+        .iter()
+        .map(|key| quote_ts_string(key))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    format!("{own_obj} & Omit<{ext_ts}, {omit_keys}>")
+}
+
+/// Hoists a `Base & Omit<Ext, keyof Base>` opaque wrapper directly under `base_ty`'s exported
+/// nominal alias name so TypeScript callers importing `FooProps` get both declared fields and
+/// pass-through attributes (and rest-only zero-field carriers emit `export type FooProps = Ext`).
+fn render_struct_omit_ext<'tcx>(
+    state: &mut DtsState<'tcx>,
+    wrapper_ty: Ty<'tcx>,
+    def_id: DefId,
+    args: ty::GenericArgs<'tcx>,
+    base_ty: Ty<'tcx>,
+    ext_ty: Ty<'tcx>,
+    depth: u32,
+) -> Option<String> {
+    debug_assert_eq!(state.mode, DtsRenderMode::JsExport);
+    let tcx = state.tcx;
+    let ty::Adt(base_def, base_args) = base_ty.kind() else {
+        return None;
+    };
+    if base_def.is_enum()
+        || base_def.repr().transparent()
+        || classify_boundary(tcx, base_def.did()) != BoundaryKind::None
+        || crate::jir::classify::unsupported_export_boundary_reason(tcx, base_ty).is_some()
+    {
+        return None;
+    }
+    let variant = base_def.non_enum_variant();
+    let is_tuple_struct = !variant.fields.is_empty()
+        && variant
+            .fields
+            .iter()
+            .enumerate()
+            .all(|(i, f)| f.name.as_str() == i.to_string());
+    if is_tuple_struct {
+        return None;
+    }
+
+    if let Some(existing) = state.resolved_names.get(&wrapper_ty) {
+        return Some(existing.clone());
+    }
+    let preferred = ts_short_name(tcx, base_ty);
+    let name = state.claim_name(wrapper_ty, preferred);
+    state.resolved_names.insert(wrapper_ty, name.clone());
+    state.reserve_pending_decl(&name);
+
+    let schema = crate::naming::export_schema(tcx, base_def.did());
+    let ctx = VariantFieldsCtx {
+        def_id: base_def.did(),
+        flavor: AdtFlavor::Struct,
+        args: base_args,
+        depth,
+        mode: state.mode.with_schema(schema.as_ref()),
+    };
+    let (members, js_keys) = render_variant_fields_with_keys(state, &ctx, variant);
+    let raw_ext_ts = ts_type(state, ext_ty, depth + 1);
+    let ext_ts = format_ts_intersection_spacing(&raw_ext_ts);
+
+    let raw_body = format_struct_omit_ext_body(&members, &js_keys, &ext_ts);
+    let body = attach_def_docs(tcx, base_def.did(), state.mode, raw_body);
+    state.define_decl(&name, body);
+    register_interface_ts_deps(state, def_id, args, depth);
+    Some(name)
+}
+
 /// Renders a `#[js_opaque]` ADT's TypeScript representation, hoisting structural `#[js_interface]`
 /// shapes (including generic interfaces) into named exported aliases, substituting concrete
 /// generic type arguments into inline `ts = "..."` templates, and disambiguating generic branded
@@ -1248,6 +1502,21 @@ fn render_explicit_opaque_ts<'tcx>(
     }
 
     let param_names = opaque_type_param_names(state.tcx, def_id, args);
+    if is_js_export && param_names.len() == type_args.len() {
+        if let Some((base_idx, ext_idx)) = parse_struct_omit_ext_template(&template, &param_names) {
+            if let Some(name) = render_struct_omit_ext(
+                state,
+                ty,
+                def_id,
+                args,
+                type_args[base_idx],
+                type_args[ext_idx],
+                depth,
+            ) {
+                return name;
+            }
+        }
+    }
     if is_js_export
         && is_structural_interface_template(&template)
         && param_names.len() == type_args.len()
@@ -1572,10 +1841,21 @@ fn render_variant_fields<'tcx>(
     ctx: &VariantFieldsCtx<'_, 'tcx>,
     variant: &ty::VariantDef,
 ) -> Vec<DocumentedText> {
+    render_variant_fields_with_keys(state, ctx, variant).0
+}
+
+/// Like [`render_variant_fields`], also returning each emitted member's unquoted JS property key
+/// in lockstep order (used for `Omit<Ext, "k1" | "k2">` on extended component props).
+fn render_variant_fields_with_keys<'tcx>(
+    state: &mut DtsState<'tcx>,
+    ctx: &VariantFieldsCtx<'_, 'tcx>,
+    variant: &ty::VariantDef,
+) -> (Vec<DocumentedText>, Vec<String>) {
     let tcx = state.tcx;
     let variant_opt = ctx.flavor.is_enum().then(|| variant.name.as_str());
     let direction = state.direction;
     let mut members = Vec::with_capacity(variant.fields.len());
+    let mut js_keys = Vec::with_capacity(variant.fields.len());
     for (field_idx, field) in variant.fields.iter_enumerated() {
         let rust_field = field.name.as_str();
         match ctx.mode {
@@ -1608,7 +1888,9 @@ fn render_variant_fields<'tcx>(
                     nullability,
                     ty_ts: &ty_ts,
                 };
-                if let Some(member) = schema_field_member(schema, &spec, direction) {
+                if let Some((key, member)) = schema_field_member_with_key(schema, &spec, direction)
+                {
+                    js_keys.push(key.to_owned());
                     members.push(DocumentedText {
                         docs: extract_def_docs(tcx, field.did),
                         text: member,
@@ -1618,16 +1900,19 @@ fn render_variant_fields<'tcx>(
             AdtRenderMode::Raw => {
                 let rust_field_ty = tcx
                     .normalize_erasing_regions(crate::value::typing_env(), field.ty(tcx, ctx.args));
-                let field_name = crate::naming::raw_internal_field_rename(
+                let raw_rename = crate::naming::raw_internal_field_rename(
                     tcx,
                     ctx.def_id,
                     ctx.flavor.is_enum(),
                     variant,
                     field_idx,
-                )
-                .map(|renamed| format_ts_prop_key(&renamed))
-                .unwrap_or_else(|| rust_field.to_owned());
+                );
+                let field_name = raw_rename
+                    .as_deref()
+                    .map(format_ts_prop_key)
+                    .unwrap_or_else(|| rust_field.to_owned());
                 let field_ty = ts_type(state, rust_field_ty, ctx.depth + 1);
+                js_keys.push(raw_rename.unwrap_or_else(|| rust_field.to_owned()));
                 members.push(DocumentedText {
                     docs: Vec::new(),
                     text: format!("{field_name}: {field_ty}"),
@@ -1635,7 +1920,7 @@ fn render_variant_fields<'tcx>(
             }
         }
     }
-    members
+    (members, js_keys)
 }
 
 /// Formats one exported struct/variant field member according to `schema` (`skip`, `default`,
@@ -1645,11 +1930,20 @@ fn render_variant_fields<'tcx>(
 /// property for `Option::None`. Under TypeScript `--exactOptionalPropertyTypes`, `key?: T`
 /// forbids `undefined` values on present own properties, so non-`skip_if_none` `Option<T>` fields
 /// render `key?: T | undefined` consistently across input and output positions.
+#[cfg(test)]
 fn schema_field_member(
     schema: Option<&ExportSchemaWire>,
     field: &ExportFieldSpec<'_>,
     direction: DtsDirection,
 ) -> Option<String> {
+    schema_field_member_with_key(schema, field, direction).map(|(_, member)| member)
+}
+
+fn schema_field_member_with_key<'a>(
+    schema: Option<&'a ExportSchemaWire>,
+    field: &ExportFieldSpec<'a>,
+    direction: DtsDirection,
+) -> Option<(&'a str, String)> {
     let flags = schema.map_or(ExportFieldFlags::NONE, |s| {
         s.field_flags(field.variant, field.rust_field)
     });
@@ -1660,23 +1954,24 @@ fn schema_field_member(
         .and_then(|s| s.field_js_name(field.variant, field.rust_field))
         .unwrap_or(field.default_key);
     let formatted_key = format_ts_prop_key(key);
-    match field.nullability {
+    let member = match field.nullability {
         FieldNullability::Option => {
             if flags.skip_if_none() {
-                Some(format!("{formatted_key}?: {}", field.ty_ts))
+                format!("{formatted_key}?: {}", field.ty_ts)
             } else {
                 let nullable_ty = ts_type_with_undefined(field.ty_ts);
-                Some(format!("{formatted_key}?: {nullable_ty}"))
+                format!("{formatted_key}?: {nullable_ty}")
             }
         }
         FieldNullability::Required => {
             if direction.default_field_is_optional() && flags.is_default() {
-                Some(format!("{formatted_key}?: {}", field.ty_ts))
+                format!("{formatted_key}?: {}", field.ty_ts)
             } else {
-                Some(format!("{formatted_key}: {}", field.ty_ts))
+                format!("{formatted_key}: {}", field.ty_ts)
             }
         }
-    }
+    };
+    Some((key, member))
 }
 
 fn attach_def_docs(tcx: TyCtxt<'_>, def_id: DefId, mode: DtsRenderMode, body: String) -> String {
@@ -2716,5 +3011,283 @@ mod tests {
             ),
             Some("retries: number".to_owned())
         );
+    }
+
+    #[test]
+    fn struct_omit_ext_template_parsing_spacing_and_body_formatting() {
+        let params = vec!["T".to_owned(), "E".to_owned()];
+        assert_eq!(
+            parse_struct_omit_ext_template("T&Omit<E, keyof T>", &params),
+            Some((0, 1))
+        );
+        assert_eq!(
+            parse_struct_omit_ext_template("T & Omit<E, keyof T>", &params),
+            Some((0, 1))
+        );
+        assert_eq!(
+            parse_struct_omit_ext_template("E & Omit<T, keyof E>", &params),
+            Some((1, 0))
+        );
+        assert_eq!(parse_struct_omit_ext_template("T", &params), None);
+        assert_eq!(parse_struct_omit_ext_template("E", &params), None);
+        assert_eq!(
+            parse_struct_omit_ext_template("T & Omit<E, keyof E>", &params),
+            None
+        );
+        assert_eq!(
+            parse_struct_omit_ext_template("T & Omit<T, keyof T>", &params),
+            None
+        );
+        assert_eq!(
+            parse_struct_omit_ext_template("T & Omit<E, keyofT>", &params),
+            None
+        );
+        assert_eq!(
+            parse_struct_omit_ext_template("BaseProps & { items: T[] }", &params),
+            None
+        );
+
+        let btn_raw =
+            "React.ButtonHTMLAttributes<HTMLButtonElement>&React.RefAttributes<HTMLButtonElement>";
+        let btn_spaced = format_ts_intersection_spacing(btn_raw);
+        assert_eq!(
+            btn_spaced,
+            "React.ButtonHTMLAttributes<HTMLButtonElement> & React.RefAttributes<HTMLButtonElement>"
+        );
+        assert_eq!(format_ts_intersection_spacing(&btn_spaced), btn_spaced);
+        assert_eq!(
+            format_ts_intersection_spacing("Record<string, unknown>"),
+            "Record<string, unknown>"
+        );
+        assert_eq!(format_ts_intersection_spacing("\"a&b\"&C"), "\"a&b\" & C");
+
+        // Declared props + rest: inline own object intersected with Omit<Ext, "k1" | "k2">.
+        let members = vec![
+            DocumentedText {
+                docs: Vec::new(),
+                text: "label: string".to_owned(),
+            },
+            DocumentedText {
+                docs: Vec::new(),
+                text: "variant?: string | undefined".to_owned(),
+            },
+        ];
+        let keys = vec!["label".to_owned(), "variant".to_owned()];
+        assert_eq!(
+            format_struct_omit_ext_body(&members, &keys, &btn_spaced),
+            "{ label: string; variant?: string | undefined } & Omit<React.ButtonHTMLAttributes<HTMLButtonElement> & React.RefAttributes<HTMLButtonElement>, \"label\" | \"variant\">"
+        );
+
+        // Documented declared props preserve field JSDoc comments inside the extended alias.
+        let doc_members = vec![
+            DocumentedText {
+                docs: vec!["Button text.".to_owned()],
+                text: "label: string".to_owned(),
+            },
+            DocumentedText {
+                docs: Vec::new(),
+                text: "onClick?: ((arg0: string) => void) | undefined".to_owned(),
+            },
+        ];
+        let doc_keys = vec!["label".to_owned(), "onClick".to_owned()];
+        assert_eq!(
+            format_struct_omit_ext_body(&doc_members, &doc_keys, &btn_spaced),
+            "{\n  /** Button text. */\n  label: string;\n  onClick?: ((arg0: string) => void) | undefined;\n} & Omit<React.ButtonHTMLAttributes<HTMLButtonElement> & React.RefAttributes<HTMLButtonElement>, \"label\" | \"onClick\">"
+        );
+
+        // Rest-only (zero declared fields) emits the pass-through attribute type directly.
+        assert_eq!(
+            format_struct_omit_ext_body(&[], &[], &btn_spaced),
+            btn_spaced
+        );
+        assert_eq!(
+            format_struct_omit_ext_body(&[], &[], "React.SVGProps<SVGSVGElement>"),
+            "React.SVGProps<SVGSVGElement>"
+        );
+        assert_eq!(
+            format_struct_omit_ext_body(&[], &[], "Record<string, unknown>"),
+            "Record<string, unknown>"
+        );
+    }
+
+    #[test]
+    fn empty_string_unit_enum_variant_rename_formats_clean_string_literal_union() {
+        use mires_marker_abi::export::{
+            encode_export_schema, parse_export_schema, ExportVariantWire,
+        };
+
+        let schema = ExportSchemaWire::for_enum(
+            None,
+            vec![
+                ExportVariantWire {
+                    rust_variant: "Auto".to_owned(),
+                    js_name: String::new(),
+                },
+                ExportVariantWire {
+                    rust_variant: "Ltr".to_owned(),
+                    js_name: "ltr".to_owned(),
+                },
+                ExportVariantWire {
+                    rust_variant: "Rtl".to_owned(),
+                    js_name: "rtl".to_owned(),
+                },
+            ],
+            Vec::new(),
+        );
+        let roundtripped =
+            parse_export_schema(&encode_export_schema(&schema)).expect("empty variant round-trips");
+        let mode = DtsRenderMode::JsExport.with_schema(Some(&roundtripped));
+
+        let arms: Vec<DocumentedText> = ["Auto", "Ltr", "Rtl"]
+            .into_iter()
+            .map(|rust_var| DocumentedText {
+                docs: Vec::new(),
+                text: quote_ts_string(resolve_enum_variant_name(mode, rust_var)),
+            })
+            .collect();
+        let union_ts = format_union_arms(&arms);
+        assert_eq!(union_ts, "\"\" | \"ltr\" | \"rtl\"");
+        assert_eq!(
+            ts_type_with_undefined(&union_ts),
+            "\"\" | \"ltr\" | \"rtl\" | undefined"
+        );
+        assert_eq!(format_enum_tag_member(mode, ""), "TAG: \"\"");
+    }
+
+    #[test]
+    fn borrowed_slice_typed_array_and_readonly_formatting_matches_runtime() {
+        use mires_object::jir::types::IntWidth;
+
+        // Exact mapping matching `export_boundary::emit_in::exact_primitive_ta_kind`.
+        assert_eq!(
+            primitive_int_typed_array_ctor(false, IntWidth::W8),
+            Some("Uint8Array")
+        );
+        assert_eq!(
+            primitive_int_typed_array_ctor(true, IntWidth::W8),
+            Some("Int8Array")
+        );
+        assert_eq!(
+            primitive_int_typed_array_ctor(false, IntWidth::W16),
+            Some("Uint16Array")
+        );
+        assert_eq!(
+            primitive_int_typed_array_ctor(true, IntWidth::W16),
+            Some("Int16Array")
+        );
+        assert_eq!(
+            primitive_int_typed_array_ctor(false, IntWidth::W32),
+            Some("Uint32Array")
+        );
+        assert_eq!(
+            primitive_int_typed_array_ctor(true, IntWidth::W32),
+            Some("Int32Array")
+        );
+        // 64-bit & 128-bit slices reject BigInt64Array/BigUint64Array in checked marshaling.
+        assert_eq!(primitive_int_typed_array_ctor(false, IntWidth::W64), None);
+        assert_eq!(primitive_int_typed_array_ctor(true, IntWidth::W64), None);
+        assert_eq!(primitive_int_typed_array_ctor(false, IntWidth::W128), None);
+        assert_eq!(primitive_int_typed_array_ctor(true, IntWidth::W128), None);
+
+        // Input direction: exact TypedArray + readonly number[] for supported primitive slices.
+        assert_eq!(
+            format_borrowed_slice_ts(DtsDirection::Input, "number".to_owned(), Some("Uint8Array")),
+            "Uint8Array | readonly number[]"
+        );
+        assert_eq!(
+            format_borrowed_slice_ts(DtsDirection::Input, "number".to_owned(), Some("Int8Array")),
+            "readonly number[] | Int8Array"
+        );
+        assert_eq!(
+            format_borrowed_slice_ts(
+                DtsDirection::Input,
+                "number".to_owned(),
+                Some("Uint16Array")
+            ),
+            "readonly number[] | Uint16Array"
+        );
+        assert_eq!(
+            format_borrowed_slice_ts(DtsDirection::Input, "number".to_owned(), Some("Int16Array")),
+            "readonly number[] | Int16Array"
+        );
+        assert_eq!(
+            format_borrowed_slice_ts(
+                DtsDirection::Input,
+                "number".to_owned(),
+                Some("Uint32Array")
+            ),
+            "readonly number[] | Uint32Array"
+        );
+        assert_eq!(
+            format_borrowed_slice_ts(DtsDirection::Input, "number".to_owned(), Some("Int32Array")),
+            "readonly number[] | Int32Array"
+        );
+        assert_eq!(
+            format_borrowed_slice_ts(
+                DtsDirection::Input,
+                "number".to_owned(),
+                Some("Float32Array")
+            ),
+            "readonly number[] | Float32Array"
+        );
+        assert_eq!(
+            format_borrowed_slice_ts(
+                DtsDirection::Input,
+                "number".to_owned(),
+                Some("Float64Array")
+            ),
+            "readonly number[] | Float64Array"
+        );
+        // Non-TypedArray slices (`u64`/`i64`, structs, unions, nested slices).
+        assert_eq!(
+            format_borrowed_slice_ts(DtsDirection::Input, "bigint".to_owned(), None),
+            "readonly bigint[]"
+        );
+        assert_eq!(
+            format_borrowed_slice_ts(DtsDirection::Input, "TaskItem".to_owned(), None),
+            "readonly TaskItem[]"
+        );
+        assert_eq!(
+            format_borrowed_slice_ts(DtsDirection::Input, "number | undefined".to_owned(), None),
+            "readonly (number | undefined)[]"
+        );
+        assert_eq!(
+            ts_readonly_array_type("readonly string[]".to_owned()),
+            "readonly (readonly string[])[]"
+        );
+        assert_eq!(
+            ts_array_type("readonly string[]".to_owned()),
+            "(readonly string[])[]"
+        );
+        assert_eq!(
+            ts_type_with_undefined("readonly number[] | Uint32Array"),
+            "readonly number[] | Uint32Array | undefined"
+        );
+
+        // Output direction: `Uint8Array` for `&[u8]`, plain `T[]` for all other slices.
+        assert_eq!(
+            format_borrowed_slice_ts(
+                DtsDirection::Output,
+                "number".to_owned(),
+                Some("Uint8Array")
+            ),
+            "Uint8Array"
+        );
+        assert_eq!(
+            format_borrowed_slice_ts(
+                DtsDirection::Output,
+                "number".to_owned(),
+                Some("Uint32Array")
+            ),
+            "number[]"
+        );
+        assert_eq!(
+            format_borrowed_slice_ts(DtsDirection::Output, "bigint".to_owned(), None),
+            "bigint[]"
+        );
+
+        // Direction flip for contravariant callback parameter variance.
+        assert_eq!(DtsDirection::Input.flip(), DtsDirection::Output);
+        assert_eq!(DtsDirection::Output.flip(), DtsDirection::Input);
     }
 }

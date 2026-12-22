@@ -242,6 +242,7 @@ next_dir="$tmp/demo-next"
 "$cargo_mires" new "$next_dir" --template nextjs --mires-path "$root"
 cp "$root/Cargo.lock" "$next_dir/Cargo.lock"
 "${cargo_host[@]}" test --manifest-path "$next_dir/Cargo.toml" --target-dir "$target_dir"
+"$cargo_mires" test --manifest-path "$next_dir/Cargo.toml" --target-dir "$target_dir" --mires-root "$root"
 
 NEXT_DIR="$next_dir" TARGET_DIR="$target_dir" CARGO_MIRES="$cargo_mires" MIRES_ROOT="$root" \
 	node --input-type=module <<'EOF'

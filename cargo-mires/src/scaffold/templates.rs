@@ -160,7 +160,7 @@ source-map = true
 unexpected_cfgs = {{ level = "warn", check-cfg = ['cfg(mires)'] }}
 "#,
             mires = deps.mires,
-            mires_react = deps.mires_react,
+            mires_react = deps.mires_react_spec(include_ssr),
             mires_web = deps.mires_web
         ),
     );
@@ -563,7 +563,12 @@ mod tests {
 
     files.insert(
         rel_path(&["next.config.mjs"]),
-        deps.nextjs_config(".", "{ reactStrictMode: true }", false),
+        deps.nextjs_config_with_chunks(
+            ".",
+            "{ reactStrictMode: true }",
+            false,
+            &[("logic", "formatStatus")],
+        ),
     );
 
     files.insert(

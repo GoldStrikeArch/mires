@@ -13,8 +13,179 @@ const REACT_CLIENT_IMPORT_SPECIFIERS = new Set([
 ]);
 const PARTS_SPECIFIER_RE = /^\.\/(?:[^/]+\.)?parts\/.+\.(?:m?js)$/;
 const IGNORED_SCAN_DIRS = new Set(["target", "node_modules", ".git", ".next"]);
+const LOCK_POLL_MS = 25;
+const LOCK_MAX_WAIT_MS = 120000;
+const LOCK_STALE_MS = 180000;
+const SLEEP_VIEW =
+  typeof SharedArrayBuffer === "function" ? new Int32Array(new SharedArrayBuffer(4)) : null;
 
 const inMemoryBuildCache = new Map();
+const warnedOutOfRootDeps = new Set();
+
+function sleepSync(ms) {
+  if (SLEEP_VIEW) {
+    Atomics.wait(SLEEP_VIEW, 0, 0, ms);
+    return;
+  }
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    // fallback busy wait only when SharedArrayBuffer is unavailable
+  }
+}
+
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return false;
+  }
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return Boolean(err && err.code === "EPERM");
+  }
+}
+
+function tryClearStaleLock(lockFile) {
+  let st;
+  try {
+    st = fs.statSync(lockFile);
+  } catch {
+    return;
+  }
+  let stale = Date.now() - st.mtimeMs > LOCK_STALE_MS;
+  if (!stale) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(lockFile, "utf8"));
+      if (parsed && Number.isInteger(parsed.pid) && parsed.pid !== process.pid && !isProcessAlive(parsed.pid)) {
+        stale = true;
+      }
+    } catch {
+      // Lock file may still be mid-write by another worker; rely on age timeout.
+    }
+  }
+  if (stale) {
+    try {
+      fs.rmSync(lockFile, { force: true });
+    } catch {
+      // another worker may have already removed it
+    }
+  }
+}
+
+// Serialize concurrent Turbopack loader worker processes sharing one crate output directory so
+// a second worker cannot truncate `.mjs` / `.mjs.map` artifacts while the first reads them,
+// and waiting workers immediately reuse the freshly written cache without duplicate Cargo runs.
+function withBuildLock(cacheFile, fn) {
+  if (typeof cacheFile !== "string" || cacheFile.length === 0) {
+    return fn();
+  }
+  const lockFile = `${cacheFile}.lock`;
+  try {
+    fs.mkdirSync(path.dirname(lockFile), { recursive: true });
+  } catch {
+    return fn();
+  }
+
+  let acquired = false;
+  const deadline = Date.now() + LOCK_MAX_WAIT_MS;
+  while (Date.now() < deadline) {
+    try {
+      const fd = fs.openSync(lockFile, "wx");
+      try {
+        fs.writeSync(fd, JSON.stringify({ pid: process.pid, ts: Date.now() }));
+      } finally {
+        fs.closeSync(fd);
+      }
+      acquired = true;
+      break;
+    } catch (err) {
+      if (!err || err.code !== "EEXIST") {
+        break;
+      }
+      tryClearStaleLock(lockFile);
+      sleepSync(LOCK_POLL_MS);
+    }
+  }
+
+  try {
+    return fn();
+  } finally {
+    if (acquired) {
+      try {
+        fs.rmSync(lockFile, { force: true });
+      } catch {
+        // non-fatal
+      }
+    }
+  }
+}
+
+function canonicalPath(targetPath, cache = null) {
+  const abs = path.resolve(targetPath);
+  if (cache && cache.has(abs)) {
+    return cache.get(abs);
+  }
+  let resolved = abs;
+  try {
+    resolved = fs.realpathSync(abs);
+  } catch {
+    const tail = [];
+    let cur = abs;
+    while (true) {
+      const parent = path.dirname(cur);
+      if (parent === cur) {
+        break;
+      }
+      tail.push(path.basename(cur));
+      cur = parent;
+      try {
+        const realAncestor = fs.realpathSync(cur);
+        resolved = path.join(realAncestor, ...tail.reverse());
+        break;
+      } catch {
+        // continue walking up
+      }
+    }
+  }
+  if (cache) {
+    cache.set(abs, resolved);
+  }
+  return resolved;
+}
+
+function isPathInsideOrEqualDir(parentDir, targetPath, cache = null) {
+  const resolvedParent = canonicalPath(parentDir, cache);
+  const resolvedTarget = canonicalPath(targetPath, cache);
+  const rel = path.relative(resolvedParent, resolvedTarget);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
+function commonAncestorDir(paths, cache = null) {
+  if (!Array.isArray(paths) || paths.length === 0) {
+    return null;
+  }
+  const canonicals = paths.map((p) => canonicalPath(p, cache));
+  const firstParsed = path.parse(canonicals[0]);
+  const root = firstParsed.root;
+  const rootLower = root.toLowerCase();
+  let prefix = canonicals[0].slice(root.length).split(path.sep).filter(Boolean);
+
+  for (let i = 1; i < canonicals.length; i += 1) {
+    const parsed = path.parse(canonicals[i]);
+    if (parsed.root.toLowerCase() !== rootLower) {
+      return null;
+    }
+    const segs = canonicals[i].slice(parsed.root.length).split(path.sep).filter(Boolean);
+    let shared = 0;
+    const limit = Math.min(prefix.length, segs.length);
+    while (shared < limit && prefix[shared] === segs[shared]) {
+      shared += 1;
+    }
+    prefix = prefix.slice(0, shared);
+  }
+
+  return prefix.length > 0 ? path.join(root, ...prefix) : root;
+}
 
 function isExistingFile(filePath) {
   try {
@@ -872,14 +1043,41 @@ function tryLoadFreshCachedReport(configKey, cacheFile, chunkName) {
   return null;
 }
 
+function readPrevGoodReport(configKey, cacheFile) {
+  const pick = (entry) => {
+    if (!entry || entry.configKey !== configKey) {
+      return null;
+    }
+    if (entry.report && typeof entry.report.program === "string") {
+      return entry.report;
+    }
+    if (entry.lastGoodReport && typeof entry.lastGoodReport.program === "string") {
+      return entry.lastGoodReport;
+    }
+    return null;
+  };
+  return pick(inMemoryBuildCache.get(configKey)) || pick(readDiskCacheEntry(cacheFile));
+}
+
 function writeCacheEntryToDisk(cacheFile, entry) {
   if (typeof cacheFile !== "string" || cacheFile.length === 0) {
     return;
   }
+  const dir = path.dirname(cacheFile);
+  const tmpFile = path.join(
+    dir,
+    `.${path.basename(cacheFile)}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}.tmp`
+  );
   try {
-    fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
-    fs.writeFileSync(cacheFile, JSON.stringify(entry), "utf8");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(tmpFile, JSON.stringify(entry), "utf8");
+    fs.renameSync(tmpFile, cacheFile);
   } catch {
+    try {
+      fs.rmSync(tmpFile, { force: true });
+    } catch {
+      // non-fatal
+    }
     if (entry.failed === true) {
       try {
         fs.rmSync(cacheFile, { force: true });
@@ -901,11 +1099,12 @@ function saveCachedReport(configKey, cacheFile, report) {
   writeCacheEntryToDisk(cacheFile, entry);
 }
 
-function markCachedBuildFailed(configKey, cacheFile, lastDepFiles = []) {
+function markCachedBuildFailed(configKey, cacheFile, lastDepFiles = [], lastGoodReport = null) {
   const entry = {
     configKey,
     failed: true,
     report: null,
+    lastGoodReport: lastGoodReport && typeof lastGoodReport.program === "string" ? lastGoodReport : null,
     depSnapshot: null,
     lastDepFiles: Array.isArray(lastDepFiles) ? lastDepFiles : [],
   };
@@ -913,17 +1112,28 @@ function markCachedBuildFailed(configKey, cacheFile, lastDepFiles = []) {
   writeCacheEntryToDisk(cacheFile, entry);
 }
 
-function registerDepPaths(loaderCtx, depPaths) {
+function registerDepPaths(loaderCtx, depPaths, opts = null, configKey = "") {
   if (!Array.isArray(depPaths)) {
     return;
   }
+  const turbopackRoot =
+    opts && typeof opts.turbopackRoot === "string" && opts.turbopackRoot.trim().length > 0
+      ? path.resolve(opts.turbopackRoot.trim())
+      : null;
+  const realpathCache = turbopackRoot ? new Map() : null;
+  const skippedOutsideRoot = [];
   const seenFiles = new Set();
   const seenDirs = new Set();
+
   for (const dep of depPaths) {
     if (typeof dep !== "string" || dep.length === 0) {
       continue;
     }
     const absDep = path.resolve(dep);
+    if (turbopackRoot && !isPathInsideOrEqualDir(turbopackRoot, absDep, realpathCache)) {
+      skippedOutsideRoot.push(absDep);
+      continue;
+    }
     let isDir = false;
     try {
       isDir = fs.statSync(absDep).isDirectory();
@@ -940,6 +1150,24 @@ function registerDepPaths(loaderCtx, depPaths) {
         seenFiles.add(absDep);
         loaderCtx.addDependency(absDep);
       }
+    }
+  }
+
+  if (skippedOutsideRoot.length > 0 && turbopackRoot) {
+    const suggestedRoot = commonAncestorDir([turbopackRoot, ...skippedOutsideRoot], realpathCache);
+    const warnKey = `${configKey}\0${canonicalPath(turbopackRoot, realpathCache)}\0${suggestedRoot ?? ""}`;
+    if (!warnedOutOfRootDeps.has(warnKey)) {
+      warnedOutOfRootDeps.add(warnKey);
+      const sample = skippedOutsideRoot[0];
+      const extra =
+        skippedOutsideRoot.length > 1 ? ` (and ${skippedOutsideRoot.length - 1} more)` : "";
+      const guidance = suggestedRoot
+        ? `Set \`turbopack: { root: ${JSON.stringify(suggestedRoot)} }\` in your Next.js config`
+        : "Set `turbopack.root` in your Next.js config to a common parent directory";
+      console.warn(
+        `[unplugin-mires] Skipping Turbopack dependency watch for "${sample}"${extra} because it lies outside \`turbopack.root\` ("${turbopackRoot}"). ` +
+          `${guidance} to watch out-of-root Rust dependencies without restarting.`
+      );
     }
   }
 }
@@ -978,8 +1206,19 @@ function collectFallbackDependencyPaths(opts, crateDir, cachedDepFiles = []) {
   return paths;
 }
 
-function registerFallbackDependencies(loaderCtx, opts, crateDir, cachedDepFiles = []) {
-  registerDepPaths(loaderCtx, collectFallbackDependencyPaths(opts, crateDir, cachedDepFiles));
+function registerFallbackDependencies(
+  loaderCtx,
+  opts,
+  crateDir,
+  cachedDepFiles = [],
+  configKey = ""
+) {
+  registerDepPaths(
+    loaderCtx,
+    collectFallbackDependencyPaths(opts, crateDir, cachedDepFiles),
+    opts,
+    configKey
+  );
 }
 
 /**
@@ -1005,105 +1244,182 @@ module.exports = function miresTurbopackLoader(source) {
     typeof opts.configKey === "string" && opts.configKey.length > 0
       ? opts.configKey
       : JSON.stringify({ crateDir, profile, args });
+  const isProduction = process.env.NODE_ENV === "production" || this.mode === "production";
+  const canEmitDevErrorFallback = !isProduction && typeof this.emitError === "function";
 
-  const failBuild = (message) => {
-    const prevDepFiles = readCachedDepFiles(configKey, opts.cacheFile);
-    // Invalidate freshness while retaining tracked dep_files so reverting to the pre-error
-    // source still rebuilds cleanly and Turbopack keeps watching Rust inputs for recovery.
-    markCachedBuildFailed(configKey, opts.cacheFile, prevDepFiles);
-    registerFallbackDependencies(this, opts, crateDir, prevDepFiles);
-    throw new Error(message);
-  };
+  const outcome = withBuildLock(opts.cacheFile, () => {
+    const recordFailure = (errorMessage) => {
+      const prevDepFiles = readCachedDepFiles(configKey, opts.cacheFile);
+      const prevGoodReport = readPrevGoodReport(configKey, opts.cacheFile);
+      // Invalidate freshness while retaining tracked dep_files and lastGoodReport so reverting to
+      // the pre-error source still rebuilds cleanly and Turbopack keeps watching Rust inputs.
+      markCachedBuildFailed(configKey, opts.cacheFile, prevDepFiles, prevGoodReport);
 
-  let report = tryLoadFreshCachedReport(configKey, opts.cacheFile, chunkName);
+      let fallbackTargetPath = null;
+      let fallbackRawCode = null;
+      // In Next 15/16 Turbopack dev mode, throwing from a loader replaces the module with an
+      // importless `MODULE_UNPARSABLE` stub, causing Turbopack to re-split chunks on error and
+      // split them back on repair. Turbopack's client HMR `mergeEcmascriptChunksUpdates` re-adds
+      // cancelled chunks via `chunks[k] == null` instead of `chunksA[k] == null`, leaving
+      // `modified` empty and the open browser tab stale until the next edit. Reporting the error
+      // via `this.emitError` while returning the previous emitted module preserves the chunk graph,
+      // still triggers the dev overlay and HTTP 500 response, and recovers live on repair.
+      if (canEmitDevErrorFallback && prevGoodReport) {
+        try {
+          const { targetPath } = resolveTargetFromReport(prevGoodReport, chunkName);
+          if (isExistingFile(targetPath)) {
+            fallbackTargetPath = targetPath;
+            fallbackRawCode = fs.readFileSync(targetPath, "utf8");
+          }
+        } catch {
+          // fall through to throwing the error
+        }
+      }
 
-  if (!report) {
-    let command = "cargo-mires";
-    let invokedArgs = args;
-    let allowCargoFallback = true;
+      return {
+        ok: false,
+        errorMessage,
+        prevDepFiles,
+        fallbackTargetPath,
+        fallbackRawCode,
+      };
+    };
 
-    if (Array.isArray(opts.cargoMiresBin) && opts.cargoMiresBin.length > 0) {
-      command = opts.cargoMiresBin[0];
-      invokedArgs = [...opts.cargoMiresBin.slice(1), ...args];
-      allowCargoFallback = false;
-    } else if (typeof opts.cargoMiresBin === "string" && opts.cargoMiresBin.trim().length > 0) {
-      command = opts.cargoMiresBin.trim();
-      allowCargoFallback = command === "cargo-mires";
-    }
+    let report = tryLoadFreshCachedReport(configKey, opts.cacheFile, chunkName);
 
-    const spawnEnv =
-      opts.env && typeof opts.env === "object" ? { ...process.env, ...opts.env } : process.env;
+    if (!report) {
+      let command = "cargo-mires";
+      let invokedArgs = args;
+      let allowCargoFallback = true;
 
-    let res = spawnSync(command, invokedArgs, {
-      cwd: crateDir,
-      env: spawnEnv,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-    });
-    if (res.error && res.error.code === "ENOENT" && allowCargoFallback) {
-      command = "cargo";
-      invokedArgs = ["mires", ...args];
-      res = spawnSync(command, invokedArgs, {
+      if (Array.isArray(opts.cargoMiresBin) && opts.cargoMiresBin.length > 0) {
+        command = opts.cargoMiresBin[0];
+        invokedArgs = [...opts.cargoMiresBin.slice(1), ...args];
+        allowCargoFallback = false;
+      } else if (typeof opts.cargoMiresBin === "string" && opts.cargoMiresBin.trim().length > 0) {
+        command = opts.cargoMiresBin.trim();
+        allowCargoFallback = command === "cargo-mires";
+      }
+
+      const spawnEnv =
+        opts.env && typeof opts.env === "object" ? { ...process.env, ...opts.env } : process.env;
+
+      let res = spawnSync(command, invokedArgs, {
         cwd: crateDir,
         env: spawnEnv,
         encoding: "utf8",
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,
       });
-    }
-    if (res.error) {
-      failBuild(
-        `mires-turbopack-loader: Mires toolchain (\`cargo-mires\`) not found (${res.error.message}). ` +
-          "Install with `cargo binstall cargo-mires && cargo mires setup`."
-      );
-    }
-    if (res.status !== 0) {
-      const detail = (res.stderr || res.stdout || "").trim();
-      failBuild(`mires-turbopack-loader: build failed (exit ${res.status}):\n${detail}`);
-    }
+      if (res.error && res.error.code === "ENOENT" && allowCargoFallback) {
+        command = "cargo";
+        invokedArgs = ["mires", ...args];
+        res = spawnSync(command, invokedArgs, {
+          cwd: crateDir,
+          env: spawnEnv,
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+          windowsHide: true,
+        });
+      }
+      if (res.error) {
+        return recordFailure(
+          `mires-turbopack-loader: Mires toolchain (\`cargo-mires\`) not found (${res.error.message}). ` +
+            "Install with `cargo binstall cargo-mires && cargo mires setup`."
+        );
+      }
+      if (res.status !== 0) {
+        const detail = (res.stderr || res.stdout || "").trim();
+        return recordFailure(`mires-turbopack-loader: build failed (exit ${res.status}):\n${detail}`);
+      }
 
-    const trimmed = (res.stdout || "").trim();
-    try {
-      report = JSON.parse(trimmed);
-    } catch {
-      for (const line of trimmed.split(/\r?\n/).reverse()) {
-        if (line.trim().startsWith("{")) {
-          try {
-            report = JSON.parse(line.trim());
-            break;
-          } catch {
-            // keep scanning
+      const trimmed = (res.stdout || "").trim();
+      try {
+        report = JSON.parse(trimmed);
+      } catch {
+        for (const line of trimmed.split(/\r?\n/).reverse()) {
+          if (line.trim().startsWith("{")) {
+            try {
+              report = JSON.parse(line.trim());
+              break;
+            } catch {
+              // keep scanning
+            }
           }
         }
       }
-    }
-    if (!report || typeof report.program !== "string") {
-      failBuild("mires-turbopack-loader: cargo-mires returned malformed JSON build report");
+      if (!report || typeof report.program !== "string") {
+        return recordFailure(
+          "mires-turbopack-loader: cargo-mires returned malformed JSON build report"
+        );
+      }
+
+      saveCachedReport(configKey, opts.cacheFile, report);
     }
 
-    saveCachedReport(configKey, opts.cacheFile, report);
+    const { targetPath, sourceMapPath } = resolveTargetFromReport(report, chunkName);
+    const rawCode = fs.readFileSync(targetPath, "utf8");
+    const rawMap =
+      opts.sourceMap !== false && sourceMapPath && isExistingFile(sourceMapPath)
+        ? fs.readFileSync(sourceMapPath, "utf8")
+        : null;
+
+    return {
+      ok: true,
+      report,
+      targetPath,
+      sourceMapPath,
+      rawCode,
+      rawMap,
+    };
+  });
+
+  if (!outcome.ok) {
+    registerFallbackDependencies(this, opts, crateDir, outcome.prevDepFiles, configKey);
+    const err = new Error(outcome.errorMessage);
+    if (outcome.fallbackRawCode !== null && canEmitDevErrorFallback) {
+      let fallbackCode =
+        typeof this.resourcePath === "string" && this.resourcePath.length > 0
+          ? rewriteRelativeModuleSpecifiers(
+              outcome.fallbackRawCode,
+              path.dirname(this.resourcePath),
+              path.dirname(outcome.fallbackTargetPath)
+            )
+          : outcome.fallbackRawCode;
+      fallbackCode = stripSourceMappingUrl(fallbackCode);
+      if (shouldPrependUseClient(outcome.fallbackRawCode, useClient, outcome.fallbackTargetPath)) {
+        fallbackCode = `"use client";\n${fallbackCode}`;
+      }
+      this.emitError(err);
+      if (typeof this.callback === "function") {
+        this.callback(null, fallbackCode);
+        return undefined;
+      }
+      return fallbackCode;
+    }
+    throw err;
   }
 
-  registerDepPaths(this, report.dep_files);
+  registerDepPaths(this, outcome.report.dep_files, opts, configKey);
 
-  const { targetPath, sourceMapPath } = resolveTargetFromReport(report, chunkName);
-  const rawCode = fs.readFileSync(targetPath, "utf8");
   let code =
     typeof this.resourcePath === "string" && this.resourcePath.length > 0
-      ? rewriteRelativeModuleSpecifiers(rawCode, path.dirname(this.resourcePath), path.dirname(targetPath))
-      : rawCode;
+      ? rewriteRelativeModuleSpecifiers(
+          outcome.rawCode,
+          path.dirname(this.resourcePath),
+          path.dirname(outcome.targetPath)
+        )
+      : outcome.rawCode;
   let map = null;
 
   if (opts.sourceMap === false) {
     code = stripSourceMappingUrl(code);
-  } else if (sourceMapPath && isExistingFile(sourceMapPath)) {
-    const rawMap = fs.readFileSync(sourceMapPath, "utf8");
+  } else if (outcome.rawMap !== null) {
     try {
-      map = JSON.parse(rawMap);
+      map = JSON.parse(outcome.rawMap);
     } catch (err) {
       throw new Error(
-        `mires-turbopack-loader: failed to parse source map "${sourceMapPath}": ${
+        `mires-turbopack-loader: failed to parse source map "${outcome.sourceMapPath}": ${
           err instanceof Error ? err.message : String(err)
         }`
       );
@@ -1111,7 +1427,7 @@ module.exports = function miresTurbopackLoader(source) {
     code = stripSourceMappingUrl(code);
   }
 
-  if (shouldPrependUseClient(rawCode, useClient, targetPath)) {
+  if (shouldPrependUseClient(outcome.rawCode, useClient, outcome.targetPath)) {
     code = `"use client";\n${code}`;
     if (map && typeof map.mappings === "string") {
       map = { ...map, mappings: `;${map.mappings}` };
