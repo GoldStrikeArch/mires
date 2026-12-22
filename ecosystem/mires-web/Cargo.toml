@@ -1,6 +1,6 @@
 [package]
 name = "mires-web"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Curated, zero-unsafe browser Web API bindings (DOM, Events, Fetch, Storage, Timers, History, Canvas 2D) for mires"
 license = "MIT OR Apache-2.0"
@@ -9,7 +9,7 @@ keywords = ["javascript", "web", "dom", "browser", "mires"]
 categories = ["web-programming", "api-bindings", "no-std"]
 
 [dependencies]
-mires = { version = "0.2.0", path = "../../mires" }
+mires = { version = "0.2.1", path = "../../mires" }
 
 [lints]
 workspace = true

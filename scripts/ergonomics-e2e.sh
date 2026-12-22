@@ -276,14 +276,14 @@ type Output<'a> = &'a mut [u8];
 pub fn fill(out: Output<'_>) { out.fill(42); }
 EOF
 
-expect_boundary_error 'Rust-owned `Vec<T>`' <<'EOF'
+expect_boundary_error "Rust-owned \`Vec<T>\`" <<'EOF'
 type Names = Vec<String>;
 mires::js_bindings! { #[js(call = "names")] fn names() -> Names; }
 #[mires::js_export]
 pub fn count() -> usize { names().len() }
 EOF
 
-expect_boundary_error 'Rust-owned `String`' <<'EOF'
+expect_boundary_error "Rust-owned \`String\`" <<'EOF'
 #[repr(C)]
 struct Label { text: String }
 mires::js_bindings! { #[js(call = "label")] fn label() -> Label; }

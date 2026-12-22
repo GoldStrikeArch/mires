@@ -4,21 +4,21 @@ version = 4
 
 [[package]]
 name = "mires"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "mires-macro",
 ]
 
 [[package]]
 name = "mires-bindgen"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "syn",
 ]
 
 [[package]]
 name = "mires-macro"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "mires-marker-abi",
  "proc-macro2",
@@ -28,11 +28,11 @@ dependencies = [
 
 [[package]]
 name = "mires-marker-abi"
-version = "0.2.0"
+version = "0.2.1"
 
 [[package]]
 name = "mires-react"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "mires",
  "mires-react-macro",
@@ -40,7 +40,7 @@ dependencies = [
 
 [[package]]
 name = "mires-react-macro"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -49,7 +49,7 @@ dependencies = [
 
 [[package]]
 name = "mires-web"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "mires",
 ]

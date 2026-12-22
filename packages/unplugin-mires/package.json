@@ -1,6 +1,6 @@
 {
   "name": "unplugin-mires",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Zero-dependency bundler plugins for compiling Rust crates to native JavaScript ESM with Mires (Vite, Rollup, esbuild, Webpack, Next.js, and Bun)",
   "license": "MIT OR Apache-2.0",
   "repository": {

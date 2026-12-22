@@ -88,7 +88,7 @@ fn adds_mires_react_and_vite_to_existing_project_and_is_idempotent() {
         serde_json::from_str(&fs::read_to_string(root.join("package.json")).unwrap()).unwrap();
     assert_eq!(pkg["dependencies"]["react"], "^19.0.0");
     assert_eq!(pkg["dependencies"]["react-dom"], "^19.0.0");
-    assert_eq!(pkg["devDependencies"]["unplugin-mires"], "^0.2.0");
+    assert_eq!(pkg["devDependencies"]["unplugin-mires"], "^0.2.1");
     assert_eq!(pkg["devDependencies"]["@vitejs/plugin-react"], "^4.3.0");
 
     let vite_cfg = fs::read_to_string(root.join("vite.config.ts")).unwrap();
@@ -501,7 +501,7 @@ fn rejects_cjs_configs_atomically_and_supports_nextjs_and_esbuild() {
     let pkg: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(esb_root.join("package.json")).unwrap()).unwrap();
     assert_eq!(pkg["devDependencies"]["esbuild"], "^0.25.0");
-    assert_eq!(pkg["devDependencies"]["unplugin-mires"], "^0.2.0");
+    assert_eq!(pkg["devDependencies"]["unplugin-mires"], "^0.2.1");
     let _ = fs::remove_dir_all(&esb_root);
 }
 

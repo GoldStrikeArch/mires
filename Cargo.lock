@@ -19,7 +19,7 @@ dependencies = [
 
 [[package]]
 name = "cargo-mires"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "flate2",
  "mires-bindgen",
@@ -169,18 +169,18 @@ dependencies = [
 
 [[package]]
 name = "mires"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "mires-macro",
 ]
 
 [[package]]
 name = "mires-bindgen"
-version = "0.2.0"
+version = "0.2.1"
 
 [[package]]
 name = "mires-build"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "mires-config",
  "serde",
@@ -191,7 +191,7 @@ dependencies = [
 
 [[package]]
 name = "mires-config"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "sha2",
@@ -199,7 +199,7 @@ dependencies = [
 
 [[package]]
 name = "mires-interp"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "mires-jir-ssa",
  "mires-object",
@@ -207,14 +207,14 @@ dependencies = [
 
 [[package]]
 name = "mires-jir-ssa"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "mires-object",
 ]
 
 [[package]]
 name = "mires-jsast"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "mires-config",
  "mires-marker-abi",
@@ -227,7 +227,7 @@ dependencies = [
 
 [[package]]
 name = "mires-link"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "mires-config",
  "mires-interp",
@@ -247,7 +247,7 @@ dependencies = [
 
 [[package]]
 name = "mires-macro"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "mires-marker-abi",
  "proc-macro2",
@@ -257,11 +257,11 @@ dependencies = [
 
 [[package]]
 name = "mires-marker-abi"
-version = "0.2.0"
+version = "0.2.1"
 
 [[package]]
 name = "mires-object"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "miniz_oxide 0.8.9",
  "mires-config",
@@ -272,7 +272,7 @@ dependencies = [
 
 [[package]]
 name = "mires-runtime"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "mires-jsast",
  "mires-object",
@@ -325,7 +325,7 @@ dependencies = [
 
 [[package]]
 name = "rustc_codegen_mires"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "mires-marker-abi",
  "mires-object",
@@ -395,7 +395,7 @@ checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "structurizer"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "expect-test",
 ]
@@ -424,7 +424,7 @@ dependencies = [
 
 [[package]]
 name = "test-node"
-version = "0.2.0"
+version = "0.2.1"
 
 [[package]]
 name = "thiserror"

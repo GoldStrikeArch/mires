@@ -1,6 +1,6 @@
 [package]
 name = "mires-macro"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Procedural macros for js!{}, js_bindings!, #[js_export], #[js_opaque], #[js_interface], and #[derive(ToJs, FromJs)] in mires"
 license = "MIT OR Apache-2.0"
@@ -12,7 +12,7 @@ categories = ["development-tools::procedural-macro-helpers", "development-tools:
 proc-macro = true
 
 [dependencies]
-mires-marker-abi = { version = "0.2.0", path = "../mires-marker-abi" }
+mires-marker-abi = { version = "0.2.1", path = "../mires-marker-abi" }
 proc-macro2.workspace = true
 quote.workspace = true
 syn = { workspace = true, default-features = true, features = ["full"] }

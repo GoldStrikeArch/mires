@@ -1,6 +1,6 @@
 [package]
 name = "mires-config"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Shared zero-heavy-dependency configuration types and toolchain helpers for mires"
 license = "MIT OR Apache-2.0"
