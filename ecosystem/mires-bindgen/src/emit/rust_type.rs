@@ -181,6 +181,49 @@ impl RustType {
         }
     }
 
+    /// Returns `true` if `self` references a named type whose final path segment equals `ident`.
+    pub(super) fn mentions_named(&self, ident: &str) -> bool {
+        match self {
+            Self::Unit
+            | Self::SelfTy
+            | Self::StrRef
+            | Self::OwnedString
+            | Self::Primitive(_)
+            | Self::Mires(_)
+            | Self::GenericParam(_) => false,
+            Self::SliceRef(inner)
+            | Self::Option(inner)
+            | Self::JsArray(inner)
+            | Self::TypedPromise(inner) => inner.mentions_named(ident),
+            Self::JsFn { args, ret } => {
+                args.iter().any(|a| a.mentions_named(ident)) || ret.mentions_named(ident)
+            }
+            Self::Named { path, args } => {
+                path.rsplit("::").next() == Some(ident)
+                    || args.iter().any(|a| a.mentions_named(ident))
+            }
+        }
+    }
+
+    /// Returns `true` if this type cannot appear verbatim as a Rust struct/type generic default
+    /// (contains borrowed references, `Self`, or `()`).
+    pub(super) fn is_invalid_generic_default(&self) -> bool {
+        match self {
+            Self::Unit | Self::SelfTy | Self::StrRef | Self::SliceRef(_) => true,
+            Self::OwnedString | Self::Primitive(_) | Self::Mires(_) | Self::GenericParam(_) => {
+                false
+            }
+            Self::Option(inner) | Self::JsArray(inner) | Self::TypedPromise(inner) => {
+                inner.is_invalid_generic_default()
+            }
+            Self::JsFn { args, ret } => {
+                args.iter().any(Self::is_invalid_generic_default)
+                    || (!ret.is_unit() && ret.is_invalid_generic_default())
+            }
+            Self::Named { args, .. } => args.iter().any(Self::is_invalid_generic_default),
+        }
+    }
+
     pub(super) fn non_unit_or_js_value(self) -> Self {
         if self.is_unit() {
             Self::js_value()

@@ -10,6 +10,8 @@ mod tests;
 
 use proc_macro2::TokenStream;
 
+pub(crate) use self::mixins::emit_mixin_prop_methods;
+
 use self::emit::emit_extern_component;
 use self::parse::ExternComponentsBlock;
 

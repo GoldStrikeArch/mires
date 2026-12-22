@@ -26403,3 +26403,1053 @@ fn scopes_skips_mutated_and_ref_stored_boxnew_and_unboxes_scalar_before_scopes()
         "eligible i32 BoxNew must be unboxed to RawToJs"
     );
 }
+
+struct HostMutTestEnv {
+    interns: Interns,
+    ref_str: TypeId,
+    ref_js: TypeId,
+    s_c: StrId,
+    s_jsx: StrId,
+    s_assign: StrId,
+    s_push: StrId,
+    s_use_ref: StrId,
+    s_use_state: StrId,
+    s_objlit: StrId,
+    s_arrlit: StrId,
+    s_propset: StrId,
+    s_propget: StrId,
+    s_slotset: StrId,
+    s_slotget: StrId,
+    s_null: StrId,
+    s_div: StrId,
+    s_button: StrId,
+    s_children: StrId,
+    s_class_name: StrId,
+    s_card: StrId,
+    s_current: StrId,
+    s_onclick: StrId,
+    s_x: StrId,
+    c_bytes: mires_object::jir::BytesId,
+    jsx_bytes: mires_object::jir::BytesId,
+    assign_bytes: mires_object::jir::BytesId,
+    push_bytes: mires_object::jir::BytesId,
+    use_ref_bytes: mires_object::jir::BytesId,
+    use_state_bytes: mires_object::jir::BytesId,
+}
+
+impl HostMutTestEnv {
+    fn new() -> Self {
+        let mut interns = base_interns();
+        let str_ty = TypeId(900);
+        let ref_str = TypeId(901);
+        let ref_js = TypeId(902);
+        interns.intern_type(TypeDescriptor {
+            id: str_ty,
+            name: None,
+            kind: TypeKind::Str,
+            layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::MIN),
+            js: JsFacts::plain(str_ty),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: ref_str,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: str_ty,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(ref_str),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: ref_js,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: JS_VAL,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(ref_js),
+        });
+
+        let encode_desc = |desc: Descriptor| -> Vec<u8> {
+            let encoded = desc.encode();
+            encoded
+                .strip_prefix(mires_marker_abi::descriptor::PREFIX)
+                .unwrap()
+                .as_bytes()
+                .to_vec()
+        };
+        let c_bytes = interns.intern_bytes(&encode_extern("react/compiler-runtime", "c"));
+        let jsx_bytes = interns.intern_bytes(&encode_extern("react/jsx-runtime", "jsx"));
+        let use_ref_bytes = interns.intern_bytes(&encode_extern("react", "useRef"));
+        let use_state_bytes = interns.intern_bytes(&encode_extern("react", "useState"));
+        let assign_bytes = interns.intern_bytes(&encode_desc(Descriptor {
+            op: JsOp::Call {
+                root: BindingRoot::ExplicitGlobal,
+                return_kind: ReturnKind::Plain,
+                variadic: false,
+            },
+            name: "Object.assign".to_owned(),
+            slots: BTreeMap::new(),
+        }));
+        let push_bytes = interns.intern_bytes(&encode_desc(Descriptor {
+            op: JsOp::Method {
+                root: MemberRoot::Argument,
+                return_kind: ReturnKind::Plain,
+                variadic: false,
+            },
+            name: "push".to_owned(),
+            slots: BTreeMap::new(),
+        }));
+
+        Self {
+            s_c: interns.intern_str("c"),
+            s_jsx: interns.intern_str("jsx"),
+            s_assign: interns.intern_str("object_assign"),
+            s_push: interns.intern_str("arr_push"),
+            s_use_ref: interns.intern_str("useRef"),
+            s_use_state: interns.intern_str("useState"),
+            s_objlit: interns.intern_str(HostIntrinsic::ObjLit.section_name()),
+            s_arrlit: interns.intern_str(HostIntrinsic::ArrLit.section_name()),
+            s_propset: interns.intern_str(HostIntrinsic::PropSet.section_name()),
+            s_propget: interns.intern_str(HostIntrinsic::PropGet.section_name()),
+            s_slotset: interns.intern_str(HostIntrinsic::SlotSet.section_name()),
+            s_slotget: interns.intern_str(HostIntrinsic::SlotGet.section_name()),
+            s_null: interns.intern_str(HostIntrinsic::Null.section_name()),
+            s_div: interns.intern_str("div"),
+            s_button: interns.intern_str("button"),
+            s_children: interns.intern_str("children"),
+            s_class_name: interns.intern_str("className"),
+            s_card: interns.intern_str("card"),
+            s_current: interns.intern_str("current"),
+            s_onclick: interns.intern_str("onClick"),
+            s_x: interns.intern_str("x"),
+            c_bytes,
+            jsx_bytes,
+            assign_bytes,
+            push_bytes,
+            use_ref_bytes,
+            use_state_bytes,
+            interns,
+            ref_str,
+            ref_js,
+        }
+    }
+
+    fn sig(args: Vec<TypeId>, result: TypeId) -> Signature {
+        Signature {
+            abi: AbiSignature {
+                parameters: args.len() as u16,
+                ..AbiSignature::default()
+            },
+            arguments: args,
+            result,
+        }
+    }
+
+    fn item_id(hash: u64) -> ItemId {
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 7,
+                local_hash: hash,
+            },
+            instantiation: 0,
+        }
+    }
+
+    fn marker(
+        b: &mut FuncBuilder,
+        hash: u64,
+        sec: StrId,
+        args: Vec<ValueId>,
+        res_ty: TypeId,
+    ) -> ValueId {
+        b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: Self::item_id(hash),
+                    link_name: sec,
+                },
+                args,
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Marker {
+                    section: sec,
+                    def: synthetic_def(hash),
+                    helpers: Vec::new(),
+                }),
+            },
+            res_ty,
+            O,
+        )
+    }
+
+    fn ext(
+        b: &mut FuncBuilder,
+        hash: u64,
+        link_name: StrId,
+        bytes: mires_object::jir::BytesId,
+        args: Vec<ValueId>,
+    ) -> ValueId {
+        b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: Self::item_id(hash),
+                    link_name,
+                },
+                args,
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Extern(bytes)),
+            },
+            JS_VAL,
+            O,
+        )
+    }
+
+    fn emit_c0(&self, b: &mut FuncBuilder, hash: u64) -> ValueId {
+        let z0 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            U32,
+            O,
+        );
+        Self::ext(b, hash, self.s_c, self.c_bytes, vec![z0])
+    }
+
+    fn const_str(&self, b: &mut FuncBuilder, sid: StrId) -> ValueId {
+        b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Str(sid)),
+            self.ref_str,
+            O,
+        )
+    }
+
+    fn cache_size_in(func: &Func, interns: &Interns) -> Option<usize> {
+        let du = build_defs_and_uses(func);
+        for blk in &func.blocks {
+            for op in blk.all_ops() {
+                if let Some(sz_arg) = is_memo_cache_alloc(op, interns) {
+                    return const_u32_val(func, &interns.types, &du.defs, sz_arg);
+                }
+            }
+        }
+        None
+    }
+}
+
+#[test]
+fn host_object_spread_propset_and_array_mutations_never_cache_zero_deps() {
+    let env = HostMutTestEnv::new();
+    let e = FuncBuilder::ENTRY;
+
+    let mut table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+    let mut funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> = BTreeMap::new();
+    let mut live: BTreeSet<JsName> = BTreeSet::new();
+    let mut add_fn = |name: &str, hash: u64, func: Func| {
+        let jn = JsName::new(name.to_owned());
+        table.insert(
+            jn.clone(),
+            mk_item(name, HostMutTestEnv::item_id(hash), &env.interns, &[]),
+        );
+        let verified = func
+            .into_verified::<PreAbi>(&env.interns.types)
+            .unwrap_or_else(|err| panic!("{name} verifies: {err:?}"));
+        funcs.insert(jn.clone(), Ok(verified));
+        live.insert(jn);
+    };
+
+    // 1. `obj0()` + `Object.assign(props, spread)` + `jsx("div", props)`
+    {
+        let mut b = FuncBuilder::new(
+            HostMutTestEnv::item_id(101),
+            HostMutTestEnv::sig(vec![JS_VAL], JS_VAL),
+        );
+        let spread = b.param(JS_VAL, O);
+        let _c0 = env.emit_c0(&mut b, 1001);
+        let props = HostMutTestEnv::marker(&mut b, 1002, env.s_objlit, vec![], JS_VAL);
+        let _assigned = HostMutTestEnv::ext(
+            &mut b,
+            1003,
+            env.s_assign,
+            env.assign_bytes,
+            vec![props, spread],
+        );
+        let div = env.const_str(&mut b, env.s_div);
+        let el = HostMutTestEnv::ext(&mut b, 1004, env.s_jsx, env.jsx_bytes, vec![div, props]);
+        b.terminate(e, RTerm::Return(Some(el)));
+        add_fn("comp_obj_assign_spread", 101, b.finish());
+    }
+
+    // 2. `obj("className", "card")` + `PropSet(props, "children", reactive)` + `jsx("div", props)`
+    {
+        let mut b = FuncBuilder::new(
+            HostMutTestEnv::item_id(102),
+            HostMutTestEnv::sig(vec![JS_VAL], JS_VAL),
+        );
+        let reactive = b.param(JS_VAL, O);
+        let _c0 = env.emit_c0(&mut b, 1011);
+        let k_cls = env.const_str(&mut b, env.s_class_name);
+        let v_card = env.const_str(&mut b, env.s_card);
+        let props = HostMutTestEnv::marker(&mut b, 1012, env.s_objlit, vec![k_cls, v_card], JS_VAL);
+        let k_children = env.const_str(&mut b, env.s_children);
+        let _set = HostMutTestEnv::marker(
+            &mut b,
+            1013,
+            env.s_propset,
+            vec![props, k_children, reactive],
+            UNIT,
+        );
+        let div = env.const_str(&mut b, env.s_div);
+        let el = HostMutTestEnv::ext(&mut b, 1014, env.s_jsx, env.jsx_bytes, vec![div, props]);
+        b.terminate(e, RTerm::Return(Some(el)));
+        add_fn("comp_obj_propset_overflow", 102, b.finish());
+    }
+
+    // 3. `arr0()` + `SlotSet(arr, 0, reactive)` + `jsx("div", obj1("children", arr))`
+    {
+        let mut b = FuncBuilder::new(
+            HostMutTestEnv::item_id(103),
+            HostMutTestEnv::sig(vec![JS_VAL], JS_VAL),
+        );
+        let reactive = b.param(JS_VAL, O);
+        let _c0 = env.emit_c0(&mut b, 1021);
+        let arr = HostMutTestEnv::marker(&mut b, 1022, env.s_arrlit, vec![], JS_VAL);
+        let idx0 = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            U32,
+            O,
+        );
+        let _set =
+            HostMutTestEnv::marker(&mut b, 1023, env.s_slotset, vec![arr, idx0, reactive], UNIT);
+        let k_children = env.const_str(&mut b, env.s_children);
+        let props =
+            HostMutTestEnv::marker(&mut b, 1024, env.s_objlit, vec![k_children, arr], JS_VAL);
+        let div = env.const_str(&mut b, env.s_div);
+        let el = HostMutTestEnv::ext(&mut b, 1025, env.s_jsx, env.jsx_bytes, vec![div, props]);
+        b.terminate(e, RTerm::Return(Some(el)));
+        add_fn("comp_arr_slotset", 103, b.finish());
+    }
+
+    // 4. `arr0()` + `arr.push(reactive)` + `jsx("div", obj1("children", arr))`
+    {
+        let mut b = FuncBuilder::new(
+            HostMutTestEnv::item_id(104),
+            HostMutTestEnv::sig(vec![JS_VAL], JS_VAL),
+        );
+        let reactive = b.param(JS_VAL, O);
+        let _c0 = env.emit_c0(&mut b, 1031);
+        let arr = HostMutTestEnv::marker(&mut b, 1032, env.s_arrlit, vec![], JS_VAL);
+        let _pushed = HostMutTestEnv::ext(
+            &mut b,
+            1033,
+            env.s_push,
+            env.push_bytes,
+            vec![arr, reactive],
+        );
+        let k_children = env.const_str(&mut b, env.s_children);
+        let props =
+            HostMutTestEnv::marker(&mut b, 1034, env.s_objlit, vec![k_children, arr], JS_VAL);
+        let div = env.const_str(&mut b, env.s_div);
+        let el = HostMutTestEnv::ext(&mut b, 1035, env.s_jsx, env.jsx_bytes, vec![div, props]);
+        b.terminate(e, RTerm::Return(Some(el)));
+        add_fn("comp_arr_push_extern", 104, b.finish());
+    }
+
+    // 5a. Cell-backed `obj0()` + immutable `BorrowView(Cell)` + `Deref` + `Object.assign`
+    // 5b. Cell-backed `obj0()` + immutable `BorrowView(Cell)` + `Deref` + `PropSet`
+    for (idx, (name, hash, use_assign)) in [
+        ("comp_cell_borrow_assign", 105u64, true),
+        ("comp_cell_borrow_propset", 106u64, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let base = 1040 + (idx as u64) * 10;
+        let mut b = FuncBuilder::new(
+            HostMutTestEnv::item_id(hash),
+            HostMutTestEnv::sig(vec![JS_VAL], JS_VAL),
+        );
+        let reactive = b.param(JS_VAL, O);
+        let _c0 = env.emit_c0(&mut b, base + 1);
+        let cell = b.cell(JS_VAL, false, O);
+        b.effect(e, OpKind::CellAlloc(cell), O);
+        let init_obj = HostMutTestEnv::marker(&mut b, base + 2, env.s_objlit, vec![], JS_VAL);
+        b.effect(e, OpKind::CellStore { cell, v: init_obj }, O);
+        let bv = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Cell(cell),
+                path: Vec::new(),
+                mutable: false,
+            },
+            env.ref_js,
+            O,
+        );
+        let target = b.op(e, OpKind::Deref(bv), JS_VAL, O);
+        if use_assign {
+            let _assigned = HostMutTestEnv::ext(
+                &mut b,
+                base + 3,
+                env.s_assign,
+                env.assign_bytes,
+                vec![target, reactive],
+            );
+        } else {
+            let k_children = env.const_str(&mut b, env.s_children);
+            let _set = HostMutTestEnv::marker(
+                &mut b,
+                base + 3,
+                env.s_propset,
+                vec![target, k_children, reactive],
+                UNIT,
+            );
+        }
+        let loaded = b.op(e, OpKind::CellLoad(cell), JS_VAL, O);
+        let div = env.const_str(&mut b, env.s_div);
+        let el = HostMutTestEnv::ext(
+            &mut b,
+            base + 4,
+            env.s_jsx,
+            env.jsx_bytes,
+            vec![div, loaded],
+        );
+        b.terminate(e, RTerm::Return(Some(el)));
+        add_fn(name, hash, b.finish());
+    }
+
+    let items = ItemIndex::new();
+    let heap = HeapPlan::default();
+    let facts = analysis::analyze_program(&table, &funcs, &live, &items);
+    for name in [
+        "comp_obj_assign_spread",
+        "comp_obj_propset_overflow",
+        "comp_arr_slotset",
+        "comp_arr_push_extern",
+        "comp_cell_borrow_assign",
+        "comp_cell_borrow_propset",
+    ] {
+        let jn = JsName::from(name);
+        let func = funcs[&jn].as_ref().unwrap();
+        let an = analysis::FunctionReactAnalysis::analyze(func, &env.interns, &items, &facts);
+        let ret_val = match func.blocks[e].term {
+            RTerm::Return(Some(v)) => v,
+            _ => panic!("{name} must return a value"),
+        };
+        assert!(
+            !an.stable_values[ret_val],
+            "{name}: mutated host object/array must NEVER mark JSX result stable"
+        );
+    }
+
+    let _outcome = super::run(&mut table, &mut funcs, &live, &items, &heap);
+    for name in [
+        "comp_obj_assign_spread",
+        "comp_obj_propset_overflow",
+        "comp_arr_slotset",
+        "comp_arr_push_extern",
+        "comp_cell_borrow_assign",
+        "comp_cell_borrow_propset",
+    ] {
+        let jn = JsName::from(name);
+        let out_fn = funcs[&jn].as_ref().unwrap();
+        let out_ins = table[&jn].jir.interns().unwrap();
+        out_fn
+            .verify(&out_ins.types)
+            .unwrap_or_else(|err| panic!("{name} verifies after pass: {err:?}"));
+        assert_eq!(
+            HostMutTestEnv::cache_size_in(out_fn, out_ins),
+            None,
+            "{name}: mutated host object/array must fail closed and never emit a 0-dep cache"
+        );
+    }
+}
+
+#[test]
+fn uninlined_host_mutators_fail_closed_and_local_obj_stays_pure() {
+    let mut env = HostMutTestEnv::new();
+    let s_helper_assign = env.interns.intern_str("helper_props_assign");
+    let s_helper_propset = env.interns.intern_str("helper_prop_set");
+    let e = FuncBuilder::ENTRY;
+
+    let mut table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+    let mut funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> = BTreeMap::new();
+    let mut live: BTreeSet<JsName> = BTreeSet::new();
+    let mut add_fn = |name: &str, hash: u64, func: Func, deps: &[&str]| {
+        let jn = JsName::new(name.to_owned());
+        table.insert(
+            jn.clone(),
+            mk_item(name, HostMutTestEnv::item_id(hash), &env.interns, deps),
+        );
+        let verified = func
+            .into_verified::<PreAbi>(&env.interns.types)
+            .unwrap_or_else(|err| panic!("{name} verifies: {err:?}"));
+        funcs.insert(jn.clone(), Ok(verified));
+        live.insert(jn);
+    };
+
+    // Uninlined `helper_props_assign(target: &JsValue, src: JsValue)` -> NOT render_pure / host_args_readonly
+    {
+        let mut b = FuncBuilder::new(
+            HostMutTestEnv::item_id(201),
+            HostMutTestEnv::sig(vec![env.ref_js, JS_VAL], UNIT),
+        );
+        let target_ref = b.param(env.ref_js, O);
+        let src = b.param(JS_VAL, O);
+        let target = b.op(e, OpKind::Deref(target_ref), JS_VAL, O);
+        let _assigned = HostMutTestEnv::ext(
+            &mut b,
+            2001,
+            env.s_assign,
+            env.assign_bytes,
+            vec![target, src],
+        );
+        b.terminate(e, RTerm::Return(None));
+        add_fn("helper_props_assign", 201, b.finish(), &[]);
+    }
+
+    // Uninlined `helper_prop_set(target: &JsValue, k: &str, v: JsValue)` -> NOT render_pure / host_args_readonly
+    {
+        let mut b = FuncBuilder::new(
+            HostMutTestEnv::item_id(202),
+            HostMutTestEnv::sig(vec![env.ref_js, env.ref_str, JS_VAL], UNIT),
+        );
+        let target_ref = b.param(env.ref_js, O);
+        let key = b.param(env.ref_str, O);
+        let val = b.param(JS_VAL, O);
+        let target = b.op(e, OpKind::Deref(target_ref), JS_VAL, O);
+        let _set =
+            HostMutTestEnv::marker(&mut b, 2002, env.s_propset, vec![target, key, val], UNIT);
+        b.terminate(e, RTerm::Return(None));
+        add_fn("helper_prop_set", 202, b.finish(), &[]);
+    }
+
+    // Strictly local object builder `helper_local_props(x: JsValue) -> JsValue` -> STILL render_pure!
+    {
+        let mut b = FuncBuilder::new(
+            HostMutTestEnv::item_id(203),
+            HostMutTestEnv::sig(vec![JS_VAL], JS_VAL),
+        );
+        let x = b.param(JS_VAL, O);
+        let local_obj = HostMutTestEnv::marker(&mut b, 2003, env.s_objlit, vec![], JS_VAL);
+        let k_x = env.const_str(&mut b, env.s_x);
+        let _set =
+            HostMutTestEnv::marker(&mut b, 2004, env.s_propset, vec![local_obj, k_x, x], UNIT);
+        b.terminate(e, RTerm::Return(Some(local_obj)));
+        add_fn("helper_local_props", 203, b.finish(), &[]);
+    }
+
+    // Component calling uninlined `helper_props_assign(&cell, spread)` and `helper_prop_set(&cell, "children", x)`
+    {
+        let mut b = FuncBuilder::new(
+            HostMutTestEnv::item_id(204),
+            HostMutTestEnv::sig(vec![JS_VAL], JS_VAL),
+        );
+        let spread = b.param(JS_VAL, O);
+        let _c0 = env.emit_c0(&mut b, 2011);
+        let cell = b.cell(JS_VAL, false, O);
+        b.effect(e, OpKind::CellAlloc(cell), O);
+        let init_obj = HostMutTestEnv::marker(&mut b, 2012, env.s_objlit, vec![], JS_VAL);
+        b.effect(e, OpKind::CellStore { cell, v: init_obj }, O);
+        let bv1 = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Cell(cell),
+                path: Vec::new(),
+                mutable: false,
+            },
+            env.ref_js,
+            O,
+        );
+        b.effect(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(201),
+                    link_name: s_helper_assign,
+                },
+                args: vec![bv1, spread],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            O,
+        );
+        let bv2 = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Cell(cell),
+                path: Vec::new(),
+                mutable: false,
+            },
+            env.ref_js,
+            O,
+        );
+        let k_children = env.const_str(&mut b, env.s_children);
+        b.effect(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(202),
+                    link_name: s_helper_propset,
+                },
+                args: vec![bv2, k_children, spread],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            O,
+        );
+        let loaded = b.op(e, OpKind::CellLoad(cell), JS_VAL, O);
+        let div = env.const_str(&mut b, env.s_div);
+        let el = HostMutTestEnv::ext(&mut b, 2013, env.s_jsx, env.jsx_bytes, vec![div, loaded]);
+        b.terminate(e, RTerm::Return(Some(el)));
+        add_fn(
+            "comp_calls_uninlined_mutators",
+            204,
+            b.finish(),
+            &["helper_props_assign", "helper_prop_set"],
+        );
+    }
+
+    let items = ItemIndex::new();
+    let heap = HeapPlan::default();
+    let facts = analysis::analyze_program(&table, &funcs, &live, &items);
+
+    for helper in ["helper_props_assign", "helper_prop_set"] {
+        let jn = JsName::from(helper);
+        assert!(
+            !facts.render_pure.contains(&jn),
+            "{helper} mutates a parameter host object and must NOT be render_pure"
+        );
+        assert!(
+            !facts.arg_mut_pure.contains(&jn),
+            "{helper} mutates a parameter host object and must NOT be arg_mut_pure"
+        );
+        assert!(
+            !facts.host_args_readonly.contains(&jn),
+            "{helper} mutates a parameter host object and must NOT be host_args_readonly"
+        );
+    }
+    assert!(
+        facts
+            .render_pure
+            .contains(&JsName::from("helper_local_props")),
+        "helper_local_props mutates only its fresh local ObjLit and must remain render_pure"
+    );
+    assert!(
+        facts
+            .host_args_readonly
+            .contains(&JsName::from("helper_local_props")),
+        "helper_local_props must remain host_args_readonly"
+    );
+
+    let _outcome = super::run(&mut table, &mut funcs, &live, &items, &heap);
+    let jn = JsName::from("comp_calls_uninlined_mutators");
+    let out_fn = funcs[&jn].as_ref().unwrap();
+    let out_ins = table[&jn].jir.interns().unwrap();
+    out_fn
+        .verify(&out_ins.types)
+        .expect("comp_calls_uninlined_mutators verifies after pass");
+    assert_eq!(
+        HostMutTestEnv::cache_size_in(out_fn, out_ins),
+        None,
+        "calling uninlined host mutators on a cell-backed ObjLit must fail closed"
+    );
+}
+
+#[test]
+fn use_ref_prop_get_and_immutable_host_memo_regressions() {
+    let env = HostMutTestEnv::new();
+    let e = FuncBuilder::ENTRY;
+
+    let mut table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+    let mut funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> = BTreeMap::new();
+    let mut live: BTreeSet<JsName> = BTreeSet::new();
+    let mut add_fn = |name: &str, hash: u64, func: Func| {
+        let jn = JsName::new(name.to_owned());
+        table.insert(
+            jn.clone(),
+            mk_item(name, HostMutTestEnv::item_id(hash), &env.interns, &[]),
+        );
+        let verified = func
+            .into_verified::<PreAbi>(&env.interns.types)
+            .unwrap_or_else(|err| panic!("{name} verifies: {err:?}"));
+        funcs.insert(jn.clone(), Ok(verified));
+        live.insert(jn);
+    };
+
+    // Component reading `useRef(null).current`: MUST NOT collapse `PropGet(r, "current")` into 0 deps!
+    {
+        let mut b = FuncBuilder::new(
+            HostMutTestEnv::item_id(205),
+            HostMutTestEnv::sig(vec![], JS_VAL),
+        );
+        let _c0 = env.emit_c0(&mut b, 2021);
+        let null_v = HostMutTestEnv::marker(&mut b, 2022, env.s_null, vec![], JS_VAL);
+        let r = HostMutTestEnv::ext(&mut b, 2023, env.s_use_ref, env.use_ref_bytes, vec![null_v]);
+        let k_cur = env.const_str(&mut b, env.s_current);
+        let cur = HostMutTestEnv::marker(&mut b, 2024, env.s_propget, vec![r, k_cur], JS_VAL);
+        let k_children = env.const_str(&mut b, env.s_children);
+        let props =
+            HostMutTestEnv::marker(&mut b, 2025, env.s_objlit, vec![k_children, cur], JS_VAL);
+        let div = env.const_str(&mut b, env.s_div);
+        let el = HostMutTestEnv::ext(&mut b, 2026, env.s_jsx, env.jsx_bytes, vec![div, props]);
+        b.terminate(e, RTerm::Return(Some(el)));
+        add_fn("comp_use_ref_prop_get", 205, b.finish());
+    }
+
+    // Component mutating `useRef(null).current` synchronously before reading it: MUST NOT sink PropGet!
+    {
+        let mut b = FuncBuilder::new(
+            HostMutTestEnv::item_id(206),
+            HostMutTestEnv::sig(vec![JS_VAL], JS_VAL),
+        );
+        let reactive = b.param(JS_VAL, O);
+        let _c0 = env.emit_c0(&mut b, 2031);
+        let null_v = HostMutTestEnv::marker(&mut b, 2032, env.s_null, vec![], JS_VAL);
+        let r = HostMutTestEnv::ext(&mut b, 2033, env.s_use_ref, env.use_ref_bytes, vec![null_v]);
+        let k_cur = env.const_str(&mut b, env.s_current);
+        let _set =
+            HostMutTestEnv::marker(&mut b, 2034, env.s_propset, vec![r, k_cur, reactive], UNIT);
+        let cur = HostMutTestEnv::marker(&mut b, 2035, env.s_propget, vec![r, k_cur], JS_VAL);
+        let k_children = env.const_str(&mut b, env.s_children);
+        let props =
+            HostMutTestEnv::marker(&mut b, 2036, env.s_objlit, vec![k_children, cur], JS_VAL);
+        let div = env.const_str(&mut b, env.s_div);
+        let el = HostMutTestEnv::ext(&mut b, 2037, env.s_jsx, env.jsx_bytes, vec![div, props]);
+        b.terminate(e, RTerm::Return(Some(el)));
+        add_fn("comp_use_ref_mutated_before_read", 206, b.finish());
+    }
+
+    // Positive regression 1: static immutable `ObjLit` + `jsx` STILL caches with 0 deps (`c(1)`)!
+    {
+        let mut b = FuncBuilder::new(
+            HostMutTestEnv::item_id(207),
+            HostMutTestEnv::sig(vec![], JS_VAL),
+        );
+        let _c0 = env.emit_c0(&mut b, 2041);
+        let k_cls = env.const_str(&mut b, env.s_class_name);
+        let v_card = env.const_str(&mut b, env.s_card);
+        let props = HostMutTestEnv::marker(&mut b, 2042, env.s_objlit, vec![k_cls, v_card], JS_VAL);
+        let div = env.const_str(&mut b, env.s_div);
+        let el = HostMutTestEnv::ext(&mut b, 2043, env.s_jsx, env.jsx_bytes, vec![div, props]);
+        b.terminate(e, RTerm::Return(Some(el)));
+        add_fn("comp_immutable_static_jsx", 207, b.finish());
+    }
+
+    // Positive regression 2: reactive immutable `ObjLit` + `jsx` STILL caches with 1 dep (`c(2)`)!
+    {
+        let mut b = FuncBuilder::new(
+            HostMutTestEnv::item_id(208),
+            HostMutTestEnv::sig(vec![JS_VAL], JS_VAL),
+        );
+        let reactive = b.param(JS_VAL, O);
+        let _c0 = env.emit_c0(&mut b, 2051);
+        let k_children = env.const_str(&mut b, env.s_children);
+        let props = HostMutTestEnv::marker(
+            &mut b,
+            2052,
+            env.s_objlit,
+            vec![k_children, reactive],
+            JS_VAL,
+        );
+        let div = env.const_str(&mut b, env.s_div);
+        let el = HostMutTestEnv::ext(&mut b, 2053, env.s_jsx, env.jsx_bytes, vec![div, props]);
+        b.terminate(e, RTerm::Return(Some(el)));
+        add_fn("comp_immutable_reactive_jsx", 208, b.finish());
+    }
+
+    // Positive regression 3: mutating `useState` slot 0 MUST NOT taint stable setter in slot 1!
+    {
+        let mut b = FuncBuilder::new(
+            HostMutTestEnv::item_id(209),
+            HostMutTestEnv::sig(vec![JS_VAL], JS_VAL),
+        );
+        let reactive = b.param(JS_VAL, O);
+        let _c0 = env.emit_c0(&mut b, 2061);
+        let init_v = HostMutTestEnv::marker(&mut b, 2062, env.s_null, vec![], JS_VAL);
+        let pair = HostMutTestEnv::ext(
+            &mut b,
+            2063,
+            env.s_use_state,
+            env.use_state_bytes,
+            vec![init_v],
+        );
+        let idx0 = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            U32,
+            O,
+        );
+        let idx1 = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            U32,
+            O,
+        );
+        let st = HostMutTestEnv::marker(&mut b, 2064, env.s_slotget, vec![pair, idx0], JS_VAL);
+        let setter = HostMutTestEnv::marker(&mut b, 2065, env.s_slotget, vec![pair, idx1], JS_VAL);
+        let k_x = env.const_str(&mut b, env.s_x);
+        let _mut_st =
+            HostMutTestEnv::marker(&mut b, 2066, env.s_propset, vec![st, k_x, reactive], UNIT);
+        let k_onclick = env.const_str(&mut b, env.s_onclick);
+        let props =
+            HostMutTestEnv::marker(&mut b, 2067, env.s_objlit, vec![k_onclick, setter], JS_VAL);
+        let btn = env.const_str(&mut b, env.s_button);
+        let el = HostMutTestEnv::ext(&mut b, 2068, env.s_jsx, env.jsx_bytes, vec![btn, props]);
+        b.terminate(e, RTerm::Return(Some(el)));
+        add_fn("comp_use_state_setter_preserved", 209, b.finish());
+    }
+
+    let items = ItemIndex::new();
+    let heap = HeapPlan::default();
+    let _outcome = super::run(&mut table, &mut funcs, &live, &items, &heap);
+
+    let verify_and_slots = |name: &str| -> Option<usize> {
+        let jn = JsName::from(name);
+        let out_fn = funcs[&jn].as_ref().unwrap();
+        let out_ins = table[&jn].jir.interns().unwrap();
+        out_fn
+            .verify(&out_ins.types)
+            .unwrap_or_else(|err| panic!("{name} verifies after pass: {err:?}"));
+        HostMutTestEnv::cache_size_in(out_fn, out_ins)
+    };
+
+    assert_eq!(
+        verify_and_slots("comp_use_ref_prop_get"),
+        Some(2),
+        "PropGet(useRef, \"current\") must remain a reactive dep (c(2)), never 0-dep cached (c(1))"
+    );
+    assert_ne!(
+        verify_and_slots("comp_use_ref_mutated_before_read"),
+        Some(1),
+        "mutated useRef read must NEVER collapse to a 0-dep cache"
+    );
+    assert_eq!(
+        verify_and_slots("comp_immutable_static_jsx"),
+        Some(1),
+        "immutable static JSX must still memoize with 0 deps (c(1))"
+    );
+    assert_eq!(
+        verify_and_slots("comp_immutable_reactive_jsx"),
+        Some(2),
+        "immutable reactive JSX must still memoize with 1 dep (c(2))"
+    );
+    assert_eq!(
+        verify_and_slots("comp_use_state_setter_preserved"),
+        Some(1),
+        "mutating useState slot 0 must not contaminate stable setter in slot 1 (c(1))"
+    );
+}
+
+#[test]
+fn host_param_mutator_and_fresh_return_summary_stay_sound() {
+    let mut env = HostMutTestEnv::new();
+    let e = FuncBuilder::ENTRY;
+    let s_helper_set_children = env.interns.intern_str("helper_set_children");
+    let s_helper_wide_row = env.interns.intern_str("helper_wide_row");
+    let s_helper_leaking_row = env.interns.intern_str("helper_leaking_row");
+    let s_key = env.interns.intern_str("key");
+    let s_leak_fn = env.interns.intern_str("leak_extern");
+    let leak_bytes = env.interns.intern_bytes(&encode_extern("ext-leak", "leak"));
+
+    let mut table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+    let mut funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> = BTreeMap::new();
+    let mut live: BTreeSet<JsName> = BTreeSet::new();
+    let mut add_fn = |name: &str, hash: u64, func: Func, refs: &[&str]| {
+        let jn = JsName::new(name.to_owned());
+        table.insert(
+            jn.clone(),
+            mk_item(name, HostMutTestEnv::item_id(hash), &env.interns, refs),
+        );
+        let verified = func
+            .into_verified::<PreAbi>(&env.interns.types)
+            .unwrap_or_else(|err| panic!("{name} verifies: {err:?}"));
+        funcs.insert(jn.clone(), Ok(verified));
+        live.insert(jn);
+    };
+
+    // 1. `helper_set_children(props: &JsValue, child: JsValue)`: mutates `*param[0]` via PropSet.
+    {
+        let mut b = FuncBuilder::new(
+            HostMutTestEnv::item_id(210),
+            HostMutTestEnv::sig(vec![env.ref_js, JS_VAL], UNIT),
+        );
+        let p_ref = b.param(env.ref_js, O);
+        let child = b.param(JS_VAL, O);
+        let props = b.op(e, OpKind::Deref(p_ref), JS_VAL, O);
+        let k_children = env.const_str(&mut b, env.s_children);
+        let _set = HostMutTestEnv::marker(
+            &mut b,
+            2101,
+            env.s_propset,
+            vec![props, k_children, child],
+            UNIT,
+        );
+        b.terminate(e, RTerm::Return(None));
+        add_fn("helper_set_children", 210, b.finish(), &[]);
+    }
+
+    // 2. `helper_wide_row(child: JsValue) -> Element`: stores fresh ObjLit in cell, passes `&cell`
+    //    to `helper_set_children`, then returns a fresh JSX element (like `WideRow`).
+    {
+        let mut b = FuncBuilder::new(
+            HostMutTestEnv::item_id(211),
+            HostMutTestEnv::sig(vec![JS_VAL], JS_VAL),
+        );
+        let child = b.param(JS_VAL, O);
+        let props = HostMutTestEnv::marker(&mut b, 2111, env.s_objlit, vec![], JS_VAL);
+        let cell = b.cell(JS_VAL, false, O);
+        b.effect(e, OpKind::CellAlloc(cell), O);
+        b.effect(e, OpKind::CellStore { cell, v: props }, O);
+        let bv = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Cell(cell),
+                path: Vec::new(),
+                mutable: false,
+            },
+            env.ref_js,
+            O,
+        );
+        b.effect(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(210),
+                    link_name: s_helper_set_children,
+                },
+                args: vec![bv, child],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            O,
+        );
+        let loaded = b.op(e, OpKind::CellLoad(cell), JS_VAL, O);
+        let div = env.const_str(&mut b, env.s_div);
+        let el = HostMutTestEnv::ext(&mut b, 2112, env.s_jsx, env.jsx_bytes, vec![div, loaded]);
+        b.terminate(e, RTerm::Return(Some(el)));
+        add_fn("helper_wide_row", 211, b.finish(), &["helper_set_children"]);
+    }
+
+    // 3. `helper_keyed_row(child: JsValue, key: JsValue) -> Element`: calls `helper_wide_row` and
+    //    sets `.key` on the freshly returned element (like keyed list loops).
+    {
+        let mut b = FuncBuilder::new(
+            HostMutTestEnv::item_id(212),
+            HostMutTestEnv::sig(vec![JS_VAL, JS_VAL], JS_VAL),
+        );
+        let child = b.param(JS_VAL, O);
+        let key = b.param(JS_VAL, O);
+        let el = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(211),
+                    link_name: s_helper_wide_row,
+                },
+                args: vec![child],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            JS_VAL,
+            O,
+        );
+        let k_key = env.const_str(&mut b, s_key);
+        let _set = HostMutTestEnv::marker(&mut b, 2121, env.s_propset, vec![el, k_key, key], UNIT);
+        b.terminate(e, RTerm::Return(Some(el)));
+        add_fn("helper_keyed_row", 212, b.finish(), &["helper_wide_row"]);
+    }
+
+    // 4. Negative: `helper_leaking_row() -> JsValue` leaks its fresh `ObjLit` to an unknown extern
+    //    before returning it, so `helper_mutates_leaked` MUST NOT become render_pure.
+    {
+        let mut b = FuncBuilder::new(
+            HostMutTestEnv::item_id(213),
+            HostMutTestEnv::sig(vec![], JS_VAL),
+        );
+        let obj = HostMutTestEnv::marker(&mut b, 2131, env.s_objlit, vec![], JS_VAL);
+        let _leaked = HostMutTestEnv::ext(&mut b, 2132, s_leak_fn, leak_bytes, vec![obj]);
+        b.terminate(e, RTerm::Return(Some(obj)));
+        add_fn("helper_leaking_row", 213, b.finish(), &[]);
+    }
+    {
+        let mut b = FuncBuilder::new(
+            HostMutTestEnv::item_id(214),
+            HostMutTestEnv::sig(vec![JS_VAL], JS_VAL),
+        );
+        let key = b.param(JS_VAL, O);
+        let el = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(213),
+                    link_name: s_helper_leaking_row,
+                },
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            JS_VAL,
+            O,
+        );
+        let k_key = env.const_str(&mut b, s_key);
+        let _set = HostMutTestEnv::marker(&mut b, 2141, env.s_propset, vec![el, k_key, key], UNIT);
+        b.terminate(e, RTerm::Return(Some(el)));
+        add_fn(
+            "helper_mutates_leaked",
+            214,
+            b.finish(),
+            &["helper_leaking_row"],
+        );
+    }
+
+    let items = ItemIndex::new();
+    let facts = analysis::analyze_program(&table, &funcs, &live, &items);
+
+    assert!(
+        !facts
+            .render_pure
+            .contains(&JsName::from("helper_set_children")),
+        "helper_set_children mutates *param[0] and must stay excluded from render_pure"
+    );
+    assert!(
+        !facts
+            .host_args_readonly
+            .contains(&JsName::from("helper_set_children")),
+        "helper_set_children must stay excluded from host_args_readonly so call sites record mutations"
+    );
+    assert!(
+        facts.render_pure.contains(&JsName::from("helper_wide_row")),
+        "helper_wide_row only passes a frame-local borrow to helper_set_children and must be render_pure"
+    );
+    assert!(
+        facts
+            .host_args_readonly
+            .contains(&JsName::from("helper_wide_row")),
+        "helper_wide_row must be host_args_readonly"
+    );
+    assert!(
+        facts.render_pure.contains(&JsName::from("helper_keyed_row")),
+        "helper_keyed_row mutates .key only on helper_wide_row's fresh return and must be render_pure"
+    );
+    assert!(
+        !facts
+            .render_pure
+            .contains(&JsName::from("helper_mutates_leaked")),
+        "leaked return object must NOT qualify as returns_fresh_host_obj"
+    );
+}

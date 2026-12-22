@@ -6,7 +6,8 @@ use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};
 use syn::Ident;
 
-use super::parse::PropsMixin;
+use crate::props_common::PropsMixin;
+
 use super::setters::{emit_optional_setter, OptionalSetterKind, OptionalStoreTarget};
 
 #[derive(Clone, Copy)]
@@ -575,7 +576,7 @@ const CHILDREN_MIXIN_PROP: MixinPropSpec = MixinPropSpec {
     kind: MixinPropKind::ReactNode,
 };
 
-pub(super) fn emit_mixin_prop_methods(
+pub(crate) fn emit_mixin_prop_methods(
     mixins: &[PropsMixin],
     seen_rust_names: &mut BTreeSet<String>,
     seen_js_keys: &mut BTreeSet<String>,

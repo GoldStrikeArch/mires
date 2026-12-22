@@ -253,6 +253,53 @@ impl<'a> RegionPurityChecker<'a> {
         }
     }
 
+    fn is_fresh_host_in_r(&self, v: ValueId) -> bool {
+        let root = peel_copy_move_wrappers(
+            self.inp.ctx.func,
+            self.inp.ctx.interns,
+            &self.inp.ctx.du.defs,
+            v,
+        );
+        if self.mut_allowed_vals.contains(&root) {
+            return true;
+        }
+        let Some((db, do_)) = self.inp.ctx.du.defs[root] else {
+            return false;
+        };
+        if !self.is_loc_in_r(db, do_) {
+            return false;
+        }
+        let Some(dop) = self.inp.ctx.func.blocks[db].op(do_) else {
+            return false;
+        };
+        if matches!(
+            call_host_intrinsic(dop, self.inp.ctx.interns),
+            Some(HostIntrinsic::ObjLit | HostIntrinsic::ArrLit)
+        ) || is_jsx_element_creation_call(dop, self.inp.ctx.interns)
+        {
+            return true;
+        }
+        if let OpKind::Call {
+            callee,
+            args,
+            semantic,
+            ..
+        } = &dop.kind
+        {
+            if let Some(desc) = super::super::common::decode_extern_desc(dop, self.inp.ctx.interns)
+            {
+                return super::super::common::is_fresh_local_host_ctor_desc(&desc, args.len());
+            }
+            if let (CallSemantic::Ordinary, RCallee::Direct { link_name, .. }) = (semantic, callee)
+            {
+                if let Some(cname) = self.inp.ctx.interns.str(*link_name) {
+                    return self.inp.ctx.facts.produces_jsx.contains(cname);
+                }
+            }
+        }
+        false
+    }
+
     fn audit_call_op(
         &self,
         op: &Op,
@@ -285,16 +332,14 @@ impl<'a> RegionPurityChecker<'a> {
                 | HostIntrinsic::RawFromJs
                 | HostIntrinsic::Init
                 | HostIntrinsic::Once
-                | HostIntrinsic::BoxNew
                 | HostIntrinsic::Callback0
                 | HostIntrinsic::Callback1
                 | HostIntrinsic::Callback2
                 | HostIntrinsic::Callback3
                 | HostIntrinsic::Callback4 => Some(()),
+                HostIntrinsic::BoxNew if args.len() == 1 => Some(()),
                 HostIntrinsic::PropSet | HostIntrinsic::SlotSet if args.len() == 3 => {
-                    let root =
-                        peel_copy_move_wrappers(func, interns, &self.inp.ctx.du.defs, args[0]);
-                    (self.is_val_in_r(root) || self.mut_allowed_vals.contains(&root)).then_some(())
+                    self.is_fresh_host_in_r(args[0]).then_some(())
                 }
                 HostIntrinsic::BoxRef if args.len() == 2 => {
                     let cfn = resolve_closure_fn_name(
@@ -336,9 +381,7 @@ impl<'a> RegionPurityChecker<'a> {
                 ..
             }
         ) && desc.name == "push"
-            && args
-                .first()
-                .is_some_and(|&a| self.is_val_in_r(a) || self.mut_allowed_vals.contains(&a));
+            && args.first().is_some_and(|&a| self.is_fresh_host_in_r(a));
         (is_read_only_extern || is_internal_arr_push).then_some(())
     }
 
@@ -615,7 +658,7 @@ pub(super) fn discover_callee_sub_scopes(
     let doms = &cfg.doms;
     let in_loop = cfg.looping_blocks();
     let du = build_defs_and_uses(func);
-    let mut_info = build_func_mut_info(func, interns, env.funcs, env.heap, &du, doms);
+    let mut_info = build_func_mut_info(env, func, interns, doms);
     let can_reach_ret = can_reach_return(func);
     let ipdom = normal_post_dominators(func, doms, &can_reach_ret);
 
@@ -1103,8 +1146,8 @@ impl<'a> Form1ScopePlanner<'a> {
                 });
         let stop_here = is_static_str_erase(&sctx, def_op)
             || is_dep_leaf_projection(&sctx, &|b, o| self.is_in_window(b, o), v_ty, def_op);
-        let absorbable =
-            !stop_here && op_is_keyed_absorbable(def_op, sctx.func, sctx.interns, sctx.facts);
+        let absorbable = !stop_here
+            && op_is_keyed_absorbable(def_op, sctx.func, sctx.interns, sctx.facts, sctx.mut_info);
         if absorbable && !single_use && !self.finalized_ext.contains(&v) {
             self.deferred_multi.insert(v);
             return Some(true);

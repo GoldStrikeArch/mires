@@ -40,6 +40,9 @@ pub fn rsx(input: TokenStream) -> TokenStream {
 ///   (the default when `direct-dom` is not enabled, or an explicit per-component opt-out when
 ///   `direct-dom` is enabled)
 /// - `no_memo` — opts out of compile-time `c(N)` (`useMemoCache`) auto-memoization
+/// - Parameter attributes: `#[prop(into)]`, `#[prop(default)]` / `#[prop(default = expr)]`,
+///   and opt-in pass-through rest props via `#[prop(rest)]`, `#[props(html)]`,
+///   `#[props(html = "button")]`, or `#[props(svg)]` on a `RestProps` parameter
 #[proc_macro_attribute]
 pub fn component(attr: TokenStream, item: TokenStream) -> TokenStream {
     match component::expand_component(attr.into(), item.into()) {

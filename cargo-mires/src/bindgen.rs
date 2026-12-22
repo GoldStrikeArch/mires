@@ -141,6 +141,8 @@ fn run_bindgen_single(opts: &BindgenCliOptions, resolve_cwd: Option<&Path>) -> R
         eprintln!("warning: {warning}");
     }
 
+    validate_bindgen_output(opts, &entry.dts_path, &output)?;
+
     if opts.strict {
         validate_strict_bindgen(&opts.input, &output)?;
     }
@@ -152,15 +154,76 @@ fn run_bindgen_single(opts: &BindgenCliOptions, resolve_cwd: Option<&Path>) -> R
     emit_bindgen_output(opts, module.as_deref(), &output)
 }
 
+fn format_resolver_note(opts: &BindgenCliOptions, output: &mires_bindgen::BindgenOutput) -> String {
+    if let Some(ref reason) = output.ts_fallback {
+        format!("used Rust resolver after TypeScript fallback: {reason}")
+    } else if opts.no_follow {
+        "used single-file Rust resolver (`--no-follow`)".to_owned()
+    } else if opts.ts_resolve == Some(false) {
+        "used Rust resolver (`--no-ts-resolve`)".to_owned()
+    } else {
+        "used TypeScript resolver".to_owned()
+    }
+}
+
+fn validate_bindgen_output(
+    opts: &BindgenCliOptions,
+    entry_path: &Path,
+    output: &mires_bindgen::BindgenOutput,
+) -> Result<()> {
+    let total_emitted = output.stats.total_emitted();
+    let resolver_note = format_resolver_note(opts, output);
+
+    if !output.unmatched_includes.is_empty() {
+        let missing = output
+            .unmatched_includes
+            .iter()
+            .map(|name| format!("`{name}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if total_emitted == 0 {
+            return Err(MiresError::Cli(format!(
+                "bindgen failed for `{}`: requested `--include` target(s) {missing} were not found \
+                 in `{}` (generated 0 declarations; {resolver_note})",
+                opts.input,
+                entry_path.display(),
+            )));
+        }
+        return Err(MiresError::Cli(format!(
+            "bindgen failed for `{}`: requested `--include` target(s) {missing} were not found \
+             in `{}` ({resolver_note})",
+            opts.input,
+            entry_path.display(),
+        )));
+    }
+
+    if total_emitted == 0 {
+        if !opts.include.is_empty() {
+            let requested = opts
+                .include
+                .iter()
+                .map(|name| format!("`{name}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(MiresError::Cli(format!(
+                "bindgen failed for `{}`: generated 0 declarations for `--include` {requested} \
+                 from `{}` ({resolver_note})",
+                opts.input,
+                entry_path.display(),
+            )));
+        }
+        return Err(MiresError::Cli(format!(
+            "bindgen failed for `{}`: no exportable declarations found in `{}` ({resolver_note})",
+            opts.input,
+            entry_path.display(),
+        )));
+    }
+
+    Ok(())
+}
+
 fn validate_strict_bindgen(input: &str, output: &mires_bindgen::BindgenOutput) -> Result<()> {
-    let s = &output.stats;
-    let total_emitted = s.components
-        + s.classes
-        + s.interfaces
-        + s.functions
-        + s.constants
-        + s.type_aliases
-        + s.enums;
+    let total_emitted = output.stats.total_emitted();
 
     let mut reasons = Vec::new();
     if total_emitted == 0 {
@@ -310,16 +373,124 @@ mod tests {
             .to_string();
         assert!(err.contains("out of date"), "{err}");
 
-        // --strict fails when --include matches nothing.
+        // Missing --include fails by default (even without --strict) with an actionable message.
         let strict_miss = BindgenCliOptions {
             include: vec!["DoesNotExist".to_owned()],
             check: false,
             ..opts
         };
         let err = run_bindgen(&strict_miss)
-            .expect_err("strict fails on missing include")
+            .expect_err("missing include fails")
+            .to_string();
+        assert!(err.contains("DoesNotExist"), "{err}");
+        assert!(err.contains("0 declarations"), "{err}");
+
+        // --strict catches degraded types / warnings that default mode allows.
+        let degraded_dts = dir.join("degraded.d.ts");
+        let degraded_rs = dir.join("degraded.rs");
+        fs::write(
+            &degraded_dts,
+            "export declare function f(x: string | number): void;\n",
+        )
+        .expect("write degraded dts");
+        let degraded_opts = BindgenCliOptions {
+            input: degraded_dts.to_string_lossy().into_owned(),
+            output: Some(degraded_rs),
+            target: BindgenTarget::Module("degraded".to_owned()),
+            strict: true,
+            ..BindgenCliOptions::default()
+        };
+        let err = run_bindgen(&degraded_opts)
+            .expect_err("strict fails on degraded type")
             .to_string();
         assert!(err.contains("--strict failed"), "{err}");
+        assert!(err.contains("degraded to `JsValue`"), "{err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bindgen_fails_by_default_on_zero_declarations_unmatched_include_and_broken_tsx() {
+        let dir = temp_dir("default-fail");
+
+        // 1. Empty `.d.ts` (0 declarations) fails by default without writing an empty file.
+        let empty_dts = dir.join("empty.d.ts");
+        let empty_out = dir.join("empty.rs");
+        fs::write(&empty_dts, "// no declarations here\n").expect("write empty dts");
+        let err = run_bindgen(&BindgenCliOptions {
+            input: empty_dts.to_string_lossy().into_owned(),
+            output: Some(empty_out.clone()),
+            target: BindgenTarget::Module("empty".to_owned()),
+            strict: false,
+            ..BindgenCliOptions::default()
+        })
+        .expect_err("empty .d.ts must fail by default")
+        .to_string();
+        assert!(err.contains("no exportable declarations"), "{err}");
+        assert!(
+            !empty_out.exists(),
+            "failed bindgen must not write an empty header file"
+        );
+
+        // 2. Unmatched `--include` fails by default (both total miss and partial miss).
+        let api_dts = dir.join("api.d.ts");
+        let miss_out = dir.join("miss.rs");
+        fs::write(
+            &api_dts,
+            "export declare function greet(name: string): string;\n",
+        )
+        .expect("write api dts");
+        let err_total = run_bindgen(&BindgenCliOptions {
+            input: api_dts.to_string_lossy().into_owned(),
+            output: Some(miss_out.clone()),
+            target: BindgenTarget::Module("api".to_owned()),
+            include: vec!["NoSuchFn".to_owned()],
+            strict: false,
+            ..BindgenCliOptions::default()
+        })
+        .expect_err("total --include miss must fail by default")
+        .to_string();
+        assert!(err_total.contains("NoSuchFn"), "{err_total}");
+        assert!(err_total.contains("0 declarations"), "{err_total}");
+        assert!(!miss_out.exists());
+
+        let err_partial = run_bindgen(&BindgenCliOptions {
+            input: api_dts.to_string_lossy().into_owned(),
+            output: Some(miss_out.clone()),
+            target: BindgenTarget::Module("api".to_owned()),
+            include: vec!["greet".to_owned(), "MissingAlso".to_owned()],
+            strict: false,
+            ..BindgenCliOptions::default()
+        })
+        .expect_err("partial --include miss must fail by default")
+        .to_string();
+        assert!(err_partial.contains("MissingAlso"), "{err_partial}");
+        assert!(!err_partial.contains("0 declarations"), "{err_partial}");
+        assert!(!miss_out.exists());
+
+        // 3. Broken `.tsx` file fails cleanly instead of silently emitting 0 declarations.
+        let broken_tsx = dir.join("Broken.tsx");
+        let tsx_out = dir.join("broken.rs");
+        fs::write(
+            &broken_tsx,
+            "import { missing } from \"@/no/such/util\";\nexport function Broken() { return missing(); }\n",
+        )
+        .expect("write broken tsx");
+        let err_tsx = run_bindgen(&BindgenCliOptions {
+            input: broken_tsx.to_string_lossy().into_owned(),
+            output: Some(tsx_out.clone()),
+            target: BindgenTarget::Module("broken".to_owned()),
+            use_mires_react: true,
+            strict: false,
+            ..BindgenCliOptions::default()
+        })
+        .expect_err("broken .tsx must fail cleanly")
+        .to_string();
+        assert!(
+            err_tsx.contains("TypeScript source file") || err_tsx.contains("@/no/such/util"),
+            "{err_tsx}"
+        );
+        assert!(!tsx_out.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

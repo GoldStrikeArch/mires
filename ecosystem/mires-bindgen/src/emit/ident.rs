@@ -90,6 +90,32 @@ pub(super) fn format_generics(params: &[String]) -> String {
     }
 }
 
+/// Formats generic parameters for a Rust type declaration (`struct`, opaque `type`, or `type`
+/// alias), attaching `= Default` on any trailing suffix that specifies concrete defaults.
+pub(super) fn format_generics_with_defaults(params: &[(String, Option<String>)]) -> String {
+    if params.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<String> = params
+        .iter()
+        .map(|(name, def)| match def {
+            Some(d) => format!("{name} = {d}"),
+            None => name.clone(),
+        })
+        .collect();
+    format!("<{}>", parts.join(", "))
+}
+
+/// Returns `true` for module identifiers that collide with Rust standard-library or mires root
+/// crates in Rust 2021 edition (e.g. a TypeScript `namespace core` producing `pub mod core`, which
+/// breaks `core::...` paths and `use super::{core};`).
+pub(super) fn is_reserved_rust_crate_mod(ident: &str) -> bool {
+    matches!(
+        strip_raw_prefix(ident),
+        "core" | "std" | "alloc" | "mires" | "mires_web" | "mires_react"
+    )
+}
+
 pub(super) fn format_extends_attr(bases: &[String]) -> Option<String> {
     match bases {
         [] => None,

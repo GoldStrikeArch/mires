@@ -247,6 +247,7 @@ struct FuncMutInfo {
     cell_drop_locs: IndexVec<CellId, Vec<(RBlockId, usize, bool)>>,
     cell_mutated_in_place: IndexVec<CellId, bool>,
     val_mut_locs: IndexVec<ValueId, Vec<(RBlockId, usize)>>,
+    val_mut_fields: BTreeMap<ValueId, BTreeSet<u32>>,
     cell_has_real_drop: IndexVec<CellId, bool>,
     move_locs: IndexVec<ValueId, Vec<(RBlockId, usize)>>,
     param_block: BTreeMap<ValueId, (RBlockId, usize)>,

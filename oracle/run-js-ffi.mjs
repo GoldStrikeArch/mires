@@ -426,7 +426,7 @@ function inspectDtsContracts(coreDir, chunksDir) {
     ["core.d.mts maps BTreeMap<String, i32> return to Record", coreDts.includes("btreemapStrReturnParity(map: Record<string, number>, extra_key: string, extra_val: number): Record<string, number>")],
     ["core.d.mts maps Result<BTreeMap<i32, String>, String> return to Map", coreDts.includes("btreemapI32ReturnParity(map: Map<number, string>): Map<number, string>")],
     ["core.d.mts emits recursive unboxed ExprTree", coreDts.includes('export type ExprTree = { TAG: "Lit"; _0: number } | { TAG: "Var"; _0: string } | { TAG: "Neg"; _0: ExprTree } | { TAG: "Add"; _0: ExprTree; _1: ExprTree } | { TAG: "Let"; name: string; val: ExprTree; body: ExprTree };')],
-    ["core.d.mts emits recursive unboxed TreeNode", coreDts.includes("export type TreeNode = { label: string; next?: TreeNode; children: TreeNode[] };")],
+    ["core.d.mts emits recursive unboxed TreeNode", coreDts.includes("export type TreeNode = { label: string; next?: TreeNode | undefined; children: TreeNode[] };")],
     ["core.d.mts transparently unboxes Box<T> in fn signature", coreDts.includes("boxPrimitivesAndRecord(n: number, s: string, rec: UserRecord): [number, string, UserRecord]")],
     ["core.d.mts maps HashSet<String> to Set<string>", coreDts.includes("hashsetStrParity(set: Set<string>, extra: string): Set<string>")],
     ["core.d.mts maps BTreeSet<i32> to Set<number>", coreDts.includes("btreesetI32Parity(set: Set<number>): Set<number>")],

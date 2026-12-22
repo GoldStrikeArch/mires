@@ -18,7 +18,8 @@ use crate::util::append_ext;
 use super::manifest::{
     chunk_should_emit_use_client, extract_external_imports, extract_local_asset_candidates,
     extract_published_chunks, find_artifact_manifest, find_parts_dir, find_sidecar,
-    js_imports_react_server, locate_raw_artifact, publish_parts_dir, PublishedManifest,
+    js_imports_react_server, locate_raw_artifact, publish_parts_dir, validate_npm_portable_imports,
+    NpmImportValidationContext, PublishedManifest,
 };
 use super::plan::{CompiledBuild, PublishedBuild};
 use super::source_map::{
@@ -51,6 +52,8 @@ struct PrimaryJsOutput {
     out_js_name: String,
     out_map_name: String,
     out_dts_name: String,
+    out_parts_name: String,
+    rewrite_parts_from: Option<String>,
     raw_artifact: PathBuf,
     prepended_use_client: bool,
     extra_files: Vec<PathBuf>,
@@ -174,6 +177,19 @@ impl<'a> ArtifactPublisher<'a> {
         primary.extra_files.dedup();
 
         let package_json = if let Some(npm_config) = &self.ctx.config.npm {
+            if let Some(ref published) = published_manifest {
+                validate_npm_portable_imports(
+                    &published.manifest,
+                    &NpmImportValidationContext {
+                        primary_raw_name: primary.raw_artifact.file_name().and_then(|n| n.to_str()),
+                        primary_out_name: &primary.out_js_name,
+                        rewrite_parts_from: primary.rewrite_parts_from.as_deref(),
+                        out_parts_name: &primary.out_parts_name,
+                        published_files: &self.copied,
+                        out_dir: self.out_dir(),
+                    },
+                )?;
+            }
             Some(self.publish_npm_package_json(
                 npm_config,
                 &primary.out_js_name,
@@ -215,7 +231,8 @@ impl<'a> ArtifactPublisher<'a> {
         let rewrite_parts_from = src_parts_dir
             .as_deref()
             .and_then(|dir| dir.file_name().and_then(|n| n.to_str()))
-            .filter(|src_name| *src_name != out_parts_name);
+            .filter(|src_name| *src_name != out_parts_name)
+            .map(str::to_owned);
 
         let out_js_path = self.out_dir().join(&out_js_name);
         let mut prepended_use_client = false;
@@ -229,7 +246,7 @@ impl<'a> ArtifactPublisher<'a> {
                     artifact_path.display()
                 ))
             })?;
-            if let Some(from_dir) = rewrite_parts_from {
+            if let Some(from_dir) = rewrite_parts_from.as_deref() {
                 js_text = rewrite_dev_parts_dir_imports(&js_text, from_dir, &out_parts_name);
             }
             if self.ctx.config.use_client
@@ -262,7 +279,7 @@ impl<'a> ArtifactPublisher<'a> {
             let out_parts_dir = self.out_dir().join(&out_parts_name);
             let (parts_bytes, part_paths) = publish_parts_dir(&src_parts, &out_parts_dir)?;
             extra_files.extend(part_paths);
-            self.record_emitted(out_parts_dir, out_parts_name, parts_bytes);
+            self.record_emitted(out_parts_dir, out_parts_name.clone(), parts_bytes);
         }
 
         Ok(PrimaryJsOutput {
@@ -270,6 +287,8 @@ impl<'a> ArtifactPublisher<'a> {
             out_js_name,
             out_map_name,
             out_dts_name,
+            out_parts_name,
+            rewrite_parts_from,
             raw_artifact,
             prepended_use_client,
             extra_files,

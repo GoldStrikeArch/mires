@@ -36,7 +36,7 @@ pub fn ssr_bailout() -> ! {
 }
 pub use crate::element::{
     IntoJsNum, IntoOptionalJsNum, IntoOptionalNumOrStr, IntoOptionalPropInto, IntoOptionalString,
-    NumOrStr,
+    NumOrStr, RestProps,
 };
 pub use crate::{
     Component, Element, IntoEventHandler, IntoKey, IntoPropValue, IntoReactNode, ReactNode,
@@ -297,6 +297,122 @@ impl<T> Clone for RawExportProps<T> {
 
 impl<T> Copy for RawExportProps<T> {}
 
+/// Zero-copy opaque wrapper carrying a JS props object typed as `T` intersected with pass-through
+/// attributes `E` (`T&Omit<E, keyof T>`) in TypeScript `.d.mts` output.
+///
+/// Uses `&` without surrounding spaces so `backend/src/dts.rs` inlines the intersection at the
+/// component signature instead of hoisting an internal `RawExportPropsWithExt` type alias.
+#[mires::js_opaque(ts = "T&Omit<E, keyof T>")]
+pub struct RawExportPropsWithExt<T, E>(mires::HostHandle, core::marker::PhantomData<fn(T, E)>);
+
+impl<T, E> Clone for RawExportPropsWithExt<T, E> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T, E> Copy for RawExportPropsWithExt<T, E> {}
+
+/// Zero-copy opaque wrapper carrying a JS props object typed directly as `E` in TypeScript
+/// `.d.mts` output (used by exported components with only a rest parameter and zero declared props).
+#[mires::js_opaque(ts = "E")]
+pub struct RawExportPropsOnlyExt<E>(mires::HostHandle, core::marker::PhantomData<fn(E)>);
+
+impl<E> Clone for RawExportPropsOnlyExt<E> {
+    #[inline(always)]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<E> Copy for RawExportPropsOnlyExt<E> {}
+
+/// Type-level marker for untyped `#[prop(rest)]` pass-through props (`Record<string, unknown>`).
+#[mires::js_opaque(ts = "Record<string, unknown>")]
+#[derive(Clone, Copy)]
+pub struct RestAnyAttrs(mires::HostHandle);
+
+/// Type-level marker for `#[props(html)]` pass-through props.
+#[mires::js_opaque(
+    ts = "React.HTMLAttributes<HTMLElement>&React.RefAttributes<HTMLElement>",
+    ts_import = "* as React from \"react\""
+)]
+#[derive(Clone, Copy)]
+pub struct RestHtmlAttrs(mires::HostHandle);
+
+/// Type-level marker for `#[props(html = "button")]` pass-through props.
+#[mires::js_opaque(
+    ts = "React.ButtonHTMLAttributes<HTMLButtonElement>&React.RefAttributes<HTMLButtonElement>",
+    ts_import = "* as React from \"react\""
+)]
+#[derive(Clone, Copy)]
+pub struct RestButtonAttrs(mires::HostHandle);
+
+/// Type-level marker for `#[props(html = "input")]` pass-through props.
+#[mires::js_opaque(
+    ts = "React.InputHTMLAttributes<HTMLInputElement>&React.RefAttributes<HTMLInputElement>",
+    ts_import = "* as React from \"react\""
+)]
+#[derive(Clone, Copy)]
+pub struct RestInputAttrs(mires::HostHandle);
+
+/// Type-level marker for `#[props(html = "a")]` pass-through props.
+#[mires::js_opaque(
+    ts = "React.AnchorHTMLAttributes<HTMLAnchorElement>&React.RefAttributes<HTMLAnchorElement>",
+    ts_import = "* as React from \"react\""
+)]
+#[derive(Clone, Copy)]
+pub struct RestAnchorAttrs(mires::HostHandle);
+
+/// Type-level marker for `#[props(html = "textarea")]` pass-through props.
+#[mires::js_opaque(
+    ts = "React.TextareaHTMLAttributes<HTMLTextAreaElement>&React.RefAttributes<HTMLTextAreaElement>",
+    ts_import = "* as React from \"react\""
+)]
+#[derive(Clone, Copy)]
+pub struct RestTextareaAttrs(mires::HostHandle);
+
+/// Type-level marker for `#[props(html = "select")]` pass-through props.
+#[mires::js_opaque(
+    ts = "React.SelectHTMLAttributes<HTMLSelectElement>&React.RefAttributes<HTMLSelectElement>",
+    ts_import = "* as React from \"react\""
+)]
+#[derive(Clone, Copy)]
+pub struct RestSelectAttrs(mires::HostHandle);
+
+/// Type-level marker for `#[props(html = "form")]` pass-through props.
+#[mires::js_opaque(
+    ts = "React.FormHTMLAttributes<HTMLFormElement>&React.RefAttributes<HTMLFormElement>",
+    ts_import = "* as React from \"react\""
+)]
+#[derive(Clone, Copy)]
+pub struct RestFormAttrs(mires::HostHandle);
+
+/// Type-level marker for `#[props(html = "label")]` pass-through props.
+#[mires::js_opaque(
+    ts = "React.LabelHTMLAttributes<HTMLLabelElement>&React.RefAttributes<HTMLLabelElement>",
+    ts_import = "* as React from \"react\""
+)]
+#[derive(Clone, Copy)]
+pub struct RestLabelAttrs(mires::HostHandle);
+
+/// Type-level marker for `#[props(html = "img")]` pass-through props.
+#[mires::js_opaque(
+    ts = "React.ImgHTMLAttributes<HTMLImageElement>&React.RefAttributes<HTMLImageElement>",
+    ts_import = "* as React from \"react\""
+)]
+#[derive(Clone, Copy)]
+pub struct RestImgAttrs(mires::HostHandle);
+
+/// Type-level marker for `#[props(svg)]` pass-through props.
+#[mires::js_opaque(
+    ts = "React.SVGProps<SVGSVGElement>",
+    ts_import = "* as React from \"react\""
+)]
+#[derive(Clone, Copy)]
+pub struct RestSvgAttrs(mires::HostHandle);
+
 #[cfg(mires)]
 mires::js_bindings! {
     #[js(call = "Array.isArray", global)]
@@ -313,6 +429,62 @@ mires::js_bindings! {
 
     #[js(method = "isPrototypeOf")]
     fn js_is_prototype_of(proto: mires::JsValue, value: mires::JsValue) -> bool;
+
+    #[js(call = "Reflect.get", global)]
+    fn js_reflect_get_val(target: mires::JsValue, key: mires::JsValue) -> mires::JsValue;
+
+    #[js(call = "Reflect.set", global)]
+    fn js_reflect_set_val(
+        target: mires::JsValue,
+        key: mires::JsValue,
+        value: mires::JsValue,
+    ) -> bool;
+}
+
+/// Extracts all own enumerable string properties from `raw` except those listed in `excluded`
+/// (and `"__proto__"`) into a fresh [`RestProps`] object.
+///
+/// Returns an empty [`RestProps`] when `raw` is `null`, `undefined`, or not an object. Kept
+/// `#[inline(never)]` so the enclosing React component body stays straight-line for SSA
+/// memoization.
+#[inline(never)]
+#[must_use]
+pub fn extract_rest_props(raw: mires::JsValue, excluded: &[&str]) -> RestProps {
+    #[cfg(mires)]
+    {
+        let out = mires::js_obj0();
+        if raw.is_null() || raw.is_undefined() || !raw.is_object() {
+            return RestProps::from_object(out);
+        }
+        let keys = mires::JsObject::from_value_unchecked(raw).keys();
+        let out_val = out.as_value();
+        let proto_key = mires::JsValue::erase("__proto__");
+        let len = keys.len();
+        let mut i = 0;
+        while i < len {
+            let key = keys.get(i);
+            if !key.strictly_equals(proto_key) {
+                let mut skip = false;
+                for &ex in excluded {
+                    if key.strictly_equals(mires::JsValue::erase(ex)) {
+                        skip = true;
+                        break;
+                    }
+                }
+                if !skip {
+                    let val = js_reflect_get_val(raw, key);
+                    let _ = js_reflect_set_val(out_val, key, val);
+                }
+            }
+            i += 1;
+        }
+        RestProps::from_object(out)
+    }
+    #[cfg(not(mires))]
+    {
+        let _ = (raw, excluded);
+        RestProps::new()
+    }
 }
 
 /// Validates fail-closed that `raw` is a non-null, non-array JS object (throwing a standard

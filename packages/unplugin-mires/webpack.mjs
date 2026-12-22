@@ -86,6 +86,28 @@ export class MiresWebpackPlugin {
       session.setProfile(compiler.options.mode === "development" ? "dev" : "release-speed");
     }
 
+    let isWatchMode = Boolean(compiler?.watchMode);
+    let handledInWatchRun = false;
+
+    const reportBuildError = (compilation) => {
+      const buildErr = session.getLastBuildError();
+      if (!buildErr || !Array.isArray(compilation?.errors)) {
+        return;
+      }
+      const alreadyReported = compilation.errors.some(
+        (entry) =>
+          entry === buildErr ||
+          entry?.error === buildErr ||
+          entry?.cause === buildErr ||
+          (typeof entry?.message === "string" &&
+            buildErr.message.length > 0 &&
+            entry.message.includes(buildErr.message))
+      );
+      if (!alreadyReported) {
+        compilation.errors.push(buildErr);
+      }
+    };
+
     const rebuildIfNeeded = async (comp) => {
       if (!session.getReport()) {
         await session.build();
@@ -95,6 +117,9 @@ export class MiresWebpackPlugin {
       const removed = comp?.removedFiles;
       const hasChangeSets = Boolean(modified || removed);
       if (!hasChangeSets) {
+        if (session.getLastBuildError()) {
+          await session.build();
+        }
         return;
       }
       let shouldRebuild = false;
@@ -121,11 +146,22 @@ export class MiresWebpackPlugin {
 
     if (compiler?.hooks?.beforeCompile?.tapPromise) {
       compiler.hooks.beforeCompile.tapPromise(PLUGIN_NAME, async () => {
-        if (
-          this.options.daemon !== false &&
-          (this.options.daemon === true || compiler?.watchMode === true)
-        ) {
+        const watching = isWatchMode || compiler?.watchMode === true;
+        if (this.options.daemon !== false && (this.options.daemon === true || watching)) {
           session.startDevDaemon();
+        }
+        if (handledInWatchRun) {
+          handledInWatchRun = false;
+          return;
+        }
+        if (watching) {
+          try {
+            await session.ensureBuilt();
+          } catch {
+            // In watch mode, let Webpack proceed to `seal` and `afterCompile` so the Rust
+            // compile error reaches `compilation.errors` while watch dependencies stay registered.
+          }
+          return;
         }
         await session.ensureBuilt();
       });
@@ -133,10 +169,29 @@ export class MiresWebpackPlugin {
 
     if (compiler?.hooks?.watchRun?.tapPromise) {
       compiler.hooks.watchRun.tapPromise(PLUGIN_NAME, async (comp) => {
+        isWatchMode = true;
+        handledInWatchRun = true;
         if (this.options.daemon !== false) {
           session.startDevDaemon();
         }
-        await rebuildIfNeeded(comp);
+        try {
+          await rebuildIfNeeded(comp);
+        } catch {
+          // Record failure via `session.getLastBuildError()` and allow Webpack to create the
+          // compilation so `compilation.errors` surfaces the failure and `afterCompile` still
+          // attaches Rust `fileDependencies`/`contextDependencies` for automatic recovery.
+        }
+      });
+    }
+
+    if (compiler?.hooks?.thisCompilation?.tap) {
+      compiler.hooks.thisCompilation.tap(PLUGIN_NAME, (compilation) => {
+        handledInWatchRun = false;
+        if (compilation?.hooks?.seal?.tap) {
+          compilation.hooks.seal.tap(PLUGIN_NAME, () => {
+            reportBuildError(compilation);
+          });
+        }
       });
     }
 
@@ -154,6 +209,10 @@ export class MiresWebpackPlugin {
 
     if (compiler?.hooks?.afterCompile?.tap) {
       compiler.hooks.afterCompile.tap(PLUGIN_NAME, (compilation) => {
+        handledInWatchRun = false;
+        if (session.getLastBuildError() || !session.getReport()) {
+          session.seedFallbackWatchPaths();
+        }
         if (compilation?.fileDependencies && typeof compilation.fileDependencies.add === "function") {
           for (const dep of session.getWatchedExactPaths()) {
             compilation.fileDependencies.add(dep);
@@ -167,6 +226,7 @@ export class MiresWebpackPlugin {
             compilation.contextDependencies.add(dir);
           }
         }
+        reportBuildError(compilation);
       });
     }
 
@@ -179,6 +239,10 @@ export class MiresWebpackPlugin {
               return;
             }
             if (request === session.virtualId || request.startsWith(session.virtualChunkPrefix)) {
+              const buildErr = session.getLastBuildError();
+              if (buildErr) {
+                throw buildErr;
+              }
               await session.ensureBuilt();
               const target = session.resolveVirtualOnly(request);
               if (target) {

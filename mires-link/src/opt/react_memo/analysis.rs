@@ -36,11 +36,15 @@ use crate::opt::memo_slots::{call_host_intrinsic, is_memo_cache_alloc};
 use super::callbacks::static_str_of;
 use super::common::{
     blocks_in_loops, build_defs_and_uses, calls_hook_unconditionally, can_reach_return,
-    const_u32_val, decode_extern_desc, is_any_ref_or_ptr, is_cacheable_result_ty,
-    is_deeply_freeze_for_memo_elision, is_fieldless_comparable_enum, is_host_handle_like,
-    is_jsx_element_creation_call, single_non_zst_field, DefsAndUses, SmallFieldPath,
+    collect_host_mutations, const_u32_val, decode_extern_desc, is_any_ref_or_ptr,
+    is_cacheable_result_ty, is_deeply_freeze_for_memo_elision, is_fieldless_comparable_enum,
+    is_host_handle_like, is_jsx_element_creation_call, single_non_zst_field, DefsAndUses,
+    SmallFieldPath,
 };
-use super::purity::{check_local_render_pure, LocalPurityInfo};
+use super::purity::{
+    check_local_host_args_readonly, check_local_render_pure_with_host,
+    check_returns_fresh_host_obj, HostPurityFacts, LocalPurityInfo, ParamHostMask,
+};
 
 const MAX_EQ_DEPTH: u8 = 8;
 
@@ -133,6 +137,7 @@ pub(super) struct ProgramReactFacts {
     pub(super) hook_returns: BTreeMap<JsName, HookReturnSummary>,
     pub(super) render_pure: BTreeSet<JsName>,
     pub(super) arg_mut_pure: BTreeSet<JsName>,
+    pub(super) host_args_readonly: BTreeSet<JsName>,
     pub(super) nontrivial_fn: BTreeSet<JsName>,
     pub(super) produces_jsx: BTreeSet<JsName>,
     pub(super) reads_capacity: BTreeSet<JsName>,
@@ -691,6 +696,7 @@ fn classify_local_render_purity(
         &BTreeMap<JsName, C0Anchor>,
         &BTreeSet<JsName>,
     ),
+    host_facts: HostPurityFacts<'_>,
 ) -> BTreeMap<JsName, LocalPurityInfo> {
     let (calls_react_hook, c0_anchors, has_nonzero_cache) = excluded;
     let mut local_pure: BTreeMap<JsName, LocalPurityInfo> = BTreeMap::new();
@@ -719,6 +725,7 @@ fn classify_local_render_purity(
                     callees: Vec::new(),
                     nontrivial,
                     takes_mut_input: false,
+                    mutated_host_params: ParamHostMask::default(),
                 },
             );
             continue;
@@ -741,12 +748,15 @@ fn classify_local_render_purity(
                         callees: Vec::new(),
                         nontrivial: true,
                         takes_mut_input: false,
+                        mutated_host_params: ParamHostMask::default(),
                     },
                 );
                 continue;
             }
         }
-        if let Some(info) = check_local_render_pure(func, interns, items, funcs) {
+        if let Some(info) =
+            check_local_render_pure_with_host(func, interns, items, funcs, host_facts)
+        {
             local_pure.insert(name.clone(), info);
         }
     }
@@ -767,7 +777,11 @@ fn propagate_render_purity(
                 continue;
             }
             let scc_set: BTreeSet<&JsName> = scc.iter().collect();
-            if !scc.iter().all(|m| local_pure.contains_key(m)) {
+            if !scc.iter().all(|m| {
+                local_pure
+                    .get(m)
+                    .is_some_and(|info| info.mutated_host_params.is_empty())
+            }) {
                 continue;
             }
             let all_callees_ok = scc.iter().all(|m| {
@@ -885,20 +899,140 @@ pub(super) fn analyze_program(
         .cloned()
         .collect();
 
+    // 2c. Propagate `returns_fresh_host_obj` bottom-up on non-recursive, hook-free, uncached
+    //     singleton SCCs so callers setting `.key` on a freshly returned `Element` (e.g.
+    //     `Row(...)` or `Group(...)`) recognize the returned handle as frame-local.
+    let mut returns_fresh_host_obj: BTreeSet<JsName> = BTreeSet::new();
+    for scc in &graph.sccs {
+        if scc.len() != 1 {
+            continue;
+        }
+        let name = &scc[0];
+        if graph.recursive(name)
+            || calls_react_hook.contains(name)
+            || c0_anchors.contains_key(name)
+            || has_nonzero_cache.contains(name)
+        {
+            continue;
+        }
+        let (Some(Ok(func)), Some(&interns)) = (funcs.get(name), interns_map.get(name)) else {
+            continue;
+        };
+        if check_returns_fresh_host_obj(func, interns, &returns_fresh_host_obj) {
+            returns_fresh_host_obj.insert(name.clone());
+        }
+    }
+
     // 3. Classify render-pure / arg-mut-pure / nontrivial helpers bottom-up across SCCs.
-    let local_pure = classify_local_render_purity(
-        table,
-        funcs,
-        &interns_map,
-        live,
-        items,
-        (&calls_react_hook, &c0_anchors, &has_nonzero_cache),
-    );
+    //    Helpers that mutate only a host-object parameter (e.g. `props_set_children_slice(&props,
+    //    &children)`) stay excluded from `arg_mut_pure` / `render_pure` / `host_args_readonly` so
+    //    their call sites always record host mutations, while callers passing strictly frame-local
+    //    host objects/borrows can still qualify as pure via `host_param_mutators`.
+    let mut host_param_mutators: BTreeMap<JsName, ParamHostMask> = BTreeMap::new();
+    let mut purity_sets = RenderPuritySets {
+        arg_mut_pure: BTreeSet::new(),
+        render_pure: BTreeSet::new(),
+        nontrivial_fn: BTreeSet::new(),
+    };
+    for _ in 0..3 {
+        let host_facts = HostPurityFacts {
+            returns_fresh_host_obj: Some(&returns_fresh_host_obj),
+            host_param_mutators: (!host_param_mutators.is_empty()).then_some(&host_param_mutators),
+        };
+        let local_pure = classify_local_render_purity(
+            table,
+            funcs,
+            &interns_map,
+            live,
+            items,
+            (&calls_react_hook, &c0_anchors, &has_nonzero_cache),
+            host_facts,
+        );
+        purity_sets = propagate_render_purity(&graph, &local_pure);
+        let mut grew = false;
+        for (name, info) in &local_pure {
+            if !info.mutated_host_params.is_empty()
+                && info
+                    .callees
+                    .iter()
+                    .all(|c| purity_sets.arg_mut_pure.contains(c))
+                && host_param_mutators.get(name) != Some(&info.mutated_host_params)
+            {
+                host_param_mutators.insert(name.clone(), info.mutated_host_params);
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
     let RenderPuritySets {
         arg_mut_pure,
         render_pure,
         nontrivial_fn,
-    } = propagate_render_purity(&graph, &local_pure);
+    } = purity_sets;
+
+    // 3b. Classify functions that never mutate any JS host-handle argument in place (strict
+    //     superset of `arg_mut_pure` that also permits React hooks/components so calling pure
+    //     child components or custom hooks does not falsely taint their host-handle arguments).
+    let host_facts = HostPurityFacts {
+        returns_fresh_host_obj: Some(&returns_fresh_host_obj),
+        host_param_mutators: (!host_param_mutators.is_empty()).then_some(&host_param_mutators),
+    };
+    let mut local_host_ro: BTreeMap<JsName, Vec<JsName>> = BTreeMap::new();
+    for name in live {
+        if arg_mut_pure.contains(name) {
+            local_host_ro.insert(name.clone(), Vec::new());
+            continue;
+        }
+        let body_semantic = table
+            .get(name)
+            .and_then(|it| it.jir.body())
+            .and_then(|b| b.semantic());
+        if matches!(
+            body_semantic,
+            Some(BodySemantic::JsMarshalFromJs | BodySemantic::JsMarshalToJs)
+        ) {
+            local_host_ro.insert(name.clone(), Vec::new());
+            continue;
+        }
+        let (Some(Ok(func)), Some(&interns)) = (funcs.get(name), interns_map.get(name)) else {
+            continue;
+        };
+        if let Some(callees) =
+            check_local_host_args_readonly(func, interns, items, funcs, host_facts)
+        {
+            local_host_ro.insert(name.clone(), callees);
+        }
+    }
+    let mut host_args_readonly: BTreeSet<JsName> = arg_mut_pure.clone();
+    for _ in 0..8 {
+        let mut progress = false;
+        for scc in &graph.sccs {
+            if scc.iter().all(|m| host_args_readonly.contains(m)) {
+                continue;
+            }
+            let scc_set: BTreeSet<&JsName> = scc.iter().collect();
+            if !scc.iter().all(|m| local_host_ro.contains_key(m)) {
+                continue;
+            }
+            let all_callees_ok = scc.iter().all(|m| {
+                local_host_ro[m]
+                    .iter()
+                    .all(|c| scc_set.contains(c) || host_args_readonly.contains(c))
+            });
+            if all_callees_ok {
+                for m in scc {
+                    if host_args_readonly.insert(m.clone()) {
+                        progress = true;
+                    }
+                }
+            }
+        }
+        if !progress {
+            break;
+        }
+    }
 
     // 4. Compute bottom-up `HookReturnSummary` for all non-recursive hook-calling wrappers.
     let mut hook_returns: BTreeMap<JsName, HookReturnSummary> = BTreeMap::new();
@@ -913,7 +1047,15 @@ pub(super) fn analyze_program(
         let (Some(Ok(func)), Some(&interns)) = (funcs.get(name), interns_map.get(name)) else {
             continue;
         };
-        let summary = compute_hook_return_summary(func, interns, &hook_returns, &render_pure);
+        let summary = compute_hook_return_summary(
+            func,
+            interns,
+            items,
+            &hook_returns,
+            &render_pure,
+            &host_args_readonly,
+            &produces_jsx,
+        );
         if summary != HookReturnSummary::Reactive {
             hook_returns.insert(name.clone(), summary);
         }
@@ -952,6 +1094,7 @@ pub(super) fn analyze_program(
         hook_returns,
         render_pure,
         arg_mut_pure,
+        host_args_readonly,
         nontrivial_fn,
         produces_jsx,
         reads_capacity,
@@ -1009,10 +1152,18 @@ struct StabilityInputs {
     cell_stores: IndexVec<CellId, Vec<ValueId>>,
     cell_mutated_in_place: IndexVec<CellId, bool>,
     val_mutated_in_place: IndexVec<ValueId, bool>,
+    val_mut_fields: BTreeMap<ValueId, BTreeSet<u32>>,
     param_in: IndexVec<ValueId, Vec<ValueId>>,
 }
 
-fn collect_stability_inputs(func: &Func, types: &TypeTable) -> StabilityInputs {
+fn collect_stability_inputs(
+    func: &Func,
+    interns: &Interns,
+    items: &ItemIndex,
+    host_args_readonly: &BTreeSet<JsName>,
+    produces_jsx: &BTreeSet<JsName>,
+) -> StabilityInputs {
+    let types = &interns.types;
     let n_vals = func.values.len();
     let n_cells = func.cells.len();
     let mut cell_stores: IndexVec<CellId, Vec<ValueId>> = IndexVec::from_elem(Vec::new(), n_cells);
@@ -1074,10 +1225,23 @@ fn collect_stability_inputs(func: &Func, types: &TypeTable) -> StabilityInputs {
         });
     }
 
+    let host_muts = collect_host_mutations(func, interns, items, host_args_readonly, produces_jsx);
+    for (v, locs) in host_muts.val_mut_locs.iter_enumerated() {
+        if !locs.is_empty() {
+            val_mutated_in_place[v] = true;
+        }
+    }
+    for (c, locs) in host_muts.cell_mut_locs.iter_enumerated() {
+        if !locs.is_empty() {
+            cell_mutated_in_place[c] = true;
+        }
+    }
+
     StabilityInputs {
         cell_stores,
         cell_mutated_in_place,
         val_mutated_in_place,
+        val_mut_fields: host_muts.val_mut_fields,
         param_in,
     }
 }
@@ -1103,7 +1267,19 @@ impl<'a> StabilityState<'a> {
         }
     }
 
-    fn record_stable_fields(&mut self, res: ValueId, sf: BTreeSet<u32>, changed: &mut bool) {
+    fn record_stable_fields(
+        &mut self,
+        res: ValueId,
+        mut sf: BTreeSet<u32>,
+        mut_fields: Option<&BTreeSet<u32>>,
+        changed: &mut bool,
+    ) {
+        if let Some(mf) = mut_fields {
+            sf.retain(|fi| !mf.contains(fi));
+        }
+        if sf.is_empty() {
+            return;
+        }
         if self.stable_fields_of.get(&res) != Some(&sf) {
             self.stable_fields_of.insert(res, sf);
             *changed = true;
@@ -1114,20 +1290,23 @@ impl<'a> StabilityState<'a> {
         &mut self,
         res: ValueId,
         elems: &[ValueId],
+        mut_fields: Option<&BTreeSet<u32>>,
         changed: &mut bool,
     ) -> bool {
         let types = &self.interns.types;
         let mut sf = BTreeSet::new();
         let mut all_stable = true;
         for (i, &el) in elems.iter().enumerate() {
-            if self.stable[el] || types.is_zst(self.func.values[el].ty) {
-                sf.insert(i as u32);
+            let fi = i as u32;
+            let field_mut = mut_fields.is_some_and(|mf| mf.contains(&fi));
+            if !field_mut && (self.stable[el] || types.is_zst(self.func.values[el].ty)) {
+                sf.insert(fi);
             } else {
                 all_stable = false;
             }
         }
         if !all_stable && !sf.is_empty() {
-            self.record_stable_fields(res, sf, changed);
+            self.record_stable_fields(res, sf, mut_fields, changed);
         }
         all_stable
     }
@@ -1152,15 +1331,13 @@ impl<'a> StabilityState<'a> {
         &mut self,
         res: ValueId,
         summary: &HookReturnSummary,
+        mut_fields: Option<&BTreeSet<u32>>,
         changed: &mut bool,
     ) -> bool {
         match summary {
-            HookReturnSummary::AlwaysStable => true,
+            HookReturnSummary::AlwaysStable => mut_fields.is_none(),
             HookReturnSummary::StableFields(sf) => {
-                if self.stable_fields_of.get(&res) != Some(sf) {
-                    self.stable_fields_of.insert(res, sf.clone());
-                    *changed = true;
-                }
+                self.record_stable_fields(res, sf.clone(), mut_fields, changed);
                 false
             }
             HookReturnSummary::Reactive => false,
@@ -1186,6 +1363,7 @@ impl<'a> StabilityState<'a> {
         res: ValueId,
         callee_returns: &BTreeMap<JsName, HookReturnSummary>,
         render_pure: &BTreeSet<JsName>,
+        mut_fields: Option<&BTreeSet<u32>>,
         changed: &mut bool,
     ) -> bool {
         let OpKind::Call {
@@ -1204,7 +1382,9 @@ impl<'a> StabilityState<'a> {
                 | HostIntrinsic::Init
                 | HostIntrinsic::Once => true,
                 HostIntrinsic::SlotGet if args.len() == 2 => self.eval_slot_get_stability(args),
-                HostIntrinsic::ArrLit => self.eval_elements_stability(res, args, changed),
+                HostIntrinsic::ArrLit => {
+                    self.eval_elements_stability(res, args, mut_fields, changed)
+                }
                 HostIntrinsic::Erase
                 | HostIntrinsic::Read
                 | HostIntrinsic::RawToJs
@@ -1215,14 +1395,14 @@ impl<'a> StabilityState<'a> {
                 _ => false,
             }
         } else if let Some(summary) = direct_react_hook_return_summary(op, self.interns) {
-            self.apply_hook_return_summary(res, &summary, changed)
+            self.apply_hook_return_summary(res, &summary, mut_fields, changed)
         } else if let RCallee::Direct { link_name, .. } = callee {
             let Some(cname) = self.interns.str(*link_name) else {
                 return false;
             };
             let jn = JsName::new(cname.to_owned());
             if let Some(summary) = callee_returns.get(&jn) {
-                self.apply_hook_return_summary(res, summary, changed)
+                self.apply_hook_return_summary(res, summary, mut_fields, changed)
             } else {
                 matches!(semantic, CallSemantic::Ordinary)
                     && render_pure.contains(&jn)
@@ -1238,6 +1418,7 @@ impl<'a> StabilityState<'a> {
         op: &Op,
         res: ValueId,
         facts: &ProgramReactFacts,
+        mut_fields: Option<&BTreeSet<u32>>,
         changed: &mut bool,
     ) -> bool {
         let OpKind::Call {
@@ -1257,7 +1438,10 @@ impl<'a> StabilityState<'a> {
                 | HostIntrinsic::Init
                 | HostIntrinsic::Once => true,
                 HostIntrinsic::SlotGet if args.len() == 2 => self.eval_slot_get_stability(args),
-                HostIntrinsic::ArrLit => self.eval_elements_stability(res, args, changed),
+                HostIntrinsic::ArrLit => {
+                    self.eval_elements_stability(res, args, mut_fields, changed)
+                }
+                HostIntrinsic::BoxNew if args.len() == 1 => self.stable[args[0]],
                 HostIntrinsic::Erase
                 | HostIntrinsic::Read
                 | HostIntrinsic::RawToJs
@@ -1266,7 +1450,6 @@ impl<'a> StabilityState<'a> {
                 | HostIntrinsic::StrictEq
                 | HostIntrinsic::Add
                 | HostIntrinsic::VecArr
-                | HostIntrinsic::BoxNew
                 | HostIntrinsic::Callback0
                 | HostIntrinsic::Callback1
                 | HostIntrinsic::Callback2
@@ -1275,7 +1458,7 @@ impl<'a> StabilityState<'a> {
                 _ => false,
             }
         } else if let Some(summary) = direct_react_hook_return_summary(op, self.interns) {
-            self.apply_hook_return_summary(res, &summary, changed)
+            self.apply_hook_return_summary(res, &summary, mut_fields, changed)
         } else if is_jsx_element_creation_call(op, self.interns)
             || matches!(semantic, CallSemantic::GlobalAllocator)
         {
@@ -1291,7 +1474,7 @@ impl<'a> StabilityState<'a> {
             };
             let jn = JsName::new(cname.to_owned());
             if let Some(summary) = facts.hook_returns.get(&jn) {
-                self.apply_hook_return_summary(res, summary, changed)
+                self.apply_hook_return_summary(res, summary, mut_fields, changed)
             } else {
                 matches!(semantic, CallSemantic::Ordinary)
                     && facts.render_pure.contains(&jn)
@@ -1308,12 +1491,15 @@ impl<'a> StabilityState<'a> {
 fn compute_hook_return_summary(
     func: &Func,
     interns: &Interns,
+    items: &ItemIndex,
     callee_returns: &BTreeMap<JsName, HookReturnSummary>,
     render_pure: &BTreeSet<JsName>,
+    host_args_readonly: &BTreeSet<JsName>,
+    produces_jsx: &BTreeSet<JsName>,
 ) -> HookReturnSummary {
     let du = build_defs_and_uses(func);
     let types = &interns.types;
-    let inputs = collect_stability_inputs(func, types);
+    let inputs = collect_stability_inputs(func, interns, items, host_args_readonly, produces_jsx);
     let mut state = StabilityState::new(func, interns, &du);
 
     for _ in 0..8 {
@@ -1325,8 +1511,12 @@ fn compute_hook_return_summary(
                         && !inputs.val_mutated_in_place[p]
                         && !inputs.param_in[p].is_empty()
                     {
+                        let mut_fields = inputs.val_mut_fields.get(&p);
                         let first = inputs.param_in[p][0];
-                        if state.stable[first] && inputs.param_in[p].iter().all(|&a| a == first) {
+                        if mut_fields.is_none()
+                            && state.stable[first]
+                            && inputs.param_in[p].iter().all(|&a| a == first)
+                        {
                             state.stable[p] = true;
                             changed = true;
                         } else if let Some(sf) = intersect_param_stable_fields(
@@ -1334,7 +1524,7 @@ fn compute_hook_return_summary(
                             &state.stable,
                             &state.stable_fields_of,
                         ) {
-                            state.record_stable_fields(p, sf, &mut changed);
+                            state.record_stable_fields(p, sf, mut_fields, &mut changed);
                         }
                     }
                 }
@@ -1344,11 +1534,12 @@ fn compute_hook_return_summary(
                 if state.stable[res] || inputs.val_mutated_in_place[res] {
                     continue;
                 }
+                let mut_fields = inputs.val_mut_fields.get(&res);
                 let next_stable = match &op.kind {
                     OpKind::Const(_) => true,
                     OpKind::Copy(s) | OpKind::Move(s) | OpKind::Cast { v: s, .. } => {
                         if let Some(sf) = state.stable_fields_of.get(s).cloned() {
-                            state.record_stable_fields(res, sf, &mut changed);
+                            state.record_stable_fields(res, sf, mut_fields, &mut changed);
                         }
                         state.stable[*s]
                     }
@@ -1357,7 +1548,7 @@ fn compute_hook_return_summary(
                     OpKind::CellLoad(c) => state.cell_stable[*c],
                     OpKind::Aggregate {
                         variant: 0, fields, ..
-                    } => state.eval_elements_stability(res, fields, &mut changed),
+                    } => state.eval_elements_stability(res, fields, mut_fields, &mut changed),
                     OpKind::Field {
                         base,
                         variant: None,
@@ -1374,11 +1565,12 @@ fn compute_hook_return_summary(
                         res,
                         callee_returns,
                         render_pure,
+                        mut_fields,
                         &mut changed,
                     ),
                     _ => false,
                 };
-                if next_stable {
+                if next_stable && mut_fields.is_none() {
                     state.stable[res] = true;
                     changed = true;
                 }
@@ -2029,7 +2221,13 @@ impl FunctionReactAnalysis {
         } = collect_prop_reads_and_jsx_ops(func, interns, &du, items, facts);
 
         // Propagate render-invariant (`stable_values`) forward through ops, cells, and block params.
-        let inputs = collect_stability_inputs(func, types);
+        let inputs = collect_stability_inputs(
+            func,
+            interns,
+            items,
+            &facts.host_args_readonly,
+            &facts.produces_jsx,
+        );
         let mut state = StabilityState::new(func, interns, &du);
 
         for _ in 0..8 {
@@ -2041,8 +2239,11 @@ impl FunctionReactAnalysis {
                             && !inputs.val_mutated_in_place[p]
                             && !inputs.param_in[p].is_empty()
                         {
+                            let mut_fields = inputs.val_mut_fields.get(&p);
                             let first = inputs.param_in[p][0];
-                            if state.stable[first] && inputs.param_in[p].iter().all(|&a| a == first)
+                            if mut_fields.is_none()
+                                && state.stable[first]
+                                && inputs.param_in[p].iter().all(|&a| a == first)
                             {
                                 state.stable[p] = true;
                                 changed = true;
@@ -2055,11 +2256,12 @@ impl FunctionReactAnalysis {
                     if state.stable[res] || inputs.val_mutated_in_place[res] {
                         continue;
                     }
+                    let mut_fields = inputs.val_mut_fields.get(&res);
                     let next_stable = match &op.kind {
                         OpKind::Const(_) => true,
                         OpKind::Copy(s) | OpKind::Move(s) | OpKind::Cast { v: s, .. } => {
                             if let Some(sf) = state.stable_fields_of.get(s).cloned() {
-                                state.record_stable_fields(res, sf, &mut changed);
+                                state.record_stable_fields(res, sf, mut_fields, &mut changed);
                             }
                             state.stable[*s]
                         }
@@ -2087,7 +2289,7 @@ impl FunctionReactAnalysis {
                         } => state.stable[*v],
                         OpKind::Aggregate {
                             variant: 0, fields, ..
-                        } => state.eval_elements_stability(res, fields, &mut changed),
+                        } => state.eval_elements_stability(res, fields, mut_fields, &mut changed),
                         OpKind::Aggregate { fields, .. } => fields
                             .iter()
                             .all(|&f| state.stable[f] || types.is_zst(func.values[f].ty)),
@@ -2103,10 +2305,12 @@ impl FunctionReactAnalysis {
                                     .is_some_and(|sf| sf.contains(field))
                         }
                         OpKind::Field { base, .. } | OpKind::Deref(base) => state.stable[*base],
-                        OpKind::Call { .. } => state.eval_func_call(op, res, facts, &mut changed),
+                        OpKind::Call { .. } => {
+                            state.eval_func_call(op, res, facts, mut_fields, &mut changed)
+                        }
                         _ => false,
                     };
-                    if next_stable {
+                    if next_stable && mut_fields.is_none() {
                         state.stable[res] = true;
                         changed = true;
                     }

@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use mires_config::{Artifact, ArtifactManifest, JsonChunkInfo, Sha256Hex};
 
-use crate::error::{io_err, Result};
+use crate::error::{io_err, MiresError, Result};
 use crate::util::{
     append_ext, collect_cargo_artifact_dirs,
     find_artifact_manifest as find_single_artifact_manifest,
@@ -352,6 +352,264 @@ pub fn extract_local_asset_candidates(
         }
     }
     candidates.into_iter().collect()
+}
+
+/// Classification of an import specifier that cannot be resolved by downstream npm consumers.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum NonPortableImportReason {
+    Empty,
+    PathAlias,
+    VirtualModule,
+    AbsolutePath,
+    InvalidScopedPackage,
+    UnresolvedRelative,
+    InvalidBareSpecifier,
+}
+
+impl NonPortableImportReason {
+    const fn explanation(&self) -> &'static str {
+        match self {
+            Self::Empty => "empty or whitespace-padded import specifier",
+            Self::PathAlias => "app-local path alias (not a valid npm package specifier)",
+            Self::VirtualModule => "bundler-only virtual module specifier",
+            Self::AbsolutePath => "absolute or machine-local filesystem path",
+            Self::InvalidScopedPackage => {
+                "malformed npm scoped package specifier (expected `@scope/pkg`)"
+            }
+            Self::UnresolvedRelative => {
+                "relative import target does not exist in the npm output directory"
+            }
+            Self::InvalidBareSpecifier => "malformed bare package specifier",
+        }
+    }
+}
+
+/// One non-portable or unresolved import found in a published JS artifact under `--npm`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct NonPortableImport {
+    pub(super) artifact: String,
+    pub(super) specifier: String,
+    pub(super) reason: NonPortableImportReason,
+}
+
+/// Parameters describing the published JS outputs for portable npm import validation.
+pub(super) struct NpmImportValidationContext<'a> {
+    pub(super) primary_raw_name: Option<&'a str>,
+    pub(super) primary_out_name: &'a str,
+    pub(super) rewrite_parts_from: Option<&'a str>,
+    pub(super) out_parts_name: &'a str,
+    pub(super) published_files: &'a BTreeSet<String>,
+    pub(super) out_dir: &'a Path,
+}
+
+/// Validate that every import across all published JS artifacts in `doc` is portable for
+/// downstream npm consumers (valid npm package/builtin specifiers, or relative imports whose
+/// targets exist in `out_dir`).
+pub(super) fn validate_npm_portable_imports(
+    doc: &ArtifactManifest,
+    ctx: &NpmImportValidationContext<'_>,
+) -> Result<()> {
+    let mut violations = Vec::new();
+    let rewrite_prefix = ctx.rewrite_parts_from.map(|from| format!("./{from}/"));
+
+    for (artifact_name, artifact) in &doc.artifacts {
+        if artifact.imports.is_empty() {
+            continue;
+        }
+        let display_name = if ctx.primary_raw_name == Some(artifact_name.as_str()) {
+            ctx.primary_out_name
+        } else if ctx.published_files.contains(artifact_name) {
+            artifact_name.as_str()
+        } else {
+            continue;
+        };
+        let artifact_dir = display_name.rsplit_once('/').map_or("", |(dir, _)| dir);
+
+        for raw_spec in artifact.imports.keys() {
+            let effective_spec = if let Some(prefix) = rewrite_prefix.as_deref() {
+                if let Some(rest) = raw_spec.strip_prefix(prefix) {
+                    format!("./{}/{rest}", ctx.out_parts_name)
+                } else {
+                    raw_spec.clone()
+                }
+            } else {
+                raw_spec.clone()
+            };
+            if let Some(reason) = classify_non_portable_npm_import(
+                &effective_spec,
+                artifact_dir,
+                ctx.out_parts_name,
+                ctx.published_files,
+                ctx.out_dir,
+            ) {
+                violations.push(NonPortableImport {
+                    artifact: display_name.to_owned(),
+                    specifier: effective_spec,
+                    reason,
+                });
+            }
+        }
+    }
+
+    if violations.is_empty() {
+        return Ok(());
+    }
+
+    let mut msg = String::from(
+        "cannot build portable npm package (`--npm`): emitted JavaScript contains non-portable or unresolved import(s) that will break downstream npm consumers:\n",
+    );
+    for item in &violations {
+        msg.push_str(&format!(
+            "  - `{}` imports `{}` ({})\n",
+            item.artifact,
+            item.specifier,
+            item.reason.explanation()
+        ));
+    }
+    msg.push_str(
+        "Replace app-local aliases (`@/...`, `~/...`) and virtual modules with npm packages or crate-local `./` JS files, ensure every relative JS asset exists in the crate, or bundle with Vite library mode before publishing.",
+    );
+    Err(MiresError::Build(msg))
+}
+
+fn classify_non_portable_npm_import(
+    spec: &str,
+    artifact_dir: &str,
+    out_parts_name: &str,
+    published_files: &BTreeSet<String>,
+    out_dir: &Path,
+) -> Option<NonPortableImportReason> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() || trimmed != spec || trimmed.chars().any(char::is_whitespace) {
+        return Some(NonPortableImportReason::Empty);
+    }
+
+    if trimmed == "." || trimmed == ".." || trimmed.starts_with("./") || trimmed.starts_with("../")
+    {
+        return validate_relative_npm_import(
+            trimmed,
+            artifact_dir,
+            out_parts_name,
+            published_files,
+            out_dir,
+        );
+    }
+
+    if trimmed.starts_with('.') {
+        return Some(NonPortableImportReason::UnresolvedRelative);
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return Some(NonPortableImportReason::AbsolutePath);
+    }
+    if trimmed.starts_with("@/")
+        || trimmed.starts_with("@@/")
+        || trimmed == "~"
+        || trimmed.starts_with("~/")
+        || trimmed.starts_with("~~/")
+        || trimmed.starts_with('#')
+    {
+        return Some(NonPortableImportReason::PathAlias);
+    }
+
+    if let Some((scheme, rest)) = trimmed.split_once(':') {
+        if scheme.len() == 1 && scheme.as_bytes()[0].is_ascii_alphabetic() {
+            return Some(NonPortableImportReason::AbsolutePath);
+        }
+        if scheme.eq_ignore_ascii_case("virtual") {
+            return Some(NonPortableImportReason::VirtualModule);
+        }
+        if scheme.eq_ignore_ascii_case("file") {
+            return Some(NonPortableImportReason::AbsolutePath);
+        }
+        if matches!(
+            scheme,
+            "node" | "bun" | "deno" | "cloudflare" | "http" | "https" | "data"
+        ) && !rest.is_empty()
+        {
+            return None;
+        }
+        return Some(NonPortableImportReason::VirtualModule);
+    }
+
+    if trimmed.contains('\\') {
+        return Some(NonPortableImportReason::AbsolutePath);
+    }
+
+    if let Some(rest) = trimmed.strip_prefix('@') {
+        let mut parts = rest.split('/');
+        let Some(scope) = parts.next() else {
+            return Some(NonPortableImportReason::InvalidScopedPackage);
+        };
+        let Some(pkg) = parts.next() else {
+            return Some(NonPortableImportReason::InvalidScopedPackage);
+        };
+        if !is_valid_npm_segment(scope)
+            || scope.contains('@')
+            || scope.contains('~')
+            || !is_valid_npm_segment(pkg)
+        {
+            return Some(NonPortableImportReason::InvalidScopedPackage);
+        }
+        if !parts.all(is_valid_npm_segment) {
+            return Some(NonPortableImportReason::InvalidScopedPackage);
+        }
+        return None;
+    }
+
+    let mut parts = trimmed.split('/');
+    let Some(pkg) = parts.next() else {
+        return Some(NonPortableImportReason::InvalidBareSpecifier);
+    };
+    if !is_valid_npm_segment(pkg) || !parts.all(is_valid_npm_segment) {
+        return Some(NonPortableImportReason::InvalidBareSpecifier);
+    }
+    None
+}
+
+fn is_valid_npm_segment(seg: &str) -> bool {
+    !seg.is_empty() && seg != "." && seg != ".."
+}
+
+fn validate_relative_npm_import(
+    spec: &str,
+    artifact_dir: &str,
+    out_parts_name: &str,
+    published_files: &BTreeSet<String>,
+    out_dir: &Path,
+) -> Option<NonPortableImportReason> {
+    if spec.contains('\\') {
+        return Some(NonPortableImportReason::UnresolvedRelative);
+    }
+    let mut parts: Vec<&str> = artifact_dir
+        .split('/')
+        .filter(|seg| !seg.is_empty())
+        .collect();
+    for seg in spec.split('/') {
+        match seg {
+            "" => return Some(NonPortableImportReason::UnresolvedRelative),
+            "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return Some(NonPortableImportReason::UnresolvedRelative);
+                }
+            }
+            normal => parts.push(normal),
+        }
+    }
+    if parts.is_empty() {
+        return Some(NonPortableImportReason::UnresolvedRelative);
+    }
+    let resolved = parts.join("/");
+    if published_files.contains(&resolved) {
+        return None;
+    }
+    if parts.first().copied() == Some(out_parts_name)
+        && published_files.contains(out_parts_name)
+        && out_dir.join(&resolved).is_file()
+    {
+        return None;
+    }
+    Some(NonPortableImportReason::UnresolvedRelative)
 }
 
 pub(super) fn merge_dep_files(base: Vec<PathBuf>, local_assets: &[PathBuf]) -> Vec<PathBuf> {

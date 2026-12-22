@@ -310,8 +310,9 @@ fn chart_js_style_classes_generics_extends_and_interfaces() {
         out.code
     );
     assert!(
-        out.code
-            .contains("#[js(extends = BaseWidget)]\n    pub type Chart<TType, TData>;"),
+        out.code.contains(
+            "#[js(extends = BaseWidget)]\n    pub type Chart<TType = JsString, TData = JsArray<f64>>;"
+        ),
         "{}",
         out.code
     );
@@ -2436,15 +2437,16 @@ fn react_ecosystem_tanstack_generics_unions_overloads_and_lucide_svg() {
     );
     assert_eq!(out.stats.components, 3, "{}", out.code);
 
+    // Defaulted `TValue = unknown` is substituted to `JsValue`, keeping only non-defaulted `TData`.
     let flex = out
         .code
-        .split("pub fn FlexRender<TData, TValue>(")
+        .split("pub fn FlexRender<TData>(")
         .nth(1)
-        .expect("FlexRender<TData, TValue>")
+        .expect("FlexRender<TData>")
         .split(");")
         .next()
         .expect("FlexRender params");
-    assert!(flex.contains("cell: Option<TValue>,"), "{flex}");
+    assert!(flex.contains("cell: Option<JsValue>,"), "{flex}");
     assert!(flex.contains("header: Option<TData>,"), "{flex}");
     assert!(flex.contains("footer: Option<TData>,"), "{flex}");
 
@@ -3095,10 +3097,10 @@ fn typed_arrays_tuples_mapped_optional_preserve_and_tanstack_use_query() {
     assert!(required.contains("pub nickname: JsString,"), "{required}");
     assert!(required.contains("pub score: f64,"), "{required}");
 
-    // UseQueryOptions keeps all flattened fields (minus `suspense`) AND generics!
+    // UseQueryOptions keeps all flattened fields (minus `suspense`) AND generic defaults!
     let opts = out
         .code
-        .split("pub struct UseQueryOptions<TQueryFnData, TError, TData> {")
+        .split("pub struct UseQueryOptions<TQueryFnData = JsValue, TError = JsValue, TData = TQueryFnData> {")
         .nth(1)
         .expect("UseQueryOptions")
         .split('}')
@@ -3119,10 +3121,10 @@ fn typed_arrays_tuples_mapped_optional_preserve_and_tanstack_use_query() {
     );
     assert!(!opts.contains("suspense"), "{opts}");
 
-    // UseQueryResult expands the discriminated union into a full generic #[js_interface]!
+    // UseQueryResult expands the discriminated union into a full generic #[js_interface] with defaults!
     let res = out
         .code
-        .split("pub struct UseQueryResult<TData, TError> {")
+        .split("pub struct UseQueryResult<TData = JsValue, TError = JsValue> {")
         .nth(1)
         .expect("UseQueryResult")
         .split('}')
@@ -3815,4 +3817,1026 @@ fn import_mode_and_resolution_mode_reflect_options() {
         ..BindgenOptions::default()
     };
     assert_eq!(single_opts.resolution_mode(), ResolutionMode::SingleFile);
+}
+
+#[test]
+fn package_json_exports_versioned_types_prefers_highest_modern_over_legacy_stub() {
+    let root = make_temp_test_dir("versioned-types-exports");
+    let write_rel = |rel: &str, body: &str| {
+        let full = root.join(rel);
+        std::fs::create_dir_all(full.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&full, body).expect("write");
+    };
+
+    // 1. Exact Jotai 3.1.0 `exports` pattern (`types@>=5.5` alongside legacy error stub `types`).
+    write_rel(
+        "node_modules/jotai/package.json",
+        r#"{
+            "name": "jotai",
+            "exports": {
+                ".": {
+                    "types@>=5.5": "./dist/index.d.ts",
+                    "types": "./dist/ts_version_5.5_and_above_is_required.d.ts",
+                    "default": "./dist/index.js"
+                },
+                "./react": {
+                    "import": {
+                        "types@>=5.0": "./dist/react_50.d.mts",
+                        "types@>=5.5": "./dist/react_55.d.mts",
+                        "types": "./dist/ts_version_5.5_and_above_is_required.d.ts"
+                    }
+                },
+                "./missing-high": {
+                    "types@>=6.0": "./dist/does_not_exist.d.ts",
+                    "types@>=5.2": "./dist/fallback_52.d.ts",
+                    "types": "./dist/stub.d.ts"
+                }
+            }
+        }"#,
+    );
+    write_rel(
+        "node_modules/jotai/dist/index.d.ts",
+        "export declare function atom<Value>(init: Value): { init: Value };\n",
+    );
+    write_rel(
+        "node_modules/jotai/dist/ts_version_5.5_and_above_is_required.d.ts",
+        "// legacy error stub\n",
+    );
+    write_rel(
+        "node_modules/jotai/dist/react_50.d.mts",
+        "export declare function useAtom50(): void;\n",
+    );
+    write_rel(
+        "node_modules/jotai/dist/react_55.d.mts",
+        "export declare function useAtom(): void;\n",
+    );
+    write_rel(
+        "node_modules/jotai/dist/fallback_52.d.ts",
+        "export declare function fallback52(): void;\n",
+    );
+    write_rel("node_modules/jotai/dist/stub.d.ts", "// stub\n");
+
+    // 2. Legacy upper-bounded `types@<5.0` must NOT beat bare modern `types`, while `types@*` does.
+    write_rel(
+        "node_modules/legacy-bounds/package.json",
+        r#"{
+            "name": "legacy-bounds",
+            "exports": {
+                ".": {
+                    "types@<=4.7": "./dist/legacy.d.ts",
+                    "types@>=4.5 <5.0": "./dist/mid.d.ts",
+                    "types": "./dist/modern.d.ts"
+                },
+                "./wild": {
+                    "types@*": "./dist/wild.d.ts",
+                    "types": "./dist/stub.d.ts"
+                }
+            }
+        }"#,
+    );
+    write_rel(
+        "node_modules/legacy-bounds/dist/legacy.d.ts",
+        "export declare const LEGACY: number;\n",
+    );
+    write_rel(
+        "node_modules/legacy-bounds/dist/mid.d.ts",
+        "export declare const MID: number;\n",
+    );
+    write_rel(
+        "node_modules/legacy-bounds/dist/modern.d.ts",
+        "export declare const MODERN: number;\n",
+    );
+    write_rel(
+        "node_modules/legacy-bounds/dist/wild.d.ts",
+        "export declare const WILD: number;\n",
+    );
+    write_rel(
+        "node_modules/legacy-bounds/dist/stub.d.ts",
+        "export declare const STUB: number;\n",
+    );
+
+    let jotai_root = resolve_entry_point_from("jotai", &root).expect("resolve jotai");
+    assert!(
+        jotai_root.dts_path.ends_with("index.d.ts"),
+        "expected index.d.ts, got {}",
+        jotai_root.dts_path.display()
+    );
+
+    let jotai_react = resolve_entry_point_from("jotai/react", &root).expect("resolve jotai/react");
+    assert!(
+        jotai_react.dts_path.ends_with("react_55.d.mts"),
+        "expected highest >=5.5 target react_55.d.mts, got {}",
+        jotai_react.dts_path.display()
+    );
+
+    let jotai_fallback =
+        resolve_entry_point_from("jotai/missing-high", &root).expect("resolve jotai/missing-high");
+    assert!(
+        jotai_fallback.dts_path.ends_with("fallback_52.d.ts"),
+        "expected fallback to existing >=5.2 target, got {}",
+        jotai_fallback.dts_path.display()
+    );
+
+    let legacy_modern =
+        resolve_entry_point_from("legacy-bounds", &root).expect("resolve legacy-bounds");
+    assert!(
+        legacy_modern.dts_path.ends_with("modern.d.ts"),
+        "upper-bounded legacy keys must not beat bare `types`, got {}",
+        legacy_modern.dts_path.display()
+    );
+
+    let wild =
+        resolve_entry_point_from("legacy-bounds/wild", &root).expect("resolve legacy-bounds/wild");
+    assert!(
+        wild.dts_path.ends_with("wild.d.ts"),
+        "expected `types@*` target wild.d.ts, got {}",
+        wild.dts_path.display()
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn tsc_resolver_expands_shadcn_v4_function_component_tsconfig_refs_and_rejects_broken_tsx() {
+    let root = make_temp_test_dir("shadcn-v4-tsx");
+    let write_rel = |rel: &str, body: &str| {
+        let full = root.join(rel);
+        std::fs::create_dir_all(full.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&full, body).expect("write");
+    };
+
+    write_rel(
+        "node_modules/@types/react/jsx-runtime.d.ts",
+        "import * as React from './index';\nexport { React };\nexport namespace JSX { export interface Element extends React.ReactElement {} export interface IntrinsicElements extends React.JSX.IntrinsicElements {} }\n",
+    );
+    write_rel(
+        "node_modules/@types/react/package.json",
+        r#"{"name": "@types/react", "types": "index.d.ts"}"#,
+    );
+    write_rel(
+        "node_modules/@types/react/index.d.ts",
+        concat!(
+            "export = React;\n",
+            "export as namespace React;\n",
+            "declare namespace React {\n",
+            "    type ReactNode = string | number | boolean | null | undefined | ReactElement;\n",
+            "    interface ReactElement { type: unknown; props: unknown; key: string | null; }\n",
+            "    interface DOMAttributes<T> { children?: ReactNode; onClick?: () => void; }\n",
+            "    interface AriaAttributes { 'aria-label'?: string; }\n",
+            "    interface HTMLAttributes<T> extends AriaAttributes, DOMAttributes<T> { id?: string; className?: string; }\n",
+            "    interface ButtonHTMLAttributes<T> extends HTMLAttributes<T> { disabled?: boolean; type?: 'button' | 'submit' | 'reset'; }\n",
+            "    interface AnchorHTMLAttributes<T> extends HTMLAttributes<T> { href?: string; }\n",
+            "    interface SVGAttributes<T> extends AriaAttributes, DOMAttributes<T> { viewBox?: string; fill?: string; stroke?: string; }\n",
+            "    type SVGProps<T> = SVGAttributes<T>;\n",
+            "    type FC<P = {}> = (props: P) => ReactElement | null;\n",
+            "    type ComponentProps<T extends keyof JSX.IntrinsicElements> = JSX.IntrinsicElements[T];\n",
+            "    namespace JSX {\n",
+            "        interface Element extends ReactElement {}\n",
+            "        interface IntrinsicElements {\n",
+            "            button: ButtonHTMLAttributes<HTMLButtonElement>;\n",
+            "            div: HTMLAttributes<HTMLDivElement>;\n",
+            "            span: HTMLAttributes<HTMLSpanElement>;\n",
+            "        }\n",
+            "    }\n",
+            "}\n",
+            "declare global {\n",
+            "    namespace JSX {\n",
+            "        interface Element extends React.ReactElement {}\n",
+            "        interface IntrinsicElements {\n",
+            "            button: React.ButtonHTMLAttributes<HTMLButtonElement>;\n",
+            "            div: React.HTMLAttributes<HTMLDivElement>;\n",
+            "            span: React.HTMLAttributes<HTMLSpanElement>;\n",
+            "        }\n",
+            "    }\n",
+            "}\n",
+        ),
+    );
+
+    // Vite-style composite `tsconfig.json` delegating `paths` (without `baseUrl`) to `tsconfig.app.json`.
+    write_rel(
+        "tsconfig.json",
+        r#"{
+            "files": [],
+            "references": [{ "path": "./tsconfig.app.json" }]
+        }"#,
+    );
+    write_rel(
+        "tsconfig.app.json",
+        r#"{
+            "compilerOptions": {
+                "paths": {
+                    "@/*": ["./src/*"]
+                }
+            },
+            "include": ["src"]
+        }"#,
+    );
+    write_rel(
+        "src/lib/utils.ts",
+        r#"
+            export function cn(...inputs: (string | undefined)[]): string {
+                return inputs.filter(Boolean).join(" ");
+            }
+            export type VariantProps<T extends (...args: any[]) => any> =
+                T extends (props?: infer P) => any ? P : never;
+            export function cva<V extends Record<string, Record<string, string>>>(
+                _base: string,
+                _cfg: { variants: V }
+            ): (props?: { [K in keyof V]?: keyof V[K] | null }) => string {
+                return () => "";
+            }
+        "#,
+    );
+    write_rel(
+        "src/components/ui/button.tsx",
+        r#"
+            import * as React from "react";
+            import { cn, cva, type VariantProps } from "@/lib/utils";
+
+            const buttonVariants = cva("btn", {
+                variants: {
+                    variant: {
+                        default: "bg-primary",
+                        destructive: "bg-destructive",
+                        outline: "border",
+                    },
+                    size: {
+                        default: "h-9",
+                        sm: "h-8",
+                        lg: "h-10",
+                    },
+                },
+            });
+
+            function Button({
+                className,
+                variant,
+                size,
+                asChild = false,
+                ...props
+            }: React.ComponentProps<"button"> &
+                VariantProps<typeof buttonVariants> & {
+                    asChild?: boolean;
+                }) {
+                return <button className={cn(buttonVariants({ variant, size }), className)} {...props} />;
+            }
+
+            export function DataList<T>(props: { items: T[]; title?: string }): React.JSX.Element {
+                return <div>{props.title}</div>;
+            }
+
+            export function renderTag(label: string): React.JSX.Element {
+                return <span>{label}</span>;
+            }
+
+            export { Button, buttonVariants };
+        "#,
+    );
+
+    let button_tsx = root.join("src/components/ui/button.tsx");
+    let out = generate_from_file(
+        &button_tsx,
+        &BindgenOptions {
+            module: Some("@/components/ui/button".to_owned()),
+            include: vec![
+                "Button".to_owned(),
+                "DataList".to_owned(),
+                "renderTag".to_owned(),
+            ],
+            use_mires_react: true,
+            emit_header: true,
+            ts_resolve: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("shadcn v4 .tsx component with tsconfig.app.json paths resolves cleanly");
+
+    assert_valid_generated_rust(&out.code);
+    assert!(
+        out.ts_fallback.is_none(),
+        "expected tsc resolution without fallback, got {:?}",
+        out.ts_fallback
+    );
+    assert!(
+        out.unmatched_includes.is_empty(),
+        "{:?}",
+        out.unmatched_includes
+    );
+    assert!(
+        out.code
+            .contains("#[props(html = \"button\")]\n    pub fn Button("),
+        "expected Button with button HTML mixin:\n{}",
+        out.code
+    );
+    let btn_params = out
+        .code
+        .split("pub fn Button(")
+        .nth(1)
+        .expect("Button")
+        .split(");")
+        .next()
+        .expect("Button params");
+    assert!(
+        btn_params.contains("variant: Option<String>,"),
+        "{btn_params}"
+    );
+    assert!(btn_params.contains("size: Option<String>,"), "{btn_params}");
+    assert!(
+        btn_params.contains("as_child: Option<bool>,"),
+        "{btn_params}"
+    );
+    assert!(
+        btn_params.contains("Allowed values: `\"default\"` | `\"destructive\"` | `\"outline\"`"),
+        "{btn_params}"
+    );
+
+    // Generic function component keeps `<T>`, while lowercase JSX helper stays a plain function.
+    assert!(out.code.contains("pub fn DataList<T>("), "{}", out.code);
+    assert!(out.code.contains("items: JsArray<T>,"), "{}", out.code);
+    assert!(
+        out.code
+            .contains("pub fn render_tag(label: &str) -> mires_react::Element;"),
+        "{}",
+        out.code
+    );
+    assert!(!out.code.contains("pub fn RenderTag("), "{}", out.code);
+
+    // `.tsx` with unresolved import MUST return an error propagating stderr (never silently fall back).
+    write_rel(
+        "src/components/ui/broken.tsx",
+        r#"
+            import { nope } from "@/does/not/exist";
+            export function Broken() { return nope(); }
+        "#,
+    );
+    let broken_tsx = root.join("src/components/ui/broken.tsx");
+    let err = generate_from_file(
+        &broken_tsx,
+        &BindgenOptions {
+            use_mires_react: true,
+            ts_resolve: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect_err("broken .tsx must error rather than falling back to .d.ts parser")
+    .to_string();
+    assert!(err.contains("@/does/not/exist"), "{err}");
+
+    // `.tsx` with `ts_resolve: false` must also fail loudly instead of silently returning 0 decls.
+    let no_tsc_err = generate_from_file(
+        &button_tsx,
+        &BindgenOptions {
+            use_mires_react: true,
+            ts_resolve: false,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect_err(".tsx with ts_resolve=false must return Resolve error")
+    .to_string();
+    assert!(
+        no_tsc_err.contains("TypeScript compiler API"),
+        "{no_tsc_err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn include_default_polymorphic_dom_base_priority_and_reserved_crate_namespaces() {
+    // 1. `--include default` matches default-exported function, const component, and class.
+    let def_dts = r#"
+        import * as React from "react";
+        export interface MarkdownProps { children?: string; skipHtml?: boolean; }
+        declare function Markdown(props: MarkdownProps): React.JSX.Element;
+        export default Markdown;
+        export declare function unusedHelper(): void;
+    "#;
+    let def_out = generate_from_dts(
+        def_dts,
+        &BindgenOptions {
+            module: Some("react-markdown".to_owned()),
+            include: vec!["default".to_owned()],
+            use_mires_react: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("--include default succeeds");
+    assert_valid_generated_rust(&def_out.code);
+    assert!(
+        def_out.unmatched_includes.is_empty(),
+        "{:?}",
+        def_out.unmatched_includes
+    );
+    assert!(def_out.warnings.is_empty(), "{:?}", def_out.warnings);
+    assert!(
+        def_out
+            .code
+            .contains("#[js(default)]\n    pub fn Markdown("),
+        "{}",
+        def_out.code
+    );
+    assert!(!def_out.code.contains("unused_helper"), "{}", def_out.code);
+
+    // 2. Reserved Rust std/core/alloc/mires crate collisions on namespaces and enum value modules.
+    let zod_dts = r#"
+        export declare namespace core {
+            export interface ZodType {
+                parse(input: unknown): unknown;
+            }
+        }
+        export declare namespace std {
+            export function ok(): boolean;
+        }
+        export declare namespace alloc {
+            export interface Buf { len: number; }
+        }
+        export declare enum Core {
+            Alpha = "alpha",
+        }
+        export declare function buildSchema(): core.ZodType;
+    "#;
+    let zod_out = generate_from_dts(
+        zod_dts,
+        &BindgenOptions {
+            module: Some("zod".to_owned()),
+            emit_header: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("reserved crate namespace escaping succeeds");
+    assert_valid_generated_rust(&zod_out.code);
+    assert!(
+        zod_out.code.contains("pub mod core_ns {"),
+        "{}",
+        zod_out.code
+    );
+    assert!(
+        zod_out.code.contains("pub mod std_ns {"),
+        "{}",
+        zod_out.code
+    );
+    assert!(
+        zod_out.code.contains("pub mod alloc_ns {"),
+        "{}",
+        zod_out.code
+    );
+    assert!(
+        zod_out.code.contains("pub mod core_values {"),
+        "{}",
+        zod_out.code
+    );
+    assert!(
+        zod_out
+            .code
+            .contains("pub fn build_schema() -> core_ns::ZodType;"),
+        "{}",
+        zod_out.code
+    );
+    assert!(!zod_out.code.contains("pub mod core {"), "{}", zod_out.code);
+    assert!(!zod_out.code.contains("pub mod std {"), "{}", zod_out.code);
+    assert!(
+        !zod_out.code.contains("pub mod alloc {"),
+        "{}",
+        zod_out.code
+    );
+
+    // 3. `detectReactDomBaseFromProps` priority via `tsc`: pure SVG -> svg; polymorphic HTML+SVG -> html;
+    //    single specific HTML + SVG overlap -> specific html tag.
+    let root = make_temp_test_dir("dom-base-priority");
+    let write_rel = |rel: &str, body: &str| {
+        let full = root.join(rel);
+        std::fs::create_dir_all(full.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&full, body).expect("write");
+    };
+    write_rel(
+        "node_modules/@types/react/package.json",
+        r#"{"name": "@types/react", "types": "index.d.ts"}"#,
+    );
+    write_rel(
+        "node_modules/@types/react/index.d.ts",
+        concat!(
+            "export = React;\n",
+            "export as namespace React;\n",
+            "declare namespace React {\n",
+            "    interface ReactElement { type: unknown; props: unknown; key: string | null; }\n",
+            "    interface DOMAttributes<T> { onClick?: () => void; }\n",
+            "    interface AriaAttributes { 'aria-checked'?: boolean; }\n",
+            "    interface HTMLAttributes<T> extends AriaAttributes, DOMAttributes<T> { id?: string; className?: string; }\n",
+            "    interface ButtonHTMLAttributes<T> extends HTMLAttributes<T> { disabled?: boolean; }\n",
+            "    interface AnchorHTMLAttributes<T> extends HTMLAttributes<T> { href?: string; }\n",
+            "    interface SVGAttributes<T> extends AriaAttributes, DOMAttributes<T> { viewBox?: string; fill?: string; }\n",
+            "    type SVGProps<T> = SVGAttributes<T>;\n",
+            "    type FC<P = {}> = (props: P) => ReactElement | null;\n",
+            "}\n",
+        ),
+    );
+    write_rel(
+        "index.d.ts",
+        r#"
+            import * as React from "react";
+            export declare const PureIcon: React.FC<React.SVGProps<SVGSVGElement> & { size?: number }>;
+            export declare const PolySwitch: React.FC<React.HTMLAttributes<HTMLElement> & React.SVGProps<SVGSVGElement> & { checked?: boolean }>;
+            export declare const PolyAll: React.FC<React.ButtonHTMLAttributes<HTMLButtonElement> & React.AnchorHTMLAttributes<HTMLAnchorElement> & React.SVGProps<SVGSVGElement> & { active?: boolean }>;
+            export declare const SpecificBtn: React.FC<React.ButtonHTMLAttributes<HTMLButtonElement> & React.SVGProps<SVGSVGElement> & { loading?: boolean }>;
+        "#,
+    );
+    let dom_out = generate_from_file(
+        &root.join("index.d.ts"),
+        &BindgenOptions {
+            module: Some("headless-kit".to_owned()),
+            use_mires_react: true,
+            ts_resolve: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("dom base priority succeeds");
+    let _ = std::fs::remove_dir_all(&root);
+
+    assert_valid_generated_rust(&dom_out.code);
+    assert!(dom_out.ts_fallback.is_none(), "{:?}", dom_out.ts_fallback);
+    assert!(
+        dom_out.code.contains("#[props(svg)]\n    pub fn PureIcon("),
+        "{}",
+        dom_out.code
+    );
+    assert!(
+        dom_out
+            .code
+            .contains("#[props(html)]\n    pub fn PolySwitch("),
+        "{}",
+        dom_out.code
+    );
+    assert!(
+        dom_out.code.contains("#[props(html)]\n    pub fn PolyAll("),
+        "{}",
+        dom_out.code
+    );
+    assert!(
+        dom_out
+            .code
+            .contains("#[props(html = \"button\")]\n    pub fn SpecificBtn("),
+        "{}",
+        dom_out.code
+    );
+}
+
+#[test]
+fn dotted_include_prunes_compound_components_namespaces_and_reports_missing_members() {
+    let dts = r#"
+        import * as React from "react";
+
+        export interface DivOnlyConfig { spring?: number; }
+        export interface SvgOnlyConfig { pathLength?: number; }
+
+        export declare const motion: {
+            div: React.FC<React.HTMLAttributes<HTMLDivElement> & { transition?: DivOnlyConfig }>;
+            span: React.FC<React.HTMLAttributes<HTMLSpanElement> & { layout?: boolean }>;
+            svg: React.FC<React.SVGProps<SVGSVGElement> & { svgCfg?: SvgOnlyConfig }>;
+        };
+        export declare function AnimatePresence(props: { mode?: "sync" | "wait"; children?: React.ReactNode }): React.JSX.Element;
+
+        export declare const Dialog: {
+            Root: React.FC<{ open?: boolean }>;
+            Trigger: React.FC<React.ButtonHTMLAttributes<HTMLButtonElement> & { asChild?: boolean }>;
+            Content: React.FC<{ forceMount?: boolean }>;
+        };
+
+        declare const Form: React.FC<{ onSubmit?: () => void }> & {
+            Item: React.FC<{ name: string }>;
+            Field: React.FC<{ id?: string }> & {
+                Label: React.FC<{ required?: boolean }>;
+                Input: React.FC<{ placeholder?: string }>;
+            };
+        };
+        export default Form;
+
+        export declare namespace Api {
+            export interface Row { id: number; }
+            export interface UnusedRow { hidden: boolean; }
+            export function getRow(): Row;
+            export function dropAll(): void;
+        }
+    "#;
+
+    // 1. `--include motion.div,AnimatePresence` emits ONLY `MotionDiv`, `AnimatePresence`, and `DivOnlyConfig`.
+    let motion_out = generate_from_dts(
+        dts,
+        &BindgenOptions {
+            module: Some("framer-motion".to_owned()),
+            include: vec!["motion.div".to_owned(), "AnimatePresence".to_owned()],
+            use_mires_react: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("motion.div include succeeds");
+    assert_valid_generated_rust(&motion_out.code);
+    assert!(
+        motion_out.unmatched_includes.is_empty(),
+        "{:?}",
+        motion_out.unmatched_includes
+    );
+    assert!(motion_out.warnings.is_empty(), "{:?}", motion_out.warnings);
+    assert_eq!(motion_out.stats.components, 2, "{}", motion_out.code);
+    assert!(
+        motion_out.code.contains(r#"#[js(name = "motion.div")]"#),
+        "{}",
+        motion_out.code
+    );
+    assert!(
+        motion_out.code.contains("pub fn MotionDiv("),
+        "{}",
+        motion_out.code
+    );
+    assert!(
+        motion_out.code.contains("pub fn AnimatePresence("),
+        "{}",
+        motion_out.code
+    );
+    assert!(
+        motion_out.code.contains("pub struct DivOnlyConfig"),
+        "{}",
+        motion_out.code
+    );
+    assert!(
+        !motion_out.code.contains("MotionSpan"),
+        "{}",
+        motion_out.code
+    );
+    assert!(
+        !motion_out.code.contains("MotionSvg"),
+        "{}",
+        motion_out.code
+    );
+    assert!(
+        !motion_out.code.contains("SvgOnlyConfig"),
+        "{}",
+        motion_out.code
+    );
+
+    // 2. `--include Dialog.Root,default.Field.Label,Api.getRow` prunes compound, default-nested, and namespace members!
+    let mixed_out = generate_from_dts(
+        dts,
+        &BindgenOptions {
+            module: Some("ui-bundle".to_owned()),
+            include: vec![
+                "Dialog.Root".to_owned(),
+                "default.Field.Label".to_owned(),
+                "Api.getRow".to_owned(),
+            ],
+            use_mires_react: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("mixed dotted includes succeed");
+    assert_valid_generated_rust(&mixed_out.code);
+    assert!(
+        mixed_out.unmatched_includes.is_empty(),
+        "{:?}",
+        mixed_out.unmatched_includes
+    );
+    assert!(mixed_out.warnings.is_empty(), "{:?}", mixed_out.warnings);
+    assert!(
+        mixed_out.code.contains("pub fn DialogRoot("),
+        "{}",
+        mixed_out.code
+    );
+    assert!(
+        !mixed_out.code.contains("DialogTrigger"),
+        "{}",
+        mixed_out.code
+    );
+    assert!(
+        !mixed_out.code.contains("DialogContent"),
+        "{}",
+        mixed_out.code
+    );
+    assert!(
+        mixed_out.code.contains("pub fn FormFieldLabel("),
+        "{}",
+        mixed_out.code
+    );
+    assert!(
+        mixed_out
+            .code
+            .contains(r#"#[js(name = "default.Field.Label")]"#),
+        "{}",
+        mixed_out.code
+    );
+    assert!(
+        !mixed_out.code.contains("pub fn Form("),
+        "{}",
+        mixed_out.code
+    );
+    assert!(!mixed_out.code.contains("FormItem"), "{}", mixed_out.code);
+    assert!(
+        !mixed_out.code.contains("FormFieldInput"),
+        "{}",
+        mixed_out.code
+    );
+    assert!(
+        mixed_out.code.contains("pub mod api {"),
+        "{}",
+        mixed_out.code
+    );
+    assert!(
+        mixed_out.code.contains("pub struct Row {"),
+        "{}",
+        mixed_out.code
+    );
+    assert!(
+        mixed_out.code.contains("pub fn get_row() -> Row;"),
+        "{}",
+        mixed_out.code
+    );
+    assert!(!mixed_out.code.contains("UnusedRow"), "{}", mixed_out.code);
+    assert!(!mixed_out.code.contains("drop_all"), "{}", mixed_out.code);
+
+    // 3. Missing dotted members (`motion.nonexistent`, `Api.missing`) are recorded in `unmatched_includes`.
+    let miss_only = generate_from_dts(
+        dts,
+        &BindgenOptions {
+            module: Some("framer-motion".to_owned()),
+            include: vec!["motion.nonexistent".to_owned()],
+            use_mires_react: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("missing dotted include returns output with unmatched_includes");
+    assert_eq!(miss_only.stats.total_emitted(), 0, "{}", miss_only.code);
+    assert_eq!(miss_only.unmatched_includes, vec!["motion.nonexistent"]);
+
+    let partial_miss = generate_from_dts(
+        dts,
+        &BindgenOptions {
+            module: Some("framer-motion".to_owned()),
+            include: vec![
+                "motion.div".to_owned(),
+                "motion.nonexistent".to_owned(),
+                "Api.missing".to_owned(),
+            ],
+            use_mires_react: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("partial dotted miss returns output with unmatched_includes");
+    assert!(
+        partial_miss.code.contains("pub fn MotionDiv("),
+        "{}",
+        partial_miss.code
+    );
+    assert_eq!(
+        partial_miss.unmatched_includes,
+        vec!["motion.nonexistent", "Api.missing"]
+    );
+}
+
+#[test]
+fn tsc_dotted_include_prunes_motion_without_expanding_unrequested_tags() {
+    let dts = r#"
+        import * as React from "react";
+
+        export interface DivOnlyConfig { spring?: number; }
+        export interface SvgOnlyConfig { pathLength?: number; }
+
+        export declare const motion: {
+            div: React.FC<React.HTMLAttributes<HTMLDivElement> & { transition?: DivOnlyConfig }>;
+            span: React.FC<React.HTMLAttributes<HTMLSpanElement> & { layout?: boolean }>;
+            svg: React.FC<React.SVGProps<SVGSVGElement> & { svgCfg?: SvgOnlyConfig }>;
+        };
+        export declare function AnimatePresence(props: { mode?: "sync" | "wait"; children?: React.ReactNode }): React.JSX.Element;
+    "#;
+    let root = make_temp_test_dir("tsc-dotted-motion");
+    let write_rel = |rel: &str, body: &str| {
+        let full = root.join(rel);
+        std::fs::create_dir_all(full.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&full, body).expect("write");
+    };
+    write_rel(
+        "node_modules/@types/react/package.json",
+        r#"{"name": "@types/react", "types": "index.d.ts"}"#,
+    );
+    write_rel(
+        "node_modules/@types/react/index.d.ts",
+        &format!(
+            "{REACT19_TYPES_DTS}\ndeclare namespace React {{\n    interface ButtonHTMLAttributes<T> extends HTMLAttributes<T> {{ disabled?: boolean; }}\n    namespace JSX {{ interface Element extends ReactElement {{}} }}\n}}\n"
+        ),
+    );
+    write_rel("index.d.ts", dts);
+    let tsc_flat = ts_resolve::resolve_with_tsc(
+        &root.join("index.d.ts"),
+        true,
+        &["motion.div".to_owned(), "AnimatePresence".to_owned()],
+    )
+    .expect("tsc dotted motion.div succeeds");
+    assert!(tsc_flat.contains("div:"), "{tsc_flat}");
+    assert!(tsc_flat.contains("AnimatePresence"), "{tsc_flat}");
+    assert!(
+        !tsc_flat.contains("span:"),
+        "tsc must skip unrequested motion.span:\n{tsc_flat}"
+    );
+    assert!(
+        !tsc_flat.contains("svg:"),
+        "tsc must skip unrequested motion.svg:\n{tsc_flat}"
+    );
+    assert!(!tsc_flat.contains("SvgOnlyConfig"), "{tsc_flat}");
+
+    let tsc_out = generate_from_file(
+        &root.join("index.d.ts"),
+        &BindgenOptions {
+            module: Some("framer-motion".to_owned()),
+            include: vec!["motion.div".to_owned(), "AnimatePresence".to_owned()],
+            use_mires_react: true,
+            ts_resolve: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("tsc end-to-end motion.div succeeds");
+    let _ = std::fs::remove_dir_all(&root);
+    assert_valid_generated_rust(&tsc_out.code);
+    assert!(tsc_out.ts_fallback.is_none(), "{:?}", tsc_out.ts_fallback);
+    assert!(
+        tsc_out.code.contains("pub fn MotionDiv("),
+        "{}",
+        tsc_out.code
+    );
+    assert!(
+        tsc_out.code.contains("pub fn AnimatePresence("),
+        "{}",
+        tsc_out.code
+    );
+    assert!(!tsc_out.code.contains("MotionSpan"), "{}", tsc_out.code);
+    assert!(!tsc_out.code.contains("MotionSvg"), "{}", tsc_out.code);
+}
+
+#[test]
+fn generic_defaults_substituted_on_components_and_preserved_on_structs_and_hooks() {
+    let dts = r#"
+        import * as React from "react";
+
+        export interface RegisteredRouter { basepath: string; }
+        export interface LinkProps<
+            TRouter = RegisteredRouter,
+            TFrom = string,
+            TTo = string,
+            TMaskFrom = TFrom
+        > {
+            to?: TTo;
+            from?: TFrom;
+            maskFrom?: TMaskFrom;
+            router?: TRouter;
+            children?: React.ReactNode;
+        }
+        export declare function Link<
+            TRouter = RegisteredRouter,
+            TFrom = string,
+            TTo = string,
+            TMaskFrom = TFrom
+        >(props: LinkProps<TRouter, TFrom, TTo, TMaskFrom>): React.JSX.Element;
+
+        export declare function AnyLink<T = any, U = any>(props: {
+            to?: string;
+            state?: T;
+            meta?: U;
+        }): React.JSX.Element;
+
+        export declare function PhantomLink<T, U>(props: {
+            to?: string;
+            meta?: Record<string, T>;
+        }): React.JSX.Element;
+
+        export declare function DataTable<T>(props: {
+            rows: T[];
+            onSelect?: (row: T) => void;
+        }): React.JSX.Element;
+
+        export interface SearchOpts<TRouter = RegisteredRouter, TFrom = string, TSelected = unknown> {
+            router?: TRouter;
+            from?: TFrom;
+            select?: (v: unknown) => TSelected;
+        }
+        export declare function navigate<TRouter = RegisteredRouter, TFrom = string>(to: string): void;
+        export declare function useSearch<TRouter = RegisteredRouter, TFrom = string, TSelected = unknown>(
+            opts?: SearchOpts<TRouter, TFrom, TSelected>
+        ): TSelected;
+
+        export interface Atom<Value> { read(): Value; }
+        export declare function createAtom<Value, Args extends unknown[]>(
+            init: Value,
+            write: (...args: Args) => void
+        ): Atom<Value>;
+
+        export interface NonTrailing<A = string, B> {
+            a: A;
+            b: B;
+        }
+        export interface SelfNode<T = SelfNode> {
+            val: T;
+        }
+        export declare class Client<TConfig = RegisteredRouter> {
+            dispatch<TUnused = string>(event: string): void;
+            fetch<TResult>(url: string): Promise<TResult>;
+        }
+    "#;
+
+    let out = generate_from_dts(
+        dts,
+        &BindgenOptions {
+            module: Some("@tanstack/react-router".to_owned()),
+            use_mires_react: true,
+            emit_header: true,
+            ..BindgenOptions::default()
+        },
+    )
+    .expect("generic defaults bindgen succeeds");
+
+    assert_valid_generated_rust(&out.code);
+
+    // 1. `<Link to="/details" />`: all defaulted TS generics substituted -> zero turbofish!
+    let link_params = out
+        .code
+        .split("pub fn Link(")
+        .nth(1)
+        .expect("non-generic pub fn Link(")
+        .split(");")
+        .next()
+        .expect("Link params");
+    assert!(link_params.contains("to: Option<String>,"), "{link_params}");
+    assert!(
+        link_params.contains("from: Option<String>,"),
+        "{link_params}"
+    );
+    assert!(
+        link_params.contains("mask_from: Option<String>,"),
+        "{link_params}"
+    );
+    assert!(
+        link_params.contains("router: Option<RegisteredRouter>,"),
+        "{link_params}"
+    );
+
+    // 2. Defaulted `any` & unreferenced phantom component generics eliminated; genuine `<T>` kept!
+    assert!(out.code.contains("pub fn AnyLink("), "{}", out.code);
+    assert!(out.code.contains("pub fn PhantomLink("), "{}", out.code);
+    assert!(out.code.contains("pub fn DataTable<T>("), "{}", out.code);
+
+    // 3. Functions drop unreferenced/optional-only defaulted generics while keeping return/required ones!
+    assert!(
+        out.code.contains("pub fn navigate(to: &str);"),
+        "{}",
+        out.code
+    );
+    assert!(
+        out.code.contains(
+            "pub fn use_search<TSelected>(opts: Option<SearchOpts<RegisteredRouter, JsString, TSelected>>) -> TSelected;"
+        ),
+        "{}",
+        out.code
+    );
+    assert!(
+        out.code
+            .contains("pub fn create_atom<Value>(init: Value, write: JsValue) -> Atom<Value>;"),
+        "{}",
+        out.code
+    );
+
+    // 4. Structs & classes emit valid Rust trailing defaults (skipping non-trailing and self-refs)!
+    assert!(
+        out.code.contains(
+            "pub struct SearchOpts<TRouter = RegisteredRouter, TFrom = JsString, TSelected = JsValue> {"
+        ),
+        "{}",
+        out.code
+    );
+    assert!(
+        out.code.contains("pub struct NonTrailing<A, B> {"),
+        "{}",
+        out.code
+    );
+    assert!(
+        out.code.contains("pub struct SelfNode<T = JsValue> {"),
+        "{}",
+        out.code
+    );
+    assert!(
+        out.code
+            .contains("pub type Client<TConfig = RegisteredRouter>;"),
+        "{}",
+        out.code
+    );
+    assert!(
+        out.code.contains("impl<TConfig> Client<TConfig> {"),
+        "{}",
+        out.code
+    );
+    assert!(
+        out.code.contains("pub fn dispatch(&self, event: &str);"),
+        "{}",
+        out.code
+    );
+    assert!(
+        out.code
+            .contains("pub fn fetch<TResult>(&self, url: &str) -> TypedPromise<TResult>;"),
+        "{}",
+        out.code
+    );
 }

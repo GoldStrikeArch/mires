@@ -31,7 +31,7 @@ pub use mires_react_macro::{component, extern_components, rsx};
 pub use dom::{create_portal, create_portal_keyed, create_root, hydrate_root, Root};
 pub use element::{
     create_element, create_element_keyed, create_element_raw, create_element_raw_keyed, Component,
-    Element, IntoKey, IntoPropValue, IntoReactNode, NumOrStr, ReactNode,
+    Element, IntoKey, IntoPropValue, IntoReactNode, NumOrStr, ReactNode, RestProps,
 };
 pub use events::{
     Callback, ChangeEvent, FocusEvent, FormEvent, IntoEventHandler, KeyboardEvent, MouseEvent,
@@ -83,10 +83,21 @@ mod tests {
         assert_eq!(size_of::<NodeRef<Element>>(), size_of::<HostHandle>());
         assert_eq!(size_of::<Context<String>>(), size_of::<HostHandle>());
         assert_eq!(size_of::<Root>(), size_of::<HostHandle>());
+        assert_eq!(size_of::<RestProps>(), size_of::<HostHandle>());
         assert_eq!(size_of::<SsrHtml>(), size_of::<JsValue>());
         assert_eq!(
             size_of::<crate::__private::MemoCache>(),
             size_of::<JsValue>()
+        );
+        assert_eq!(
+            size_of::<
+                crate::__private::RawExportPropsWithExt<String, crate::__private::RestButtonAttrs>,
+            >(),
+            size_of::<HostHandle>()
+        );
+        assert_eq!(
+            size_of::<crate::__private::RawExportPropsOnlyExt<crate::__private::RestHtmlAttrs>>(),
+            size_of::<HostHandle>()
         );
 
         assert_eq!(Element::__MIRES_TS_TYPE, "React.ReactElement");
@@ -121,6 +132,67 @@ mod tests {
             Root::__MIRES_TS_IMPORT,
             "* as ReactDOM from \"react-dom/client\""
         );
+        assert_eq!(RestProps::__MIRES_TS_TYPE, "Record<string, unknown>");
+        assert_eq!(
+            crate::__private::RawExportPropsWithExt::<(), ()>::__MIRES_TS_TYPE,
+            "T&Omit<E, keyof T>"
+        );
+        assert_eq!(
+            crate::__private::RawExportPropsOnlyExt::<()>::__MIRES_TS_TYPE,
+            "E"
+        );
+        assert_eq!(
+            crate::__private::RestAnyAttrs::__MIRES_TS_TYPE,
+            "Record<string, unknown>"
+        );
+        assert_eq!(
+            crate::__private::RestHtmlAttrs::__MIRES_TS_TYPE,
+            "React.HTMLAttributes<HTMLElement>&React.RefAttributes<HTMLElement>"
+        );
+        assert_eq!(
+            crate::__private::RestHtmlAttrs::__MIRES_TS_IMPORT,
+            "* as React from \"react\""
+        );
+        assert_eq!(
+            crate::__private::RestButtonAttrs::__MIRES_TS_TYPE,
+            "React.ButtonHTMLAttributes<HTMLButtonElement>&React.RefAttributes<HTMLButtonElement>"
+        );
+        assert_eq!(
+            crate::__private::RestInputAttrs::__MIRES_TS_TYPE,
+            "React.InputHTMLAttributes<HTMLInputElement>&React.RefAttributes<HTMLInputElement>"
+        );
+        assert_eq!(
+            crate::__private::RestAnchorAttrs::__MIRES_TS_TYPE,
+            "React.AnchorHTMLAttributes<HTMLAnchorElement>&React.RefAttributes<HTMLAnchorElement>"
+        );
+        assert_eq!(
+            crate::__private::RestTextareaAttrs::__MIRES_TS_TYPE,
+            "React.TextareaHTMLAttributes<HTMLTextAreaElement>&React.RefAttributes<HTMLTextAreaElement>"
+        );
+        assert_eq!(
+            crate::__private::RestSelectAttrs::__MIRES_TS_TYPE,
+            "React.SelectHTMLAttributes<HTMLSelectElement>&React.RefAttributes<HTMLSelectElement>"
+        );
+        assert_eq!(
+            crate::__private::RestFormAttrs::__MIRES_TS_TYPE,
+            "React.FormHTMLAttributes<HTMLFormElement>&React.RefAttributes<HTMLFormElement>"
+        );
+        assert_eq!(
+            crate::__private::RestLabelAttrs::__MIRES_TS_TYPE,
+            "React.LabelHTMLAttributes<HTMLLabelElement>&React.RefAttributes<HTMLLabelElement>"
+        );
+        assert_eq!(
+            crate::__private::RestImgAttrs::__MIRES_TS_TYPE,
+            "React.ImgHTMLAttributes<HTMLImageElement>&React.RefAttributes<HTMLImageElement>"
+        );
+        assert_eq!(
+            crate::__private::RestSvgAttrs::__MIRES_TS_TYPE,
+            "React.SVGProps<SVGSVGElement>"
+        );
+        assert_eq!(
+            crate::__private::RestSvgAttrs::__MIRES_TS_IMPORT,
+            "* as React from \"react\""
+        );
     }
 
     #[test]
@@ -141,6 +213,14 @@ mod tests {
         assert_copy::<Memo<NonCopyNonClone>>();
         assert_copy::<Ref<NonCopyNonClone>>();
         assert_copy::<Callback<NonCopyNonClone>>();
+        assert_copy::<RestProps>();
+        assert_copy::<
+            crate::__private::RawExportPropsWithExt<
+                NonCopyNonClone,
+                crate::__private::RestButtonAttrs,
+            >,
+        >();
+        assert_copy::<crate::__private::RawExportPropsOnlyExt<NonCopyNonClone>>();
     }
 
     #[test]
@@ -289,6 +369,7 @@ mod tests {
         assert_into_prop::<NodeRef>();
         assert_into_prop::<Option<&str>>();
         assert_into_prop::<JsFn<(MouseEvent,), ()>>();
+        assert_into_prop::<RestProps>();
 
         assert_into_key::<&str>();
         assert_into_key::<String>();
@@ -329,8 +410,12 @@ mod tests {
         assert_into_event::<MouseEvent, fn(MouseEvent)>();
         assert_into_event::<MouseEvent, Callback<MouseEvent>>();
         assert_into_event::<MouseEvent, &Callback<MouseEvent>>();
+        assert_into_event::<MouseEvent, Option<Callback<MouseEvent>>>();
+        assert_into_event::<MouseEvent, Option<&Callback<MouseEvent>>>();
         assert_into_event::<MouseEvent, JsFn<(MouseEvent,), ()>>();
+        assert_into_event::<MouseEvent, Option<JsFn<(MouseEvent,), ()>>>();
         assert_into_event::<ChangeEvent, Callback<ChangeEvent>>();
+        assert_into_event::<ChangeEvent, Option<Callback<ChangeEvent>>>();
         assert_into_event::<KeyboardEvent, Callback<KeyboardEvent>>();
         assert_into_event::<FormEvent, Callback<FormEvent>>();
         assert_into_event::<FocusEvent, Callback<FocusEvent>>();
@@ -1011,5 +1096,191 @@ mod tests {
             LoadState::Empty,
             LoadState::Ready(_sample_items),
         ];
+    }
+
+    #[test]
+    fn option_callback_event_handlers_work_natively_and_in_rsx() {
+        struct HandlerArgs {
+            cb: Callback<MouseEvent>,
+            opt_cb: Option<Callback<MouseEvent>>,
+            opt_change: Option<Callback<ChangeEvent>>,
+            opt_key: Option<Callback<KeyboardEvent>>,
+            opt_jsfn: Option<JsFn<(MouseEvent,), ()>>,
+        }
+
+        fn check_into_event_handler(args: HandlerArgs) {
+            let _: JsValue = args.opt_cb.into_event_handler();
+            let _: JsValue = args.opt_cb.as_ref().into_event_handler();
+            let _: JsValue = Some(args.cb).into_event_handler();
+            let _: JsValue = None::<Callback<MouseEvent>>.into_event_handler();
+            let _: JsValue = None::<&Callback<MouseEvent>>.into_event_handler();
+            let _: JsValue = args.opt_jsfn.into_event_handler();
+            let _: JsValue = None::<JsFn<(MouseEvent,), ()>>.into_event_handler();
+        }
+
+        fn check_rsx_optional_handlers(args: HandlerArgs) -> Element {
+            let HandlerArgs {
+                cb,
+                opt_cb,
+                opt_change,
+                opt_key,
+                opt_jsfn,
+            } = args;
+            rsx! {
+                <div>
+                    <button on_click={opt_cb}>"Opt"</button>
+                    <button on_click={Some(cb)}>"Some"</button>
+                    <button on_click={None::<Callback<MouseEvent>>}>"None"</button>
+                    <button on_click={opt_cb.as_ref()}>"OptRef"</button>
+                    <button on_click={opt_jsfn}>"OptJsFn"</button>
+                    <input on_change={opt_change} on_key_down={opt_key} />
+                </div>
+            }
+        }
+
+        let _keep_trait: fn(HandlerArgs) = check_into_event_handler;
+        let _keep: fn(HandlerArgs) -> Element = check_rsx_optional_handlers;
+    }
+
+    #[test]
+    fn rest_props_components_mixins_spread_and_exports_typecheck() {
+        // Native stub ergonomics for `RestProps`.
+        let stub_val = HostHandle::__host_stub(0).as_value();
+        let r = RestProps::new()
+            .with("aria-label", "Save")
+            .with("disabled", true);
+        let r_copy = r;
+        r_copy.set("id", stub_val);
+        let _ = r_copy.get("id");
+        assert!(!r_copy.has("id"));
+        assert!(!r_copy.delete("id"));
+        r_copy.assign(RestProps::default());
+        let obj: JsObject = r_copy.into_object();
+        let roundtrip = RestProps::from_object(obj);
+        let _: JsValue = roundtrip.into();
+        let _: JsValue = (&roundtrip).into();
+        let _: JsObject = roundtrip.as_object();
+        assert_eq!(format!("{roundtrip:?}"), "RestProps(\"..\")");
+        let _extracted = crate::__private::extract_rest_props(stub_val, &["variant"]);
+
+        crate::extern_components! {
+            module = "@radix-ui/react-slot";
+
+            #[props(html = "button")]
+            pub fn ExternalSlotButton(as_child: Option<bool>);
+        }
+
+        #[component]
+        fn StyledButton(label: String, #[props(html = "button")] rest: RestProps) -> Element {
+            rsx! {
+                <button class="btn" {...rest}>{label}</button>
+            }
+        }
+
+        #[component(export)]
+        pub fn ExportedButton(
+            variant: Option<String>,
+            class_name: Option<String>,
+            on_click: Option<Callback<MouseEvent>>,
+            #[props(html = "button")] rest: RestProps,
+        ) -> Element {
+            rsx! {
+                <button
+                    class={classes!("btn", variant, class_name)}
+                    on_click={on_click}
+                    {...rest}
+                />
+            }
+        }
+
+        #[component(export)]
+        pub fn RestOnlyButton(#[props(html = "button")] rest: RestProps) -> Element {
+            rsx! { <button class="native" {...rest} /> }
+        }
+
+        #[component(export)]
+        pub fn UntypedRestBox(title: String, #[prop(rest)] rest: RestProps) -> Element {
+            rsx! { <div {...rest}><h2>{title}</h2></div> }
+        }
+
+        #[component]
+        fn SvgIcon(#[props(svg)] rest: RestProps) -> Element {
+            rsx! { <svg {...rest} /> }
+        }
+
+        #[component]
+        fn GenericPanel<T: Clone + 'static>(value: T, #[props(html)] rest: RestProps) -> Element {
+            let _ = value;
+            rsx! { <section {...rest} /> }
+        }
+
+        struct RestUsageArgs {
+            on_click: Callback<MouseEvent>,
+            opt_click: Option<Callback<MouseEvent>>,
+            dom_ref: NodeRef<Element>,
+            extra_obj: JsObject,
+            extra_rest: RestProps,
+        }
+
+        fn check_usage(args: RestUsageArgs) -> Element {
+            let RestUsageArgs {
+                on_click,
+                opt_click,
+                dom_ref,
+                extra_obj,
+                extra_rest,
+            } = args;
+            let base = ExportedButtonProps {
+                variant: Some(String::from("primary")),
+                class_name: None,
+                on_click: None,
+            };
+            rsx! {
+                <div>
+                    <StyledButton label="Bare" />
+                    <StyledButton
+                        label="Full"
+                        disabled
+                        aria_label="Save item"
+                        aria-expanded={true}
+                        data-testid="save-btn"
+                        r#type="submit"
+                        r#ref={dom_ref}
+                        on_click={on_click}
+                        {...extra_rest}
+                    />
+                    <StyledButton
+                        label="RefSpread"
+                        rest={extra_rest}
+                        {...&extra_rest}
+                        {...extra_obj}
+                    />
+                    <StyledButton label="NoneRest" rest={None} />
+                    <ExportedButton
+                        variant="ghost"
+                        disabled
+                        aria_label="Ghost"
+                        on_click={opt_click}
+                    >
+                        "Ghost"
+                    </ExportedButton>
+                    <ExportedButton {...base} disabled />
+                    <RestOnlyButton disabled aria_label="Native" on_click={on_click}>
+                        "Native"
+                    </RestOnlyButton>
+                    <RestOnlyButton />
+                    <UntypedRestBox title="Card" data-card="1" aria-label="Card" {...extra_rest} />
+                    <SvgIcon view_box="0 0 24 24" stroke="currentColor" width={16} height={16} />
+                    <GenericPanel::<u32> value={7_u32} id="panel" class="p-4" {...extra_rest} />
+                    <ExternalSlotButton as_child {...extra_rest}>"Slot"</ExternalSlotButton>
+                </div>
+            }
+        }
+
+        let _keep_usage: fn(RestUsageArgs) -> Element = check_usage;
+        let _keep_export_btn: fn(Option<ExportedButtonProps>) -> Element =
+            __mires_export_ExportedButton;
+        let _keep_rest_only: fn(Option<RestProps>) -> Element = __mires_export_RestOnlyButton;
+        let _keep_untyped: fn(UntypedRestBoxProps) -> Element = __mires_export_UntypedRestBox;
     }
 }

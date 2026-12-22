@@ -151,6 +151,8 @@ pub struct BindgenOutput {
     pub code: String,
     /// Why automatic TypeScript resolution fell back to the Rust loader, if attempted.
     pub ts_fallback: Option<String>,
+    /// Requested `--include` targets that did not match any declaration or member.
+    pub unmatched_includes: Vec<String>,
     pub warnings: Vec<String>,
     pub stats: BindgenStats,
 }
@@ -166,6 +168,20 @@ pub struct BindgenStats {
     pub enums: usize,
     pub components: usize,
     pub degraded_types: usize,
+}
+
+impl BindgenStats {
+    /// Total number of emitted declarations across all item kinds.
+    #[must_use]
+    pub const fn total_emitted(&self) -> usize {
+        self.components
+            + self.classes
+            + self.interfaces
+            + self.functions
+            + self.constants
+            + self.type_aliases
+            + self.enums
+    }
 }
 
 /// Error returned when resolving, reading, lexing, or parsing a `.d.ts` file fails.
@@ -251,6 +267,25 @@ pub fn generate_from_dts(
         .emit())
 }
 
+/// Returns `true` when `path` is a TypeScript implementation file (`.ts`, `.tsx`, `.mts`, `.cts`)
+/// rather than a declaration file (`.d.ts`, `.d.mts`, `.d.cts`).
+///
+/// The pure-Rust `.d.ts` parser cannot parse JSX or implementation bodies, so source files must
+/// be resolved via the TypeScript Compiler API and fail loudly if that fails.
+fn is_ts_source_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".d.ts") || lower.ends_with(".d.mts") || lower.ends_with(".d.cts") {
+        return false;
+    }
+    lower.ends_with(".tsx")
+        || lower.ends_with(".ts")
+        || lower.ends_with(".mts")
+        || lower.ends_with(".cts")
+}
+
 /// Reads a `.d.ts` file from disk (optionally pre-resolving via the TypeScript Compiler API when
 /// [`BindgenOptions::resolution_mode`] is [`ResolutionMode::FollowImportsWithTsc`], with automatic
 /// fallback to the pure-Rust multi-file loader) and generates `mires` Rust bindings.
@@ -264,6 +299,7 @@ pub fn generate_from_file(
         source,
     })?;
 
+    let is_ts_source = is_ts_source_file(path);
     let mut ts_fallback = None;
     let resolved = match options.resolution_mode() {
         ResolutionMode::FollowImportsWithTsc => {
@@ -272,10 +308,28 @@ pub fn generate_from_file(
             {
                 Ok(file) => file.resolve_single(),
                 Err(reason) => {
+                    if is_ts_source {
+                        return Err(BindgenError::Resolve {
+                            message: format!(
+                                "failed to resolve TypeScript source file `{}` via the TypeScript compiler API: {reason}",
+                                path.display()
+                            ),
+                        });
+                    }
                     ts_fallback = Some(reason);
                     ResolvedDtsProgram::load_file(path, true)?
                 }
             }
+        }
+        ResolutionMode::FollowImportsRust | ResolutionMode::SingleFile if is_ts_source => {
+            return Err(BindgenError::Resolve {
+                message: format!(
+                    "TypeScript source file `{}` requires the TypeScript compiler API resolver; \
+                     the pure-Rust `.d.ts` parser cannot parse `.ts`/`.tsx` implementation files \
+                     (enable `ts_resolve` and `follow_imports`)",
+                    path.display()
+                ),
+            });
         }
         ResolutionMode::FollowImportsRust => ResolvedDtsProgram::load_file(path, true)?,
         ResolutionMode::SingleFile => ResolvedDtsProgram::load_file(path, false)?,

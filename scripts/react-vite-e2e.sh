@@ -2587,10 +2587,10 @@ for (const [label, report] of [["dev", devRep], ["release", relRep]]) {
   assert.ok(dts.includes("export type ProfileCardProps ="), `${label}: missing ProfileCardProps`);
   assert.ok(dts.includes("scores: Record<string, number>"), `${label}: missing string map`);
   assert.ok(dts.includes("ranked: Map<number, number>"), `${label}: missing numeric map`);
-  assert.ok(dts.includes("bonus?: Set<number>"), `${label}: missing optional set`);
+  assert.ok(dts.includes("bonus?: Set<number> | undefined"), `${label}: missing optional set`);
   assert.ok(dts.includes("extra?: Set<number>"), `${label}: missing defaulted set`);
   assert.ok(dts.includes("onSelect: (arg0: string) => void"), `${label}: missing camelCase onSelect Callback`);
-  assert.ok(dts.includes("onClose?: () => void"), `${label}: missing optional 0-arg onClose Callback`);
+  assert.ok(dts.includes("onClose?: (() => void) | undefined"), `${label}: missing optional 0-arg onClose Callback`);
   assert.ok(dts.includes("export declare function ProfileCard(props: ProfileCardProps): React.ReactElement;"), `${label}: missing ProfileCard fn`);
   assert.ok(dts.includes("export default function DefaultPanel(props: DefaultPanelProps): React.ReactElement;"), `${label}: missing export default DefaultPanel`);
   assert.ok(dts.includes("@throws {Error}"), `${label}: Result<_, String> must emit @throws {Error}`);

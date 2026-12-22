@@ -44,7 +44,7 @@ pub(super) fn plan_keyed_site(
     let cfg = Cfg::of(func);
     let in_loop = cfg.looping_blocks();
     let du = build_defs_and_uses(func);
-    let mut_info = build_func_mut_info(func, interns, env.funcs, env.heap, &du, &cfg.doms);
+    let mut_info = build_func_mut_info(env, func, interns, &cfg.doms);
     let can_reach_ret = can_reach_return(func);
 
     let bi = site.block;
@@ -298,7 +298,13 @@ impl<'a> KeyedSitePlanner<'a> {
         let el_op = self.func.blocks[eb]
             .op(eo)
             .ok_or("inline-propset-el-missing")?;
-        if !op_is_keyed_absorbable(el_op, self.func, self.interns, self.env.facts) {
+        if !op_is_keyed_absorbable(
+            el_op,
+            self.func,
+            self.interns,
+            self.env.facts,
+            self.mut_info,
+        ) {
             return Err("inline-propset-el-impure");
         }
         self.slice_set.insert((eb, eo));
@@ -321,7 +327,13 @@ impl<'a> KeyedSitePlanner<'a> {
                     let Some(cop) = self.func.blocks[cb].op(co) else {
                         break;
                     };
-                    if !op_is_keyed_absorbable(cop, self.func, self.interns, self.env.facts) {
+                    if !op_is_keyed_absorbable(
+                        cop,
+                        self.func,
+                        self.interns,
+                        self.env.facts,
+                        self.mut_info,
+                    ) {
                         return Err("inline-propset-chain-impure");
                     }
                     self.slice_set.insert((cb, co));
@@ -575,7 +587,13 @@ impl<'a> KeyedSitePlanner<'a> {
         let stop_at_dep_leaf = is_static_str_erase(&sctx, def_op)
             || is_dep_leaf_projection(&sctx, &|b, o| self.is_in_slice_window(b, o), v_ty, def_op);
         let absorbable_candidate = !stop_at_dep_leaf
-            && op_is_keyed_absorbable(def_op, self.func, self.interns, self.env.facts);
+            && op_is_keyed_absorbable(
+                def_op,
+                self.func,
+                self.interns,
+                self.env.facts,
+                self.mut_info,
+            );
         if absorbable_candidate && !single_scope_use && !self.finalized_external.contains(&v) {
             self.deferred_multi_use.insert(v);
             return Ok(true);

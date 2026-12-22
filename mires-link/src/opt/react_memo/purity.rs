@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use mires_marker_abi::descriptor::JsOp;
+use mires_marker_abi::descriptor::{BindingRoot, JsOp};
 use mires_marker_abi::host::{HostIntrinsic, MapIntrinsic};
 use mires_object::index_vec::IndexVec;
 
@@ -32,10 +32,34 @@ use super::zero_copy::{
     extract_cell_aggregate_field_writes, match_inline_vec_clone_cell, CellAggregateFieldWrites,
 };
 
+/// Bitmask of function parameters (`0..32`) whose JS host object is mutated in place by an
+/// otherwise render-pure helper:
+/// - `val`: bit `i` means `param[i]` itself (a JS host handle or single-field wrapper) is mutated.
+/// - `deref1`: bit `i` means `*param[i]` (one Rust dereference of a reference to a JS host handle,
+///   e.g. `props: &JsObject` in `props_set_children_slice`) is mutated.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct ParamHostMask {
+    pub(super) val: u32,
+    pub(super) deref1: u32,
+}
+
+impl ParamHostMask {
+    pub(super) const fn is_empty(self) -> bool {
+        self.val == 0 && self.deref1 == 0
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct HostPurityFacts<'a> {
+    pub(super) returns_fresh_host_obj: Option<&'a BTreeSet<JsName>>,
+    pub(super) host_param_mutators: Option<&'a BTreeMap<JsName, ParamHostMask>>,
+}
+
 pub(super) struct LocalPurityInfo {
     pub(super) callees: Vec<JsName>,
     pub(super) nontrivial: bool,
     pub(super) takes_mut_input: bool,
+    pub(super) mutated_host_params: ParamHostMask,
 }
 
 pub(super) fn is_mut_std_return(op: StandardOperation) -> bool {
@@ -60,19 +84,1114 @@ pub(super) fn is_mut_std_return(op: StandardOperation) -> bool {
 /// Diverging cold paths (blocks that cannot reach any `RTerm::Return`, such as panic/expect/OOM
 /// arms) are skipped: if a call diverges on invalid input it never caches a result, and on valid
 /// inputs deterministic returning executions never enter those blocks.
+#[cfg(test)]
 pub(super) fn check_local_render_pure(
     func: &Func,
     interns: &Interns,
     items: &ItemIndex,
     funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
 ) -> Option<LocalPurityInfo> {
-    check_local_render_pure_with(func, interns, None, items, funcs)
+    check_local_render_pure_with(
+        func,
+        interns,
+        None,
+        items,
+        funcs,
+        HostPurityFacts::default(),
+    )
+    .filter(|info| info.mutated_host_params.is_empty())
+}
+
+pub(super) fn check_local_render_pure_with_host(
+    func: &Func,
+    interns: &Interns,
+    items: &ItemIndex,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    host_facts: HostPurityFacts<'_>,
+) -> Option<LocalPurityInfo> {
+    check_local_render_pure_with(func, interns, None, items, funcs, host_facts)
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum ProvenanceMode {
     Render,
     Clone,
+}
+
+struct HostEscapeInfo {
+    cell_stores: IndexVec<CellId, Vec<ValueId>>,
+    param_in: IndexVec<ValueId, Vec<ValueId>>,
+    cell_mut_escapes: IndexVec<CellId, bool>,
+    val_mut_escapes: IndexVec<ValueId, bool>,
+}
+
+fn mut_borrow_escapes(func: &Func, types: &TypeTable, du: &DefsAndUses, root_val: ValueId) -> bool {
+    let mut stack = vec![root_val];
+    let mut seen = BTreeSet::from([root_val]);
+    while let Some(cur) = stack.pop() {
+        if du.term_uses[cur] {
+            return true;
+        }
+        for &(ubi, uoi) in &du.uses[cur] {
+            let Some(uop) = func.blocks[ubi].op(uoi) else {
+                return true;
+            };
+            match &uop.kind {
+                OpKind::Deref(_) | OpKind::Drop { .. } => {}
+                OpKind::Copy(_) | OpKind::Move(_) | OpKind::Cast { .. } => {
+                    if let Some(r) = uop.result {
+                        if seen.insert(r) {
+                            stack.push(r);
+                        }
+                    }
+                }
+                OpKind::Field {
+                    base,
+                    variant: None,
+                    field,
+                } if single_non_zst_field(types, func.values[*base].ty).map(|(f, _)| f)
+                    == Some(*field) =>
+                {
+                    if let Some(r) = uop.result {
+                        if seen.insert(r) {
+                            stack.push(r);
+                        }
+                    }
+                }
+                OpKind::Const(_)
+                | OpKind::Aggregate { .. }
+                | OpKind::Repeat { .. }
+                | OpKind::Field { .. }
+                | OpKind::SetField { .. }
+                | OpKind::Discriminant(_)
+                | OpKind::SetDiscriminant { .. }
+                | OpKind::CellAlloc(_)
+                | OpKind::CellLoad(_)
+                | OpKind::CellStore { .. }
+                | OpKind::BorrowView { .. }
+                | OpKind::RawView { .. }
+                | OpKind::SliceView { .. }
+                | OpKind::StoreThrough { .. }
+                | OpKind::Binary { .. }
+                | OpKind::Unary { .. }
+                | OpKind::Call { .. }
+                | OpKind::Intrinsic { .. }
+                | OpKind::Host { .. }
+                | OpKind::Assert { .. }
+                | OpKind::SpillRead(_)
+                | OpKind::SpillWrite { .. }
+                | OpKind::NativeMap(_)
+                | OpKind::VtableEq { .. } => return true,
+            }
+        }
+    }
+    false
+}
+
+fn collect_host_escape_info(func: &Func, types: &TypeTable) -> HostEscapeInfo {
+    let du = build_defs_and_uses(func);
+    let n_vals = func.values.len();
+    let n_cells = func.cells.len();
+    let mut cell_stores: IndexVec<CellId, Vec<ValueId>> = IndexVec::from_elem(Vec::new(), n_cells);
+    let mut param_in: IndexVec<ValueId, Vec<ValueId>> = IndexVec::from_elem(Vec::new(), n_vals);
+    let mut cell_mut_escapes: IndexVec<CellId, bool> = IndexVec::from_elem(false, n_cells);
+    let mut val_mut_escapes: IndexVec<ValueId, bool> = IndexVec::from_elem(false, n_vals);
+
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::CellStore { cell, v } => cell_stores[*cell].push(*v),
+                OpKind::SetField { base, .. } | OpKind::SetDiscriminant { base, .. } => {
+                    val_mut_escapes[*base] = true;
+                }
+                OpKind::BorrowView {
+                    root: Root::Cell(c),
+                    mutable: true,
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Cell(c),
+                    mutable: true,
+                    ..
+                } => {
+                    if op
+                        .result
+                        .is_none_or(|r| mut_borrow_escapes(func, types, &du, r))
+                    {
+                        cell_mut_escapes[*c] = true;
+                    }
+                }
+                OpKind::BorrowView {
+                    root: Root::Value(v),
+                    mutable: true,
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Value(v),
+                    mutable: true,
+                    ..
+                } => {
+                    if op
+                        .result
+                        .is_none_or(|r| mut_borrow_escapes(func, types, &du, r))
+                    {
+                        val_mut_escapes[*v] = true;
+                    }
+                }
+                OpKind::Const(_)
+                | OpKind::Copy(_)
+                | OpKind::Move(_)
+                | OpKind::Aggregate { .. }
+                | OpKind::Repeat { .. }
+                | OpKind::Field { .. }
+                | OpKind::Discriminant(_)
+                | OpKind::CellAlloc(_)
+                | OpKind::CellLoad(_)
+                | OpKind::BorrowView { mutable: false, .. }
+                | OpKind::RawView { mutable: false, .. }
+                | OpKind::SliceView { .. }
+                | OpKind::Deref(_)
+                | OpKind::StoreThrough { .. }
+                | OpKind::Binary { .. }
+                | OpKind::Unary { .. }
+                | OpKind::Cast { .. }
+                | OpKind::Call { .. }
+                | OpKind::Intrinsic { .. }
+                | OpKind::Host { .. }
+                | OpKind::Drop { .. }
+                | OpKind::Assert { .. }
+                | OpKind::SpillRead(_)
+                | OpKind::SpillWrite { .. }
+                | OpKind::NativeMap(_)
+                | OpKind::VtableEq { .. } => {}
+            }
+        }
+        block.term.for_each_target(|t| {
+            let target_params = &func.blocks[t.block].params;
+            for (&arg, &param) in t.args.iter().zip(target_params.iter()) {
+                param_in[param].push(arg);
+            }
+        });
+    }
+
+    HostEscapeInfo {
+        cell_stores,
+        param_in,
+        cell_mut_escapes,
+        val_mut_escapes,
+    }
+}
+
+fn is_reborrow_single_field_proj_path(types: &TypeTable, cur_ty: TypeId, path: &[Proj]) -> bool {
+    let Some((Proj::Deref, rest)) = path.split_first() else {
+        return false;
+    };
+    let Some(pointee) = types.pointee(cur_ty) else {
+        return false;
+    };
+    is_single_field_proj_path(types, pointee, rest)
+}
+
+fn op_direct_callee_name<'a>(op: &Op, interns: &'a Interns) -> Option<&'a str> {
+    let OpKind::Call {
+        callee: RCallee::Direct { link_name, .. },
+        semantic: CallSemantic::Ordinary,
+        ..
+    } = &op.kind
+    else {
+        return None;
+    };
+    interns.str(*link_name)
+}
+
+fn is_fresh_host_alloc_op(
+    op: &Op,
+    interns: &Interns,
+    allow_use_ref_seed: bool,
+    known_fresh: Option<&BTreeSet<JsName>>,
+) -> bool {
+    let OpKind::Call { args, semantic, .. } = &op.kind else {
+        return false;
+    };
+    if matches!(
+        call_host_intrinsic(op, interns),
+        Some(HostIntrinsic::ObjLit | HostIntrinsic::ArrLit)
+    ) {
+        return true;
+    }
+    if matches!(semantic.host_payload(), Some(HostPayload::Extern(_))) {
+        if is_jsx_element_creation_call(op, interns) {
+            return true;
+        }
+        if let Some(desc) = decode_extern_desc(op, interns) {
+            if is_fresh_local_host_ctor_desc(&desc, args.len())
+                || (allow_use_ref_seed
+                    && matches!(
+                        &desc.op,
+                        JsOp::Call {
+                            root: BindingRoot::Module(spec),
+                            ..
+                        } if spec.as_str() == "react" && desc.name == "useRef"
+                    ))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+    if let Some(fresh_fns) = known_fresh {
+        if let Some(cname) = op_direct_callee_name(op, interns) {
+            return fresh_fns.contains(cname);
+        }
+    }
+    false
+}
+
+struct HostProvenance {
+    is_local_host_obj: IndexVec<ValueId, bool>,
+    is_local_host_ref: IndexVec<ValueId, bool>,
+    cell_local_host_obj: IndexVec<CellId, bool>,
+    cell_local_host_ref: IndexVec<CellId, bool>,
+    param_val: IndexVec<ValueId, u32>,
+    param_deref1: IndexVec<ValueId, u32>,
+    cell_param_val: IndexVec<CellId, u32>,
+    cell_param_deref1: IndexVec<CellId, u32>,
+}
+
+impl HostProvenance {
+    /// Strict must-analysis tracking freshly allocated frame-local JS host objects (`ObjLit`,
+    /// `ArrLit`, JSX element creation, `new Array|Map|Set|WeakMap|WeakSet|Error|TypeError|Object()`,
+    /// direct calls known to return a non-escaping fresh host object, and optionally `react::useRef`
+    /// for `host_args_readonly`), plus exact parameter-origin bitmasks (`param_val` / `param_deref1`)
+    /// so helpers mutating only a parameter's host object can be summarized soundly. Never
+    /// propagates from `PropGet`, `SlotGet`, multi-source merges containing any unknown value, or
+    /// mutably-escaped cells.
+    fn compute(
+        func: &Func,
+        interns: &Interns,
+        allow_use_ref_seed: bool,
+        known_fresh: Option<&BTreeSet<JsName>>,
+    ) -> Self {
+        let esc = collect_host_escape_info(func, &interns.types);
+        Self::compute_with_escape(func, interns, &esc, allow_use_ref_seed, known_fresh)
+    }
+
+    fn compute_with_escape(
+        func: &Func,
+        interns: &Interns,
+        esc: &HostEscapeInfo,
+        allow_use_ref_seed: bool,
+        known_fresh: Option<&BTreeSet<JsName>>,
+    ) -> Self {
+        let n_vals = func.values.len();
+        let n_cells = func.cells.len();
+        let mut prov = Self {
+            is_local_host_obj: IndexVec::from_elem(false, n_vals),
+            is_local_host_ref: IndexVec::from_elem(false, n_vals),
+            cell_local_host_obj: IndexVec::from_elem(false, n_cells),
+            cell_local_host_ref: IndexVec::from_elem(false, n_cells),
+            param_val: IndexVec::from_elem(0, n_vals),
+            param_deref1: IndexVec::from_elem(0, n_vals),
+            cell_param_val: IndexVec::from_elem(0, n_cells),
+            cell_param_deref1: IndexVec::from_elem(0, n_cells),
+        };
+
+        for (idx, &p) in func.params().iter().enumerate() {
+            if idx < 32 && !esc.val_mut_escapes[p] {
+                prov.param_val[p] = 1u32 << idx;
+            }
+        }
+
+        for block in &func.blocks {
+            for op in block.all_ops() {
+                let Some(res) = op.result else { continue };
+                if esc.val_mut_escapes[res] {
+                    continue;
+                }
+                if is_fresh_host_alloc_op(op, interns, allow_use_ref_seed, known_fresh) {
+                    prov.is_local_host_obj[res] = true;
+                }
+            }
+        }
+
+        for _ in 0..16 {
+            if !prov.propagate_once(func, interns, esc) {
+                break;
+            }
+        }
+        prov
+    }
+
+    fn propagate_once(&mut self, func: &Func, interns: &Interns, esc: &HostEscapeInfo) -> bool {
+        let types = &interns.types;
+        let mut changed = false;
+        for (ci, stores) in esc.cell_stores.iter_enumerated() {
+            if esc.cell_mut_escapes[ci] || stores.is_empty() {
+                continue;
+            }
+            if !self.cell_local_host_obj[ci] && stores.iter().all(|&sv| self.is_local_host_obj[sv])
+            {
+                self.cell_local_host_obj[ci] = true;
+                changed = true;
+            }
+            if !self.cell_local_host_ref[ci] && stores.iter().all(|&sv| self.is_local_host_ref[sv])
+            {
+                self.cell_local_host_ref[ci] = true;
+                changed = true;
+            }
+            if stores.iter().all(|&sv| self.param_val[sv] != 0) {
+                let mask = stores
+                    .iter()
+                    .fold(0u32, |acc, &sv| acc | self.param_val[sv]);
+                if mask != self.cell_param_val[ci] {
+                    self.cell_param_val[ci] = mask;
+                    changed = true;
+                }
+            }
+            if stores.iter().all(|&sv| self.param_deref1[sv] != 0) {
+                let mask = stores
+                    .iter()
+                    .fold(0u32, |acc, &sv| acc | self.param_deref1[sv]);
+                if mask != self.cell_param_deref1[ci] {
+                    self.cell_param_deref1[ci] = mask;
+                    changed = true;
+                }
+            }
+        }
+        for (bi, block) in func.blocks.iter_enumerated() {
+            if bi != RBlockId(0) {
+                for &p in &block.params {
+                    let ins = &esc.param_in[p];
+                    if ins.is_empty() || !ins.iter().any(|&a| a != p) {
+                        continue;
+                    }
+                    if !self.is_local_host_obj[p]
+                        && !esc.val_mut_escapes[p]
+                        && ins.iter().all(|&a| a == p || self.is_local_host_obj[a])
+                    {
+                        self.is_local_host_obj[p] = true;
+                        changed = true;
+                    }
+                    if !self.is_local_host_ref[p]
+                        && ins.iter().all(|&a| a == p || self.is_local_host_ref[a])
+                    {
+                        self.is_local_host_ref[p] = true;
+                        changed = true;
+                    }
+                    if !esc.val_mut_escapes[p]
+                        && ins.iter().all(|&a| a == p || self.param_val[a] != 0)
+                    {
+                        let mask = ins
+                            .iter()
+                            .filter(|&&a| a != p)
+                            .fold(0u32, |acc, &a| acc | self.param_val[a]);
+                        if mask != self.param_val[p] {
+                            self.param_val[p] = mask;
+                            changed = true;
+                        }
+                    }
+                    if !esc.val_mut_escapes[p]
+                        && ins.iter().all(|&a| a == p || self.param_deref1[a] != 0)
+                    {
+                        let mask = ins
+                            .iter()
+                            .filter(|&&a| a != p)
+                            .fold(0u32, |acc, &a| acc | self.param_deref1[a]);
+                        if mask != self.param_deref1[p] {
+                            self.param_deref1[p] = mask;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            for op in block.all_ops() {
+                let Some(res) = op.result else { continue };
+                let (next_obj, next_ref, next_pval, next_pderef) =
+                    self.eval_op(func, interns, types, esc, op, res);
+                if next_obj && !esc.val_mut_escapes[res] && !self.is_local_host_obj[res] {
+                    self.is_local_host_obj[res] = true;
+                    changed = true;
+                }
+                if next_ref && !self.is_local_host_ref[res] {
+                    self.is_local_host_ref[res] = true;
+                    changed = true;
+                }
+                if !esc.val_mut_escapes[res] && next_pval != 0 && next_pval != self.param_val[res] {
+                    self.param_val[res] = next_pval;
+                    changed = true;
+                }
+                if !esc.val_mut_escapes[res]
+                    && next_pderef != 0
+                    && next_pderef != self.param_deref1[res]
+                {
+                    self.param_deref1[res] = next_pderef;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    fn eval_op(
+        &self,
+        func: &Func,
+        interns: &Interns,
+        types: &TypeTable,
+        esc: &HostEscapeInfo,
+        op: &Op,
+        res: ValueId,
+    ) -> (bool, bool, u32, u32) {
+        match &op.kind {
+            OpKind::Copy(s) | OpKind::Move(s) | OpKind::Cast { v: s, .. } => (
+                self.is_local_host_obj[*s],
+                self.is_local_host_ref[*s],
+                self.param_val[*s],
+                self.param_deref1[*s],
+            ),
+            OpKind::Aggregate { fields, .. } => {
+                if let Some((fi, _)) = single_non_zst_field(types, func.values[res].ty) {
+                    fields.get(fi as usize).map_or((false, false, 0, 0), |&fv| {
+                        (
+                            self.is_local_host_obj[fv],
+                            self.is_local_host_ref[fv],
+                            self.param_val[fv],
+                            self.param_deref1[fv],
+                        )
+                    })
+                } else {
+                    (false, false, 0, 0)
+                }
+            }
+            OpKind::Field {
+                base,
+                variant: None,
+                field,
+            } if single_non_zst_field(types, func.values[*base].ty).map(|(f, _)| f)
+                == Some(*field) =>
+            {
+                (
+                    self.is_local_host_obj[*base],
+                    self.is_local_host_ref[*base],
+                    self.param_val[*base],
+                    self.param_deref1[*base],
+                )
+            }
+            OpKind::CellLoad(c) => (
+                self.cell_local_host_obj[*c],
+                self.cell_local_host_ref[*c],
+                self.cell_param_val[*c],
+                self.cell_param_deref1[*c],
+            ),
+            OpKind::BorrowView {
+                root: Root::Cell(c),
+                path,
+                ..
+            }
+            | OpKind::RawView {
+                root: Root::Cell(c),
+                path,
+                ..
+            } => {
+                if is_single_field_proj_path(types, func.cells[*c].ty, path) {
+                    (false, self.cell_local_host_obj[*c], 0, 0)
+                } else if is_reborrow_single_field_proj_path(types, func.cells[*c].ty, path) {
+                    (
+                        false,
+                        self.cell_local_host_ref[*c],
+                        self.cell_param_val[*c],
+                        0,
+                    )
+                } else {
+                    (false, false, 0, 0)
+                }
+            }
+            OpKind::BorrowView {
+                root: Root::Value(v),
+                path,
+                ..
+            }
+            | OpKind::RawView {
+                root: Root::Value(v),
+                path,
+                ..
+            } => {
+                if is_single_field_proj_path(types, func.values[*v].ty, path) {
+                    (
+                        false,
+                        self.is_local_host_obj[*v] && !esc.val_mut_escapes[*v],
+                        0,
+                        0,
+                    )
+                } else if is_reborrow_single_field_proj_path(types, func.values[*v].ty, path) {
+                    (
+                        false,
+                        self.is_local_host_ref[*v],
+                        if esc.val_mut_escapes[*v] {
+                            0
+                        } else {
+                            self.param_val[*v]
+                        },
+                        0,
+                    )
+                } else {
+                    (false, false, 0, 0)
+                }
+            }
+            OpKind::Deref(s) => (self.is_local_host_ref[*s], false, 0, self.param_val[*s]),
+            OpKind::Call { args, .. }
+                if args.len() == 1
+                    && matches!(
+                        call_host_intrinsic(op, interns),
+                        Some(
+                            HostIntrinsic::Erase
+                                | HostIntrinsic::Read
+                                | HostIntrinsic::RawToJs
+                                | HostIntrinsic::RawFromJs
+                        )
+                    ) =>
+            {
+                (
+                    self.is_local_host_obj[args[0]],
+                    false,
+                    self.param_val[args[0]],
+                    self.param_deref1[args[0]],
+                )
+            }
+            OpKind::Const(_)
+            | OpKind::Repeat { .. }
+            | OpKind::Field { .. }
+            | OpKind::SetField { .. }
+            | OpKind::Discriminant(_)
+            | OpKind::SetDiscriminant { .. }
+            | OpKind::CellAlloc(_)
+            | OpKind::CellStore { .. }
+            | OpKind::SliceView { .. }
+            | OpKind::StoreThrough { .. }
+            | OpKind::Binary { .. }
+            | OpKind::Unary { .. }
+            | OpKind::Call { .. }
+            | OpKind::Intrinsic { .. }
+            | OpKind::Host { .. }
+            | OpKind::Drop { .. }
+            | OpKind::Assert { .. }
+            | OpKind::SpillRead(_)
+            | OpKind::SpillWrite { .. }
+            | OpKind::NativeMap(_)
+            | OpKind::VtableEq { .. } => (false, false, 0, 0),
+        }
+    }
+}
+
+fn slice_fresh_return_sources(
+    func: &Func,
+    interns: &Interns,
+    esc: &HostEscapeInfo,
+    du: &DefsAndUses,
+    known_fresh: &BTreeSet<JsName>,
+    ret_vals: &[ValueId],
+) -> Option<(IndexVec<ValueId, bool>, IndexVec<CellId, bool>)> {
+    let types = &interns.types;
+    let mut tracked_vals = IndexVec::from_elem(false, func.values.len());
+    let mut tracked_cells = IndexVec::from_elem(false, func.cells.len());
+    let mut v_work: Vec<ValueId> = Vec::new();
+    let mut c_work: Vec<CellId> = Vec::new();
+    for &v in ret_vals {
+        if !tracked_vals[v] {
+            tracked_vals[v] = true;
+            v_work.push(v);
+        }
+    }
+    while !v_work.is_empty() || !c_work.is_empty() {
+        while let Some(c) = c_work.pop() {
+            if esc.cell_mut_escapes[c] || esc.cell_stores[c].is_empty() {
+                return None;
+            }
+            for &sv in &esc.cell_stores[c] {
+                if !tracked_vals[sv] {
+                    tracked_vals[sv] = true;
+                    v_work.push(sv);
+                }
+            }
+        }
+        while let Some(v) = v_work.pop() {
+            if esc.val_mut_escapes[v] {
+                return None;
+            }
+            if let Some((bi, oi)) = du.defs[v] {
+                let op = func.blocks[bi].op(oi)?;
+                if is_fresh_host_alloc_op(op, interns, false, Some(known_fresh)) {
+                    continue;
+                }
+                match &op.kind {
+                    OpKind::Copy(s)
+                    | OpKind::Move(s)
+                    | OpKind::Cast { v: s, .. }
+                    | OpKind::Deref(s) => {
+                        if !tracked_vals[*s] {
+                            tracked_vals[*s] = true;
+                            v_work.push(*s);
+                        }
+                    }
+                    OpKind::Aggregate { fields, .. } => {
+                        let (fi, _) = single_non_zst_field(types, func.values[v].ty)?;
+                        let &fv = fields.get(fi as usize)?;
+                        if !tracked_vals[fv] {
+                            tracked_vals[fv] = true;
+                            v_work.push(fv);
+                        }
+                    }
+                    OpKind::Field {
+                        base,
+                        variant: None,
+                        field,
+                    } if single_non_zst_field(types, func.values[*base].ty).map(|(f, _)| f)
+                        == Some(*field) =>
+                    {
+                        if !tracked_vals[*base] {
+                            tracked_vals[*base] = true;
+                            v_work.push(*base);
+                        }
+                    }
+                    OpKind::CellLoad(c)
+                    | OpKind::BorrowView {
+                        root: Root::Cell(c),
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Cell(c),
+                        ..
+                    } => {
+                        if !tracked_cells[*c] {
+                            tracked_cells[*c] = true;
+                            c_work.push(*c);
+                        }
+                    }
+                    OpKind::BorrowView {
+                        root: Root::Value(s),
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Value(s),
+                        ..
+                    } => {
+                        if !tracked_vals[*s] {
+                            tracked_vals[*s] = true;
+                            v_work.push(*s);
+                        }
+                    }
+                    OpKind::Call { args, .. }
+                        if args.len() == 1
+                            && matches!(
+                                call_host_intrinsic(op, interns),
+                                Some(
+                                    HostIntrinsic::Erase
+                                        | HostIntrinsic::Read
+                                        | HostIntrinsic::RawToJs
+                                        | HostIntrinsic::RawFromJs
+                                )
+                            ) =>
+                    {
+                        if !tracked_vals[args[0]] {
+                            tracked_vals[args[0]] = true;
+                            v_work.push(args[0]);
+                        }
+                    }
+                    OpKind::Const(_)
+                    | OpKind::Repeat { .. }
+                    | OpKind::Field { .. }
+                    | OpKind::SetField { .. }
+                    | OpKind::Discriminant(_)
+                    | OpKind::SetDiscriminant { .. }
+                    | OpKind::CellAlloc(_)
+                    | OpKind::CellStore { .. }
+                    | OpKind::SliceView { .. }
+                    | OpKind::StoreThrough { .. }
+                    | OpKind::Binary { .. }
+                    | OpKind::Unary { .. }
+                    | OpKind::Call { .. }
+                    | OpKind::Intrinsic { .. }
+                    | OpKind::Host { .. }
+                    | OpKind::Drop { .. }
+                    | OpKind::Assert { .. }
+                    | OpKind::SpillRead(_)
+                    | OpKind::SpillWrite { .. }
+                    | OpKind::NativeMap(_)
+                    | OpKind::VtableEq { .. } => return None,
+                }
+            } else {
+                let ins = &esc.param_in[v];
+                if ins.is_empty() || !ins.iter().any(|&a| a != v) {
+                    return None;
+                }
+                for &a in ins {
+                    if a != v && !tracked_vals[a] {
+                        tracked_vals[a] = true;
+                        v_work.push(a);
+                    }
+                }
+            }
+        }
+    }
+    Some((tracked_vals, tracked_cells))
+}
+
+fn forward_close_tracked_host_aliases(
+    func: &Func,
+    interns: &Interns,
+    tracked_vals: &mut IndexVec<ValueId, bool>,
+    tracked_cells: &mut IndexVec<CellId, bool>,
+) {
+    let types = &interns.types;
+    for _ in 0..16 {
+        let mut changed = false;
+        for block in &func.blocks {
+            for op in block.all_ops() {
+                if let OpKind::CellStore { cell, v } = &op.kind {
+                    if tracked_vals[*v] && !tracked_cells[*cell] {
+                        tracked_cells[*cell] = true;
+                        changed = true;
+                    }
+                }
+                let Some(res) = op.result else { continue };
+                if tracked_vals[res] {
+                    continue;
+                }
+                let alias = match &op.kind {
+                    OpKind::Copy(s)
+                    | OpKind::Move(s)
+                    | OpKind::Cast { v: s, .. }
+                    | OpKind::Deref(s) => tracked_vals[*s],
+                    OpKind::Aggregate { fields, .. } => {
+                        single_non_zst_field(types, func.values[res].ty)
+                            .and_then(|(fi, _)| fields.get(fi as usize))
+                            .is_some_and(|&fv| tracked_vals[fv])
+                    }
+                    OpKind::Field {
+                        base,
+                        variant: None,
+                        field,
+                    } => {
+                        single_non_zst_field(types, func.values[*base].ty).map(|(f, _)| f)
+                            == Some(*field)
+                            && tracked_vals[*base]
+                    }
+                    OpKind::CellLoad(c)
+                    | OpKind::BorrowView {
+                        root: Root::Cell(c),
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Cell(c),
+                        ..
+                    } => tracked_cells[*c],
+                    OpKind::BorrowView {
+                        root: Root::Value(s),
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Value(s),
+                        ..
+                    } => tracked_vals[*s],
+                    OpKind::Call { args, .. }
+                        if args.len() == 1
+                            && matches!(
+                                call_host_intrinsic(op, interns),
+                                Some(
+                                    HostIntrinsic::Erase
+                                        | HostIntrinsic::Read
+                                        | HostIntrinsic::RawToJs
+                                        | HostIntrinsic::RawFromJs
+                                )
+                            ) =>
+                    {
+                        tracked_vals[args[0]]
+                    }
+                    OpKind::Const(_)
+                    | OpKind::Repeat { .. }
+                    | OpKind::Field { .. }
+                    | OpKind::SetField { .. }
+                    | OpKind::Discriminant(_)
+                    | OpKind::SetDiscriminant { .. }
+                    | OpKind::CellAlloc(_)
+                    | OpKind::CellStore { .. }
+                    | OpKind::SliceView { .. }
+                    | OpKind::StoreThrough { .. }
+                    | OpKind::Binary { .. }
+                    | OpKind::Unary { .. }
+                    | OpKind::Call { .. }
+                    | OpKind::Intrinsic { .. }
+                    | OpKind::Host { .. }
+                    | OpKind::Drop { .. }
+                    | OpKind::Assert { .. }
+                    | OpKind::SpillRead(_)
+                    | OpKind::SpillWrite { .. }
+                    | OpKind::NativeMap(_)
+                    | OpKind::VtableEq { .. } => false,
+                };
+                if alias {
+                    tracked_vals[res] = true;
+                    changed = true;
+                }
+            }
+            block.term.for_each_target(|t| {
+                for (&arg, &param) in t.args.iter().zip(func.blocks[t.block].params.iter()) {
+                    if tracked_vals[arg] && !tracked_vals[param] {
+                        tracked_vals[param] = true;
+                        changed = true;
+                    }
+                }
+            });
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
+fn tracked_host_op_does_not_escape(
+    func: &Func,
+    interns: &Interns,
+    op: &Op,
+    tracked_vals: &IndexVec<ValueId, bool>,
+) -> bool {
+    let types = &interns.types;
+    match &op.kind {
+        OpKind::Copy(_)
+        | OpKind::Move(_)
+        | OpKind::Cast { .. }
+        | OpKind::CellLoad(_)
+        | OpKind::CellStore { .. }
+        | OpKind::Deref(_)
+        | OpKind::Assert { .. }
+        | OpKind::BorrowView { mutable: false, .. }
+        | OpKind::RawView { mutable: false, .. }
+        | OpKind::Drop {
+            glue: DropGlue::None,
+            ..
+        } => true,
+        OpKind::Aggregate { fields, .. } => op.result.is_some_and(|res| {
+            single_non_zst_field(types, func.values[res].ty).is_some_and(|(fi, _)| {
+                fields
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &fv)| i == fi as usize || !tracked_vals[fv])
+            })
+        }),
+        OpKind::Field {
+            base,
+            variant: None,
+            field,
+        } => single_non_zst_field(types, func.values[*base].ty).map(|(f, _)| f) == Some(*field),
+        OpKind::Call { args, semantic, .. } => {
+            if let Some(intr) = call_host_intrinsic(op, interns) {
+                match intr {
+                    HostIntrinsic::Erase
+                    | HostIntrinsic::Read
+                    | HostIntrinsic::RawToJs
+                    | HostIntrinsic::RawFromJs
+                    | HostIntrinsic::PropGet
+                    | HostIntrinsic::SlotGet
+                    | HostIntrinsic::IsUndefined
+                    | HostIntrinsic::IsNull
+                    | HostIntrinsic::Truthy
+                    | HostIntrinsic::StrictEq
+                    | HostIntrinsic::IsBoolean
+                    | HostIntrinsic::IsNumber
+                    | HostIntrinsic::IsBigInt
+                    | HostIntrinsic::IsString
+                    | HostIntrinsic::IsFunction
+                    | HostIntrinsic::IsObject
+                    | HostIntrinsic::IsError
+                    | HostIntrinsic::IsInteger => true,
+                    HostIntrinsic::PropSet | HostIntrinsic::SlotSet => args
+                        .get(1..)
+                        .is_none_or(|rest| rest.iter().all(|&a| !tracked_vals[a])),
+                    HostIntrinsic::Undefined
+                    | HostIntrinsic::Null
+                    | HostIntrinsic::Add
+                    | HostIntrinsic::BigIntRange
+                    | HostIntrinsic::BadRead
+                    | HostIntrinsic::Uint8ArrayFromBytes
+                    | HostIntrinsic::Uint8ArrayLength
+                    | HostIntrinsic::Uint8ArrayIntoBytes
+                    | HostIntrinsic::ObjLit
+                    | HostIntrinsic::ArrLit
+                    | HostIntrinsic::VecArr
+                    | HostIntrinsic::BoxNew
+                    | HostIntrinsic::BoxVal
+                    | HostIntrinsic::BoxAlive
+                    | HostIntrinsic::BoxRef
+                    | HostIntrinsic::BoxMut
+                    | HostIntrinsic::BoxTake
+                    | HostIntrinsic::BoxDrop
+                    | HostIntrinsic::Init
+                    | HostIntrinsic::Once
+                    | HostIntrinsic::Spawn
+                    | HostIntrinsic::FuturePromise
+                    | HostIntrinsic::Settled
+                    | HostIntrinsic::Task
+                    | HostIntrinsic::ImportChunk
+                    | HostIntrinsic::Throw
+                    | HostIntrinsic::Abort
+                    | HostIntrinsic::Invoke
+                    | HostIntrinsic::Construct
+                    | HostIntrinsic::Try
+                    | HostIntrinsic::Callback0
+                    | HostIntrinsic::Callback1
+                    | HostIntrinsic::Callback2
+                    | HostIntrinsic::Callback3
+                    | HostIntrinsic::Callback4
+                    | HostIntrinsic::CallbackMut
+                    | HostIntrinsic::CallbackOnce
+                    | HostIntrinsic::CallbackDisposable
+                    | HostIntrinsic::CallbackScoped
+                    | HostIntrinsic::CallbackScopedMut
+                    | HostIntrinsic::CallbackScopedOnce
+                    | HostIntrinsic::Map(_) => false,
+                }
+            } else if matches!(semantic.host_payload(), Some(HostPayload::Extern(_))) {
+                decode_extern_desc(op, interns).is_some_and(|desc| {
+                    is_read_only_extern_desc(&desc)
+                        || (is_first_arg_only_mutating_extern_desc(&desc)
+                            && args
+                                .get(1..)
+                                .is_none_or(|rest| rest.iter().all(|&a| !tracked_vals[a])))
+                })
+            } else {
+                false
+            }
+        }
+        OpKind::Const(_)
+        | OpKind::Repeat { .. }
+        | OpKind::Field { .. }
+        | OpKind::SetField { .. }
+        | OpKind::Discriminant(_)
+        | OpKind::SetDiscriminant { .. }
+        | OpKind::CellAlloc(_)
+        | OpKind::BorrowView { mutable: true, .. }
+        | OpKind::RawView { mutable: true, .. }
+        | OpKind::SliceView { .. }
+        | OpKind::StoreThrough { .. }
+        | OpKind::Binary { .. }
+        | OpKind::Unary { .. }
+        | OpKind::Intrinsic { .. }
+        | OpKind::Host { .. }
+        | OpKind::Drop {
+            glue: DropGlue::Direct(_) | DropGlue::Dynamic,
+            ..
+        }
+        | OpKind::SpillRead(_)
+        | OpKind::SpillWrite { .. }
+        | OpKind::NativeMap(_)
+        | OpKind::VtableEq { .. } => false,
+    }
+}
+
+/// Returns `true` iff `func` has at least one reachable normal `RTerm::Return`, every reachable
+/// `Return` returns a `Some(v)` that is a freshly created local host object (from `ObjLit`,
+/// `ArrLit`, JSX creation, a fresh local host constructor, or a direct call in `known_fresh`), and
+/// no alias of the returned host object escapes to any external call, static, `StoreThrough`,
+/// `SetField`, multi-field aggregate, or host op before returning.
+pub(super) fn check_returns_fresh_host_obj(
+    func: &Func,
+    interns: &Interns,
+    known_fresh: &BTreeSet<JsName>,
+) -> bool {
+    let reach_ret = can_reach_return(func);
+    if !reach_ret[0] {
+        return false;
+    }
+    let esc = collect_host_escape_info(func, &interns.types);
+    let host = HostProvenance::compute_with_escape(func, interns, &esc, false, Some(known_fresh));
+    let du = build_defs_and_uses(func);
+
+    let mut ret_vals: Vec<ValueId> = Vec::new();
+    for (bi, block) in func.blocks.iter_enumerated() {
+        if !reach_ret[bi.0 as usize] {
+            continue;
+        }
+        match block.term {
+            RTerm::Return(Some(v)) => {
+                if !host.is_local_host_obj[v] {
+                    return false;
+                }
+                ret_vals.push(v);
+            }
+            RTerm::Return(None) => return false,
+            RTerm::Goto(_)
+            | RTerm::Switch { .. }
+            | RTerm::Unreachable
+            | RTerm::Throw(_)
+            | RTerm::Invoke { .. } => {}
+        }
+    }
+    if ret_vals.is_empty() {
+        return false;
+    }
+
+    let Some((mut tracked_vals, mut tracked_cells)) =
+        slice_fresh_return_sources(func, interns, &esc, &du, known_fresh, &ret_vals)
+    else {
+        return false;
+    };
+    forward_close_tracked_host_aliases(func, interns, &mut tracked_vals, &mut tracked_cells);
+
+    for (ci, &tracked) in tracked_cells.iter_enumerated() {
+        if tracked && esc.cell_mut_escapes[ci] {
+            return false;
+        }
+    }
+    for (vi, &tracked) in tracked_vals.iter_enumerated() {
+        if tracked && esc.val_mut_escapes[vi] {
+            return false;
+        }
+    }
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            let mut touches_tracked = false;
+            op.kind.for_each_use(|v| {
+                if tracked_vals[v] {
+                    touches_tracked = true;
+                }
+            });
+            if matches!(
+                &op.kind,
+                OpKind::CellLoad(c)
+                    | OpKind::CellStore { cell: c, .. }
+                    | OpKind::BorrowView {
+                        root: Root::Cell(c),
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Cell(c),
+                        ..
+                    }
+                    | OpKind::Drop {
+                        root: Root::Cell(c),
+                        ..
+                    } if tracked_cells[*c]
+            ) {
+                touches_tracked = true;
+            }
+            if touches_tracked && !tracked_host_op_does_not_escape(func, interns, op, &tracked_vals)
+            {
+                return false;
+            }
+        }
+        match &block.term {
+            RTerm::Return(_)
+            | RTerm::Goto(_)
+            | RTerm::Switch { .. }
+            | RTerm::Unreachable
+            | RTerm::Invoke { .. } => {}
+            RTerm::Throw(v) => {
+                if v.is_some_and(|tv| tracked_vals[tv]) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 struct LocalProvenance {
@@ -84,6 +1203,7 @@ struct LocalProvenance {
     cell_local_ptr: IndexVec<CellId, bool>,
     cell_mut_param: IndexVec<CellId, bool>,
     cell_static: IndexVec<CellId, bool>,
+    host: HostProvenance,
 }
 
 impl LocalProvenance {
@@ -92,10 +1212,12 @@ impl LocalProvenance {
         interns: &Interns,
         intrinsics: Option<&IntrinsicTable>,
         mode: ProvenanceMode,
+        known_fresh_host: Option<&BTreeSet<JsName>>,
     ) -> Self {
         let types = &interns.types;
         let n_vals = func.values.len();
         let n_cells = func.cells.len();
+        let host = HostProvenance::compute(func, interns, false, known_fresh_host);
         let mut prov = Self {
             is_local_ptr: IndexVec::from_elem(false, n_vals),
             is_local_obj: IndexVec::from_elem(false, n_vals),
@@ -105,6 +1227,7 @@ impl LocalProvenance {
             cell_local_ptr: IndexVec::from_elem(false, n_cells),
             cell_mut_param: IndexVec::from_elem(false, n_cells),
             cell_static: IndexVec::from_elem(false, n_cells),
+            host,
         };
         for &p in func.params() {
             let p_ty = func.values[p].ty;
@@ -646,8 +1769,10 @@ struct RenderAuditCtx<'a> {
     items: &'a ItemIndex,
     funcs: &'a BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     prov: &'a LocalProvenance,
+    host_facts: HostPurityFacts<'a>,
     direct_callees: Vec<JsName>,
     nontrivial: bool,
+    mutated_host_params: ParamHostMask,
 }
 
 /// Whether `std_op` is a strictly O(1), allocation-free property read returning a primitive
@@ -668,6 +1793,20 @@ fn is_trivial_std_accessor(op: StandardOperation) -> bool {
 }
 
 impl RenderAuditCtx<'_> {
+    fn record_local_or_param_host_mut(&mut self, arg: ValueId) -> bool {
+        if self.prov.host.is_local_host_obj[arg] {
+            return true;
+        }
+        let pval = self.prov.host.param_val[arg];
+        let pderef = self.prov.host.param_deref1[arg];
+        if pval != 0 || pderef != 0 {
+            self.mutated_host_params.val |= pval;
+            self.mutated_host_params.deref1 |= pderef;
+            return true;
+        }
+        false
+    }
+
     fn audit_host_intrinsic(&mut self, intrinsic: HostIntrinsic, args: &[ValueId]) -> bool {
         let types = &self.interns.types;
         match intrinsic {
@@ -698,12 +1837,20 @@ impl RenderAuditCtx<'_> {
                 | MapIntrinsic::TryGetMut,
             ) => return false,
             HostIntrinsic::PropSet | HostIntrinsic::SlotSet => {
-                if !args.first().is_some_and(|&a| self.prov.is_local_obj[a]) {
+                if !args
+                    .first()
+                    .is_some_and(|&a| self.record_local_or_param_host_mut(a))
+                {
                     return false;
                 }
             }
-            HostIntrinsic::BoxNew
-            | HostIntrinsic::Callback0
+            HostIntrinsic::BoxNew => {
+                if args.len() != 1 {
+                    return false;
+                }
+                self.nontrivial = true;
+            }
+            HostIntrinsic::Callback0
             | HostIntrinsic::Callback1
             | HostIntrinsic::Callback2
             | HostIntrinsic::Callback3
@@ -799,8 +1946,31 @@ impl RenderAuditCtx<'_> {
             {
                 return false;
             }
-            self.nontrivial = true;
-            return true;
+            if is_jsx_element_creation_call(op, self.interns)
+                || is_read_only_extern_desc(&desc)
+                || is_fresh_local_host_ctor_desc(&desc, args.len())
+            {
+                self.nontrivial = true;
+                return true;
+            }
+            if is_first_arg_only_mutating_extern_desc(&desc) {
+                if args
+                    .first()
+                    .is_some_and(|&a| self.record_local_or_param_host_mut(a))
+                {
+                    self.nontrivial = true;
+                    return true;
+                }
+                return false;
+            }
+            if args.iter().all(|&a| {
+                !type_may_contain_host_handle(types, self.func.values[a].ty, 6)
+                    || self.prov.host.is_local_host_obj[a]
+            }) {
+                self.nontrivial = true;
+                return true;
+            }
+            return false;
         }
         if matches!(semantic.host_payload(), Some(HostPayload::Block(_))) {
             return false;
@@ -846,6 +2016,36 @@ impl RenderAuditCtx<'_> {
                 let Some(cname) = self.interns.str(*link_name) else {
                     return false;
                 };
+                if let Some(&mask) = self
+                    .host_facts
+                    .host_param_mutators
+                    .and_then(|m| m.get(cname))
+                {
+                    for bit in 0..32usize {
+                        if (mask.val & (1u32 << bit)) != 0 {
+                            let Some(&arg) = args.get(bit) else {
+                                return false;
+                            };
+                            if !self.record_local_or_param_host_mut(arg) {
+                                return false;
+                            }
+                        }
+                        if (mask.deref1 & (1u32 << bit)) != 0 {
+                            let Some(&arg) = args.get(bit) else {
+                                return false;
+                            };
+                            if self.prov.host.is_local_host_ref[arg] {
+                                // Mutates a frame-local host object through a local borrow.
+                            } else if self.prov.host.param_val[arg] != 0 {
+                                self.mutated_host_params.deref1 |= self.prov.host.param_val[arg];
+                            } else {
+                                return false;
+                            }
+                        }
+                    }
+                    self.nontrivial = true;
+                    return true;
+                }
                 self.direct_callees.push(JsName::new(cname.to_owned()));
                 true
             }
@@ -863,6 +2063,7 @@ fn check_local_render_pure_with(
     intrinsics: Option<&IntrinsicTable>,
     items: &ItemIndex,
     funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    host_facts: HostPurityFacts<'_>,
 ) -> Option<LocalPurityInfo> {
     let classify_intrinsic = |name| match intrinsics {
         Some(table) => table.try_get(name),
@@ -877,15 +2078,23 @@ fn check_local_render_pure_with(
         .params()
         .iter()
         .any(|&p| contains_mut_ref_or_mut_ptr(&interns.types, func.values[p].ty, 3));
-    let prov = LocalProvenance::compute(func, interns, intrinsics, ProvenanceMode::Render);
+    let prov = LocalProvenance::compute(
+        func,
+        interns,
+        intrinsics,
+        ProvenanceMode::Render,
+        host_facts.returns_fresh_host_obj,
+    );
     let mut audit = RenderAuditCtx {
         func,
         interns,
         items,
         funcs,
         prov: &prov,
+        host_facts,
         direct_callees: Vec::new(),
         nontrivial: false,
+        mutated_host_params: ParamHostMask::default(),
     };
     let mut real_ops = 0usize;
 
@@ -986,7 +2195,265 @@ fn check_local_render_pure_with(
         callees: audit.direct_callees,
         nontrivial: audit.nontrivial,
         takes_mut_input,
+        mutated_host_params: audit.mutated_host_params,
     })
+}
+
+/// Checks locally whether `func` can never mutate any JS host-handle argument passed to it in
+/// place (returning direct callees that must also be `host_args_readonly`). Unlike
+/// [`check_local_render_pure`], React hooks (`useState`, `useRef`, `c(N)`, etc.) and components
+/// are permitted here so calling a pure child component or custom hook does not falsely taint its
+/// host-handle arguments as mutated.
+pub(super) fn check_local_host_args_readonly(
+    func: &Func,
+    interns: &Interns,
+    items: &ItemIndex,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    host_facts: HostPurityFacts<'_>,
+) -> Option<Vec<JsName>> {
+    let host = HostProvenance::compute(func, interns, true, host_facts.returns_fresh_host_obj);
+    let mut reach = vec![false; func.blocks.len()];
+    if !reach.is_empty() {
+        reach[0] = true;
+        let mut stack = vec![RBlockId(0)];
+        while let Some(bi) = stack.pop() {
+            func.blocks[bi].term.for_each_target(|t| {
+                let idx = t.block.0 as usize;
+                if !reach[idx] {
+                    reach[idx] = true;
+                    stack.push(t.block);
+                }
+            });
+        }
+    }
+
+    let mut callees: Vec<JsName> = Vec::new();
+    for (bi, block) in func.blocks.iter_enumerated() {
+        if !reach[bi.0 as usize] {
+            continue;
+        }
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::Host { .. } => return None,
+                OpKind::Drop { glue, .. } => match glue {
+                    DropGlue::None => {}
+                    DropGlue::Dynamic => return None,
+                    DropGlue::Direct(target) => {
+                        if !is_noop_drop_glue(glue, funcs, interns) {
+                            let cname = interns.str(target.link_name)?;
+                            if funcs.contains_key(cname) {
+                                callees.push(JsName::new(cname.to_owned()));
+                            }
+                        }
+                    }
+                },
+                OpKind::Call {
+                    callee,
+                    args,
+                    semantic,
+                    ..
+                } => {
+                    if let Some(intr) = call_host_intrinsic(op, interns) {
+                        match intr {
+                            HostIntrinsic::PropSet | HostIntrinsic::SlotSet => {
+                                if !args.first().is_some_and(|&a| host.is_local_host_obj[a]) {
+                                    return None;
+                                }
+                            }
+                            HostIntrinsic::BoxNew => {
+                                if args.len() != 1 {
+                                    return None;
+                                }
+                            }
+                            HostIntrinsic::BoxRef => {
+                                let &clos_arg = args.get(1)?;
+                                let cfn = resolve_closure_fn_name(
+                                    func.values[clos_arg].ty,
+                                    interns,
+                                    items,
+                                )?;
+                                callees.push(cfn);
+                            }
+                            HostIntrinsic::Undefined
+                            | HostIntrinsic::Null
+                            | HostIntrinsic::IsUndefined
+                            | HostIntrinsic::IsNull
+                            | HostIntrinsic::Truthy
+                            | HostIntrinsic::StrictEq
+                            | HostIntrinsic::Add
+                            | HostIntrinsic::IsBoolean
+                            | HostIntrinsic::IsNumber
+                            | HostIntrinsic::IsBigInt
+                            | HostIntrinsic::IsString
+                            | HostIntrinsic::IsFunction
+                            | HostIntrinsic::IsObject
+                            | HostIntrinsic::IsError
+                            | HostIntrinsic::IsInteger
+                            | HostIntrinsic::BigIntRange
+                            | HostIntrinsic::Erase
+                            | HostIntrinsic::Read
+                            | HostIntrinsic::BadRead
+                            | HostIntrinsic::Uint8ArrayFromBytes
+                            | HostIntrinsic::Uint8ArrayLength
+                            | HostIntrinsic::ObjLit
+                            | HostIntrinsic::ArrLit
+                            | HostIntrinsic::SlotGet
+                            | HostIntrinsic::PropGet
+                            | HostIntrinsic::VecArr
+                            | HostIntrinsic::BoxVal
+                            | HostIntrinsic::BoxAlive
+                            | HostIntrinsic::RawToJs
+                            | HostIntrinsic::RawFromJs
+                            | HostIntrinsic::Init
+                            | HostIntrinsic::Once
+                            | HostIntrinsic::Callback0
+                            | HostIntrinsic::Callback1
+                            | HostIntrinsic::Callback2
+                            | HostIntrinsic::Callback3
+                            | HostIntrinsic::Callback4
+                            | HostIntrinsic::CallbackMut
+                            | HostIntrinsic::CallbackOnce
+                            | HostIntrinsic::CallbackDisposable
+                            | HostIntrinsic::Map(
+                                MapIntrinsic::New
+                                | MapIntrinsic::Len
+                                | MapIntrinsic::Has
+                                | MapIntrinsic::TryGet
+                                | MapIntrinsic::Keys
+                                | MapIntrinsic::Values,
+                            ) => {}
+                            HostIntrinsic::Spawn
+                            | HostIntrinsic::FuturePromise
+                            | HostIntrinsic::Settled
+                            | HostIntrinsic::Task
+                            | HostIntrinsic::ImportChunk
+                            | HostIntrinsic::BoxMut
+                            | HostIntrinsic::BoxTake
+                            | HostIntrinsic::BoxDrop
+                            | HostIntrinsic::Throw
+                            | HostIntrinsic::Abort
+                            | HostIntrinsic::Invoke
+                            | HostIntrinsic::Construct
+                            | HostIntrinsic::Try
+                            | HostIntrinsic::CallbackScoped
+                            | HostIntrinsic::CallbackScopedMut
+                            | HostIntrinsic::CallbackScopedOnce
+                            | HostIntrinsic::Uint8ArrayIntoBytes
+                            | HostIntrinsic::Map(
+                                MapIntrinsic::Clear
+                                | MapIntrinsic::Set
+                                | MapIntrinsic::Del
+                                | MapIntrinsic::TryGetMut,
+                            ) => return None,
+                        }
+                        continue;
+                    }
+                    if let Some(payload) = semantic.host_payload() {
+                        match payload {
+                            HostPayload::Extern(_) => {
+                                if is_jsx_element_creation_call(op, interns)
+                                    || is_memo_cache_alloc(op, interns).is_some()
+                                    || is_direct_react_hook_call(op, interns)
+                                {
+                                    continue;
+                                }
+                                let desc = decode_extern_desc(op, interns)?;
+                                if is_read_only_extern_desc(&desc)
+                                    || is_fresh_local_host_ctor_desc(&desc, args.len())
+                                {
+                                    continue;
+                                }
+                                if is_first_arg_only_mutating_extern_desc(&desc) {
+                                    if args.first().is_some_and(|&a| host.is_local_host_obj[a]) {
+                                        continue;
+                                    }
+                                    return None;
+                                }
+                                if !matches!(desc.op, JsOp::Set { .. } | JsOp::IndexSet { .. })
+                                    && args.iter().all(|&a| {
+                                        !type_may_contain_host_handle(
+                                            &interns.types,
+                                            func.values[a].ty,
+                                            6,
+                                        ) || host.is_local_host_obj[a]
+                                    })
+                                {
+                                    continue;
+                                }
+                                return None;
+                            }
+                            HostPayload::Block(_)
+                            | HostPayload::Marker { .. }
+                            | HostPayload::Map { .. } => return None,
+                        }
+                    }
+                    match semantic {
+                        CallSemantic::GlobalAllocator
+                        | CallSemantic::RawParts
+                        | CallSemantic::Standard(_) => {}
+                        CallSemantic::Ordinary => match callee {
+                            RCallee::Nop => {}
+                            RCallee::Direct { link_name, .. } => {
+                                let cname = interns.str(*link_name)?;
+                                if let Some(&mask) =
+                                    host_facts.host_param_mutators.and_then(|m| m.get(cname))
+                                {
+                                    let all_local = (0..32usize).all(|bit| {
+                                        let val_ok = (mask.val & (1u32 << bit)) == 0
+                                            || args
+                                                .get(bit)
+                                                .is_some_and(|&a| host.is_local_host_obj[a]);
+                                        let deref_ok = (mask.deref1 & (1u32 << bit)) == 0
+                                            || args
+                                                .get(bit)
+                                                .is_some_and(|&a| host.is_local_host_ref[a]);
+                                        val_ok && deref_ok
+                                    });
+                                    if !all_local {
+                                        return None;
+                                    }
+                                    continue;
+                                }
+                                callees.push(JsName::new(cname.to_owned()));
+                            }
+                            RCallee::Indirect { .. }
+                            | RCallee::Virtual { .. }
+                            | RCallee::Foreign { .. }
+                            | RCallee::Runtime { .. } => return None,
+                        },
+                        CallSemantic::Host(_) => return None,
+                    }
+                }
+                OpKind::Const(_)
+                | OpKind::Copy(_)
+                | OpKind::Move(_)
+                | OpKind::Aggregate { .. }
+                | OpKind::Repeat { .. }
+                | OpKind::Field { .. }
+                | OpKind::SetField { .. }
+                | OpKind::Discriminant(_)
+                | OpKind::SetDiscriminant { .. }
+                | OpKind::CellAlloc(_)
+                | OpKind::CellLoad(_)
+                | OpKind::CellStore { .. }
+                | OpKind::BorrowView { .. }
+                | OpKind::RawView { .. }
+                | OpKind::SliceView { .. }
+                | OpKind::Deref(_)
+                | OpKind::StoreThrough { .. }
+                | OpKind::Binary { .. }
+                | OpKind::Unary { .. }
+                | OpKind::Cast { .. }
+                | OpKind::Intrinsic { .. }
+                | OpKind::Assert { .. }
+                | OpKind::SpillRead(_)
+                | OpKind::SpillWrite { .. }
+                | OpKind::NativeMap(_)
+                | OpKind::VtableEq { .. } => {}
+            }
+        }
+    }
+    Some(callees)
 }
 
 /// Returns `true` if every `FormatArgumentNew*` op in `func` formats only built-in primitive /
@@ -1078,7 +2545,7 @@ fn check_local_clone_pure_with(
         return None;
     }
 
-    let prov = LocalProvenance::compute(func, interns, intrinsics, ProvenanceMode::Clone);
+    let prov = LocalProvenance::compute(func, interns, intrinsics, ProvenanceMode::Clone, None);
     let mut direct_callees: Vec<JsName> = Vec::new();
     for (bi, block) in func.blocks.iter_enumerated() {
         if !reach_ret[bi.0 as usize] {
@@ -2145,8 +3612,15 @@ pub(super) fn compute_purity_sets(
             let intr_table = intrinsic_tables
                 .entry(InternsKey::of(interns))
                 .or_insert_with(|| IntrinsicTable::from_interns(interns));
-            if let Some(info) =
-                check_local_render_pure_with(func, interns, Some(intr_table), items, funcs)
+            if let Some(info) = check_local_render_pure_with(
+                func,
+                interns,
+                Some(intr_table),
+                items,
+                funcs,
+                HostPurityFacts::default(),
+            )
+            .filter(|info| info.mutated_host_params.is_empty())
             {
                 local_render.insert(name.clone(), info);
             }

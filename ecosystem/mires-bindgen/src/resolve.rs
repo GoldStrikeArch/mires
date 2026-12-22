@@ -195,6 +195,10 @@ fn looks_like_file_path(s: &str) -> bool {
         || s.ends_with(".d.ts")
         || s.ends_with(".d.mts")
         || s.ends_with(".d.cts")
+        || s.ends_with(".tsx")
+        || s.ends_with(".ts")
+        || s.ends_with(".mts")
+        || s.ends_with(".cts")
         || (s.len() >= 2 && s.as_bytes()[1] == b':')
 }
 
@@ -371,6 +375,41 @@ fn resolve_exports_condition(
             None
         }
         JsonValue::Object(conds) => {
+            // 1. Versioned TypeScript `exports` conditions (`"types@>=5.5"`, `"types@*"`, ...).
+            //    Modern open-ended lower bounds (`>=X.Y` / `>X.Y`, highest first) and wildcards
+            //    (`*`) take precedence over bare `"types"` (which packages like `jotai@3` use for
+            //    legacy error stubs). Upper-bound-only legacy keys (`<X.Y` / `<=X.Y`) never beat
+            //    modern `>=` keys or bare `"types"`.
+            let mut modern_types: Vec<(TsVersion, bool, usize, &JsonValue)> = Vec::new();
+            let mut wildcard_types: Vec<&JsonValue> = Vec::new();
+            let mut exact_types: Vec<(TsVersion, usize, &JsonValue)> = Vec::new();
+            let mut legacy_types: Vec<(TsVersion, usize, &JsonValue)> = Vec::new();
+            for (idx, (key, inner)) in conds.iter().enumerate() {
+                let Some(kind) = parse_versioned_types_condition(key) else {
+                    continue;
+                };
+                match kind {
+                    VersionedTypesCond::ModernLowerBound { ver, strict_gt } => {
+                        modern_types.push((ver, strict_gt, idx, inner));
+                    }
+                    VersionedTypesCond::Wildcard => wildcard_types.push(inner),
+                    VersionedTypesCond::ExactOrCaret(ver) => exact_types.push((ver, idx, inner)),
+                    VersionedTypesCond::LegacyBounded(ver) => legacy_types.push((ver, idx, inner)),
+                }
+            }
+            modern_types.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)).then_with(|| a.2.cmp(&b.2)));
+            for (_, _, _, inner) in modern_types {
+                if let Some(found) = resolve_exports_condition(pkg_dir, inner, wildcard_sub) {
+                    return Some(found);
+                }
+            }
+            for inner in wildcard_types {
+                if let Some(found) = resolve_exports_condition(pkg_dir, inner, wildcard_sub) {
+                    return Some(found);
+                }
+            }
+
+            // 2. Standard unversioned `exports` conditions.
             const PRIORITY: &[&str] = &["types", "import", "default", "node", "browser", "require"];
             for key in PRIORITY {
                 if let Some(inner) = json_obj_get(conds, key) {
@@ -379,10 +418,159 @@ fn resolve_exports_condition(
                     }
                 }
             }
+
+            // 3. Last-resort fallback to exact/caret or upper-bounded `types@...` entries if no
+            //    modern versioned or standard condition resolved to an existing `.d.ts` file.
+            exact_types.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            for (_, _, inner) in exact_types {
+                if let Some(found) = resolve_exports_condition(pkg_dir, inner, wildcard_sub) {
+                    return Some(found);
+                }
+            }
+            legacy_types.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            for (_, _, inner) in legacy_types {
+                if let Some(found) = resolve_exports_condition(pkg_dir, inner, wildcard_sub) {
+                    return Some(found);
+                }
+            }
             None
         }
         _ => None,
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct TsVersion(u32, u32, u32);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum VersionedTypesCond {
+    /// Open-ended modern floor such as `types@>=5.5` or `types@>5.0` (no upper bound).
+    ModernLowerBound { ver: TsVersion, strict_gt: bool },
+    /// Unconstrained wildcard (`types@*`).
+    Wildcard,
+    /// Exact, caret, or tilde selector (`types@5.5`, `types@^5.0`, `types@~5.5`).
+    ExactOrCaret(TsVersion),
+    /// Range containing an upper bound (`types@<5.0`, `types@<=4.9`, `types@>=4.5 <5.0`).
+    LegacyBounded(TsVersion),
+}
+
+fn parse_versioned_types_condition(key: &str) -> Option<VersionedTypesCond> {
+    let raw = key.strip_prefix("types@")?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if raw == "*" {
+        return Some(VersionedTypesCond::Wildcard);
+    }
+
+    // Tokenize comparator expressions while supporting optional whitespace after operators
+    // (e.g. `>=5.5`, `>= 5.5`, `>=4.5 <5.0`, `<=4.7`, `*`).
+    let mut best_lower: Option<(TsVersion, bool)> = None;
+    let mut best_upper: Option<TsVersion> = None;
+    let mut best_exact: Option<TsVersion> = None;
+    let mut saw_wildcard = false;
+
+    let mut rest = raw;
+    while !rest.is_empty() {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            break;
+        }
+        if let Some(after) = rest.strip_prefix('*') {
+            if after.is_empty() || after.starts_with(char::is_whitespace) {
+                saw_wildcard = true;
+                rest = after;
+                continue;
+            }
+            return None;
+        }
+        let (op, after_op) = if let Some(s) = rest.strip_prefix(">=") {
+            (">=", s)
+        } else if let Some(s) = rest.strip_prefix("<=") {
+            ("<=", s)
+        } else if let Some(s) = rest.strip_prefix('>') {
+            (">", s)
+        } else if let Some(s) = rest.strip_prefix('<') {
+            ("<", s)
+        } else if let Some(s) = rest.strip_prefix('^') {
+            ("^", s)
+        } else if let Some(s) = rest.strip_prefix('~') {
+            ("~", s)
+        } else if let Some(s) = rest.strip_prefix('=') {
+            ("=", s)
+        } else {
+            ("", rest)
+        };
+        let after_op = after_op.trim_start();
+        let token_len = after_op.find(char::is_whitespace).unwrap_or(after_op.len());
+        let ver_str = &after_op[..token_len];
+        let ver = parse_ts_version(ver_str)?;
+        rest = &after_op[token_len..];
+
+        match op {
+            ">=" => {
+                let candidate = (ver, false);
+                if best_lower.is_none_or(|prev| candidate > prev) {
+                    best_lower = Some(candidate);
+                }
+            }
+            ">" => {
+                let candidate = (ver, true);
+                if best_lower.is_none_or(|prev| candidate > prev) {
+                    best_lower = Some(candidate);
+                }
+            }
+            "<=" | "<" => {
+                if best_upper.is_none_or(|prev| ver > prev) {
+                    best_upper = Some(ver);
+                }
+            }
+            "^" | "~" | "=" | "" => {
+                if best_exact.is_none_or(|prev| ver > prev) {
+                    best_exact = Some(ver);
+                }
+            }
+            _ => return None,
+        }
+    }
+
+    if let Some(upper) = best_upper {
+        let rank_ver = best_lower.map_or(upper, |(lo, _)| lo.max(upper));
+        return Some(VersionedTypesCond::LegacyBounded(rank_ver));
+    }
+    if let Some((ver, strict_gt)) = best_lower {
+        return Some(VersionedTypesCond::ModernLowerBound { ver, strict_gt });
+    }
+    if let Some(ver) = best_exact {
+        return Some(VersionedTypesCond::ExactOrCaret(ver));
+    }
+    if saw_wildcard {
+        return Some(VersionedTypesCond::Wildcard);
+    }
+    None
+}
+
+fn parse_ts_version(raw: &str) -> Option<TsVersion> {
+    let core = raw.split(['-', '+']).next()?.trim();
+    if core.is_empty() {
+        return None;
+    }
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = match parts.next() {
+        Some(s) if s == "x" || s == "X" || s == "*" => 0,
+        Some(s) => s.parse::<u32>().ok()?,
+        None => 0,
+    };
+    let patch = match parts.next() {
+        Some(s) if s == "x" || s == "X" || s == "*" => 0,
+        Some(s) => s.parse::<u32>().ok()?,
+        None => 0,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(TsVersion(major, minor, patch))
 }
 
 fn resolve_dts_or_dir(base_dir: &Path, rel: &str) -> Option<PathBuf> {

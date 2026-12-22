@@ -428,10 +428,11 @@ impl<T> IntoOptionalCallback<Callback<T>, OptCbOption> for Option<Callback<T>> {
     }
 }
 
-/// Converts a closure, [`Callback`], or typed [`JsFn`] into a React event handler prop value.
+/// Converts a closure, [`Callback`], optional [`Callback`], or typed [`JsFn`] into a React event
+/// handler prop value.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not a valid React event handler for `{E}`",
-    label = "expected a closure `move |ev: {E}| ...`, `Callback<{E}>`, or `JsFn<({E},), ()>`",
+    label = "expected a closure `move |ev: {E}| ...`, `Callback<{E}>`, `Option<Callback<{E}>>`, or `JsFn<({E},), ()>`",
     note = "captured `State<T>`, `Ref<T>`, `Memo<T>`, and `Callback<T>` handles are `Copy`; clone owned values before moving them into the closure"
 )]
 pub trait IntoEventHandler<E> {
@@ -473,9 +474,39 @@ impl<E: HostValue + Copy + 'static> IntoEventHandler<E> for &Callback<E> {
     }
 }
 
+impl<E: HostValue + Copy + 'static> IntoEventHandler<E> for Option<Callback<E>> {
+    #[inline(always)]
+    fn into_event_handler(self) -> JsValue {
+        match self {
+            Some(cb) => cb.into_event_handler(),
+            None => JsValue::undefined(),
+        }
+    }
+}
+
+impl<E: HostValue + Copy + 'static> IntoEventHandler<E> for Option<&Callback<E>> {
+    #[inline(always)]
+    fn into_event_handler(self) -> JsValue {
+        match self {
+            Some(cb) => cb.into_event_handler(),
+            None => JsValue::undefined(),
+        }
+    }
+}
+
 impl<E: HostValue + Copy + 'static> IntoEventHandler<E> for JsFn<(E,), ()> {
     fn into_event_handler(self) -> JsValue {
         self.into()
+    }
+}
+
+impl<E: HostValue + Copy + 'static> IntoEventHandler<E> for Option<JsFn<(E,), ()>> {
+    #[inline(always)]
+    fn into_event_handler(self) -> JsValue {
+        match self {
+            Some(f) => f.into_event_handler(),
+            None => JsValue::undefined(),
+        }
     }
 }
 

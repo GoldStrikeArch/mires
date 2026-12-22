@@ -58,10 +58,13 @@ pub(crate) fn expand_component(attr: TokenStream, item: TokenStream) -> syn::Res
             .filter(|a| a.path().is_ident("doc"))
             .collect();
 
-        let param_tys: Vec<&Type> = params.iter().map(|p| p.shape.value_type()).collect();
+        let param_tys: Vec<&Type> = params.iter().map(|p| p.value_type()).collect();
+        let has_rest = params.iter().any(|p| p.is_rest());
+        let has_declared_params = params.iter().any(|p| !p.is_rest());
         let (ssr_plan, ssr_companion) = if crate::ssr::is_ssr_eligible(&orig_fn) {
             let ssr_fn_ident = format_ident!("__mires_ssr_{fn_raw_name}");
-            let register_root_ssr = crate::ssr::can_register_root_ssr(&orig_fn, &param_tys);
+            let register_root_ssr =
+                !has_rest && crate::ssr::can_register_root_ssr(&orig_fn, &param_tys);
             let companion = crate::ssr::generate_ssr_companion(&orig_fn, &ssr_fn_ident, &cfg_attrs);
             (
                 Some(SsrPlan {
@@ -134,6 +137,8 @@ pub(crate) fn expand_component(attr: TokenStream, item: TokenStream) -> syn::Res
             ssr: ssr_plan.as_ref(),
             standalone_fiber_anchor: !parsed_attr.no_memo && is_flattened,
             force_react: parsed_attr.explicit_react(),
+            export_props_ident: (parsed_attr.is_exported() && has_declared_params)
+                .then(|| format_ident!("{display_name}Props")),
         };
         let main_support = if params.is_empty() {
             emit_zero_param_support(&emit_ctx)

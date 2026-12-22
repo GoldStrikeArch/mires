@@ -1736,3 +1736,638 @@ test("resolveMiresLinkBinary discovers mires-link via toolchain path, MIRES_HOME
     tmp.cleanup();
   }
 });
+
+test("turbopack-loader.cjs preserves watch dependencies across compile errors, invalidates cache on failure, and recovers even on exact file revert", () => {
+  const tmp = makeTempWorkspace();
+  try {
+    const fx = writeFixtureArtifacts(tmp.dir, { withReactImport: true });
+    const sharedCrateDir = path.join(tmp.dir, "crates", "shared-dep");
+    const sharedDepSrc = path.join(sharedCrateDir, "src");
+    const sharedDepRs = path.join(sharedDepSrc, "lib.rs");
+    fs.mkdirSync(sharedDepSrc, { recursive: true });
+    fs.writeFileSync(sharedDepRs, "pub fn answer() -> i32 { 42 }\n", "utf8");
+
+    const report = {
+      ...fx.report,
+      dep_files: [...fx.report.dep_files, sharedDepRs, sharedDepSrc],
+    };
+
+    const countFile = path.join(tmp.dir, "build-count.txt");
+    const markerFile = path.join(tmp.dir, "output-marker.txt");
+    fs.writeFileSync(countFile, "0", "utf8");
+    fs.writeFileSync(markerFile, "v0", "utf8");
+
+    const mockBin = path.join(tmp.dir, "fake-cargo-mires-recover.mjs");
+    fs.writeFileSync(
+      mockBin,
+      [
+        'import fs from "node:fs";',
+        `const countFile = ${JSON.stringify(countFile)};`,
+        `const markerFile = ${JSON.stringify(markerFile)};`,
+        `const rsFile = ${JSON.stringify(fx.rsFile)};`,
+        `const programPath = ${JSON.stringify(fx.programPath)};`,
+        `const report = ${JSON.stringify(report)};`,
+        'const prev = Number(fs.readFileSync(countFile, "utf8") || "0");',
+        'fs.writeFileSync(countFile, String(prev + 1), "utf8");',
+        'const src = fs.readFileSync(rsFile, "utf8");',
+        'if (src.includes("BROKEN_SYNTAX")) {',
+        '  console.error("error: simulated rust syntax error in src/lib.rs:1:1");',
+        "  process.exit(101);",
+        "}",
+        'const marker = fs.readFileSync(markerFile, "utf8").trim();',
+        'fs.writeFileSync(programPath, `import * as React from "react";\\nexport const version = ${JSON.stringify(marker)};\\nexport function useVal() { return React ? version : ""; }\\n`, "utf8");',
+        "console.log(JSON.stringify(report));",
+        "",
+      ].join("\n"),
+      "utf8"
+    );
+
+    const turboCfg = getMiresTurbopackConfig({
+      crateDir: tmp.dir,
+      projectRoot: tmp.dir,
+      cargoMiresBin: [process.execPath, mockBin],
+    });
+    assert.equal(Number(fs.readFileSync(countFile, "utf8")), 1);
+
+    const ruleLoader = turboCfg.rules["*.mires-entry.mjs"].loaders[0];
+    const turboLoaderPath = path.isAbsolute(ruleLoader.loader)
+      ? ruleLoader.loader
+      : path.resolve(tmp.dir, ruleLoader.loader);
+    const turboLoader = require(turboLoaderPath);
+
+    const invokeLoader = (sentinelRelPath, extraOpts = {}) => {
+      const sentinelAbs = path.resolve(tmp.dir, sentinelRelPath);
+      const sentinelSource = fs.readFileSync(sentinelAbs, "utf8");
+      const deps = [];
+      const ctxDeps = [];
+      let callbackRes = null;
+      let thrown = null;
+      try {
+        turboLoader.call(
+          {
+            resourcePath: sentinelAbs,
+            getOptions: () => ({ ...ruleLoader.options, ...extraOpts }),
+            addDependency: (d) => deps.push(d),
+            addContextDependency: (d) => ctxDeps.push(d),
+            callback: (err, code, map) => {
+              if (err) throw err;
+              callbackRes = { code, map };
+            },
+          },
+          sentinelSource
+        );
+      } catch (err) {
+        thrown = err;
+      }
+      return { res: callbackRes, thrown, deps, ctxDeps };
+    };
+
+    // Initial load reuses fresh startup cache (zero extra builds).
+    const initial = invokeLoader(turboCfg.resolveAlias["virtual:mires"]);
+    assert.equal(initial.thrown, null);
+    assert.equal(Number(fs.readFileSync(countFile, "utf8")), 1);
+    assert.match(initial.res.code, /"v0"/);
+
+    // Save exact original source + timestamps to simulate an exact revert (e.g. git checkout / Cmd+Z).
+    const origContent = fs.readFileSync(fx.rsFile, "utf8");
+    const origStat = fs.statSync(fx.rsFile);
+
+    // Introduce a Rust syntax error -> loader MUST throw AND STILL register all watch deps!
+    fs.writeFileSync(fx.rsFile, "fn broken( { BROKEN_SYNTAX }\n", "utf8");
+    const firstFail = invokeLoader(turboCfg.resolveAlias["virtual:mires"]);
+    assert.ok(firstFail.thrown, "expected compile error to be thrown");
+    assert.match(firstFail.thrown.message, /simulated rust syntax error/);
+    assert.equal(Number(fs.readFileSync(countFile, "utf8")), 2);
+    assert.ok(firstFail.deps.includes(fx.rsFile), "failed build must still watch src/lib.rs");
+    assert.ok(firstFail.deps.includes(fx.cargoToml), "failed build must still watch Cargo.toml");
+    assert.ok(firstFail.deps.includes(sharedDepRs), "failed build must retain prior workspace dep_files");
+    assert.ok(firstFail.ctxDeps.includes(fx.srcDir), "failed build must still watch src/ directory");
+    assert.ok(firstFail.ctxDeps.includes(sharedDepSrc), "failed build must retain prior workspace dir dep");
+
+    // Verify cache file was invalidated while preserving lastDepFiles.
+    const cacheAfterFail = JSON.parse(fs.readFileSync(ruleLoader.options.cacheFile, "utf8"));
+    assert.equal(cacheAfterFail.failed, true);
+    assert.equal(cacheAfterFail.report, null);
+    assert.ok(cacheAfterFail.lastDepFiles.includes(sharedDepRs));
+
+    // A second consecutive failure (e.g. sibling chunk or another broken edit) must NOT serve
+    // stale pre-error cache AND must still retain workspace dep_files from before the error.
+    const secondFail = invokeLoader(turboCfg.resolveAlias["virtual:mires/counter"]);
+    assert.ok(secondFail.thrown, "sibling chunk must also fail while build is broken");
+    assert.match(secondFail.thrown.message, /simulated rust syntax error/);
+    assert.equal(Number(fs.readFileSync(countFile, "utf8")), 3);
+    assert.ok(secondFail.deps.includes(sharedDepRs));
+    assert.ok(secondFail.deps.includes(fx.rsFile));
+    assert.ok(secondFail.ctxDeps.includes(fx.srcDir));
+
+    // Revert src/lib.rs back to the EXACT original bytes AND mtime/atime from v0!
+    // Even with identical stat metadata, the invalidated cache must force a real rebuild.
+    fs.writeFileSync(markerFile, "v1-recovered", "utf8");
+    fs.writeFileSync(fx.rsFile, origContent, "utf8");
+    fs.utimesSync(fx.rsFile, origStat.atime, origStat.mtime);
+
+    const recovered = invokeLoader(turboCfg.resolveAlias["virtual:mires"]);
+    assert.equal(recovered.thrown, null, `expected clean recovery, got: ${recovered.thrown?.message}`);
+    assert.equal(Number(fs.readFileSync(countFile, "utf8")), 4);
+    assert.match(recovered.res.code, /"v1-recovered"/);
+    assert.ok(recovered.deps.includes(fx.rsFile));
+    assert.ok(recovered.ctxDeps.includes(fx.srcDir));
+
+    // Sibling chunk reuses the newly recovered build cache without rebuilding again.
+    const recoveredChunk = invokeLoader(turboCfg.resolveAlias["virtual:mires/counter"]);
+    assert.equal(recoveredChunk.thrown, null);
+    assert.equal(Number(fs.readFileSync(countFile, "utf8")), 4);
+  } finally {
+    tmp.cleanup();
+  }
+});
+
+test("turbopack-loader.cjs registers crate fallback dependencies on cold compile failures (exit error, ENOENT, malformed JSON, manifestPath) and recovers", () => {
+  const tmp = makeTempWorkspace();
+  try {
+    const nestedCrateDir = path.join(tmp.dir, "crates", "app");
+    const fx = writeFixtureArtifacts(nestedCrateDir, { withReactImport: false });
+    const buildRs = path.join(nestedCrateDir, "build.rs");
+    fs.writeFileSync(buildRs, "fn main() {}\n", "utf8");
+
+    const modeFile = path.join(tmp.dir, "mock-mode.txt");
+    const mockBin = path.join(tmp.dir, "fake-cargo-cold.mjs");
+    fs.writeFileSync(
+      mockBin,
+      [
+        'import fs from "node:fs";',
+        `const modeFile = ${JSON.stringify(modeFile)};`,
+        `const report = ${JSON.stringify(fx.report)};`,
+        'const mode = fs.readFileSync(modeFile, "utf8").trim();',
+        'if (mode === "exit-error") {',
+        '  console.error("error[E0425]: cannot find value `missing`");',
+        "  process.exit(101);",
+        "}",
+        'if (mode === "malformed-json") {',
+        '  console.log("not valid json output");',
+        "  process.exit(0);",
+        "}",
+        "console.log(JSON.stringify(report));",
+        "",
+      ].join("\n"),
+      "utf8"
+    );
+
+    const turboLoader = require(path.join(__dirname, "turbopack-loader.cjs"));
+    const runCold = (opts) => {
+      const deps = [];
+      const ctxDeps = [];
+      let callbackRes = null;
+      let thrown = null;
+      try {
+        turboLoader.call(
+          {
+            getOptions: () => opts,
+            addDependency: (d) => deps.push(d),
+            addContextDependency: (d) => ctxDeps.push(d),
+            callback: (err, code, map) => {
+              if (err) throw err;
+              callbackRes = { code, map };
+            },
+          },
+          '// mires-turbopack-sentinel:{"chunk":null}\n'
+        );
+      } catch (err) {
+        thrown = err;
+      }
+      return { res: callbackRes, thrown, deps, ctxDeps };
+    };
+
+    const baseOpts = {
+      crateDir: tmp.dir,
+      manifestPath: path.join("crates", "app", "Cargo.toml"),
+      profile: "dev",
+      cargoMiresBin: [process.execPath, mockBin],
+    };
+
+    // 1. Cold build non-zero exit with NO cacheFile at all -> registers manifestPath + src/ + .rs + build.rs!
+    fs.writeFileSync(modeFile, "exit-error", "utf8");
+    const exitFail = runCold(baseOpts);
+    assert.ok(exitFail.thrown);
+    assert.match(exitFail.thrown.message, /cannot find value `missing`/);
+    assert.ok(exitFail.deps.includes(fx.cargoToml), "cold failure must watch manifest Cargo.toml");
+    assert.ok(exitFail.deps.includes(fx.rsFile), "cold failure must watch src/lib.rs");
+    assert.ok(exitFail.deps.includes(buildRs), "cold failure must watch build.rs");
+    assert.ok(exitFail.ctxDeps.includes(fx.srcDir), "cold failure must watch src/ directory");
+
+    // 2. Cold build ENOENT (missing binary) -> still registers fallback deps!
+    const enoentFail = runCold({
+      ...baseOpts,
+      cargoMiresBin: path.join(tmp.dir, "does-not-exist-cargo-mires"),
+    });
+    assert.ok(enoentFail.thrown);
+    assert.match(enoentFail.thrown.message, /not found/i);
+    assert.ok(enoentFail.deps.includes(fx.cargoToml));
+    assert.ok(enoentFail.deps.includes(fx.rsFile));
+    assert.ok(enoentFail.ctxDeps.includes(fx.srcDir));
+
+    // 3. Cold build malformed JSON -> still registers fallback deps!
+    fs.writeFileSync(modeFile, "malformed-json", "utf8");
+    const jsonFail = runCold(baseOpts);
+    assert.ok(jsonFail.thrown);
+    assert.match(jsonFail.thrown.message, /malformed JSON/);
+    assert.ok(jsonFail.deps.includes(fx.cargoToml));
+    assert.ok(jsonFail.deps.includes(fx.rsFile));
+    assert.ok(jsonFail.ctxDeps.includes(fx.srcDir));
+
+    // 4. Fixing the Rust crate recovers cleanly on the very next loader run!
+    fs.writeFileSync(modeFile, "ok", "utf8");
+    const recovered = runCold(baseOpts);
+    assert.equal(recovered.thrown, null);
+    assert.match(recovered.res.code, /export function compute/);
+    assert.ok(recovered.deps.includes(fx.rsFile));
+    assert.ok(recovered.ctxDeps.includes(fx.srcDir));
+  } finally {
+    tmp.cleanup();
+  }
+});
+
+test("getMiresTurbopackConfig defers startup compile errors to turbopack-loader in NODE_ENV=development and throws outside dev", () => {
+  const tmp = makeTempWorkspace();
+  const prevNodeEnv = process.env.NODE_ENV;
+  try {
+    const fx = writeFixtureArtifacts(tmp.dir, { withReactImport: false });
+    const modeFile = path.join(tmp.dir, "startup-mode.txt");
+    fs.writeFileSync(modeFile, "fail", "utf8");
+    const mockBin = path.join(tmp.dir, "fake-cargo-startup.mjs");
+    fs.writeFileSync(
+      mockBin,
+      [
+        'import fs from "node:fs";',
+        `const modeFile = ${JSON.stringify(modeFile)};`,
+        `const report = ${JSON.stringify(fx.report)};`,
+        'if (fs.readFileSync(modeFile, "utf8").trim() === "fail") {',
+        '  console.error("error: startup rust compile failure");',
+        "  process.exit(101);",
+        "}",
+        "console.log(JSON.stringify(report));",
+        "",
+      ].join("\n"),
+      "utf8"
+    );
+
+    // Production / non-dev startup MUST still throw immediately on build failure.
+    process.env.NODE_ENV = "production";
+    assert.throws(
+      () =>
+        getMiresTurbopackConfig({
+          crateDir: tmp.dir,
+          projectRoot: tmp.dir,
+          cargoMiresBin: [process.execPath, mockBin],
+        }),
+      /startup rust compile failure/
+    );
+
+    // Development startup (`next dev`) returns valid aliases + rules so Turbopack can surface the
+    // error in the dev overlay and automatically recover once the user fixes src/lib.rs.
+    process.env.NODE_ENV = "development";
+    const devCfg = getMiresTurbopackConfig({
+      crateDir: tmp.dir,
+      projectRoot: tmp.dir,
+      chunks: { counter: "step" },
+      cargoMiresBin: [process.execPath, mockBin],
+    });
+    assert.ok(devCfg.resolveAlias["virtual:mires"]);
+    assert.ok(devCfg.resolveAlias["virtual:mires/counter"]);
+    assert.ok(devCfg.rules["*.mires-entry.mjs"]);
+
+    const ruleLoader = devCfg.rules["*.mires-entry.mjs"].loaders[0];
+    const turboLoader = require(
+      path.isAbsolute(ruleLoader.loader)
+        ? ruleLoader.loader
+        : path.resolve(tmp.dir, ruleLoader.loader)
+    );
+    const entrySentinel = path.resolve(tmp.dir, devCfg.resolveAlias["virtual:mires"]);
+
+    const failDeps = [];
+    const failCtxDeps = [];
+    assert.throws(
+      () =>
+        turboLoader.call(
+          {
+            resourcePath: entrySentinel,
+            getOptions: () => ruleLoader.options,
+            addDependency: (d) => failDeps.push(d),
+            addContextDependency: (d) => failCtxDeps.push(d),
+          },
+          fs.readFileSync(entrySentinel, "utf8")
+        ),
+      /startup rust compile failure/
+    );
+    assert.ok(failDeps.includes(fx.rsFile));
+    assert.ok(failDeps.includes(fx.cargoToml));
+    assert.ok(failCtxDeps.includes(fx.srcDir));
+
+    // Fix the error -> loader succeeds and rewrites sibling `./helper.js` import cleanly.
+    fs.writeFileSync(modeFile, "ok", "utf8");
+    let recoveredCode = null;
+    turboLoader.call(
+      {
+        resourcePath: entrySentinel,
+        getOptions: () => ruleLoader.options,
+        addDependency() {},
+        addContextDependency() {},
+        callback(err, code) {
+          assert.equal(err, null);
+          recoveredCode = code;
+        },
+      },
+      fs.readFileSync(entrySentinel, "utf8")
+    );
+    assert.match(recoveredCode, /export function compute/);
+    assert.match(recoveredCode, /\.\.\/mires\/helper\.js/);
+  } finally {
+    if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevNodeEnv;
+    tmp.cleanup();
+  }
+});
+
+test("MiresWebpackPlugin recovers from watch-mode initial and rebuild compile failures while keeping non-watch failures fatal", async () => {
+  const tmp = makeTempWorkspace();
+  try {
+    const fx = writeFixtureArtifacts(tmp.dir, { withReactImport: false });
+    const extraWorkspaceDir = path.join(tmp.dir, "crates", "shared");
+    const extraWorkspaceSrc = path.join(extraWorkspaceDir, "src");
+    const extraWorkspaceRs = path.join(extraWorkspaceSrc, "lib.rs");
+    fs.mkdirSync(extraWorkspaceSrc, { recursive: true });
+    fs.writeFileSync(extraWorkspaceRs, "pub fn x() -> i32 { 1 }\n", "utf8");
+
+    const reportWithWorkspace = {
+      ...fx.report,
+      dep_files: [...fx.report.dep_files, extraWorkspaceRs, extraWorkspaceSrc],
+    };
+
+    const createMockWebpackHarness = (plugin, { watchMode }) => {
+      const hooks = {
+        watchRun: [],
+        beforeCompile: [],
+        thisCompilation: [],
+        afterCompile: [],
+        normalModuleFactory: [],
+        shutdown: [],
+      };
+      const compiler = {
+        context: tmp.dir,
+        watchMode,
+        options: { mode: watchMode ? "development" : "production" },
+        hooks: {
+          watchRun: { tapPromise: (_n, fn) => hooks.watchRun.push(fn) },
+          beforeCompile: { tapPromise: (_n, fn) => hooks.beforeCompile.push(fn) },
+          thisCompilation: { tap: (_n, fn) => hooks.thisCompilation.push(fn) },
+          afterCompile: { tap: (_n, fn) => hooks.afterCompile.push(fn) },
+          normalModuleFactory: { tap: (_n, fn) => hooks.normalModuleFactory.push(fn) },
+          shutdown: { tap: (_n, fn) => hooks.shutdown.push(fn) },
+        },
+      };
+      plugin.apply(compiler);
+
+      const beforeResolveHooks = [];
+      const afterResolveHooks = [];
+      for (const fn of hooks.normalModuleFactory) {
+        fn({
+          hooks: {
+            beforeResolve: { tapPromise: (_n, cb) => beforeResolveHooks.push(cb) },
+            afterResolve: { tap: (_n, cb) => afterResolveHooks.push(cb) },
+          },
+        });
+      }
+
+      const runCompilationCycle = async ({
+        triggerWatchRun = false,
+        modifiedFiles,
+        removedFiles,
+        resolveVirtual = true,
+      } = {}) => {
+        if (triggerWatchRun) {
+          for (const fn of hooks.watchRun) {
+            await fn({ modifiedFiles, removedFiles });
+          }
+        }
+        for (const fn of hooks.beforeCompile) {
+          await fn();
+        }
+        const sealHooks = [];
+        const compilation = {
+          errors: [],
+          fileDependencies: new Set(),
+          contextDependencies: new Set(),
+          hooks: {
+            seal: { tap: (_n, cb) => sealHooks.push(cb) },
+          },
+        };
+        for (const fn of hooks.thisCompilation) {
+          fn(compilation);
+        }
+        let resolvedRequest = null;
+        if (resolveVirtual) {
+          const resolveData = { request: "virtual:mires" };
+          try {
+            for (const fn of beforeResolveHooks) {
+              await fn(resolveData);
+            }
+            resolvedRequest = resolveData.request;
+          } catch (err) {
+            // Simulate Webpack recording a wrapped resolve error on compilation.errors.
+            const wrapped = new Error(`Module build failed: ${err.message}`);
+            wrapped.error = err;
+            compilation.errors.push(wrapped);
+          }
+        }
+        for (const fn of sealHooks) {
+          fn();
+        }
+        for (const fn of hooks.afterCompile) {
+          fn(compilation);
+        }
+        return { compilation, resolvedRequest };
+      };
+
+      return {
+        hooks,
+        beforeResolveHooks,
+        afterResolveHooks,
+        runCompilationCycle,
+        shutdown: () => hooks.shutdown.forEach((fn) => fn()),
+      };
+    };
+
+    // --- 1. Watch-mode INITIAL compile failure -> recovery ---
+    let coldShouldFail = true;
+    let coldBuildCount = 0;
+    const coldPlugin = miresWebpackPlugin({
+      crateDir: tmp.dir,
+      execBuild: async () => {
+        coldBuildCount += 1;
+        if (coldShouldFail) {
+          throw new Error("initial rust compile failure in src/lib.rs:1:1");
+        }
+        return reportWithWorkspace;
+      },
+    });
+    const coldHarness = createMockWebpackHarness(coldPlugin, { watchMode: true });
+
+    const coldFailCycle = await coldHarness.runCompilationCycle({
+      triggerWatchRun: true,
+      resolveVirtual: true,
+    });
+    assert.equal(
+      coldBuildCount,
+      1,
+      "beforeCompile and beforeResolve must not redundantly re-invoke cargo-mires after watchRun failed"
+    );
+    assert.equal(coldFailCycle.resolvedRequest, null);
+    assert.equal(
+      coldFailCycle.compilation.errors.length,
+      1,
+      "compilation.errors must report the Rust error once without duplicating"
+    );
+    assert.match(coldFailCycle.compilation.errors[0].message, /initial rust compile failure/);
+    assert.ok(
+      coldFailCycle.compilation.fileDependencies.has(fx.cargoToml),
+      "afterCompile must attach Cargo.toml on initial failure"
+    );
+    assert.ok(
+      coldFailCycle.compilation.fileDependencies.has(fx.rsFile),
+      "afterCompile must attach src/lib.rs on initial failure"
+    );
+    assert.ok(
+      coldFailCycle.compilation.contextDependencies.has(fx.srcDir),
+      "afterCompile must attach src/ on initial failure"
+    );
+
+    // Fix the Rust syntax error -> next watchRun rebuilds and recovers cleanly!
+    coldShouldFail = false;
+    const coldRecovered = await coldHarness.runCompilationCycle({
+      triggerWatchRun: true,
+      modifiedFiles: new Set([fx.rsFile]),
+      removedFiles: new Set(),
+      resolveVirtual: true,
+    });
+    assert.equal(coldBuildCount, 2);
+    assert.equal(coldRecovered.compilation.errors.length, 0);
+    assert.equal(coldRecovered.resolvedRequest, fx.programPath);
+    assert.ok(coldRecovered.compilation.fileDependencies.has(extraWorkspaceRs));
+    assert.ok(coldRecovered.compilation.contextDependencies.has(extraWorkspaceSrc));
+    coldHarness.shutdown();
+
+    // --- 2. Watch-mode REBUILD failure after prior success -> JS edit -> recovery ---
+    let rebuildShouldFail = false;
+    let rebuildCount = 0;
+    const rebuildPlugin = miresWebpackPlugin({
+      crateDir: tmp.dir,
+      execBuild: async () => {
+        rebuildCount += 1;
+        if (rebuildShouldFail) {
+          throw new Error("rebuild rust syntax error in src/lib.rs:4:2");
+        }
+        return reportWithWorkspace;
+      },
+    });
+    const rebuildHarness = createMockWebpackHarness(rebuildPlugin, { watchMode: true });
+
+    const initialOk = await rebuildHarness.runCompilationCycle({
+      triggerWatchRun: true,
+      resolveVirtual: true,
+    });
+    assert.equal(rebuildCount, 1);
+    assert.equal(initialOk.compilation.errors.length, 0);
+    assert.equal(initialOk.resolvedRequest, fx.programPath);
+
+    // Capture loader options attached via afterResolve so we can test webpack-loader.cjs too.
+    const resolveData = { createData: { resource: fx.programPath, loaders: [] } };
+    rebuildHarness.afterResolveHooks[0](resolveData);
+    const loaderOpts = resolveData.createData.loaders[0].options;
+    const webpackLoader = require(WEBPACK_LOADER_PATH);
+    const runWebpackLoader = () =>
+      new Promise((resolve, reject) => {
+        webpackLoader.call(
+          {
+            resourcePath: fx.programPath,
+            getOptions: () => loaderOpts,
+            async: () => (err, code, map) => {
+              if (err) reject(err);
+              else resolve({ code, map });
+            },
+          },
+          fs.readFileSync(fx.programPath, "utf8")
+        );
+      });
+
+    // Break Rust code -> rebuild fails while cached module graph does NOT re-run beforeResolve.
+    rebuildShouldFail = true;
+    const failedRebuild = await rebuildHarness.runCompilationCycle({
+      triggerWatchRun: true,
+      modifiedFiles: new Set([fx.rsFile]),
+      removedFiles: new Set(),
+      resolveVirtual: false,
+    });
+    assert.equal(rebuildCount, 2);
+    assert.equal(failedRebuild.compilation.errors.length, 1);
+    assert.match(failedRebuild.compilation.errors[0].message, /rebuild rust syntax error/);
+    assert.ok(failedRebuild.compilation.fileDependencies.has(fx.rsFile));
+    assert.ok(failedRebuild.compilation.fileDependencies.has(fx.cargoToml));
+    assert.ok(
+      failedRebuild.compilation.fileDependencies.has(extraWorkspaceRs),
+      "failed rebuild must preserve prior workspace dep_files"
+    );
+    assert.ok(failedRebuild.compilation.contextDependencies.has(fx.srcDir));
+    assert.ok(failedRebuild.compilation.contextDependencies.has(extraWorkspaceSrc));
+
+    // webpack-loader.cjs must also surface the active Rust build error instead of serving stale output.
+    await assert.rejects(() => runWebpackLoader(), /rebuild rust syntax error/);
+
+    // An unrelated JS-only edit while Rust is still broken must NOT re-run cargo-mires,
+    // and must STILL report the active Rust error and keep Rust watch dependencies registered.
+    const jsEditWhileBroken = await rebuildHarness.runCompilationCycle({
+      triggerWatchRun: true,
+      modifiedFiles: new Set([path.join(tmp.dir, "app", "page.tsx")]),
+      removedFiles: new Set(),
+      resolveVirtual: false,
+    });
+    assert.equal(rebuildCount, 2);
+    assert.equal(jsEditWhileBroken.compilation.errors.length, 1);
+    assert.match(jsEditWhileBroken.compilation.errors[0].message, /rebuild rust syntax error/);
+    assert.ok(jsEditWhileBroken.compilation.fileDependencies.has(fx.rsFile));
+    assert.ok(jsEditWhileBroken.compilation.contextDependencies.has(fx.srcDir));
+
+    // Fix Rust code -> watchRun rebuilds and recovers cleanly with zero errors!
+    rebuildShouldFail = false;
+    const recoveredRebuild = await rebuildHarness.runCompilationCycle({
+      triggerWatchRun: true,
+      modifiedFiles: new Set([fx.rsFile]),
+      removedFiles: new Set(),
+      resolveVirtual: true,
+    });
+    assert.equal(rebuildCount, 3);
+    assert.equal(recoveredRebuild.compilation.errors.length, 0);
+    assert.equal(recoveredRebuild.resolvedRequest, fx.programPath);
+    const loadedAfterRecovery = await runWebpackLoader();
+    assert.match(loadedAfterRecovery.code, /export function compute/);
+    rebuildHarness.shutdown();
+
+    // --- 3. Non-watch single-shot build failure MUST still reject cleanly ---
+    const prodPlugin = miresWebpackPlugin({
+      crateDir: tmp.dir,
+      execBuild: async () => {
+        throw new Error("production rust build failure");
+      },
+    });
+    const prodHarness = createMockWebpackHarness(prodPlugin, { watchMode: false });
+    await assert.rejects(
+      () => prodHarness.hooks.beforeCompile[0](),
+      /production rust build failure/
+    );
+    assert.ok(prodPlugin.session.getLastBuildError());
+    assert.ok(prodPlugin.session.getWatchedExactPaths().has(fx.rsFile));
+    assert.ok(prodPlugin.session.getWatchedDirPaths().has(fx.srcDir));
+    prodHarness.shutdown();
+  } finally {
+    tmp.cleanup();
+  }
+});

@@ -3,8 +3,10 @@
 
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
+use syn::parse::{Parse, ParseStream};
+use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
-use syn::{GenericArgument, Ident, LitStr, PathArguments, Type};
+use syn::{GenericArgument, Ident, Lifetime, LitStr, PathArguments, Token, Type};
 
 /// Maximum number of inline key/value pairs packed via `obj0..=obj12` before spilling to `prop_set`.
 pub(crate) const MAX_INLINE_OBJ_ENTRIES: usize = 12;
@@ -55,6 +57,64 @@ pub(crate) fn option_inner_type(ty: &Type) -> Option<&Type> {
         Some(GenericArgument::Type(inner)) => Some(inner),
         _ => None,
     }
+}
+
+/// HTML/SVG prop mixin category shared by `extern_components!` and `#[component]` rest props.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PropsMixin {
+    Html(Option<String>),
+    Svg,
+}
+
+impl Parse for PropsMixin {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        let key: Ident = input.parse()?;
+        match key.to_string().as_str() {
+            "html" => {
+                if input.peek(Token![=]) {
+                    input.parse::<Token![=]>()?;
+                    let lit: LitStr = input.parse()?;
+                    let tag = lit.value();
+                    if tag.is_empty() {
+                        return Err(syn::Error::new(
+                            lit.span(),
+                            "`#[props(html = \"..\")]` tag name must not be empty",
+                        ));
+                    }
+                    if tag == "svg" {
+                        Ok(Self::Svg)
+                    } else {
+                        Ok(Self::Html(Some(tag)))
+                    }
+                } else {
+                    Ok(Self::Html(None))
+                }
+            }
+            "svg" => {
+                if input.peek(Token![=]) {
+                    return Err(syn::Error::new(
+                        key.span(),
+                        "`#[props(svg)]` takes no value",
+                    ));
+                }
+                Ok(Self::Svg)
+            }
+            other => Err(syn::Error::new(
+                key.span(),
+                format!(
+                    "unknown `#[props(...)]` mixin `{other}`; expected `html`, `html = \"tag\"`, or `svg`"
+                ),
+            )),
+        }
+    }
+}
+
+pub(crate) fn parse_props_mixin_list(input: ParseStream<'_>) -> syn::Result<Vec<PropsMixin>> {
+    let mut out = Vec::new();
+    for entry in Punctuated::<PropsMixin, Token![,]>::parse_terminated(input)? {
+        out.push(entry);
+    }
+    Ok(out)
 }
 
 /// JavaScript prop-key renaming strategy shared by `#[component(export)]` and `extern_components!`.
@@ -184,8 +244,28 @@ impl ParsedGenerics {
         &self,
         req_type_params: impl IntoIterator<Item = &'a Ident>,
     ) -> TokenStream {
-        let mut items: Vec<TokenStream> =
-            Vec::with_capacity(self.type_params.len() + self.const_params.len());
+        self.builder_decl_tokens_inner(None, req_type_params)
+    }
+
+    pub(crate) fn builder_decl_tokens_with_lt<'a>(
+        &self,
+        lt: &Lifetime,
+        req_type_params: impl IntoIterator<Item = &'a Ident>,
+    ) -> TokenStream {
+        self.builder_decl_tokens_inner(Some(lt), req_type_params)
+    }
+
+    fn builder_decl_tokens_inner<'a>(
+        &self,
+        lt: Option<&Lifetime>,
+        req_type_params: impl IntoIterator<Item = &'a Ident>,
+    ) -> TokenStream {
+        let mut items: Vec<TokenStream> = Vec::with_capacity(
+            self.type_params.len() + self.const_params.len() + usize::from(lt.is_some()),
+        );
+        if let Some(lt) = lt {
+            items.push(quote! { #lt });
+        }
         for tp in &self.type_params {
             items.push(quote! { #tp });
         }
@@ -307,12 +387,22 @@ impl ParamSlot {
     pub(crate) fn build_slots<'a>(
         params: impl IntoIterator<Item = (&'a Ident, &'a PropShape)>,
     ) -> Vec<Self> {
+        Self::build_slots_by_optionality(
+            params
+                .into_iter()
+                .map(|(ident, shape)| (ident, shape.is_optional())),
+        )
+    }
+
+    pub(crate) fn build_slots_by_optionality<'a>(
+        params: impl IntoIterator<Item = (&'a Ident, bool)>,
+    ) -> Vec<Self> {
         let mut req_idx = 0_usize;
         let mut opt_idx = 0_usize;
         params
             .into_iter()
-            .map(|(ident, shape)| {
-                if shape.is_optional() {
+            .map(|(ident, is_optional)| {
+                if is_optional {
                     let slot_idx = opt_idx;
                     opt_idx += 1;
                     Self::Optional {

@@ -460,6 +460,13 @@ pub(super) fn memoize_custom_hooks_with_stats(
         let in_loop = blocks_in_loops(func);
         let doms = Dominators::of(func);
         let du = build_defs_and_uses(func);
+        let host_muts = collect_host_mutations(
+            func,
+            interns,
+            items,
+            &facts.host_args_readonly,
+            &facts.produces_jsx,
+        );
         let dep_ctx = DepExtractCtx {
             func,
             interns,
@@ -547,6 +554,21 @@ pub(super) fn memoize_custom_hooks_with_stats(
                     oi += 1;
                     continue;
                 };
+                let deps_host_safe = deps.iter().all(|dep| match *dep {
+                    DepSource::Value(v) => {
+                        !host_muts.val_mut_fields.contains_key(&v)
+                            && !(is_host_handle_like(types, func.values[v].ty)
+                                && !host_muts.val_mut_locs[v].is_empty())
+                    }
+                    DepSource::CellLoad(c) => {
+                        !(is_host_handle_like(types, func.cells[c].ty)
+                            && !host_muts.cell_mut_locs[c].is_empty())
+                    }
+                });
+                if !deps_host_safe {
+                    oi += 1;
+                    continue;
+                }
 
                 // Determine memoized span `[oi..=end_oi]`:
                 // 1. `call_res` is directly `StrictEq`-cacheable (`scalar` / `HostHandle`),
@@ -591,6 +613,13 @@ pub(super) fn memoize_custom_hooks_with_stats(
                     oi += 1;
                     continue;
                 };
+
+                if !host_muts.val_mut_locs[out_val].is_empty()
+                    || host_muts.val_mut_fields.contains_key(&out_val)
+                {
+                    oi += 1;
+                    continue;
+                }
 
                 sites.push(CustomHookMemoSite {
                     block: bi,

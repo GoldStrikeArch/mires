@@ -1,0 +1,459 @@
+#!/usr/bin/env bash
+# End-to-end clean-consumer npm tarball verification:
+#   1. Verify `cargo-mires build --npm` rejects non-portable app-local `@/...` imports.
+#   2. Build a real Rust library + React component crate with `--release --npm` containing:
+#        - `Option<u32>` without `skip_if_none` (own key emitted as `undefined`)
+#        - `Option<String>` with `#[js_export(skip_if_none)]` (key omitted on `None`)
+#        - A server-safe `chunk = "logic"` export alongside a `"use client"` React entry with `RestProps`
+#   3. Pack a real `.tgz` tarball with `npm pack` from `target/mires/`.
+#   4. Unpack the tarball into an isolated consumer directory with ZERO Cargo/Rust files and
+#      `CARGO`/`RUSTC` unset, verify `"use client"` separation, type-check with
+#      `tsc --noEmit --strict --exactOptionalPropertyTypes` (including `@ts-expect-error` on
+#      the `"overflow" in line` counterexample), and execute both subpaths live in Node.js.
+
+set -euo pipefail
+unset CARGO_INCREMENTAL
+
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+root=$(cd -- "$script_dir/.." && pwd)
+cargo_mires="$root/target/release/cargo-mires"
+tsc_bin="$root/node_modules/.bin/tsc"
+
+if [ ! -x "$cargo_mires" ]; then
+	echo "npm-consumer-e2e.sh: missing $cargo_mires (run 'bash scripts/build.sh --locked')" >&2
+	exit 1
+fi
+
+if [ ! -x "$tsc_bin" ]; then
+	echo "npm-consumer-e2e.sh: missing $tsc_bin (run 'npm ci --ignore-scripts')" >&2
+	exit 1
+fi
+
+tmp=$(cd -- "$(mktemp -d)" && pwd -P)
+cleanup() {
+	rm -rf "$tmp"
+}
+trap cleanup EXIT
+
+target_dir="$tmp/target"
+mkdir -p "$target_dir"
+
+echo "==> [npm-consumer-e2e] 1/4: Verify --npm rejects app-local @/... alias imports"
+bad_dir="$tmp/bad_alias_pkg"
+mkdir -p "$bad_dir/src"
+cat >"$bad_dir/Cargo.toml" <<EOF
+[package]
+name = "bad_alias_pkg"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+mires = { path = "$root/mires" }
+EOF
+cp "$root/Cargo.lock" "$bad_dir/Cargo.lock"
+cat >"$bad_dir/src/lib.rs" <<'EOF'
+#![forbid(unsafe_code)]
+
+use mires::prelude::*;
+
+js_bindings! {
+    #[js(module = "@/components/Widgets", name = "formatWidget")]
+    fn format_widget(name: &str) -> JsString;
+}
+
+#[js_export]
+pub fn render_widget(name: &str) -> String {
+    format_widget(name).to_string()
+}
+EOF
+
+set +e
+bad_out=$("$cargo_mires" build \
+	--manifest-path "$bad_dir/Cargo.toml" \
+	--release \
+	--npm \
+	--out-dir "$tmp/out-bad" \
+	--target-dir "$target_dir" \
+	--mires-root "$root" 2>&1)
+bad_status=$?
+set -e
+if [ "$bad_status" -eq 0 ]; then
+	echo "npm-consumer-e2e.sh: expected --npm build with '@/components/Widgets' to fail" >&2
+	exit 1
+fi
+if ! printf '%s\n' "$bad_out" | grep -q '@/components/Widgets'; then
+	echo "npm-consumer-e2e.sh: expected error mentioning '@/components/Widgets', got:" >&2
+	printf '%s\n' "$bad_out" >&2
+	exit 1
+fi
+echo "NPM_NON_PORTABLE_REJECT_OK"
+
+echo "==> [npm-consumer-e2e] 2/4: Build portable Rust+React package with --release --npm"
+pkg_dir="$tmp/demo_npm_pkg"
+out_pkg="$tmp/out-pkg"
+mkdir -p "$pkg_dir/src"
+cat >"$pkg_dir/Cargo.toml" <<EOF
+[package]
+name = "demo-npm-pkg"
+version = "0.1.0"
+edition = "2021"
+description = "Clean-consumer npm packaging E2E fixture"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+mires = { path = "$root/mires" }
+mires-react = { path = "$root/ecosystem/mires-react" }
+
+[package.metadata.mires]
+format = "esm"
+dts = true
+npm = true
+use-client = true
+EOF
+cp "$root/Cargo.lock" "$pkg_dir/Cargo.lock"
+cat >"$pkg_dir/src/lib.rs" <<'EOF'
+#![forbid(unsafe_code)]
+
+use mires::prelude::*;
+use mires_react::prelude::*;
+
+#[js_export]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinePreview {
+    pub text: String,
+    pub overflow: Option<u32>,
+    #[js_export(skip_serializing_if_none)]
+    pub note: Option<String>,
+}
+
+#[js_export(name = "preview", chunk = "logic")]
+pub fn preview(text: &str, max_len: usize) -> LinePreview {
+    let char_count = text.chars().count();
+    if char_count <= max_len {
+        LinePreview {
+            text: text.to_owned(),
+            overflow: None,
+            note: None,
+        }
+    } else {
+        let clipped: String = text.chars().take(max_len).collect();
+        let excess = u32::try_from(char_count - max_len).unwrap_or(u32::MAX);
+        LinePreview {
+            text: clipped,
+            overflow: Some(excess),
+            note: Some("trimmed".to_owned()),
+        }
+    }
+}
+
+#[component(export)]
+pub fn RestActionButton(
+    label: String,
+    on_press: Option<Callback<String>>,
+    #[props(html = "button")] rest: RestProps,
+) -> Element {
+    let (clicks, set_clicks) = use_state(|| 0_i32);
+    let click_label = label.clone();
+    let display = format!("{label}:{}", clicks.get());
+    rsx! {
+        <button
+            {...rest}
+            type="button"
+            on_click={move |_| {
+                set_clicks.update(|n| *n + 1);
+                if let Some(cb) = on_press {
+                    cb.emit(click_label.clone());
+                }
+            }}
+        >
+            {display}
+        </button>
+    }
+}
+EOF
+
+"$cargo_mires" build \
+	--manifest-path "$pkg_dir/Cargo.toml" \
+	--release \
+	--npm \
+	--out-dir "$out_pkg" \
+	--target-dir "$target_dir" \
+	--mires-root "$root"
+
+echo "==> [npm-consumer-e2e] 3/4: Pack tarball via npm pack and install in clean Cargo-free consumer"
+tarball_dir="$tmp/tarballs"
+consumer_dir="$tmp/clean-consumer"
+mkdir -p "$tarball_dir" "$consumer_dir/node_modules/demo-npm-pkg"
+
+tarball_name=$(cd "$out_pkg" && npm pack --silent --pack-destination "$tarball_dir" | tail -n 1)
+tarball_path="$tarball_dir/$tarball_name"
+if [ ! -f "$tarball_path" ]; then
+	echo "npm-consumer-e2e.sh: npm pack failed to create tarball at $tarball_path" >&2
+	exit 1
+fi
+tar -xzf "$tarball_path" --strip-components=1 -C "$consumer_dir/node_modules/demo-npm-pkg"
+
+# Install zero-network React 19 runtime + @types/react in the clean consumer directory.
+mkdir -p \
+	"$consumer_dir/node_modules/react" \
+	"$consumer_dir/node_modules/@types/react"
+
+cat >"$consumer_dir/node_modules/react/package.json" <<'EOF'
+{
+  "name": "react",
+  "version": "19.0.0",
+  "type": "module",
+  "exports": {
+    ".": "./index.mjs",
+    "./jsx-runtime": "./jsx-runtime.mjs",
+    "./compiler-runtime": "./compiler-runtime.mjs"
+  }
+}
+EOF
+cat >"$consumer_dir/node_modules/react/index.mjs" <<'EOF'
+let activeInst = null;
+let cursor = 0;
+
+export function __withInstance(inst, fn) {
+  const prevInst = activeInst;
+  const prevCursor = cursor;
+  activeInst = inst;
+  cursor = 0;
+  try {
+    return fn();
+  } finally {
+    activeInst = prevInst;
+    cursor = prevCursor;
+  }
+}
+
+export function __nextHook(init) {
+  const idx = cursor++;
+  if (idx >= activeInst.hooks.length) {
+    activeInst.hooks.push(init());
+  }
+  return activeInst.hooks[idx];
+}
+
+export function useState(init) {
+  const slot = __nextHook(() => ({
+    value: typeof init === "function" ? init() : init,
+  }));
+  const inst = activeInst;
+  return [
+    slot.value,
+    (next) => {
+      slot.value = typeof next === "function" ? next(slot.value) : next;
+      if (inst.onUpdate) inst.onUpdate();
+    },
+  ];
+}
+export function useRef(v) { return __nextHook(() => ({ current: v })); }
+export function useMemo(fn) { return fn(); }
+export function useCallback(fn) { return fn; }
+export function useId() { return ":r0:"; }
+export function useEffect() {}
+export function useLayoutEffect() {}
+EOF
+cat >"$consumer_dir/node_modules/react/compiler-runtime.mjs" <<'EOF'
+import { __nextHook } from "./index.mjs";
+const SENTINEL = Symbol.for("react.memo_cache_sentinel");
+export function c(size) {
+  return __nextHook(() => new Array(size).fill(SENTINEL));
+}
+EOF
+cat >"$consumer_dir/node_modules/react/jsx-runtime.mjs" <<'EOF'
+export const Fragment = Symbol.for("react.fragment");
+const EL = Symbol.for("react.transitional.element");
+export function jsx(type, props, key) {
+  return { $$typeof: EL, type, key: key === undefined ? null : String(key), props: props ?? {} };
+}
+export const jsxs = jsx;
+export const jsxDEV = jsx;
+EOF
+
+cat >"$consumer_dir/node_modules/@types/react/package.json" <<'EOF'
+{
+  "name": "@types/react",
+  "version": "19.0.0",
+  "types": "index.d.ts",
+  "exports": {
+    ".": { "types": "./index.d.ts" },
+    "./jsx-runtime": { "types": "./jsx-runtime.d.ts" }
+  }
+}
+EOF
+cat >"$consumer_dir/node_modules/@types/react/index.d.ts" <<'EOF'
+export type ReactNode = ReactElement<any> | string | number | boolean | null | undefined;
+export interface ReactElement<P = any, T = any> {
+  type: T;
+  props: P;
+  key: string | null;
+}
+export type Ref<T> = ((instance: T | null) => void) | { current: T | null } | null;
+export interface RefAttributes<T> {
+  ref?: Ref<T> | undefined;
+}
+export interface HTMLAttributes<T> {
+  id?: string | undefined;
+  className?: string | undefined;
+  "aria-label"?: string | undefined;
+  onPointerEnter?: ((ev: any) => void) | undefined;
+  children?: ReactNode;
+}
+export interface ButtonHTMLAttributes<T> extends HTMLAttributes<T> {
+  disabled?: boolean | undefined;
+  type?: "submit" | "reset" | "button" | undefined;
+}
+export namespace JSX {
+  export interface Element extends ReactElement<any> {}
+  export interface IntrinsicAttributes {
+    key?: string | number | null;
+  }
+  export interface IntrinsicElements {
+    [elemName: string]: any;
+  }
+}
+EOF
+cat >"$consumer_dir/node_modules/@types/react/jsx-runtime.d.ts" <<'EOF'
+import type { JSX, ReactElement } from "./index.js";
+export { JSX };
+export declare function jsx(type: any, props: any, key?: any): ReactElement;
+export declare function jsxs(type: any, props: any, key?: any): ReactElement;
+EOF
+
+cat >"$consumer_dir/package.json" <<'EOF'
+{
+  "name": "clean-consumer",
+  "private": true,
+  "type": "module"
+}
+EOF
+
+cat >"$consumer_dir/tsconfig.json" <<'EOF'
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "strict": true,
+    "exactOptionalPropertyTypes": true,
+    "jsx": "react-jsx",
+    "noEmit": true
+  },
+  "include": ["check.tsx"]
+}
+EOF
+
+cat >"$consumer_dir/check.tsx" <<'EOF'
+import { RestActionButton } from "demo-npm-pkg";
+import { preview, type LinePreview } from "demo-npm-pkg/logic";
+
+const line: LinePreview = preview("coffee", 10);
+
+// Sound check: explicit undefined guard passes under --exactOptionalPropertyTypes.
+if (line.overflow !== undefined) {
+  const fixed: string = line.overflow.toFixed(0);
+  void fixed;
+}
+
+// Sound check: `skip_if_none` omits key on None, so `"note" in line` safely narrows to `string`.
+if ("note" in line) {
+  const upper: string = line.note.toUpperCase();
+  void upper;
+}
+
+// Regression check for Option<T> without skip_if_none: presence check MUST NOT narrow away undefined!
+if ("overflow" in line) {
+  // @ts-expect-error overflow is number | undefined even when the own key is present
+  const unsafeExcess: number = line.overflow;
+  void unsafeExcess;
+}
+
+const el = (
+  <RestActionButton
+    label="Order"
+    aria-label="Order coffee"
+    data-state="ready"
+    disabled={false}
+    onPress={(s: string) => { void s.toUpperCase(); }}
+  />
+);
+void el;
+EOF
+
+echo "==> [npm-consumer-e2e] 4/4: Run strict tsc (--exactOptionalPropertyTypes) and live Node execution without Cargo"
+(
+	cd "$consumer_dir"
+	env -u CARGO -u RUSTC "$tsc_bin" -p "$consumer_dir/tsconfig.json"
+)
+echo "CLEAN_CONSUMER_TSC_OK"
+
+cat >"$consumer_dir/run.mjs" <<'EOF'
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { __withInstance } from "react";
+import { RestActionButton } from "demo-npm-pkg";
+import { preview } from "demo-npm-pkg/logic";
+
+const pkgRoot = path.resolve("node_modules/demo-npm-pkg");
+const pkgJson = JSON.parse(fs.readFileSync(path.join(pkgRoot, "package.json"), "utf8"));
+const mainCode = fs.readFileSync(path.join(pkgRoot, pkgJson.exports["."].import), "utf8");
+const logicCode = fs.readFileSync(path.join(pkgRoot, pkgJson.exports["./logic"].import), "utf8");
+
+assert.ok(mainCode.startsWith('"use client";\n'), "React entry must start with \"use client\"");
+assert.ok(!logicCode.includes("use client"), "server-safe ./logic chunk must not carry \"use client\"");
+
+const shortLine = preview("coffee", 10);
+assert.equal(shortLine.text, "coffee");
+assert.equal("overflow" in shortLine, true);
+assert.equal(shortLine.overflow, undefined);
+assert.equal("note" in shortLine, false, "skip_if_none must omit None key at runtime");
+
+const longLine = preview("espresso-roast", 8);
+assert.equal(longLine.text, "espresso");
+assert.equal(longLine.overflow, 6);
+assert.equal(longLine.note, "trimmed");
+
+// Render the packaged React component with forwarded RestProps + state updates.
+const pressed = [];
+let rendered = null;
+const inst = {
+  hooks: [],
+  onUpdate: () => {
+    rendered = __withInstance(inst, () =>
+      RestActionButton({
+        label: "Buy",
+        onPress: (s) => pressed.push(s),
+        "aria-label": "Buy coffee",
+        "data-state": "open",
+        disabled: false,
+      })
+    );
+  },
+};
+inst.onUpdate();
+assert.equal(rendered.type, "button");
+assert.equal(rendered.props["aria-label"], "Buy coffee");
+assert.equal(rendered.props["data-state"], "open");
+assert.equal(rendered.props.children, "Buy:0");
+assert.equal("label" in rendered.props, false);
+
+rendered.props.onClick({});
+assert.deepEqual(pressed, ["Buy"]);
+assert.equal(rendered.props.children, "Buy:1");
+console.log("CLEAN_CONSUMER_RUNTIME_OK");
+EOF
+
+(
+	cd "$consumer_dir"
+	env -u CARGO -u RUSTC node "$consumer_dir/run.mjs"
+)
+echo "=== CLEAN CONSUMER NPM TARBALL E2E PASSED ==="

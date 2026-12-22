@@ -6,7 +6,7 @@ pub use crate::classes;
 pub use crate::dom::{create_portal, create_portal_keyed, create_root, hydrate_root, Root};
 pub use crate::element::{
     create_element, create_element_keyed, create_element_raw, create_element_raw_keyed, Component,
-    Element, IntoKey, IntoPropValue, IntoReactNode, NumOrStr, ReactNode,
+    Element, IntoKey, IntoPropValue, IntoReactNode, NumOrStr, ReactNode, RestProps,
 };
 pub use crate::events::{
     Callback, ChangeEvent, FocusEvent, FormEvent, IntoEventHandler, KeyboardEvent, MouseEvent,

@@ -294,6 +294,9 @@ pub(super) struct DetectedReactComponent {
     /// Rust-facing base name (before collision disambiguation).
     pub(super) rust_base_name: String,
     pub(super) export: ComponentExport,
+    /// Relative dotted compound path under the root export (e.g. `Some("div")` for `motion.div`,
+    /// `Some("Field.Label")` for `Form.Field.Label`), or `None` for the root component itself.
+    pub(super) compound_path: Option<String>,
     pub(super) sig: ComponentSig,
 }
 
@@ -489,9 +492,10 @@ fn is_react_element_type_constraint(
     }
 }
 
-/// Splits component type parameters into data generics to preserve on `extern_components!` and
-/// polymorphic `React.ElementType` / `keyof JSX.IntrinsicElements` parameters to substitute with
-/// their default tag so HTML prop mixins resolve cleanly.
+/// Splits component type parameters into non-defaulted data generics to preserve on
+/// `extern_components!` and defaulted or polymorphic (`React.ElementType` /
+/// `keyof JSX.IntrinsicElements`) parameters to substitute with their TypeScript default so
+/// callers are not forced to write turbofish (`<Link::<JsValue, ...>>`) for defaulted generics.
 fn split_component_type_params(
     params: &[TsTypeParam],
     react_namespaces: &BTreeSet<String>,
@@ -499,7 +503,9 @@ fn split_component_type_params(
     let mut kept = Vec::new();
     let mut subst = BTreeMap::new();
     for tp in params {
-        if is_react_element_type_constraint(tp.constraint.as_ref(), react_namespaces) {
+        if tp.default.is_some()
+            || is_react_element_type_constraint(tp.constraint.as_ref(), react_namespaces)
+        {
             let replacement = tp
                 .default
                 .as_ref()
@@ -553,6 +559,7 @@ impl IndexedProgram {
                 doc: c.doc.clone(),
                 rust_base_name: base_rust.clone(),
                 export,
+                compound_path: None,
                 sig,
             });
         }
@@ -560,7 +567,8 @@ impl IndexedProgram {
         // Emit compound sub-components for both named (`Dialog.Trigger`, `motion.div`,
         // `Form.Field.Label`) and default (`default.Item`, `default.Field.Label`) exports.
         for sub in shape.compounds {
-            let compound_js = format!("{js_target}.{}", sub.js_segments.join("."));
+            let rel_path = sub.js_segments.join(".");
+            let compound_js = format!("{js_target}.{rel_path}");
             let mut sub_rust = base_rust.clone();
             for seg in &sub.js_segments {
                 sub_rust.push_str(&to_pascal_component_segment(seg));
@@ -569,6 +577,7 @@ impl IndexedProgram {
                 doc: sub.doc,
                 rust_base_name: sub_rust,
                 export: ComponentExport::Named(compound_js),
+                compound_path: Some(rel_path),
                 sig: sub.sig,
             });
         }
@@ -592,6 +601,7 @@ impl IndexedProgram {
             doc: f.doc.clone(),
             rust_base_name,
             export: ComponentExport::from_export_kind(&f.export, &f.name),
+            compound_path: None,
             sig,
         })
     }
@@ -614,6 +624,7 @@ impl IndexedProgram {
             doc: cls.doc.clone(),
             rust_base_name,
             export: ComponentExport::from_export_kind(&cls.export, &cls.name),
+            compound_path: None,
             sig: ComponentSig::new(kept_params, props),
         })
     }

@@ -262,6 +262,7 @@ const aliases = getMiresTurbopackAliases({
   profile: "release-speed",
 });
 assert.ok(aliases["virtual:mires"]?.endsWith("demo_next.mjs"), JSON.stringify(aliases));
+assert.ok(aliases["virtual:mires/logic"]?.includes("logic"), JSON.stringify(aliases));
 const shimPath = path.join(process.env.NEXT_DIR, "src", "mires-env.d.ts");
 const altShimPath = path.join(process.env.NEXT_DIR, "mires-env.d.ts");
 assert.ok(fs.existsSync(shimPath) || fs.existsSync(altShimPath), "expected mires-env.d.ts");

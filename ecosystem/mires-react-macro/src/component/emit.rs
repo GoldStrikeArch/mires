@@ -10,8 +10,8 @@ use super::analyze::FlattenPlan;
 use super::parse::ComponentParam;
 use super::props::{
     emit_build_impl, emit_optional_setters, emit_props_builder_struct, emit_props_marker_structs,
-    emit_props_struct_def, emit_required_setters, emit_zero_param_props_and_builder,
-    PropsBuilderCtx,
+    emit_props_struct_def, emit_required_setters, emit_spread_trait_and_impls,
+    emit_zero_param_props_and_builder, PropsBuilderCtx,
 };
 
 pub(super) struct SsrPlan {
@@ -32,6 +32,7 @@ pub(super) struct ComponentEmitCtx<'a> {
     pub(super) ssr: Option<&'a SsrPlan>,
     pub(super) standalone_fiber_anchor: bool,
     pub(super) force_react: bool,
+    pub(super) export_props_ident: Option<Ident>,
 }
 
 pub(super) fn emit_ssa_memo_anchor_tokens() -> TokenStream {
@@ -335,16 +336,20 @@ pub(super) fn emit_props_support(
     let bctx = PropsBuilderCtx {
         emit: ctx,
         params,
-        slots: ParamSlot::build_slots(params.iter().map(|p| (&p.ident, &p.shape))),
+        slots: ParamSlot::build_slots_by_optionality(
+            params.iter().map(|p| (&p.ident, p.is_optional())),
+        ),
         props_ident: format_ident!("__MiresProps_{fn_raw_name}"),
         builder_ident: format_ident!("__MiresBuilder_{fn_raw_name}"),
         missing_ident: format_ident!("__MiresMissing_{fn_raw_name}"),
         set_ident: format_ident!("__MiresSet_{fn_raw_name}"),
+        spread_trait_ident: format_ident!("__MiresSpread_{fn_raw_name}"),
     };
 
     let marker_structs = emit_props_marker_structs(&bctx);
     let props_struct_tokens = emit_props_struct_def(&bctx);
     let builder_struct = emit_props_builder_struct(&bctx);
+    let spread_trait_tokens = emit_spread_trait_and_impls(&bctx);
     let required_setter_impls = emit_required_setters(&bctx);
     let optional_setter_impl = emit_optional_setters(&bctx);
     let build_impl = emit_build_impl(&bctx);
@@ -358,6 +363,7 @@ pub(super) fn emit_props_support(
         #marker_structs
         #props_struct_tokens
         #builder_struct
+        #spread_trait_tokens
         #required_setter_impls
         #optional_setter_impl
         #build_impl

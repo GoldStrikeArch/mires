@@ -8,7 +8,9 @@ use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::{Attribute, FnArg, Ident, LitStr, Pat, ReturnType, Signature, Token, Visibility};
 
-use crate::props_common::{strip_raw_ident, ParsedGenerics, PropShape, RenameProps};
+use crate::props_common::{
+    parse_props_mixin_list, strip_raw_ident, ParsedGenerics, PropShape, PropsMixin, RenameProps,
+};
 
 use super::setters::is_element_type;
 
@@ -27,12 +29,6 @@ pub(super) struct ExternComponentItem {
     pub(super) js_attr: ComponentJsAttr,
     pub(super) mixins: Vec<PropsMixin>,
     pub(super) params: Vec<ExternPropParam>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum PropsMixin {
-    Html(Option<String>),
-    Svg,
 }
 
 pub(super) enum JsExportName {
@@ -284,57 +280,6 @@ impl Parse for ExternComponentItem {
             mixins,
             params,
         })
-    }
-}
-
-fn parse_props_mixin_list(input: ParseStream<'_>) -> syn::Result<Vec<PropsMixin>> {
-    let mut out = Vec::new();
-    for entry in Punctuated::<PropsMixin, Token![,]>::parse_terminated(input)? {
-        out.push(entry);
-    }
-    Ok(out)
-}
-
-impl Parse for PropsMixin {
-    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
-        let key: Ident = input.parse()?;
-        match key.to_string().as_str() {
-            "html" => {
-                if input.peek(Token![=]) {
-                    input.parse::<Token![=]>()?;
-                    let lit: LitStr = input.parse()?;
-                    let tag = lit.value();
-                    if tag.is_empty() {
-                        return Err(syn::Error::new(
-                            lit.span(),
-                            "`#[props(html = \"..\")]` tag name must not be empty",
-                        ));
-                    }
-                    if tag == "svg" {
-                        Ok(Self::Svg)
-                    } else {
-                        Ok(Self::Html(Some(tag)))
-                    }
-                } else {
-                    Ok(Self::Html(None))
-                }
-            }
-            "svg" => {
-                if input.peek(Token![=]) {
-                    return Err(syn::Error::new(
-                        key.span(),
-                        "`#[props(svg)]` takes no value",
-                    ));
-                }
-                Ok(Self::Svg)
-            }
-            other => Err(syn::Error::new(
-                key.span(),
-                format!(
-                    "unknown `#[props(...)]` mixin `{other}`; expected `html`, `html = \"tag\"`, or `svg`"
-                ),
-            )),
-        }
     }
 }
 

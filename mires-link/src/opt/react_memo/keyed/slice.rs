@@ -744,7 +744,7 @@ pub(super) fn is_dep_leaf_projection(
                         }
                         OpKind::Aggregate { .. } => return true,
                         OpKind::Call { .. } => {
-                            return op_is_keyed_absorbable(bop, func, interns, ctx.facts);
+                            return op_is_keyed_absorbable(bop, func, interns, ctx.facts, mut_info);
                         }
                         OpKind::CellLoad(cell)
                             if !mut_info.cell_mutated_in_place[*cell]
@@ -1302,8 +1302,13 @@ impl<'a, F: Fn(RBlockId, usize) -> bool> SunkGuardedRegionPlanner<'a, F> {
                                     | HostIntrinsic::Erase
                             )
                         );
-                    if !op_is_keyed_absorbable(op, func, interns, self.inp.ctx.facts)
-                        || disallowed_call
+                    if !op_is_keyed_absorbable(
+                        op,
+                        func,
+                        interns,
+                        self.inp.ctx.facts,
+                        self.inp.ctx.mut_info,
+                    ) || disallowed_call
                         || matches!(
                             op.kind,
                             OpKind::CellAlloc(_)
@@ -1396,11 +1401,15 @@ pub(super) fn add_value_or_ref_dep(
     let types = &interns.types;
     let v_ty = func.values[v].ty;
 
-    if eq_class_of(interns, ctx.heap, v_ty).is_comparable() {
+    let eq = eq_class_of(interns, ctx.heap, v_ty);
+    if eq.is_comparable()
+        && !ctx.mut_info.val_mut_fields.contains_key(&v)
+        && !(eq == EqClass::HandleStrictEq && !ctx.mut_info.val_mut_locs[v].is_empty())
+    {
         dep_set.insert(KeyedDep::Val(v, v_ty));
         return Ok(());
     }
-    if !ctx.mut_info.val_mut_locs[v].is_empty() {
+    if !ctx.mut_info.val_mut_locs[v].is_empty() || ctx.mut_info.val_mut_fields.contains_key(&v) {
         return Err("ext-dep-mutated-val-incomparable");
     }
 
@@ -1675,7 +1684,7 @@ pub(super) fn peel_pure_switch_diamond(
     let mut free_deps: Vec<ValueId> = vec![*scrut];
     for &b in &diamond_blocks {
         for op in &func.blocks[b].plain_ops {
-            if !op_is_keyed_absorbable(op, func, interns, ctx.facts) {
+            if !op_is_keyed_absorbable(op, func, interns, ctx.facts, ctx.mut_info) {
                 return None;
             }
             let mut bad_param = false;
@@ -1898,6 +1907,7 @@ pub(super) fn op_is_keyed_absorbable(
     func: &Func,
     interns: &Interns,
     facts: &ProgramReactFacts,
+    mut_info: &FuncMutInfo,
 ) -> bool {
     match &op.kind {
         OpKind::Const(_)
@@ -1945,33 +1955,34 @@ pub(super) fn op_is_keyed_absorbable(
                 return false;
             }
             if let Some(intr) = call_host_intrinsic(op, interns) {
-                return matches!(
-                    intr,
+                return match intr {
+                    HostIntrinsic::PropGet | HostIntrinsic::SlotGet => args
+                        .first()
+                        .is_some_and(|&base| mut_info.val_mut_locs[base].is_empty()),
+                    HostIntrinsic::BoxNew => args.len() == 1,
                     HostIntrinsic::Undefined
-                        | HostIntrinsic::Null
-                        | HostIntrinsic::IsUndefined
-                        | HostIntrinsic::IsNull
-                        | HostIntrinsic::Truthy
-                        | HostIntrinsic::StrictEq
-                        | HostIntrinsic::Add
-                        | HostIntrinsic::Erase
-                        | HostIntrinsic::Read
-                        | HostIntrinsic::ObjLit
-                        | HostIntrinsic::ArrLit
-                        | HostIntrinsic::PropGet
-                        | HostIntrinsic::SlotGet
-                        | HostIntrinsic::VecArr
-                        | HostIntrinsic::RawToJs
-                        | HostIntrinsic::RawFromJs
-                        | HostIntrinsic::Init
-                        | HostIntrinsic::Once
-                        | HostIntrinsic::BoxNew
-                        | HostIntrinsic::Callback0
-                        | HostIntrinsic::Callback1
-                        | HostIntrinsic::Callback2
-                        | HostIntrinsic::Callback3
-                        | HostIntrinsic::Callback4
-                );
+                    | HostIntrinsic::Null
+                    | HostIntrinsic::IsUndefined
+                    | HostIntrinsic::IsNull
+                    | HostIntrinsic::Truthy
+                    | HostIntrinsic::StrictEq
+                    | HostIntrinsic::Add
+                    | HostIntrinsic::Erase
+                    | HostIntrinsic::Read
+                    | HostIntrinsic::ObjLit
+                    | HostIntrinsic::ArrLit
+                    | HostIntrinsic::VecArr
+                    | HostIntrinsic::RawToJs
+                    | HostIntrinsic::RawFromJs
+                    | HostIntrinsic::Init
+                    | HostIntrinsic::Once
+                    | HostIntrinsic::Callback0
+                    | HostIntrinsic::Callback1
+                    | HostIntrinsic::Callback2
+                    | HostIntrinsic::Callback3
+                    | HostIntrinsic::Callback4 => true,
+                    _ => false,
+                };
             }
             if is_jsx_element_creation_call(op, interns) {
                 return true;

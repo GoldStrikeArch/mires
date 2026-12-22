@@ -10,14 +10,15 @@ use crate::{BindgenOptions, BindgenOutput, BindgenStats, ImportMode};
 
 use super::deps::{collect_scope_dependencies, collect_type_deps};
 use super::ident::{
-    class_rust_ident, sanitize_snake_ident, sanitize_type_ident, sanitize_type_params_with_renames,
-    strip_raw_prefix,
+    class_rust_ident, is_reserved_rust_crate_mod, sanitize_snake_ident, sanitize_type_ident,
+    sanitize_type_params_with_renames, strip_raw_prefix,
 };
 use super::react::is_react_class_component;
 use super::render::{EmitContext, EmitSink};
 use super::rust_type::{RustType, TypePos};
 use super::scope::{
-    filter_scope, partition_scopes, MergedScope, ScopeId, ScopedDecl, SymbolEntry, SymbolShape,
+    compound_path_matches, filter_scope, partition_scopes, IncludeFilter, MergedScope, ScopeId,
+    ScopedDecl, SymbolEntry, SymbolShape,
 };
 use super::ts_ops::{is_object_interface_alias, substitute_type};
 
@@ -57,6 +58,10 @@ pub struct IndexedProgram {
     pub(super) ns_defined_type_idents: BTreeMap<String, BTreeSet<String>>,
     /// Identifiers imported as React namespaces (`import * as React$1 from "react"`).
     pub(super) react_namespaces: BTreeSet<String>,
+    /// Resolved `--include` allowlist (including dotted member filters), if active.
+    pub(super) include_filter: Option<IncludeFilter>,
+    /// Requested `--include` targets that did not match any declaration or dotted member.
+    pub(super) unmatched_includes: Vec<String>,
 }
 
 /// If `iface` is a pure callable interface (no `extends`, no fields/methods/indexers/constructors,
@@ -152,6 +157,8 @@ impl ResolvedDtsProgram {
             defined_type_idents: BTreeSet::new(),
             ns_defined_type_idents: BTreeMap::new(),
             react_namespaces: collect_react_namespaces(&file),
+            include_filter: None,
+            unmatched_includes: Vec::new(),
         };
         program.build_from_file(&file);
         program
@@ -194,18 +201,38 @@ impl IndexedProgram {
             self.index_scope_definitions(scope, ScopeId::Root);
         }
 
-        // Apply transitive `--include` filtering when requested.
-        let retained_names = if self.options.include.is_empty() {
-            None
+        // Apply transitive `--include` filtering (supporting `--include default` and dotted
+        // member selectors like `--include motion.div` / `--include Dialog.Root`) when requested.
+        let mut matched_dotted = BTreeSet::new();
+        let (include_filter, pending_dotted) = if self.options.include.is_empty() {
+            (None, Vec::new())
         } else {
-            Some(self.compute_include_closure(&scopes))
+            let (filter, pending) = self.compute_include_closure(&scopes);
+            (Some(filter), pending)
         };
 
         let scopes: Vec<MergedScope> = scopes
             .into_iter()
-            .map(|scope| filter_scope(scope, retained_names.as_ref()))
+            .map(|scope| filter_scope(scope, include_filter.as_ref(), &mut matched_dotted))
             .filter(|scope| !scope.is_empty())
             .collect();
+
+        if let Some(ref filter) = include_filter {
+            if !pending_dotted.is_empty() {
+                if self.options.use_mires_react {
+                    self.record_matched_compound_includes(&scopes, filter, &mut matched_dotted);
+                }
+                for (raw_requested, resolved_roots, tail) in pending_dotted {
+                    let matched = resolved_roots
+                        .iter()
+                        .any(|root| matched_dotted.contains(&(root.clone(), tail.clone())));
+                    if !matched {
+                        self.record_unmatched_include(&raw_requested);
+                    }
+                }
+            }
+        }
+        self.include_filter = include_filter;
 
         // Pass 2: register all symbol kinds, disambiguate builder collisions, and record shadowed
         // Rust/mires prelude identifiers.
@@ -235,37 +262,124 @@ impl IndexedProgram {
         self.scopes = scopes;
     }
 
-    pub(super) fn compute_include_closure(&mut self, scopes: &[MergedScope]) -> BTreeSet<String> {
+    pub(super) fn compute_include_closure(
+        &mut self,
+        scopes: &[MergedScope],
+    ) -> (IncludeFilter, Vec<(String, Vec<String>, String)>) {
         let mut defined = BTreeSet::new();
         let mut deps: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut default_export_names: Vec<String> = Vec::new();
 
         for scope in scopes {
             collect_scope_dependencies(scope, &mut defined, &mut deps);
+            collect_default_export_names(scope, &mut default_export_names);
         }
 
-        let mut retained = BTreeSet::new();
+        let mut filter = IncludeFilter::default();
+        let mut pending_dotted: Vec<(String, Vec<String>, String)> = Vec::new();
         let mut queue = VecDeque::new();
-        for requested in &self.options.include {
-            if !defined.contains(requested) {
-                self.warnings.push(format!(
-                    "--include target `{requested}` was not found in the input `.d.ts`"
-                ));
+
+        let requested_list = self.options.include.clone();
+        for requested in &requested_list {
+            if requested == "default" {
+                let mut matched = false;
+                if defined.contains("default") {
+                    matched = true;
+                    filter.whole_roots.insert("default".to_owned());
+                    if filter.retained_roots.insert("default".to_owned()) {
+                        queue.push_back("default".to_owned());
+                    }
+                }
+                for def_name in &default_export_names {
+                    matched = true;
+                    filter.whole_roots.insert(def_name.clone());
+                    if filter.retained_roots.insert(def_name.clone()) {
+                        queue.push_back(def_name.clone());
+                    }
+                }
+                if !matched {
+                    self.record_unmatched_include(requested);
+                }
+                continue;
             }
-            if retained.insert(requested.clone()) {
-                queue.push_back(requested.clone());
+
+            if defined.contains(requested) {
+                filter.whole_roots.insert(requested.clone());
+                if filter.retained_roots.insert(requested.clone()) {
+                    queue.push_back(requested.clone());
+                }
+                continue;
+            }
+
+            // Dotted member selector (e.g. `motion.div`, `Dialog.Root`, `Form.Field.Label`,
+            // `default.Item`, `Ns.Sub.fn`). Try splitting from longest prefix to shortest prefix
+            // so `declare namespace A.B` matches `("A.B", "fn")` before `("A", "B.fn")`.
+            if let Some((roots, tail)) =
+                resolve_dotted_include_root(requested, &defined, &default_export_names)
+            {
+                for root in &roots {
+                    filter
+                        .member_filters
+                        .entry(root.clone())
+                        .or_default()
+                        .insert(tail.clone());
+                    if filter.retained_roots.insert(root.clone()) {
+                        queue.push_back(root.clone());
+                    }
+                }
+                pending_dotted.push((requested.clone(), roots, tail));
+            } else {
+                self.record_unmatched_include(requested);
             }
         }
 
         while let Some(name) = queue.pop_front() {
             if let Some(referenced) = deps.get(&name) {
                 for dep in referenced {
-                    if defined.contains(dep) && retained.insert(dep.clone()) {
+                    if defined.contains(dep) && filter.retained_roots.insert(dep.clone()) {
                         queue.push_back(dep.clone());
                     }
                 }
             }
         }
-        retained
+        (filter, pending_dotted)
+    }
+
+    fn record_unmatched_include(&mut self, requested: &str) {
+        if !self.unmatched_includes.iter().any(|s| s == requested) {
+            self.unmatched_includes.push(requested.to_owned());
+        }
+        self.warnings.push(format!(
+            "--include target `{requested}` was not found in the input `.d.ts`"
+        ));
+    }
+
+    fn record_matched_compound_includes(
+        &self,
+        scopes: &[MergedScope],
+        filter: &IncludeFilter,
+        matched_dotted: &mut BTreeSet<(String, String)>,
+    ) {
+        for scope in scopes {
+            for decl in &scope.decls {
+                if let ScopedDecl::Const(c) = decl {
+                    let Some(tails) = filter.member_filters.get(&c.name) else {
+                        continue;
+                    };
+                    let comps = self.detect_const_components(c, ScopeId::Root);
+                    for comp in comps {
+                        let Some(path) = comp.compound_path.as_deref() else {
+                            continue;
+                        };
+                        for tail in tails {
+                            if compound_path_matches(path, tail) {
+                                matched_dotted.insert((c.name.clone(), tail.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub(super) fn index_scope_definitions(&mut self, scope: &MergedScope, scope_id: ScopeId<'_>) {
@@ -420,13 +534,16 @@ impl IndexedProgram {
                 }
                 ScopedDecl::Namespace(ns) => {
                     let mut rust_mod = sanitize_snake_ident(&ns.name.replace('.', "_"));
-                    if used_rust_names.contains(&rust_mod) || reserved_builders.contains(&rust_mod)
+                    if used_rust_names.contains(&rust_mod)
+                        || reserved_builders.contains(&rust_mod)
+                        || is_reserved_rust_crate_mod(&rust_mod)
                     {
                         let base = strip_raw_prefix(&rust_mod).to_owned();
                         rust_mod = format!("{base}_ns");
                         let mut n = 2usize;
                         while used_rust_names.contains(&rust_mod)
                             || reserved_builders.contains(&rust_mod)
+                            || is_reserved_rust_crate_mod(&rust_mod)
                         {
                             rust_mod = format!("{base}_ns_{n}");
                             n += 1;
@@ -820,4 +937,55 @@ impl IndexedProgram {
             }
         }
     }
+}
+
+fn collect_default_export_names(scope: &MergedScope, out: &mut Vec<String>) {
+    let mut push_unique = |name: &str| {
+        if !out.iter().any(|existing| existing == name) {
+            out.push(name.to_owned());
+        }
+    };
+    for decl in &scope.decls {
+        match decl {
+            ScopedDecl::Function(f) if f.export.is_default() => push_unique(&f.name),
+            ScopedDecl::Const(c) if c.export.is_default() => push_unique(&c.name),
+            ScopedDecl::Class(c) if c.export.is_default() => push_unique(&c.name),
+            ScopedDecl::Interface(i) if i.export.is_default() => push_unique(&i.name),
+            ScopedDecl::TypeAlias(t) if t.export.is_default() => push_unique(&t.name),
+            ScopedDecl::Enum(e) if e.export.is_default() => push_unique(&e.name),
+            ScopedDecl::Namespace(ns) if ns.export.is_default() => push_unique(&ns.name),
+            _ => {}
+        }
+    }
+}
+
+fn resolve_dotted_include_root(
+    requested: &str,
+    defined: &BTreeSet<String>,
+    default_export_names: &[String],
+) -> Option<(Vec<String>, String)> {
+    for (dot_idx, _) in requested.rmatch_indices('.') {
+        let prefix = &requested[..dot_idx];
+        let suffix = &requested[dot_idx + 1..];
+        if prefix.is_empty() || suffix.is_empty() {
+            continue;
+        }
+        if prefix == "default" {
+            let mut roots = Vec::new();
+            if defined.contains("default") {
+                roots.push("default".to_owned());
+            }
+            for def_name in default_export_names {
+                if !roots.iter().any(|r| r == def_name) {
+                    roots.push(def_name.clone());
+                }
+            }
+            if !roots.is_empty() {
+                return Some((roots, suffix.to_owned()));
+            }
+        } else if defined.contains(prefix) {
+            return Some((vec![prefix.to_owned()], suffix.to_owned()));
+        }
+    }
+    None
 }

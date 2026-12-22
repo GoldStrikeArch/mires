@@ -24,8 +24,14 @@ export interface MiresWebpackResolveData {
 }
 
 export interface MiresWebpackCompilation {
+  readonly errors?: Error[];
   readonly fileDependencies?: { add(path: string): unknown };
   readonly contextDependencies?: { add(path: string): unknown };
+  readonly hooks?: {
+    readonly seal?: {
+      tap(name: string, fn: () => void): void;
+    };
+  };
 }
 
 export interface MiresWebpackCompiler {
@@ -42,6 +48,9 @@ export interface MiresWebpackCompiler {
     };
     readonly watchRun?: {
       tapPromise(name: string, fn: (compiler: MiresWebpackCompiler) => Promise<void>): void;
+    };
+    readonly thisCompilation?: {
+      tap(name: string, fn: (compilation: MiresWebpackCompilation) => void): void;
     };
     readonly watchClose?: {
       tap(name: string, fn: () => void): void;

@@ -30,6 +30,13 @@ module.exports = function miresWebpackModuleLoader(source, inputSourceMap) {
     }
   };
 
+  const buildErr =
+    typeof session.getLastBuildError === "function" ? session.getLastBuildError() : null;
+  if (buildErr) {
+    finish(buildErr);
+    return;
+  }
+
   session
     .loadModule(this.resourcePath)
     .then((loaded) => {

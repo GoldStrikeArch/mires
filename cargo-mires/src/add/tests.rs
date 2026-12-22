@@ -321,7 +321,15 @@ mires-web = "0.1"
 [lints]
 workspace = true
 "#;
-    let (patched, notes) = patch_cargo_toml(existing, &deps, true, true);
+    let (patched, notes) = patch_cargo_toml(
+        existing,
+        &deps,
+        CargoPatchOptions {
+            include_react: true,
+            use_client: false,
+            has_src_lib: true,
+        },
+    );
     assert!(
         patched.contains("crate-type = [\"cdylib\", \"rlib\"]"),
         "{patched}"
@@ -650,4 +658,509 @@ fn vite_config_scanner_respects_exported_top_level_plugins_and_utf8() {
     assert!(esb_patched.contains("const helper = { plugins: [] };"));
     assert!(esb_patched.contains("nested: { plugins: [] }"));
     assert!(esb_patched.contains("plugins: [\n    miresEsbuildPlugin({ crateDir: \".\" }),]"));
+}
+
+#[test]
+fn preserves_package_json_key_order_and_indentation() {
+    // 1. Standard 2-space `package.json` with canonical non-alphabetical key order.
+    let root = temp_dir("pkg-order-2sp");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"ordered\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(root.join("src").join("lib.rs"), "").unwrap();
+    fs::write(
+        root.join("package.json"),
+        concat!(
+            "{\n",
+            "  \"name\": \"ordered-app\",\n",
+            "  \"version\": \"1.2.3\",\n",
+            "  \"private\": true,\n",
+            "  \"type\": \"module\",\n",
+            "  \"scripts\": {\n",
+            "    \"dev\": \"vite\",\n",
+            "    \"build\": \"tsc -b && vite build\",\n",
+            "    \"lint\": \"eslint .\"\n",
+            "  },\n",
+            "  \"dependencies\": {\n",
+            "    \"zod\": \"^3.23.0\",\n",
+            "    \"clsx\": \"^2.1.0\"\n",
+            "  },\n",
+            "  \"devDependencies\": {\n",
+            "    \"vite\": \"^6.0.0\",\n",
+            "    \"typescript\": \"^5.6.0\"\n",
+            "  }\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.join("vite.config.ts"),
+        "import { defineConfig } from \"vite\";\nexport default defineConfig({ plugins: [] });\n",
+    )
+    .unwrap();
+
+    add_to_project(&AddCliOptions {
+        path: root.clone(),
+        react: true,
+        vite: true,
+        ..AddCliOptions::default()
+    })
+    .unwrap();
+
+    let updated = fs::read_to_string(root.join("package.json")).unwrap();
+    assert!(updated.ends_with('\n'));
+
+    // Top-level key order is strictly preserved.
+    let top_keys = [
+        "\"name\": \"ordered-app\"",
+        "\"version\": \"1.2.3\"",
+        "\"private\": true",
+        "\"type\": \"module\"",
+        "\"scripts\": {",
+        "\"dependencies\": {",
+        "\"devDependencies\": {",
+    ];
+    let positions: Vec<usize> = top_keys
+        .iter()
+        .map(|needle| {
+            updated
+                .find(needle)
+                .unwrap_or_else(|| panic!("missing `{needle}` in:\n{updated}"))
+        })
+        .collect();
+    assert!(
+        positions.windows(2).all(|w| w[0] < w[1]),
+        "top-level package.json key order must be preserved:\n{updated}"
+    );
+
+    // Nested `scripts`, `dependencies`, and `devDependencies` keep original order with additions appended.
+    assert!(
+        updated.find("\"dev\": \"vite\"").unwrap()
+            < updated
+                .find("\"build\": \"cargo mires types && tsc -b && vite build\"")
+                .unwrap()
+    );
+    assert!(
+        updated
+            .find("\"build\": \"cargo mires types && tsc -b && vite build\"")
+            .unwrap()
+            < updated.find("\"lint\": \"eslint .\"").unwrap()
+    );
+    assert!(updated.find("\"zod\"").unwrap() < updated.find("\"clsx\"").unwrap());
+    assert!(updated.find("\"clsx\"").unwrap() < updated.find("\"react\"").unwrap());
+    assert!(updated.find("\"react\"").unwrap() < updated.find("\"react-dom\"").unwrap());
+    assert!(updated.find("\"vite\"").unwrap() < updated.find("\"typescript\"").unwrap());
+    assert!(updated.find("\"typescript\"").unwrap() < updated.find("\"unplugin-mires\"").unwrap());
+    assert!(
+        updated.find("\"unplugin-mires\"").unwrap()
+            < updated.find("\"@vitejs/plugin-react\"").unwrap()
+    );
+
+    let _ = fs::remove_dir_all(&root);
+
+    // 2. 4-space indentation + arrays/numbers/escapes are preserved losslessly.
+    let root4 = temp_dir("pkg-order-4sp");
+    fs::write(
+        root4.join("Cargo.toml"),
+        "[package]\nname = \"ordered4\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root4.join("package.json"),
+        concat!(
+            "{\n",
+            "    \"name\": \"ordered-4\",\n",
+            "    \"version\": \"0.1.0\",\n",
+            "    \"keywords\": [\n",
+            "        \"rust\",\n",
+            "        \"caf\\u00e9\"\n",
+            "    ],\n",
+            "    \"customCount\": 42.5,\n",
+            "    \"nullable\": null\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+
+    add_to_project(&AddCliOptions {
+        path: root4.clone(),
+        esbuild: true,
+        ..AddCliOptions::default()
+    })
+    .unwrap();
+
+    let updated4 = fs::read_to_string(root4.join("package.json")).unwrap();
+    assert!(
+        updated4.contains("\n    \"name\": \"ordered-4\","),
+        "4-space indentation must be preserved:\n{updated4}"
+    );
+    assert!(
+        updated4.contains("\n        \"unplugin-mires\":"),
+        "nested 4-space indentation must be preserved:\n{updated4}"
+    );
+    assert!(updated4.contains("\"customCount\": 42.5,"));
+    assert!(updated4.contains("\"nullable\": null,"));
+    let parsed4: serde_json::Value = serde_json::from_str(&updated4).unwrap();
+    assert_eq!(parsed4["keywords"], serde_json::json!(["rust", "café"]));
+    assert!(
+        updated4.find("\"name\"").unwrap() < updated4.find("\"version\"").unwrap()
+            && updated4.find("\"version\"").unwrap() < updated4.find("\"keywords\"").unwrap()
+            && updated4.find("\"keywords\"").unwrap() < updated4.find("\"customCount\"").unwrap()
+            && updated4.find("\"customCount\"").unwrap() < updated4.find("\"nullable\"").unwrap()
+            && updated4.find("\"nullable\"").unwrap()
+                < updated4.find("\"devDependencies\"").unwrap()
+    );
+
+    let _ = fs::remove_dir_all(&root4);
+}
+
+#[test]
+fn next_steps_use_package_flag_in_workspace_and_manifest_path_for_standalone_subdir() {
+    // 1. Cargo workspace member (`crates/rules`) -> `-p rules`.
+    let ws = temp_dir("ws-next-steps");
+    let rules_dir = ws.join("crates").join("rules");
+    fs::create_dir_all(rules_dir.join("src")).unwrap();
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*\"]\nexclude = [\"standalone\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        rules_dir.join("Cargo.toml"),
+        "[package]\nname = \"rules\" # workspace crate\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(rules_dir.join("src").join("lib.rs"), "").unwrap();
+
+    let rust_opts = AddCliOptions {
+        path: rules_dir,
+        ..AddCliOptions::default()
+    };
+    let ws_report = add_to_project(&rust_opts).unwrap();
+    assert_eq!(ws_report.package_name.as_deref(), Some("rules"));
+    assert!(ws_report.in_workspace);
+    assert_eq!(
+        next_steps_lines(&ws_report, &rust_opts),
+        vec![
+            "cargo test -p rules",
+            "cargo mires test -p rules",
+            "cargo mires build -p rules --release --npm",
+        ]
+    );
+    let vite_opts = AddCliOptions {
+        vite: true,
+        ..rust_opts.clone()
+    };
+    assert_eq!(
+        next_steps_lines(&ws_report, &vite_opts),
+        vec!["npm install", "cargo mires types -p rules", "npm run dev"]
+    );
+    let esbuild_opts = AddCliOptions {
+        esbuild: true,
+        ..rust_opts
+    };
+    assert_eq!(
+        next_steps_lines(&ws_report, &esbuild_opts),
+        vec![
+            "npm install",
+            "cargo mires types -p rules",
+            "node build.mjs"
+        ]
+    );
+
+    // 2. Excluded crate inside a workspace is treated as standalone.
+    let excluded_dir = ws.join("standalone");
+    fs::create_dir_all(excluded_dir.join("src")).unwrap();
+    fs::write(
+        excluded_dir.join("Cargo.toml"),
+        "[package]\nname = \"standalone\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let excluded_opts = AddCliOptions {
+        path: excluded_dir,
+        ..AddCliOptions::default()
+    };
+    let excluded_report = add_to_project(&excluded_opts).unwrap();
+    assert_eq!(excluded_report.package_name.as_deref(), Some("standalone"));
+    assert!(!excluded_report.in_workspace);
+
+    // 3. Standalone crate in a subdirectory -> `--manifest-path <dir>/Cargo.toml`.
+    let solo = temp_dir("standalone-next-steps");
+    fs::create_dir_all(solo.join("src")).unwrap();
+    fs::write(
+        solo.join("Cargo.toml"),
+        "[package]\nname = \"solo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let solo_opts = AddCliOptions {
+        path: solo.clone(),
+        ..AddCliOptions::default()
+    };
+    let solo_report = add_to_project(&solo_opts).unwrap();
+    assert_eq!(solo_report.package_name.as_deref(), Some("solo"));
+    assert!(!solo_report.in_workspace);
+    let expected_manifest = solo.join("Cargo.toml").display().to_string();
+    assert_eq!(
+        next_steps_lines(&solo_report, &solo_opts),
+        vec![
+            format!("cargo test --manifest-path {expected_manifest}"),
+            format!("cargo mires test --manifest-path {expected_manifest}"),
+            format!("cargo mires build --manifest-path {expected_manifest} --release --npm"),
+        ]
+    );
+    let solo_vite_opts = AddCliOptions {
+        vite: true,
+        ..solo_opts
+    };
+    assert_eq!(
+        next_steps_lines(&solo_report, &solo_vite_opts),
+        vec![
+            "npm install".to_owned(),
+            format!("cargo mires types --manifest-path {expected_manifest}"),
+            "npm run dev".to_owned(),
+        ]
+    );
+
+    // 4. Standalone crate at `.` -> plain commands without `-p` or `--manifest-path`.
+    let cwd_report = AddReport {
+        root: PathBuf::from("."),
+        package_name: Some("solo".to_owned()),
+        in_workspace: false,
+        actions: Vec::new(),
+        has_existing_exports: true,
+    };
+    assert_eq!(
+        next_steps_lines(&cwd_report, &AddCliOptions::default()),
+        vec![
+            "cargo test",
+            "cargo mires test",
+            "cargo mires build --release --npm",
+        ]
+    );
+    assert_eq!(
+        next_steps_lines(
+            &cwd_report,
+            &AddCliOptions {
+                nextjs: true,
+                ..AddCliOptions::default()
+            }
+        ),
+        vec!["npm install", "cargo mires types", "npm run dev"]
+    );
+
+    let _ = fs::remove_dir_all(&ws);
+    let _ = fs::remove_dir_all(&solo);
+}
+
+#[test]
+fn add_nextjs_persists_use_client_in_cargo_metadata() {
+    // 1. Fresh Cargo.toml gets `[package.metadata.mires]` with `use-client = true`.
+    let root = temp_dir("nextjs-use-client");
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"next-app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(root.join("package.json"), "{\"name\": \"next-app\"}\n").unwrap();
+
+    let opts = AddCliOptions {
+        path: root.clone(),
+        nextjs: true,
+        react: true,
+        ..AddCliOptions::default()
+    };
+    add_to_project(&opts).unwrap();
+    let cargo = fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    assert!(
+        cargo.contains(
+            "[package.metadata.mires]\nformat = \"esm\"\ndts = true\nuse-client = true\n"
+        ),
+        "expected use-client = true in [package.metadata.mires]:\n{cargo}"
+    );
+    // Idempotent on second run.
+    let second = add_to_project(&opts).unwrap();
+    assert!(second
+        .actions
+        .iter()
+        .all(|a| a.status == ActionStatus::Unchanged));
+
+    // 2. Existing `[package.metadata.mires]` without `use-client` gets `use-client = true` inserted.
+    let deps = DependencySpecs::resolve(None).unwrap();
+    let existing_meta = "[package]\nname = \"next-app\"\nversion = \"0.1.0\"\n\n[package.metadata.mires]\nformat = \"esm\"\ndts = true\n";
+    let (patched, notes) = patch_cargo_toml(
+        existing_meta,
+        &deps,
+        CargoPatchOptions {
+            include_react: true,
+            use_client: true,
+            has_src_lib: false,
+        },
+    );
+    assert!(patched.contains("use-client = true"), "{patched}");
+    assert!(
+        notes.iter().any(|n| n.contains("use-client = true")),
+        "{notes:?}"
+    );
+
+    // 3. Explicit `use-client = false` is preserved and not duplicated.
+    let explicit_false = "[package]\nname = \"next-app\"\nversion = \"0.1.0\"\n\n[package.metadata.mires]\nformat = \"esm\"\nuse-client = false\n";
+    let (kept, _) = patch_cargo_toml(
+        explicit_false,
+        &deps,
+        CargoPatchOptions {
+            include_react: false,
+            use_client: true,
+            has_src_lib: false,
+        },
+    );
+    assert!(kept.contains("use-client = false"), "{kept}");
+    assert!(!kept.contains("use-client = true"), "{kept}");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn add_with_js_bundler_ensures_target_in_gitignore() {
+    // 1. Missing `.gitignore`: `--dry-run` plans without writing; apply writes `mires-env.d.ts` + `/target`; re-run is idempotent.
+    let root = temp_dir("gitignore-target");
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"tw-app\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(root.join("package.json"), "{\"name\": \"tw-app\"}\n").unwrap();
+
+    let dry = add_to_project(&AddCliOptions {
+        path: root.clone(),
+        vite: true,
+        dry_run: true,
+        ..AddCliOptions::default()
+    })
+    .unwrap();
+    assert!(!root.join(".gitignore").exists());
+    assert!(dry.actions.iter().any(|a| a.path == root.join(".gitignore")
+        && a.status == ActionStatus::Created
+        && a.summary.contains("/target")));
+
+    add_to_project(&AddCliOptions {
+        path: root.clone(),
+        vite: true,
+        ..AddCliOptions::default()
+    })
+    .unwrap();
+    let gi = fs::read_to_string(root.join(".gitignore")).unwrap();
+    assert_eq!(gi, "mires-env.d.ts\n/target\n");
+
+    let second = add_to_project(&AddCliOptions {
+        path: root.clone(),
+        vite: true,
+        ..AddCliOptions::default()
+    })
+    .unwrap();
+    assert!(second
+        .actions
+        .iter()
+        .all(|a| a.status == ActionStatus::Unchanged));
+    let _ = fs::remove_dir_all(&root);
+
+    // 2. Existing `.gitignore` variants already ignoring `target` are left untouched for `/target`.
+    for existing in ["target\n", "/target\n", "target/\n", "/target/\n"] {
+        let dir = temp_dir("gitignore-already");
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"gi\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(dir.join("package.json"), "{\"name\": \"gi\"}\n").unwrap();
+        fs::write(
+            dir.join(".gitignore"),
+            format!("mires-env.d.ts\n{existing}"),
+        )
+        .unwrap();
+
+        let report = add_to_project(&AddCliOptions {
+            path: dir.clone(),
+            esbuild: true,
+            ..AddCliOptions::default()
+        })
+        .unwrap();
+        let gi_action = report
+            .actions
+            .iter()
+            .find(|a| a.path == dir.join(".gitignore"))
+            .unwrap();
+        assert_eq!(
+            gi_action.status,
+            ActionStatus::Unchanged,
+            "existing={existing:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join(".gitignore")).unwrap(),
+            format!("mires-env.d.ts\n{existing}")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 3. Commented `# /target` or unrelated `target-dir` does NOT count as ignoring `/target`.
+    let commented = temp_dir("gitignore-comment");
+    fs::write(
+        commented.join("Cargo.toml"),
+        "[package]\nname = \"gi-c\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(commented.join("package.json"), "{\"name\": \"gi-c\"}\n").unwrap();
+    fs::write(
+        commented.join(".gitignore"),
+        "# /target\ntarget-dir\nmires-env.d.ts\n",
+    )
+    .unwrap();
+    add_to_project(&AddCliOptions {
+        path: commented.clone(),
+        nextjs: true,
+        ..AddCliOptions::default()
+    })
+    .unwrap();
+    let updated_gi = fs::read_to_string(commented.join(".gitignore")).unwrap();
+    assert_eq!(
+        updated_gi,
+        "# /target\ntarget-dir\nmires-env.d.ts\n/target\n"
+    );
+    let _ = fs::remove_dir_all(&commented);
+
+    // 4. Subfolder crate updates BOTH `<js_root>/.gitignore` and `<crate_root>/.gitignore`.
+    let js_root = temp_dir("gitignore-sub");
+    let crate_dir = js_root.join("crates").join("ui");
+    fs::create_dir_all(crate_dir.join("src")).unwrap();
+    fs::write(
+        crate_dir.join("Cargo.toml"),
+        "[package]\nname = \"ui\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(js_root.join("package.json"), "{\"name\": \"web\"}\n").unwrap();
+    fs::write(js_root.join(".gitignore"), "node_modules\n").unwrap();
+
+    let opts = AddCliOptions {
+        path: crate_dir.clone(),
+        vite: true,
+        ..AddCliOptions::default()
+    };
+    add_to_project(&opts).unwrap();
+    assert_eq!(
+        fs::read_to_string(js_root.join(".gitignore")).unwrap(),
+        "node_modules\nmires-env.d.ts\n/target\n"
+    );
+    assert_eq!(
+        fs::read_to_string(crate_dir.join(".gitignore")).unwrap(),
+        "/target\n"
+    );
+    let rerun = add_to_project(&opts).unwrap();
+    assert!(rerun
+        .actions
+        .iter()
+        .all(|a| a.status == ActionStatus::Unchanged));
+
+    let _ = fs::remove_dir_all(&js_root);
 }

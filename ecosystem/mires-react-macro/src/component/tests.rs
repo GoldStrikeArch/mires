@@ -1006,3 +1006,282 @@ fn exported_component_prop_validation_includes_component_and_js_prop_context() {
         "rename_props = none must preserve snake_case prop name in error context:\n{snake}"
     );
 }
+
+#[test]
+fn rest_props_internal_and_exported_components_expand_cleanly() {
+    // Internal component with HTML button mixin + declared prop collision (`disabled`).
+    let internal = expand_ok(
+        "",
+        r#"pub fn ActionButton(
+            label: String,
+            disabled: Option<bool>,
+            /// Extra pass-through button props.
+            #[props(html = "button")]
+            rest: RestProps,
+        ) -> Element {
+            rsx! { <button disabled={disabled} {...rest}>{label}</button> }
+        }"#,
+    );
+    // Parameter attribute stripped from inner fn signature; only `label` is a required slot.
+    assert!(
+        internal.contains("pub fn ActionButton (label : String , disabled : Option < bool > , rest : RestProps ,)"),
+        "{internal}"
+    );
+    assert!(
+        internal.contains("pub struct __MiresBuilder_ActionButton < __MiresReq0 >"),
+        "{internal}"
+    );
+    assert!(
+        internal.contains("pub trait __MiresSpread_ActionButton"),
+        "{internal}"
+    );
+    assert!(internal.contains("pub fn __mires_attr"), "{internal}");
+    assert!(internal.contains("pub fn aria_label"), "{internal}");
+    assert!(internal.contains("pub fn on_click"), "{internal}");
+    assert!(internal.contains("pub fn class"), "{internal}");
+    assert!(internal.contains("pub fn rest"), "{internal}");
+    assert!(
+        internal.matches("pub fn disabled").count() == 1,
+        "declared `disabled` prop must not collide with button mixin `disabled`:\n{internal}"
+    );
+    assert!(
+        internal.contains("unwrap_or_else (:: mires_react :: __private :: RestProps :: new)"),
+        "{internal}"
+    );
+    assert!(
+        !internal.contains("register_component_with_ssr"),
+        "rest-prop components must skip root SSR registration:\n{internal}"
+    );
+
+    // Exported component with declared props + `#[props(html = "button")]`.
+    let exported = expand_ok(
+        "export",
+        r#"pub fn PrimaryBtn(
+            variant: String,
+            on_click: Option<Callback<MouseEvent>>,
+            #[props(html = "button")]
+            rest: RestProps,
+        ) -> Element {
+            rsx! { <button class={variant} on_click={on_click} {...rest} /> }
+        }"#,
+    );
+    let props_struct_start = exported
+        .find("pub struct PrimaryBtnProps")
+        .expect("emits PrimaryBtnProps");
+    let props_struct_end = exported[props_struct_start..]
+        .find('}')
+        .expect("closes PrimaryBtnProps");
+    let props_struct_def = &exported[props_struct_start..props_struct_start + props_struct_end];
+    assert!(
+        props_struct_def.contains("pub variant : String"),
+        "{props_struct_def}"
+    );
+    assert!(
+        props_struct_def.contains("pub on_click"),
+        "{props_struct_def}"
+    );
+    assert!(
+        !props_struct_def.contains("rest"),
+        "rest param must not appear as a named field on PrimaryBtnProps:\n{props_struct_def}"
+    );
+    assert!(
+        exported.contains("RawExportPropsWithExt < PrimaryBtnProps , :: mires_react :: __private :: RestButtonAttrs , >"),
+        "{exported}"
+    );
+    assert!(
+        exported
+            .contains(r#"extract_rest_props (__mires_raw_props , & ["variant" , "onClick"] ,)"#),
+        "{exported}"
+    );
+    let extract_pos = exported
+        .find("extract_rest_props")
+        .expect("extracts rest props");
+    let c0_pos = exported
+        .rfind("MemoCache :: new (0_u32)")
+        .expect("emits MemoCache anchor in export wrapper");
+    assert!(
+        extract_pos < c0_pos,
+        "extract_rest_props must run before MemoCache::new(0_u32):\n{exported}"
+    );
+    assert!(
+        exported.contains("for PrimaryBtnProps"),
+        "exported rest component must implement spread trait for PrimaryBtnProps:\n{exported}"
+    );
+
+    // Exported all-optional component with untyped `#[prop(rest)]`.
+    let all_opt = expand_ok(
+        "export",
+        r#"pub fn Tag(
+            label: Option<String>,
+            #[prop(rest)]
+            attrs: RestProps,
+        ) -> Element {
+            rsx! { <span {...attrs}>{label}</span> }
+        }"#,
+    );
+    assert!(
+        all_opt.contains("props : :: core :: option :: Option < :: mires_react :: __private :: RawExportPropsWithExt < TagProps , :: mires_react :: __private :: RestAnyAttrs , > >"),
+        "{all_opt}"
+    );
+    assert!(
+        all_opt.contains("if __mires_has_props { :: mires_react :: __private :: extract_rest_props (__mires_raw_props , & [\"label\"] ,)"),
+        "{all_opt}"
+    );
+
+    // Exported rest-only component (zero declared props) uses RawExportPropsOnlyExt and omits empty *Props struct.
+    let rest_only = expand_ok(
+        "export",
+        r#"pub fn NativeBtn(#[props(html = "button")] rest: RestProps) -> Element {
+            rsx! { <button {...rest} /> }
+        }"#,
+    );
+    assert!(
+        !rest_only.contains("struct NativeBtnProps"),
+        "rest-only exported component must not emit an empty NativeBtnProps struct:\n{rest_only}"
+    );
+    assert!(
+        rest_only.contains("props : :: core :: option :: Option < :: mires_react :: __private :: RawExportPropsOnlyExt < :: mires_react :: __private :: RestButtonAttrs , > >"),
+        "{rest_only}"
+    );
+    assert!(
+        rest_only.contains("extract_rest_props (__mires_raw_props , & [] ,)"),
+        "{rest_only}"
+    );
+    assert!(
+        rest_only.contains(
+            "props : :: core :: option :: Option < :: mires_react :: __private :: RestProps >"
+        ),
+        "{rest_only}"
+    );
+
+    // Rest parameter placed before declared params + `no_memo` + `#[prop(rest, svg)]`.
+    let rest_first_svg = expand_ok(
+        "export, no_memo",
+        r#"pub fn Icon(
+            #[prop(rest, svg)]
+            mut rest: RestProps,
+            size: u32,
+        ) -> Element {
+            let _ = &mut rest;
+            rsx! { <svg width={size} {...rest} /> }
+        }"#,
+    );
+    assert!(
+        rest_first_svg.contains(
+            "RawExportPropsWithExt < IconProps , :: mires_react :: __private :: RestSvgAttrs , >"
+        ),
+        "{rest_first_svg}"
+    );
+    assert!(
+        rest_first_svg.contains("Icon (__mires_raw_rest ,"),
+        "uncached export forward must preserve rest parameter position:\n{rest_first_svg}"
+    );
+
+    // Exported `island` component with `#[props(html = "input")]`.
+    let island_input = expand_ok(
+        "export, island",
+        r#"pub fn Field(
+            name: String,
+            #[props(html = "input")]
+            rest: RestProps,
+        ) -> Element {
+            rsx! { <input name={name} {...rest} /> }
+        }"#,
+    );
+    assert!(island_input.contains("RestInputAttrs"), "{island_input}");
+    let island_start = island_input
+        .find("fn __mires_island_body_Field")
+        .expect("emits island body");
+    assert!(
+        island_input[island_start..].contains("extract_rest_props"),
+        "island body must extract rest props:\n{}",
+        &island_input[island_start..]
+    );
+
+    // Generic internal component with type + const generics + `#[props(html)]`.
+    let generic_rest = expand_ok(
+        "",
+        r#"pub fn GenericCard<T: Clone + 'static, const N: usize>(
+            item: T,
+            #[props(html)]
+            rest: RestProps,
+        ) -> Element {
+            let _ = (item, N);
+            rsx! { <div {...rest} /> }
+        }"#,
+    );
+    assert!(
+        generic_rest.contains(
+            "impl < '__mires_lt , T , __MiresReq0 , const N : usize > __MiresSpread_GenericCard"
+        ),
+        "{generic_rest}"
+    );
+}
+
+#[test]
+fn rest_props_rejects_invalid_attribute_combinations() {
+    assert!(expand_err(
+        "",
+        "fn A(#[prop(rest)] a: RestProps, #[props(html)] b: RestProps) -> Element { todo!() }"
+    )
+    .contains("only one rest props parameter"));
+    assert!(expand_err(
+        "",
+        "fn A(#[prop(rest, into)] a: RestProps) -> Element { todo!() }"
+    )
+    .contains("cannot combine rest props"));
+    assert!(expand_err(
+        "",
+        "fn A(#[props(html)] #[prop(into)] a: RestProps) -> Element { todo!() }"
+    )
+    .contains("cannot combine rest props"));
+    assert!(expand_err(
+        "",
+        "fn A(#[prop(rest, default)] a: RestProps) -> Element { todo!() }"
+    )
+    .contains("cannot combine rest props"));
+    assert!(expand_err(
+        "",
+        "fn A(#[props(html)] #[prop(default)] a: RestProps) -> Element { todo!() }"
+    )
+    .contains("cannot combine rest props"));
+    assert!(expand_err(
+        "",
+        "fn A(#[prop(rest)] a: Option<RestProps>) -> Element { todo!() }"
+    )
+    .contains("not `Option<...>`"));
+    assert!(expand_err(
+        "",
+        r#"fn A(#[prop(rest = "button")] a: RestProps) -> Element { todo!() }"#
+    )
+    .contains("takes no value"));
+    assert!(expand_err(
+        "",
+        r#"fn A(#[prop(html = "button")] a: RestProps) -> Element { todo!() }"#
+    )
+    .contains("requires `rest`"));
+    assert!(expand_err(
+        "",
+        "fn A(#[prop(rest, rest)] a: RestProps) -> Element { todo!() }"
+    )
+    .contains("duplicate `rest`"));
+    assert!(
+        expand_err("", "fn A(#[props()] a: RestProps) -> Element { todo!() }")
+            .contains("requires a mixin")
+    );
+    assert!(expand_err(
+        "",
+        "fn A(#[props(html, svg)] a: RestProps) -> Element { todo!() }"
+    )
+    .contains("accepts only one mixin"));
+    assert!(expand_err(
+        "",
+        "fn A(#[prop(rest)] #[props(html)] a: RestProps) -> Element { todo!() }"
+    )
+    .contains("duplicate rest props attribute"));
+    assert!(expand_err(
+        "",
+        "fn A(#[prop(rest, html, svg)] a: RestProps) -> Element { todo!() }"
+    )
+    .contains("duplicate HTML/SVG mixin"));
+}

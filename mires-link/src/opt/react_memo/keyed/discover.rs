@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use mires_marker_abi::descriptor::{BindingRoot, JsOp, MemberRoot};
+use mires_marker_abi::descriptor::{BindingRoot, JsOp};
 use mires_marker_abi::host::HostIntrinsic;
 use mires_object::index_vec::IndexVec;
 use mires_object::jir::semantic::{CallSemantic, TypeId};
@@ -11,11 +11,9 @@ use mires_object::jir::types::{TypeKind, TypeTable};
 
 use crate::analysis::heap::HeapPlan;
 use crate::item::JsName;
-use crate::jir::decline::Decline;
 use crate::jir::interns::Interns;
 use crate::jir::repr::{
-    CellId, Dominators, Func, Op, OpKind, PreAbi, RBlockId, RCallee, RTerm, Root, ValueId,
-    VerifiedFunc,
+    CellId, Dominators, Func, Op, OpKind, RBlockId, RCallee, RTerm, Root, ValueId,
 };
 use crate::lower::js::host::ItemIndex;
 use crate::opt::cfg::Cfg;
@@ -24,9 +22,9 @@ use crate::opt::memo_slots::{call_host_intrinsic, is_memo_cache_alloc};
 use super::super::analysis::{eq_class_of, match_react_element_objlit, EqClass, ProgramReactFacts};
 use super::super::callbacks::static_str_of;
 use super::super::common::{
-    blocks_in_loops, build_defs_and_uses, const_u32_val, is_direct_react_hook_call,
-    is_host_handle_like, is_jsx_element_creation_call, resolve_closure_fn_name,
-    single_non_zst_field, DefsAndUses,
+    blocks_in_loops, build_defs_and_uses, collect_host_mutations, const_u32_val,
+    is_direct_react_hook_call, is_host_handle_like, is_jsx_element_creation_call,
+    resolve_closure_fn_name, single_non_zst_field, DefsAndUses,
 };
 use super::super::read_only::is_effectively_noop_drop;
 use super::slice::{find_innermost_loop_containing, is_valid_map_key_ty};
@@ -1432,13 +1430,13 @@ fn is_immutably_freeze_for_borrow(types: &TypeTable, ty: TypeId, depth: u8) -> b
 }
 
 pub(super) fn build_func_mut_info(
+    env: &KeyedProgramEnv<'_>,
     func: &Func,
     interns: &Interns,
-    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
-    heap: &HeapPlan,
-    du: &DefsAndUses,
     doms: &Dominators,
 ) -> FuncMutInfo {
+    let funcs = env.funcs;
+    let heap = env.heap;
     let types = &interns.types;
     let n_cells = func.cells.len();
     let mut cell_stores: IndexVec<CellId, Vec<(RBlockId, usize, ValueId)>> =
@@ -1533,44 +1531,28 @@ pub(super) fn build_func_mut_info(
                         cell_has_real_drop[*cell] = true;
                     }
                 }
-                OpKind::Call { args, .. } => {
-                    let mutates_first_arg = matches!(
-                        call_host_intrinsic(op, interns),
-                        Some(HostIntrinsic::SlotSet | HostIntrinsic::PropSet)
-                    ) || super::super::common::decode_extern_desc(
-                        op, interns,
-                    )
-                    .is_some_and(|desc| {
-                        matches!(
-                            desc.op,
-                            JsOp::Method {
-                                root: MemberRoot::Argument,
-                                ..
-                            }
-                        ) && matches!(
-                            desc.name.as_str(),
-                            "push"
-                                | "pop"
-                                | "splice"
-                                | "shift"
-                                | "unshift"
-                                | "set"
-                                | "delete"
-                                | "clear"
-                                | "reverse"
-                                | "sort"
-                                | "fill"
-                        )
-                    });
-                    if mutates_first_arg {
-                        if let Some(&recv) = args.first() {
-                            let root = peel_copy_move_wrappers(func, interns, &du.defs, recv);
-                            val_mut_locs[root].push((b_idx, o_idx));
-                        }
-                    }
-                }
                 _ => {}
             }
+        }
+    }
+
+    let host_muts = collect_host_mutations(
+        func,
+        interns,
+        env.items,
+        &env.facts.host_args_readonly,
+        &env.facts.produces_jsx,
+    );
+    for (v, locs) in host_muts.val_mut_locs.iter_enumerated() {
+        for &loc in locs {
+            if !val_mut_locs[v].contains(&loc) {
+                val_mut_locs[v].push(loc);
+            }
+        }
+    }
+    for (c, locs) in host_muts.cell_mut_locs.iter_enumerated() {
+        if !locs.is_empty() {
+            cell_mutated_in_place[c] = true;
         }
     }
 
@@ -1580,6 +1562,7 @@ pub(super) fn build_func_mut_info(
         cell_drop_locs,
         cell_mutated_in_place,
         val_mut_locs,
+        val_mut_fields: host_muts.val_mut_fields,
         cell_has_real_drop,
         move_locs,
         param_block,

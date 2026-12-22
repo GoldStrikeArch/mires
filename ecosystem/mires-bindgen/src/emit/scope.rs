@@ -1,5 +1,6 @@
 //! Scope partitioning, declaration merging, symbol tables, and `--include` filtering.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ast::{
@@ -8,6 +9,7 @@ use crate::ast::{
 };
 use crate::{BindgenOptions, ImportMode};
 
+use super::deps::collect_scope_dependencies;
 use super::rust_type::RustType;
 use super::ts_ops::{
     has_construct_signature, merge_ctor_interface_into_class, merge_interface_into_class,
@@ -137,7 +139,126 @@ pub(super) enum ScopedDecl {
 pub(super) struct MergedNamespace {
     pub(super) doc: Option<String>,
     pub(super) name: String,
+    pub(super) export: ExportKind,
     pub(super) scope: MergedScope,
+}
+
+/// Active `--include` filtering policy resolved against the program's top-level declarations.
+#[derive(Clone, Debug, Default)]
+pub(super) struct IncludeFilter {
+    /// Whole top-level symbols explicitly requested (including concrete names resolved from
+    /// `--include default`).
+    pub(super) whole_roots: BTreeSet<String>,
+    /// Transitive closure of top-level symbol names needed by all requested targets.
+    pub(super) retained_roots: BTreeSet<String>,
+    /// Dotted member path tails requested per resolved top-level root symbol (e.g.
+    /// `"motion" => {"div", "span"}`, `"Form" => {"Field.Label"}`). Only applies when the root is
+    /// not in `whole_roots`.
+    pub(super) member_filters: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// Member-level selection state inside a namespace or compound component.
+#[derive(Clone, Debug)]
+pub(super) enum ScopeMemberSelection<'a> {
+    /// Emit all declarations in this scope (no `--include`, or the enclosing root was requested whole).
+    All,
+    /// Only emit members matching these dotted path tails (plus transitively referenced types).
+    Filtered(Cow<'a, BTreeSet<String>>),
+    /// Scope was pulled in solely as a transitive dependency; emit only referenced types.
+    ReferencedOnly,
+}
+
+impl IncludeFilter {
+    /// Returns whether a compound component under `root_name` should be emitted.
+    ///
+    /// `compound_path` is `None` for the root component itself (e.g. `Form`) and `Some("div")` /
+    /// `Some("Field.Label")` for compound sub-components.
+    pub(super) fn allows_compound_component(
+        &self,
+        root_name: &str,
+        compound_path: Option<&str>,
+    ) -> bool {
+        if self.whole_roots.contains(root_name) {
+            return true;
+        }
+        let Some(tails) = self.member_filters.get(root_name) else {
+            return false;
+        };
+        let Some(path) = compound_path else {
+            return false;
+        };
+        tails.iter().any(|tail| compound_path_matches(path, tail))
+    }
+
+    /// Returns `true` when `root_name` was retained solely for dotted member selection (never
+    /// requested as a whole root value).
+    pub(super) fn is_dotted_only_root(&self, root_name: &str) -> bool {
+        !self.whole_roots.contains(root_name) && self.member_filters.contains_key(root_name)
+    }
+
+    /// Returns the selection state for a top-level namespace `ns_name`.
+    pub(super) fn root_namespace_selection(&self, ns_name: &str) -> ScopeMemberSelection<'_> {
+        let head = ns_name.split('.').next().unwrap_or(ns_name);
+        if self.whole_roots.contains(ns_name) || self.whole_roots.contains(head) {
+            return ScopeMemberSelection::All;
+        }
+        if let Some(tails) = self.member_filters.get(ns_name) {
+            return ScopeMemberSelection::Filtered(Cow::Borrowed(tails));
+        }
+        if let Some(tails) = self.member_filters.get(head) {
+            let rest_prefix = ns_name
+                .strip_prefix(head)
+                .and_then(|s| s.strip_prefix('.'))
+                .unwrap_or("");
+            if !rest_prefix.is_empty() {
+                return match step_member_tails(tails, rest_prefix) {
+                    Some(None) => ScopeMemberSelection::All,
+                    Some(Some(sub)) => ScopeMemberSelection::Filtered(Cow::Owned(sub)),
+                    None => ScopeMemberSelection::ReferencedOnly,
+                };
+            }
+        }
+        ScopeMemberSelection::ReferencedOnly
+    }
+}
+
+/// Returns `true` when a compound sub-component path (`"div"`, `"Field.Label"`) matches a
+/// requested dotted member tail (`"div"`, `"Field"`, `"Field.Label"`).
+pub(super) fn compound_path_matches(compound_path: &str, requested_tail: &str) -> bool {
+    compound_path == requested_tail
+        || compound_path
+            .strip_prefix(requested_tail)
+            .is_some_and(|rest| rest.starts_with('.'))
+}
+
+/// Steps a set of dotted member tails into child `child_name`.
+///
+/// Returns `None` if no tail selects `child_name`, `Some(None)` if `child_name` itself was
+/// selected whole, or `Some(Some(nested_tails))` if only nested members under `child_name.*` were
+/// selected.
+pub(super) fn step_member_tails(
+    tails: &BTreeSet<String>,
+    child_name: &str,
+) -> Option<Option<BTreeSet<String>>> {
+    if tails.contains(child_name) {
+        return Some(None);
+    }
+    let mut nested = BTreeSet::new();
+    for tail in tails {
+        if let Some(rest) = tail
+            .strip_prefix(child_name)
+            .and_then(|s| s.strip_prefix('.'))
+        {
+            if !rest.is_empty() {
+                nested.insert(rest.to_owned());
+            }
+        }
+    }
+    if nested.is_empty() {
+        None
+    } else {
+        Some(Some(nested))
+    }
 }
 
 /// Merged declarations belonging to one Rust module scope and one JS binding target.
@@ -362,6 +483,7 @@ pub(super) fn merge_items(
                 decls.push(ScopedDecl::Namespace(MergedNamespace {
                     doc: ns.doc,
                     name: ns.name,
+                    export: ns.export,
                     scope: sub_scope,
                 }));
             }
@@ -455,22 +577,213 @@ fn promote_paired_ctor_interfaces(
 
 pub(super) fn filter_scope(
     mut scope: MergedScope,
-    retained: Option<&BTreeSet<String>>,
+    include_filter: Option<&IncludeFilter>,
+    matched_dotted: &mut BTreeSet<(String, String)>,
 ) -> MergedScope {
-    let Some(keep) = retained else {
+    let Some(filter) = include_filter else {
         return scope;
     };
-    scope.decls.retain(|decl| match decl {
-        ScopedDecl::Function(f) => keep.contains(&f.name),
-        ScopedDecl::Const(c) => keep.contains(&c.name),
-        ScopedDecl::Class(c) => keep.contains(&c.name),
-        ScopedDecl::Interface(i) => keep.contains(&i.name),
-        ScopedDecl::TypeAlias(t) => keep.contains(&t.name),
-        ScopedDecl::Enum(e) => keep.contains(&e.name),
-        ScopedDecl::Namespace(ns) => {
-            let head = ns.name.split('.').next().unwrap_or(&ns.name);
-            keep.contains(&ns.name) || keep.contains(head)
+    let keep = &filter.retained_roots;
+    let mut next_decls = Vec::with_capacity(scope.decls.len());
+    for decl in scope.decls.drain(..) {
+        match decl {
+            ScopedDecl::Function(f) => {
+                if keep.contains(&f.name) && !filter.is_dotted_only_root(&f.name) {
+                    next_decls.push(ScopedDecl::Function(f));
+                }
+            }
+            ScopedDecl::Const(c) => {
+                if keep.contains(&c.name) {
+                    next_decls.push(ScopedDecl::Const(c));
+                }
+            }
+            ScopedDecl::Class(c) => {
+                if keep.contains(&c.name) {
+                    next_decls.push(ScopedDecl::Class(c));
+                }
+            }
+            ScopedDecl::Interface(i) => {
+                if keep.contains(&i.name) {
+                    next_decls.push(ScopedDecl::Interface(i));
+                }
+            }
+            ScopedDecl::TypeAlias(t) => {
+                if keep.contains(&t.name) {
+                    next_decls.push(ScopedDecl::TypeAlias(t));
+                }
+            }
+            ScopedDecl::Enum(e) => {
+                if keep.contains(&e.name) {
+                    next_decls.push(ScopedDecl::Enum(e));
+                }
+            }
+            ScopedDecl::Namespace(mut ns) => {
+                let head = ns.name.split('.').next().unwrap_or(&ns.name);
+                if !(keep.contains(&ns.name) || keep.contains(head)) {
+                    continue;
+                }
+                if filter.whole_roots.contains(&ns.name) || filter.whole_roots.contains(head) {
+                    next_decls.push(ScopedDecl::Namespace(ns));
+                } else if let Some(tails) = filter.member_filters.get(&ns.name) {
+                    let (filtered_sub, local_matched) = filter_namespace_scope(ns.scope, tails);
+                    for matched_tail in local_matched {
+                        matched_dotted.insert((ns.name.clone(), matched_tail));
+                    }
+                    ns.scope = filtered_sub;
+                    if !ns.scope.is_empty() {
+                        next_decls.push(ScopedDecl::Namespace(ns));
+                    }
+                } else if let Some(tails) = filter.member_filters.get(head) {
+                    // Dotted namespace declaration like `declare namespace A.B { ... }` matched by
+                    // `--include A.B.foo` when `A` was chosen as root.
+                    let rest_prefix = ns
+                        .name
+                        .strip_prefix(head)
+                        .and_then(|s| s.strip_prefix('.'))
+                        .unwrap_or("");
+                    if !rest_prefix.is_empty() {
+                        if let Some(step) = step_member_tails(tails, rest_prefix) {
+                            match step {
+                                None => {
+                                    matched_dotted
+                                        .insert((head.to_owned(), rest_prefix.to_owned()));
+                                    next_decls.push(ScopedDecl::Namespace(ns));
+                                }
+                                Some(sub_tails) => {
+                                    let (filtered_sub, local_matched) =
+                                        filter_namespace_scope(ns.scope, &sub_tails);
+                                    for matched_tail in local_matched {
+                                        matched_dotted.insert((
+                                            head.to_owned(),
+                                            format!("{rest_prefix}.{matched_tail}"),
+                                        ));
+                                    }
+                                    ns.scope = filtered_sub;
+                                    if !ns.scope.is_empty() {
+                                        next_decls.push(ScopedDecl::Namespace(ns));
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    next_decls.push(ScopedDecl::Namespace(ns));
+                } else {
+                    // Namespace pulled in purely as a transitive dependency (e.g. `read(): Ns.Row`).
+                    // Keep its type declarations so `TypePruning::RetainReferenced` retains only
+                    // referenced items and prunes the rest.
+                    ns.scope.decls.retain(|d| {
+                        matches!(
+                            d,
+                            ScopedDecl::Interface(_)
+                                | ScopedDecl::TypeAlias(_)
+                                | ScopedDecl::Enum(_)
+                                | ScopedDecl::Class(_)
+                                | ScopedDecl::Namespace(_)
+                        )
+                    });
+                    if !ns.scope.is_empty() {
+                        next_decls.push(ScopedDecl::Namespace(ns));
+                    }
+                }
+            }
         }
-    });
+    }
+    scope.decls = next_decls;
     scope
+}
+
+fn filter_namespace_scope(
+    mut scope: MergedScope,
+    tails: &BTreeSet<String>,
+) -> (MergedScope, BTreeSet<String>) {
+    let mut defined = BTreeSet::new();
+    let mut deps: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    collect_scope_dependencies(&scope, &mut defined, &mut deps);
+
+    let mut matched_tails = BTreeSet::new();
+    let mut local_whole = BTreeSet::new();
+    let mut sub_filters: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut retained = BTreeSet::new();
+    let mut queue = std::collections::VecDeque::new();
+
+    for tail in tails {
+        if defined.contains(tail) {
+            matched_tails.insert(tail.clone());
+            local_whole.insert(tail.clone());
+            if retained.insert(tail.clone()) {
+                queue.push_back(tail.clone());
+            }
+            continue;
+        }
+        // Try longest matching prefix split (`Sub.Nested.fn` -> `("Sub.Nested", "fn")` then `("Sub", "Nested.fn")`).
+        for (dot_idx, _) in tail.rmatch_indices('.') {
+            let prefix = &tail[..dot_idx];
+            let suffix = &tail[dot_idx + 1..];
+            if !prefix.is_empty() && !suffix.is_empty() && defined.contains(prefix) {
+                sub_filters
+                    .entry(prefix.to_owned())
+                    .or_default()
+                    .insert(suffix.to_owned());
+                if retained.insert(prefix.to_owned()) {
+                    queue.push_back(prefix.to_owned());
+                }
+                break;
+            }
+        }
+    }
+
+    while let Some(name) = queue.pop_front() {
+        if let Some(referenced) = deps.get(&name) {
+            for dep in referenced {
+                if defined.contains(dep) && retained.insert(dep.clone()) {
+                    queue.push_back(dep.clone());
+                }
+            }
+        }
+    }
+
+    let mut next_decls = Vec::with_capacity(scope.decls.len());
+    for decl in scope.decls.drain(..) {
+        match decl {
+            ScopedDecl::Function(f) => {
+                if local_whole.contains(&f.name) {
+                    next_decls.push(ScopedDecl::Function(f));
+                }
+            }
+            ScopedDecl::Const(c) => {
+                if local_whole.contains(&c.name) || sub_filters.contains_key(&c.name) {
+                    next_decls.push(ScopedDecl::Const(c));
+                }
+            }
+            ScopedDecl::Class(c) => {
+                if retained.contains(&c.name) {
+                    next_decls.push(ScopedDecl::Class(c));
+                }
+            }
+            // Keep type decls in scope so `TypePruning::RetainReferenced` retains all types
+            // referenced by selected namespace members or root components and prunes the rest.
+            ScopedDecl::Interface(i) => next_decls.push(ScopedDecl::Interface(i)),
+            ScopedDecl::TypeAlias(t) => next_decls.push(ScopedDecl::TypeAlias(t)),
+            ScopedDecl::Enum(e) => next_decls.push(ScopedDecl::Enum(e)),
+            ScopedDecl::Namespace(mut sub_ns) => {
+                if local_whole.contains(&sub_ns.name) {
+                    next_decls.push(ScopedDecl::Namespace(sub_ns));
+                } else if let Some(sub_tails) = sub_filters.get(&sub_ns.name) {
+                    let (filtered, sub_matched) = filter_namespace_scope(sub_ns.scope, sub_tails);
+                    for m in sub_matched {
+                        matched_tails.insert(format!("{}.{m}", sub_ns.name));
+                    }
+                    sub_ns.scope = filtered;
+                    if !sub_ns.scope.is_empty() {
+                        next_decls.push(ScopedDecl::Namespace(sub_ns));
+                    }
+                } else if retained.contains(&sub_ns.name) {
+                    next_decls.push(ScopedDecl::Namespace(sub_ns));
+                }
+            }
+        }
+    }
+    scope.decls = next_decls;
+    (scope, matched_tails)
 }

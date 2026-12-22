@@ -8,7 +8,9 @@ use crate::props_common::{
     strip_raw_ident, unwrap_type_group, PropDefault, PropShape, RenameProps,
 };
 
-use super::parse::{ComponentAttr, ComponentParam, ExportSpec, RenderMode};
+use super::parse::{
+    ComponentAttr, ComponentParam, ComponentParamKind, ExportSpec, RenderMode, RestPropsKind,
+};
 
 /// Recognizes `Callback` / `Callback<()>` / `Callback<T>` (bare or qualified with `mires_react`).
 enum CallbackArg<'a> {
@@ -107,11 +109,21 @@ pub(super) struct ExportWrapperCtx<'a> {
 
 struct ExportPropPlan<'a> {
     param: &'a ComponentParam,
+    js_key: String,
     raw_ident: Ident,
     struct_field: TokenStream,
     fwd_expr: TokenStream,
     none_expr: Option<TokenStream>,
     decode_expr: TokenStream,
+}
+
+enum ExportParamPlan<'a> {
+    Declared(ExportPropPlan<'a>),
+    Rest {
+        param: &'a ComponentParam,
+        raw_ident: Ident,
+        kind: &'a RestPropsKind,
+    },
 }
 
 fn export_callback_field(ty: &Type, wrap_option: bool) -> (TokenStream, Option<TokenStream>) {
@@ -133,15 +145,27 @@ fn export_callback_field(ty: &Type, wrap_option: bool) -> (TokenStream, Option<T
     }
 }
 
-fn build_export_prop_plan<'a>(
+fn build_export_param_plan<'a>(
     p: &'a ComponentParam,
     display_name: &str,
     rename_props: RenameProps,
-) -> ExportPropPlan<'a> {
+) -> ExportParamPlan<'a> {
     let id = &p.ident;
     let raw_prop_name = strip_raw_ident(id);
-    let js_key = rename_export_prop_key(id, rename_props);
     let raw_ident = format_ident!("__mires_raw_{raw_prop_name}", span = Span::mixed_site());
+
+    let shape = match &p.kind {
+        ComponentParamKind::Rest { kind } => {
+            return ExportParamPlan::Rest {
+                param: p,
+                raw_ident,
+                kind,
+            };
+        }
+        ComponentParamKind::Declared { shape, .. } => shape.as_ref(),
+    };
+
+    let js_key = rename_export_prop_key(id, rename_props);
     let p_docs = &p.doc_attrs;
 
     let decode = |field_ty: &TokenStream| {
@@ -155,7 +179,7 @@ fn build_export_prop_plan<'a>(
         }
     };
 
-    let (field_ty, fwd_expr, none_expr, decode_expr) = match &p.shape {
+    let (field_ty, fwd_expr, none_expr, decode_expr) = match shape {
         PropShape::Optional { inner, default } => {
             let (field_ty, map_fn) = export_callback_field(inner, true);
             let raw_decode = decode(&field_ty);
@@ -214,8 +238,9 @@ fn build_export_prop_plan<'a>(
         }
     };
 
-    ExportPropPlan {
+    ExportParamPlan::Declared(ExportPropPlan {
         param: p,
+        js_key,
         raw_ident,
         struct_field: quote! {
             #(#p_docs)*
@@ -224,7 +249,7 @@ fn build_export_prop_plan<'a>(
         fwd_expr,
         none_expr,
         decode_expr,
-    }
+    })
 }
 
 pub(super) fn emit_export_props_wrapper(ctx: &ExportWrapperCtx<'_>) -> TokenStream {
@@ -259,24 +284,39 @@ pub(super) fn emit_export_props_wrapper(ctx: &ExportWrapperCtx<'_>) -> TokenStre
         },
     };
 
-    let plans: Vec<ExportPropPlan<'_>> = params
+    let plans: Vec<ExportParamPlan<'_>> = params
         .iter()
-        .map(|p| build_export_prop_plan(p, display_name, rename_props))
+        .map(|p| build_export_param_plan(p, display_name, rename_props))
         .collect();
+    let has_declared = plans
+        .iter()
+        .any(|plan| matches!(plan, ExportParamPlan::Declared(_)));
+    let all_optional = params.iter().all(ComponentParam::is_optional);
+
     let mut struct_fields = Vec::with_capacity(plans.len());
     let mut forwarded_args = Vec::with_capacity(plans.len());
     let mut from_fields = Vec::with_capacity(plans.len());
     let mut none_args = Vec::with_capacity(plans.len());
-    let all_optional = params.iter().all(ComponentParam::is_optional);
 
     for plan in &plans {
-        let id = &plan.param.ident;
-        let fwd_expr = &plan.fwd_expr;
-        struct_fields.push(plan.struct_field.clone());
-        from_fields.push(quote! { #id: #fwd_expr });
-        forwarded_args.push(fwd_expr.clone());
-        if let Some(n) = &plan.none_expr {
-            none_args.push(n.clone());
+        match plan {
+            ExportParamPlan::Declared(prop) => {
+                let id = &prop.param.ident;
+                let fwd_expr = &prop.fwd_expr;
+                struct_fields.push(prop.struct_field.clone());
+                from_fields.push(quote! { #id: #fwd_expr });
+                forwarded_args.push(fwd_expr.clone());
+                if let Some(n) = &prop.none_expr {
+                    none_args.push(n.clone());
+                }
+            }
+            ExportParamPlan::Rest { param, .. } => {
+                let id = &param.ident;
+                let empty_rest = quote! { ::mires_react::__private::RestProps::new() };
+                from_fields.push(quote! { #id: #empty_rest });
+                forwarded_args.push(empty_rest.clone());
+                none_args.push(empty_rest);
+            }
         }
     }
 
@@ -287,7 +327,24 @@ pub(super) fn emit_export_props_wrapper(ctx: &ExportWrapperCtx<'_>) -> TokenStre
         }
     });
 
-    let wrapper_fn_host = if all_optional {
+    let wrapper_fn_host = if !has_declared {
+        quote! {
+            #(#cfg_attrs)*
+            #[allow(
+                non_snake_case,
+                dead_code,
+                reason = "host-side rest-only props wrapper for JS-exported React component"
+            )]
+            #(#doc_attrs)*
+            #[doc(hidden)]
+            #vis fn #wrapper_ident(
+                props: ::core::option::Option<::mires_react::__private::RestProps>,
+            ) -> ::mires_react::__private::Element {
+                #sig_stmt
+                #fn_ident(props.unwrap_or_default())
+            }
+        }
+    } else if all_optional {
         quote! {
             #(#cfg_attrs)*
             #[allow(
@@ -329,35 +386,42 @@ pub(super) fn emit_export_props_wrapper(ctx: &ExportWrapperCtx<'_>) -> TokenStre
 
     let wrapper_fn_mires = emit_export_mires_wrapper(
         ctx,
-        &props_struct_ident,
+        has_declared.then_some(&props_struct_ident),
         &wrapper_ident,
         &js_export_fn_attr,
         &plans,
     );
 
-    quote! {
-        #(#cfg_attrs)*
-        #props_export_attr
-        #[allow(
-            non_camel_case_types,
-            non_snake_case,
-            dead_code,
-            reason = "generated JS-exported React component props struct"
-        )]
-        #vis struct #props_struct_ident {
-            #(#struct_fields,)*
-        }
+    let props_struct_and_from = if has_declared {
+        quote! {
+            #(#cfg_attrs)*
+            #props_export_attr
+            #[allow(
+                non_camel_case_types,
+                non_snake_case,
+                dead_code,
+                reason = "generated JS-exported React component props struct"
+            )]
+            #vis struct #props_struct_ident {
+                #(#struct_fields,)*
+            }
 
-        #(#cfg_attrs)*
-        impl ::core::convert::From<#props_struct_ident> for #internal_props_ident {
-            #[inline]
-            fn from(__mires_props: #props_struct_ident) -> Self {
-                Self {
-                    #(#from_fields,)*
+            #(#cfg_attrs)*
+            impl ::core::convert::From<#props_struct_ident> for #internal_props_ident {
+                #[inline]
+                fn from(__mires_props: #props_struct_ident) -> Self {
+                    Self {
+                        #(#from_fields,)*
+                    }
                 }
             }
         }
+    } else {
+        quote! {}
+    };
 
+    quote! {
+        #props_struct_and_from
         #wrapper_fn_host
         #wrapper_fn_mires
     }
@@ -365,20 +429,15 @@ pub(super) fn emit_export_props_wrapper(ctx: &ExportWrapperCtx<'_>) -> TokenStre
 
 fn emit_export_mires_wrapper(
     ctx: &ExportWrapperCtx<'_>,
-    props_struct_ident: &Ident,
+    props_struct_ident: Option<&Ident>,
     wrapper_ident: &Ident,
     js_export_fn_attr: &TokenStream,
-    plans: &[ExportPropPlan<'_>],
+    plans: &[ExportParamPlan<'_>],
 ) -> TokenStream {
     let fn_ident = ctx.fn_ident;
     let display_name = ctx.display_name;
     let cfg_attrs = ctx.cfg_attrs;
     let doc_attrs = ctx.doc_attrs;
-    let rename_props = ctx
-        .attr
-        .export
-        .as_ref()
-        .map_or(RenameProps::CamelCase, |e| e.rename_props);
     let all_optional = ctx.params.iter().all(ComponentParam::is_optional);
     let sig_stmt = ctx.sig_marker.map(|marker| {
         quote! {
@@ -387,27 +446,73 @@ fn emit_export_mires_wrapper(
         }
     });
 
+    let rest_kind = plans.iter().find_map(|plan| match plan {
+        ExportParamPlan::Rest { kind, .. } => Some(*kind),
+        ExportParamPlan::Declared(_) => None,
+    });
+    let declared_js_keys: Vec<&str> = plans
+        .iter()
+        .filter_map(|plan| match plan {
+            ExportParamPlan::Declared(prop) => Some(prop.js_key.as_str()),
+            ExportParamPlan::Rest { .. } => None,
+        })
+        .collect();
+
+    let raw_props_ty = match (props_struct_ident, rest_kind) {
+        (Some(props_ident), None) => {
+            quote! { ::mires_react::__private::RawExportProps<#props_ident> }
+        }
+        (Some(props_ident), Some(kind)) => {
+            let marker = kind.ts_marker_ident();
+            quote! {
+                ::mires_react::__private::RawExportPropsWithExt<
+                    #props_ident,
+                    ::mires_react::__private::#marker,
+                >
+            }
+        }
+        (None, Some(kind)) => {
+            let marker = kind.ts_marker_ident();
+            quote! {
+                ::mires_react::__private::RawExportPropsOnlyExt<
+                    ::mires_react::__private::#marker,
+                >
+            }
+        }
+        (None, None) => unreachable!("zero-param exports bypass emit_export_props_wrapper"),
+    };
+
     let (param_sig, raw_obj_init, raw_extracts) = if all_optional {
         let extracts: Vec<TokenStream> = plans
             .iter()
-            .map(|plan| {
-                let raw_ident = &plan.raw_ident;
-                let js_key = rename_export_prop_key(&plan.param.ident, rename_props);
-                quote! {
-                    let #raw_ident = if __mires_has_props {
-                        ::mires_react::__private::mires::js_prop_get(__mires_raw_props, #js_key)
-                    } else {
-                        ::mires_react::__private::mires::JsValue::undefined()
-                    };
+            .map(|plan| match plan {
+                ExportParamPlan::Declared(prop) => {
+                    let raw_ident = &prop.raw_ident;
+                    let js_key = &prop.js_key;
+                    quote! {
+                        let #raw_ident = if __mires_has_props {
+                            ::mires_react::__private::mires::js_prop_get(__mires_raw_props, #js_key)
+                        } else {
+                            ::mires_react::__private::mires::JsValue::undefined()
+                        };
+                    }
+                }
+                ExportParamPlan::Rest { raw_ident, .. } => {
+                    quote! {
+                        let #raw_ident = if __mires_has_props {
+                            ::mires_react::__private::extract_rest_props(
+                                __mires_raw_props,
+                                &[#(#declared_js_keys),*],
+                            )
+                        } else {
+                            ::mires_react::__private::RestProps::new()
+                        };
+                    }
                 }
             })
             .collect();
         (
-            quote! {
-                props: ::core::option::Option<
-                    ::mires_react::__private::RawExportProps<#props_struct_ident>
-                >
-            },
+            quote! { props: ::core::option::Option<#raw_props_ty> },
             quote! {
                 let (__mires_has_props, __mires_raw_props) = match props {
                     ::core::option::Option::Some(__mires_p) => {
@@ -428,17 +533,27 @@ fn emit_export_mires_wrapper(
     } else {
         let extracts: Vec<TokenStream> = plans
             .iter()
-            .map(|plan| {
-                let raw_ident = &plan.raw_ident;
-                let js_key = rename_export_prop_key(&plan.param.ident, rename_props);
-                quote! {
-                    let #raw_ident =
-                        ::mires_react::__private::mires::js_prop_get(__mires_raw_props, #js_key);
+            .map(|plan| match plan {
+                ExportParamPlan::Declared(prop) => {
+                    let raw_ident = &prop.raw_ident;
+                    let js_key = &prop.js_key;
+                    quote! {
+                        let #raw_ident =
+                            ::mires_react::__private::mires::js_prop_get(__mires_raw_props, #js_key);
+                    }
+                }
+                ExportParamPlan::Rest { raw_ident, .. } => {
+                    quote! {
+                        let #raw_ident = ::mires_react::__private::extract_rest_props(
+                            __mires_raw_props,
+                            &[#(#declared_js_keys),*],
+                        );
+                    }
                 }
             })
             .collect();
         (
-            quote! { props: ::mires_react::__private::RawExportProps<#props_struct_ident> },
+            quote! { props: #raw_props_ty },
             quote! {
                 let __mires_raw_props = props.as_value();
                 ::mires_react::__private::assert_props_object_named(
@@ -628,18 +743,32 @@ pub(super) fn emit_zero_param_export_body(
     }
 }
 
-fn emit_plain_export_body(orig_fn: &ItemFn, plans: &[ExportPropPlan<'_>]) -> TokenStream {
-    let param_binds = plans.iter().map(|plan| {
-        let p = plan.param;
-        let id = &p.ident;
-        let ty = p.shape.rust_ty_tokens();
-        let decoded = &plan.decode_expr;
-        let mut_kw = if p.is_mut {
-            quote! { mut }
-        } else {
-            quote! {}
-        };
-        quote! { let #mut_kw #id: #ty = #decoded; }
+fn emit_plain_export_body(orig_fn: &ItemFn, plans: &[ExportParamPlan<'_>]) -> TokenStream {
+    let param_binds = plans.iter().map(|plan| match plan {
+        ExportParamPlan::Declared(prop) => {
+            let p = prop.param;
+            let id = &p.ident;
+            let ty = p.rust_ty_tokens();
+            let decoded = &prop.decode_expr;
+            let mut_kw = if p.is_mut {
+                quote! { mut }
+            } else {
+                quote! {}
+            };
+            quote! { let #mut_kw #id: #ty = #decoded; }
+        }
+        ExportParamPlan::Rest {
+            param, raw_ident, ..
+        } => {
+            let id = &param.ident;
+            let ty = param.rust_ty_tokens();
+            let mut_kw = if param.is_mut {
+                quote! { mut }
+            } else {
+                quote! {}
+            };
+            quote! { let #mut_kw #id: #ty = #raw_ident; }
+        }
     });
     let stmts = &orig_fn.block.stmts;
     quote! {
@@ -655,12 +784,15 @@ fn emit_plain_export_body(orig_fn: &ItemFn, plans: &[ExportPropPlan<'_>]) -> Tok
     }
 }
 
-fn emit_uncached_export_forward(fn_ident: &Ident, plans: &[ExportPropPlan<'_>]) -> TokenStream {
-    let decoded_args = plans.iter().map(|plan| &plan.decode_expr);
+fn emit_uncached_export_forward(fn_ident: &Ident, plans: &[ExportParamPlan<'_>]) -> TokenStream {
+    let decoded_args = plans.iter().map(|plan| match plan {
+        ExportParamPlan::Declared(prop) => prop.decode_expr.clone(),
+        ExportParamPlan::Rest { raw_ident, .. } => quote! { #raw_ident },
+    });
     quote! { #fn_ident(#(#decoded_args),*) }
 }
 
-fn rename_export_prop_key(ident: &Ident, mode: RenameProps) -> String {
+pub(super) fn rename_export_prop_key(ident: &Ident, mode: RenameProps) -> String {
     let clean = strip_raw_ident(ident);
     if mode == RenameProps::None {
         return clean;

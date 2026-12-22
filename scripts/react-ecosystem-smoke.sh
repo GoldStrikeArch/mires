@@ -224,7 +224,7 @@ pub fn EcosystemShowcase(source: JsValue, cell: JsValue) -> Element {
                         "Confirm"
                         <ArrowRight color="white" />
                     </MuiButton>
-                    <FlexRender::<JsValue, JsValue> cell={cell} />
+                    <FlexRender::<JsValue> cell={cell} />
                     <Subscribe::<JsValue, JsValue> source={source}>
                         <span>"Subscribed"</span>
                     </Subscribe>

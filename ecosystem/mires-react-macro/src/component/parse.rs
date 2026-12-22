@@ -1,12 +1,15 @@
 //! Attribute parsing, signature validation, and parameter extraction for `#[component]`.
 
-use proc_macro2::Span;
+use proc_macro2::{Span, TokenStream};
+use quote::{format_ident, quote};
 use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
-use syn::{Attribute, FnArg, Ident, ItemFn, LitStr, Pat, Token};
+use syn::{Attribute, FnArg, Ident, ItemFn, LitStr, Pat, Token, Type};
 
-use crate::props_common::{PropDefault, PropShape, RenameProps};
+use crate::props_common::{
+    option_inner_type, parse_props_mixin_list, PropDefault, PropShape, PropsMixin, RenameProps,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RenderMode {
@@ -326,23 +329,106 @@ impl Parse for ComponentAttr {
     }
 }
 
+/// Pass-through attribute category attached to a `#[component]` rest parameter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum RestPropsKind {
+    /// Untyped pass-through bag (`#[prop(rest)]` -> `Record<string, unknown>`).
+    Any,
+    /// Typed HTML/SVG attribute mixin (`#[props(html)]`, `#[props(html = "button")]`, `#[props(svg)]`).
+    Mixin(PropsMixin),
+}
+
+impl RestPropsKind {
+    pub(super) fn mixin(&self) -> Option<&PropsMixin> {
+        match self {
+            Self::Any => None,
+            Self::Mixin(mixin) => Some(mixin),
+        }
+    }
+
+    pub(super) fn ts_marker_ident(&self) -> Ident {
+        let name = match self {
+            Self::Any => "RestAnyAttrs",
+            Self::Mixin(PropsMixin::Svg) => "RestSvgAttrs",
+            Self::Mixin(PropsMixin::Html(None)) => "RestHtmlAttrs",
+            Self::Mixin(PropsMixin::Html(Some(tag))) => match tag.as_str() {
+                "button" => "RestButtonAttrs",
+                "input" => "RestInputAttrs",
+                "a" => "RestAnchorAttrs",
+                "textarea" => "RestTextareaAttrs",
+                "select" => "RestSelectAttrs",
+                "form" => "RestFormAttrs",
+                "label" => "RestLabelAttrs",
+                "img" => "RestImgAttrs",
+                _ => "RestHtmlAttrs",
+            },
+        };
+        format_ident!("{name}")
+    }
+}
+
+pub(super) enum ComponentParamKind {
+    Declared { shape: Box<PropShape>, into: bool },
+    Rest { kind: RestPropsKind },
+}
+
 pub(super) struct ComponentParam {
     pub(super) ident: Ident,
-    pub(super) shape: PropShape,
+    pub(super) ty: Type,
+    pub(super) kind: ComponentParamKind,
     pub(super) doc_attrs: Vec<Attribute>,
-    pub(super) into: bool,
     pub(super) is_mut: bool,
 }
 
 impl ComponentParam {
+    pub(super) fn is_rest(&self) -> bool {
+        matches!(self.kind, ComponentParamKind::Rest { .. })
+    }
+
+    pub(super) fn rest_kind(&self) -> Option<&RestPropsKind> {
+        match &self.kind {
+            ComponentParamKind::Rest { kind } => Some(kind),
+            ComponentParamKind::Declared { .. } => None,
+        }
+    }
+
+    pub(super) fn declared_shape(&self) -> Option<(&PropShape, bool)> {
+        match &self.kind {
+            ComponentParamKind::Declared { shape, into } => Some((shape, *into)),
+            ComponentParamKind::Rest { .. } => None,
+        }
+    }
+
     pub(super) fn is_optional(&self) -> bool {
-        self.shape.is_optional()
+        match &self.kind {
+            ComponentParamKind::Declared { shape, .. } => shape.is_optional(),
+            ComponentParamKind::Rest { .. } => true,
+        }
+    }
+
+    pub(super) fn value_type(&self) -> &Type {
+        match &self.kind {
+            ComponentParamKind::Declared { shape, .. } => shape.value_type(),
+            ComponentParamKind::Rest { .. } => &self.ty,
+        }
+    }
+
+    pub(super) fn rust_ty_tokens(&self) -> TokenStream {
+        match &self.kind {
+            ComponentParamKind::Declared { shape, .. } => shape.rust_ty_tokens(),
+            ComponentParamKind::Rest { .. } => {
+                let ty = &self.ty;
+                quote! { #ty }
+            }
+        }
     }
 }
 
 enum PropAttrEntry {
     Into(Span),
     Default(Span, Option<syn::Expr>),
+    Rest(Span),
+    Mixin(Span, PropsMixin),
 }
 
 impl Parse for PropAttrEntry {
@@ -367,27 +453,100 @@ impl Parse for PropAttrEntry {
                     Ok(Self::Default(key.span(), None))
                 }
             }
+            "rest" => {
+                if input.peek(Token![=]) {
+                    return Err(syn::Error::new(
+                        key.span(),
+                        "`rest` in `#[prop(...)]` takes no value",
+                    ));
+                }
+                Ok(Self::Rest(key.span()))
+            }
+            "html" => {
+                if input.peek(Token![=]) {
+                    input.parse::<Token![=]>()?;
+                    let lit: LitStr = input.parse()?;
+                    let tag = lit.value();
+                    if tag.is_empty() {
+                        return Err(syn::Error::new(
+                            lit.span(),
+                            "`html = \"..\"` tag name in `#[prop(...)]` must not be empty",
+                        ));
+                    }
+                    let mixin = if tag == "svg" {
+                        PropsMixin::Svg
+                    } else {
+                        PropsMixin::Html(Some(tag))
+                    };
+                    Ok(Self::Mixin(key.span(), mixin))
+                } else {
+                    Ok(Self::Mixin(key.span(), PropsMixin::Html(None)))
+                }
+            }
+            "svg" => {
+                if input.peek(Token![=]) {
+                    return Err(syn::Error::new(
+                        key.span(),
+                        "`svg` in `#[prop(...)]` takes no value",
+                    ));
+                }
+                Ok(Self::Mixin(key.span(), PropsMixin::Svg))
+            }
             other => Err(syn::Error::new(
                 key.span(),
                 format!(
-                    "unknown `#[prop(...)]` argument `{other}`; expected `into`, `default`, or `default = <expr>`"
+                    "unknown `#[prop(...)]` argument `{other}`; expected `into`, `default`, \
+                     `default = <expr>`, `rest`, `html`, `html = \"tag\"`, or `svg`"
                 ),
             )),
         }
     }
 }
 
-fn parse_prop_attrs(
-    attrs: &mut Vec<Attribute>,
-) -> syn::Result<(Vec<Attribute>, bool, Option<PropDefault>)> {
+struct ParsedParamAttrs {
+    doc_attrs: Vec<Attribute>,
+    into: bool,
+    into_span: Option<Span>,
+    default: Option<(Span, PropDefault)>,
+    rest: Option<(Span, RestPropsKind)>,
+}
+
+fn parse_prop_attrs(attrs: &mut Vec<Attribute>) -> syn::Result<ParsedParamAttrs> {
     let mut doc_attrs = Vec::new();
     let mut into = false;
-    let mut default: Option<PropDefault> = None;
+    let mut into_span: Option<Span> = None;
+    let mut default: Option<(Span, PropDefault)> = None;
+    let mut rest: Option<(Span, RestPropsKind)> = None;
     let mut kept = Vec::with_capacity(attrs.len());
 
     for attr in attrs.drain(..) {
         if attr.path().is_ident("doc") {
             doc_attrs.push(attr);
+            continue;
+        }
+        if attr.path().is_ident("props") {
+            let mixins = attr.parse_args_with(parse_props_mixin_list)?;
+            let mut iter = mixins.into_iter();
+            let Some(mixin) = iter.next() else {
+                return Err(syn::Error::new(
+                    attr.span(),
+                    "`#[props(...)]` requires a mixin (`html`, `html = \"tag\"`, or `svg`)",
+                ));
+            };
+            if iter.next().is_some() {
+                return Err(syn::Error::new(
+                    attr.span(),
+                    "`#[props(...)]` on a `#[component]` parameter accepts only one mixin \
+                     (`html`, `html = \"tag\"`, or `svg`)",
+                ));
+            }
+            if rest.is_some() {
+                return Err(syn::Error::new(
+                    attr.span(),
+                    "duplicate rest props attribute (`#[prop(rest)]` / `#[props(...)]`) on parameter",
+                ));
+            }
+            rest = Some((attr.span(), RestPropsKind::Mixin(mixin)));
             continue;
         }
         if attr.path().is_ident("prop") {
@@ -396,9 +555,12 @@ fn parse_prop_attrs(
             if entries.is_empty() {
                 return Err(syn::Error::new(
                     attr.span(),
-                    "`#[prop(...)]` requires at least one argument (`into`, `default`, or `default = <expr>`)",
+                    "`#[prop(...)]` requires at least one argument (`into`, `default`, \
+                     `default = <expr>`, or `rest`)",
                 ));
             }
+            let mut local_rest: Option<Span> = None;
+            let mut local_mixin: Option<(Span, PropsMixin)> = None;
             for entry in entries {
                 match entry {
                     PropAttrEntry::Into(span) => {
@@ -409,6 +571,7 @@ fn parse_prop_attrs(
                             ));
                         }
                         into = true;
+                        into_span = Some(span);
                     }
                     PropAttrEntry::Default(span, expr) => {
                         if default.is_some() {
@@ -417,20 +580,78 @@ fn parse_prop_attrs(
                                 "duplicate `default` in `#[prop(...)]`",
                             ));
                         }
-                        default = Some(match expr {
-                            Some(e) => PropDefault::Expr(e),
-                            None => PropDefault::DefaultTrait,
-                        });
+                        default = Some((
+                            span,
+                            match expr {
+                                Some(e) => PropDefault::Expr(e),
+                                None => PropDefault::DefaultTrait,
+                            },
+                        ));
+                    }
+                    PropAttrEntry::Rest(span) => {
+                        if local_rest.is_some() || rest.is_some() {
+                            return Err(syn::Error::new(
+                                span,
+                                "duplicate `rest` in `#[prop(...)]`",
+                            ));
+                        }
+                        local_rest = Some(span);
+                    }
+                    PropAttrEntry::Mixin(span, mixin) => {
+                        if local_mixin.is_some() {
+                            return Err(syn::Error::new(
+                                span,
+                                "duplicate HTML/SVG mixin in `#[prop(...)]`; specify at most one \
+                                 of `html`, `html = \"tag\"`, or `svg`",
+                            ));
+                        }
+                        local_mixin = Some((span, mixin));
                     }
                 }
+            }
+            if let Some(rest_span) = local_rest {
+                let kind = match local_mixin {
+                    Some((_, mixin)) => RestPropsKind::Mixin(mixin),
+                    None => RestPropsKind::Any,
+                };
+                rest = Some((rest_span, kind));
+            } else if let Some((mixin_span, _)) = local_mixin {
+                return Err(syn::Error::new(
+                    mixin_span,
+                    "`html` / `svg` inside `#[prop(...)]` requires `rest`, \
+                     e.g. `#[prop(rest, html = \"button\")]` or `#[props(html = \"button\")]`",
+                ));
             }
             continue;
         }
         kept.push(attr);
     }
 
+    if let Some((rest_span, _)) = &rest {
+        if let Some(span) = into_span {
+            return Err(syn::Error::new(
+                span,
+                "cannot combine rest props (`#[prop(rest)]` / `#[props(...)]`) with `#[prop(into)]`",
+            ));
+        }
+        if let Some((def_span, _)) = &default {
+            return Err(syn::Error::new(
+                *def_span,
+                "cannot combine rest props (`#[prop(rest)]` / `#[props(...)]`) with `#[prop(default)]`; \
+                 rest props always default to an empty `RestProps`",
+            ));
+        }
+        let _ = rest_span;
+    }
+
     *attrs = kept;
-    Ok((doc_attrs, into, default))
+    Ok(ParsedParamAttrs {
+        doc_attrs,
+        into,
+        into_span,
+        default,
+        rest,
+    })
 }
 
 pub(super) fn validate_signature(item_fn: &ItemFn, attr: &ComponentAttr) -> syn::Result<()> {
@@ -476,6 +697,7 @@ pub(super) fn validate_signature(item_fn: &ItemFn, attr: &ComponentAttr) -> syn:
 
 pub(super) fn extract_params(item_fn: &mut ItemFn) -> syn::Result<Vec<ComponentParam>> {
     let mut params = Vec::with_capacity(item_fn.sig.inputs.len());
+    let mut saw_rest = false;
     for arg in &mut item_fn.sig.inputs {
         match arg {
             FnArg::Receiver(recv) => {
@@ -510,13 +732,37 @@ pub(super) fn extract_params(item_fn: &mut ItemFn) -> syn::Result<Vec<ComponentP
                         "`build` is reserved by the generated component props builder and cannot be used as a prop name",
                     ));
                 }
-                let (doc_attrs, into, default) = parse_prop_attrs(&mut pat_type.attrs)?;
-                let shape = PropShape::from_type((*pat_type.ty).clone(), default);
+                let parsed = parse_prop_attrs(&mut pat_type.attrs)?;
+                let ty = (*pat_type.ty).clone();
+                let kind = if let Some((rest_span, rest_kind)) = parsed.rest {
+                    if saw_rest {
+                        return Err(syn::Error::new(
+                            rest_span,
+                            "only one rest props parameter (`#[prop(rest)]` / `#[props(...)]`) is allowed per `#[component]`",
+                        ));
+                    }
+                    if option_inner_type(&ty).is_some() {
+                        return Err(syn::Error::new(
+                            ty.span(),
+                            "`#[prop(rest)]` / `#[props(...)]` parameter must have type `RestProps`, \
+                             not `Option<...>`; rest props are always optional and default to an empty `RestProps`",
+                        ));
+                    }
+                    saw_rest = true;
+                    ComponentParamKind::Rest { kind: rest_kind }
+                } else {
+                    let shape = PropShape::from_type(ty.clone(), parsed.default.map(|(_, d)| d));
+                    ComponentParamKind::Declared {
+                        shape: Box::new(shape),
+                        into: parsed.into,
+                    }
+                };
+                let _ = parsed.into_span;
                 params.push(ComponentParam {
                     ident,
-                    shape,
-                    doc_attrs,
-                    into,
+                    ty,
+                    kind,
+                    doc_attrs: parsed.doc_attrs,
                     is_mut,
                 });
             }

@@ -46,9 +46,9 @@ use super::analysis::{
     BoxRefReadSummary, C0Anchor, EqClass, FunctionReactAnalysis, ProgramReactFacts,
 };
 use super::common::{
-    build_defs_and_uses, is_cacheable_result_ty, is_host_handle_like, is_jsx_element_creation_call,
-    is_mut_ref_or_mut_ptr, resolve_closure_fn_name, single_non_zst_field, DefsAndUses,
-    SmallFieldPath,
+    build_defs_and_uses, collect_host_mutations, is_cacheable_result_ty, is_host_handle_like,
+    is_jsx_element_creation_call, is_mut_ref_or_mut_ptr, resolve_closure_fn_name,
+    single_non_zst_field, DefsAndUses, SmallFieldPath,
 };
 use super::eq_synth::{
     emit_boxref_fields_check_from_slot, emit_branch_bool, emit_dep_check_from_slot,
@@ -821,8 +821,13 @@ struct FunctionCellFacts {
     move_locs: IndexVec<ValueId, Vec<(RBlockId, usize)>>,
     cell_stores: IndexVec<CellId, Vec<(RBlockId, usize, ValueId)>>,
     cell_uses: IndexVec<CellId, Vec<(RBlockId, usize)>>,
+    /// Combined Rust-level and JS host-handle mutation locations per cell.
     cell_mut_locs: IndexVec<CellId, Vec<(RBlockId, usize)>>,
+    /// Rust-level cell mutations only (for [`is_fresh_obj_lit_val`], which checks that a cell
+    /// holding a fresh `ObjLit` was not Rust-overwritten).
+    cell_rust_mut_locs: IndexVec<CellId, Vec<(RBlockId, usize)>>,
     val_mut_locs: IndexVec<ValueId, Vec<(RBlockId, usize)>>,
+    val_mut_fields: BTreeMap<ValueId, BTreeSet<u32>>,
     cell_has_real_drop: IndexVec<CellId, bool>,
 }
 
@@ -831,7 +836,9 @@ impl FunctionCellFacts {
         func: &Func,
         interns: &Interns,
         funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+        items: &ItemIndex,
         heap: &HeapPlan,
+        program_facts: &ProgramReactFacts,
     ) -> Self {
         let n_cells = func.cells.len();
         let n_vals = func.values.len();
@@ -840,7 +847,9 @@ impl FunctionCellFacts {
             cell_stores: IndexVec::from_elem(Vec::new(), n_cells),
             cell_uses: IndexVec::from_elem(Vec::new(), n_cells),
             cell_mut_locs: IndexVec::from_elem(Vec::new(), n_cells),
+            cell_rust_mut_locs: IndexVec::from_elem(Vec::new(), n_cells),
             val_mut_locs: IndexVec::from_elem(Vec::new(), n_vals),
+            val_mut_fields: BTreeMap::new(),
             cell_has_real_drop: IndexVec::from_elem(false, n_cells),
         };
         for (bi, block) in func.blocks.iter_enumerated() {
@@ -854,6 +863,28 @@ impl FunctionCellFacts {
                 facts.record_op((bi, block.plain_ops.len()), inv, func, interns, funcs, heap);
             }
         }
+        let host_muts = collect_host_mutations(
+            func,
+            interns,
+            items,
+            &program_facts.host_args_readonly,
+            &program_facts.produces_jsx,
+        );
+        for (v, locs) in host_muts.val_mut_locs.iter_enumerated() {
+            for &loc in locs {
+                if !facts.val_mut_locs[v].contains(&loc) {
+                    facts.val_mut_locs[v].push(loc);
+                }
+            }
+        }
+        for (c, locs) in host_muts.cell_mut_locs.iter_enumerated() {
+            for &loc in locs {
+                if !facts.cell_mut_locs[c].contains(&loc) {
+                    facts.cell_mut_locs[c].push(loc);
+                }
+            }
+        }
+        facts.val_mut_fields = host_muts.val_mut_fields;
         facts
     }
 
@@ -896,6 +927,7 @@ impl FunctionCellFacts {
                     )
                 {
                     self.cell_mut_locs[*cell].push((bi, oi));
+                    self.cell_rust_mut_locs[*cell].push((bi, oi));
                 }
             }
             OpKind::BorrowView {
@@ -959,7 +991,14 @@ impl<'a> ScopePlanner<'a> {
         for (rank, &bi) in block_order.iter().enumerate() {
             rpo_rank[bi] = rank;
         }
-        let cell_facts = FunctionCellFacts::collect(ctx.func, ctx.interns, ctx.funcs, ctx.heap);
+        let cell_facts = FunctionCellFacts::collect(
+            ctx.func,
+            ctx.interns,
+            ctx.funcs,
+            ctx.items,
+            ctx.heap,
+            ctx.facts,
+        );
         Self {
             ctx,
             cell_facts,
@@ -1035,6 +1074,11 @@ impl<'a> ScopePlanner<'a> {
         let Some(out_val) = op.result else {
             return;
         };
+        if !self.cell_facts.val_mut_locs[out_val].is_empty()
+            || self.cell_facts.val_mut_fields.contains_key(&out_val)
+        {
+            return;
+        }
         let Some(kind) = self.classify_scope_root(op, bi, oi) else {
             return;
         };
@@ -1771,7 +1815,7 @@ fn is_fresh_obj_lit_val(
                 let Some(cf) = cell_facts else {
                     return false;
                 };
-                if cf.cell_stores[*cell].len() != 1 || !cf.cell_mut_locs[*cell].is_empty() {
+                if cf.cell_stores[*cell].len() != 1 || !cf.cell_rust_mut_locs[*cell].is_empty() {
                     return false;
                 }
                 cur = cf.cell_stores[*cell][0].2;
@@ -2043,23 +2087,48 @@ impl<'a> ScopeSliceBuilder<'a> {
             ctx.heap,
             ctx.facts,
         ) {
-            if !ctx.an.stable_values[box_handle] {
-                self.dep_set.insert(ScopeDep::BoxRefFields {
-                    box_handle,
-                    struct_ty,
-                    fields: field_paths,
-                });
-            }
-            if let OpKind::Call { args, .. } = &anchor_op.kind {
-                if let Some(&clos) = args.get(1) {
-                    self.worklist.push(clos);
+            if self.cell_facts.val_mut_locs[box_handle].is_empty() {
+                if !ctx.an.stable_values[box_handle] {
+                    self.dep_set.insert(ScopeDep::BoxRefFields {
+                        box_handle,
+                        struct_ty,
+                        fields: field_paths,
+                    });
                 }
+                if let OpKind::Call { args, .. } = &anchor_op.kind {
+                    if let Some(&clos) = args.get(1) {
+                        self.worklist.push(clos);
+                    }
+                }
+                return;
             }
-        } else {
-            anchor_op.kind.for_each_use(|v| {
-                self.worklist.push(v);
-            });
         }
+        anchor_op.kind.for_each_use(|v| {
+            self.worklist.push(v);
+        });
+    }
+
+    fn is_sound_val_dep(&self, v: ValueId) -> bool {
+        if self.cell_facts.val_mut_fields.contains_key(&v) {
+            return false;
+        }
+        let eq = eq_class_of(self.ctx.interns, self.ctx.heap, self.ctx.func.values[v].ty);
+        if !eq.is_comparable() {
+            return false;
+        }
+        !(eq == EqClass::HandleStrictEq && !self.cell_facts.val_mut_locs[v].is_empty())
+    }
+
+    fn is_sound_cell_dep(&self, cell: CellId) -> bool {
+        let eq = eq_class_of(
+            self.ctx.interns,
+            self.ctx.heap,
+            self.ctx.func.cells[cell].ty,
+        );
+        if !eq.is_comparable() {
+            return false;
+        }
+        !(eq == EqClass::HandleStrictEq && !self.cell_facts.cell_mut_locs[cell].is_empty())
     }
 
     fn process_value(&mut self, v: ValueId) -> Result<(), &'static str> {
@@ -2076,7 +2145,7 @@ impl<'a> ScopeSliceBuilder<'a> {
         // Hard reactive boundaries (raw JS export prop reads & outputs of earlier scopes).
         if ctx.an.raw_prop_reads.contains_key(&v) || self.scope_output_vals.contains(&v) {
             if !is_stable {
-                if !eq_class_of(ctx.interns, ctx.heap, ctx.func.values[v].ty).is_comparable() {
+                if !self.is_sound_val_dep(v) {
                     return Err("hard-boundary-incomparable");
                 }
                 self.dep_set.insert(ScopeDep::Value(v));
@@ -2277,8 +2346,23 @@ impl<'a> ScopeSliceBuilder<'a> {
                         .is_none()
                 )));
 
+        // Never sink `PropGet`/`SlotGet` across an in-place JS mutation of its base, and never
+        // absorb a reactive property/slot read off a stable handle (such as `useRef().current` or
+        // `HostIntrinsic::Init`), which would collapse a reactive read into 0 dependencies.
+        let unsafe_host_read = matches!(
+            call_host_intrinsic(def_op, ctx.interns),
+            Some(HostIntrinsic::PropGet | HostIntrinsic::SlotGet)
+        ) && matches!(
+            &def_op.kind,
+            OpKind::Call { args, .. } if args.first().is_some_and(|&base| {
+                !self.cell_facts.val_mut_locs[base].is_empty()
+                    || (!is_stable && ctx.an.stable_values[base])
+            })
+        );
+
         !is_reactive_nontrivial_call
             && !keep_as_comparable_dep
+            && !unsafe_host_read
             && op_is_absorbable_pure(def_op, ctx.func, ctx.interns, ctx.facts)
     }
 
@@ -2336,7 +2420,6 @@ impl<'a> ScopeSliceBuilder<'a> {
                 Err("borrow-cell-nonempty-path")
             };
         }
-        let cell_ty = ctx.func.cells[cell].ty;
         let stores = &self.cell_facts.cell_stores[cell];
         if stores.len() != 1 {
             if !mutable
@@ -2349,7 +2432,7 @@ impl<'a> ScopeSliceBuilder<'a> {
                     self.bi,
                     self.anchor_oi,
                 )
-                && eq_class_of(ctx.interns, ctx.heap, cell_ty).is_comparable()
+                && self.is_sound_cell_dep(cell)
             {
                 self.dep_set.insert(ScopeDep::CellLoad(cell));
                 self.slice_set.insert(def_loc);
@@ -2406,7 +2489,7 @@ impl<'a> ScopeSliceBuilder<'a> {
                     && self.cell_facts.cell_mut_locs[cell].iter().all(|&(mb, mo)| {
                         ctx.an.doms.dominates(mb, self.bi) && (mb != self.bi || mo < self.anchor_oi)
                     });
-                if all_muts_precede && eq_class_of(ctx.interns, ctx.heap, cell_ty).is_comparable() {
+                if all_muts_precede && self.is_sound_cell_dep(cell) {
                     self.dep_set.insert(ScopeDep::CellLoad(cell));
                     self.slice_set.insert(def_loc);
                     return Ok(());
@@ -2414,10 +2497,9 @@ impl<'a> ScopeSliceBuilder<'a> {
                 return Err("imm-cell-mutated-in-place");
             }
             if !ctx.an.stable_values[stored_v] {
-                if eq_class_of(ctx.interns, ctx.heap, ctx.func.values[stored_v].ty).is_comparable()
-                {
+                if self.is_sound_val_dep(stored_v) {
                     self.dep_set.insert(ScopeDep::Value(stored_v));
-                } else if eq_class_of(ctx.interns, ctx.heap, cell_ty).is_comparable() {
+                } else if self.is_sound_cell_dep(cell) {
                     self.dep_set.insert(ScopeDep::CellLoad(cell));
                 } else {
                     return Err("imm-cell-incomparable");
@@ -2480,9 +2562,7 @@ impl<'a> ScopeSliceBuilder<'a> {
                 && self.cell_facts.cell_mut_locs[cell].iter().all(|&(mb, mo)| {
                     ctx.an.doms.dominates(mb, self.bi) && (mb != self.bi || mo < self.anchor_oi)
                 });
-            if all_writes_precede
-                && eq_class_of(ctx.interns, ctx.heap, ctx.func.cells[cell].ty).is_comparable()
-            {
+            if all_writes_precede && self.is_sound_cell_dep(cell) {
                 self.dep_set.insert(ScopeDep::CellLoad(cell));
                 self.slice_set.insert(def_loc);
                 return Ok(());
@@ -2509,9 +2589,7 @@ impl<'a> ScopeSliceBuilder<'a> {
             }
             if ctx.an.doms.dominates(sbi, self.bi) && (sbi != self.bi || soi < self.anchor_oi) {
                 if !ctx.an.stable_values[stored_v] {
-                    if eq_class_of(ctx.interns, ctx.heap, ctx.func.values[stored_v].ty)
-                        .is_comparable()
-                    {
+                    if self.is_sound_val_dep(stored_v) {
                         self.dep_set.insert(ScopeDep::Value(stored_v));
                     } else {
                         return Err("cell-load-incomparable");
@@ -2529,7 +2607,7 @@ impl<'a> ScopeSliceBuilder<'a> {
                 self.bi,
                 self.anchor_oi,
             )
-            && eq_class_of(ctx.interns, ctx.heap, ctx.func.cells[cell].ty).is_comparable()
+            && self.is_sound_cell_dep(cell)
         {
             self.dep_set.insert(ScopeDep::CellLoad(cell));
             self.slice_set.insert(def_loc);
@@ -2557,12 +2635,13 @@ impl<'a> ScopeSliceBuilder<'a> {
         ) {
             return Err("ext-dep-val-mutated-after-scope");
         }
-        let v_ty = ctx.func.values[v].ty;
-        if eq_class_of(ctx.interns, ctx.heap, v_ty).is_comparable() {
+        if self.is_sound_val_dep(v) {
             self.dep_set.insert(ScopeDep::Value(v));
             return Ok(());
         }
-        if !self.cell_facts.val_mut_locs[v].is_empty() {
+        if !self.cell_facts.val_mut_locs[v].is_empty()
+            || self.cell_facts.val_mut_fields.contains_key(&v)
+        {
             return Err("ext-dep-mutated-val-incomparable");
         }
         let Some((def_bi, def_oi)) = ctx.an.du.defs[v] else {
@@ -2621,7 +2700,7 @@ impl<'a> ScopeSliceBuilder<'a> {
                         self.bi,
                         self.anchor_oi,
                     )
-                    && eq_class_of(ctx.interns, ctx.heap, ctx.func.cells[*cell].ty).is_comparable()
+                    && self.is_sound_cell_dep(*cell)
                 {
                     self.dep_set.insert(ScopeDep::CellLoad(*cell));
                     return Ok(());

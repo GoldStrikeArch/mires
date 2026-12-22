@@ -281,6 +281,7 @@ export interface MiresBuildSession {
   isTrackedRustInput(filePath: string): boolean;
   getVirtualAliases(relativeToDir?: string | null): Record<string, string>;
   getReport(): MiresBuildReport | null;
+  getLastBuildError(): Error | null;
   getProgramPath(): string | null;
   getOutDir(): string | null;
   getEmittedFiles(): Map<string, MiresEmittedEntry>;

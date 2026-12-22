@@ -14,10 +14,7 @@ use super::ident::{
 use super::render::{EmitContext, MethodEmitSpec, ScopeEmitCtx};
 use super::rust_type::{RustType, TypePos};
 use super::scope::ScopeId;
-use super::ts_ops::{
-    substitute_class_member, substitute_param, substitute_type, substitute_type_ref,
-    type_param_ref, unwrap_parens,
-};
+use super::ts_ops::{substitute_class_member, substitute_type_ref, type_param_ref, unwrap_parens};
 
 /// Whether a class member is attached to an instance (`&self`) or the class constructor (`static`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -81,6 +78,15 @@ impl<'a> EmitContext<'a> {
         let full_js_name = qualify_js_name(scope.js_prefix, js_target);
         let (type_param_list, param_renames) = sanitize_type_params_with_renames(&cls.type_params);
         let type_param_set: BTreeSet<String> = type_param_list.iter().cloned().collect();
+        let all_indices: Vec<usize> = (0..type_param_list.len()).collect();
+        let decl_generics = self.format_decl_generics_with_defaults(
+            &cls.type_params,
+            &type_param_list,
+            &param_renames,
+            &all_indices,
+            &rust_name,
+            scope_id,
+        );
         let generics_decl = format_generics(&type_param_list);
         let internal_only = cls.export.is_internal_only();
 
@@ -115,7 +121,7 @@ impl<'a> EmitContext<'a> {
         if !type_attrs.is_empty() {
             let _ = writeln!(out, "{pad}#[js({})]", type_attrs.join(", "));
         }
-        let _ = writeln!(out, "{pad}pub type {rust_name}{generics_decl};\n");
+        let _ = writeln!(out, "{pad}pub type {rust_name}{decl_generics};\n");
 
         let renamed_members: Vec<TsClassMember> = if param_renames.is_empty() {
             cls.members.clone()
@@ -126,10 +132,55 @@ impl<'a> EmitContext<'a> {
                 .collect()
         };
 
-        // Pre-scan explicit getters and setters to avoid duplicating properties.
+        let mut used_methods: BTreeSet<String> = ["as_value", "from_value_unchecked"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let mut impl_body = String::new();
+        let member_owner = ImplMemberCtx {
+            scope_id,
+            type_params: &type_param_set,
+            self_name: &rust_name,
+            indent: indent + 4,
+        };
+
+        self.emit_class_members(
+            &mut impl_body,
+            &renamed_members,
+            &type_param_list,
+            &member_owner,
+            cls.is_abstract,
+            internal_only,
+            &mut used_methods,
+        );
+
+        if !impl_body.is_empty() {
+            let _ = writeln!(
+                out,
+                "{pad}impl{generics_decl} {rust_name}{generics_decl} {{"
+            );
+            out.push_str(&impl_body);
+            let _ = writeln!(out, "{pad}}}\n");
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper splitting class header and member emission to keep functions concise"
+    )]
+    fn emit_class_members(
+        &mut self,
+        impl_body: &mut String,
+        renamed_members: &[TsClassMember],
+        type_param_list: &[String],
+        member_owner: &ImplMemberCtx<'_>,
+        is_abstract: bool,
+        internal_only: bool,
+        used_methods: &mut BTreeSet<String>,
+    ) {
         let mut explicit_getters: BTreeSet<(bool, String)> = BTreeSet::new();
         let mut explicit_setters: BTreeSet<(bool, String)> = BTreeSet::new();
-        for member in &renamed_members {
+        for member in renamed_members {
             match member {
                 TsClassMember::Getter {
                     name, is_static, ..
@@ -144,32 +195,20 @@ impl<'a> EmitContext<'a> {
                 _ => {}
             }
         }
-
-        let mut used_methods: BTreeSet<String> = ["as_value", "from_value_unchecked"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
         let mut seen_props: BTreeSet<(bool, String)> = BTreeSet::new();
-        let mut impl_body = String::new();
-        let member_owner = ImplMemberCtx {
-            scope_id,
-            type_params: &type_param_set,
-            self_name: &rust_name,
-            indent: indent + 4,
-        };
 
-        for member in &renamed_members {
+        for member in renamed_members {
             match member {
                 TsClassMember::Constructor { doc, params } => {
-                    if cls.is_abstract || internal_only {
+                    if is_abstract || internal_only {
                         continue;
                     }
                     self.emit_constructor(
-                        &mut impl_body,
+                        impl_body,
                         doc.as_deref(),
                         params,
-                        &member_owner,
-                        &mut used_methods,
+                        member_owner,
+                        used_methods,
                     );
                 }
                 TsClassMember::Getter {
@@ -182,7 +221,7 @@ impl<'a> EmitContext<'a> {
                         continue;
                     }
                     self.emit_class_getter(
-                        &mut impl_body,
+                        impl_body,
                         &PropertyAccessorSpec {
                             doc: doc.as_deref(),
                             js_name: name,
@@ -190,8 +229,8 @@ impl<'a> EmitContext<'a> {
                             optional: false,
                             receiver: MemberReceiver::from_is_static(*is_static),
                         },
-                        &member_owner,
-                        &mut used_methods,
+                        member_owner,
+                        used_methods,
                     );
                 }
                 TsClassMember::Setter {
@@ -204,7 +243,7 @@ impl<'a> EmitContext<'a> {
                         continue;
                     }
                     self.emit_class_setter(
-                        &mut impl_body,
+                        impl_body,
                         &PropertyAccessorSpec {
                             doc: doc.as_deref(),
                             js_name: name,
@@ -212,8 +251,8 @@ impl<'a> EmitContext<'a> {
                             optional: param.kind.is_optional(),
                             receiver: MemberReceiver::from_is_static(*is_static),
                         },
-                        &member_owner,
-                        &mut used_methods,
+                        member_owner,
+                        used_methods,
                     );
                 }
                 TsClassMember::Property {
@@ -234,7 +273,7 @@ impl<'a> EmitContext<'a> {
                     let receiver = MemberReceiver::from_is_static(*is_static);
                     if !explicit_getters.contains(&key) {
                         self.emit_class_getter(
-                            &mut impl_body,
+                            impl_body,
                             &PropertyAccessorSpec {
                                 doc: doc.as_deref(),
                                 js_name: name,
@@ -242,13 +281,13 @@ impl<'a> EmitContext<'a> {
                                 optional: *optional,
                                 receiver,
                             },
-                            &member_owner,
-                            &mut used_methods,
+                            member_owner,
+                            used_methods,
                         );
                     }
                     if !*readonly && !explicit_setters.contains(&key) {
                         self.emit_class_setter(
-                            &mut impl_body,
+                            impl_body,
                             &PropertyAccessorSpec {
                                 doc: None,
                                 js_name: name,
@@ -256,8 +295,8 @@ impl<'a> EmitContext<'a> {
                                 optional: *optional,
                                 receiver,
                             },
-                            &member_owner,
-                            &mut used_methods,
+                            member_owner,
+                            used_methods,
                         );
                     }
                 }
@@ -274,7 +313,7 @@ impl<'a> EmitContext<'a> {
                         continue;
                     }
                     self.emit_class_method(
-                        &mut impl_body,
+                        impl_body,
                         &MethodEmitSpec {
                             doc: doc.as_deref(),
                             js_name: name,
@@ -282,12 +321,12 @@ impl<'a> EmitContext<'a> {
                             params,
                             return_type: return_type.as_ref(),
                             receiver: MemberReceiver::from_is_static(*is_static),
-                            owner_type_params: &type_param_list,
-                            owner_name: &rust_name,
-                            scope_id,
+                            owner_type_params: type_param_list,
+                            owner_name: member_owner.self_name,
+                            scope_id: member_owner.scope_id,
                             indent: member_owner.indent,
                         },
-                        &mut used_methods,
+                        used_methods,
                     );
                 }
                 TsClassMember::IndexSignature {
@@ -298,7 +337,7 @@ impl<'a> EmitContext<'a> {
                     readonly,
                 } => {
                     self.emit_index_signature(
-                        &mut impl_body,
+                        impl_body,
                         &IndexSignatureSpec {
                             doc: doc.as_deref(),
                             key_name,
@@ -306,20 +345,11 @@ impl<'a> EmitContext<'a> {
                             value_type,
                             readonly: *readonly,
                         },
-                        &member_owner,
-                        &mut used_methods,
+                        member_owner,
+                        used_methods,
                     );
                 }
             }
-        }
-
-        if !impl_body.is_empty() {
-            let _ = writeln!(
-                out,
-                "{pad}impl{generics_decl} {rust_name}{generics_decl} {{"
-            );
-            out.push_str(&impl_body);
-            let _ = writeln!(out, "{pad}}}\n");
         }
     }
 
@@ -473,54 +503,61 @@ impl<'a> EmitContext<'a> {
 
         // Rename any method-level type parameter that shadows an enclosing `impl` type parameter
         // or a Rust/mires prelude type name so `js_bindings!` stays 100% compile-clean.
-        let mut owner_set: BTreeSet<String> = spec.owner_type_params.iter().cloned().collect();
+        let owner_base_set: BTreeSet<String> = spec.owner_type_params.iter().cloned().collect();
+        let mut taken_names = owner_base_set.clone();
         let mut method_generics = Vec::new();
         let mut renames: BTreeMap<String, TsType> = BTreeMap::new();
         for tp in spec.method_type_params {
             let mut candidate = sanitize_generic_param_ident(&tp.name);
             let orig = candidate.clone();
             let mut suffix = 2usize;
-            while owner_set.contains(&candidate) {
+            while taken_names.contains(&candidate) {
                 candidate = format!("{orig}{suffix}");
                 suffix += 1;
             }
             if candidate != tp.name {
                 renames.insert(tp.name.clone(), type_param_ref(candidate.clone()));
             }
-            owner_set.insert(candidate.clone());
+            taken_names.insert(candidate.clone());
             method_generics.push(candidate);
         }
 
-        let renamed_params: Vec<TsParam> = if renames.is_empty() {
-            spec.params.to_vec()
-        } else {
-            spec.params
-                .iter()
-                .map(|p| substitute_param(p, &renames))
-                .collect()
-        };
-        let renamed_ret = spec.return_type.map(|ret| {
-            if renames.is_empty() {
-                ret.clone()
-            } else {
-                substitute_type(ret, &renames)
-            }
-        });
+        let (candidate_method_tps, renamed_params, renamed_ret) = self
+            .substitute_non_inferred_fn_defaults(
+                spec.method_type_params,
+                &method_generics,
+                &renames,
+                &owner_base_set,
+                spec.params,
+                spec.return_type,
+                spec.scope_id,
+                Some(spec.owner_name),
+            );
+        let mut active_set = owner_base_set;
+        active_set.extend(candidate_method_tps.iter().cloned());
 
         let pad = " ".repeat(spec.indent);
-        let generics_decl = format_generics(&method_generics);
-        let (params_str, is_variadic) = self.format_fn_params(
+        let (prepared_params, is_variadic) = self.prepare_fn_params(
             &renamed_params,
             spec.scope_id,
-            &owner_set,
+            &active_set,
             Some(spec.owner_name),
         );
         let ret_ty = self.map_return_type(
             renamed_ret.as_ref(),
             spec.scope_id,
-            &owner_set,
+            &active_set,
             Some(spec.owner_name),
         );
+        let kept_method_tps: Vec<String> = candidate_method_tps
+            .into_iter()
+            .filter(|tp| {
+                prepared_params.iter().any(|(_, ty)| ty.mentions_param(tp))
+                    || ret_ty.as_ref().is_some_and(|r| r.mentions_param(tp))
+            })
+            .collect();
+        let generics_decl = format_generics(&kept_method_tps);
+        let params_str = self.render_prepared_params(spec.scope_id, &prepared_params);
         let nullable = ret_ty
             .as_ref()
             .is_some_and(|r| self.program.is_nullable_return(spec.scope_id, r));
@@ -644,6 +681,21 @@ impl<'a> EmitContext<'a> {
         type_params: &BTreeSet<String>,
         self_name: Option<&str>,
     ) -> (String, bool) {
+        let (prepared, is_variadic) =
+            self.prepare_fn_params(params, scope_id, type_params, self_name);
+        (
+            self.render_prepared_params(scope_id, &prepared),
+            is_variadic,
+        )
+    }
+
+    pub(super) fn prepare_fn_params(
+        &mut self,
+        params: &[TsParam],
+        scope_id: ScopeId<'_>,
+        type_params: &BTreeSet<String>,
+        self_name: Option<&str>,
+    ) -> (Vec<(String, RustType)>, bool) {
         let mut out = Vec::with_capacity(params.len());
         let mut used_names = BTreeSet::new();
         let mut is_variadic = false;
@@ -683,11 +735,25 @@ impl<'a> EmitContext<'a> {
                     Some(&mut self.sink),
                 ),
             };
-            let ty_rendered = self.program.render_type(scope_id, &rust_ty);
-            out.push(format!("{rust_name}: {ty_rendered}"));
+            out.push((rust_name, rust_ty));
         }
 
-        (out.join(", "), is_variadic)
+        (out, is_variadic)
+    }
+
+    pub(super) fn render_prepared_params(
+        &self,
+        scope_id: ScopeId<'_>,
+        params: &[(String, RustType)],
+    ) -> String {
+        params
+            .iter()
+            .map(|(rust_name, rust_ty)| {
+                let ty_rendered = self.program.render_type(scope_id, rust_ty);
+                format!("{rust_name}: {ty_rendered}")
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     pub(super) fn map_rest_param_type(

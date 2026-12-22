@@ -2,8 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use mires_marker_abi::descriptor::{BindingRoot, Descriptor, JsOp, ModuleSpecifier, ReturnKind};
-use mires_marker_abi::host::HostIntrinsic;
+use mires_marker_abi::descriptor::{
+    BindingRoot, Descriptor, IndexedRoot, JsOp, MemberRoot, ModuleSpecifier, ReturnKind,
+};
+use mires_marker_abi::host::{HostIntrinsic, MapIntrinsic};
 use mires_object::index_vec::IndexVec;
 use mires_object::jir::{BytesId, StrId};
 
@@ -12,7 +14,8 @@ use crate::jir::decline::Decline;
 use crate::jir::interns::Interns;
 use crate::jir::origin::{CallerLocation, OriginId};
 use crate::jir::repr::{
-    Func, Op, OpKind, PreAbi, Proj, RBlock, RBlockId, RCallee, RTerm, ValueId, VerifiedFunc,
+    CellId, Func, Op, OpKind, PreAbi, Proj, RBlock, RBlockId, RCallee, RTerm, Root, ValueId,
+    VerifiedFunc,
 };
 use crate::jir::semantic::{
     CallSemantic, ConstTree, DefinitionId, DropGlue, HostPayload, ItemId, TypeId,
@@ -23,7 +26,7 @@ use crate::jir::types::{
     StructMeta, TransparentField, TypeDescriptor, TypeKind, TypeTable, WireEnumRepr,
 };
 use crate::lower::js::host::ItemIndex;
-use crate::opt::memo_slots::is_memo_cache_alloc;
+use crate::opt::memo_slots::{call_host_intrinsic, is_memo_cache_alloc};
 
 // =================================================================================================
 // Shared React descriptor & type classifiers
@@ -78,6 +81,247 @@ pub(super) fn is_jsx_element_creation_call(op: &Op, interns: &Interns) -> bool {
         }
         "react" => desc.name == "createElement",
         _ => false,
+    }
+}
+
+/// Whether `desc` is a read-only JS extern operation that never mutates any of its arguments or
+/// external global state.
+pub(super) fn is_read_only_extern_desc(desc: &Descriptor) -> bool {
+    match &desc.op {
+        JsOp::Get { root, .. } => match root {
+            MemberRoot::Argument | MemberRoot::Module(_) => true,
+            MemberRoot::Global => matches!(
+                desc.name.as_str(),
+                "Symbol"
+                    | "Uint8Array"
+                    | "ArrayBuffer"
+                    | "DataView"
+                    | "Promise.prototype"
+                    | "TypeError.prototype"
+            ),
+        },
+        JsOp::Index {
+            root: IndexedRoot::Argument,
+            ..
+        }
+        | JsOp::Has {
+            root: IndexedRoot::Argument,
+            ..
+        } => true,
+        JsOp::Call {
+            root: BindingRoot::Global | BindingRoot::ExplicitGlobal,
+            ..
+        } => {
+            matches!(
+                desc.name.as_str(),
+                "Object.is"
+                    | "String"
+                    | "String.fromCodePoint"
+                    | "Symbol.for"
+                    | "Number"
+                    | "Boolean"
+                    | "Array.isArray"
+                    | "ArrayBuffer.isView"
+                    | "Object.keys"
+                    | "Object.values"
+                    | "Object.entries"
+                    | "Object.getPrototypeOf"
+                    | "Object.getOwnPropertyDescriptor"
+                    | "Object.prototype.hasOwnProperty.call"
+                    | "Object.prototype.toString.call"
+                    | "Reflect.get"
+                    | "Reflect.has"
+                    | "JSON.parse"
+                    | "JSON.stringify"
+            ) || (desc.name.starts_with("Math.") && desc.name != "Math.random")
+        }
+        JsOp::Method {
+            root: MemberRoot::Argument,
+            ..
+        } => matches!(
+            desc.name.as_str(),
+            "charCodeAt"
+                | "codePointAt"
+                | "slice"
+                | "concat"
+                | "join"
+                | "subarray"
+                | "isPrototypeOf"
+        ),
+        JsOp::Call {
+            root: BindingRoot::Module(_),
+            ..
+        }
+        | JsOp::New { .. }
+        | JsOp::Method {
+            root: MemberRoot::Global | MemberRoot::Module(_),
+            ..
+        }
+        | JsOp::Set { .. }
+        | JsOp::Index {
+            root: IndexedRoot::Global,
+            ..
+        }
+        | JsOp::IndexSet { .. }
+        | JsOp::Has {
+            root: IndexedRoot::Global,
+            ..
+        }
+        | JsOp::ComputedMethod { .. } => false,
+    }
+}
+
+/// Whether `desc` allocates a fresh host object/array/collection without mutating any argument.
+/// (`new Object(x)` returns `x` in JS, so `"Object"` is fresh only when `n_args == 0`.)
+pub(super) fn is_fresh_local_host_ctor_desc(desc: &Descriptor, n_args: usize) -> bool {
+    let JsOp::New {
+        root: BindingRoot::Global | BindingRoot::ExplicitGlobal,
+        ..
+    } = &desc.op
+    else {
+        return false;
+    };
+    match desc.name.as_str() {
+        "Array" | "Map" | "Set" | "WeakMap" | "WeakSet" | "Error" | "TypeError" => true,
+        "Object" => n_args == 0,
+        _ => false,
+    }
+}
+
+/// Whether `desc` is a JS extern call whose in-place mutation targets ONLY `args[0]` (leaving
+/// `args[1..]` unmutated): `Object.assign`, `Reflect.set`, `Reflect.deleteProperty`, `a.prop = v`,
+/// `a[k] = v`, or standard mutating collection methods on `MemberRoot::Argument`.
+pub(super) fn is_first_arg_only_mutating_extern_desc(desc: &Descriptor) -> bool {
+    match &desc.op {
+        JsOp::Set {
+            root: MemberRoot::Argument,
+        }
+        | JsOp::IndexSet {
+            root: IndexedRoot::Argument,
+        } => true,
+        JsOp::Call {
+            root: BindingRoot::Global | BindingRoot::ExplicitGlobal,
+            ..
+        } => matches!(
+            desc.name.as_str(),
+            "Object.assign" | "Reflect.set" | "Reflect.deleteProperty"
+        ),
+        JsOp::Method {
+            root: MemberRoot::Argument,
+            ..
+        } => matches!(
+            desc.name.as_str(),
+            "push"
+                | "pop"
+                | "shift"
+                | "unshift"
+                | "splice"
+                | "set"
+                | "delete"
+                | "clear"
+                | "add"
+                | "fill"
+                | "reverse"
+                | "sort"
+                | "copyWithin"
+        ),
+        JsOp::Call {
+            root: BindingRoot::Module(_),
+            ..
+        }
+        | JsOp::New { .. }
+        | JsOp::Method {
+            root: MemberRoot::Global | MemberRoot::Module(_),
+            ..
+        }
+        | JsOp::Get { .. }
+        | JsOp::Set {
+            root: MemberRoot::Global | MemberRoot::Module(_),
+        }
+        | JsOp::Index { .. }
+        | JsOp::IndexSet {
+            root: IndexedRoot::Global,
+        }
+        | JsOp::Has { .. }
+        | JsOp::ComputedMethod { .. } => false,
+    }
+}
+
+/// Conservative ("fail-closed") predicate answering whether a value of `ty` is or may contain
+/// (directly, inside an aggregate/collection/closure, or behind a ref/raw pointer) a JS host
+/// handle (`JsValue`, `JsObject`, `JsArray`, `HostHandle`, `HostBox`, `Element`, etc.).
+pub(super) fn type_may_contain_host_handle(table: &TypeTable, ty: TypeId, depth: u8) -> bool {
+    if is_host_handle_like(table, ty) {
+        return true;
+    }
+    let Some(desc) = table.get(ty) else {
+        return true;
+    };
+    if desc.layout.is_zst() {
+        return false;
+    }
+    if depth == 0 {
+        return true;
+    }
+    if let Some(tf) = desc.js.transparent {
+        if tf.ty != ty {
+            return type_may_contain_host_handle(table, tf.ty, depth - 1);
+        }
+    }
+    match &desc.kind {
+        TypeKind::Bool
+        | TypeKind::Char
+        | TypeKind::Integer { .. }
+        | TypeKind::Float(_)
+        | TypeKind::Never
+        | TypeKind::Str
+        | TypeKind::FnDef { .. }
+        | TypeKind::FnPtr { .. } => false,
+        TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
+            type_may_contain_host_handle(table, *pointee, depth - 1)
+        }
+        TypeKind::Array { element, .. } | TypeKind::Slice(element) => {
+            type_may_contain_host_handle(table, *element, depth - 1)
+        }
+        TypeKind::Tuple(elems) => elems
+            .iter()
+            .any(|&e| type_may_contain_host_handle(table, e, depth - 1)),
+        TypeKind::Closure { upvars, .. } => upvars
+            .iter()
+            .any(|&u| type_may_contain_host_handle(table, u, depth - 1)),
+        TypeKind::Adt { args, kind, .. } => {
+            if desc.candidate() == RepresentationCandidate::String
+                || is_fieldless_comparable_enum(table, ty)
+            {
+                return false;
+            }
+            if matches!(
+                desc.candidate(),
+                RepresentationCandidate::Vec | RepresentationCandidate::Box
+            ) && !args.is_empty()
+            {
+                return args
+                    .iter()
+                    .any(|&a| type_may_contain_host_handle(table, a, depth - 1));
+            }
+            match kind {
+                AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => fields
+                    .iter()
+                    .any(|f| type_may_contain_host_handle(table, f.ty, depth - 1)),
+                AdtKind::Enum { variants, .. } => variants.iter().any(|v| {
+                    v.fields
+                        .iter()
+                        .any(|f| type_may_contain_host_handle(table, f.ty, depth - 1))
+                }),
+                AdtKind::Opaque => true,
+            }
+        }
+        TypeKind::Pattern(inner) => type_may_contain_host_handle(table, *inner, depth - 1),
+        TypeKind::Dynamic { .. }
+        | TypeKind::Opaque
+        | TypeKind::Coroutine(_)
+        | TypeKind::CoroutineClosure { .. }
+        | TypeKind::Foreign(_) => true,
     }
 }
 
@@ -1386,4 +1630,753 @@ pub(super) fn is_empty_enum_variant_val(
         }
     }
     false
+}
+
+// =================================================================================================
+// Shared Host-Handle Mutation & Alias Analysis (fail-closed)
+// =================================================================================================
+
+/// Host-handle in-place mutation locations `(block, op_idx)` per SSA value, stack cell, and
+/// multi-field aggregate field index, derived strictly from SSA, host-intrinsic, extern-descriptor,
+/// and whole-program read-only semantics.
+pub(super) struct HostMutationFacts {
+    pub(super) val_mut_locs: IndexVec<ValueId, Vec<(RBlockId, usize)>>,
+    pub(super) cell_mut_locs: IndexVec<CellId, Vec<(RBlockId, usize)>>,
+    pub(super) val_mut_fields: BTreeMap<ValueId, BTreeSet<u32>>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+enum HostAliasNode {
+    Val(ValueId),
+    Cell(CellId),
+}
+
+enum HostMutationTarget {
+    None,
+    Arg(usize),
+    AllHostArgs,
+}
+
+fn classify_call_host_mutation(
+    op: &Op,
+    func: &Func,
+    interns: &Interns,
+    items: &ItemIndex,
+    host_args_readonly: &BTreeSet<JsName>,
+) -> HostMutationTarget {
+    let OpKind::Call {
+        callee,
+        args,
+        semantic,
+        ..
+    } = &op.kind
+    else {
+        return HostMutationTarget::None;
+    };
+    if let Some(intr) = call_host_intrinsic(op, interns) {
+        return match intr {
+            HostIntrinsic::PropSet
+            | HostIntrinsic::SlotSet
+            | HostIntrinsic::BoxMut
+            | HostIntrinsic::BoxTake
+            | HostIntrinsic::BoxDrop
+            | HostIntrinsic::Map(
+                MapIntrinsic::Clear
+                | MapIntrinsic::Set
+                | MapIntrinsic::Del
+                | MapIntrinsic::TryGetMut,
+            ) => HostMutationTarget::Arg(0),
+            HostIntrinsic::BoxNew => {
+                if args.len() >= 2 {
+                    HostMutationTarget::Arg(1)
+                } else {
+                    HostMutationTarget::None
+                }
+            }
+            HostIntrinsic::BoxRef => {
+                let pure_clos = args
+                    .get(1)
+                    .and_then(|&c| resolve_closure_fn_name(func.values[c].ty, interns, items))
+                    .is_some_and(|cfn| host_args_readonly.contains(&cfn));
+                if pure_clos {
+                    HostMutationTarget::None
+                } else {
+                    HostMutationTarget::AllHostArgs
+                }
+            }
+            HostIntrinsic::Undefined
+            | HostIntrinsic::Null
+            | HostIntrinsic::IsUndefined
+            | HostIntrinsic::IsNull
+            | HostIntrinsic::Truthy
+            | HostIntrinsic::StrictEq
+            | HostIntrinsic::Add
+            | HostIntrinsic::IsBoolean
+            | HostIntrinsic::IsNumber
+            | HostIntrinsic::IsBigInt
+            | HostIntrinsic::IsString
+            | HostIntrinsic::IsFunction
+            | HostIntrinsic::IsObject
+            | HostIntrinsic::IsError
+            | HostIntrinsic::IsInteger
+            | HostIntrinsic::BigIntRange
+            | HostIntrinsic::Erase
+            | HostIntrinsic::Read
+            | HostIntrinsic::BadRead
+            | HostIntrinsic::Uint8ArrayFromBytes
+            | HostIntrinsic::Uint8ArrayLength
+            | HostIntrinsic::ObjLit
+            | HostIntrinsic::ArrLit
+            | HostIntrinsic::SlotGet
+            | HostIntrinsic::PropGet
+            | HostIntrinsic::VecArr
+            | HostIntrinsic::BoxVal
+            | HostIntrinsic::BoxAlive
+            | HostIntrinsic::RawToJs
+            | HostIntrinsic::RawFromJs
+            | HostIntrinsic::Init
+            | HostIntrinsic::Once
+            | HostIntrinsic::Callback0
+            | HostIntrinsic::Callback1
+            | HostIntrinsic::Callback2
+            | HostIntrinsic::Callback3
+            | HostIntrinsic::Callback4
+            | HostIntrinsic::CallbackMut
+            | HostIntrinsic::CallbackOnce
+            | HostIntrinsic::CallbackDisposable
+            | HostIntrinsic::Map(
+                MapIntrinsic::New
+                | MapIntrinsic::Len
+                | MapIntrinsic::Has
+                | MapIntrinsic::TryGet
+                | MapIntrinsic::Keys
+                | MapIntrinsic::Values,
+            ) => HostMutationTarget::None,
+            HostIntrinsic::Spawn
+            | HostIntrinsic::FuturePromise
+            | HostIntrinsic::Settled
+            | HostIntrinsic::Task
+            | HostIntrinsic::ImportChunk
+            | HostIntrinsic::Throw
+            | HostIntrinsic::Abort
+            | HostIntrinsic::Invoke
+            | HostIntrinsic::Construct
+            | HostIntrinsic::Try
+            | HostIntrinsic::CallbackScoped
+            | HostIntrinsic::CallbackScopedMut
+            | HostIntrinsic::CallbackScopedOnce
+            | HostIntrinsic::Uint8ArrayIntoBytes => HostMutationTarget::AllHostArgs,
+        };
+    }
+    if let Some(payload) = semantic.host_payload() {
+        return match payload {
+            HostPayload::Extern(_) => {
+                if is_jsx_element_creation_call(op, interns)
+                    || is_memo_cache_alloc(op, interns).is_some()
+                    || is_direct_react_hook_call(op, interns)
+                {
+                    return HostMutationTarget::None;
+                }
+                let Some(desc) = decode_extern_desc(op, interns) else {
+                    return HostMutationTarget::AllHostArgs;
+                };
+                if is_read_only_extern_desc(&desc)
+                    || is_fresh_local_host_ctor_desc(&desc, args.len())
+                {
+                    HostMutationTarget::None
+                } else if is_first_arg_only_mutating_extern_desc(&desc) {
+                    HostMutationTarget::Arg(0)
+                } else {
+                    HostMutationTarget::AllHostArgs
+                }
+            }
+            HostPayload::Block(_) | HostPayload::Marker { .. } | HostPayload::Map { .. } => {
+                HostMutationTarget::AllHostArgs
+            }
+        };
+    }
+    match semantic {
+        CallSemantic::GlobalAllocator | CallSemantic::RawParts | CallSemantic::Standard(_) => {
+            HostMutationTarget::None
+        }
+        CallSemantic::Ordinary => match callee {
+            RCallee::Nop => HostMutationTarget::None,
+            RCallee::Direct { link_name, .. } => {
+                let is_ro = interns
+                    .str(*link_name)
+                    .is_some_and(|s| host_args_readonly.contains(s));
+                if is_ro {
+                    HostMutationTarget::None
+                } else {
+                    HostMutationTarget::AllHostArgs
+                }
+            }
+            RCallee::Indirect { .. }
+            | RCallee::Virtual { .. }
+            | RCallee::Foreign { .. }
+            | RCallee::Runtime { .. } => HostMutationTarget::AllHostArgs,
+        },
+        CallSemantic::Host(_) => HostMutationTarget::AllHostArgs,
+    }
+}
+
+fn reachable_blocks_from_entry(func: &Func) -> Vec<bool> {
+    let n = func.blocks.len();
+    let mut reach = vec![false; n];
+    if n == 0 {
+        return reach;
+    }
+    reach[0] = true;
+    let mut stack = vec![RBlockId(0)];
+    while let Some(bi) = stack.pop() {
+        func.blocks[bi].term.for_each_target(|t| {
+            let idx = t.block.0 as usize;
+            if !reach[idx] {
+                reach[idx] = true;
+                stack.push(t.block);
+            }
+        });
+    }
+    reach
+}
+
+struct HostMutCtx<'a> {
+    func: &'a Func,
+    interns: &'a Interns,
+    du: &'a DefsAndUses,
+    items: &'a ItemIndex,
+    host_args_readonly: &'a BTreeSet<JsName>,
+    produces_jsx: &'a BTreeSet<JsName>,
+}
+
+struct HostMutationGraph {
+    fwd_edges: BTreeMap<HostAliasNode, Vec<HostAliasNode>>,
+    bwd_edges: BTreeMap<HostAliasNode, Vec<HostAliasNode>>,
+    field_bwd: BTreeMap<ValueId, Vec<(ValueId, u32)>>,
+    field_fwd: BTreeMap<(ValueId, u32), Vec<ValueId>>,
+    agg_field_src: BTreeMap<(ValueId, u32), ValueId>,
+    copy_bwd: BTreeMap<ValueId, Vec<ValueId>>,
+    copy_fwd: BTreeMap<ValueId, Vec<ValueId>>,
+    seeds: Vec<(HostAliasNode, (RBlockId, usize))>,
+}
+
+impl HostMutationGraph {
+    fn new() -> Self {
+        Self {
+            fwd_edges: BTreeMap::new(),
+            bwd_edges: BTreeMap::new(),
+            field_bwd: BTreeMap::new(),
+            field_fwd: BTreeMap::new(),
+            agg_field_src: BTreeMap::new(),
+            copy_bwd: BTreeMap::new(),
+            copy_fwd: BTreeMap::new(),
+            seeds: Vec::new(),
+        }
+    }
+
+    fn add_dir(&mut self, src: HostAliasNode, dst: HostAliasNode) {
+        self.fwd_edges.entry(src).or_default().push(dst);
+        self.bwd_edges.entry(dst).or_default().push(src);
+    }
+
+    fn record_op(&mut self, ctx: &HostMutCtx<'_>, op: &Op, loc: (RBlockId, usize)) {
+        let func = ctx.func;
+        let interns = ctx.interns;
+        let types = &interns.types;
+        let may_hold_host = |ty: TypeId| type_may_contain_host_handle(types, ty, 6);
+        match &op.kind {
+            OpKind::Copy(s) | OpKind::Move(s) | OpKind::Cast { v: s, .. } => {
+                if let Some(r) = op.result {
+                    if may_hold_host(func.values[*s].ty) || may_hold_host(func.values[r].ty) {
+                        self.add_dir(HostAliasNode::Val(*s), HostAliasNode::Val(r));
+                        self.copy_bwd.entry(r).or_default().push(*s);
+                        self.copy_fwd.entry(*s).or_default().push(r);
+                    }
+                }
+            }
+            OpKind::Deref(s) => {
+                if let Some(r) = op.result {
+                    if may_hold_host(func.values[r].ty) || may_hold_host(func.values[*s].ty) {
+                        self.add_dir(HostAliasNode::Val(*s), HostAliasNode::Val(r));
+                    }
+                }
+            }
+            OpKind::Aggregate {
+                variant, fields, ..
+            } => {
+                if let Some(r) = op.result {
+                    if let Some((fi, _)) = single_non_zst_field(types, func.values[r].ty) {
+                        if let Some(&fv) = fields.get(fi as usize) {
+                            if may_hold_host(func.values[fv].ty) || may_hold_host(func.values[r].ty)
+                            {
+                                self.add_dir(HostAliasNode::Val(fv), HostAliasNode::Val(r));
+                            }
+                        }
+                    } else {
+                        for (i, &fv) in fields.iter().enumerate() {
+                            if types.is_zst(func.values[fv].ty)
+                                || !may_hold_host(func.values[fv].ty)
+                            {
+                                continue;
+                            }
+                            if *variant == 0 {
+                                let fi = i as u32;
+                                self.fwd_edges
+                                    .entry(HostAliasNode::Val(r))
+                                    .or_default()
+                                    .push(HostAliasNode::Val(fv));
+                                self.agg_field_src.insert((r, fi), fv);
+                                self.field_bwd.entry(fv).or_default().push((r, fi));
+                            } else {
+                                self.add_dir(HostAliasNode::Val(fv), HostAliasNode::Val(r));
+                            }
+                        }
+                    }
+                }
+            }
+            OpKind::Field {
+                base,
+                variant,
+                field,
+            } => {
+                if let Some(r) = op.result {
+                    if variant.is_none()
+                        && single_non_zst_field(types, func.values[*base].ty).map(|(f, _)| f)
+                            == Some(*field)
+                    {
+                        if may_hold_host(func.values[*base].ty) || may_hold_host(func.values[r].ty)
+                        {
+                            self.add_dir(HostAliasNode::Val(*base), HostAliasNode::Val(r));
+                        }
+                    } else if may_hold_host(func.values[r].ty) {
+                        self.fwd_edges
+                            .entry(HostAliasNode::Val(*base))
+                            .or_default()
+                            .push(HostAliasNode::Val(r));
+                        if variant.is_none() {
+                            self.field_bwd.entry(r).or_default().push((*base, *field));
+                            self.field_fwd.entry((*base, *field)).or_default().push(r);
+                        } else {
+                            self.bwd_edges
+                                .entry(HostAliasNode::Val(r))
+                                .or_default()
+                                .push(HostAliasNode::Val(*base));
+                        }
+                    }
+                }
+            }
+            OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. } => {
+                if let Some(r) = op.result {
+                    match root {
+                        Root::Value(v) => {
+                            if may_hold_host(func.values[*v].ty) || may_hold_host(func.values[r].ty)
+                            {
+                                if is_single_field_proj_path(types, func.values[*v].ty, path) {
+                                    self.add_dir(HostAliasNode::Val(*v), HostAliasNode::Val(r));
+                                } else if path.len() == 1 {
+                                    if let Proj::Field { field, .. } = path[0] {
+                                        self.fwd_edges
+                                            .entry(HostAliasNode::Val(*v))
+                                            .or_default()
+                                            .push(HostAliasNode::Val(r));
+                                        self.field_bwd.entry(r).or_default().push((*v, field));
+                                        self.field_fwd.entry((*v, field)).or_default().push(r);
+                                    } else {
+                                        self.add_dir(HostAliasNode::Val(*v), HostAliasNode::Val(r));
+                                    }
+                                } else {
+                                    self.add_dir(HostAliasNode::Val(*v), HostAliasNode::Val(r));
+                                }
+                            }
+                        }
+                        Root::Cell(c) => {
+                            if may_hold_host(func.cells[*c].ty) || may_hold_host(func.values[r].ty)
+                            {
+                                self.add_dir(HostAliasNode::Cell(*c), HostAliasNode::Val(r));
+                            }
+                        }
+                    }
+                }
+            }
+            OpKind::CellStore { cell, v } => {
+                if may_hold_host(func.values[*v].ty) || may_hold_host(func.cells[*cell].ty) {
+                    self.add_dir(HostAliasNode::Val(*v), HostAliasNode::Cell(*cell));
+                }
+            }
+            OpKind::CellLoad(cell) => {
+                if let Some(r) = op.result {
+                    if may_hold_host(func.cells[*cell].ty) || may_hold_host(func.values[r].ty) {
+                        self.add_dir(HostAliasNode::Cell(*cell), HostAliasNode::Val(r));
+                    }
+                }
+            }
+            OpKind::StoreThrough { ptr, v } => {
+                if may_hold_host(func.values[*v].ty) || may_hold_host(func.values[*ptr].ty) {
+                    self.add_dir(HostAliasNode::Val(*v), HostAliasNode::Val(*ptr));
+                }
+            }
+            OpKind::SetField { base, v, .. } => {
+                if may_hold_host(func.values[*v].ty) {
+                    self.add_dir(HostAliasNode::Val(*v), HostAliasNode::Val(*base));
+                }
+            }
+            OpKind::Intrinsic { name, args, .. } => {
+                self.record_intrinsic(ctx, op, *name, args);
+            }
+            OpKind::Host { .. } => {
+                op.kind.for_each_use(|u| {
+                    if may_hold_host(func.values[u].ty) {
+                        self.seeds.push((HostAliasNode::Val(u), loc));
+                    }
+                });
+            }
+            OpKind::Call {
+                callee,
+                args,
+                semantic,
+                ..
+            } => {
+                self.record_call(ctx, op, loc, callee, args, semantic);
+            }
+            _ => {}
+        }
+    }
+
+    fn record_intrinsic(&mut self, ctx: &HostMutCtx<'_>, op: &Op, name: StrId, args: &[ValueId]) {
+        let func = ctx.func;
+        let interns = ctx.interns;
+        let may_hold_host = |ty: TypeId| type_may_contain_host_handle(&interns.types, ty, 6);
+        let Some(iname) = interns.str(name) else {
+            return;
+        };
+        match iname {
+            "transmute" | "transmute_unchecked" | "read_via_copy" => {
+                if let (Some(&a0), Some(r)) = (args.first(), op.result) {
+                    if may_hold_host(func.values[a0].ty) || may_hold_host(func.values[r].ty) {
+                        self.add_dir(HostAliasNode::Val(a0), HostAliasNode::Val(r));
+                    }
+                }
+            }
+            "copy" | "copy_nonoverlapping" => {
+                if let (Some(&src), Some(&dst)) = (args.first(), args.get(1)) {
+                    if may_hold_host(func.values[src].ty) {
+                        self.add_dir(HostAliasNode::Val(src), HostAliasNode::Val(dst));
+                    }
+                }
+            }
+            "write_via_move" => {
+                if let (Some(&dst), Some(&val)) = (args.first(), args.get(1)) {
+                    if may_hold_host(func.values[val].ty) {
+                        self.add_dir(HostAliasNode::Val(val), HostAliasNode::Val(dst));
+                    }
+                }
+            }
+            "typed_swap_nonoverlapping" => {
+                if let (Some(&a), Some(&b)) = (args.first(), args.get(1)) {
+                    if may_hold_host(func.values[a].ty) {
+                        self.add_dir(HostAliasNode::Val(a), HostAliasNode::Val(b));
+                        self.add_dir(HostAliasNode::Val(b), HostAliasNode::Val(a));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn record_call(
+        &mut self,
+        ctx: &HostMutCtx<'_>,
+        op: &Op,
+        loc: (RBlockId, usize),
+        callee: &RCallee,
+        args: &[ValueId],
+        semantic: &CallSemantic,
+    ) {
+        let HostMutCtx {
+            func,
+            interns,
+            du,
+            items,
+            host_args_readonly,
+            produces_jsx,
+        } = *ctx;
+        let types = &interns.types;
+        let may_hold_host = |ty: TypeId| type_may_contain_host_handle(types, ty, 6);
+        match classify_call_host_mutation(op, func, interns, items, host_args_readonly) {
+            HostMutationTarget::None => {}
+            HostMutationTarget::Arg(idx) => {
+                if let Some(&target) = args.get(idx) {
+                    self.seeds.push((HostAliasNode::Val(target), loc));
+                }
+            }
+            HostMutationTarget::AllHostArgs => {
+                for &a in args {
+                    if may_hold_host(func.values[a].ty) {
+                        self.seeds.push((HostAliasNode::Val(a), loc));
+                    }
+                }
+            }
+        }
+        let Some(r) = op.result else { return };
+        if let Some(intr) = call_host_intrinsic(op, interns) {
+            match intr {
+                HostIntrinsic::Erase
+                | HostIntrinsic::Read
+                | HostIntrinsic::RawToJs
+                | HostIntrinsic::RawFromJs
+                    if args.len() == 1 =>
+                {
+                    self.add_dir(HostAliasNode::Val(args[0]), HostAliasNode::Val(r));
+                }
+                HostIntrinsic::PropGet if args.len() == 2 => {
+                    self.bwd_edges
+                        .entry(HostAliasNode::Val(r))
+                        .or_default()
+                        .push(HostAliasNode::Val(args[0]));
+                }
+                HostIntrinsic::SlotGet if args.len() == 2 => {
+                    if let Some(idx) = const_u32_val(func, types, &du.defs, args[1])
+                        .and_then(|u| u32::try_from(u).ok())
+                    {
+                        self.field_bwd.entry(r).or_default().push((args[0], idx));
+                        self.field_fwd.entry((args[0], idx)).or_default().push(r);
+                        self.fwd_edges
+                            .entry(HostAliasNode::Val(args[0]))
+                            .or_default()
+                            .push(HostAliasNode::Val(r));
+                    } else {
+                        self.bwd_edges
+                            .entry(HostAliasNode::Val(r))
+                            .or_default()
+                            .push(HostAliasNode::Val(args[0]));
+                    }
+                }
+                _ => {}
+            }
+        } else if let Some(desc) = decode_extern_desc(op, interns) {
+            if matches!(
+                desc.op,
+                JsOp::Get {
+                    root: MemberRoot::Argument,
+                    ..
+                } | JsOp::Index {
+                    root: IndexedRoot::Argument,
+                    ..
+                }
+            ) {
+                if let Some(&a0) = args.first() {
+                    self.bwd_edges
+                        .entry(HostAliasNode::Val(r))
+                        .or_default()
+                        .push(HostAliasNode::Val(a0));
+                }
+            }
+        } else if matches!(semantic, CallSemantic::Standard(_) | CallSemantic::RawParts) {
+            if may_hold_host(func.values[r].ty) {
+                if let Some(&a0) = args.first() {
+                    if may_hold_host(func.values[a0].ty) {
+                        self.add_dir(HostAliasNode::Val(a0), HostAliasNode::Val(r));
+                    }
+                }
+            }
+        } else if let (CallSemantic::Ordinary, RCallee::Direct { link_name, .. }) =
+            (semantic, callee)
+        {
+            if may_hold_host(func.values[r].ty)
+                && interns
+                    .str(*link_name)
+                    .is_some_and(|s| host_args_readonly.contains(s) && !produces_jsx.contains(s))
+            {
+                for &a in args {
+                    if may_hold_host(func.values[a].ty) {
+                        self.add_dir(HostAliasNode::Val(a), HostAliasNode::Val(r));
+                    }
+                }
+            }
+        }
+    }
+
+    fn solve(self, n_vals: usize, n_cells: usize) -> HostMutationFacts {
+        if self.seeds.is_empty() {
+            return HostMutationFacts {
+                val_mut_locs: IndexVec::from_elem(Vec::new(), n_vals),
+                cell_mut_locs: IndexVec::from_elem(Vec::new(), n_cells),
+                val_mut_fields: BTreeMap::new(),
+            };
+        }
+
+        let mut val_sets: IndexVec<ValueId, BTreeSet<(RBlockId, usize)>> =
+            IndexVec::from_elem(BTreeSet::new(), n_vals);
+        let mut cell_sets: IndexVec<CellId, BTreeSet<(RBlockId, usize)>> =
+            IndexVec::from_elem(BTreeSet::new(), n_cells);
+        let mut field_sets: BTreeMap<(ValueId, u32), BTreeSet<(RBlockId, usize)>> = BTreeMap::new();
+
+        // Phase A: Backward from each mutation target to aliased origins and aggregate field slots.
+        let mut bwd_work: Vec<(HostAliasNode, (RBlockId, usize))> = Vec::new();
+        let mut field_bwd_work: Vec<(ValueId, u32, (RBlockId, usize))> = Vec::new();
+        for (node, loc) in self.seeds {
+            let inserted = match node {
+                HostAliasNode::Val(v) => val_sets[v].insert(loc),
+                HostAliasNode::Cell(c) => cell_sets[c].insert(loc),
+            };
+            if inserted {
+                bwd_work.push((node, loc));
+            }
+        }
+        while !bwd_work.is_empty() || !field_bwd_work.is_empty() {
+            while let Some((node, loc)) = bwd_work.pop() {
+                if let Some(prevs) = self.bwd_edges.get(&node) {
+                    for &prev in prevs {
+                        let inserted = match prev {
+                            HostAliasNode::Val(v) => val_sets[v].insert(loc),
+                            HostAliasNode::Cell(c) => cell_sets[c].insert(loc),
+                        };
+                        if inserted {
+                            bwd_work.push((prev, loc));
+                        }
+                    }
+                }
+                if let HostAliasNode::Val(v) = node {
+                    if let Some(parents) = self.field_bwd.get(&v) {
+                        for &(base, fi) in parents {
+                            if field_sets.entry((base, fi)).or_default().insert(loc) {
+                                field_bwd_work.push((base, fi, loc));
+                            }
+                        }
+                    }
+                }
+            }
+            while let Some((base, fi, loc)) = field_bwd_work.pop() {
+                if let Some(&fv) = self.agg_field_src.get(&(base, fi)) {
+                    if val_sets[fv].insert(loc) {
+                        bwd_work.push((HostAliasNode::Val(fv), loc));
+                    }
+                }
+                if let Some(prevs) = self.copy_bwd.get(&base) {
+                    for &prev in prevs {
+                        if field_sets.entry((prev, fi)).or_default().insert(loc) {
+                            field_bwd_work.push((prev, fi, loc));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Phase B: Forward from mutated origins/cells/fields to derived aliases, loads, and fields.
+        let mut fwd_work: Vec<(HostAliasNode, (RBlockId, usize))> = Vec::new();
+        for (v, locs) in val_sets.iter_enumerated() {
+            for &loc in locs {
+                fwd_work.push((HostAliasNode::Val(v), loc));
+            }
+        }
+        for (c, locs) in cell_sets.iter_enumerated() {
+            for &loc in locs {
+                fwd_work.push((HostAliasNode::Cell(c), loc));
+            }
+        }
+        let mut field_fwd_work: Vec<(ValueId, u32, (RBlockId, usize))> = Vec::new();
+        for (&(base, fi), locs) in &field_sets {
+            for &loc in locs {
+                field_fwd_work.push((base, fi, loc));
+            }
+        }
+        while !fwd_work.is_empty() || !field_fwd_work.is_empty() {
+            while let Some((node, loc)) = fwd_work.pop() {
+                if let Some(nexts) = self.fwd_edges.get(&node) {
+                    for &next in nexts {
+                        let inserted = match next {
+                            HostAliasNode::Val(v) => val_sets[v].insert(loc),
+                            HostAliasNode::Cell(c) => cell_sets[c].insert(loc),
+                        };
+                        if inserted {
+                            fwd_work.push((next, loc));
+                        }
+                    }
+                }
+            }
+            while let Some((base, fi, loc)) = field_fwd_work.pop() {
+                if let Some(extracts) = self.field_fwd.get(&(base, fi)) {
+                    for &r in extracts {
+                        if val_sets[r].insert(loc) {
+                            fwd_work.push((HostAliasNode::Val(r), loc));
+                        }
+                    }
+                }
+                if let Some(nexts) = self.copy_fwd.get(&base) {
+                    for &next in nexts {
+                        if field_sets.entry((next, fi)).or_default().insert(loc) {
+                            field_fwd_work.push((next, fi, loc));
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut val_mut_fields: BTreeMap<ValueId, BTreeSet<u32>> = BTreeMap::new();
+        for ((base, fi), locs) in field_sets {
+            if !locs.is_empty() {
+                val_mut_fields.entry(base).or_default().insert(fi);
+            }
+        }
+
+        HostMutationFacts {
+            val_mut_locs: val_sets
+                .into_iter()
+                .map(|s| s.into_iter().collect())
+                .collect(),
+            cell_mut_locs: cell_sets
+                .into_iter()
+                .map(|s| s.into_iter().collect())
+                .collect(),
+            val_mut_fields,
+        }
+    }
+}
+
+/// Collects all in-place JS host-handle mutations in `func` (fail-closed) and propagates them
+/// backward through SSA aliasing to origins/cells/fields and forward to derived aliases/loads.
+pub(super) fn collect_host_mutations(
+    func: &Func,
+    interns: &Interns,
+    items: &ItemIndex,
+    host_args_readonly: &BTreeSet<JsName>,
+    produces_jsx: &BTreeSet<JsName>,
+) -> HostMutationFacts {
+    let types = &interns.types;
+    let reach = reachable_blocks_from_entry(func);
+    let du = build_defs_and_uses(func);
+    let may_hold_host = |ty: TypeId| type_may_contain_host_handle(types, ty, 6);
+
+    let ctx = HostMutCtx {
+        func,
+        interns,
+        du: &du,
+        items,
+        host_args_readonly,
+        produces_jsx,
+    };
+    let mut graph = HostMutationGraph::new();
+    for (bi, blk) in func.blocks.iter_enumerated() {
+        if !reach[bi.0 as usize] {
+            continue;
+        }
+        let max_oi = blk.plain_ops.len() + usize::from(blk.invoke_op().is_some());
+        for oi in 0..max_oi {
+            if let Some(op) = blk.op(oi) {
+                graph.record_op(&ctx, op, (bi, oi));
+            }
+        }
+        blk.term.for_each_target(|t| {
+            let params = &func.blocks[t.block].params;
+            for (&arg, &param) in t.args.iter().zip(params.iter()) {
+                if may_hold_host(func.values[arg].ty) || may_hold_host(func.values[param].ty) {
+                    graph.add_dir(HostAliasNode::Val(arg), HostAliasNode::Val(param));
+                    graph.copy_bwd.entry(param).or_default().push(arg);
+                    graph.copy_fwd.entry(arg).or_default().push(param);
+                }
+            }
+        });
+    }
+
+    graph.solve(func.values.len(), func.cells.len())
 }

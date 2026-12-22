@@ -10,6 +10,7 @@ use crate::scaffold::DependencySpecs;
 use super::js_patch::{
     js_contains_code_token, patch_nextjs_config, patch_plugins_array_config, PluginsConfigKind,
 };
+use super::ordered_json::{detect_json_indent, OrderedJson, OrderedObject};
 use super::{ActionStatus, AddAction, JsProjectLocation, PlannedWrite};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -20,14 +21,14 @@ pub(super) enum ViteReact {
     Router,
 }
 
-fn has_dep_anywhere(map: &serde_json::Map<String, serde_json::Value>, name: &str) -> bool {
+fn has_dep_anywhere(map: &OrderedObject, name: &str) -> bool {
     ["dependencies", "devDependencies", "peerDependencies"]
         .into_iter()
         .any(|sec| map.get(sec).and_then(|d| d.get(name)).is_some())
 }
 
 fn detect_vite_react_plugin(
-    obj: &serde_json::Map<String, serde_json::Value>,
+    obj: &OrderedObject,
     js_root: &Path,
     opts: &AddCliOptions,
 ) -> Result<ViteReact> {
@@ -71,7 +72,7 @@ fn detect_vite_react_plugin(
 }
 
 fn ensure_react_dependencies(
-    obj: &mut serde_json::Map<String, serde_json::Value>,
+    obj: &mut OrderedObject,
     pkg_json_path: &Path,
     notes: &mut Vec<String>,
 ) {
@@ -81,7 +82,7 @@ fn ensure_react_dependencies(
         .find_map(|sec| {
             obj.get(sec)
                 .and_then(|d| d.get("react"))
-                .and_then(serde_json::Value::as_str)
+                .and_then(OrderedJson::as_str)
         })
     {
         if parse_semver_major(existing_ver).is_some_and(|major| major < 19) {
@@ -96,21 +97,18 @@ fn ensure_react_dependencies(
     if has_react && has_react_dom {
         return;
     }
-    let deps_val = obj
-        .entry("dependencies".to_owned())
-        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-    if let Some(deps_obj) = deps_val.as_object_mut() {
+    if let Some(deps_obj) = obj.ensure_object_before("dependencies", "devDependencies") {
         if !has_react {
             deps_obj.insert(
                 "react".to_owned(),
-                serde_json::Value::String("^19.0.0".to_owned()),
+                OrderedJson::String("^19.0.0".to_owned()),
             );
             notes.push("added `react@^19.0.0`".to_owned());
         }
         if !has_react_dom {
             deps_obj.insert(
                 "react-dom".to_owned(),
-                serde_json::Value::String("^19.0.0".to_owned()),
+                OrderedJson::String("^19.0.0".to_owned()),
             );
             notes.push("added `react-dom@^19.0.0`".to_owned());
         }
@@ -118,7 +116,7 @@ fn ensure_react_dependencies(
 }
 
 fn ensure_dev_dependencies(
-    obj: &mut serde_json::Map<String, serde_json::Value>,
+    obj: &mut OrderedObject,
     deps: &DependencySpecs,
     opts: &AddCliOptions,
     vite_react: ViteReact,
@@ -146,21 +144,18 @@ fn ensure_dev_dependencies(
     if !need_dev_section {
         return;
     }
-    let dev_deps = obj
-        .entry("devDependencies".to_owned())
-        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-    if let Some(dev_obj) = dev_deps.as_object_mut() {
+    if let Some(dev_obj) = obj.ensure_object_after("devDependencies", "dependencies") {
         if !has_unplugin {
             dev_obj.insert(
                 "unplugin-mires".to_owned(),
-                serde_json::Value::String(deps.unplugin_mires.clone()),
+                OrderedJson::String(deps.unplugin_mires.clone()),
             );
             notes.push("added `unplugin-mires`".to_owned());
         }
         if vite_react == ViteReact::Plugin && !has_vite_react {
             dev_obj.insert(
                 "@vitejs/plugin-react".to_owned(),
-                serde_json::Value::String(
+                OrderedJson::String(
                     match vite_major {
                         Some(8..) => "^6.0.0",
                         Some(7) => "^5.0.0",
@@ -174,7 +169,7 @@ fn ensure_dev_dependencies(
         if opts.esbuild && !has_esbuild {
             dev_obj.insert(
                 "esbuild".to_owned(),
-                serde_json::Value::String("^0.25.0".to_owned()),
+                OrderedJson::String("^0.25.0".to_owned()),
             );
             notes.push("added `esbuild`".to_owned());
         }
@@ -182,25 +177,22 @@ fn ensure_dev_dependencies(
 }
 
 fn wire_typecheck_scripts(
-    obj: &mut serde_json::Map<String, serde_json::Value>,
+    obj: &mut OrderedObject,
     crate_dir_posix: &str,
     notes: &mut Vec<String>,
 ) -> Result<()> {
-    let Some(scripts) = obj
-        .get_mut("scripts")
-        .and_then(serde_json::Value::as_object_mut)
-    else {
+    let Some(scripts) = obj.get_mut("scripts").and_then(OrderedJson::as_object_mut) else {
         return Ok(());
     };
     for key in ["build", "typecheck", "type-check", "check"] {
         if scripts
             .get(&format!("pre{key}"))
-            .and_then(serde_json::Value::as_str)
+            .and_then(OrderedJson::as_str)
             .is_some_and(|pre| pre.contains("cargo mires types"))
         {
             continue;
         }
-        let Some(serde_json::Value::String(command)) = scripts.get_mut(key) else {
+        let Some(command) = scripts.get_mut(key).and_then(OrderedJson::as_str_mut) else {
             continue;
         };
         if command.contains("cargo mires types") || !script_runs_typecheck_cli(command) {
@@ -243,7 +235,8 @@ pub(super) fn plan_package_json_update(
     }
     let raw = fs::read_to_string(&pkg_json_path)
         .map_err(|err| io_err(format!("failed to read `{}`", pkg_json_path.display()), err))?;
-    let mut parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|err| {
+    let indent = detect_json_indent(&raw);
+    let mut parsed = OrderedJson::parse(&raw).map_err(|err| {
         MiresError::Config(format!(
             "failed to parse `{}`: {err}",
             pkg_json_path.display()
@@ -265,10 +258,7 @@ pub(super) fn plan_package_json_update(
     wire_typecheck_scripts(obj, &location.crate_dir_posix, &mut notes)?;
 
     if !notes.is_empty() {
-        let mut rendered = serde_json::to_string_pretty(&parsed).map_err(|err| {
-            MiresError::Config(format!("failed to serialize `package.json`: {err}"))
-        })?;
-        rendered.push('\n');
+        let rendered = parsed.to_pretty_string(indent);
         planned_writes.push(PlannedWrite {
             path: pkg_json_path.clone(),
             content: rendered,

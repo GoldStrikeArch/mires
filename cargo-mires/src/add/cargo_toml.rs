@@ -10,16 +10,28 @@ use super::{ActionStatus, AddAction, PlannedWrite};
 
 const CHECK_CFG_LINE: &str = "unexpected_cfgs = { level = \"warn\", check-cfg = ['cfg(mires)'] }";
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct CargoPatchOptions {
+    pub(super) include_react: bool,
+    pub(super) use_client: bool,
+    pub(super) has_src_lib: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct GitignoreRequirements {
+    pub(super) mires_env_dts: bool,
+    pub(super) target_dir: bool,
+}
+
 pub(super) fn patch_cargo_toml(
     raw: &str,
     deps: &DependencySpecs,
-    include_react: bool,
-    has_src_lib: bool,
+    opts: CargoPatchOptions,
 ) -> (String, Vec<String>) {
     let mut content = raw.to_owned();
     let mut notes = Vec::new();
 
-    if has_src_lib {
+    if opts.has_src_lib {
         if let Some((updated, note)) = ensure_lib_cdylib_crate_type(&content) {
             content = updated;
             notes.push(note);
@@ -27,7 +39,7 @@ pub(super) fn patch_cargo_toml(
     }
 
     let mut needed_deps: Vec<(&str, &str)> = vec![("mires", deps.mires.as_str())];
-    if include_react {
+    if opts.include_react {
         needed_deps.push(("mires-react", deps.mires_react.as_str()));
         needed_deps.push(("mires-web", deps.mires_web.as_str()));
     }
@@ -54,10 +66,166 @@ pub(super) fn patch_cargo_toml(
             content.push('\n');
         }
         content.push_str("\n[package.metadata.mires]\nformat = \"esm\"\ndts = true\n");
-        notes.push("added `[package.metadata.mires]`".to_owned());
+        if opts.use_client {
+            content.push_str("use-client = true\n");
+            notes.push("added `[package.metadata.mires]` (`use-client = true`)".to_owned());
+        } else {
+            notes.push("added `[package.metadata.mires]`".to_owned());
+        }
+    } else if opts.use_client
+        && !toml_table_has_any_key(
+            &content,
+            &["package", "metadata", "mires"],
+            &["use-client", "use_client"],
+        )
+    {
+        content = insert_into_toml_table(
+            &content,
+            &["package", "metadata", "mires"],
+            "[package.metadata.mires]",
+            &["use-client = true".to_owned()],
+        );
+        notes.push("added `use-client = true` to `[package.metadata.mires]`".to_owned());
     }
 
     (content, notes)
+}
+
+/// Extract `[package] name = "..."` from a `Cargo.toml` manifest.
+pub(super) fn parse_package_name(content: &str) -> Option<String> {
+    let lines: Vec<&str> = content.lines().collect();
+    let (start, end) = find_toml_table_range(&lines, &["package"])?;
+    for line in lines.iter().take(end).skip(start + 1) {
+        let stripped = strip_toml_comment(line).trim();
+        if let Some((lhs, rhs)) = split_toml_key_value(stripped) {
+            if lhs == "name" {
+                return parse_toml_string_literal(rhs).filter(|name| !name.is_empty());
+            }
+        }
+    }
+    None
+}
+
+/// Returns `true` if `[workspace]` in `workspace_toml` excludes `rel_posix` (a POSIX path
+/// relative to the workspace root).
+pub(super) fn workspace_excludes_rel_path(workspace_toml: &str, rel_posix: &str) -> bool {
+    let lines: Vec<&str> = workspace_toml.lines().collect();
+    let Some((start, end)) = find_toml_table_range(&lines, &["workspace"]) else {
+        return false;
+    };
+
+    let mut collecting = false;
+    let mut raw_array = String::new();
+    for line in lines.iter().take(end).skip(start + 1) {
+        let stripped = strip_toml_comment(line).trim();
+        if stripped.is_empty() {
+            continue;
+        }
+        if !collecting {
+            let Some((lhs, rhs)) = split_toml_key_value(stripped) else {
+                continue;
+            };
+            if lhs != "exclude" {
+                continue;
+            }
+            if let Some(open) = rhs.find('[') {
+                collecting = true;
+                raw_array.push_str(&rhs[open + 1..]);
+            }
+        } else {
+            raw_array.push(' ');
+            raw_array.push_str(stripped);
+        }
+        if collecting {
+            if let Some(close) = raw_array.find(']') {
+                raw_array.truncate(close);
+                break;
+            }
+        }
+    }
+
+    if !collecting {
+        return false;
+    }
+
+    let rel_norm = rel_posix.trim_start_matches("./").trim_end_matches('/');
+    extract_toml_string_literals(&raw_array)
+        .into_iter()
+        .any(|pat| {
+            let pat_norm = pat.trim_start_matches("./").trim_end_matches('/');
+            if let Some(prefix) = pat_norm.strip_suffix("/*") {
+                !prefix.is_empty() && rel_norm.starts_with(&format!("{prefix}/"))
+            } else {
+                !pat_norm.is_empty()
+                    && (rel_norm == pat_norm || rel_norm.starts_with(&format!("{pat_norm}/")))
+            }
+        })
+}
+
+fn toml_table_has_any_key(content: &str, table: &[&str], keys: &[&str]) -> bool {
+    let lines: Vec<&str> = content.lines().collect();
+    let Some((start, end)) = find_toml_table_range(&lines, table) else {
+        return false;
+    };
+    lines.iter().take(end).skip(start + 1).any(|line| {
+        let stripped = strip_toml_comment(line).trim();
+        split_toml_key_value(stripped).is_some_and(|(lhs, _)| keys.contains(&lhs))
+    })
+}
+
+fn parse_toml_string_literal(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
+        return serde_json::from_str::<String>(trimmed).ok();
+    }
+    if let Some(inner) = trimmed
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+    {
+        return Some(inner.to_owned());
+    }
+    None
+}
+
+fn extract_toml_string_literals(raw: &str) -> Vec<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        if let Ok(decoded) = serde_json::from_str::<String>(&raw[start..i]) {
+                            out.push(decoded);
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'\'' => {
+                i += 1;
+                let start = i;
+                while i < bytes.len() && bytes[i] != b'\'' {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    out.push(raw[start..i].to_owned());
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    out
 }
 
 fn ensure_lib_cdylib_crate_type(content: &str) -> Option<(String, String)> {
@@ -444,11 +612,57 @@ fn rejoin_lines(lines: &[String], had_trailing_newline: bool) -> String {
     joined
 }
 
+fn gitignore_ignores_mires_env(raw: &str) -> bool {
+    raw.lines().any(|line| {
+        let trimmed = line.trim();
+        !trimmed.starts_with('#') && !trimmed.starts_with('!') && trimmed.contains("mires-env.d.ts")
+    })
+}
+
+fn gitignore_ignores_target(raw: &str) -> bool {
+    raw.lines().any(|line| {
+        let trimmed = line.trim();
+        !trimmed.starts_with('#')
+            && !trimmed.starts_with('!')
+            && matches!(
+                trimmed,
+                "target"
+                    | "/target"
+                    | "target/"
+                    | "/target/"
+                    | "**/target"
+                    | "**/target/"
+                    | "target/**"
+                    | "/target/**"
+            )
+    })
+}
+
+fn format_gitignore_items(items: &[&str]) -> String {
+    items
+        .iter()
+        .map(|entry| format!("`{entry}`"))
+        .collect::<Vec<_>>()
+        .join(" and ")
+}
+
 pub(super) fn plan_gitignore_update(
     dir: &Path,
+    reqs: GitignoreRequirements,
     actions: &mut Vec<AddAction>,
     planned_writes: &mut Vec<PlannedWrite>,
 ) -> Result<()> {
+    let mut required_entries = Vec::new();
+    if reqs.mires_env_dts {
+        required_entries.push("mires-env.d.ts");
+    }
+    if reqs.target_dir {
+        required_entries.push("/target");
+    }
+    if required_entries.is_empty() {
+        return Ok(());
+    }
+
     let gitignore_path = dir.join(".gitignore");
     if gitignore_path.is_file() {
         let raw = fs::read_to_string(&gitignore_path).map_err(|err| {
@@ -457,22 +671,31 @@ pub(super) fn plan_gitignore_update(
                 err,
             )
         })?;
-        let already_ignored = raw.lines().any(|line| {
-            let trimmed = line.trim();
-            !trimmed.starts_with('#') && trimmed.contains("mires-env.d.ts")
-        });
-        if already_ignored {
+        let mut missing = Vec::new();
+        if reqs.mires_env_dts && !gitignore_ignores_mires_env(&raw) {
+            missing.push("mires-env.d.ts");
+        }
+        if reqs.target_dir && !gitignore_ignores_target(&raw) {
+            missing.push("/target");
+        }
+        if missing.is_empty() {
             actions.push(AddAction {
                 path: gitignore_path,
                 status: ActionStatus::Unchanged,
-                summary: "already ignores `mires-env.d.ts`".to_owned(),
+                summary: format!(
+                    "already ignores {}",
+                    format_gitignore_items(&required_entries)
+                ),
             });
         } else {
             let mut updated = raw;
             if !updated.is_empty() && !updated.ends_with('\n') {
                 updated.push('\n');
             }
-            updated.push_str("mires-env.d.ts\n");
+            for entry in &missing {
+                updated.push_str(entry);
+                updated.push('\n');
+            }
             planned_writes.push(PlannedWrite {
                 path: gitignore_path.clone(),
                 content: updated,
@@ -480,18 +703,26 @@ pub(super) fn plan_gitignore_update(
             actions.push(AddAction {
                 path: gitignore_path,
                 status: ActionStatus::Modified,
-                summary: "added `mires-env.d.ts`".to_owned(),
+                summary: format!("added {}", format_gitignore_items(&missing)),
             });
         }
     } else {
+        let mut content = String::new();
+        for entry in &required_entries {
+            content.push_str(entry);
+            content.push('\n');
+        }
         planned_writes.push(PlannedWrite {
             path: gitignore_path.clone(),
-            content: "mires-env.d.ts\n".to_owned(),
+            content,
         });
         actions.push(AddAction {
             path: gitignore_path,
             status: ActionStatus::Created,
-            summary: "created `.gitignore` with `mires-env.d.ts`".to_owned(),
+            summary: format!(
+                "created `.gitignore` with {}",
+                format_gitignore_items(&required_entries)
+            ),
         });
     }
     Ok(())

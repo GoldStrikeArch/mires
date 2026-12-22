@@ -566,7 +566,7 @@ assert.ok(!counterDts.includes("mountSearch"), "counter.d.mts must only describe
 assert.ok(counterDts.includes("initialCount: number"), "camelCase struct field missing:\n" + counterDts);
 assert.ok(counterDts.includes("labelText: string"), "camelCase struct field missing:\n" + counterDts);
 assert.ok(counterDts.includes("type: string"), "renamed field `type` missing:\n" + counterDts);
-assert.ok(counterDts.includes("onClick?: (arg0: HTMLElement) => void"), "typed JsFn onClick missing:\n" + counterDts);
+assert.ok(counterDts.includes("onClick?: ((arg0: HTMLElement) => void) | undefined"), "typed JsFn onClick missing:\n" + counterDts);
 assert.ok(counterDts.includes("onChange: (arg0: string) => number"), "typed JsFn onChange missing:\n" + counterDts);
 assert.ok(counterDts.includes("newValue: string; key: string"), "renamed enum variant fields missing:\n" + counterDts);
 

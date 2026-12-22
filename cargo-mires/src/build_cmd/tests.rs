@@ -1041,9 +1041,12 @@ fn publishes_rich_npm_package_json_and_external_imports() {
         "cargo-mires-publish-npm-{}-{nanos}",
         std::process::id()
     ));
+    let crate_dir = root.join("crate");
     let deps = root.join("deps");
     let out_dir = root.join("dist");
+    fs::create_dir_all(&crate_dir).unwrap();
     fs::create_dir_all(&deps).unwrap();
+    fs::write(crate_dir.join("shim.mjs"), "export const shim = 1;\n").unwrap();
 
     let primary_js = b"import 'chart.js'; export function main() {}\n";
     let raw_artifact = deps.join("demo-5678");
@@ -1069,6 +1072,7 @@ fn publishes_rich_npm_package_json_and_external_imports() {
     .unwrap();
 
     let mut ctx = sample_context(out_dir);
+    ctx.package.manifest_dir = crate_dir;
     ctx.config.source_map = false;
     ctx.config.dts = false;
     ctx.config.npm = Some(metadata::ResolvedNpmConfig {
@@ -1806,4 +1810,186 @@ fn extract_published_chunks_does_not_revive_stale_sidecars_on_disk() {
         pkg["exports"]["./widget"].get("types").is_none(),
         "stale .d.mts/.d.ts must not be revived in package.json: {pkg}"
     );
+}
+
+#[test]
+fn npm_build_rejects_non_portable_and_missing_relative_imports() {
+    let dir =
+        crate::util::TempDirGuard::create_unique(&env::temp_dir(), "cargo-mires-npm-invalid-imp")
+            .unwrap();
+    let crate_dir = dir.path().join("crate");
+    let deps = dir.path().join("deps");
+    let out_dir = dir.path().join("dist");
+    fs::create_dir_all(&crate_dir).unwrap();
+    fs::create_dir_all(&deps).unwrap();
+
+    let primary_js = b"import '@/Widgets'; export function App() {}\n";
+    let chunk_js = b"import '@/Card'; export function Card() {}\n";
+    let raw_artifact = deps.join("demo-1111");
+    let uplifted = dir.path().join("demo.wasm");
+    fs::write(&raw_artifact, primary_js).unwrap();
+    fs::write(&uplifted, primary_js).unwrap();
+    fs::write(deps.join("widget.mjs"), chunk_js).unwrap();
+
+    let mut primary_art = test_artifact(ArtifactKind::Program, primary_js.len() as u64, zero_sha());
+    primary_art.imports = BTreeMap::from([
+        ("@/Widgets".to_owned(), None),
+        ("~/utils".to_owned(), None),
+        ("virtual:something".to_owned(), None),
+        ("./missing.js".to_owned(), None),
+        ("../outside.js".to_owned(), None),
+        ("/Users/alice/app/src/local.js".to_owned(), None),
+        (r"C:\Users\alice\app\local.js".to_owned(), None),
+        ("#internal".to_owned(), None),
+        ("@broken-scope".to_owned(), None),
+    ]);
+    let mut chunk_art = test_artifact(ArtifactKind::Program, chunk_js.len() as u64, zero_sha());
+    chunk_art.imports = BTreeMap::from([("@/Card".to_owned(), None)]);
+
+    let manifest = test_manifest(
+        BTreeMap::from([
+            ("demo".to_owned(), test_entry(EntryKind::Entry, "demo-1111")),
+            (
+                "widget".to_owned(),
+                test_entry(EntryKind::Entry, "widget.mjs"),
+            ),
+        ]),
+        BTreeMap::from([
+            ("demo-1111".to_owned(), primary_art),
+            ("widget.mjs".to_owned(), chunk_art),
+        ]),
+    );
+    fs::write(
+        deps.join("demo-1111.artifacts.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let toolchain = sample_toolchain("dylib-1", "mires-link-1");
+
+    // 1. Under `--npm`, all non-portable/unresolved imports fail closed and no `package.json` is written.
+    let mut npm_ctx = sample_context(out_dir.clone());
+    npm_ctx.package.manifest_dir = crate_dir.clone();
+    npm_ctx.config.source_map = false;
+    npm_ctx.config.dts = false;
+    npm_ctx.config.npm = Some(metadata::ResolvedNpmConfig::default());
+
+    let err = publish_artifacts(&npm_ctx, &toolchain, &uplifted, Some(&raw_artifact))
+        .expect_err("non-portable imports must fail under --npm")
+        .to_string();
+    for bad in [
+        "@/Widgets",
+        "~/utils",
+        "virtual:something",
+        "./missing.js",
+        "../outside.js",
+        "/Users/alice/app/src/local.js",
+        r"C:\Users\alice\app\local.js",
+        "#internal",
+        "@broken-scope",
+        "widget.mjs",
+        "@/Card",
+    ] {
+        assert!(
+            err.contains(bad),
+            "expected `{bad}` in npm import validation error:\n{err}"
+        );
+    }
+    assert!(
+        !out_dir.join("package.json").exists(),
+        "package.json must not be emitted when import validation fails"
+    );
+
+    // 2. Without `--npm` (e.g. app bundler mode), the same bundler aliases remain allowed.
+    let mut app_ctx = sample_context(dir.path().join("app-dist"));
+    app_ctx.package.manifest_dir = crate_dir;
+    app_ctx.config.source_map = false;
+    app_ctx.config.dts = false;
+    app_ctx.config.npm = None;
+    publish_artifacts(&app_ctx, &toolchain, &uplifted, Some(&raw_artifact))
+        .expect("bundler-mode build without --npm must allow app-local aliases");
+}
+
+#[test]
+fn npm_build_accepts_valid_scoped_bare_builtin_and_copied_local_imports() {
+    let dir =
+        crate::util::TempDirGuard::create_unique(&env::temp_dir(), "cargo-mires-npm-valid-imp")
+            .unwrap();
+    let crate_dir = dir.path().join("crate");
+    let deps = dir.path().join("deps");
+    let out_dir = dir.path().join("dist");
+    fs::create_dir_all(crate_dir.join("src").join("sub")).unwrap();
+    fs::create_dir_all(&deps).unwrap();
+
+    fs::write(crate_dir.join("helper.js"), "export const H = 1;\n").unwrap();
+    fs::write(
+        crate_dir.join("src").join("sub").join("util.mjs"),
+        "export const U = 2;\n",
+    )
+    .unwrap();
+
+    let primary_js = b"import '@scope/pkg'; import 'react/jsx-runtime'; import './helper.js'; export function main() {}\n";
+    let shared_js = b"export const SHARED = 1;\n";
+    let raw_artifact = deps.join("demo-2222");
+    let uplifted = dir.path().join("demo.wasm");
+    fs::write(&raw_artifact, primary_js).unwrap();
+    fs::write(&uplifted, primary_js).unwrap();
+    fs::write(deps.join("shared.mjs"), shared_js).unwrap();
+
+    let mut primary_art = test_artifact(ArtifactKind::Program, primary_js.len() as u64, zero_sha());
+    primary_art.imports = BTreeMap::from([
+        ("@scope/pkg".to_owned(), None),
+        ("@radix-ui/react-switch".to_owned(), None),
+        ("react".to_owned(), None),
+        ("react/jsx-runtime".to_owned(), None),
+        ("node:crypto".to_owned(), None),
+        ("./helper.js".to_owned(), None),
+        ("./sub/util.mjs".to_owned(), None),
+        ("./shared.mjs".to_owned(), Some("shared.mjs".to_owned())),
+    ]);
+    let shared_art = test_artifact(ArtifactKind::Program, shared_js.len() as u64, zero_sha());
+
+    let manifest = test_manifest(
+        BTreeMap::from([
+            ("demo".to_owned(), test_entry(EntryKind::Entry, "demo-2222")),
+            (
+                "shared".to_owned(),
+                test_entry(EntryKind::Shared, "shared.mjs"),
+            ),
+        ]),
+        BTreeMap::from([
+            ("demo-2222".to_owned(), primary_art),
+            ("shared.mjs".to_owned(), shared_art),
+        ]),
+    );
+    fs::write(
+        deps.join("demo-2222.artifacts.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let mut ctx = sample_context(out_dir.clone());
+    ctx.package.manifest_dir = crate_dir;
+    ctx.config.source_map = false;
+    ctx.config.dts = false;
+    ctx.config.npm = Some(metadata::ResolvedNpmConfig::default());
+    let toolchain = sample_toolchain("dylib-1", "mires-link-1");
+
+    let published = publish_artifacts(&ctx, &toolchain, &uplifted, Some(&raw_artifact))
+        .expect("valid npm packages, node builtins, chunks, and copied local assets must succeed");
+    assert!(published.package_json.as_ref().unwrap().is_file());
+    assert!(out_dir.join("helper.js").is_file());
+    assert!(out_dir.join("sub").join("util.mjs").is_file());
+    assert!(out_dir.join("shared.mjs").is_file());
+
+    let pkg: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(published.package_json.as_ref().unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pkg["peerDependencies"]["@scope/pkg"], "*");
+    assert_eq!(pkg["peerDependencies"]["@radix-ui/react-switch"], "*");
+    assert_eq!(pkg["peerDependencies"]["react"], ">=19");
+    assert!(pkg["peerDependencies"].get("node:crypto").is_none());
+    assert!(crate::npm::npm_package_from_specifier("~/utils").is_none());
+    assert!(crate::npm::npm_package_from_specifier("@/Widgets").is_none());
 }

@@ -553,6 +553,187 @@ impl IntoReactNode for NumOrStr {
     }
 }
 
+/// Pass-through JavaScript props bag captured by `#[prop(rest)]` or `#[props(...)]` parameters on
+/// `#[component]` functions.
+///
+/// Spread directly onto intrinsic HTML/SVG elements (`<button {...rest}>`), external components
+/// (`<ExternalButton {...rest}>`), or other rest-enabled Rust components.
+///
+/// ```
+/// use mires_react::RestProps;
+///
+/// let rest = RestProps::new()
+///     .with("aria-label", "Submit")
+///     .with("disabled", true);
+/// let _copy = rest;
+/// ```
+#[js_opaque(ts = "Record<string, unknown>")]
+#[derive(Clone, Copy)]
+pub struct RestProps(HostHandle);
+
+impl RestProps {
+    /// Creates a fresh empty pass-through props object (`{}`).
+    #[inline(always)]
+    #[must_use]
+    pub fn new() -> Self {
+        #[cfg(mires)]
+        {
+            Self::from_value_unchecked(mires::js_obj0().as_value())
+        }
+        #[cfg(not(mires))]
+        {
+            Self(HostHandle::__host_stub(0))
+        }
+    }
+
+    /// Wraps an existing [`JsObject`] as a [`RestProps`] bag.
+    #[inline(always)]
+    #[must_use]
+    pub fn from_object(obj: JsObject) -> Self {
+        Self::from_value_unchecked(obj.as_value())
+    }
+
+    /// Views this pass-through props bag as a [`JsObject`].
+    #[inline(always)]
+    #[must_use]
+    pub fn as_object(self) -> JsObject {
+        JsObject::from_value_unchecked(self.as_value())
+    }
+
+    /// Consumes this pass-through props bag and returns the underlying [`JsObject`].
+    #[inline(always)]
+    #[must_use]
+    pub fn into_object(self) -> JsObject {
+        self.as_object()
+    }
+
+    /// Reads property `key`, returning `undefined` when absent.
+    #[inline(always)]
+    #[must_use]
+    pub fn get(&self, key: &str) -> JsValue {
+        #[cfg(mires)]
+        {
+            mires::js_prop_get(self.as_value(), key)
+        }
+        #[cfg(not(mires))]
+        {
+            let _ = key;
+            HostHandle::__host_stub(0).as_value()
+        }
+    }
+
+    /// Assigns property `key` to `value` on this props object.
+    #[inline(always)]
+    pub fn set(&self, key: &str, value: impl Into<JsValue>) {
+        #[cfg(mires)]
+        {
+            mires::js_prop_set(self.as_value(), key, value.into());
+        }
+        #[cfg(not(mires))]
+        {
+            let _ = (key, value);
+        }
+    }
+
+    /// Sets a typed React prop `key` to `value` and returns `self` for fluent chaining.
+    #[inline(always)]
+    #[must_use]
+    pub fn with(self, key: &str, value: impl IntoPropValue) -> Self {
+        #[cfg(mires)]
+        {
+            mires::js_prop_set(self.as_value(), key, value.into_prop_value());
+        }
+        #[cfg(not(mires))]
+        {
+            let _ = (key, value);
+        }
+        self
+    }
+
+    /// Returns whether `key` is an own property on this props object.
+    #[inline(always)]
+    #[must_use]
+    pub fn has(&self, key: &str) -> bool {
+        #[cfg(mires)]
+        {
+            self.as_object().has_own(key)
+        }
+        #[cfg(not(mires))]
+        {
+            let _ = key;
+            false
+        }
+    }
+
+    /// Deletes property `key` from this props object, returning whether deletion succeeded.
+    #[inline(always)]
+    pub fn delete(&self, key: &str) -> bool {
+        #[cfg(mires)]
+        {
+            self.as_object().delete(key)
+        }
+        #[cfg(not(mires))]
+        {
+            let _ = key;
+            false
+        }
+    }
+
+    /// Shallow-merges all own enumerable properties of `source` onto this props object.
+    #[inline(always)]
+    pub fn assign(&self, source: impl Into<JsValue>) {
+        #[cfg(mires)]
+        {
+            crate::__private::props_assign(&self.as_object(), source);
+        }
+        #[cfg(not(mires))]
+        {
+            let _ = source;
+        }
+    }
+}
+
+impl Default for RestProps {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl core::fmt::Debug for RestProps {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("RestProps").field(&"..").finish()
+    }
+}
+
+impl From<JsObject> for RestProps {
+    #[inline(always)]
+    fn from(obj: JsObject) -> Self {
+        Self::from_object(obj)
+    }
+}
+
+impl From<RestProps> for JsObject {
+    #[inline(always)]
+    fn from(props: RestProps) -> Self {
+        props.into_object()
+    }
+}
+
+impl From<&RestProps> for JsValue {
+    #[inline(always)]
+    fn from(props: &RestProps) -> Self {
+        (*props).as_value()
+    }
+}
+
+impl IntoPropValue for RestProps {
+    #[inline(always)]
+    fn into_prop_value(self) -> JsValue {
+        self.as_value()
+    }
+}
+
 /// Converts Rust integer or floating-point values into JS `number` (`f64`) for numeric
 /// `extern_components!` props so integer literals like `size={16}` compile without `.0`.
 pub trait IntoJsNum {

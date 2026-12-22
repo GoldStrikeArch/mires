@@ -24,6 +24,14 @@ function isExistingFile(filePath) {
   }
 }
 
+function isExistingDirectory(dirPath) {
+  try {
+    return fs.statSync(dirPath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 function resolveFrom(baseDir, targetPath) {
   return path.isAbsolute(targetPath)
     ? path.normalize(targetPath)
@@ -768,62 +776,210 @@ function buildLoaderCargoArgs(opts, crateDir, profile) {
   return args;
 }
 
+function readDiskCacheEntry(cacheFile) {
+  if (typeof cacheFile !== "string" || cacheFile.length === 0 || !isExistingFile(cacheFile)) {
+    return null;
+  }
+  try {
+    const diskEntry = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
+    return diskEntry && typeof diskEntry === "object" ? diskEntry : null;
+  } catch {
+    return null;
+  }
+}
+
+function extractDepFilesFromCacheEntry(entry) {
+  const deps = [];
+  if (!entry || typeof entry !== "object") {
+    return deps;
+  }
+  if (entry.report && Array.isArray(entry.report.dep_files)) {
+    for (const dep of entry.report.dep_files) {
+      if (typeof dep === "string" && dep.length > 0) {
+        deps.push(dep);
+      }
+    }
+  }
+  if (Array.isArray(entry.lastDepFiles)) {
+    for (const dep of entry.lastDepFiles) {
+      if (typeof dep === "string" && dep.length > 0) {
+        deps.push(dep);
+      }
+    }
+  }
+  return deps;
+}
+
+function readCachedDepFiles(configKey, cacheFile) {
+  const seen = new Set();
+  const out = [];
+  const collect = (entry) => {
+    if (!entry || entry.configKey !== configKey) {
+      return;
+    }
+    for (const dep of extractDepFilesFromCacheEntry(entry)) {
+      const resolved = path.resolve(dep);
+      if (!seen.has(resolved)) {
+        seen.add(resolved);
+        out.push(resolved);
+      }
+    }
+  };
+  collect(inMemoryBuildCache.get(configKey));
+  collect(readDiskCacheEntry(cacheFile));
+  return out;
+}
+
+function isFreshCacheEntry(entry, configKey, chunkName) {
+  if (
+    !entry ||
+    entry.configKey !== configKey ||
+    entry.failed === true ||
+    !entry.report ||
+    typeof entry.report.program !== "string"
+  ) {
+    return false;
+  }
+  try {
+    const { targetPath } = resolveTargetFromReport(entry.report, chunkName);
+    if (!isExistingFile(targetPath)) {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+  return !hasDepSnapshotChanged(entry.depSnapshot);
+}
+
 function tryLoadFreshCachedReport(configKey, cacheFile, chunkName) {
-  const candidates = [];
+  const diskEntry = readDiskCacheEntry(cacheFile);
+  if (diskEntry && diskEntry.configKey === configKey) {
+    if (diskEntry.failed === true) {
+      inMemoryBuildCache.set(configKey, diskEntry);
+      return null;
+    }
+    if (isFreshCacheEntry(diskEntry, configKey, chunkName)) {
+      inMemoryBuildCache.set(configKey, diskEntry);
+      return diskEntry.report;
+    }
+    return null;
+  }
+
   const memEntry = inMemoryBuildCache.get(configKey);
-  if (memEntry) {
-    candidates.push(memEntry);
-  }
-  if (typeof cacheFile === "string" && cacheFile.length > 0 && isExistingFile(cacheFile)) {
-    try {
-      const diskEntry = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
-      if (diskEntry && typeof diskEntry === "object") {
-        candidates.push(diskEntry);
-      }
-    } catch {
-      // ignore corrupt cache file
-    }
-  }
-  for (const entry of candidates) {
-    if (
-      !entry ||
-      entry.configKey !== configKey ||
-      !entry.report ||
-      typeof entry.report.program !== "string"
-    ) {
-      continue;
-    }
-    try {
-      const { targetPath } = resolveTargetFromReport(entry.report, chunkName);
-      if (!isExistingFile(targetPath)) {
-        continue;
-      }
-    } catch {
-      continue;
-    }
-    if (!hasDepSnapshotChanged(entry.depSnapshot)) {
-      inMemoryBuildCache.set(configKey, entry);
-      return entry.report;
-    }
+  if (isFreshCacheEntry(memEntry, configKey, chunkName)) {
+    return memEntry.report;
   }
   return null;
+}
+
+function writeCacheEntryToDisk(cacheFile, entry) {
+  if (typeof cacheFile !== "string" || cacheFile.length === 0) {
+    return;
+  }
+  try {
+    fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
+    fs.writeFileSync(cacheFile, JSON.stringify(entry), "utf8");
+  } catch {
+    if (entry.failed === true) {
+      try {
+        fs.rmSync(cacheFile, { force: true });
+      } catch {
+        // non-fatal
+      }
+    }
+  }
 }
 
 function saveCachedReport(configKey, cacheFile, report) {
   const entry = {
     configKey,
+    failed: false,
     report,
     depSnapshot: snapshotDepFiles(report.dep_files),
   };
   inMemoryBuildCache.set(configKey, entry);
-  if (typeof cacheFile === "string" && cacheFile.length > 0) {
+  writeCacheEntryToDisk(cacheFile, entry);
+}
+
+function markCachedBuildFailed(configKey, cacheFile, lastDepFiles = []) {
+  const entry = {
+    configKey,
+    failed: true,
+    report: null,
+    depSnapshot: null,
+    lastDepFiles: Array.isArray(lastDepFiles) ? lastDepFiles : [],
+  };
+  inMemoryBuildCache.set(configKey, entry);
+  writeCacheEntryToDisk(cacheFile, entry);
+}
+
+function registerDepPaths(loaderCtx, depPaths) {
+  if (!Array.isArray(depPaths)) {
+    return;
+  }
+  const seenFiles = new Set();
+  const seenDirs = new Set();
+  for (const dep of depPaths) {
+    if (typeof dep !== "string" || dep.length === 0) {
+      continue;
+    }
+    const absDep = path.resolve(dep);
+    let isDir = false;
     try {
-      fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
-      fs.writeFileSync(cacheFile, JSON.stringify(entry), "utf8");
+      isDir = fs.statSync(absDep).isDirectory();
     } catch {
-      // non-fatal
+      // ignore missing dep in mocked setups
+    }
+    if (isDir && typeof loaderCtx.addContextDependency === "function") {
+      if (!seenDirs.has(absDep)) {
+        seenDirs.add(absDep);
+        loaderCtx.addContextDependency(absDep);
+      }
+    } else if (typeof loaderCtx.addDependency === "function") {
+      if (!seenFiles.has(absDep)) {
+        seenFiles.add(absDep);
+        loaderCtx.addDependency(absDep);
+      }
     }
   }
+}
+
+function collectFallbackDependencyPaths(opts, crateDir, cachedDepFiles = []) {
+  const paths = [];
+  if (Array.isArray(cachedDepFiles)) {
+    paths.push(...cachedDepFiles);
+  }
+
+  const rootDirs = new Set([path.resolve(crateDir)]);
+  if (typeof opts.manifestPath === "string" && opts.manifestPath.trim().length > 0) {
+    const manifestAbs = resolveFrom(crateDir, opts.manifestPath.trim());
+    if (isExistingFile(manifestAbs)) {
+      paths.push(manifestAbs);
+    }
+    rootDirs.add(path.dirname(manifestAbs));
+  }
+
+  for (const rootDir of rootDirs) {
+    for (const fileName of ["Cargo.toml", "Cargo.lock", "build.rs"]) {
+      const candidate = path.join(rootDir, fileName);
+      if (isExistingFile(candidate)) {
+        paths.push(candidate);
+      }
+    }
+    const srcDir = path.join(rootDir, "src");
+    if (isExistingDirectory(srcDir)) {
+      paths.push(srcDir);
+      const tracked = [];
+      collectDirTrackedFiles(srcDir, tracked);
+      paths.push(...tracked);
+    }
+  }
+
+  return paths;
+}
+
+function registerFallbackDependencies(loaderCtx, opts, crateDir, cachedDepFiles = []) {
+  registerDepPaths(loaderCtx, collectFallbackDependencyPaths(opts, crateDir, cachedDepFiles));
 }
 
 /**
@@ -849,6 +1005,15 @@ module.exports = function miresTurbopackLoader(source) {
     typeof opts.configKey === "string" && opts.configKey.length > 0
       ? opts.configKey
       : JSON.stringify({ crateDir, profile, args });
+
+  const failBuild = (message) => {
+    const prevDepFiles = readCachedDepFiles(configKey, opts.cacheFile);
+    // Invalidate freshness while retaining tracked dep_files so reverting to the pre-error
+    // source still rebuilds cleanly and Turbopack keeps watching Rust inputs for recovery.
+    markCachedBuildFailed(configKey, opts.cacheFile, prevDepFiles);
+    registerFallbackDependencies(this, opts, crateDir, prevDepFiles);
+    throw new Error(message);
+  };
 
   let report = tryLoadFreshCachedReport(configKey, opts.cacheFile, chunkName);
 
@@ -888,14 +1053,14 @@ module.exports = function miresTurbopackLoader(source) {
       });
     }
     if (res.error) {
-      throw new Error(
+      failBuild(
         `mires-turbopack-loader: Mires toolchain (\`cargo-mires\`) not found (${res.error.message}). ` +
           "Install with `cargo binstall cargo-mires && cargo mires setup`."
       );
     }
     if (res.status !== 0) {
       const detail = (res.stderr || res.stdout || "").trim();
-      throw new Error(`mires-turbopack-loader: build failed (exit ${res.status}):\n${detail}`);
+      failBuild(`mires-turbopack-loader: build failed (exit ${res.status}):\n${detail}`);
     }
 
     const trimmed = (res.stdout || "").trim();
@@ -914,31 +1079,13 @@ module.exports = function miresTurbopackLoader(source) {
       }
     }
     if (!report || typeof report.program !== "string") {
-      throw new Error("mires-turbopack-loader: cargo-mires returned malformed JSON build report");
+      failBuild("mires-turbopack-loader: cargo-mires returned malformed JSON build report");
     }
 
     saveCachedReport(configKey, opts.cacheFile, report);
   }
 
-  if (Array.isArray(report.dep_files)) {
-    for (const dep of report.dep_files) {
-      if (typeof dep !== "string" || dep.length === 0) {
-        continue;
-      }
-      const absDep = path.resolve(dep);
-      let isDir = false;
-      try {
-        isDir = fs.statSync(absDep).isDirectory();
-      } catch {
-        // ignore missing dep in mocked setups
-      }
-      if (isDir && typeof this.addContextDependency === "function") {
-        this.addContextDependency(absDep);
-      } else if (typeof this.addDependency === "function") {
-        this.addDependency(absDep);
-      }
-    }
-  }
+  registerDepPaths(this, report.dep_files);
 
   const { targetPath, sourceMapPath } = resolveTargetFromReport(report, chunkName);
   const rawCode = fs.readFileSync(targetPath, "utf8");

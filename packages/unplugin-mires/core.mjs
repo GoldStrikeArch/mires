@@ -1510,6 +1510,7 @@ export function createMiresBuildSession(options = {}, meta = {}) {
   let watchedExactPaths = new Set();
   let watchedDirPaths = new Set();
   let lastDepSnapshot = null;
+  let lastBuildError = null;
   let activeBuildPromise = null;
 
   function resolveDtsShimPath() {
@@ -1603,6 +1604,7 @@ export function createMiresBuildSession(options = {}, meta = {}) {
     watchedDirPaths = classified.dirPaths;
     lastDepSnapshot = snapshotDepFiles(nextReport.dep_files);
     generatedDtsShimPath = syncVirtualDtsShim(nextReport);
+    lastBuildError = null;
 
     return prevEmitted;
   }
@@ -1736,17 +1738,38 @@ export function createMiresBuildSession(options = {}, meta = {}) {
   }
 
   function seedFallbackWatchPaths() {
-    const crateBase = options.crateDir ? path.resolve(options.crateDir) : projectRoot;
+    const crateBase = options.crateDir
+      ? path.resolve(options.crateDir)
+      : (projectRoot ?? baseCrateDir);
     if (!crateBase) {
       return;
     }
-    const manifest = path.join(crateBase, "Cargo.toml");
-    if (isExistingFile(manifest)) {
-      watchedExactPaths.add(manifest);
+
+    const rootDirs = new Set([crateBase]);
+    if (typeof options.manifestPath === "string" && options.manifestPath.trim().length > 0) {
+      const manifestAbs = resolveFrom(crateBase, options.manifestPath.trim());
+      if (isExistingFile(manifestAbs)) {
+        watchedExactPaths.add(manifestAbs);
+      }
+      rootDirs.add(path.dirname(manifestAbs));
     }
-    const srcDir = path.join(crateBase, "src");
-    if (isExistingDirectory(srcDir)) {
-      watchedDirPaths.add(srcDir);
+
+    for (const rootDir of rootDirs) {
+      for (const fileName of ["Cargo.toml", "Cargo.lock", "build.rs"]) {
+        const candidate = path.join(rootDir, fileName);
+        if (isExistingFile(candidate)) {
+          watchedExactPaths.add(candidate);
+        }
+      }
+      const srcDir = path.join(rootDir, "src");
+      if (isExistingDirectory(srcDir)) {
+        watchedDirPaths.add(srcDir);
+        const tracked = [];
+        collectDirTrackedFiles(srcDir, tracked);
+        for (const filePath of tracked) {
+          watchedExactPaths.add(filePath);
+        }
+      }
     }
   }
 
@@ -1762,11 +1785,18 @@ export function createMiresBuildSession(options = {}, meta = {}) {
         daemonSockPath && !daemonExited && fs.existsSync(daemonSockPath)
           ? { MIRES_DAEMON_SOCK: daemonSockPath }
           : null;
-      const nextReport = await runCargoMiresBuild({
-        ...options,
-        profile: resolvedProfile,
-        ...(daemonEnv ? { env: { ...(options.env ?? {}), ...daemonEnv } } : {}),
-      });
+      let nextReport;
+      try {
+        nextReport = await runCargoMiresBuild({
+          ...options,
+          profile: resolvedProfile,
+          ...(daemonEnv ? { env: { ...(options.env ?? {}), ...daemonEnv } } : {}),
+        });
+      } catch (err) {
+        lastBuildError = err instanceof Error ? err : new Error(String(err));
+        seedFallbackWatchPaths();
+        throw lastBuildError;
+      }
       const prevEmitted = applyReport(nextReport);
       return { report: nextReport, prevEmitted };
     })();
@@ -1783,17 +1813,24 @@ export function createMiresBuildSession(options = {}, meta = {}) {
       daemonSockPath && !daemonExited && fs.existsSync(daemonSockPath)
         ? { MIRES_DAEMON_SOCK: daemonSockPath }
         : null;
-    const nextReport = runCargoMiresBuildSync({
-      ...options,
-      profile: resolvedProfile,
-      ...(daemonEnv ? { env: { ...(options.env ?? {}), ...daemonEnv } } : {}),
-    });
+    let nextReport;
+    try {
+      nextReport = runCargoMiresBuildSync({
+        ...options,
+        profile: resolvedProfile,
+        ...(daemonEnv ? { env: { ...(options.env ?? {}), ...daemonEnv } } : {}),
+      });
+    } catch (err) {
+      lastBuildError = err instanceof Error ? err : new Error(String(err));
+      seedFallbackWatchPaths();
+      throw lastBuildError;
+    }
     const prevEmitted = applyReport(nextReport);
     return { report: nextReport, prevEmitted };
   }
 
   async function ensureBuilt() {
-    if (!report) {
+    if (!report || lastBuildError) {
       await build();
     }
     return report;
@@ -2073,6 +2110,9 @@ export function createMiresBuildSession(options = {}, meta = {}) {
     getReport() {
       return report;
     },
+    getLastBuildError() {
+      return lastBuildError;
+    },
     getProgramPath() {
       return programPath;
     },
@@ -2095,7 +2135,13 @@ export function createMiresBuildSession(options = {}, meta = {}) {
       return lastDepSnapshot;
     },
     hasTrackedInputsChanged() {
-      if (!report || !programPath || !isExistingFile(programPath) || !lastDepSnapshot) {
+      if (
+        lastBuildError ||
+        !report ||
+        !programPath ||
+        !isExistingFile(programPath) ||
+        !lastDepSnapshot
+      ) {
         return true;
       }
       return hasDepSnapshotChanged(lastDepSnapshot);

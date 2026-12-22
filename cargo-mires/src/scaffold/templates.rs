@@ -469,7 +469,7 @@ unexpected_cfgs = {{ level = "warn", check-cfg = ['cfg(mires)'] }}
 use mires::prelude::*;
 use mires_react::prelude::*;
 
-#[js_export(name = "formatStatus")]
+#[js_export(name = "formatStatus", chunk = "logic")]
 pub fn format_status(count: i32) -> String {
     if count == 1 {
         "1 update from Rust".to_owned()
@@ -596,6 +596,7 @@ mod tests {
         rel_path(&["app", "layout.tsx"]),
         format!(
             r#"import type {{ ReactNode }} from "react";
+import {{ formatStatus }} from "virtual:mires/logic";
 
 export const metadata = {{
   title: {title},
@@ -605,7 +606,12 @@ export const metadata = {{
 export default function RootLayout({{ children }}: {{ children: ReactNode }}) {{
   return (
     <html lang="en">
-      <body style={{{{ fontFamily: "system-ui, sans-serif", margin: 0 }}}}>{{children}}</body>
+      <body
+        data-initial-status={{formatStatus(0)}}
+        style={{{{ fontFamily: "system-ui, sans-serif", margin: 0 }}}}
+      >
+        {{children}}
+      </body>
     </html>
   );
 }}
@@ -619,7 +625,8 @@ export default function RootLayout({{ children }}: {{ children: ReactNode }}) {{
         r#""use client";
 
 import { useState } from "react";
-import { CounterPanel, formatStatus } from "virtual:mires";
+import { CounterPanel } from "virtual:mires";
+import { formatStatus } from "virtual:mires/logic";
 
 export default function HomePage() {
   const [latest, setLatest] = useState(0);
@@ -650,7 +657,13 @@ export default function HomePage() {
         format!(
             r#"# `{pkg}`
 
-Next.js App Router + React 19 application powered by Rust components compiled to native ESM via Mires and `unplugin-mires/next` (which auto-generates `mires-env.d.ts` for `"virtual:mires"`).
+Next.js App Router + React 19 application powered by Rust components compiled to native ESM via Mires and `unplugin-mires/next` (which auto-generates `mires-env.d.ts` for `"virtual:mires"` and chunk subpaths).
+
+## Client vs Server Modules
+
+- `"virtual:mires"` exports client React components (`CounterPanel`, tagged with `"use client"` so Fast Refresh preserves state on edits).
+- `"virtual:mires/logic"` exports server-safe Rust functions (`formatStatus`, via `#[js_export(..., chunk = "logic")]`) callable from both Server Components (`app/layout.tsx`) and Client Components (`app/page.tsx`).
+- When packing for npm (`cargo mires build --release --npm --use-client`, or via `use-client = true` in `Cargo.toml`), Mires keeps `"use client";` on React entries while leaving pure chunks server-safe.
 
 ## Commands
 

@@ -182,6 +182,20 @@ fn scaffolds_all_templates_with_new_and_mires_path() {
             let next_readme = fs::read_to_string(dest.join("README.md")).unwrap();
             assert!(next_readme.contains("Turbopack"));
             assert!(next_readme.contains("Webpack"));
+            assert!(next_readme.contains("virtual:mires/logic"));
+            assert!(next_readme.contains("--use-client"));
+            let next_lib = fs::read_to_string(dest.join("src").join("lib.rs")).unwrap();
+            assert!(
+                next_lib.contains(r#"#[js_export(name = "formatStatus", chunk = "logic")]"#),
+                "formatStatus should live in the server-safe logic chunk:\n{next_lib}"
+            );
+            let next_page = fs::read_to_string(dest.join("app").join("page.tsx")).unwrap();
+            assert!(next_page.contains(r#"import { CounterPanel } from "virtual:mires";"#));
+            assert!(next_page.contains(r#"import { formatStatus } from "virtual:mires/logic";"#));
+            let next_layout = fs::read_to_string(dest.join("app").join("layout.tsx")).unwrap();
+            assert!(next_layout.contains(r#"import { formatStatus } from "virtual:mires/logic";"#));
+            let next_cargo = fs::read_to_string(dest.join("Cargo.toml")).unwrap();
+            assert!(next_cargo.contains("use-client = true"));
         }
 
         if matches!(

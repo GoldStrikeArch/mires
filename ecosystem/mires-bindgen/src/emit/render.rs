@@ -1,5 +1,6 @@
 //! Top-level module, interface, type alias, enum, const, and function Rust code emission.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
@@ -12,9 +13,9 @@ use crate::{BindgenOutput, BindgenStats, ImportMode};
 use super::ident::{
     allocate_unique_const_ident, allocate_unique_field_ident, allocate_unique_free_fn_ident,
     class_rust_ident, emit_doc_comment, escape_rust_str, format_extends_attr, format_f64_literal,
-    format_generics, is_js_name, parse_ts_int, qualify_js_name, sanitize_param_ident,
-    sanitize_snake_ident, sanitize_type_ident, sanitize_type_params_with_renames, snake_to_camel,
-    strip_raw_prefix,
+    format_generics, format_generics_with_defaults, is_js_name, is_reserved_rust_crate_mod,
+    parse_ts_int, qualify_js_name, sanitize_param_ident, sanitize_snake_ident, sanitize_type_ident,
+    sanitize_type_params_with_renames, snake_to_camel, strip_raw_prefix,
 };
 use super::index::{callable_interface_fn_type, IndexedProgram};
 use super::react::{
@@ -22,7 +23,10 @@ use super::react::{
 };
 use super::render_class::{ImplMemberCtx, IndexSignatureSpec, MemberReceiver};
 use super::rust_type::{MiresBuiltin, RustPrimitive, RustType, TypePos};
-use super::scope::{MergedScope, ScopeId, ScopedDecl, SymbolEntry, SymbolShape};
+use super::scope::{
+    compound_path_matches, step_member_tails, MergedScope, ScopeId, ScopeMemberSelection,
+    ScopedDecl, SymbolEntry, SymbolShape,
+};
 use super::ts_ops::{
     describe_literal_union, extract_object_interface_parts, string_literal_to_variant_ident,
     substitute_iface_member, substitute_param, substitute_type, substitute_type_ref,
@@ -37,12 +41,18 @@ pub(super) struct ScopeEmitCtx<'a> {
     pub(super) indent: usize,
 }
 
+/// Parameters governing how a [`MergedScope`] is emitted into Rust code.
+struct ScopeRenderSpec<'a> {
+    scope_id: ScopeId<'a>,
+    member_selection: &'a ScopeMemberSelection<'a>,
+    indent: usize,
+    scope_visible_types: &'a BTreeSet<String>,
+}
+
 /// Whether helper types in a scope are emitted unconditionally or pruned to referenced types.
-enum TypePruning<'a> {
+enum TypePruning {
     EmitAll,
-    RetainReferenced {
-        explicit_include: &'a BTreeSet<&'a str>,
-    },
+    RetainReferenced { explicit_include: BTreeSet<String> },
 }
 
 /// Classification of a TypeScript enum's member value kinds.
@@ -142,13 +152,21 @@ impl<'a> EmitContext<'a> {
             if idx > 0 && !body.ends_with("\n\n") {
                 body.push('\n');
             }
+            let root_selection = if self.program.include_filter.is_some() {
+                ScopeMemberSelection::ReferencedOnly
+            } else {
+                ScopeMemberSelection::All
+            };
             self.emit_scope(
                 &mut body,
                 scope,
-                ScopeId::Root,
-                0,
+                &ScopeRenderSpec {
+                    scope_id: ScopeId::Root,
+                    member_selection: &root_selection,
+                    indent: 0,
+                    scope_visible_types: &top_level_types,
+                },
                 &mut top_level_fns,
-                &top_level_types,
             );
         }
 
@@ -182,6 +200,7 @@ impl<'a> EmitContext<'a> {
         BindgenOutput {
             code,
             ts_fallback: None,
+            unmatched_includes: self.program.unmatched_includes.clone(),
             warnings,
             stats: self.stats.clone(),
         }
@@ -247,7 +266,11 @@ impl<'a> EmitContext<'a> {
         }
     }
 
-    fn collect_scope_type_ns(&self, scope: &MergedScope) -> BTreeSet<String> {
+    fn collect_scope_type_ns(
+        &self,
+        scope: &MergedScope,
+        scope_id: ScopeId<'_>,
+    ) -> BTreeSet<String> {
         let mut used_type_ns = BTreeSet::new();
         for decl in &scope.decls {
             match decl {
@@ -268,7 +291,14 @@ impl<'a> EmitContext<'a> {
                     used_type_ns.insert(sanitize_type_ident(&e.name));
                 }
                 ScopedDecl::Namespace(ns) => {
-                    used_type_ns.insert(sanitize_snake_ident(&ns.name.replace('.', "_")));
+                    let ns_key = scope_id.child_ns_key(&ns.name);
+                    let rust_mod = self
+                        .program
+                        .ns_mod_names
+                        .get(&ns_key)
+                        .cloned()
+                        .unwrap_or_else(|| sanitize_snake_ident(&ns.name.replace('.', "_")));
+                    used_type_ns.insert(rust_mod);
                 }
                 ScopedDecl::Function(_) | ScopedDecl::Const(_) => {}
             }
@@ -276,30 +306,83 @@ impl<'a> EmitContext<'a> {
         used_type_ns
     }
 
-    pub(super) fn emit_scope(
+    fn is_compound_component_allowed(
+        &self,
+        scope_id: ScopeId<'_>,
+        member_selection: &ScopeMemberSelection<'_>,
+        const_name: &str,
+        compound_path: Option<&str>,
+    ) -> bool {
+        match scope_id {
+            ScopeId::Root => {
+                self.program.include_filter.as_ref().is_none_or(|filter| {
+                    filter.allows_compound_component(const_name, compound_path)
+                })
+            }
+            ScopeId::Namespace(_) => match member_selection {
+                ScopeMemberSelection::All => true,
+                ScopeMemberSelection::ReferencedOnly => false,
+                ScopeMemberSelection::Filtered(tails) => match step_member_tails(tails, const_name)
+                {
+                    Some(None) => true,
+                    Some(Some(sub_tails)) => compound_path.is_some_and(|path| {
+                        sub_tails.iter().any(|t| compound_path_matches(path, t))
+                    }),
+                    None => false,
+                },
+            },
+        }
+    }
+
+    fn is_dotted_only_const(
+        &self,
+        scope_id: ScopeId<'_>,
+        member_selection: &ScopeMemberSelection<'_>,
+        const_name: &str,
+    ) -> bool {
+        match scope_id {
+            ScopeId::Root => self
+                .program
+                .include_filter
+                .as_ref()
+                .is_some_and(|f| f.is_dotted_only_root(const_name)),
+            ScopeId::Namespace(_) => matches!(
+                member_selection,
+                ScopeMemberSelection::Filtered(tails)
+                    if matches!(step_member_tails(tails, const_name), Some(Some(_)))
+            ),
+        }
+    }
+
+    fn emit_scope(
         &mut self,
         out: &mut String,
         scope: &MergedScope,
-        scope_id: ScopeId<'_>,
-        indent: usize,
+        spec: &ScopeRenderSpec<'_>,
         used_free_fns: &mut BTreeSet<String>,
-        scope_visible_types: &BTreeSet<String>,
     ) {
+        let scope_id = spec.scope_id;
+        let member_selection = spec.member_selection;
+        let indent = spec.indent;
+        let scope_visible_types = spec.scope_visible_types;
         let pad = " ".repeat(indent);
-        let mut used_type_ns = self.collect_scope_type_ns(scope);
-        let explicit_include: BTreeSet<&str> = self
-            .program
-            .options
-            .include
-            .iter()
-            .map(String::as_str)
-            .collect();
-        let type_pruning = if explicit_include.is_empty() {
-            TypePruning::EmitAll
-        } else {
-            TypePruning::RetainReferenced {
-                explicit_include: &explicit_include,
-            }
+        let mut used_type_ns = self.collect_scope_type_ns(scope, scope_id);
+        let type_pruning = match scope_id {
+            ScopeId::Root => match &self.program.include_filter {
+                None => TypePruning::EmitAll,
+                Some(filter) => TypePruning::RetainReferenced {
+                    explicit_include: filter.whole_roots.clone(),
+                },
+            },
+            ScopeId::Namespace(_) => match member_selection {
+                ScopeMemberSelection::All => TypePruning::EmitAll,
+                ScopeMemberSelection::Filtered(tails) => TypePruning::RetainReferenced {
+                    explicit_include: tails.iter().filter(|t| !t.contains('.')).cloned().collect(),
+                },
+                ScopeMemberSelection::ReferencedOnly => TypePruning::RetainReferenced {
+                    explicit_include: BTreeSet::new(),
+                },
+            },
         };
 
         // 1. Emit `js_bindings! { ... }` and `mires_react::extern_components! { ... }` value items
@@ -329,6 +412,14 @@ impl<'a> EmitContext<'a> {
                         let comps = self.program.detect_const_components(c, scope_id);
                         if !comps.is_empty() {
                             for comp in comps {
+                                if !self.is_compound_component_allowed(
+                                    scope_id,
+                                    member_selection,
+                                    &c.name,
+                                    comp.compound_path.as_deref(),
+                                ) {
+                                    continue;
+                                }
                                 if self.emit_react_component(
                                     &mut react_components_body,
                                     &comp,
@@ -340,6 +431,9 @@ impl<'a> EmitContext<'a> {
                             }
                             continue;
                         }
+                    }
+                    if self.is_dotted_only_const(scope_id, member_selection, &c.name) {
+                        continue;
                     }
                     if self.emit_const(&mut bindings_body, c, inner_scope_ctx, used_free_fns) {
                         self.stats.constants += 1;
@@ -402,6 +496,7 @@ impl<'a> EmitContext<'a> {
         let prepared_namespaces = self.prepare_nested_namespaces(
             scope,
             scope_id,
+            member_selection,
             indent,
             scope_visible_types,
             &mut emitted_value_type_idents,
@@ -509,7 +604,7 @@ impl<'a> EmitContext<'a> {
         scope: &MergedScope,
         scope_id: ScopeId<'_>,
         indent: usize,
-        pruning: &TypePruning<'_>,
+        pruning: &TypePruning,
         used_type_ns: &mut BTreeSet<String>,
         emitted_type_idents: &mut BTreeSet<String>,
     ) -> BTreeMap<usize, (String, Option<String>)> {
@@ -585,6 +680,7 @@ impl<'a> EmitContext<'a> {
         &mut self,
         scope: &MergedScope,
         scope_id: ScopeId<'_>,
+        parent_selection: &ScopeMemberSelection<'_>,
         indent: usize,
         scope_visible_types: &BTreeSet<String>,
         emitted_value_type_idents: &mut BTreeSet<String>,
@@ -622,6 +718,26 @@ impl<'a> EmitContext<'a> {
                 let mut child_visible = child_own_types;
                 child_visible.extend(imported_candidates.iter().cloned());
 
+                let child_selection = match scope_id {
+                    ScopeId::Root => match &self.program.include_filter {
+                        None => ScopeMemberSelection::All,
+                        Some(filter) => filter.root_namespace_selection(&ns.name),
+                    },
+                    ScopeId::Namespace(_) => match parent_selection {
+                        ScopeMemberSelection::All => ScopeMemberSelection::All,
+                        ScopeMemberSelection::ReferencedOnly => {
+                            ScopeMemberSelection::ReferencedOnly
+                        }
+                        ScopeMemberSelection::Filtered(tails) => {
+                            match step_member_tails(tails, &ns.name) {
+                                Some(None) => ScopeMemberSelection::All,
+                                Some(Some(sub)) => ScopeMemberSelection::Filtered(Cow::Owned(sub)),
+                                None => ScopeMemberSelection::ReferencedOnly,
+                            }
+                        }
+                    },
+                };
+
                 let mut sub_body = String::new();
                 let prev_imports = std::mem::take(&mut self.sink.used_mires_imports);
                 let prev_tuples = std::mem::take(&mut self.sink.used_tuple_arities);
@@ -629,10 +745,13 @@ impl<'a> EmitContext<'a> {
                 self.emit_scope(
                     &mut sub_body,
                     &ns.scope,
-                    child_scope_id,
-                    indent + 4,
+                    &ScopeRenderSpec {
+                        scope_id: child_scope_id,
+                        member_selection: &child_selection,
+                        indent: indent + 4,
+                        scope_visible_types: &child_visible,
+                    },
                     &mut ns_fns,
-                    &child_visible,
                 );
                 let sub_mires_imports =
                     std::mem::replace(&mut self.sink.used_mires_imports, prev_imports);
@@ -688,6 +807,15 @@ impl<'a> EmitContext<'a> {
         let (type_param_list, param_renames) =
             sanitize_type_params_with_renames(&iface.type_params);
         let type_param_set: BTreeSet<String> = type_param_list.iter().cloned().collect();
+        let all_indices: Vec<usize> = (0..type_param_list.len()).collect();
+        let decl_generics = self.format_decl_generics_with_defaults(
+            &iface.type_params,
+            &type_param_list,
+            &param_renames,
+            &all_indices,
+            &struct_name,
+            scope_id,
+        );
         let generics_decl = format_generics(&type_param_list);
 
         let renamed_extends: Vec<TsTypeRef> = if param_renames.is_empty() {
@@ -848,9 +976,9 @@ impl<'a> EmitContext<'a> {
             let _ = writeln!(out, "{pad}#[js_interface({})]", attr_args.join(", "));
         }
         if fields.is_empty() {
-            let _ = writeln!(out, "{pad}pub struct {struct_name}{generics_decl} {{}}\n");
+            let _ = writeln!(out, "{pad}pub struct {struct_name}{decl_generics} {{}}\n");
         } else {
-            let _ = writeln!(out, "{pad}pub struct {struct_name}{generics_decl} {{");
+            let _ = writeln!(out, "{pad}pub struct {struct_name}{decl_generics} {{");
             // Track names taken by fields and required methods to avoid `set_<field>` collisions.
             let mut method_names: BTreeSet<String> = fields
                 .iter()
@@ -1075,24 +1203,30 @@ impl<'a> EmitContext<'a> {
             rhs = RustType::js_value();
         }
 
-        let kept_params: Vec<String> = if let Some(SymbolEntry {
+        let kept_indices: Vec<usize> = if let Some(SymbolEntry {
             shape: SymbolShape::TypeAlias {
                 kept_param_indices, ..
             },
             ..
         }) = self.program.lookup_symbol(scope_id, &alias.name)
         {
-            kept_param_indices
-                .iter()
-                .filter_map(|&idx| all_type_params.get(idx).cloned())
-                .collect()
+            kept_param_indices.clone()
         } else {
             all_type_params
-                .into_iter()
-                .filter(|tp| rhs.mentions_param(tp))
+                .iter()
+                .enumerate()
+                .filter(|(_, tp)| rhs.mentions_param(tp))
+                .map(|(idx, _)| idx)
                 .collect()
         };
-        let generics_decl = format_generics(&kept_params);
+        let generics_decl = self.format_decl_generics_with_defaults(
+            &alias.type_params,
+            &all_type_params,
+            &param_renames,
+            &kept_indices,
+            &rust_name,
+            scope_id,
+        );
 
         if !out.is_empty() && !out.ends_with("\n\n") {
             out.push('\n');
@@ -1303,9 +1437,9 @@ impl<'a> EmitContext<'a> {
         }
 
         let mut mod_name = sanitize_snake_ident(&ts_enum.name);
-        if used_type_ns.contains(&mod_name) {
+        if used_type_ns.contains(&mod_name) || is_reserved_rust_crate_mod(&mod_name) {
             mod_name = format!("{}_values", strip_raw_prefix(&mod_name));
-            while used_type_ns.contains(&mod_name) {
+            while used_type_ns.contains(&mod_name) || is_reserved_rust_crate_mod(&mod_name) {
                 mod_name.push('_');
             }
         }
@@ -1411,6 +1545,244 @@ impl<'a> EmitContext<'a> {
         true
     }
 
+    /// Formats Rust generic parameter declarations for a `struct`, opaque `type`, or `type` alias,
+    /// preserving TypeScript generic defaults on trailing parameters where sound in Rust.
+    pub(super) fn format_decl_generics_with_defaults(
+        &mut self,
+        ts_params: &[TsTypeParam],
+        sanitized_names: &[String],
+        param_renames: &BTreeMap<String, TsType>,
+        kept_indices: &[usize],
+        self_rust_name: &str,
+        scope_id: ScopeId<'_>,
+    ) -> String {
+        if kept_indices.is_empty() {
+            return String::new();
+        }
+        // Rust requires defaulted type parameters to form a contiguous trailing suffix.
+        let mut default_start = kept_indices.len();
+        while default_start > 0 {
+            let orig_idx = kept_indices[default_start - 1];
+            if ts_params
+                .get(orig_idx)
+                .and_then(|tp| tp.default.as_ref())
+                .is_some()
+            {
+                default_start -= 1;
+            } else {
+                break;
+            }
+        }
+
+        // Build a substitution map for renamed params + pruned params that had TS defaults so
+        // defaults referencing an earlier pruned parameter (e.g. `<T = string, U = T>`) stay valid.
+        let kept_orig: BTreeSet<usize> = kept_indices.iter().copied().collect();
+        let mut subst = param_renames.clone();
+        for (idx, tp) in ts_params.iter().enumerate() {
+            if kept_orig.contains(&idx) {
+                continue;
+            }
+            if let Some(def) = &tp.default {
+                let resolved = if subst.is_empty() {
+                    def.clone()
+                } else {
+                    substitute_type(def, &subst)
+                };
+                subst.insert(tp.name.clone(), resolved.clone());
+                if let Some(san) = sanitized_names.get(idx) {
+                    subst.insert(san.clone(), resolved);
+                }
+            }
+        }
+
+        let mut prior_params = BTreeSet::new();
+        let mut rendered = Vec::with_capacity(kept_indices.len());
+        for (pos, &orig_idx) in kept_indices.iter().enumerate() {
+            let Some(name) = sanitized_names.get(orig_idx).cloned() else {
+                continue;
+            };
+            let default_rendered = if pos >= default_start {
+                ts_params
+                    .get(orig_idx)
+                    .and_then(|tp| tp.default.as_ref())
+                    .map(|raw_def| {
+                        let resolved_def = if subst.is_empty() {
+                            raw_def.clone()
+                        } else {
+                            substitute_type(raw_def, &subst)
+                        };
+                        let probe = self.program.map_type(
+                            &resolved_def,
+                            TypePos::GenericArg,
+                            scope_id,
+                            &prior_params,
+                            None,
+                            None,
+                        );
+                        let final_ty = if probe.is_invalid_generic_default()
+                            || probe.mentions_named(self_rust_name)
+                        {
+                            RustType::js_value()
+                        } else {
+                            let mut tmp_sink = EmitSink {
+                                warnings: Vec::new(),
+                                used_mires_imports: BTreeSet::new(),
+                                used_tuple_arities: BTreeSet::new(),
+                                referenced_types: BTreeSet::new(),
+                                degraded_types: 0,
+                            };
+                            let mapped = self.program.map_type(
+                                &resolved_def,
+                                TypePos::GenericArg,
+                                scope_id,
+                                &prior_params,
+                                None,
+                                Some(&mut tmp_sink),
+                            );
+                            self.sink
+                                .used_mires_imports
+                                .extend(tmp_sink.used_mires_imports);
+                            self.sink
+                                .used_tuple_arities
+                                .extend(tmp_sink.used_tuple_arities);
+                            self.sink.referenced_types.extend(tmp_sink.referenced_types);
+                            mapped
+                        };
+                        self.program.render_type(scope_id, &final_ty)
+                    })
+            } else {
+                None
+            };
+            prior_params.insert(name.clone());
+            rendered.push((name, default_rendered));
+        }
+
+        format_generics_with_defaults(&rendered)
+    }
+
+    /// Substitutes defaulted function/method generic parameters that cannot be inferred from any
+    /// required parameter or return type (e.g. phantom/optional-only defaults like `TRouter = ...`),
+    /// returning the remaining candidate generic names and the rewritten params/return type.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared helper for free functions and class/interface methods with distinct owner scopes"
+    )]
+    pub(super) fn substitute_non_inferred_fn_defaults(
+        &self,
+        ts_params: &[TsTypeParam],
+        sanitized_names: &[String],
+        initial_renames: &BTreeMap<String, TsType>,
+        owner_type_params: &BTreeSet<String>,
+        params: &[TsParam],
+        return_type: Option<&TsType>,
+        scope_id: ScopeId<'_>,
+        self_name: Option<&str>,
+    ) -> (Vec<String>, Vec<TsParam>, Option<TsType>) {
+        let renamed_params: Vec<TsParam> = if initial_renames.is_empty() {
+            params.to_vec()
+        } else {
+            params
+                .iter()
+                .map(|p| substitute_param(p, initial_renames))
+                .collect()
+        };
+        let renamed_ret = return_type.map(|r| {
+            if initial_renames.is_empty() {
+                r.clone()
+            } else {
+                substitute_type(r, initial_renames)
+            }
+        });
+
+        if !ts_params.iter().any(|tp| tp.default.is_some()) {
+            return (sanitized_names.to_vec(), renamed_params, renamed_ret);
+        }
+
+        let mut probe_tps = owner_type_params.clone();
+        probe_tps.extend(sanitized_names.iter().cloned());
+
+        let mut inferred_tys: Vec<RustType> = Vec::new();
+        for (idx, param) in renamed_params.iter().enumerate() {
+            if param.kind.is_optional() {
+                continue;
+            }
+            let is_last_rest = idx + 1 == renamed_params.len() && param.kind == ParamKind::Rest;
+            let ty = if is_last_rest {
+                let inner = match super::ts_ops::unwrap_parens(&param.ty) {
+                    TsType::Array(elem) => Some(elem.as_ref()),
+                    TsType::Reference(r)
+                        if r.path.len() == 1
+                            && matches!(r.path[0].as_str(), "Array" | "ReadonlyArray") =>
+                    {
+                        r.type_args.first()
+                    }
+                    _ => None,
+                };
+                match inner {
+                    Some(elem) => self.program.map_type(
+                        elem,
+                        TypePos::GenericArg,
+                        scope_id,
+                        &probe_tps,
+                        self_name,
+                        None,
+                    ),
+                    None => RustType::js_value(),
+                }
+            } else {
+                self.program.map_type(
+                    &param.ty,
+                    TypePos::Param,
+                    scope_id,
+                    &probe_tps,
+                    self_name,
+                    None,
+                )
+            };
+            inferred_tys.push(ty);
+        }
+        if let Some(ret) = &renamed_ret {
+            let mapped_ret =
+                self.program
+                    .map_type(ret, TypePos::Return, scope_id, &probe_tps, self_name, None);
+            if !mapped_ret.is_unit() {
+                inferred_tys.push(mapped_ret);
+            }
+        }
+
+        let mut kept_names = Vec::with_capacity(sanitized_names.len());
+        let mut default_subst: BTreeMap<String, TsType> = BTreeMap::new();
+        for (tp, sanitized) in ts_params.iter().zip(sanitized_names.iter()) {
+            let referenced_for_inference = inferred_tys.iter().any(|t| t.mentions_param(sanitized));
+            if let Some(def) = &tp.default {
+                if !referenced_for_inference {
+                    let mut combined = initial_renames.clone();
+                    combined.extend(default_subst.iter().map(|(k, v)| (k.clone(), v.clone())));
+                    let resolved = if combined.is_empty() {
+                        def.clone()
+                    } else {
+                        substitute_type(def, &combined)
+                    };
+                    default_subst.insert(sanitized.clone(), resolved);
+                    continue;
+                }
+            }
+            kept_names.push(sanitized.clone());
+        }
+
+        if default_subst.is_empty() {
+            return (kept_names, renamed_params, renamed_ret);
+        }
+        let final_params = renamed_params
+            .iter()
+            .map(|p| substitute_param(p, &default_subst))
+            .collect();
+        let final_ret = renamed_ret
+            .as_ref()
+            .map(|r| substitute_type(r, &default_subst));
+        (kept_names, final_params, final_ret)
+    }
+
     fn emit_function(
         &mut self,
         out: &mut FunctionEmitOut<'_>,
@@ -1427,25 +1799,21 @@ impl<'a> EmitContext<'a> {
             return false;
         }
         let pad = " ".repeat(scope.indent);
-        let (type_param_list, param_renames) = sanitize_type_params_with_renames(&f.type_params);
-        let type_param_set: BTreeSet<String> = type_param_list.iter().cloned().collect();
-        let generics_decl = format_generics(&type_param_list);
-
-        let renamed_params: Vec<TsParam> = if param_renames.is_empty() {
-            f.params.clone()
-        } else {
-            f.params
-                .iter()
-                .map(|p| substitute_param(p, &param_renames))
-                .collect()
-        };
-        let renamed_ret = f.return_type.as_ref().map(|r| {
-            if param_renames.is_empty() {
-                r.clone()
-            } else {
-                substitute_type(r, &param_renames)
-            }
-        });
+        let (all_type_param_list, param_renames) =
+            sanitize_type_params_with_renames(&f.type_params);
+        let empty_owner = BTreeSet::new();
+        let (candidate_tps, renamed_params, renamed_ret) = self
+            .substitute_non_inferred_fn_defaults(
+                &f.type_params,
+                &all_type_param_list,
+                &param_renames,
+                &empty_owner,
+                &f.params,
+                f.return_type.as_ref(),
+                scope.scope_id,
+                None,
+            );
+        let type_param_set: BTreeSet<String> = candidate_tps.iter().cloned().collect();
 
         let enum_params: Vec<Option<(String, bool)>> = renamed_params
             .iter()
@@ -1469,10 +1837,22 @@ impl<'a> EmitContext<'a> {
             .collect();
         let has_enum_param = enum_params.iter().any(Option::is_some);
 
-        let (params_str, is_variadic) =
-            self.format_fn_params(&renamed_params, scope.scope_id, &type_param_set, None);
+        let (prepared_params, is_variadic) =
+            self.prepare_fn_params(&renamed_params, scope.scope_id, &type_param_set, None);
         let ret_ty =
             self.map_return_type(renamed_ret.as_ref(), scope.scope_id, &type_param_set, None);
+
+        // Prune any generic type parameter that does not appear in any emitted Rust param or
+        // return type (e.g. erased `Record<string, T>` or phantom `TRouter` generics).
+        let kept_tps: Vec<String> = candidate_tps
+            .into_iter()
+            .filter(|tp| {
+                prepared_params.iter().any(|(_, ty)| ty.mentions_param(tp))
+                    || ret_ty.as_ref().is_some_and(|r| r.mentions_param(tp))
+            })
+            .collect();
+        let generics_decl = format_generics(&kept_tps);
+        let params_str = self.render_prepared_params(scope.scope_id, &prepared_params);
         let nullable = ret_ty
             .as_ref()
             .is_some_and(|r| self.program.is_nullable_return(scope.scope_id, r));
@@ -1521,6 +1901,7 @@ impl<'a> EmitContext<'a> {
             "{pad}fn {raw_fn}{generics_decl}({params_str}){ret_suffix};\n"
         );
 
+        let kept_tp_set: BTreeSet<String> = kept_tps.iter().cloned().collect();
         self.emit_enum_param_fn_wrapper(
             out,
             &EnumParamWrapperSpec {
@@ -1528,11 +1909,11 @@ impl<'a> EmitContext<'a> {
                 rust_fn: &rust_fn,
                 raw_fn: &raw_fn,
                 generics_decl: &generics_decl,
-                has_generics: !type_param_list.is_empty(),
+                has_generics: !kept_tps.is_empty(),
                 ret_suffix: &ret_suffix,
                 renamed_params: &renamed_params,
                 enum_params: &enum_params,
-                type_param_set: &type_param_set,
+                type_param_set: &kept_tp_set,
                 scope_id: scope.scope_id,
             },
         );

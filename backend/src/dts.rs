@@ -274,7 +274,8 @@ impl<'tcx> DtsState<'tcx> {
 ///
 /// Under [`DtsRenderMode::JsExport`] (`#[js_export]` / `link_section = "mires.export.v1"`), the
 /// generated TypeScript describes the marshaled JavaScript boundary surface (`string` for
-/// `String`, `T[]` for `Vec<T>`/`&[T]`, `T | undefined` / `field?: T` for `Option<T>`, unwrapped
+/// `String`, `T[]` for `Vec<T>`/`&[T]`, `T | undefined` / `field?: T | undefined` (or `field?: T`
+/// with `skip_if_none`) for `Option<T>`, unwrapped
 /// `T` with `@throws` for top-level `Result<T, E>`, and native types for `JsValue`/`JsString`/
 /// `JsArray`). Under [`DtsRenderMode::Raw`], the signature reflects the raw internal value model
 /// unchanged.
@@ -686,6 +687,80 @@ fn ts_array_type(inner: String) -> String {
     }
 }
 
+/// Formats `ty_ts` as a TypeScript union including `undefined`, avoiding duplicate top-level
+/// `undefined` arms (e.g. `Option<()>` or `Option<Option<T>>`) and parenthesizing top-level
+/// function or intersection types (`((arg0: number) => void) | undefined`).
+fn ts_type_with_undefined(ty_ts: &str) -> String {
+    let trimmed = ty_ts.trim();
+    let bytes = trimmed.as_bytes();
+    let len = bytes.len();
+    let mut paren = 0usize;
+    let mut brace = 0usize;
+    let mut bracket = 0usize;
+    let mut angle = 0usize;
+    let mut arm_start = 0usize;
+    let mut has_top_arrow_or_amp = false;
+    let mut i = 0usize;
+
+    while i < len {
+        let b = bytes[i];
+        if matches!(b, b'"' | b'\'' | b'`') {
+            let quote = b;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        let at_top = paren == 0 && brace == 0 && bracket == 0 && angle == 0;
+        if b == b'=' && bytes.get(i + 1) == Some(&b'>') {
+            if at_top {
+                has_top_arrow_or_amp = true;
+            }
+            i += 2;
+            continue;
+        }
+        match b {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'<' => angle += 1,
+            b'>' => angle = angle.saturating_sub(1),
+            b'|' if at_top => {
+                if trimmed[arm_start..i].trim() == "undefined" {
+                    return trimmed.to_owned();
+                }
+                arm_start = i + 1;
+            }
+            b'&' if at_top => {
+                has_top_arrow_or_amp = true;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    if trimmed[arm_start..].trim() == "undefined" {
+        return trimmed.to_owned();
+    }
+    if has_top_arrow_or_amp {
+        format!("({trimmed}) | undefined")
+    } else {
+        format!("{trimmed} | undefined")
+    }
+}
+
 /// If `ty` is `Option<T>`, returns `Some(T)`.
 fn option_inner_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
     let ty::Adt(def, args) = ty.kind() else {
@@ -924,11 +999,7 @@ fn boundary_adt_ts<'tcx>(
                 .next()
                 .map(|inner| ts_type(state, inner, depth + 1))
                 .unwrap_or_else(|| "unknown".to_owned());
-            Some(if inner.contains(" => ") || inner.contains(" & ") {
-                format!("({inner}) | undefined")
-            } else {
-                format!("{inner} | undefined")
-            })
+            Some(ts_type_with_undefined(&inner))
         }
         BoundaryKind::Result => {
             let mut type_args = args.types();
@@ -1569,6 +1640,11 @@ fn render_variant_fields<'tcx>(
 
 /// Formats one exported struct/variant field member according to `schema` (`skip`, `default`,
 /// `skip_if_none`, wire renames, and quoted non-identifier property keys) and `direction`.
+///
+/// Without `skip_if_none`, runtime serialization always emits `{ key: undefined }` as an own
+/// property for `Option::None`. Under TypeScript `--exactOptionalPropertyTypes`, `key?: T`
+/// forbids `undefined` values on present own properties, so non-`skip_if_none` `Option<T>` fields
+/// render `key?: T | undefined` consistently across input and output positions.
 fn schema_field_member(
     schema: Option<&ExportSchemaWire>,
     field: &ExportFieldSpec<'_>,
@@ -1584,12 +1660,22 @@ fn schema_field_member(
         .and_then(|s| s.field_js_name(field.variant, field.rust_field))
         .unwrap_or(field.default_key);
     let formatted_key = format_ts_prop_key(key);
-    let optional = field.nullability == FieldNullability::Option
-        || (direction.default_field_is_optional() && flags.is_default());
-    if optional {
-        Some(format!("{formatted_key}?: {}", field.ty_ts))
-    } else {
-        Some(format!("{formatted_key}: {}", field.ty_ts))
+    match field.nullability {
+        FieldNullability::Option => {
+            if flags.skip_if_none() {
+                Some(format!("{formatted_key}?: {}", field.ty_ts))
+            } else {
+                let nullable_ty = ts_type_with_undefined(field.ty_ts);
+                Some(format!("{formatted_key}?: {nullable_ty}"))
+            }
+        }
+        FieldNullability::Required => {
+            if direction.default_field_is_optional() && flags.is_default() {
+                Some(format!("{formatted_key}?: {}", field.ty_ts))
+            } else {
+                Some(format!("{formatted_key}: {}", field.ty_ts))
+            }
+        }
     }
 }
 
@@ -2285,10 +2371,40 @@ mod tests {
             input_field("kebab_key", FieldNullability::Required, "string"),
             Some("\"kebab-key\"?: string".to_owned())
         );
-        // `Option<T>` (including with `skip_if_none`) renders optional.
+        // `Option<T>` with `skip_if_none` omits the key on `None`, so `field?: T` is exact.
         assert_eq!(
             input_field("label", FieldNullability::Option, "string"),
             Some("label?: string".to_owned())
+        );
+        // `Option<T>` without `skip_if_none` emits `{ field: undefined }` on `None`, so it must
+        // include `| undefined` in both directions for `--exactOptionalPropertyTypes` soundness.
+        assert_eq!(
+            schema_field_member(
+                None,
+                &ExportFieldSpec {
+                    variant: None,
+                    rust_field: "overflow",
+                    default_key: "overflow",
+                    nullability: FieldNullability::Option,
+                    ty_ts: "number",
+                },
+                DtsDirection::Output,
+            ),
+            Some("overflow?: number | undefined".to_owned())
+        );
+        assert_eq!(
+            schema_field_member(
+                None,
+                &ExportFieldSpec {
+                    variant: None,
+                    rust_field: "overflow",
+                    default_key: "overflow",
+                    nullability: FieldNullability::Option,
+                    ty_ts: "number",
+                },
+                DtsDirection::Input,
+            ),
+            Some("overflow?: number | undefined".to_owned())
         );
         // Enum variant rename and custom non-identifier tag key.
         let export_mode = DtsRenderMode::JsExport.with_schema(Some(&enum_schema));
@@ -2435,6 +2551,170 @@ mod tests {
         assert_eq!(
             SignatureRole::from_class_op(Some(ClassExportOp::Method("tick"))),
             SignatureRole::ClassInstanceMember
+        );
+    }
+
+    #[test]
+    fn exact_optional_property_types_option_fields_and_undefined_dedup() {
+        use mires_marker_abi::export::ExportFieldWire;
+
+        let schema = ExportSchemaWire::for_struct(vec![
+            ExportFieldWire {
+                rust_field: "bio".to_owned(),
+                js_name: None,
+                flags: ExportFieldFlags::Include {
+                    default: false,
+                    skip_if_none: true,
+                },
+            },
+            ExportFieldWire {
+                rust_field: "note".to_owned(),
+                js_name: None,
+                flags: ExportFieldFlags::Include {
+                    default: false,
+                    skip_if_none: false,
+                },
+            },
+            ExportFieldWire {
+                rust_field: "retries".to_owned(),
+                js_name: None,
+                flags: ExportFieldFlags::Include {
+                    default: true,
+                    skip_if_none: false,
+                },
+            },
+        ]);
+
+        let render = |rust_field, nullability, ty_ts, dir| {
+            schema_field_member(
+                Some(&schema),
+                &ExportFieldSpec {
+                    variant: None,
+                    rust_field,
+                    default_key: rust_field,
+                    nullability,
+                    ty_ts,
+                },
+                dir,
+            )
+        };
+
+        // `skip_if_none`: omits key on `None`, so `field?: T` on both input and output.
+        assert_eq!(
+            render(
+                "bio",
+                FieldNullability::Option,
+                "string",
+                DtsDirection::Input
+            ),
+            Some("bio?: string".to_owned())
+        );
+        assert_eq!(
+            render(
+                "bio",
+                FieldNullability::Option,
+                "string",
+                DtsDirection::Output
+            ),
+            Some("bio?: string".to_owned())
+        );
+        // Plain `Option<T>` (no `skip_if_none`): emits `{ note: undefined }`, so `| undefined`.
+        assert_eq!(
+            render(
+                "note",
+                FieldNullability::Option,
+                "string",
+                DtsDirection::Input
+            ),
+            Some("note?: string | undefined".to_owned())
+        );
+        assert_eq!(
+            render(
+                "note",
+                FieldNullability::Option,
+                "string",
+                DtsDirection::Output
+            ),
+            Some("note?: string | undefined".to_owned())
+        );
+        // `Option<()>` and `Option<Option<T>>` never duplicate `| undefined`.
+        assert_eq!(
+            render(
+                "note",
+                FieldNullability::Option,
+                "undefined",
+                DtsDirection::Output
+            ),
+            Some("note?: undefined".to_owned())
+        );
+        assert_eq!(
+            render(
+                "note",
+                FieldNullability::Option,
+                "string | undefined",
+                DtsDirection::Output,
+            ),
+            Some("note?: string | undefined".to_owned())
+        );
+        // Function & intersection types parenthesize before `| undefined`; already-nullable
+        // function unions stay unchanged; nested `=>` / `|` inside braces/generics are ignored.
+        assert_eq!(
+            render(
+                "note",
+                FieldNullability::Option,
+                "(arg0: number) => void",
+                DtsDirection::Output,
+            ),
+            Some("note?: ((arg0: number) => void) | undefined".to_owned())
+        );
+        assert_eq!(
+            render(
+                "note",
+                FieldNullability::Option,
+                "((arg0: number) => void) | undefined",
+                DtsDirection::Output,
+            ),
+            Some("note?: ((arg0: number) => void) | undefined".to_owned())
+        );
+        assert_eq!(
+            ts_type_with_undefined("((arg0: number) => boolean) & { dispose(): void }"),
+            "(((arg0: number) => boolean) & { dispose(): void }) | undefined"
+        );
+        assert_eq!(
+            ts_type_with_undefined("{ cb: (x: number) => void; x?: number | undefined }"),
+            "{ cb: (x: number) => void; x?: number | undefined } | undefined"
+        );
+        assert_eq!(
+            ts_type_with_undefined("Record<string, number | undefined>"),
+            "Record<string, number | undefined> | undefined"
+        );
+        assert_eq!(
+            ts_type_with_undefined("\"a | undefined\""),
+            "\"a | undefined\" | undefined"
+        );
+        assert_eq!(
+            ts_type_with_undefined("\"a\" | \"b\""),
+            "\"a\" | \"b\" | undefined"
+        );
+        // Non-Option `#[js_export(default)]` stays `retries?: number` on input and `retries: number`
+        // on output (outputs always populate non-Option defaulted fields).
+        assert_eq!(
+            render(
+                "retries",
+                FieldNullability::Required,
+                "number",
+                DtsDirection::Input
+            ),
+            Some("retries?: number".to_owned())
+        );
+        assert_eq!(
+            render(
+                "retries",
+                FieldNullability::Required,
+                "number",
+                DtsDirection::Output
+            ),
+            Some("retries: number".to_owned())
         );
     }
 }

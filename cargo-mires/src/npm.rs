@@ -314,6 +314,7 @@ pub fn npm_package_from_specifier(spec: &str) -> Option<String> {
         || trimmed.starts_with('.')
         || trimmed.starts_with('/')
         || trimmed.starts_with('#')
+        || trimmed.starts_with('~')
     {
         return None;
     }
