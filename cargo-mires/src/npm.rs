@@ -233,6 +233,10 @@ fn dot_slash(path: &str) -> String {
 
 /// Read dependency version ranges from candidate local `package.json` directories (earliest dir wins;
 /// within a file `peerDependencies` > `dependencies` > `devDependencies`) for smarter peer inference.
+///
+/// Bare exact `MAJOR.MINOR.PATCH` pins in `dependencies` / `devDependencies` are widened to
+/// `^MAJOR.MINOR.PATCH` so published packages do not inherit app-level exact locks as rigid peer
+/// constraints; explicit `peerDependencies` entries are preserved verbatim.
 pub fn read_local_package_versions(dirs: &[&Path]) -> BTreeMap<String, String> {
     let mut versions = BTreeMap::new();
     for dir in dirs {
@@ -243,7 +247,11 @@ pub fn read_local_package_versions(dirs: &[&Path]) -> BTreeMap<String, String> {
         let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw) else {
             continue;
         };
-        for section in ["peerDependencies", "dependencies", "devDependencies"] {
+        for (section, widen_exact) in [
+            ("peerDependencies", false),
+            ("dependencies", true),
+            ("devDependencies", true),
+        ] {
             let Some(map) = doc.get(section).and_then(serde_json::Value::as_object) else {
                 continue;
             };
@@ -256,14 +264,30 @@ pub fn read_local_package_versions(dirs: &[&Path]) -> BTreeMap<String, String> {
                     {
                         continue;
                     }
-                    versions
-                        .entry(pkg.clone())
-                        .or_insert_with(|| ver_str.to_owned());
+                    versions.entry(pkg.clone()).or_insert_with(|| {
+                        if widen_exact && is_bare_exact_semver(ver_str) {
+                            format!("^{ver_str}")
+                        } else {
+                            ver_str.to_owned()
+                        }
+                    });
                 }
             }
         }
     }
     versions
+}
+
+fn is_bare_exact_semver(spec: &str) -> bool {
+    let mut parts = spec.split('.');
+    let (Some(major), Some(minor), Some(patch), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    [major, minor, patch]
+        .into_iter()
+        .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn resolve_peer_dependencies(
@@ -740,5 +764,150 @@ mod tests {
         .unwrap();
         let parsed_opt_out: serde_json::Value = serde_json::from_str(&rendered_opt_out).unwrap();
         assert!(parsed_opt_out.get("peerDependencies").is_none());
+    }
+
+    #[test]
+    fn read_local_package_versions_widens_bare_exact_deps_and_preserves_peers_and_ranges() {
+        let dir = crate::util::TempDirGuard::create_unique(
+            &std::env::temp_dir(),
+            "cargo-mires-local-versions",
+        )
+        .unwrap();
+        let child = dir.path().join("child");
+        let parent = dir.path().join("parent");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::create_dir_all(&parent).unwrap();
+
+        std::fs::write(
+            child.join("package.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "peerDependencies": {
+                    "exact-peer": "19.3.1",
+                    "range-peer": ">=18.0.0 <20.0.0",
+                    "peer-wins": "2.1.0"
+                },
+                "dependencies": {
+                    "react": "19.3.1",
+                    "react-dom": " 19.3.1 ",
+                    "zero-major": "0.2.1",
+                    "peer-wins": "2.9.9",
+                    "caret": "^19.3.0",
+                    "tilde": "~19.3.1",
+                    "gte": ">=18",
+                    "explicit-eq": "=19.3.1",
+                    "prerelease": "19.3.1-rc.1",
+                    "build-meta": "19.3.1+build.1",
+                    "or-range": "19.3.1 || 18.2.0",
+                    "wildcard": "*",
+                    "partial": "19.3",
+                    "ws-dep": "workspace:*",
+                    "file-dep": "file:../local",
+                    "link-dep": "link:../linked"
+                },
+                "devDependencies": {
+                    "zod": "3.23.8",
+                    "react": "^18.0.0"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            parent.join("package.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "dependencies": {
+                    "react": "18.2.0",
+                    "ws-dep": "1.4.2",
+                    "parent-only": "4.5.6"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let versions = read_local_package_versions(&[child.as_path(), parent.as_path()]);
+        assert_eq!(
+            versions.get("exact-peer").map(String::as_str),
+            Some("19.3.1")
+        );
+        assert_eq!(
+            versions.get("range-peer").map(String::as_str),
+            Some(">=18.0.0 <20.0.0")
+        );
+        assert_eq!(versions.get("peer-wins").map(String::as_str), Some("2.1.0"));
+        assert_eq!(versions.get("react").map(String::as_str), Some("^19.3.1"));
+        assert_eq!(
+            versions.get("react-dom").map(String::as_str),
+            Some("^19.3.1")
+        );
+        assert_eq!(
+            versions.get("zero-major").map(String::as_str),
+            Some("^0.2.1")
+        );
+        assert_eq!(versions.get("caret").map(String::as_str), Some("^19.3.0"));
+        assert_eq!(versions.get("tilde").map(String::as_str), Some("~19.3.1"));
+        assert_eq!(versions.get("gte").map(String::as_str), Some(">=18"));
+        assert_eq!(
+            versions.get("explicit-eq").map(String::as_str),
+            Some("=19.3.1")
+        );
+        assert_eq!(
+            versions.get("prerelease").map(String::as_str),
+            Some("19.3.1-rc.1")
+        );
+        assert_eq!(
+            versions.get("build-meta").map(String::as_str),
+            Some("19.3.1+build.1")
+        );
+        assert_eq!(
+            versions.get("or-range").map(String::as_str),
+            Some("19.3.1 || 18.2.0")
+        );
+        assert_eq!(versions.get("wildcard").map(String::as_str), Some("*"));
+        assert_eq!(versions.get("partial").map(String::as_str), Some("19.3"));
+        assert_eq!(versions.get("zod").map(String::as_str), Some("^3.23.8"));
+        // Skipped workspace protocol in child falls through to parent's bare pin (widened).
+        assert_eq!(versions.get("ws-dep").map(String::as_str), Some("^1.4.2"));
+        assert_eq!(
+            versions.get("parent-only").map(String::as_str),
+            Some("^4.5.6")
+        );
+        assert!(!versions.contains_key("file-dep"));
+        assert!(!versions.contains_key("link-dep"));
+
+        // End-to-end rendering with inferred peers picks up the widened caret ranges.
+        let files = vec!["widget.mjs".to_owned()];
+        let external_imports = vec![
+            "react".to_owned(),
+            "exact-peer".to_owned(),
+            "zod".to_owned(),
+        ];
+        let rendered = render_package_json(&NpmPackageInput {
+            name: "widget",
+            version: "0.1.0",
+            description: None,
+            license: None,
+            repository: None,
+            homepage: None,
+            keywords: &[],
+            format: OutputFormat::Esm,
+            entry_file: "widget.mjs",
+            dts_file: None,
+            chunks: &[],
+            files: &files,
+            external_imports: &external_imports,
+            npm_config: None,
+            local_versions: Some(&versions),
+        })
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(
+            parsed["peerDependencies"],
+            serde_json::json!({
+                "exact-peer": "19.3.1",
+                "react": "^19.3.1",
+                "zod": "^3.23.8"
+            })
+        );
     }
 }

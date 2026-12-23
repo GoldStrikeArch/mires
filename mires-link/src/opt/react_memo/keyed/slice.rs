@@ -18,6 +18,7 @@ use crate::jir::interns::Interns;
 use crate::jir::repr::{
     CellId, Dominators, Func, Op, OpKind, RBlockId, RCallee, RTerm, Root, ValueId,
 };
+use crate::lower::js::host::ItemIndex;
 use crate::opt::cfg::Cfg;
 use crate::opt::memo_slots::{call_host_intrinsic, is_memo_cache_alloc};
 
@@ -27,6 +28,7 @@ use super::super::common::{
     build_defs_and_uses, const_u32_val, is_direct_react_hook_call, is_jsx_element_creation_call,
     is_mut_ref_or_mut_ptr, single_non_zst_field, DefsAndUses,
 };
+use super::super::mutable_box::BoxReadCheckCtx;
 use super::super::read_only::is_effectively_noop_drop;
 use super::callee_scopes::{check_region_pure_and_collect_inputs, RegionPurityInput};
 use super::discover::peel_copy_move_wrappers;
@@ -38,6 +40,7 @@ use super::{
 pub(super) struct SliceFuncCtx<'a> {
     pub(super) func: &'a Func,
     pub(super) interns: &'a Interns,
+    pub(super) items: &'a ItemIndex,
     pub(super) du: &'a DefsAndUses,
     pub(super) mut_info: &'a FuncMutInfo,
     pub(super) doms: &'a Dominators,
@@ -744,7 +747,7 @@ pub(super) fn is_dep_leaf_projection(
                         }
                         OpKind::Aggregate { .. } => return true,
                         OpKind::Call { .. } => {
-                            return op_is_keyed_absorbable(bop, func, interns, ctx.facts, mut_info);
+                            return op_is_keyed_absorbable(bop, ctx);
                         }
                         OpKind::CellLoad(cell)
                             if !mut_info.cell_mutated_in_place[*cell]
@@ -1302,13 +1305,8 @@ impl<'a, F: Fn(RBlockId, usize) -> bool> SunkGuardedRegionPlanner<'a, F> {
                                     | HostIntrinsic::Erase
                             )
                         );
-                    if !op_is_keyed_absorbable(
-                        op,
-                        func,
-                        interns,
-                        self.inp.ctx.facts,
-                        self.inp.ctx.mut_info,
-                    ) || disallowed_call
+                    if !op_is_keyed_absorbable(op, &self.inp.ctx)
+                        || disallowed_call
                         || matches!(
                             op.kind,
                             OpKind::CellAlloc(_)
@@ -1684,7 +1682,7 @@ pub(super) fn peel_pure_switch_diamond(
     let mut free_deps: Vec<ValueId> = vec![*scrut];
     for &b in &diamond_blocks {
         for op in &func.blocks[b].plain_ops {
-            if !op_is_keyed_absorbable(op, func, interns, ctx.facts, ctx.mut_info) {
+            if !op_is_keyed_absorbable(op, ctx) {
                 return None;
             }
             let mut bad_param = false;
@@ -1902,13 +1900,11 @@ pub(super) fn find_innermost_loop_containing(
     best
 }
 
-pub(super) fn op_is_keyed_absorbable(
-    op: &Op,
-    func: &Func,
-    interns: &Interns,
-    facts: &ProgramReactFacts,
-    mut_info: &FuncMutInfo,
-) -> bool {
+pub(super) fn op_is_keyed_absorbable(op: &Op, ctx: &SliceFuncCtx<'_>) -> bool {
+    let func = ctx.func;
+    let interns = ctx.interns;
+    let facts = ctx.facts;
+    let mut_info = ctx.mut_info;
     match &op.kind {
         OpKind::Const(_)
         | OpKind::Copy(_)
@@ -1954,12 +1950,28 @@ pub(super) fn op_is_keyed_absorbable(
             {
                 return false;
             }
+            let check_ctx = BoxReadCheckCtx {
+                func,
+                interns,
+                items: ctx.items,
+                mb_facts: &facts.mutable_box,
+                du: ctx.du,
+                stable_values: None,
+            };
+            if mut_info
+                .mutable_box
+                .op_reads_mutable_host_box(op, &check_ctx)
+            {
+                return false;
+            }
             if let Some(intr) = call_host_intrinsic(op, interns) {
                 return match intr {
                     HostIntrinsic::PropGet | HostIntrinsic::SlotGet => args
                         .first()
                         .is_some_and(|&base| mut_info.val_mut_locs[base].is_empty()),
-                    HostIntrinsic::BoxNew => args.len() == 1,
+                    HostIntrinsic::BoxNew => {
+                        args.len() == 1 && op.result.is_none_or(|r| !mut_info.mutable_box.vals[r])
+                    }
                     HostIntrinsic::Undefined
                     | HostIntrinsic::Null
                     | HostIntrinsic::IsUndefined

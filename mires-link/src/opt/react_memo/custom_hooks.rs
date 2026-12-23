@@ -18,8 +18,9 @@ use crate::lower::js::host::ItemIndex;
 use crate::opt::memo_slots::call_host_intrinsic;
 use crate::opt::tx::{try_rewrite_func_with_interns, Evidence, TxOutcome};
 
-use super::analysis::ProgramReactFacts;
+use super::analysis::{FunctionReactAnalysis, ProgramReactFacts};
 use super::common::*;
+use super::mutable_box::BoxReadCheckCtx;
 use super::read_only::*;
 use super::MAX_CUSTOM_HOOK_DEPS;
 
@@ -457,9 +458,18 @@ pub(super) fn memoize_custom_hooks_with_stats(
             continue;
         };
         let types = &interns.types;
-        let in_loop = blocks_in_loops(func);
-        let doms = Dominators::of(func);
-        let du = build_defs_and_uses(func);
+        let an = FunctionReactAnalysis::analyze(func, interns, items, facts);
+        let in_loop = &an.in_loop;
+        let doms = &an.doms;
+        let du = &an.du;
+        let box_read_ctx = BoxReadCheckCtx {
+            func,
+            interns,
+            items,
+            mb_facts: &facts.mutable_box,
+            du,
+            stable_values: Some(&an.stable_values),
+        };
         let host_muts = collect_host_mutations(
             func,
             interns,
@@ -471,9 +481,9 @@ pub(super) fn memoize_custom_hooks_with_stats(
             func,
             interns,
             funcs,
-            doms: &doms,
-            in_loop: &in_loop,
-            du: &du,
+            doms,
+            in_loop,
+            du,
         };
         let ro_env = ReadOnlyAuditEnv {
             table,
@@ -496,6 +506,10 @@ pub(super) fn memoize_custom_hooks_with_stats(
                     oi += 1;
                     continue;
                 };
+                if an.mutable_box.op_reads_mutable_host_box(op, &box_read_ctx) {
+                    oi += 1;
+                    continue;
+                }
                 // Pattern A: direct call to render-pure non-trivial callee (including uninlined
                 // `HostBox::with_ref(&box_handle, closure)`).
                 // Pattern B: `HostIntrinsic::BoxRef(box_handle, closure_agg)` where closure body
@@ -616,6 +630,7 @@ pub(super) fn memoize_custom_hooks_with_stats(
 
                 if !host_muts.val_mut_locs[out_val].is_empty()
                     || host_muts.val_mut_fields.contains_key(&out_val)
+                    || an.mutable_box.vals[out_val]
                 {
                     oi += 1;
                     continue;

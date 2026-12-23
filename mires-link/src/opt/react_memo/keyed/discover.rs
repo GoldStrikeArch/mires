@@ -26,6 +26,7 @@ use super::super::common::{
     is_direct_react_hook_call, is_host_handle_like, is_jsx_element_creation_call,
     resolve_closure_fn_name, single_non_zst_field, DefsAndUses,
 };
+use super::super::mutable_box::MutableBoxAnalysis;
 use super::super::read_only::is_effectively_noop_drop;
 use super::slice::{find_innermost_loop_containing, is_valid_map_key_ty};
 use super::{
@@ -1556,6 +1557,9 @@ pub(super) fn build_func_mut_info(
         }
     }
 
+    let mutable_box =
+        MutableBoxAnalysis::compute(func, interns, env.items, &env.facts.mutable_box, true);
+
     FuncMutInfo {
         cell_stores,
         cell_uses,
@@ -1563,6 +1567,7 @@ pub(super) fn build_func_mut_info(
         cell_mutated_in_place,
         val_mut_locs,
         val_mut_fields: host_muts.val_mut_fields,
+        mutable_box,
         cell_has_real_drop,
         move_locs,
         param_block,

@@ -1052,6 +1052,7 @@ fn next_steps_use_package_flag_in_workspace_and_manifest_path_for_standalone_sub
     // 4. Standalone crate at `.` -> plain commands without `-p` or `--manifest-path`.
     let cwd_report = AddReport {
         root: PathBuf::from("."),
+        js_root: Some(PathBuf::from(".")),
         package_name: Some("solo".to_owned()),
         workspace_membership: WorkspaceMembership::Standalone,
         actions: Vec::new(),
@@ -1288,4 +1289,144 @@ fn add_with_js_bundler_ensures_target_in_gitignore() {
         .all(|a| a.status == ActionStatus::Unchanged));
 
     let _ = fs::remove_dir_all(&js_root);
+}
+
+#[test]
+fn nested_js_project_next_steps_cd_into_child_and_preserve_cwd_case() {
+    // 1. `cargo mires add vite-app/rust --vite` from a parent JS project patches only `vite-app`,
+    //    leaves parent `package.json` untouched, and puts `cargo mires types --manifest-path ...`
+    //    before `cd vite-app`, `npm install`, `npm run dev`.
+    let parent = temp_dir("nested-js-onboarding");
+    let vite_app = parent.join("vite-app");
+    let rust_crate = vite_app.join("rust");
+    fs::create_dir_all(rust_crate.join("src")).unwrap();
+
+    let parent_pkg = "{\"name\": \"parent-monorepo\", \"private\": true}\n";
+    fs::write(parent.join("package.json"), parent_pkg).unwrap();
+    fs::write(
+        vite_app.join("package.json"),
+        "{\"name\": \"vite-app\", \"private\": true, \"devDependencies\": {\"vite\": \"^6.0.0\"}}\n",
+    )
+    .unwrap();
+    fs::write(
+        vite_app.join("vite.config.ts"),
+        "import { defineConfig } from \"vite\";\nexport default defineConfig({ plugins: [] });\n",
+    )
+    .unwrap();
+    fs::write(
+        rust_crate.join("Cargo.toml"),
+        "[package]\nname = \"vite-rust\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(rust_crate.join("src").join("lib.rs"), "").unwrap();
+
+    let nested_rel = PathBuf::from("vite-app").join("rust");
+    let nested_opts = AddCliOptions {
+        path: nested_rel.clone(),
+        vite: true,
+        ..AddCliOptions::default()
+    };
+    let nested_report = add_to_project_with_cwd(&nested_opts, &parent).unwrap();
+
+    assert_eq!(
+        fs::read_to_string(parent.join("package.json")).unwrap(),
+        parent_pkg,
+        "parent package.json must remain untouched"
+    );
+    let child_pkg: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(vite_app.join("package.json")).unwrap()).unwrap();
+    assert_eq!(child_pkg["devDependencies"]["unplugin-mires"], "^0.2.1");
+    let child_vite = fs::read_to_string(vite_app.join("vite.config.ts")).unwrap();
+    assert!(child_vite.contains("crateDir: \"./rust\""), "{child_vite}");
+
+    assert_eq!(nested_report.js_root, Some(PathBuf::from("vite-app")));
+    let expected_manifest = nested_rel.join("Cargo.toml").display().to_string();
+    assert_eq!(
+        next_steps_lines(&nested_report, &nested_opts),
+        vec![
+            format!("cargo mires types --manifest-path {expected_manifest}"),
+            "cd vite-app".to_owned(),
+            "npm install".to_owned(),
+            "npm run dev".to_owned(),
+        ]
+    );
+
+    // 2. `cargo mires add . --vite` invoked from inside a crate living under a parent JS project
+    //    emits `cd ..` after `cargo mires types`.
+    let from_rust_opts = AddCliOptions {
+        path: PathBuf::from("."),
+        vite: true,
+        ..AddCliOptions::default()
+    };
+    let from_rust_report = add_to_project_with_cwd(&from_rust_opts, &rust_crate).unwrap();
+    assert_eq!(from_rust_report.js_root, Some(PathBuf::from("..")));
+    assert_eq!(
+        next_steps_lines(&from_rust_report, &from_rust_opts),
+        vec!["cargo mires types", "cd ..", "npm install", "npm run dev"]
+    );
+
+    // 3. `cargo mires add . --vite` in a co-located project preserves the exact 3-line Next Steps
+    //    without `cd`.
+    let colocated = temp_dir("colocated-js-onboarding");
+    fs::create_dir_all(colocated.join("src")).unwrap();
+    fs::write(
+        colocated.join("Cargo.toml"),
+        "[package]\nname = \"colocated\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(colocated.join("src").join("lib.rs"), "").unwrap();
+    fs::write(
+        colocated.join("package.json"),
+        "{\"name\": \"colocated\", \"devDependencies\": {\"vite\": \"^6.0.0\"}}\n",
+    )
+    .unwrap();
+    let dot_opts = AddCliOptions {
+        path: PathBuf::from("."),
+        vite: true,
+        ..AddCliOptions::default()
+    };
+    let dot_report = add_to_project_with_cwd(&dot_opts, &colocated).unwrap();
+    assert_eq!(dot_report.js_root, Some(PathBuf::from(".")));
+    assert_eq!(
+        next_steps_lines(&dot_report, &dot_opts),
+        vec!["npm install", "cargo mires types", "npm run dev"]
+    );
+
+    // 4. Nested JS project path containing spaces is shell-quoted and works with `--esbuild`.
+    let spaced_app = parent.join("my esbuild app");
+    let spaced_rust = spaced_app.join("rust");
+    fs::create_dir_all(spaced_rust.join("src")).unwrap();
+    fs::write(
+        spaced_app.join("package.json"),
+        "{\"name\": \"spaced-app\"}\n",
+    )
+    .unwrap();
+    fs::write(
+        spaced_rust.join("Cargo.toml"),
+        "[package]\nname = \"spaced-rust\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(spaced_rust.join("src").join("lib.rs"), "").unwrap();
+
+    let spaced_rel = PathBuf::from("my esbuild app").join("rust");
+    let esbuild_opts = AddCliOptions {
+        path: spaced_rel.clone(),
+        esbuild: true,
+        ..AddCliOptions::default()
+    };
+    let spaced_report = add_to_project_with_cwd(&esbuild_opts, &parent).unwrap();
+    assert_eq!(spaced_report.js_root, Some(PathBuf::from("my esbuild app")));
+    let expected_spaced_manifest = spaced_rel.join("Cargo.toml").display().to_string();
+    assert_eq!(
+        next_steps_lines(&spaced_report, &esbuild_opts),
+        vec![
+            format!("cargo mires types --manifest-path \"{expected_spaced_manifest}\""),
+            "cd \"my esbuild app\"".to_owned(),
+            "npm install".to_owned(),
+            "node build.mjs".to_owned(),
+        ]
+    );
+
+    fs::remove_dir_all(&parent).unwrap();
+    fs::remove_dir_all(&colocated).unwrap();
 }

@@ -119,18 +119,49 @@ fn classify_box_val(cx: &JsCx<'_>, op: &Op) -> Option<BoxValMode> {
     }
     let result_id = op.result?;
     let result_ty = cx.ty_of(result_id).ok()?;
-    if cx.table.is_zst(result_ty) {
-        return Some(BoxValMode::Zst);
-    }
     let desc = cx.table.get(result_ty)?;
+    if cx.table.is_zst(result_ty) {
+        // Bypass `T::clone()` only for built-in empty unit/never ZSTs; user ZST ADTs may carry
+        // side-effecting `impl Clone`.
+        return matches!(
+            &desc.kind,
+            TypeKind::Tuple(elems) if elems.is_empty()
+        )
+        .then_some(BoxValMode::Zst);
+    }
     if cx.heap().native_string_enabled() && desc.candidate() == RepresentationCandidate::String {
         return Some(BoxValMode::NativeString);
     }
-    if cx.table.needs_clone(result_ty) {
+    if matches!(
+        desc.candidate(),
+        RepresentationCandidate::Rc | RepresentationCandidate::Arc
+    ) {
+        // `Rc<T>` / `Arc<T>` may peel through `SingleFieldNewtype` to a raw pointer with
+        // `!needs_clone`, yet its `Clone` MUST bump the strong refcount.
         return None;
     }
-    let peeled = cx.table.peeled(result_ty);
-    match value::kind(cx.table, peeled)? {
+    if cx.table.needs_clone(result_ty) || desc.layout.needs_drop() {
+        return None;
+    }
+    // Check `desc.kind` directly WITHOUT peeling arbitrary `Adt`s: a single-field transparent
+    // struct around a primitive or raw pointer can still define a non-trivial `impl Clone`.
+    // Built-in `mires` host handle wrappers (`JsValue`, `HostBox`, `JsString`, etc.) carry an
+    // explicit `BoundaryKind` with bitwise `Clone`.
+    match desc.boundary_kind() {
+        mires_object::jir::types::BoundaryKind::HostAny
+        | mires_object::jir::types::BoundaryKind::JsString
+        | mires_object::jir::types::BoundaryKind::JsArray
+        | mires_object::jir::types::BoundaryKind::JsUint8Array
+        | mires_object::jir::types::BoundaryKind::JsFn
+        | mires_object::jir::types::BoundaryKind::Promise
+        | mires_object::jir::types::BoundaryKind::TypedPromise
+        | mires_object::jir::types::BoundaryKind::JsObject
+        | mires_object::jir::types::BoundaryKind::HostBox
+        | mires_object::jir::types::BoundaryKind::DisposableCallback
+        | mires_object::jir::types::BoundaryKind::JsCallback => return Some(BoxValMode::Direct),
+        _ => {}
+    }
+    match &desc.kind {
         TypeKind::Bool
         | TypeKind::Char
         | TypeKind::Integer { .. }

@@ -22,6 +22,7 @@ use super::super::common::{
     is_mut_ref_or_mut_ptr, resolve_closure_fn_name, DefsAndUses,
 };
 use super::super::eq_synth::is_direct_strict_eq_slot_ty;
+use super::super::mutable_box::BoxReadCheckCtx;
 use super::super::read_only::{
     are_read_only_gc_values, is_effectively_noop_drop, is_read_only_gc_result, ReadOnlyAuditEnv,
     VecArrAuditEnv,
@@ -312,6 +313,23 @@ impl<'a> RegionPurityChecker<'a> {
         if is_memo_cache_alloc(op, interns).is_some() || is_direct_react_hook_call(op, interns) {
             return None;
         }
+        let check_ctx = BoxReadCheckCtx {
+            func,
+            interns,
+            items: self.inp.env.items,
+            mb_facts: &self.inp.ctx.facts.mutable_box,
+            du: self.inp.ctx.du,
+            stable_values: None,
+        };
+        if self
+            .inp
+            .ctx
+            .mut_info
+            .mutable_box
+            .op_reads_mutable_host_box(op, &check_ctx)
+        {
+            return None;
+        }
         if let Some(intr) = call_host_intrinsic(op, interns) {
             return match intr {
                 HostIntrinsic::Undefined
@@ -337,7 +355,10 @@ impl<'a> RegionPurityChecker<'a> {
                 | HostIntrinsic::Callback2
                 | HostIntrinsic::Callback3
                 | HostIntrinsic::Callback4 => Some(()),
-                HostIntrinsic::BoxNew if args.len() == 1 => Some(()),
+                HostIntrinsic::BoxNew if args.len() == 1 => op
+                    .result
+                    .is_none_or(|r| !self.inp.ctx.mut_info.mutable_box.vals[r])
+                    .then_some(()),
                 HostIntrinsic::PropSet | HostIntrinsic::SlotSet if args.len() == 3 => {
                     self.is_fresh_host_in_r(args[0]).then_some(())
                 }
@@ -668,6 +689,7 @@ pub(super) fn discover_callee_sub_scopes(
         slice_ctx: SliceFuncCtx {
             func,
             interns,
+            items: env.items,
             du: &du,
             mut_info: &mut_info,
             doms,
@@ -773,7 +795,22 @@ fn discover_form1_scopes(
             let Some(out_val) = op.result else {
                 continue;
             };
-            if ret_roots.contains(&out_val) {
+            if ret_roots.contains(&out_val) || sctx.mut_info.mutable_box.vals[out_val] {
+                continue;
+            }
+            let check_ctx = BoxReadCheckCtx {
+                func,
+                interns,
+                items: env.items,
+                mb_facts: &env.facts.mutable_box,
+                du: sctx.du,
+                stable_values: None,
+            };
+            if sctx
+                .mut_info
+                .mutable_box
+                .op_reads_mutable_host_box(op, &check_ctx)
+            {
                 continue;
             }
             let eligible_anchor = match &op.kind {
@@ -1146,8 +1183,7 @@ impl<'a> Form1ScopePlanner<'a> {
                 });
         let stop_here = is_static_str_erase(&sctx, def_op)
             || is_dep_leaf_projection(&sctx, &|b, o| self.is_in_window(b, o), v_ty, def_op);
-        let absorbable = !stop_here
-            && op_is_keyed_absorbable(def_op, sctx.func, sctx.interns, sctx.facts, sctx.mut_info);
+        let absorbable = !stop_here && op_is_keyed_absorbable(def_op, &sctx);
         if absorbable && !single_use && !self.finalized_ext.contains(&v) {
             self.deferred_multi.insert(v);
             return Some(true);

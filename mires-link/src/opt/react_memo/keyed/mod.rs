@@ -42,6 +42,7 @@ use crate::opt::tx::{try_rewrite_func_with_interns, Evidence, TxOutcome};
 
 use super::analysis::ProgramReactFacts;
 use super::eq_synth::ensure_synth_interns;
+use super::mutable_box::MutableBoxAnalysis;
 
 use callee_scopes::discover_callee_sub_scopes;
 use discover::{
@@ -248,6 +249,7 @@ struct FuncMutInfo {
     cell_mutated_in_place: IndexVec<CellId, bool>,
     val_mut_locs: IndexVec<ValueId, Vec<(RBlockId, usize)>>,
     val_mut_fields: BTreeMap<ValueId, BTreeSet<u32>>,
+    mutable_box: MutableBoxAnalysis,
     cell_has_real_drop: IndexVec<CellId, bool>,
     move_locs: IndexVec<ValueId, Vec<(RBlockId, usize)>>,
     param_block: BTreeMap<ValueId, (RBlockId, usize)>,

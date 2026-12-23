@@ -1,6 +1,7 @@
 "use strict";
 
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 const { spawnSync } = require("node:child_process");
 
@@ -201,6 +202,113 @@ function isExistingDirectory(dirPath) {
   } catch {
     return false;
   }
+}
+
+function hasPackageJsonWorkspaces(dirPath) {
+  const pkgPath = path.join(dirPath, "package.json");
+  if (!isExistingFile(pkgPath)) {
+    return false;
+  }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+    if (!parsed || typeof parsed !== "object") {
+      return false;
+    }
+    if (Array.isArray(parsed.workspaces)) {
+      return parsed.workspaces.some(
+        (entry) => typeof entry === "string" && entry.trim().length > 0
+      );
+    }
+    if (
+      parsed.workspaces &&
+      typeof parsed.workspaces === "object" &&
+      Array.isArray(parsed.workspaces.packages)
+    ) {
+      return parsed.workspaces.packages.some(
+        (entry) => typeof entry === "string" && entry.trim().length > 0
+      );
+    }
+  } catch {
+    // ignore malformed package.json
+  }
+  return false;
+}
+
+function isJsWorkspaceRootWithDeps(dirPath) {
+  const hasWorkspaceManifest =
+    isExistingFile(path.join(dirPath, "pnpm-workspace.yaml")) || hasPackageJsonWorkspaces(dirPath);
+  if (!hasWorkspaceManifest) {
+    return false;
+  }
+  return (
+    isExistingDirectory(path.join(dirPath, "node_modules")) ||
+    isExistingFile(path.join(dirPath, ".pnp.cjs")) ||
+    isExistingFile(path.join(dirPath, ".pnp.mjs"))
+  );
+}
+
+function collectNextResolutionAnchors(startDir, cache = null) {
+  const anchors = [];
+  let cur = canonicalPath(startDir, cache);
+  let nextHostDir = null;
+  let workspaceRoot = null;
+  while (true) {
+    if (!nextHostDir && isExistingDirectory(path.join(cur, "node_modules", "next"))) {
+      nextHostDir = cur;
+    }
+    if (!workspaceRoot && isJsWorkspaceRootWithDeps(cur)) {
+      workspaceRoot = cur;
+    }
+    if (nextHostDir && workspaceRoot) {
+      break;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) {
+      break;
+    }
+    cur = parent;
+  }
+  if (nextHostDir) {
+    anchors.push(nextHostDir);
+  }
+  if (workspaceRoot && !anchors.includes(workspaceRoot)) {
+    anchors.push(workspaceRoot);
+  }
+  return anchors;
+}
+
+function isSafeSuggestedTurbopackRoot(candidateDir, baseRoot, cache = null) {
+  const candidate = canonicalPath(candidateDir, cache);
+  const base = canonicalPath(baseRoot, cache);
+  if (candidate === base || !isPathInsideOrEqualDir(candidate, base, cache)) {
+    return false;
+  }
+  if (path.dirname(candidate) === candidate) {
+    return false;
+  }
+  try {
+    const rawHome = os.homedir();
+    if (rawHome && isPathInsideOrEqualDir(candidate, canonicalPath(rawHome, cache), cache)) {
+      return false;
+    }
+  } catch {
+    // ignore unavailable homedir
+  }
+  try {
+    const rawTmp = os.tmpdir();
+    if (rawTmp && isPathInsideOrEqualDir(candidate, canonicalPath(rawTmp, cache), cache)) {
+      return false;
+    }
+  } catch {
+    // ignore unavailable tmpdir
+  }
+  if (process.platform !== "win32") {
+    const posixTmp = canonicalPath("/tmp", cache);
+    if (isPathInsideOrEqualDir(candidate, posixTmp, cache)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function resolveFrom(baseDir, targetPath) {
@@ -573,8 +681,8 @@ function extractModuleImportSpecifiers(code) {
 }
 
 function rewriteRelativeModuleSpecifiers(code, sourceDir, targetDir) {
-  const absSourceDir = path.resolve(sourceDir);
-  const absTargetDir = path.resolve(targetDir);
+  const absSourceDir = canonicalPath(sourceDir);
+  const absTargetDir = canonicalPath(targetDir);
   if (absSourceDir === absTargetDir) {
     return code;
   }
@@ -1154,15 +1262,23 @@ function registerDepPaths(loaderCtx, depPaths, opts = null, configKey = "") {
   }
 
   if (skippedOutsideRoot.length > 0 && turbopackRoot) {
-    const suggestedRoot = commonAncestorDir([turbopackRoot, ...skippedOutsideRoot], realpathCache);
+    const resolutionAnchors = collectNextResolutionAnchors(turbopackRoot, realpathCache);
+    const suggestedRoot = commonAncestorDir(
+      [turbopackRoot, ...skippedOutsideRoot, ...resolutionAnchors],
+      realpathCache
+    );
+    const safeSuggestedRoot =
+      suggestedRoot && isSafeSuggestedTurbopackRoot(suggestedRoot, turbopackRoot, realpathCache)
+        ? suggestedRoot
+        : null;
     const warnKey = `${configKey}\0${canonicalPath(turbopackRoot, realpathCache)}\0${suggestedRoot ?? ""}`;
     if (!warnedOutOfRootDeps.has(warnKey)) {
       warnedOutOfRootDeps.add(warnKey);
       const sample = skippedOutsideRoot[0];
       const extra =
         skippedOutsideRoot.length > 1 ? ` (and ${skippedOutsideRoot.length - 1} more)` : "";
-      const guidance = suggestedRoot
-        ? `Set \`turbopack: { root: ${JSON.stringify(suggestedRoot)} }\` in your Next.js config`
+      const guidance = safeSuggestedRoot
+        ? `Set \`turbopack: { root: ${JSON.stringify(safeSuggestedRoot)} }\` in your Next.js config`
         : "Set `turbopack.root` in your Next.js config to a common parent directory";
       console.warn(
         `[unplugin-mires] Skipping Turbopack dependency watch for "${sample}"${extra} because it lies outside \`turbopack.root\` ("${turbopackRoot}"). ` +

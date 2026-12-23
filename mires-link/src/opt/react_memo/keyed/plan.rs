@@ -13,6 +13,7 @@ use crate::opt::cfg::Cfg;
 
 use super::super::analysis::eq_class_of;
 use super::super::common::{build_defs_and_uses, can_reach_return, DefsAndUses};
+use super::super::mutable_box::BoxReadCheckCtx;
 use super::super::read_only::is_effectively_noop_drop;
 use super::discover::{build_func_mut_info, op_direct_or_boxref_callee};
 use super::slice::{
@@ -124,6 +125,7 @@ impl<'a> KeyedSitePlanner<'a> {
         SliceFuncCtx {
             func: self.func,
             interns: self.interns,
+            items: self.env.items,
             du: self.du,
             mut_info: self.mut_info,
             doms: &self.cfg.doms,
@@ -269,6 +271,21 @@ impl<'a> KeyedSitePlanner<'a> {
         let anchor_op = self.func.blocks[self.site.block]
             .op(self.site.op_idx)
             .ok_or("no-anchor-op")?;
+        let check_ctx = BoxReadCheckCtx {
+            func: self.func,
+            interns: self.interns,
+            items: self.env.items,
+            mb_facts: &self.env.facts.mutable_box,
+            du: self.du,
+            stable_values: None,
+        };
+        if self
+            .mut_info
+            .mutable_box
+            .op_reads_mutable_host_box(anchor_op, &check_ctx)
+        {
+            return Err("anchor-reads-mutable-host-box");
+        }
         if let KeyedSiteKind::InlinePropSet { el_val } = self.site.kind {
             self.seed_inline_propset(anchor_op, el_val, unstringified_int_key)
         } else {
@@ -295,16 +312,11 @@ impl<'a> KeyedSitePlanner<'a> {
         {
             return Err("inline-propset-el-outside-window");
         }
+        let sctx = self.slice_ctx();
         let el_op = self.func.blocks[eb]
             .op(eo)
             .ok_or("inline-propset-el-missing")?;
-        if !op_is_keyed_absorbable(
-            el_op,
-            self.func,
-            self.interns,
-            self.env.facts,
-            self.mut_info,
-        ) {
+        if !op_is_keyed_absorbable(el_op, &sctx) {
             return Err("inline-propset-el-impure");
         }
         self.slice_set.insert((eb, eo));
@@ -327,13 +339,7 @@ impl<'a> KeyedSitePlanner<'a> {
                     let Some(cop) = self.func.blocks[cb].op(co) else {
                         break;
                     };
-                    if !op_is_keyed_absorbable(
-                        cop,
-                        self.func,
-                        self.interns,
-                        self.env.facts,
-                        self.mut_info,
-                    ) {
+                    if !op_is_keyed_absorbable(cop, &sctx) {
                         return Err("inline-propset-chain-impure");
                     }
                     self.slice_set.insert((cb, co));
@@ -586,14 +592,7 @@ impl<'a> KeyedSitePlanner<'a> {
         let sctx = self.slice_ctx();
         let stop_at_dep_leaf = is_static_str_erase(&sctx, def_op)
             || is_dep_leaf_projection(&sctx, &|b, o| self.is_in_slice_window(b, o), v_ty, def_op);
-        let absorbable_candidate = !stop_at_dep_leaf
-            && op_is_keyed_absorbable(
-                def_op,
-                self.func,
-                self.interns,
-                self.env.facts,
-                self.mut_info,
-            );
+        let absorbable_candidate = !stop_at_dep_leaf && op_is_keyed_absorbable(def_op, &sctx);
         if absorbable_candidate && !single_scope_use && !self.finalized_external.contains(&v) {
             self.deferred_multi_use.insert(v);
             return Ok(true);

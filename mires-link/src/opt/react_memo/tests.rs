@@ -27453,3 +27453,1510 @@ fn host_param_mutator_and_fresh_return_summary_stay_sound() {
         "leaked return object must NOT qualify as returns_fresh_host_obj"
     );
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end PreAbi fixture covering inline use_ref BoxRef, Ref prop child, State::with positive control, and callback-only useRef stability"
+)]
+fn mutable_ref_boxref_not_cached_while_state_with_and_callback_only_ref_preserve_memo() {
+    let mut env = HostMutTestEnv::new();
+    let e = FuncBuilder::ENTRY;
+
+    // Distinct nominal wrapper ADTs wrapping `JS_VAL` (`HostHandle(u32)` -> 2-layer wrappers,
+    // matching real `Ref<T>` and `State<T>`):
+    // - `REF_HANDLE`: `struct Ref(HostHandle)` returned by `use_ref` and mutated via `BoxMut`
+    // - `STATE_HANDLE`: `struct State(HostHandle)` returned by `use_state`, NEVER mutated via `BoxMut`
+    // - `PAIR`: `struct Pair { a: u32, b: u32 }` (exercises both whole `BoxRef` and `BoxRefFields`)
+    const PAIR: TypeId = TypeId(930);
+    const REF_PAIR_VAL: TypeId = TypeId(931);
+    const MUT_REF_PAIR_VAL: TypeId = TypeId(932);
+    const REF_HANDLE: TypeId = TypeId(933);
+    const STATE_HANDLE: TypeId = TypeId(934);
+    const READ_A_CLOS: TypeId = TypeId(935);
+    const MUT_CLOS: TypeId = TypeId(936);
+    const EFFECT_CLOS: TypeId = TypeId(937);
+    const CB_REF_CLOS: TypeId = TypeId(938);
+
+    let d_pair = DefinitionId {
+        crate_id: 9,
+        local_hash: 1,
+    };
+    let d_ref_handle = DefinitionId {
+        crate_id: 9,
+        local_hash: 2,
+    };
+    let d_state_handle = DefinitionId {
+        crate_id: 9,
+        local_hash: 3,
+    };
+    let d_read_a = DefinitionId {
+        crate_id: 9,
+        local_hash: 4,
+    };
+    let d_mut_pair = DefinitionId {
+        crate_id: 9,
+        local_hash: 5,
+    };
+    let d_effect_cb = DefinitionId {
+        crate_id: 9,
+        local_hash: 6,
+    };
+    let d_click_cb = DefinitionId {
+        crate_id: 9,
+        local_hash: 7,
+    };
+
+    let intern_wrapper = |interns: &mut Interns, id: TypeId, def: DefinitionId| {
+        interns.intern_type(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def,
+                args: vec![PAIR],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: StrId(0),
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: JS_VAL,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                transparent: Some(TransparentField {
+                    field: FieldIdx(0),
+                    ty: JS_VAL,
+                }),
+                peeled: U32,
+                ..JsFacts::plain(U32)
+            },
+        });
+    };
+    let mk_entry = |name: &str, args: Vec<TypeId>, res: TypeId| ItemEntry {
+        name: name.to_owned(),
+        params: Some(args.len()),
+        result: Some(res),
+        arguments: args,
+        caller_location: false,
+        caller_location_def: None,
+        is_core: false,
+        is_zst_closure_receiver: false,
+        standard: None,
+    };
+
+    env.interns.intern_type(TypeDescriptor {
+        id: PAIR,
+        name: None,
+        kind: TypeKind::Adt {
+            def: d_pair,
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: StrId(0),
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: U32,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Index(1),
+                        ty: U32,
+                        offset: 4,
+                    },
+                ]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts::plain(PAIR),
+    });
+    env.interns.intern_type(TypeDescriptor {
+        id: REF_PAIR_VAL,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: PAIR,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts::plain(REF_PAIR_VAL),
+    });
+    env.interns.intern_type(TypeDescriptor {
+        id: MUT_REF_PAIR_VAL,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: PAIR,
+            mutable: true,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts::plain(MUT_REF_PAIR_VAL),
+    });
+    intern_wrapper(&mut env.interns, REF_HANDLE, d_ref_handle);
+    intern_wrapper(&mut env.interns, STATE_HANDLE, d_state_handle);
+    env.interns.intern_type(TypeDescriptor {
+        id: READ_A_CLOS,
+        name: None,
+        kind: TypeKind::Closure {
+            def: d_read_a,
+            upvars: Vec::new(),
+            fn_pointer_shim: None,
+        },
+        layout: LayoutFacts::zst(),
+        js: JsFacts::plain(READ_A_CLOS),
+    });
+    env.interns.intern_type(TypeDescriptor {
+        id: MUT_CLOS,
+        name: None,
+        kind: TypeKind::Closure {
+            def: d_mut_pair,
+            upvars: Vec::new(),
+            fn_pointer_shim: None,
+        },
+        layout: LayoutFacts::zst(),
+        js: JsFacts::plain(MUT_CLOS),
+    });
+    env.interns.intern_type(TypeDescriptor {
+        id: EFFECT_CLOS,
+        name: None,
+        kind: TypeKind::Closure {
+            def: d_effect_cb,
+            upvars: vec![REF_HANDLE],
+            fn_pointer_shim: None,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts::plain(EFFECT_CLOS),
+    });
+    env.interns.intern_type(TypeDescriptor {
+        id: CB_REF_CLOS,
+        name: None,
+        kind: TypeKind::Closure {
+            def: d_click_cb,
+            upvars: vec![JS_VAL],
+            fn_pointer_shim: None,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts::plain(CB_REF_CLOS),
+    });
+
+    let s_boxnew = env.interns.intern_str(HostIntrinsic::BoxNew.section_name());
+    let s_boxref = env.interns.intern_str(HostIntrinsic::BoxRef.section_name());
+    let s_boxmut = env.interns.intern_str(HostIntrinsic::BoxMut.section_name());
+    let s_erase = env.interns.intern_str(HostIntrinsic::Erase.section_name());
+    let s_is_null = env.interns.intern_str(HostIntrinsic::IsNull.section_name());
+    let s_cb0 = env
+        .interns
+        .intern_str(HostIntrinsic::Callback0.section_name());
+    let s_cb1 = env
+        .interns
+        .intern_str(HostIntrinsic::Callback1.section_name());
+    let s_use_effect = env.interns.intern_str("useEffect");
+    let use_effect_bytes = env
+        .interns
+        .intern_bytes(&encode_extern("react", "useEffect"));
+    let s_use_ref_pair = env.interns.intern_str("use_ref_pair");
+
+    let mut table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+    let mut funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> = BTreeMap::new();
+    let mut live: BTreeSet<JsName> = BTreeSet::new();
+    let mut items = ItemIndex::new();
+    let mut add_fn = |name: &str, item_id: ItemId, func: Func, deps: &[&str]| {
+        let jn = JsName::new(name.to_owned());
+        table.insert(jn.clone(), mk_item(name, item_id, &env.interns, deps));
+        let verified = func
+            .into_verified::<PreAbi>(&env.interns.types)
+            .unwrap_or_else(|err| panic!("{name} verifies: {err:?}"));
+        funcs.insert(jn.clone(), Ok(verified));
+        live.insert(jn);
+    };
+
+    // Closure 1: `read_a_clos(env, p: &Pair) -> u32` (nontrivial: adds +1, reads only `p.a`).
+    {
+        let item_id = ItemId {
+            definition: d_read_a,
+            instantiation: READ_A_CLOS.0,
+        };
+        let mut b = FuncBuilder::new(
+            item_id,
+            HostMutTestEnv::sig(vec![READ_A_CLOS, REF_PAIR_VAL], U32),
+        );
+        let _env_p = b.param(READ_A_CLOS, O);
+        let p = b.param(REF_PAIR_VAL, O);
+        let deref_p = b.op(e, OpKind::Deref(p), PAIR, O);
+        let a = b.op(
+            e,
+            OpKind::Field {
+                base: deref_p,
+                variant: None,
+                field: 0,
+            },
+            U32,
+            O,
+        );
+        let mut acc = a;
+        let one = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            U32,
+            O,
+        );
+        for _ in 0..8 {
+            acc = b.op(
+                e,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: acc,
+                    r: one,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+        }
+        b.terminate(e, RTerm::Return(Some(acc)));
+        add_fn("read_a_clos", item_id, b.finish(), &[]);
+        items.insert(
+            item_id,
+            mk_entry("read_a_clos", vec![READ_A_CLOS, REF_PAIR_VAL], U32),
+        );
+    }
+
+    // Closure 2: `mut_pair_clos(env, p: &mut Pair) -> ()`.
+    {
+        let item_id = ItemId {
+            definition: d_mut_pair,
+            instantiation: MUT_CLOS.0,
+        };
+        let mut b = FuncBuilder::new(
+            item_id,
+            HostMutTestEnv::sig(vec![MUT_CLOS, MUT_REF_PAIR_VAL], UNIT),
+        );
+        let _env_p = b.param(MUT_CLOS, O);
+        let _p = b.param(MUT_REF_PAIR_VAL, O);
+        let u = b.op(e, OpKind::Const(ConstTree::Unit), UNIT, O);
+        b.terminate(e, RTerm::Return(Some(u)));
+        add_fn("mut_pair_clos", item_id, b.finish(), &[]);
+        items.insert(
+            item_id,
+            mk_entry("mut_pair_clos", vec![MUT_CLOS, MUT_REF_PAIR_VAL], UNIT),
+        );
+    }
+
+    // Closure 3: `effect_mut_ref(env: (Ref<Pair>,)) -> ()` calling `BoxMut(env.0, mut_pair_clos)`.
+    {
+        let item_id = ItemId {
+            definition: d_effect_cb,
+            instantiation: EFFECT_CLOS.0,
+        };
+        let mut b = FuncBuilder::new(item_id, HostMutTestEnv::sig(vec![EFFECT_CLOS], UNIT));
+        let env_p = b.param(EFFECT_CLOS, O);
+        let r = b.op(
+            e,
+            OpKind::Field {
+                base: env_p,
+                variant: None,
+                field: 0,
+            },
+            REF_HANDLE,
+            O,
+        );
+        let raw_r = b.op(
+            e,
+            OpKind::Field {
+                base: r,
+                variant: None,
+                field: 0,
+            },
+            JS_VAL,
+            O,
+        );
+        let mclos = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: MUT_CLOS,
+                variant: 0,
+                fields: Vec::new(),
+                active_field: None,
+            },
+            MUT_CLOS,
+            O,
+        );
+        let _bm = HostMutTestEnv::marker(&mut b, 5001, s_boxmut, vec![raw_r, mclos], UNIT);
+        let u = b.op(e, OpKind::Const(ConstTree::Unit), UNIT, O);
+        b.terminate(e, RTerm::Return(Some(u)));
+        add_fn("effect_mut_ref", item_id, b.finish(), &["mut_pair_clos"]);
+        items.insert(item_id, mk_entry("effect_mut_ref", vec![EFFECT_CLOS], UNIT));
+    }
+
+    // Closure 4: `click_use_ref(env: (JsValue,), ev: JsValue) -> ()` (only captures `useRef`).
+    {
+        let item_id = ItemId {
+            definition: d_click_cb,
+            instantiation: CB_REF_CLOS.0,
+        };
+        let mut b = FuncBuilder::new(
+            item_id,
+            HostMutTestEnv::sig(vec![CB_REF_CLOS, JS_VAL], UNIT),
+        );
+        let _env_p = b.param(CB_REF_CLOS, O);
+        let _ev = b.param(JS_VAL, O);
+        let u = b.op(e, OpKind::Const(ConstTree::Unit), UNIT, O);
+        b.terminate(e, RTerm::Return(Some(u)));
+        add_fn("click_use_ref", item_id, b.finish(), &[]);
+        items.insert(
+            item_id,
+            mk_entry("click_use_ref", vec![CB_REF_CLOS, JS_VAL], UNIT),
+        );
+    }
+
+    // `use_ref_pair() -> Ref<Pair>`: exact `mires_react::hooks::use_ref` JIR shape
+    // (`react::useRef(null)` + `PropGet("current")` + lazy `BoxNew` + `PropSet("current")` + merge).
+    let use_ref_pair_id = HostMutTestEnv::item_id(5100);
+    {
+        let mut b = FuncBuilder::new(use_ref_pair_id, HostMutTestEnv::sig(vec![], REF_HANDLE));
+        let bb_init = b.block();
+        let bb_else = b.block();
+        let bb_join = b.block();
+        let join_box = b.block_param(bb_join, JS_VAL, O);
+
+        let null_v = HostMutTestEnv::marker(&mut b, 5101, env.s_null, vec![], JS_VAL);
+        let ref_obj =
+            HostMutTestEnv::ext(&mut b, 5102, env.s_use_ref, env.use_ref_bytes, vec![null_v]);
+        let k_cur = env.const_str(&mut b, env.s_current);
+        let cur = HostMutTestEnv::marker(&mut b, 5103, env.s_propget, vec![ref_obj, k_cur], JS_VAL);
+        let is_null = HostMutTestEnv::marker(&mut b, 5104, s_is_null, vec![cur], BOOL);
+        b.terminate(
+            e,
+            RTerm::Switch {
+                scrut: is_null,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase {
+                    value: 1,
+                    target: BlockTarget::bare(bb_init),
+                }],
+                default: BlockTarget::bare(bb_else),
+            },
+        );
+
+        let z0 = b.op(
+            bb_init,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            U32,
+            O,
+        );
+        let init_pair = b.op(
+            bb_init,
+            OpKind::Aggregate {
+                ty: PAIR,
+                variant: 0,
+                fields: vec![z0, z0],
+                active_field: None,
+            },
+            PAIR,
+            O,
+        );
+        let fresh_box = b.op(
+            bb_init,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(5105),
+                    link_name: s_boxnew,
+                },
+                args: vec![init_pair],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Marker {
+                    section: s_boxnew,
+                    def: HostMutTestEnv::item_id(5105).definition,
+                    helpers: Vec::new(),
+                }),
+            },
+            JS_VAL,
+            O,
+        );
+        b.effect(
+            bb_init,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(5106),
+                    link_name: env.s_propset,
+                },
+                args: vec![ref_obj, k_cur, fresh_box],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Marker {
+                    section: env.s_propset,
+                    def: HostMutTestEnv::item_id(5106).definition,
+                    helpers: Vec::new(),
+                }),
+            },
+            O,
+        );
+        b.terminate(
+            bb_init,
+            RTerm::Goto(BlockTarget {
+                block: bb_join,
+                args: vec![fresh_box],
+            }),
+        );
+
+        b.terminate(
+            bb_else,
+            RTerm::Goto(BlockTarget {
+                block: bb_join,
+                args: vec![cur],
+            }),
+        );
+
+        let wrapped = b.op(
+            bb_join,
+            OpKind::Aggregate {
+                ty: REF_HANDLE,
+                variant: 0,
+                fields: vec![join_box],
+                active_field: None,
+            },
+            REF_HANDLE,
+            O,
+        );
+        b.terminate(bb_join, RTerm::Return(Some(wrapped)));
+        add_fn("use_ref_pair", use_ref_pair_id, b.finish(), &[]);
+    }
+
+    // Component A: `comp_inline_ref_with_ref` — `use_ref_pair()` + `BoxRef(r, read_a_clos)` +
+    // `useEffect(move || r.with_mut(...))` + `jsx("div", { children: val })`.
+    {
+        let mut b = FuncBuilder::new(
+            HostMutTestEnv::item_id(5200),
+            HostMutTestEnv::sig(vec![], JS_VAL),
+        );
+        let _c0 = env.emit_c0(&mut b, 5201);
+        let r = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: use_ref_pair_id,
+                    link_name: s_use_ref_pair,
+                },
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            REF_HANDLE,
+            O,
+        );
+        let r_raw = b.op(
+            e,
+            OpKind::Field {
+                base: r,
+                variant: None,
+                field: 0,
+            },
+            JS_VAL,
+            O,
+        );
+        let clos = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: READ_A_CLOS,
+                variant: 0,
+                fields: Vec::new(),
+                active_field: None,
+            },
+            READ_A_CLOS,
+            O,
+        );
+        let val = HostMutTestEnv::marker(&mut b, 5202, s_boxref, vec![r_raw, clos], U32);
+        let eff_env = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: EFFECT_CLOS,
+                variant: 0,
+                fields: vec![r],
+                active_field: None,
+            },
+            EFFECT_CLOS,
+            O,
+        );
+        let eff_cb = HostMutTestEnv::marker(&mut b, 5203, s_cb0, vec![eff_env], JS_VAL);
+        let deps = HostMutTestEnv::marker(&mut b, 5204, env.s_arrlit, vec![], JS_VAL);
+        let _eff = HostMutTestEnv::ext(
+            &mut b,
+            5205,
+            s_use_effect,
+            use_effect_bytes,
+            vec![eff_cb, deps],
+        );
+        let val_js = HostMutTestEnv::marker(&mut b, 5206, s_erase, vec![val], JS_VAL);
+        let k_ch = env.const_str(&mut b, env.s_children);
+        let props = HostMutTestEnv::marker(&mut b, 5207, env.s_objlit, vec![k_ch, val_js], JS_VAL);
+        let div = env.const_str(&mut b, env.s_div);
+        let el = HostMutTestEnv::ext(&mut b, 5208, env.s_jsx, env.jsx_bytes, vec![div, props]);
+        b.terminate(e, RTerm::Return(Some(el)));
+        add_fn(
+            "comp_inline_ref_with_ref",
+            HostMutTestEnv::item_id(5200),
+            b.finish(),
+            &["use_ref_pair", "read_a_clos", "effect_mut_ref"],
+        );
+    }
+
+    // Component B: `comp_ref_prop_child(r: Ref<Pair>)` — receives `Ref<Pair>` as prop without
+    // calling `use_ref` or `BoxMut` locally; must STILL refuse caching `BoxRef(r, read_a_clos)`.
+    {
+        let mut b = FuncBuilder::new(
+            HostMutTestEnv::item_id(5300),
+            HostMutTestEnv::sig(vec![REF_HANDLE], JS_VAL),
+        );
+        let r = b.param(REF_HANDLE, O);
+        let _c0 = env.emit_c0(&mut b, 5301);
+        let r_raw = b.op(
+            e,
+            OpKind::Field {
+                base: r,
+                variant: None,
+                field: 0,
+            },
+            JS_VAL,
+            O,
+        );
+        let clos = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: READ_A_CLOS,
+                variant: 0,
+                fields: Vec::new(),
+                active_field: None,
+            },
+            READ_A_CLOS,
+            O,
+        );
+        let val = HostMutTestEnv::marker(&mut b, 5302, s_boxref, vec![r_raw, clos], U32);
+        let val_js = HostMutTestEnv::marker(&mut b, 5303, s_erase, vec![val], JS_VAL);
+        let k_ch = env.const_str(&mut b, env.s_children);
+        let props = HostMutTestEnv::marker(&mut b, 5304, env.s_objlit, vec![k_ch, val_js], JS_VAL);
+        let div = env.const_str(&mut b, env.s_div);
+        let el = HostMutTestEnv::ext(&mut b, 5305, env.s_jsx, env.jsx_bytes, vec![div, props]);
+        b.terminate(e, RTerm::Return(Some(el)));
+        add_fn(
+            "comp_ref_prop_child",
+            HostMutTestEnv::item_id(5300),
+            b.finish(),
+            &["read_a_clos"],
+        );
+    }
+
+    // Component C: `comp_state_with_ref` — `State<Pair>` from `use_state` calling
+    // `BoxRef(st, read_a_clos)`: MUST STILL memoize `BoxRef` cleanly (zero drift!).
+    {
+        let mut b = FuncBuilder::new(
+            HostMutTestEnv::item_id(5400),
+            HostMutTestEnv::sig(vec![], JS_VAL),
+        );
+        let _c0 = env.emit_c0(&mut b, 5401);
+        let null_v = HostMutTestEnv::marker(&mut b, 5402, env.s_null, vec![], JS_VAL);
+        let pair = HostMutTestEnv::ext(
+            &mut b,
+            5403,
+            env.s_use_state,
+            env.use_state_bytes,
+            vec![null_v],
+        );
+        let idx0 = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            U32,
+            O,
+        );
+        let raw_st = HostMutTestEnv::marker(&mut b, 5404, env.s_slotget, vec![pair, idx0], JS_VAL);
+        let st = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: STATE_HANDLE,
+                variant: 0,
+                fields: vec![raw_st],
+                active_field: None,
+            },
+            STATE_HANDLE,
+            O,
+        );
+        let st_raw = b.op(
+            e,
+            OpKind::Field {
+                base: st,
+                variant: None,
+                field: 0,
+            },
+            JS_VAL,
+            O,
+        );
+        let clos = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: READ_A_CLOS,
+                variant: 0,
+                fields: Vec::new(),
+                active_field: None,
+            },
+            READ_A_CLOS,
+            O,
+        );
+        let val = HostMutTestEnv::marker(&mut b, 5405, s_boxref, vec![st_raw, clos], U32);
+        let val_js = HostMutTestEnv::marker(&mut b, 5406, s_erase, vec![val], JS_VAL);
+        let k_ch = env.const_str(&mut b, env.s_children);
+        let props = HostMutTestEnv::marker(&mut b, 5407, env.s_objlit, vec![k_ch, val_js], JS_VAL);
+        let div = env.const_str(&mut b, env.s_div);
+        let el = HostMutTestEnv::ext(&mut b, 5408, env.s_jsx, env.jsx_bytes, vec![div, props]);
+        b.terminate(e, RTerm::Return(Some(el)));
+        add_fn(
+            "comp_state_with_ref",
+            HostMutTestEnv::item_id(5400),
+            b.finish(),
+            &["read_a_clos"],
+        );
+    }
+
+    // Component D: `comp_ref_callback_only` — `react::useRef(null)` captured ONLY by `onClick`
+    // callback (never read during render): `r` MUST STAY `stable` -> 0-dep `c(1)`!
+    {
+        let mut b = FuncBuilder::new(
+            HostMutTestEnv::item_id(5500),
+            HostMutTestEnv::sig(vec![], JS_VAL),
+        );
+        let _c0 = env.emit_c0(&mut b, 5501);
+        let null_v = HostMutTestEnv::marker(&mut b, 5502, env.s_null, vec![], JS_VAL);
+        let r = HostMutTestEnv::ext(&mut b, 5503, env.s_use_ref, env.use_ref_bytes, vec![null_v]);
+        let cb_env = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: CB_REF_CLOS,
+                variant: 0,
+                fields: vec![r],
+                active_field: None,
+            },
+            CB_REF_CLOS,
+            O,
+        );
+        let cb = HostMutTestEnv::marker(&mut b, 5504, s_cb1, vec![cb_env], JS_VAL);
+        let k_oc = env.const_str(&mut b, env.s_onclick);
+        let props = HostMutTestEnv::marker(&mut b, 5505, env.s_objlit, vec![k_oc, cb], JS_VAL);
+        let btn = env.const_str(&mut b, env.s_button);
+        let el = HostMutTestEnv::ext(&mut b, 5506, env.s_jsx, env.jsx_bytes, vec![btn, props]);
+        b.terminate(e, RTerm::Return(Some(el)));
+        add_fn(
+            "comp_ref_callback_only",
+            HostMutTestEnv::item_id(5500),
+            b.finish(),
+            &["click_use_ref"],
+        );
+    }
+
+    let heap = HeapPlan::default();
+    let _outcome = super::run(&mut table, &mut funcs, &live, &items, &heap);
+
+    let boxref_block_in = |name: &str| -> RBlockId {
+        let jn = JsName::from(name);
+        let out_fn = funcs[&jn].as_ref().unwrap();
+        let out_ins = table[&jn].jir.interns().unwrap();
+        out_fn
+            .verify(&out_ins.types)
+            .unwrap_or_else(|err| panic!("{name} verifies: {err:?}"));
+        for (bi, blk) in out_fn.blocks.iter_enumerated() {
+            for op in blk.all_ops() {
+                if call_host_intrinsic(op, out_ins) == Some(HostIntrinsic::BoxRef) {
+                    return bi;
+                }
+            }
+        }
+        panic!("{name} missing BoxRef");
+    };
+    let cache_slots_in = |name: &str| -> Option<usize> {
+        let jn = JsName::from(name);
+        let out_fn = funcs[&jn].as_ref().unwrap();
+        let out_ins = table[&jn].jir.interns().unwrap();
+        out_fn
+            .verify(&out_ins.types)
+            .unwrap_or_else(|err| panic!("{name} verifies: {err:?}"));
+        HostMutTestEnv::cache_size_in(out_fn, out_ins)
+    };
+
+    assert_eq!(
+        boxref_block_in("comp_inline_ref_with_ref"),
+        RBlockId(0),
+        "BoxRef on use_ref handle must stay unconditional in entry block (never cached on ref identity)"
+    );
+    assert_eq!(
+        cache_slots_in("comp_inline_ref_with_ref"),
+        Some(2),
+        "downstream JSX must still cache on the read u32 result (c(2)), never on 0 deps or BoxRef scope"
+    );
+
+    assert_eq!(
+        boxref_block_in("comp_ref_prop_child"),
+        RBlockId(0),
+        "BoxRef on Ref<Pair> prop must stay unconditional in entry block"
+    );
+    assert_eq!(
+        cache_slots_in("comp_ref_prop_child"),
+        Some(2),
+        "downstream JSX in Ref prop child must cache on read u32 result (c(2))"
+    );
+
+    assert_ne!(
+        boxref_block_in("comp_state_with_ref"),
+        RBlockId(0),
+        "State::with BoxRef on immutable use_state handle must STILL move into a memo miss block"
+    );
+    assert_eq!(
+        cache_slots_in("comp_state_with_ref"),
+        Some(2),
+        "State::with BoxRef scope merges cleanly into its single-use parent JSX scope (c(2))"
+    );
+
+    assert_eq!(
+        cache_slots_in("comp_ref_callback_only"),
+        Some(1),
+        "useRef captured ONLY by on_click callback must stay render-invariant (0-dep c(1))"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end PreAbi fixture covering custom hook use_previous_ref, uninlined BoxRef/BoxVal helpers, and nested mutable ref reads inside State::with"
+)]
+fn custom_hook_use_previous_ref_and_uninlined_boxref_helpers_fail_closed() {
+    let mut env = HostMutTestEnv::new();
+    let e = FuncBuilder::ENTRY;
+
+    const REF_U32: TypeId = TypeId(940);
+    const MUT_REF_U32: TypeId = TypeId(941);
+    const READ_CLOS: TypeId = TypeId(942);
+    const MUT_CLOS: TypeId = TypeId(943);
+    const EFF_CLOS: TypeId = TypeId(944);
+    const OUTER_STATE_CLOS: TypeId = TypeId(945);
+
+    let d_read = DefinitionId {
+        crate_id: 10,
+        local_hash: 1,
+    };
+    let d_mut = DefinitionId {
+        crate_id: 10,
+        local_hash: 2,
+    };
+    let d_eff = DefinitionId {
+        crate_id: 10,
+        local_hash: 3,
+    };
+    let d_outer = DefinitionId {
+        crate_id: 10,
+        local_hash: 4,
+    };
+
+    let mk_entry = |name: &str, args: Vec<TypeId>, res: TypeId| ItemEntry {
+        name: name.to_owned(),
+        params: Some(args.len()),
+        result: Some(res),
+        arguments: args,
+        caller_location: false,
+        caller_location_def: None,
+        is_core: false,
+        is_zst_closure_receiver: false,
+        standard: None,
+    };
+
+    env.interns.intern_type(TypeDescriptor {
+        id: REF_U32,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: U32,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts::plain(REF_U32),
+    });
+    env.interns.intern_type(TypeDescriptor {
+        id: MUT_REF_U32,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: U32,
+            mutable: true,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts::plain(MUT_REF_U32),
+    });
+    env.interns.intern_type(TypeDescriptor {
+        id: READ_CLOS,
+        name: None,
+        kind: TypeKind::Closure {
+            def: d_read,
+            upvars: Vec::new(),
+            fn_pointer_shim: None,
+        },
+        layout: LayoutFacts::zst(),
+        js: JsFacts::plain(READ_CLOS),
+    });
+    env.interns.intern_type(TypeDescriptor {
+        id: MUT_CLOS,
+        name: None,
+        kind: TypeKind::Closure {
+            def: d_mut,
+            upvars: Vec::new(),
+            fn_pointer_shim: None,
+        },
+        layout: LayoutFacts::zst(),
+        js: JsFacts::plain(MUT_CLOS),
+    });
+    env.interns.intern_type(TypeDescriptor {
+        id: EFF_CLOS,
+        name: None,
+        kind: TypeKind::Closure {
+            def: d_eff,
+            upvars: vec![JS_VAL],
+            fn_pointer_shim: None,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts::plain(EFF_CLOS),
+    });
+    env.interns.intern_type(TypeDescriptor {
+        id: OUTER_STATE_CLOS,
+        name: None,
+        kind: TypeKind::Closure {
+            def: d_outer,
+            upvars: vec![JS_VAL],
+            fn_pointer_shim: None,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts::plain(OUTER_STATE_CLOS),
+    });
+
+    let s_boxref = env.interns.intern_str(HostIntrinsic::BoxRef.section_name());
+    let s_boxval = env.interns.intern_str(HostIntrinsic::BoxVal.section_name());
+    let s_boxmut = env.interns.intern_str(HostIntrinsic::BoxMut.section_name());
+    let s_erase = env.interns.intern_str(HostIntrinsic::Erase.section_name());
+    let s_cb0 = env
+        .interns
+        .intern_str(HostIntrinsic::Callback0.section_name());
+    let s_use_effect = env.interns.intern_str("useEffect");
+    let use_effect_bytes = env
+        .interns
+        .intern_bytes(&encode_extern("react", "useEffect"));
+    let s_read_helper = env.interns.intern_str("read_ref_helper");
+    let s_boxval_helper = env.interns.intern_str("get_ref_val");
+
+    let mut table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+    let mut funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> = BTreeMap::new();
+    let mut live: BTreeSet<JsName> = BTreeSet::new();
+    let mut items = ItemIndex::new();
+    // Register `react/compiler-runtime::c` in `live` so `custom_hooks.rs` runs.
+    live.insert(JsName::new(mires_jsast::host::extern_import_name(
+        "react/compiler-runtime",
+        "c",
+    )));
+    let mut add_fn = |name: &str, item_id: ItemId, func: Func, deps: &[&str]| {
+        let jn = JsName::new(name.to_owned());
+        table.insert(jn.clone(), mk_item(name, item_id, &env.interns, deps));
+        let verified = func
+            .into_verified::<PreAbi>(&env.interns.types)
+            .unwrap_or_else(|err| panic!("{name} verifies: {err:?}"));
+        funcs.insert(jn.clone(), Ok(verified));
+        live.insert(jn);
+    };
+
+    // Nontrivial `read_u32_clos(env, x: &u32) -> u32`.
+    {
+        let item_id = ItemId {
+            definition: d_read,
+            instantiation: READ_CLOS.0,
+        };
+        let mut b = FuncBuilder::new(item_id, HostMutTestEnv::sig(vec![READ_CLOS, REF_U32], U32));
+        let _ep = b.param(READ_CLOS, O);
+        let x = b.param(REF_U32, O);
+        let mut acc = b.op(e, OpKind::Deref(x), U32, O);
+        let one = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            U32,
+            O,
+        );
+        for _ in 0..8 {
+            acc = b.op(
+                e,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: acc,
+                    r: one,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+        }
+        b.terminate(e, RTerm::Return(Some(acc)));
+        add_fn("read_u32_clos", item_id, b.finish(), &[]);
+        items.insert(
+            item_id,
+            mk_entry("read_u32_clos", vec![READ_CLOS, REF_U32], U32),
+        );
+    }
+
+    // `mut_u32_clos(env, x: &mut u32) -> ()`.
+    {
+        let item_id = ItemId {
+            definition: d_mut,
+            instantiation: MUT_CLOS.0,
+        };
+        let mut b = FuncBuilder::new(
+            item_id,
+            HostMutTestEnv::sig(vec![MUT_CLOS, MUT_REF_U32], UNIT),
+        );
+        let _ep = b.param(MUT_CLOS, O);
+        let _x = b.param(MUT_REF_U32, O);
+        let u = b.op(e, OpKind::Const(ConstTree::Unit), UNIT, O);
+        b.terminate(e, RTerm::Return(Some(u)));
+        add_fn("mut_u32_clos", item_id, b.finish(), &[]);
+        items.insert(
+            item_id,
+            mk_entry("mut_u32_clos", vec![MUT_CLOS, MUT_REF_U32], UNIT),
+        );
+    }
+
+    // `eff_set_ref(env: (JsValue,)) -> ()` calling `BoxMut(env.0, mut_u32_clos)`.
+    {
+        let item_id = ItemId {
+            definition: d_eff,
+            instantiation: EFF_CLOS.0,
+        };
+        let mut b = FuncBuilder::new(item_id, HostMutTestEnv::sig(vec![EFF_CLOS], UNIT));
+        let ep = b.param(EFF_CLOS, O);
+        let r = b.op(
+            e,
+            OpKind::Field {
+                base: ep,
+                variant: None,
+                field: 0,
+            },
+            JS_VAL,
+            O,
+        );
+        let mclos = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: MUT_CLOS,
+                variant: 0,
+                fields: Vec::new(),
+                active_field: None,
+            },
+            MUT_CLOS,
+            O,
+        );
+        let _bm = HostMutTestEnv::marker(&mut b, 6001, s_boxmut, vec![r, mclos], UNIT);
+        let u = b.op(e, OpKind::Const(ConstTree::Unit), UNIT, O);
+        b.terminate(e, RTerm::Return(Some(u)));
+        add_fn("eff_set_ref", item_id, b.finish(), &["mut_u32_clos"]);
+        items.insert(item_id, mk_entry("eff_set_ref", vec![EFF_CLOS], UNIT));
+    }
+
+    // Uninlined `render_pure` nontrivial helper `read_ref_helper(r: JsValue) -> u32` calling
+    // `BoxRef(r, read_u32_clos)`.
+    let read_helper_id = HostMutTestEnv::item_id(6100);
+    {
+        let mut b = FuncBuilder::new(read_helper_id, HostMutTestEnv::sig(vec![JS_VAL], U32));
+        let r = b.param(JS_VAL, O);
+        let clos = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: READ_CLOS,
+                variant: 0,
+                fields: Vec::new(),
+                active_field: None,
+            },
+            READ_CLOS,
+            O,
+        );
+        let res = HostMutTestEnv::marker(&mut b, 6101, s_boxref, vec![r, clos], U32);
+        b.terminate(e, RTerm::Return(Some(res)));
+        add_fn(
+            "read_ref_helper",
+            read_helper_id,
+            b.finish(),
+            &["read_u32_clos"],
+        );
+    }
+
+    // Uninlined trivial `render_pure` helper `get_ref_val(r: JsValue) -> u32` calling `BoxVal(r)`.
+    let boxval_helper_id = HostMutTestEnv::item_id(6150);
+    {
+        let mut b = FuncBuilder::new(boxval_helper_id, HostMutTestEnv::sig(vec![JS_VAL], U32));
+        let r = b.param(JS_VAL, O);
+        let res = HostMutTestEnv::marker(&mut b, 6151, s_boxval, vec![r], U32);
+        b.terminate(e, RTerm::Return(Some(res)));
+        add_fn("get_ref_val", boxval_helper_id, b.finish(), &[]);
+    }
+
+    // Nested closure `outer_state_reads_ref(env: (JsValue,), s: &u32) -> u32` calling
+    // `BoxRef(env.0, read_u32_clos)` inside a `State::with` closure!
+    {
+        let item_id = ItemId {
+            definition: d_outer,
+            instantiation: OUTER_STATE_CLOS.0,
+        };
+        let mut b = FuncBuilder::new(
+            item_id,
+            HostMutTestEnv::sig(vec![OUTER_STATE_CLOS, REF_U32], U32),
+        );
+        let ep = b.param(OUTER_STATE_CLOS, O);
+        let s_ref = b.param(REF_U32, O);
+        let s_val = b.op(e, OpKind::Deref(s_ref), U32, O);
+        let r = b.op(
+            e,
+            OpKind::Field {
+                base: ep,
+                variant: None,
+                field: 0,
+            },
+            JS_VAL,
+            O,
+        );
+        let inner_clos = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: READ_CLOS,
+                variant: 0,
+                fields: Vec::new(),
+                active_field: None,
+            },
+            READ_CLOS,
+            O,
+        );
+        let r_val = HostMutTestEnv::marker(&mut b, 6181, s_boxref, vec![r, inner_clos], U32);
+        let sum = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: s_val,
+                r: r_val,
+                ty: U32,
+            },
+            U32,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(sum)));
+        add_fn(
+            "outer_state_reads_ref",
+            item_id,
+            b.finish(),
+            &["read_u32_clos"],
+        );
+        items.insert(
+            item_id,
+            mk_entry(
+                "outer_state_reads_ref",
+                vec![OUTER_STATE_CLOS, REF_U32],
+                U32,
+            ),
+        );
+    }
+
+    // Custom hook 1: `use_previous_ref(v: u32) -> u32` (`useRef` + `BoxRef` + `useEffect` calling `BoxMut`).
+    {
+        let mut b = FuncBuilder::new(
+            HostMutTestEnv::item_id(6200),
+            HostMutTestEnv::sig(vec![U32], U32),
+        );
+        let v = b.param(U32, O);
+        let null_v = HostMutTestEnv::marker(&mut b, 6201, env.s_null, vec![], JS_VAL);
+        let r = HostMutTestEnv::ext(&mut b, 6202, env.s_use_ref, env.use_ref_bytes, vec![null_v]);
+        let clos = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: READ_CLOS,
+                variant: 0,
+                fields: Vec::new(),
+                active_field: None,
+            },
+            READ_CLOS,
+            O,
+        );
+        let p = HostMutTestEnv::marker(&mut b, 6203, s_boxref, vec![r, clos], U32);
+        let eff_env = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: EFF_CLOS,
+                variant: 0,
+                fields: vec![r],
+                active_field: None,
+            },
+            EFF_CLOS,
+            O,
+        );
+        let eff_cb = HostMutTestEnv::marker(&mut b, 6204, s_cb0, vec![eff_env], JS_VAL);
+        let v_js = HostMutTestEnv::marker(&mut b, 6205, s_erase, vec![v], JS_VAL);
+        let deps = HostMutTestEnv::marker(&mut b, 6206, env.s_arrlit, vec![v_js], JS_VAL);
+        let _eff = HostMutTestEnv::ext(
+            &mut b,
+            6207,
+            s_use_effect,
+            use_effect_bytes,
+            vec![eff_cb, deps],
+        );
+        b.terminate(e, RTerm::Return(Some(p)));
+        add_fn(
+            "use_previous_ref",
+            HostMutTestEnv::item_id(6200),
+            b.finish(),
+            &["read_u32_clos", "eff_set_ref"],
+        );
+    }
+
+    // Custom hook 2: `use_previous_ref_via_helper(v: u32) -> u32` calling uninlined `read_ref_helper(r)`.
+    {
+        let mut b = FuncBuilder::new(
+            HostMutTestEnv::item_id(6250),
+            HostMutTestEnv::sig(vec![U32], U32),
+        );
+        let _v = b.param(U32, O);
+        let null_v = HostMutTestEnv::marker(&mut b, 6251, env.s_null, vec![], JS_VAL);
+        let r = HostMutTestEnv::ext(&mut b, 6252, env.s_use_ref, env.use_ref_bytes, vec![null_v]);
+        let p = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: read_helper_id,
+                    link_name: s_read_helper,
+                },
+                args: vec![r],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            U32,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(p)));
+        add_fn(
+            "use_previous_ref_via_helper",
+            HostMutTestEnv::item_id(6250),
+            b.finish(),
+            &["read_ref_helper"],
+        );
+    }
+
+    // Custom hook 3 (positive control): `use_derived_state(st: JsValue) -> u32` (`useState` + `BoxRef(st)`).
+    {
+        let mut b = FuncBuilder::new(
+            HostMutTestEnv::item_id(6300),
+            HostMutTestEnv::sig(vec![JS_VAL], U32),
+        );
+        let st = b.param(JS_VAL, O);
+        let null_v = HostMutTestEnv::marker(&mut b, 6301, env.s_null, vec![], JS_VAL);
+        let _s = HostMutTestEnv::ext(
+            &mut b,
+            6302,
+            env.s_use_state,
+            env.use_state_bytes,
+            vec![null_v],
+        );
+        let clos = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: READ_CLOS,
+                variant: 0,
+                fields: Vec::new(),
+                active_field: None,
+            },
+            READ_CLOS,
+            O,
+        );
+        let derived = HostMutTestEnv::marker(&mut b, 6303, s_boxref, vec![st, clos], U32);
+        b.terminate(e, RTerm::Return(Some(derived)));
+        add_fn(
+            "use_derived_state",
+            HostMutTestEnv::item_id(6300),
+            b.finish(),
+            &["read_u32_clos"],
+        );
+    }
+
+    // Component 1: `comp_call_helper` — passes `useRef` handle to uninlined `read_ref_helper(r)`.
+    // Result MUST NOT be marked `stable` and helper call MUST NOT be cached or absorbed into JSX!
+    {
+        let mut b = FuncBuilder::new(
+            HostMutTestEnv::item_id(6400),
+            HostMutTestEnv::sig(vec![], JS_VAL),
+        );
+        let _c0 = env.emit_c0(&mut b, 6401);
+        let null_v = HostMutTestEnv::marker(&mut b, 6402, env.s_null, vec![], JS_VAL);
+        let r = HostMutTestEnv::ext(&mut b, 6403, env.s_use_ref, env.use_ref_bytes, vec![null_v]);
+        let p = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: read_helper_id,
+                    link_name: s_read_helper,
+                },
+                args: vec![r],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            U32,
+            O,
+        );
+        let p_js = HostMutTestEnv::marker(&mut b, 6404, s_erase, vec![p], JS_VAL);
+        let k_ch = env.const_str(&mut b, env.s_children);
+        let props = HostMutTestEnv::marker(&mut b, 6405, env.s_objlit, vec![k_ch, p_js], JS_VAL);
+        let div = env.const_str(&mut b, env.s_div);
+        let el = HostMutTestEnv::ext(&mut b, 6406, env.s_jsx, env.jsx_bytes, vec![div, props]);
+        b.terminate(e, RTerm::Return(Some(el)));
+        add_fn(
+            "comp_call_helper",
+            HostMutTestEnv::item_id(6400),
+            b.finish(),
+            &["read_ref_helper"],
+        );
+    }
+
+    // Component 2: `comp_call_boxval_helper` — passes `useRef` handle to trivial `get_ref_val(r)`.
+    // MUST NOT be absorbed into JSX!
+    {
+        let mut b = FuncBuilder::new(
+            HostMutTestEnv::item_id(6450),
+            HostMutTestEnv::sig(vec![], JS_VAL),
+        );
+        let _c0 = env.emit_c0(&mut b, 6451);
+        let null_v = HostMutTestEnv::marker(&mut b, 6452, env.s_null, vec![], JS_VAL);
+        let r = HostMutTestEnv::ext(&mut b, 6453, env.s_use_ref, env.use_ref_bytes, vec![null_v]);
+        let p = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: boxval_helper_id,
+                    link_name: s_boxval_helper,
+                },
+                args: vec![r],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            U32,
+            O,
+        );
+        let p_js = HostMutTestEnv::marker(&mut b, 6454, s_erase, vec![p], JS_VAL);
+        let k_ch = env.const_str(&mut b, env.s_children);
+        let props = HostMutTestEnv::marker(&mut b, 6455, env.s_objlit, vec![k_ch, p_js], JS_VAL);
+        let div = env.const_str(&mut b, env.s_div);
+        let el = HostMutTestEnv::ext(&mut b, 6456, env.s_jsx, env.jsx_bytes, vec![div, props]);
+        b.terminate(e, RTerm::Return(Some(el)));
+        add_fn(
+            "comp_call_boxval_helper",
+            HostMutTestEnv::item_id(6450),
+            b.finish(),
+            &["get_ref_val"],
+        );
+    }
+
+    // Component 3: `comp_nested_ref_in_state` — outer `BoxRef(st, |s| *s + r.with_ref(...))`.
+    // Outer `BoxRef` MUST NOT be cached because its closure reads a mutable `useRef` handle!
+    {
+        let mut b = FuncBuilder::new(
+            HostMutTestEnv::item_id(6500),
+            HostMutTestEnv::sig(vec![], JS_VAL),
+        );
+        let _c0 = env.emit_c0(&mut b, 6501);
+        let null_v = HostMutTestEnv::marker(&mut b, 6502, env.s_null, vec![], JS_VAL);
+        let pair = HostMutTestEnv::ext(
+            &mut b,
+            6503,
+            env.s_use_state,
+            env.use_state_bytes,
+            vec![null_v],
+        );
+        let idx0 = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            U32,
+            O,
+        );
+        let st = HostMutTestEnv::marker(&mut b, 6504, env.s_slotget, vec![pair, idx0], JS_VAL);
+        let r = HostMutTestEnv::ext(&mut b, 6505, env.s_use_ref, env.use_ref_bytes, vec![null_v]);
+        let outer_env = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: OUTER_STATE_CLOS,
+                variant: 0,
+                fields: vec![r],
+                active_field: None,
+            },
+            OUTER_STATE_CLOS,
+            O,
+        );
+        let sum = HostMutTestEnv::marker(&mut b, 6506, s_boxref, vec![st, outer_env], U32);
+        let sum_js = HostMutTestEnv::marker(&mut b, 6507, s_erase, vec![sum], JS_VAL);
+        let k_ch = env.const_str(&mut b, env.s_children);
+        let props = HostMutTestEnv::marker(&mut b, 6508, env.s_objlit, vec![k_ch, sum_js], JS_VAL);
+        let div = env.const_str(&mut b, env.s_div);
+        let el = HostMutTestEnv::ext(&mut b, 6509, env.s_jsx, env.jsx_bytes, vec![div, props]);
+        b.terminate(e, RTerm::Return(Some(el)));
+        add_fn(
+            "comp_nested_ref_in_state",
+            HostMutTestEnv::item_id(6500),
+            b.finish(),
+            &["outer_state_reads_ref"],
+        );
+    }
+
+    // Check `ProgramReactFacts` + `FunctionReactAnalysis` before rewriting.
+    let facts = super::analysis::analyze_program(&table, &funcs, &live, &items);
+    assert!(
+        !facts
+            .hook_returns
+            .contains_key(&JsName::from("use_previous_ref")),
+        "use_previous_ref must remain HookReturnSummary::Reactive"
+    );
+    assert!(
+        !facts
+            .hook_returns
+            .contains_key(&JsName::from("use_previous_ref_via_helper")),
+        "use_previous_ref_via_helper calling render_pure BoxRef helper on useRef must remain Reactive"
+    );
+    {
+        let jn = JsName::from("comp_call_helper");
+        let f = funcs[&jn].as_ref().unwrap();
+        let ins = table[&jn].jir.interns().unwrap();
+        let an = super::analysis::FunctionReactAnalysis::analyze(f, ins, &items, &facts);
+        let mut r_val = None;
+        let mut p_val = None;
+        for op in &f.blocks[RBlockId(0)].plain_ops {
+            if super::mutable_box::is_direct_use_ref_call(op, ins) {
+                r_val = op.result;
+            }
+            if let OpKind::Call {
+                callee: RCallee::Direct { link_name, .. },
+                ..
+            } = &op.kind
+            {
+                if ins.str(*link_name) == Some("read_ref_helper") {
+                    p_val = op.result;
+                }
+            }
+        }
+        assert!(
+            an.stable_values[r_val.expect("useRef result")],
+            "useRef handle itself must remain stable_values == true"
+        );
+        assert!(
+            !an.stable_values[p_val.expect("read_ref_helper result")],
+            "render_pure BoxRef helper reading useRef handle must NEVER be marked stable"
+        );
+    }
+
+    let heap = HeapPlan::default();
+    let _outcome = super::run(&mut table, &mut funcs, &live, &items, &heap);
+
+    let cache_slots_in = |name: &str| -> Option<usize> {
+        let jn = JsName::from(name);
+        let out_fn = funcs[&jn].as_ref().unwrap();
+        let out_ins = table[&jn].jir.interns().unwrap();
+        out_fn
+            .verify(&out_ins.types)
+            .unwrap_or_else(|err| panic!("{name} verifies: {err:?}"));
+        HostMutTestEnv::cache_size_in(out_fn, out_ins)
+    };
+    let find_call_block = |fn_name: &str, callee: &str| -> RBlockId {
+        let jn = JsName::from(fn_name);
+        let out_fn = funcs[&jn].as_ref().unwrap();
+        let out_ins = table[&jn].jir.interns().unwrap();
+        for (bi, blk) in out_fn.blocks.iter_enumerated() {
+            for op in blk.all_ops() {
+                if let OpKind::Call {
+                    callee: RCallee::Direct { link_name, .. },
+                    ..
+                } = &op.kind
+                {
+                    if out_ins.str(*link_name) == Some(callee) {
+                        return bi;
+                    }
+                }
+            }
+        }
+        panic!("{fn_name} missing call to {callee}");
+    };
+
+    assert_eq!(
+        cache_slots_in("use_previous_ref"),
+        None,
+        "custom hook use_previous_ref reading useRef via BoxRef must NOT be memoized"
+    );
+    assert_eq!(
+        cache_slots_in("use_previous_ref_via_helper"),
+        None,
+        "custom hook reading useRef via render_pure BoxRef helper must NOT be memoized"
+    );
+    assert_eq!(
+        cache_slots_in("use_derived_state"),
+        Some(2),
+        "custom hook reading reactive State handle via BoxRef must STILL memoize (c(2))"
+    );
+
+    assert_eq!(
+        find_call_block("comp_call_helper", "read_ref_helper"),
+        RBlockId(0),
+        "uninlined render_pure BoxRef helper on useRef must stay in entry block (never cached or absorbed)"
+    );
+    assert_eq!(
+        cache_slots_in("comp_call_helper"),
+        Some(2),
+        "comp_call_helper JSX must cache on the read u32 result (c(2)), never 0-dep c(1)"
+    );
+
+    assert_eq!(
+        find_call_block("comp_call_boxval_helper", "get_ref_val"),
+        RBlockId(0),
+        "uninlined trivial BoxVal helper on useRef must NOT be absorbed into JSX scope"
+    );
+    assert_eq!(
+        cache_slots_in("comp_call_boxval_helper"),
+        Some(2),
+        "comp_call_boxval_helper JSX must cache on the read u32 result (c(2))"
+    );
+
+    {
+        let jn = JsName::from("comp_nested_ref_in_state");
+        let out_fn = funcs[&jn].as_ref().unwrap();
+        let out_ins = table[&jn].jir.interns().unwrap();
+        let mut boxref_bb = None;
+        for (bi, blk) in out_fn.blocks.iter_enumerated() {
+            for op in blk.all_ops() {
+                if call_host_intrinsic(op, out_ins) == Some(HostIntrinsic::BoxRef) {
+                    boxref_bb = Some(bi);
+                }
+            }
+        }
+        assert_eq!(
+            boxref_bb,
+            Some(RBlockId(0)),
+            "outer State::with BoxRef whose closure reads a mutable useRef must NOT be cached"
+        );
+        assert_eq!(
+            cache_slots_in("comp_nested_ref_in_state"),
+            Some(2),
+            "comp_nested_ref_in_state JSX must cache only on the read sum u32 (c(2))"
+        );
+    }
+}

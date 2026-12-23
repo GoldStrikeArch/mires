@@ -2916,3 +2916,485 @@ test("monorepo turbopack.root auto-detection and out-of-root dependency guarding
     tmp.cleanup();
   }
 });
+
+test("monorepo auto turbopack.root preserves hoisted node_modules/next and workspace roots, respects user root, and guards unsafe ancestors", () => {
+  const tmp = makeTempWorkspace();
+  const prevTurbo = process.env.TURBOPACK;
+  const origWarn = console.warn;
+  const warnings = [];
+  console.warn = (...args) => warnings.push(args.join(" "));
+
+  function createMonorepoLayout(repoDir, opts = {}) {
+    const webDir = path.join(repoDir, "packages", "web");
+    const coreRsDir = path.join(repoDir, "packages", "core-rs");
+    fs.mkdirSync(webDir, { recursive: true });
+    const fx = writeFixtureArtifacts(coreRsDir, { withReactImport: false });
+    const report = opts.canonicalReportPaths
+      ? {
+          ...fx.report,
+          program: fs.realpathSync(fx.report.program),
+          source_map: fs.realpathSync(fx.report.source_map),
+          dts: fs.realpathSync(fx.report.dts),
+          out_dir: fs.realpathSync(fx.report.out_dir),
+          chunks: fx.report.chunks.map((c) => ({
+            ...c,
+            path: fs.realpathSync(c.path),
+            source_map: c.source_map ? fs.realpathSync(c.source_map) : null,
+            dts: c.dts ? fs.realpathSync(c.dts) : null,
+          })),
+          dep_files: fx.report.dep_files.map((d) => fs.realpathSync(d)),
+        }
+      : fx.report;
+    const mockBin = path.join(repoDir, "fake-cargo-mires.mjs");
+    fs.writeFileSync(mockBin, `console.log(${JSON.stringify(JSON.stringify(report))});\n`, "utf8");
+    return { repoDir, webDir, coreRsDir, fx, report, mockBin };
+  }
+
+  function invokeTurboLoader(webDir, cfg) {
+    const rule = cfg.turbopack.rules["*.mires-entry.mjs"].loaders[0];
+    const loader = require(
+      path.isAbsolute(rule.loader) ? rule.loader : path.resolve(webDir, rule.loader)
+    );
+    const sentinel = path.resolve(webDir, cfg.turbopack.resolveAlias["virtual:mires"]);
+    const deps = [];
+    const ctxDeps = [];
+    let code = null;
+    loader.call(
+      {
+        resourcePath: sentinel,
+        getOptions: () => rule.options,
+        addDependency: (d) => deps.push(d),
+        addContextDependency: (d) => ctxDeps.push(d),
+        callback(err, out) {
+          assert.equal(err, null);
+          code = out;
+        },
+      },
+      fs.readFileSync(sentinel, "utf8")
+    );
+    return { rule, deps, ctxDeps, code };
+  }
+
+  try {
+    process.env.TURBOPACK = "1";
+
+    // 1. npm-workspace monorepo (`repo/packages/web` + `repo/packages/core-rs` + hoisted `repo/node_modules/next`):
+    //    `turbopack.root` must widen to `repo` (NOT `repo/packages`), so Next can resolve itself and
+    //    Turbopack watches `core-rs`.
+    {
+      const repo = createMonorepoLayout(path.join(tmp.dir, "npm-workspace"));
+      fs.writeFileSync(
+        path.join(repo.repoDir, "package.json"),
+        JSON.stringify({ name: "mono", private: true, workspaces: ["packages/*"] }),
+        "utf8"
+      );
+      fs.mkdirSync(path.join(repo.repoDir, "node_modules", "next"), { recursive: true });
+
+      const expectedRepoRoot = fs.realpathSync(repo.repoDir);
+      const cfg = withMires(
+        {},
+        {
+          projectRoot: repo.webDir,
+          crateDir: "../core-rs",
+          cargoMiresBin: [process.execPath, repo.mockBin],
+        }
+      );
+      assert.equal(cfg.turbopack.root, expectedRepoRoot);
+      assert.equal(warnings.length, 0);
+
+      const loaded = invokeTurboLoader(repo.webDir, cfg);
+      assert.equal(loaded.rule.options.turbopackRoot, expectedRepoRoot);
+      assert.ok(loaded.deps.includes(repo.fx.cargoToml));
+      assert.ok(loaded.deps.includes(repo.fx.rsFile));
+      assert.ok(loaded.ctxDeps.includes(repo.fx.srcDir));
+
+      const directCfg = getMiresTurbopackConfig({
+        projectRoot: repo.webDir,
+        crateDir: "../core-rs",
+        cargoMiresBin: [process.execPath, repo.mockBin],
+      });
+      assert.equal(directCfg.root, expectedRepoRoot);
+    }
+
+    // 2. Hoisted `repo/node_modules/next` without a workspaces manifest still widens to `repo`.
+    {
+      const repo = createMonorepoLayout(path.join(tmp.dir, "hoisted-next-only"));
+      fs.mkdirSync(path.join(repo.repoDir, "node_modules", "next"), { recursive: true });
+
+      const cfg = withMires(
+        {},
+        {
+          projectRoot: repo.webDir,
+          crateDir: "../core-rs",
+          cargoMiresBin: [process.execPath, repo.mockBin],
+        }
+      );
+      assert.equal(cfg.turbopack.root, fs.realpathSync(repo.repoDir));
+      assert.equal(warnings.length, 0);
+    }
+
+    // 3. Local `packages/web/node_modules/next` (non-workspace) stays at minimal `repo/packages`.
+    {
+      const repo = createMonorepoLayout(path.join(tmp.dir, "local-next"));
+      fs.mkdirSync(path.join(repo.webDir, "node_modules", "next"), { recursive: true });
+
+      const cfg = withMires(
+        {},
+        {
+          projectRoot: repo.webDir,
+          crateDir: "../core-rs",
+          cargoMiresBin: [process.execPath, repo.mockBin],
+        }
+      );
+      assert.equal(cfg.turbopack.root, fs.realpathSync(path.join(repo.repoDir, "packages")));
+      assert.equal(warnings.length, 0);
+    }
+
+    // 4. Local symlinked `packages/web/node_modules/next` pointing to an external global store
+    //    must use the logical ancestor path and NOT widen `autoRoot` out to the external store.
+    {
+      const externalStoreNext = path.join(tmp.dir, "global-pnpm-store", "next");
+      fs.mkdirSync(externalStoreNext, { recursive: true });
+      const repo = createMonorepoLayout(path.join(tmp.dir, "symlinked-store-next"));
+      fs.mkdirSync(path.join(repo.webDir, "node_modules"), { recursive: true });
+      fs.symlinkSync(
+        externalStoreNext,
+        path.join(repo.webDir, "node_modules", "next"),
+        process.platform === "win32" ? "junction" : "dir"
+      );
+
+      const cfg = withMires(
+        {},
+        {
+          projectRoot: repo.webDir,
+          crateDir: "../core-rs",
+          cargoMiresBin: [process.execPath, repo.mockBin],
+        }
+      );
+      assert.equal(cfg.turbopack.root, fs.realpathSync(path.join(repo.repoDir, "packages")));
+      assert.equal(warnings.length, 0);
+    }
+
+    // 5. Workspace roots with `pnpm-workspace.yaml` / `package.json` `"workspaces"` + hoisted `node_modules`
+    //    widen to the workspace root (both before `next` is installed and with pnpm symlinks).
+    {
+      // 5a. pnpm-workspace.yaml + repo/node_modules (no next installed yet)
+      const pnpmNoNext = createMonorepoLayout(path.join(tmp.dir, "pnpm-workspace-no-next"));
+      fs.writeFileSync(
+        path.join(pnpmNoNext.repoDir, "pnpm-workspace.yaml"),
+        "packages:\n  - 'packages/*'\n",
+        "utf8"
+      );
+      fs.mkdirSync(path.join(pnpmNoNext.repoDir, "node_modules"), { recursive: true });
+
+      const cfgA = withMires(
+        {},
+        {
+          projectRoot: pnpmNoNext.webDir,
+          crateDir: "../core-rs",
+          cargoMiresBin: [process.execPath, pnpmNoNext.mockBin],
+        }
+      );
+      assert.equal(cfgA.turbopack.root, fs.realpathSync(pnpmNoNext.repoDir));
+
+      // 5b. pnpm-workspace.yaml + repo/node_modules/.pnpm/next + symlinked packages/web/node_modules/next
+      const pnpmSymlink = createMonorepoLayout(path.join(tmp.dir, "pnpm-workspace-symlink"));
+      fs.writeFileSync(
+        path.join(pnpmSymlink.repoDir, "pnpm-workspace.yaml"),
+        "packages:\n  - 'packages/*'\n",
+        "utf8"
+      );
+      const pnpmStoreNext = path.join(pnpmSymlink.repoDir, "node_modules", ".pnpm", "next");
+      fs.mkdirSync(pnpmStoreNext, { recursive: true });
+      fs.mkdirSync(path.join(pnpmSymlink.webDir, "node_modules"), { recursive: true });
+      fs.symlinkSync(
+        pnpmStoreNext,
+        path.join(pnpmSymlink.webDir, "node_modules", "next"),
+        process.platform === "win32" ? "junction" : "dir"
+      );
+
+      const cfgB = withMires(
+        {},
+        {
+          projectRoot: pnpmSymlink.webDir,
+          crateDir: "../core-rs",
+          cargoMiresBin: [process.execPath, pnpmSymlink.mockBin],
+        }
+      );
+      assert.equal(cfgB.turbopack.root, fs.realpathSync(pnpmSymlink.repoDir));
+
+      // 5c. package.json `"workspaces"` (array and Yarn object forms) + hoisted `node_modules` (without `next`)
+      const npmWsNoNext = createMonorepoLayout(path.join(tmp.dir, "npm-ws-no-next"));
+      fs.writeFileSync(
+        path.join(npmWsNoNext.repoDir, "package.json"),
+        JSON.stringify({ private: true, workspaces: ["packages/*"] }),
+        "utf8"
+      );
+      fs.mkdirSync(path.join(npmWsNoNext.repoDir, "node_modules"), { recursive: true });
+      const cfgC = withMires(
+        {},
+        {
+          projectRoot: npmWsNoNext.webDir,
+          crateDir: "../core-rs",
+          cargoMiresBin: [process.execPath, npmWsNoNext.mockBin],
+        }
+      );
+      assert.equal(cfgC.turbopack.root, fs.realpathSync(npmWsNoNext.repoDir));
+
+      const yarnWsObj = createMonorepoLayout(path.join(tmp.dir, "yarn-ws-object"));
+      fs.writeFileSync(
+        path.join(yarnWsObj.repoDir, "package.json"),
+        JSON.stringify({ private: true, workspaces: { packages: ["packages/*"] } }),
+        "utf8"
+      );
+      fs.mkdirSync(path.join(yarnWsObj.repoDir, "node_modules"), { recursive: true });
+      const cfgD = withMires(
+        {},
+        {
+          projectRoot: yarnWsObj.webDir,
+          crateDir: "../core-rs",
+          cargoMiresBin: [process.execPath, yarnWsObj.mockBin],
+        }
+      );
+      assert.equal(cfgD.turbopack.root, fs.realpathSync(yarnWsObj.repoDir));
+      assert.equal(warnings.length, 0);
+    }
+
+    // 6. Explicit user `turbopack.root` (and `outputFileTracingRoot`) are preserved verbatim,
+    //    and out-of-root warnings suggest the full monorepo root covering hoisted `node_modules/next`.
+    {
+      const repo = createMonorepoLayout(path.join(tmp.dir, "explicit-root"));
+      fs.mkdirSync(path.join(repo.repoDir, "node_modules", "next"), { recursive: true });
+      const expectedRepoRoot = fs.realpathSync(repo.repoDir);
+
+      // 6a. Explicit root covering everything -> preserved verbatim with zero warnings.
+      const wideCfg = withMires(
+        { turbopack: { root: repo.repoDir } },
+        {
+          projectRoot: repo.webDir,
+          crateDir: "../core-rs",
+          cargoMiresBin: [process.execPath, repo.mockBin],
+        }
+      );
+      assert.equal(wideCfg.turbopack.root, repo.repoDir);
+      assert.equal(warnings.length, 0);
+
+      // 6b. Explicit narrower root -> preserved verbatim, warning suggests full `repo` (not `packages/`).
+      const narrowCfg = withMires(
+        { turbopack: { root: repo.webDir } },
+        {
+          projectRoot: repo.webDir,
+          crateDir: "../core-rs",
+          cargoMiresBin: [process.execPath, repo.mockBin],
+        }
+      );
+      assert.equal(narrowCfg.turbopack.root, repo.webDir);
+      assert.equal(warnings.length, 1);
+      assert.ok(
+        warnings[0].includes(JSON.stringify(expectedRepoRoot)),
+        `expected warning to suggest workspace root ${expectedRepoRoot}, got: ${warnings[0]}`
+      );
+
+      const loaded = invokeTurboLoader(repo.webDir, narrowCfg);
+      assert.ok(!loaded.deps.includes(repo.fx.cargoToml));
+      assert.ok(!loaded.deps.includes(repo.fx.rsFile));
+      assert.equal(warnings.length, 2);
+      assert.ok(
+        warnings[1].includes(JSON.stringify(expectedRepoRoot)),
+        `expected loader warning to suggest workspace root ${expectedRepoRoot}, got: ${warnings[1]}`
+      );
+
+      // 6c. Explicit `outputFileTracingRoot` only -> preserved without adding `turbopack.root`.
+      const traceCfg = withMires(
+        { outputFileTracingRoot: repo.webDir },
+        {
+          projectRoot: repo.webDir,
+          crateDir: "../core-rs",
+          cargoMiresBin: [process.execPath, repo.mockBin],
+        }
+      );
+      assert.equal(traceCfg.turbopack.root, undefined);
+      assert.equal(traceCfg.outputFileTracingRoot, repo.webDir);
+    }
+
+    // 7. Unsafe hoisted `node_modules/next` at `$HOME` or `os.tmpdir()` must NOT set a broken
+    //    narrower `autoRoot` (`packages/`) and must NOT set an unsafe `$HOME`/`tmpdir` root.
+    {
+      const prevEnv = {
+        HOME: process.env.HOME,
+        USERPROFILE: process.env.USERPROFILE,
+        TMPDIR: process.env.TMPDIR,
+        TEMP: process.env.TEMP,
+        TMP: process.env.TMP,
+      };
+      const restoreEnv = () => {
+        for (const [k, v] of Object.entries(prevEnv)) {
+          if (v === undefined) delete process.env[k];
+          else process.env[k] = v;
+        }
+      };
+
+      // 7a. Hoisted `node_modules/next` directly in `$HOME`.
+      try {
+        const fakeHome = path.join(tmp.dir, "fake-home");
+        fs.mkdirSync(path.join(fakeHome, "node_modules", "next"), { recursive: true });
+        const repo = createMonorepoLayout(path.join(fakeHome, "repo"));
+        process.env.HOME = fakeHome;
+        process.env.USERPROFILE = fakeHome;
+
+        const warnBefore = warnings.length;
+        const cfg = withMires(
+          {},
+          {
+            projectRoot: repo.webDir,
+            crateDir: "../core-rs",
+            cargoMiresBin: [process.execPath, repo.mockBin],
+          }
+        );
+        assert.equal(
+          cfg.turbopack.root,
+          undefined,
+          "must not set unsafe $HOME or broken narrower packages/ autoRoot"
+        );
+        assert.equal(warnings.length, warnBefore + 1);
+        assert.ok(
+          !warnings[warnings.length - 1].includes(JSON.stringify(fs.realpathSync(fakeHome))),
+          `warning must not recommend unsafe $HOME root: ${warnings[warnings.length - 1]}`
+        );
+
+        const loaded = invokeTurboLoader(repo.webDir, cfg);
+        assert.equal(loaded.rule.options.turbopackRoot, repo.webDir);
+        assert.ok(!loaded.deps.includes(repo.fx.rsFile), "out-of-root deps must be skipped");
+      } finally {
+        restoreEnv();
+      }
+
+      // 7b. Hoisted `node_modules/next` directly in `os.tmpdir()`.
+      try {
+        const fakeTmp = path.join(tmp.dir, "fake-tmpdir");
+        fs.mkdirSync(path.join(fakeTmp, "node_modules", "next"), { recursive: true });
+        const repo = createMonorepoLayout(path.join(fakeTmp, "repo"));
+        process.env.TMPDIR = fakeTmp;
+        process.env.TEMP = fakeTmp;
+        process.env.TMP = fakeTmp;
+
+        const warnBefore = warnings.length;
+        const cfg = withMires(
+          {},
+          {
+            projectRoot: repo.webDir,
+            crateDir: "../core-rs",
+            cargoMiresBin: [process.execPath, repo.mockBin],
+          }
+        );
+        assert.equal(
+          cfg.turbopack.root,
+          undefined,
+          "must not set unsafe tmpdir or broken narrower packages/ autoRoot"
+        );
+        assert.equal(warnings.length, warnBefore + 1);
+        assert.ok(
+          !warnings[warnings.length - 1].includes(JSON.stringify(fs.realpathSync(fakeTmp))),
+          `warning must not recommend unsafe tmpdir root: ${warnings[warnings.length - 1]}`
+        );
+
+        const loaded = invokeTurboLoader(repo.webDir, cfg);
+        assert.equal(loaded.rule.options.turbopackRoot, repo.webDir);
+        assert.ok(!loaded.deps.includes(repo.fx.rsFile));
+      } finally {
+        restoreEnv();
+      }
+    }
+
+    // 8. Symlinked projectRoot vs canonicalized `cargo-mires` report paths (e.g. macOS `/var` vs `/private/var`):
+    //    auto `turbopack.root`, relative aliases, and loader rewrites all stay canonical and clean.
+    {
+      const realRepo = createMonorepoLayout(path.join(tmp.dir, "real-symlink-mono"), {
+        canonicalReportPaths: true,
+      });
+      fs.mkdirSync(path.join(realRepo.repoDir, "node_modules", "next"), { recursive: true });
+      const linkRepoDir = path.join(tmp.dir, "link-symlink-mono");
+      fs.symlinkSync(
+        realRepo.repoDir,
+        linkRepoDir,
+        process.platform === "win32" ? "junction" : "dir"
+      );
+      const linkWebDir = path.join(linkRepoDir, "packages", "web");
+
+      const cfg = withMires(
+        {},
+        {
+          projectRoot: linkWebDir,
+          crateDir: "../core-rs",
+          cargoMiresBin: [process.execPath, realRepo.mockBin],
+        }
+      );
+      assert.equal(cfg.turbopack.root, fs.realpathSync(realRepo.repoDir));
+      assert.ok(
+        cfg.turbopack.resolveAlias["virtual:mires"].startsWith("./target/mires-turbopack/"),
+        `expected clean relative alias, got: ${cfg.turbopack.resolveAlias["virtual:mires"]}`
+      );
+      const loaded = invokeTurboLoader(linkWebDir, cfg);
+      assert.ok(
+        loaded.code.includes('from "../../../core-rs/target/mires/helper.js"'),
+        `expected clean relative sibling import across symlinked projectRoot, got:\n${loaded.code}`
+      );
+
+      // In-root crate where `projectRoot` is accessed via symlink while `report.program` is canonical.
+      const realApp = path.join(tmp.dir, "real-in-root-app");
+      const realFx = writeFixtureArtifacts(realApp, { withReactImport: false });
+      const canonicalReport = {
+        ...realFx.report,
+        program: fs.realpathSync(realFx.report.program),
+        source_map: fs.realpathSync(realFx.report.source_map),
+        dts: fs.realpathSync(realFx.report.dts),
+        out_dir: fs.realpathSync(realFx.report.out_dir),
+        chunks: realFx.report.chunks.map((c) => ({
+          ...c,
+          path: fs.realpathSync(c.path),
+          source_map: c.source_map ? fs.realpathSync(c.source_map) : null,
+          dts: c.dts ? fs.realpathSync(c.dts) : null,
+        })),
+        dep_files: realFx.report.dep_files.map((d) => fs.realpathSync(d)),
+      };
+      const inRootMockBin = path.join(realApp, "fake-cargo-canonical.mjs");
+      fs.writeFileSync(
+        inRootMockBin,
+        `console.log(${JSON.stringify(JSON.stringify(canonicalReport))});\n`,
+        "utf8"
+      );
+      const linkApp = path.join(tmp.dir, "link-in-root-app");
+      fs.symlinkSync(realApp, linkApp, process.platform === "win32" ? "junction" : "dir");
+
+      const inRootCfg = getMiresTurbopackConfig({
+        projectRoot: linkApp,
+        crateDir: linkApp,
+        cargoMiresBin: [process.execPath, inRootMockBin],
+      });
+      assert.equal(inRootCfg.root, undefined);
+      assert.equal(
+        inRootCfg.resolveAlias["virtual:mires"],
+        "./target/mires/entry.mires-entry.mjs"
+      );
+      assert.equal(
+        inRootCfg.resolveAlias["virtual:mires/counter"],
+        "./target/mires/chunk-counter.mires-entry.mjs"
+      );
+
+      const inRootAliases = getMiresTurbopackAliases({
+        projectRoot: linkApp,
+        crateDir: linkApp,
+        execBuildSync: () => canonicalReport,
+      });
+      assert.deepEqual(inRootAliases, {
+        "virtual:mires": "./target/mires/demo.mjs",
+        "virtual:mires/counter": "./target/mires/counter.mjs",
+      });
+    }
+  } finally {
+    console.warn = origWarn;
+    if (prevTurbo === undefined) delete process.env.TURBOPACK;
+    else process.env.TURBOPACK = prevTurbo;
+    tmp.cleanup();
+  }
+});

@@ -955,11 +955,21 @@ impl<'a> DedupedTable<'a> {
         let mut table =
             dedup_with_source_ranks(dcx, inputs.items, &inputs.source_ranks, conflicts.as_mut());
         if let Some(main_sym) = test_main {
-            // Test harnesses always link as a single executable module: strip chunk tags so
-            // `#[js_export(chunk = "...")]` items compile, optimize, and hash identically to
-            // ordinary exports.
-            for item in table.values_mut() {
-                item.linkage.clear_chunk();
+            // Test harnesses always link as a single executable module driven solely by
+            // `main_sym`: demote other `#[js_export]` / `#[component(export)]` items to
+            // `Linkage::Fixed` (stripping chunk tags) so untested library exports cannot pull in
+            // unrelated browser/React ESM imports during `cargo mires test`, while keeping
+            // `Linkage::Rooted` runtime hooks (`rust_begin_unwind`, `global_asm!`) and any
+            // explicit `--root` entries intact.
+            for (name, item) in &mut table {
+                if name.as_str() != main_sym
+                    && item.linkage.is_exported()
+                    && !opts.roots().iter().any(|root| root == name.as_str())
+                {
+                    item.linkage.demote();
+                } else {
+                    item.linkage.clear_chunk();
+                }
             }
             if let Some(item) = table.get_mut(main_sym) {
                 let sym = JsName::new(main_sym.to_owned());
@@ -6468,6 +6478,243 @@ assert.strictEqual(get_drops(), 2);
         assert!(
             out.status.success(),
             "node JIR test_main check failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn test_main_dces_uncalled_exported_component_and_react_imports() {
+        use std::process::Command;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use crate::opts::ChunkExt;
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "mires-link-test-main-dce-react-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        if dir.exists() {
+            fs::remove_dir_all(&dir).unwrap();
+        }
+        fs::create_dir_all(&dir).unwrap();
+
+        let main_sym = "demo_next$main$h0123456789abcdef";
+        let make_items = || -> Vec<LinkItem> {
+            let mut react_use_state = duplicate(
+                "$__ext_useState",
+                "import { useState as $__ext_useState } from \"react\";\n",
+                Some(1),
+                Some(1),
+            );
+            react_use_state.kind = ItemKind::Import;
+            react_use_state.linkage = Linkage::fixed("$__ext_useState".into());
+            react_use_state.debug_path = "react".to_owned();
+
+            let mut react_jsx = duplicate(
+                "$__ext_jsx",
+                "import { jsx as $__ext_jsx } from \"react/jsx-runtime\";\n",
+                Some(2),
+                Some(2),
+            );
+            react_jsx.kind = ItemKind::Import;
+            react_jsx.linkage = Linkage::fixed("$__ext_jsx".into());
+            react_jsx.debug_path = "react/jsx-runtime".to_owned();
+
+            let mut format_status = duplicate(
+                "format_status",
+                "function format_status(n) { return n === 1 ? '1 update from Rust' : n + ' updates from Rust'; }\n",
+                Some(3),
+                Some(3),
+            );
+            format_status.linkage = Linkage::internal();
+
+            let mut format_status_export = duplicate(
+                "formatStatus",
+                "function formatStatus(n) { return format_status(n); }\n",
+                Some(4),
+                Some(4),
+            );
+            format_status_export
+                .refs
+                .insert(JsName::new("format_status".to_owned()));
+            format_status_export.linkage =
+                Linkage::exported("formatStatus".into()).with_chunk("logic".to_owned());
+
+            let mut counter_panel = duplicate(
+                "CounterPanel",
+                "function CounterPanel() { const [n] = $__ext_useState(0); return $__ext_jsx('p', { children: format_status(n) }); }\n",
+                Some(5),
+                Some(5),
+            );
+            counter_panel
+                .refs
+                .insert(JsName::new("$__ext_useState".to_owned()));
+            counter_panel
+                .refs
+                .insert(JsName::new("$__ext_jsx".to_owned()));
+            counter_panel
+                .refs
+                .insert(JsName::new("format_status".to_owned()));
+            counter_panel.linkage = Linkage::exported("CounterPanel".into());
+
+            let mut extra_root_fn = duplicate(
+                "extraRoot",
+                "function extraRoot() { return 'extra-root-kept'; }\n",
+                Some(6),
+                Some(6),
+            );
+            extra_root_fn.linkage = Linkage::exported("extraRoot".into());
+
+            let mut test_main_item = duplicate(
+                main_sym,
+                &format!("function {main_sym}() {{ return format_status(3); }}\n"),
+                Some(7),
+                Some(7),
+            );
+            test_main_item
+                .refs
+                .insert(JsName::new("format_status".to_owned()));
+            test_main_item.linkage = Linkage::internal();
+
+            vec![
+                react_use_state,
+                react_jsx,
+                format_status,
+                format_status_export,
+                counter_panel,
+                extra_root_fn,
+                test_main_item,
+            ]
+        };
+
+        let base_opts = Opts::default()
+            .with_discover_chunks(DiscoverChunks::Auto)
+            .with_chunk_ext(ChunkExt::Mjs)
+            .with_runtime(RuntimeDelivery::None);
+
+        // 1. Default single-unit test link: uncalled `CounterPanel` and its `"react"` /
+        //    `"react/jsx-runtime"` imports are dead-code eliminated, while `format_status` is
+        //    reached from `main_sym` and executes cleanly without `node_modules/react`.
+        let single_dir = dir.join("single");
+        fs::create_dir_all(&single_dir).unwrap();
+        let single_out = single_dir.join("test_bin.mjs");
+        let dcx = Sink::new();
+        let single_js = resolve(
+            &dcx,
+            &base_opts,
+            &BTreeMap::new(),
+            make_items(),
+            "demo_next",
+            Some(&single_out),
+            Some(main_sym),
+        );
+        assert_eq!(dcx.errors(), 0);
+        fs::write(&single_out, single_js.as_bytes()).unwrap();
+        assert!(
+            !single_js.contains("from \"react\"")
+                && !single_js.contains("from \"react/jsx-runtime\"")
+                && !single_js.contains("CounterPanel")
+                && !single_js.contains("extraRoot"),
+            "uncalled exports and React imports must be DCE'd under test_main:\n{single_js}"
+        );
+        assert!(
+            single_js.contains("function format_status("),
+            "called helper must be reached:\n{single_js}"
+        );
+        assert!(
+            single_js.contains(&format!(
+                "export function main() {{ return {main_sym}(); }}"
+            )),
+            "expected synthesized main() export:\n{single_js}"
+        );
+
+        // 2. `js-dev-modules=on` (`DevEsm`) also omits uncalled React exports and imports.
+        let dev_dir = dir.join("dev_esm");
+        fs::create_dir_all(&dev_dir).unwrap();
+        let dev_out = dev_dir.join("test_dev.mjs");
+        let dcx = Sink::new();
+        let dev_js = resolve(
+            &dcx,
+            &base_opts.clone().with_dev_modules(true),
+            &BTreeMap::new(),
+            make_items(),
+            "demo_next",
+            Some(&dev_out),
+            Some(main_sym),
+        );
+        assert_eq!(dcx.errors(), 0);
+        fs::write(&dev_out, dev_js.as_bytes()).unwrap();
+        assert!(
+            !dev_js.contains("from \"react\"") && !dev_js.contains("CounterPanel"),
+            "dev_esm entry must not import react or export uncalled component:\n{dev_js}"
+        );
+        let parts_dir = dev_dir.join("test_dev.parts");
+        if parts_dir.is_dir() {
+            for entry in fs::read_dir(&parts_dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().and_then(|e| e.to_str()) == Some("mjs") {
+                    let text = fs::read_to_string(&path).unwrap();
+                    assert!(
+                        !text.contains("from \"react\"") && !text.contains("CounterPanel"),
+                        "dev_esm part `{}` must not import react:\n{text}",
+                        path.display()
+                    );
+                }
+            }
+        }
+
+        // 3. Explicit `opts.roots()` alongside `test_main` keeps the requested root alive while
+        //    still DCE'ing unrelated React component exports.
+        let root_dir = dir.join("explicit_root");
+        fs::create_dir_all(&root_dir).unwrap();
+        let root_out = root_dir.join("test_root.mjs");
+        let dcx = Sink::new();
+        let root_js = resolve(
+            &dcx,
+            &base_opts.with_roots(vec!["extraRoot".to_owned()]),
+            &BTreeMap::new(),
+            make_items(),
+            "demo_next",
+            Some(&root_out),
+            Some(main_sym),
+        );
+        assert_eq!(dcx.errors(), 0);
+        fs::write(&root_out, root_js.as_bytes()).unwrap();
+        assert!(
+            !root_js.contains("from \"react\"") && !root_js.contains("CounterPanel"),
+            "unlisted React export must stay DCE'd even with explicit --root:\n{root_js}"
+        );
+        assert!(
+            root_js.contains("extraRoot"),
+            "explicit --root must remain alive alongside test_main:\n{root_js}"
+        );
+
+        // 4. Execute all three modules in Node with zero `node_modules/react`.
+        let runner = dir.join("run.mjs");
+        fs::write(
+            &runner,
+            "import assert from 'node:assert/strict';\n\
+             import { main as singleMain } from './single/test_bin.mjs';\n\
+             import { main as devMain } from './dev_esm/test_dev.mjs';\n\
+             import { main as rootMain, extraRoot } from './explicit_root/test_root.mjs';\n\
+             assert.equal(singleMain(), '3 updates from Rust');\n\
+             assert.equal(devMain(), '3 updates from Rust');\n\
+             assert.equal(rootMain(), '3 updates from Rust');\n\
+             assert.equal(extraRoot(), 'extra-root-kept');\n",
+        )
+        .unwrap();
+        let out = Command::new("node")
+            .arg(&runner)
+            .output()
+            .expect("node executable must be available");
+        assert!(
+            out.status.success(),
+            "node test_main React-DCE check failed:\nstdout: {}\nstderr: {}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr),
         );

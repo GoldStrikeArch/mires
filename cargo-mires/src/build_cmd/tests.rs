@@ -1993,3 +1993,75 @@ fn npm_build_accepts_valid_scoped_bare_builtin_and_copied_local_imports() {
     assert!(crate::npm::npm_package_from_specifier("~/utils").is_none());
     assert!(crate::npm::npm_package_from_specifier("@/Widgets").is_none());
 }
+
+#[test]
+fn npm_build_widens_exact_local_dep_pins_when_inferring_peer_dependencies() {
+    let dir =
+        crate::util::TempDirGuard::create_unique(&env::temp_dir(), "cargo-mires-npm-peer-widen")
+            .unwrap();
+    let crate_dir = dir.path().join("crate");
+    let deps = dir.path().join("deps");
+    let out_dir = dir.path().join("dist");
+    fs::create_dir_all(&crate_dir).unwrap();
+    fs::create_dir_all(&deps).unwrap();
+
+    fs::write(
+        crate_dir.join("package.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "dependencies": {
+                "react": "19.3.1",
+                "zod": "3.23.8"
+            },
+            "peerDependencies": {
+                "custom-peer": "2.0.0"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let primary_js =
+        b"import 'react'; import 'zod'; import 'custom-peer'; export function main() {}\n";
+    let raw_artifact = deps.join("demo-3333");
+    let uplifted = dir.path().join("demo.wasm");
+    fs::write(&raw_artifact, primary_js).unwrap();
+    fs::write(&uplifted, primary_js).unwrap();
+
+    let mut primary_art = test_artifact(ArtifactKind::Program, primary_js.len() as u64, zero_sha());
+    primary_art.imports = BTreeMap::from([
+        ("react".to_owned(), None),
+        ("zod".to_owned(), None),
+        ("custom-peer".to_owned(), None),
+    ]);
+    let manifest = test_manifest(
+        BTreeMap::from([("demo".to_owned(), test_entry(EntryKind::Entry, "demo-3333"))]),
+        BTreeMap::from([("demo-3333".to_owned(), primary_art)]),
+    );
+    fs::write(
+        deps.join("demo-3333.artifacts.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let mut ctx = sample_context(out_dir);
+    ctx.package.manifest_dir = crate_dir;
+    ctx.workspace_root = dir.path().to_path_buf();
+    ctx.config.source_map = false;
+    ctx.config.dts = false;
+    ctx.config.npm = Some(metadata::ResolvedNpmConfig::default());
+    let toolchain = sample_toolchain("dylib-1", "mires-link-1");
+
+    let published = publish_artifacts(&ctx, &toolchain, &uplifted, Some(&raw_artifact)).unwrap();
+    let pkg: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(published.package_json.as_ref().unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        pkg["peerDependencies"],
+        serde_json::json!({
+            "custom-peer": "2.0.0",
+            "react": "^19.3.1",
+            "zod": "^3.23.8"
+        })
+    );
+}

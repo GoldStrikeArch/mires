@@ -71,6 +71,7 @@ pub enum WorkspaceMembership {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AddReport {
     pub root: PathBuf,
+    pub js_root: Option<PathBuf>,
     pub package_name: Option<String>,
     pub workspace_membership: WorkspaceMembership,
     pub actions: Vec<AddAction>,
@@ -134,25 +135,37 @@ pub fn run(opts: &AddCliOptions) -> Result<()> {
 
 pub(super) fn next_steps_lines(report: &AddReport, opts: &AddCliOptions) -> Vec<String> {
     let target = cargo_target_flag(report);
-    if opts.vite || opts.nextjs {
-        vec![
-            "npm install".to_owned(),
-            format!("cargo mires types{target}"),
-            "npm run dev".to_owned(),
-        ]
+    let js_run_cmd = if opts.vite || opts.nextjs {
+        Some("npm run dev")
     } else if opts.esbuild {
-        vec![
+        Some("node build.mjs")
+    } else {
+        None
+    };
+    if let Some(run_cmd) = js_run_cmd {
+        if let Some(js_dir) = report
+            .js_root
+            .as_deref()
+            .filter(|dir| !is_current_dir_path(dir))
+        {
+            return vec![
+                format!("cargo mires types{target}"),
+                format!("cd {}", format_shell_path(js_dir)),
+                "npm install".to_owned(),
+                run_cmd.to_owned(),
+            ];
+        }
+        return vec![
             "npm install".to_owned(),
             format!("cargo mires types{target}"),
-            "node build.mjs".to_owned(),
-        ]
-    } else {
-        vec![
-            format!("cargo test{target}"),
-            format!("cargo mires test{target}"),
-            format!("cargo mires build{target} --release --npm"),
-        ]
+            run_cmd.to_owned(),
+        ];
     }
+    vec![
+        format!("cargo test{target}"),
+        format!("cargo mires test{target}"),
+        format!("cargo mires build{target} --release --npm"),
+    ]
 }
 
 fn cargo_target_flag(report: &AddReport) -> String {
@@ -386,8 +399,12 @@ pub(super) fn add_to_project_with_cwd(opts: &AddCliOptions, cwd: &Path) -> Resul
     }
 
     let has_existing_exports = crate_has_mires_exports(&fs_root);
+    let js_root = js_location
+        .as_ref()
+        .map(|loc| display_js_root(&loc.js_root, cwd, display_root.is_absolute()));
     Ok(AddReport {
         root: display_root,
+        js_root,
         package_name,
         workspace_membership,
         actions,
@@ -564,6 +581,87 @@ fn normalize_lexical(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+fn display_js_root(js_root: &Path, cwd: &Path, display_root_is_abs: bool) -> PathBuf {
+    let norm_js = normalize_lexical(js_root);
+    let norm_cwd = normalize_lexical(cwd);
+    if norm_js == norm_cwd {
+        return PathBuf::from(".");
+    }
+    if let Some(rel) = relative_if_ancestor_or_descendant(&norm_cwd, &norm_js) {
+        return rel;
+    }
+    let canon_js = canonicalize_or_lexical(&norm_js);
+    let canon_cwd = canonicalize_or_lexical(&norm_cwd);
+    if canon_js == canon_cwd {
+        return PathBuf::from(".");
+    }
+    if let Some(rel) = relative_if_ancestor_or_descendant(&canon_cwd, &canon_js) {
+        return rel;
+    }
+    if !display_root_is_abs {
+        if let Some(rel) = relative_path_between(&norm_cwd, &norm_js) {
+            return rel;
+        }
+    }
+    norm_js
+}
+
+fn relative_if_ancestor_or_descendant(from: &Path, to: &Path) -> Option<PathBuf> {
+    if let Ok(rel) = to.strip_prefix(from) {
+        return Some(if rel.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            rel.to_path_buf()
+        });
+    }
+    if let Ok(up) = from.strip_prefix(to) {
+        let mut rel = PathBuf::new();
+        for comp in up.components() {
+            if matches!(comp, Component::Normal(_)) {
+                rel.push(Component::ParentDir);
+            }
+        }
+        return Some(if rel.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            rel
+        });
+    }
+    None
+}
+
+fn relative_path_between(from: &Path, to: &Path) -> Option<PathBuf> {
+    let from_comps: Vec<Component<'_>> = from.components().collect();
+    let to_comps: Vec<Component<'_>> = to.components().collect();
+    let common = from_comps
+        .iter()
+        .zip(to_comps.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    if common == 0 {
+        return None;
+    }
+    if from_comps[common..]
+        .iter()
+        .chain(to_comps[common..].iter())
+        .any(|c| !matches!(c, Component::Normal(_)))
+    {
+        return None;
+    }
+    let mut rel = PathBuf::new();
+    for _ in &from_comps[common..] {
+        rel.push(Component::ParentDir);
+    }
+    for comp in &to_comps[common..] {
+        rel.push(comp.as_os_str());
+    }
+    Some(if rel.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        rel
+    })
 }
 
 fn crate_has_mires_exports(root: &Path) -> bool {

@@ -139,6 +139,23 @@ EOF
 	: >"$project_dir/node_modules/vite/client.d.ts"
 }
 
+assert_no_react_test_imports() {
+	local search_dir=$1
+	local crate_ident=$2
+	local found=0
+	while IFS= read -r -d '' mjs_file; do
+		found=$((found + 1))
+		if grep -Eq '^[[:space:]]*import[^;]*from[[:space:]]*["'\'']react(/|["'\''])' "$mjs_file"; then
+			echo "scaffold-e2e.sh: unexpected React import in test binary $mjs_file" >&2
+			exit 1
+		fi
+	done < <(find "$search_dir" -type f -name "${crate_ident}-*.mjs" -print0)
+	if [ "$found" -eq 0 ]; then
+		echo "scaffold-e2e.sh: expected staged test binary ${crate_ident}-*.mjs under $search_dir" >&2
+		exit 1
+	fi
+}
+
 echo "==> [scaffold-e2e] 1/5: lib template"
 lib_dir="$tmp/demo-lib"
 "$cargo_mires" new "$lib_dir" --template lib --mires-path "$root"
@@ -205,6 +222,11 @@ vite_dir="$tmp/demo-vite-react"
 "$cargo_mires" new "$vite_dir" --template vite-react --mires-path "$root"
 cp "$root/Cargo.lock" "$vite_dir/Cargo.lock"
 "${cargo_host[@]}" test --manifest-path "$vite_dir/Cargo.toml" --target-dir "$target_dir"
+# Verify pure-Rust tests run via `cargo mires test` with zero `node_modules/react`
+# (uncalled `#[component(export)]` items must be DCE'd by `test_main` reachability).
+test ! -e "$vite_dir/node_modules"
+"$cargo_mires" test --manifest-path "$vite_dir/Cargo.toml" --target-dir "$target_dir" --mires-root "$root"
+assert_no_react_test_imports "$target_dir" "demo_vite_react"
 
 VITE_DIR="$vite_dir" TARGET_DIR="$target_dir" CARGO_MIRES="$cargo_mires" MIRES_ROOT="$root" \
 	node --input-type=module <<'EOF'
@@ -242,7 +264,11 @@ next_dir="$tmp/demo-next"
 "$cargo_mires" new "$next_dir" --template nextjs --mires-path "$root"
 cp "$root/Cargo.lock" "$next_dir/Cargo.lock"
 "${cargo_host[@]}" test --manifest-path "$next_dir/Cargo.toml" --target-dir "$target_dir"
+# Verify pure-Rust tests run via `cargo mires test` with zero `node_modules/react`
+# (uncalled `#[component(export)]` `CounterPanel` must not pull `"react"` into the test binary).
+test ! -e "$next_dir/node_modules"
 "$cargo_mires" test --manifest-path "$next_dir/Cargo.toml" --target-dir "$target_dir" --mires-root "$root"
+assert_no_react_test_imports "$target_dir" "demo_next"
 
 NEXT_DIR="$next_dir" TARGET_DIR="$target_dir" CARGO_MIRES="$cargo_mires" MIRES_ROOT="$root" \
 	node --input-type=module <<'EOF'

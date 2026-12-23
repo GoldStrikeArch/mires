@@ -41,6 +41,9 @@ use super::common::{
     is_host_handle_like, is_jsx_element_creation_call, single_non_zst_field, DefsAndUses,
     SmallFieldPath,
 };
+use super::mutable_box::{
+    analyze_mutable_boxes_program, BoxReadCheckCtx, MutableBoxAnalysis, MutableBoxProgramFacts,
+};
 use super::purity::{
     check_local_host_args_readonly, check_local_render_pure_with_host,
     check_returns_fresh_host_obj, HostPurityFacts, LocalPurityInfo, ParamHostMask,
@@ -142,6 +145,7 @@ pub(super) struct ProgramReactFacts {
     pub(super) produces_jsx: BTreeSet<JsName>,
     pub(super) reads_capacity: BTreeSet<JsName>,
     pub(super) boxref_field_reads: BTreeMap<JsName, BoxRefReadSummary>,
+    pub(super) mutable_box: MutableBoxProgramFacts,
 }
 
 /// Intra-function reactivity and structural metadata for a component or custom hook.
@@ -150,6 +154,7 @@ pub(super) struct FunctionReactAnalysis {
     pub(super) doms: Dominators,
     pub(super) in_loop: Vec<bool>,
     pub(super) stable_values: IndexVec<ValueId, bool>,
+    pub(super) mutable_box: MutableBoxAnalysis,
     pub(super) raw_prop_reads: BTreeMap<ValueId, (ValueId, StrId)>,
     pub(super) jsx_ops: BTreeSet<(RBlockId, usize)>,
 }
@@ -1034,6 +1039,11 @@ pub(super) fn analyze_program(
         }
     }
 
+    // 3c. Compute whole-program mutable-`HostBox` / `react::useRef` summaries bottom-up on SCCs
+    //     so hook-return stability, component scope planning, custom-hook memoization, and keyed
+    //     list caching never key mutable box/ref reads on unchanged JS object identity.
+    let mutable_box = analyze_mutable_boxes_program(&graph, funcs, &interns_map, live, items);
+
     // 4. Compute bottom-up `HookReturnSummary` for all non-recursive hook-calling wrappers.
     let mut hook_returns: BTreeMap<JsName, HookReturnSummary> = BTreeMap::new();
     for scc in &graph.sccs {
@@ -1051,10 +1061,13 @@ pub(super) fn analyze_program(
             func,
             interns,
             items,
-            &hook_returns,
-            &render_pure,
-            &host_args_readonly,
-            &produces_jsx,
+            &HookReturnSummaryEnv {
+                callee_returns: &hook_returns,
+                render_pure: &render_pure,
+                host_args_readonly: &host_args_readonly,
+                produces_jsx: &produces_jsx,
+                mutable_box: &mutable_box,
+            },
         );
         if summary != HookReturnSummary::Reactive {
             hook_returns.insert(name.clone(), summary);
@@ -1099,6 +1112,7 @@ pub(super) fn analyze_program(
         produces_jsx,
         reads_capacity,
         boxref_field_reads,
+        mutable_box,
     }
 }
 
@@ -1249,18 +1263,28 @@ fn collect_stability_inputs(
 struct StabilityState<'a> {
     func: &'a Func,
     interns: &'a Interns,
+    items: &'a ItemIndex,
     du: &'a DefsAndUses,
+    mutable_box: &'a MutableBoxAnalysis,
     stable: IndexVec<ValueId, bool>,
     stable_fields_of: BTreeMap<ValueId, BTreeSet<u32>>,
     cell_stable: IndexVec<CellId, bool>,
 }
 
 impl<'a> StabilityState<'a> {
-    fn new(func: &'a Func, interns: &'a Interns, du: &'a DefsAndUses) -> Self {
+    fn new(
+        func: &'a Func,
+        interns: &'a Interns,
+        items: &'a ItemIndex,
+        du: &'a DefsAndUses,
+        mutable_box: &'a MutableBoxAnalysis,
+    ) -> Self {
         Self {
             func,
             interns,
+            items,
             du,
+            mutable_box,
             stable: IndexVec::from_elem(false, func.values.len()),
             stable_fields_of: BTreeMap::new(),
             cell_stable: IndexVec::from_elem(false, func.cells.len()),
@@ -1313,6 +1337,9 @@ impl<'a> StabilityState<'a> {
 
     fn eval_slot_get_stability(&self, args: &[ValueId]) -> bool {
         let base = args[0];
+        if self.mutable_box.vals[base] {
+            return false;
+        }
         if self.stable[base] {
             return true;
         }
@@ -1361,8 +1388,7 @@ impl<'a> StabilityState<'a> {
         &mut self,
         op: &Op,
         res: ValueId,
-        callee_returns: &BTreeMap<JsName, HookReturnSummary>,
-        render_pure: &BTreeSet<JsName>,
+        env: &HookReturnSummaryEnv<'_>,
         mut_fields: Option<&BTreeSet<u32>>,
         changed: &mut bool,
     ) -> bool {
@@ -1401,11 +1427,20 @@ impl<'a> StabilityState<'a> {
                 return false;
             };
             let jn = JsName::new(cname.to_owned());
-            if let Some(summary) = callee_returns.get(&jn) {
+            if let Some(summary) = env.callee_returns.get(&jn) {
                 self.apply_hook_return_summary(res, summary, mut_fields, changed)
             } else {
+                let check_ctx = BoxReadCheckCtx {
+                    func: self.func,
+                    interns: self.interns,
+                    items: self.items,
+                    mb_facts: env.mutable_box,
+                    du: self.du,
+                    stable_values: Some(&self.stable),
+                };
                 matches!(semantic, CallSemantic::Ordinary)
-                    && render_pure.contains(&jn)
+                    && env.render_pure.contains(&jn)
+                    && !self.mutable_box.op_reads_mutable_host_box(op, &check_ctx)
                     && args.iter().all(|&a| self.stable[a])
             }
         } else {
@@ -1441,7 +1476,9 @@ impl<'a> StabilityState<'a> {
                 HostIntrinsic::ArrLit => {
                     self.eval_elements_stability(res, args, mut_fields, changed)
                 }
-                HostIntrinsic::BoxNew if args.len() == 1 => self.stable[args[0]],
+                HostIntrinsic::BoxNew if args.len() == 1 => {
+                    !self.mutable_box.vals[res] && self.stable[args[0]]
+                }
                 HostIntrinsic::Erase
                 | HostIntrinsic::Read
                 | HostIntrinsic::RawToJs
@@ -1476,8 +1513,17 @@ impl<'a> StabilityState<'a> {
             if let Some(summary) = facts.hook_returns.get(&jn) {
                 self.apply_hook_return_summary(res, summary, mut_fields, changed)
             } else {
+                let check_ctx = BoxReadCheckCtx {
+                    func: self.func,
+                    interns: self.interns,
+                    items: self.items,
+                    mb_facts: &facts.mutable_box,
+                    du: self.du,
+                    stable_values: Some(&self.stable),
+                };
                 matches!(semantic, CallSemantic::Ordinary)
                     && facts.render_pure.contains(&jn)
+                    && !self.mutable_box.op_reads_mutable_host_box(op, &check_ctx)
                     && args.iter().all(|&a| self.stable[a])
             }
         } else {
@@ -1486,21 +1532,33 @@ impl<'a> StabilityState<'a> {
     }
 }
 
+struct HookReturnSummaryEnv<'a> {
+    callee_returns: &'a BTreeMap<JsName, HookReturnSummary>,
+    render_pure: &'a BTreeSet<JsName>,
+    host_args_readonly: &'a BTreeSet<JsName>,
+    produces_jsx: &'a BTreeSet<JsName>,
+    mutable_box: &'a MutableBoxProgramFacts,
+}
+
 /// Computes `HookReturnSummary` for a hook-calling wrapper function by tracking render-invariant
 /// SSA values forward across blocks, cells, and field projections.
 fn compute_hook_return_summary(
     func: &Func,
     interns: &Interns,
     items: &ItemIndex,
-    callee_returns: &BTreeMap<JsName, HookReturnSummary>,
-    render_pure: &BTreeSet<JsName>,
-    host_args_readonly: &BTreeSet<JsName>,
-    produces_jsx: &BTreeSet<JsName>,
+    env: &HookReturnSummaryEnv<'_>,
 ) -> HookReturnSummary {
     let du = build_defs_and_uses(func);
     let types = &interns.types;
-    let inputs = collect_stability_inputs(func, interns, items, host_args_readonly, produces_jsx);
-    let mut state = StabilityState::new(func, interns, &du);
+    let inputs = collect_stability_inputs(
+        func,
+        interns,
+        items,
+        env.host_args_readonly,
+        env.produces_jsx,
+    );
+    let mutable_box = MutableBoxAnalysis::compute(func, interns, items, env.mutable_box, true);
+    let mut state = StabilityState::new(func, interns, items, &du, &mutable_box);
 
     for _ in 0..8 {
         let mut changed = false;
@@ -1560,14 +1618,9 @@ fn compute_hook_return_summary(
                                 .get(base)
                                 .is_some_and(|sf| sf.contains(field))
                     }
-                    OpKind::Call { .. } => state.eval_hook_return_call(
-                        op,
-                        res,
-                        callee_returns,
-                        render_pure,
-                        mut_fields,
-                        &mut changed,
-                    ),
+                    OpKind::Call { .. } => {
+                        state.eval_hook_return_call(op, res, env, mut_fields, &mut changed)
+                    }
                     _ => false,
                 };
                 if next_stable && mut_fields.is_none() {
@@ -2228,7 +2281,9 @@ impl FunctionReactAnalysis {
             &facts.host_args_readonly,
             &facts.produces_jsx,
         );
-        let mut state = StabilityState::new(func, interns, &du);
+        let mutable_box =
+            MutableBoxAnalysis::compute(func, interns, items, &facts.mutable_box, true);
+        let mut state = StabilityState::new(func, interns, items, &du, &mutable_box);
 
         for _ in 0..8 {
             let mut changed = false;
@@ -2328,6 +2383,7 @@ impl FunctionReactAnalysis {
             doms,
             in_loop,
             stable_values,
+            mutable_box,
             raw_prop_reads,
             jsx_ops,
         }

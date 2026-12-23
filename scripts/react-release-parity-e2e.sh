@@ -8,12 +8,16 @@
 #   4. Opt-in `RestProps` (`#[props(html = "button")]` and `#[prop(rest)]`) forwarding Radix `asChild`-style
 #      props (`aria-*`, `data-*`, `disabled`, `onPointerEnter`, `ref`) without leaking declared props,
 #      plus internal Rust RSX callers using mixed-in HTML setters
-#   5. Comprehensive `react_memo` mutation/freeze parity suite (49 components comparing `dev` vs
+#   5. Comprehensive `react_memo` mutation/freeze parity suite (95 components comparing `dev` vs
 #      `release-speed` and `release-size` step-by-step): `Style::new().set(...)` without spread,
 #      conditional/nested/loop spreads, builder chains, mutated `JsObject`/`JsArray` locals,
 #      stale event handler closures, >16 children, host-mutated / identity-stable hook objects
-#      (`useForm`/`useVirt`/`useStore`/`useSyncExternalStore`), `use_reducer`, `use_effect`, `Rc<RefCell>`
-#   6. Strict `tsc --noEmit --strict --exactOptionalPropertyTypes` on generated `.d.mts` (including
+#      (`useForm`/`useVirt`/`useStore`/`useSyncExternalStore`/`TanTable*`/`TanVirt*`/`MobView`/`Valtio`/`RhfErrors`),
+#      `use_reducer`, `use_effect`, `use_ref` (`PrevHookWith`, `RenderCount`, typed ref handlers),
+#      and `Rc`/`Arc`/interior-mutability (`RcMakeMutState`, `RcRefMakeMut`, `RcRefGetMut`, `RcPtrEq`,
+#      `ArcAtomic`, `ArcMutex`, `RcUnsized`, etc.)
+#   6. `HostBox<Rc/Arc>` semantic + cross-profile parity suite (`rcbox_*` 7 exported functions)
+#   7. Strict `tsc --noEmit --strict --exactOptionalPropertyTypes` on generated `.d.mts` (including
 #      `ActionButtonProps` carrying forwarded button attributes)
 
 set -euo pipefail
@@ -63,7 +67,7 @@ EOF
 cp "$root/Cargo.lock" "$crate_dir/Cargo.lock"
 
 cat >"$crate_dir/host.mjs" <<'EOF'
-import { useState, useRef, useSyncExternalStore } from "react";
+import { useState, useRef, useEffect, useSyncExternalStore } from "react";
 
 export function mutate(o, n) {
   o["data-n"] = n;
@@ -102,9 +106,19 @@ export function useForm(opts) {
       watch(k) {
         return values[k];
       },
-      setValue(k, v) {
+      setValue(k, v, setOpts) {
         values[k] = v;
-        formState.isDirty = true;
+        if (setOpts?.shouldDirty !== false) {
+          formState.isDirty = true;
+        }
+        if (setOpts?.shouldValidate) {
+          const rule = rules[k];
+          if (rule?.required && !values[k]) {
+            formState.errors[k] = { message: rule.required };
+          } else {
+            delete formState.errors[k];
+          }
+        }
         notify();
       },
       register(k, rule) {
@@ -168,13 +182,189 @@ export const useTick = () =>
     },
     () => N
   );
+
+// Zero-network @tanstack/react-table-shaped hook: returns a referentially stable table instance
+// whose internal sorting/filter state mutates in place across renders.
+const TABLE_DATA = [
+  { n: "b", a: 2 },
+  { n: "a", a: 3 },
+  { n: "c", a: 1 },
+];
+const TABLE_COLUMNS = [{ accessorKey: "n" }, { accessorKey: "a" }];
+export const topts = () => ({ data: TABLE_DATA, columns: TABLE_COLUMNS });
+
+export function useReactTable(opts) {
+  const [, rerender] = useState(0);
+  const ref = useRef(null);
+  if (ref.current === null) {
+    const state = { sorting: [], columnFilters: [] };
+    const notify = () => rerender((x) => x + 1);
+    ref.current = {
+      options: opts,
+      getState() {
+        return state;
+      },
+      getColumn(id) {
+        return {
+          id,
+          toggleSorting() {
+            const cur = state.sorting.find((s) => s.id === id);
+            if (!cur) {
+              state.sorting = [{ id, desc: false }];
+            } else if (!cur.desc) {
+              state.sorting = [{ id, desc: true }];
+            } else {
+              state.sorting = [];
+            }
+            notify();
+          },
+          setFilterValue(val) {
+            state.columnFilters = state.columnFilters.filter((f) => f.id !== id);
+            if (val !== undefined && val !== null && val !== "") {
+              state.columnFilters.push({ id, value: val });
+            }
+            notify();
+          },
+        };
+      },
+      getRowModel() {
+        let rows = this.options.data.slice();
+        for (const f of state.columnFilters) {
+          const needle = String(f.value).toLowerCase();
+          rows = rows.filter((row) => String(row[f.id] ?? "").toLowerCase().includes(needle));
+        }
+        if (state.sorting.length > 0) {
+          const { id, desc } = state.sorting[0];
+          rows.sort((lhs, rhs) => {
+            const a = lhs[id];
+            const b = rhs[id];
+            const cmp = a < b ? -1 : a > b ? 1 : 0;
+            return desc ? -cmp : cmp;
+          });
+        }
+        return { rows: rows.map((original, i) => ({ id: String(i), original })) };
+      },
+    };
+  }
+  ref.current.options = opts;
+  return ref.current;
+}
+
+// Zero-network @tanstack/react-virtual-shaped hook: referentially stable virtualizer whose
+// options and scroll offset mutate in place and notify subscribers on scroll.
+const scrollTops = new Map();
+const scrollListeners = new Map();
+
+export function vopts(n, id) {
+  return { count: n, id, estimateSize: () => 10, viewportHeight: 50 };
+}
+
+export function scroll(id) {
+  scrollTops.set(id, (scrollTops.get(id) ?? 0) + 60);
+  const listeners = scrollListeners.get(id);
+  if (listeners) {
+    for (const notify of listeners) notify();
+  }
+}
+
+export function useVirtualizer(opts) {
+  const [, rerender] = useState(0);
+  const ref = useRef(null);
+  if (ref.current === null) {
+    ref.current = {
+      options: opts,
+      getTotalSize() {
+        return this.options.count * this.options.estimateSize();
+      },
+      getVirtualItems() {
+        const scrollTop = scrollTops.get(this.options.id) ?? 0;
+        const size = this.options.estimateSize();
+        const height = this.options.viewportHeight;
+        const start = Math.max(0, Math.floor(scrollTop / size));
+        const end = Math.min(this.options.count, Math.ceil((scrollTop + height) / size));
+        const items = [];
+        for (let index = start; index < end; index += 1) {
+          items.push({ index });
+        }
+        return items;
+      },
+    };
+  }
+  ref.current.options = opts;
+  useEffect(() => {
+    const id = opts.id;
+    let set = scrollListeners.get(id);
+    if (!set) {
+      set = new Set();
+      scrollListeners.set(id, set);
+    }
+    const notify = () => rerender((x) => x + 1);
+    set.add(notify);
+    return () => {
+      set.delete(notify);
+      if (set.size === 0) {
+        scrollListeners.delete(id);
+        scrollTops.delete(id);
+      }
+    };
+  }, [opts.id]);
+  return ref.current;
+}
+
+// Zero-network MobX-shaped observable singleton keeping one identity across mutations.
+const mobListeners = new Set();
+let mobVer = 0;
+export const mob = {
+  c: 0,
+  list: ["x"],
+  inc() {
+    this.c += 1;
+    this.list.push("y" + this.c);
+    mobVer += 1;
+    mobListeners.forEach((l) => l());
+  },
+};
+export const getMob = () => mob;
+export const __subscribeMob = (l) => {
+  mobListeners.add(l);
+  return () => mobListeners.delete(l);
+};
+export const __mobVersion = () => mobVer;
+
+// Zero-network Valtio-shaped proxy + useSnapshot external store.
+const V = { c: 0, o: { t: "a" } };
+const vListeners = new Set();
+let vSnap = { c: V.c, o: { t: V.o.t } };
+export function useV() {
+  return useSyncExternalStore(
+    (l) => {
+      vListeners.add(l);
+      return () => vListeners.delete(l);
+    },
+    () => vSnap
+  );
+}
+export function incV() {
+  V.c += 1;
+  V.o.t += "b";
+  vSnap = { c: V.c, o: { t: V.o.t } };
+  vListeners.forEach((l) => l());
+}
 EOF
 
 cat >"$crate_dir/src/lib.rs" <<'EOF'
 #![forbid(unsafe_code)]
 #![allow(non_snake_case)]
 
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, HashMap},
+    rc::Rc,
+    sync::{
+        atomic::{AtomicI32, Ordering},
+        Arc, Mutex,
+    },
+};
 
 use mires::prelude::*;
 use mires_react::prelude::*;
@@ -197,6 +387,14 @@ js_bindings! {
     #[js(module = "./host.mjs", call = "ext")] fn ext() -> i32;
     #[js(module = "./host.mjs", call = "bump")] fn bump();
     #[js(module = "./host.mjs", call = "useTick")] fn use_tick() -> i32;
+    #[js(module = "./host.mjs", call = "useReactTable")] fn use_react_table(o: JsValue) -> JsValue;
+    #[js(module = "./host.mjs", call = "topts")] fn topts() -> JsValue;
+    #[js(module = "./host.mjs", call = "useVirtualizer")] fn use_virtualizer(o: JsValue) -> JsValue;
+    #[js(module = "./host.mjs", call = "vopts")] fn vopts(n: i32, id: &str) -> JsValue;
+    #[js(module = "./host.mjs", call = "scroll")] fn scroll(id: &str);
+    #[js(module = "./host.mjs", call = "getMob")] fn get_mob() -> JsValue;
+    #[js(module = "./host.mjs", call = "useV")] fn use_v() -> JsValue;
+    #[js(module = "./host.mjs", call = "incV")] fn inc_v();
 }
 
 /// Repro for release-build `{...spread}` freeze: `obj0()` + `Object.assign` + reactive children.
@@ -456,6 +654,185 @@ pub fn NoMemo() -> Element {
         </section>
     }
 }
+
+// --- `refs` parity suite (18 components): use_ref reads/writes across renders, custom hooks, and effects.
+fn use_previous(v: i32) -> i32 {
+    let r = use_ref(|| -1);
+    let p = r.get();
+    use_effect(move || r.set(v), v);
+    p
+}
+fn use_previous_ref(v: i32) -> i32 {
+    let r = use_ref(|| -1);
+    let p = r.with_ref(|x| *x);
+    use_effect(move || r.set(v), v);
+    p
+}
+#[derive(Clone, Copy)]
+pub struct RefPair {
+    a: i32,
+    b: f64,
+}
+parity_case!(PrevHookGet, |n| { let p = use_previous(n); rsx! { <p>{n}" was "{p}</p> } });
+parity_case!(PrevHookWith, |n| { let p = use_previous_ref(n); rsx! { <p>{n}" was "{p}</p> } });
+parity_case!(PrevInlineGet, |n| { let r = use_ref(|| -1); let p = r.get(); use_effect(move || r.set(n), n); rsx! { <p>{n}" was "{p}</p> } });
+parity_case!(PrevInlineJsx, |n| { let r = use_ref(|| -1); use_effect(move || r.set(n), n); rsx! { <p>{n}" was "{r.get()}</p> } });
+parity_case!(RenderCount, |n| { let r = use_ref(|| 0); r.with_mut(|x| *x += 1); rsx! { <p>{n}" renders "{r.get()}</p> } });
+parity_case!(HI32, |n| { let r = use_ref(|| 0); rsx! { <div><button type="button" class="inner" on_click={move |_| r.set(n)}>"h"</button><p>{n}"/"{r.get()}</p></div> } });
+parity_case!(HF64, |n| { let r = use_ref(|| 0.5_f64); rsx! { <div><button type="button" class="inner" on_click={move |_| r.set(n as f64 + 0.25)}>"h"</button><p>{n}"/"{r.get()}</p></div> } });
+parity_case!(HString, |n| { let r = use_ref(|| String::from("s")); rsx! { <div><button type="button" class="inner" on_click={move |_| r.set(format!("s{n}"))}>"h"</button><p>{n}"/"{r.get()}</p></div> } });
+parity_case!(HStringMut, |n| { let r = use_ref(String::new); rsx! { <div><button type="button" class="inner" on_click={move |_| r.with_mut(|s| s.push('x'))}>"h"</button><p>{n}"/"{r.with_ref(|s| s.clone())}</p></div> } });
+parity_case!(HVecLen, |n| { let r = use_ref(Vec::<i32>::new); rsx! { <div><button type="button" class="inner" on_click={move |_| r.with_mut(|v| v.push(n))}>"h"</button><p>{n}"/"{r.with_ref(|v| v.len() as i32)}</p></div> } });
+parity_case!(HStruct, |n| { let r = use_ref(|| RefPair { a: 0, b: 0.0 }); rsx! { <div><button type="button" class="inner" on_click={move |_| r.set(RefPair { a: n, b: 1.5 })}>"h"</button><p>{n}"/"{r.with_ref(|p| p.a)}{r.get().b}</p></div> } });
+parity_case!(HOpt, |n| { let r = use_ref(|| None::<i32>); rsx! { <div><button type="button" class="inner" on_click={move |_| r.set(Some(n))}>"h"</button><p>{n}"/"{r.get().unwrap_or(-1)}</p></div> } });
+parity_case!(HBool, |n| { let r = use_ref(|| false); rsx! { <div><button type="button" class="inner" on_click={move |_| r.set(true)}>"h"</button><p>{n}"/"{if r.get() { "yes" } else { "no" }}</p></div> } });
+parity_case!(HRc, |n| { let r = use_ref(|| Rc::new(0)); rsx! { <div><button type="button" class="inner" on_click={move |_| r.set(Rc::new(n))}>"h"</button><p>{n}"/"{r.with_ref(|v| **v)}</p></div> } });
+parity_case!(HandlerRead, |n| { let r = use_ref(|| 0); let (o, set_o) = use_state(|| -1); rsx! { <div><button type="button" class="inner" on_click={move |_| { r.set(r.get() + n); set_o.set(r.get()); }}>"h"</button><p>{n}"/"{o.get()}</p></div> } });
+parity_case!(RcFull, |n| { let (r, set_r) = use_state(|| Rc::new(1)); let old = use_ref(|| Rc::new(1)); let same = old.with_ref(|o| Rc::ptr_eq(o, &r.get())); let (o2, cur) = (old.clone(), r.get()); use_effect(move || o2.set(cur.clone()), n); rsx! { <div><button type="button" class="inner" on_click={move |_| set_r.update(|x| Rc::new(**x))}>"r"</button><output>{n}{format!("{same}")}</output></div> } });
+parity_case!(RcNoPtrEq, |n| { let (r, set_r) = use_state(|| Rc::new(1)); let old = use_ref(|| Rc::new(1)); let (o2, cur) = (old.clone(), r.get()); use_effect(move || o2.set(cur.clone()), n); rsx! { <div><button type="button" class="inner" on_click={move |_| set_r.update(|x| Rc::new(**x))}>"r"</button><output>{n}</output></div> } });
+parity_case!(RcUpdateOnly, |n| { let (r, set_r) = use_state(|| Rc::new(1)); let v = r.get(); rsx! { <div><button type="button" class="inner" on_click={move |_| set_r.update(|x| Rc::new(**x + 1))}>"r"</button><output>{n}{*v}</output></div> } });
+
+// --- `rcbox` parity suite (7 exported functions): HostBox<Rc/Arc> strong_count, CoW, and Drop semantics.
+thread_local! {
+    static RCBOX_DROP_LOG: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+#[derive(Clone)]
+struct RcBoxDoc {
+    items: Rc<Vec<i32>>,
+    name: String,
+}
+struct RcBoxDrop(i32);
+impl Drop for RcBoxDrop {
+    fn drop(&mut self) {
+        RCBOX_DROP_LOG.with(|l| l.borrow_mut().push(format!("drop{}", self.0)));
+    }
+}
+#[js_export(name = "rcbox_count")]
+pub fn rcbox_count() -> String {
+    let a = HostBox::new(Rc::new(1));
+    let x = a.get_cloned();
+    let c = Rc::strong_count(&x);
+    drop(x);
+    format!("{c} then {}", a.with_ref(|r| Rc::strong_count(r)))
+}
+#[js_export(name = "rcbox_draft")]
+pub fn rcbox_draft() -> String {
+    let saved = HostBox::new(Rc::new(vec![1, 2]));
+    let mut draft = saved.get_cloned();
+    Rc::make_mut(&mut draft).push(99);
+    format!("draft {:?}, saved {:?}", draft, saved.get_cloned())
+}
+#[js_export(name = "rcbox_draft_struct")]
+pub fn rcbox_draft_struct() -> String {
+    let saved = HostBox::new(RcBoxDoc {
+        items: Rc::new(vec![1, 2]),
+        name: "a".into(),
+    });
+    let mut d = saved.get_cloned();
+    Rc::make_mut(&mut d.items).push(99);
+    d.name.push('!');
+    format!(
+        "draft {:?} {}, saved {}",
+        d.items,
+        d.name,
+        saved.with_ref(|s| format!("{:?} {}", s.items, s.name))
+    )
+}
+#[js_export(name = "rcbox_get_mut_shared")]
+pub fn rcbox_get_mut_shared() -> String {
+    let saved = HostBox::new(Rc::new(5));
+    let mut d = saved.get_cloned();
+    let got = Rc::get_mut(&mut d).is_some();
+    format!("get_mut on a shared Rc returned Some: {got}")
+}
+#[js_export(name = "rcbox_early_drop")]
+pub fn rcbox_early_drop() -> String {
+    RCBOX_DROP_LOG.with(|l| l.borrow_mut().clear());
+    let a = HostBox::new(Rc::new(RcBoxDrop(7)));
+    let v = a.get_cloned().0;
+    let r = format!(
+        "value {v}, dropped while still stored: {:?}",
+        RCBOX_DROP_LOG.with(|l| l.borrow().clone())
+    );
+    let _ = a.with_ref(|x| x.0);
+    r
+}
+#[js_export(name = "rcbox_arc")]
+pub fn rcbox_arc() -> String {
+    let saved = HostBox::new(Arc::new(vec![1]));
+    let mut d = saved.get_cloned();
+    Arc::make_mut(&mut d).push(9);
+    format!("draft {:?}, saved {:?}", d, saved.get_cloned())
+}
+#[js_export(name = "rcbox_unwrap_shared")]
+pub fn rcbox_unwrap_shared() -> String {
+    let saved = HostBox::new(Rc::new(5));
+    format!(
+        "try_unwrap on a shared Rc is_ok: {}",
+        Rc::try_unwrap(saved.get_cloned()).is_ok()
+    )
+}
+
+// --- `memo3` parity suite (28 components): mutable-identity library patterns + Rc/Arc interior mutability.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Item {
+    id: i32,
+    name: Rc<str>,
+    tags: Rc<Vec<String>>,
+}
+#[derive(Clone)]
+pub struct Shared {
+    v: Rc<Vec<i32>>,
+    hits: Rc<Cell<i32>>,
+}
+parity_case!(TanTable, |n| { let t = use_react_table(topts()); let _ = n; rsx! { <div><button type="button" class="inner" on_click={move |_| { js!(#{t}.getColumn("a").toggleSorting()); }}>"sort"</button><output>{js!(#{t}.getRowModel().rows.map((r) => r.original.n).join(","))}</output></div> } });
+parity_case!(TanTableFilter, |n| { let t = use_react_table(topts()); let _ = n; rsx! { <div><button type="button" class="inner" on_click={move |_| { js!(#{t}.getColumn("n").setFilterValue("a")); }}>"f"</button><output {...js!({ lang: "en" })}>{js!(#{t}.getRowModel().rows.length)}{js!(#{t}.getState().columnFilters.length)}</output></div> } });
+parity_case!(TanTableProp, |n| { let t = use_react_table(topts()); let _ = n; rsx! { <div><button type="button" class="inner" on_click={move |_| { js!(#{t}.getColumn("a").toggleSorting()); }}>"sort"</button><TBody table={t} /></div> } });
+parity_case!(TanVirtCount, |n| { let v = use_virtualizer(vopts(n + 5, "vc")); rsx! { <div id="vc" style={Style::new().set("height", "50px").set("overflow", "auto")}><p>{js!(#{v}.getTotalSize())}</p></div> } });
+parity_case!(TanVirtScroll, |n| { let v = use_virtualizer(vopts(100, "vs")); let _ = n; rsx! { <div><button type="button" class="inner" on_click={|_| scroll("vs")}>"s"</button><div id="vs" style={Style::new().set("height", "50px").set("overflow", "auto")}><div style={Style::new().set("height", "1000px")}>{js!(#{v}.getVirtualItems().map((i) => i.index).join(","))}</div></div></div> } });
+parity_case!(MobView, |n| { let m = get_mob(); let _ = n; rsx! { <div><button type="button" class="inner" on_click={move |_| { js!(#{m}.inc()); }}>"m"</button><output>{js!(#{m}.c)}":"{js!(#{m}.list.join(","))}</output></div> } });
+parity_case!(Valtio, |n| { let v = use_v(); let _ = n; rsx! { <div><button type="button" class="inner" on_click={|_| inc_v()}>"v"</button><output>{js!(#{v}.c)}{js!(#{v}.o.t)}</output></div> } });
+parity_case!(RhfErrors, |n| { let f = use_form(js!({ defaultValues: { q: "" }, mode: "onChange" })); let _ = n; rsx! { <form><input {...js!(#{f}.register("q", { required: "need" }))} /><button type="button" class="inner" on_click={move |_| { js!(#{f}.setValue("q", #{f}.getValues("q") ? "" : "x", { shouldValidate: true, shouldDirty: true })); }}>"v"</button><output>{js!(#{f}.formState.isDirty ? "dirty" : "clean")}"|"{js!((#{f}.formState.errors.q || {}).message || "none")}</output></form> } });
+parity_case!(RcMakeMutState, |n| { let (r, set_r) = use_state(|| Rc::new(vec![0])); let _ = n; rsx! { <div><button type="button" class="inner" on_click={move |_| set_r.update(|r| { let mut r = r.clone(); Rc::make_mut(&mut r).push(1); r })}>"r"</button><output>{format!("{:?}", r.get())}</output></div> } });
+parity_case!(RcRefMakeMut, |n| { let r = use_ref(|| Rc::new(vec![0])); let r2 = r.clone(); let cur = r.get(); rsx! { <div><button type="button" class="inner" on_click={move |_| r2.with_mut(|v| Rc::make_mut(v).push(7))}>"r"</button><output>{n}{format!("{cur:?}")}</output></div> } });
+parity_case!(RcRefGetMut, |n| { let r = use_ref(|| Rc::new(vec![0])); let r2 = r.clone(); rsx! { <div><button type="button" class="inner" on_click={move |_| r2.with_mut(|v| { if let Some(v) = Rc::get_mut(v) { v.push(9); } })}>"r"</button><output>{n}{r.with_ref(|v| format!("{v:?}"))}</output></div> } });
+parity_case!(RcRenderMut, |n| { let mut rc = Rc::new(Vec::new()); for i in 0..=n { Rc::make_mut(&mut rc).push(i); } let keep = rc.clone(); rsx! { <RcList v={keep} /> } });
+parity_case!(RcPropFresh, |n| { let rc = Rc::new(vec![n, n / 2]); rsx! { <RcList v={rc} /> } });
+parity_case!(RcPropStable, |n| { let (r, _) = use_state(|| Rc::new(vec![1, 2])); rsx! { <div><RcList v={r.get()} /><i>{n}</i></div> } });
+parity_case!(RcCellState, |n| { let (r, _) = use_state(|| Rc::new(Cell::new(0))); let c = r.get(); c.set(c.get() + n); rsx! { <p {...js!({ lang: "en" })}>{c.get()}</p> } });
+parity_case!(RcRefCellVec, |n| { let (r, _) = use_state(|| Rc::new(RefCell::new(vec![0]))); let c = r.get(); if n > 0 { c.borrow_mut().push(n); } let s = format!("{:?}", c.borrow()); rsx! { <p>{s}</p> } });
+parity_case!(RcStr, |n| { let (r, set_r) = use_state(|| Rc::<str>::from("a")); let _ = n; rsx! { <div><button type="button" class="inner" on_click={move |_| set_r.update(|s| Rc::from(format!("{s}b")))}>"r"</button><output>{r.get().to_string()}</output></div> } });
+parity_case!(RcF64, |n| { let x: Rc<f64> = Rc::new(if n % 2 == 0 { 0.0 } else { -0.0 }); let y = Rc::new(if n > 1 { f64::NAN } else { 1.5 }); rsx! { <p>{format!("{:?} {:?}", x, y)}</p> } });
+parity_case!(RcItem, |n| { let it = Item { id: n / 2, name: Rc::from(format!("n{}", n / 2)), tags: Rc::new(vec![format!("t{n}")]) }; rsx! { <ItemView item={it.clone()} opt={if n > 1 { Some(it.tags.clone()) } else { None }} /> } });
+parity_case!(RcShared, |n| { let (sh, _) = use_state(|| Shared { v: Rc::new(vec![1]), hits: Rc::new(Cell::new(0)) }); let sh = sh.get(); sh.hits.set(sh.hits.get() + 1); let s2 = Shared { v: Rc::new(vec![n]), hits: sh.hits.clone() }; rsx! { <p>{format!("{:?} {:?} {}", sh.v, s2.v, s2.hits.get() > 0)}</p> } });
+parity_case!(RcTryUnwrap, |n| { let rc = Rc::new(vec![n]); let v = Rc::try_unwrap(rc).unwrap_or_default(); rsx! { <p>{v[0]}</p> } });
+parity_case!(RcPtrEq, |n| { let (r, set_r) = use_state(|| Rc::new(1)); let old = use_ref(|| Rc::new(1)); let same = old.with_ref(|o| Rc::ptr_eq(o, &r.get())); let (o2, cur) = (old.clone(), r.get()); let _ = n; use_effect(move || o2.set(cur.clone()), n); rsx! { <div><button type="button" class="inner" on_click={move |_| set_r.update(|x| Rc::new(**x))}>"r"</button><output>{n}{same}</output></div> } });
+parity_case!(ArcAtomic, |n| { let (r, _) = use_state(|| Arc::new(AtomicI32::new(0))); let c = r.get(); if n > 0 { c.fetch_add(n, Ordering::SeqCst); } let v = c.load(Ordering::SeqCst); rsx! { <p {...js!({ lang: "en" })}>{v}</p> } });
+parity_case!(ArcMutex, |n| { let (r, _) = use_state(|| Arc::new(Mutex::new(BTreeMap::new()))); let c = r.get(); c.lock().unwrap().insert(n, n * n); let s = format!("{:?}", c.lock().unwrap()); rsx! { <p>{s}</p> } });
+parity_case!(RcCtx, |n| { let rc = Rc::new(vec![n]); rsx! { <RcList2 v={rc.clone()} n={rc.len() as i32 + n} /> } });
+parity_case!(RcHandler, |n| { let (o, set_o) = use_state(|| -1); let rc = Rc::new(vec![n * 10]); rsx! { <div><button type="button" class="inner" on_click={move |_| set_o.set(rc[0])}>"h"</button><output>{o.get()}</output></div> } });
+parity_case!(RcVecRc, |n| { let (r, set_r) = use_state(|| Rc::new(vec![Rc::<str>::from("a")])); let _ = n; rsx! { <div><button type="button" class="inner" on_click={move |_| set_r.update(|r| { let mut v = (**r).clone(); v.push(Rc::from("z")); Rc::new(v) })}>"r"</button><ul>{r.get().iter().enumerate().map(|(i, s)| rsx! { <li key={i as i32}>{s.to_string()}</li> }).collect::<Vec<_>>()}</ul></div> } });
+parity_case!(RcUnsized, |n| { let d: Rc<dyn Fn(i32) -> i32> = Rc::new(move |x| x + n); let s: Rc<[i32]> = Rc::from(vec![n, 1]); rsx! { <p>{d(1)}{format!("{s:?}")}</p> } });
+
+#[component]
+pub fn RcList(v: Rc<Vec<i32>>) -> Element {
+    rsx! { <ul {...js!({ lang: "en" })}>{v.iter().map(|x| rsx! { <li key={*x}>{*x}</li> }).collect::<Vec<_>>()}</ul> }
+}
+
+#[component]
+pub fn RcList2(v: Rc<Vec<i32>>, n: i32) -> Element {
+    rsx! { <p>{format!("{v:?}")}{n}</p> }
+}
+
+#[component]
+pub fn ItemView(item: Item, #[prop(default)] opt: Option<Rc<Vec<String>>>) -> Element {
+    rsx! { <p title={item.name.to_string()}>{item.id}{item.tags.join(",")}{opt.map(|o| o.len() as i32).unwrap_or(-1)}</p> }
+}
+
+#[component]
+pub fn TBody(table: JsValue) -> Element {
+    rsx! { <output>{js!(#{table}.getRowModel().rows.map((r) => r.original.n).join(","))}</output> }
+}
 EOF
 
 echo "==> Building react_release_parity across dev, release-speed, and release-size"
@@ -687,7 +1064,7 @@ moduleApi.register(pathToFileURL(path.join(harnessDir, "loader.mjs")).href, {
   data: { harnessDir },
 });
 
-const { __withInstance, __flushEffects, Fragment } = await import("react");
+const { __withInstance, __flushEffects, Fragment, useSyncExternalStore } = await import("react");
 
 function cleanupInstance(inst) {
   inst.unmounted = true;
@@ -923,13 +1300,80 @@ const PARITY_MATRIX_COMPONENTS = [
   "Deep",
   "Fragm",
   "StyleCond",
+  // `refs` suite (18 components)
+  "PrevHookGet",
+  "PrevHookWith",
+  "PrevInlineGet",
+  "PrevInlineJsx",
+  "RenderCount",
+  "HI32",
+  "HF64",
+  "HString",
+  "HStringMut",
+  "HVecLen",
+  "HStruct",
+  "HOpt",
+  "HBool",
+  "HRc",
+  "HandlerRead",
+  "RcFull",
+  "RcNoPtrEq",
+  "RcUpdateOnly",
+  // `memo3` suite (28 components)
+  "TanTable",
+  "TanTableFilter",
+  "TanTableProp",
+  "TanVirtCount",
+  "TanVirtScroll",
+  "MobView",
+  "Valtio",
+  "RhfErrors",
+  "RcMakeMutState",
+  "RcRefMakeMut",
+  "RcRefGetMut",
+  "RcRenderMut",
+  "RcPropFresh",
+  "RcPropStable",
+  "RcCellState",
+  "RcRefCellVec",
+  "RcStr",
+  "RcF64",
+  "RcItem",
+  "RcShared",
+  "RcTryUnwrap",
+  "RcPtrEq",
+  "ArcAtomic",
+  "ArcMutex",
+  "RcCtx",
+  "RcHandler",
+  "RcVecRc",
+  "RcUnsized",
+];
+
+const RCBOX_CASES = [
+  ["rcbox_count", "2 then 1"],
+  ["rcbox_draft", "draft [1, 2, 99], saved [1, 2]"],
+  ["rcbox_draft_struct", "draft [1, 2, 99] a!, saved [1, 2] a"],
+  ["rcbox_get_mut_shared", "get_mut on a shared Rc returned Some: false"],
+  ["rcbox_early_drop", "value 7, dropped while still stored: []"],
+  ["rcbox_arc", "draft [1, 9], saved [1]"],
+  ["rcbox_unwrap_shared", "try_unwrap on a shared Rc is_ok: false"],
 ];
 
 const devSnapshots = {};
+const devRcbox = {};
 
 for (const profile of ["dev", "release-speed", "release-size"]) {
   const report = JSON.parse(fs.readFileSync(path.join(tmpDir, `report-${profile}.json`), "utf8"));
   const mod = await import(`${pathToFileURL(report.program).href}?profile=${profile}`);
+  const hostMod = await import(
+    `${pathToFileURL(path.join(path.dirname(report.program), "host.mjs")).href}`
+  );
+  const wrapMobObserver = (Comp) =>
+    function MobObserved(props) {
+      useSyncExternalStore(hostMod.__subscribeMob, hostMod.__mobVersion);
+      return { type: Comp, props };
+    };
 
   // 1. HTML `{...spread}` reactivity (must advance 0 -> 1 -> 2 -> 3 across 3 clicks).
   {
@@ -1064,12 +1508,14 @@ for (const profile of ["dev", "release-speed", "release-size"]) {
     assert.deepEqual(pressed, ["Inner"], `${profile}: Rust internal ActionButton click`);
   }
 
-  // 7. Comprehensive 49-component mutation/freeze parity matrix (step-by-step dev vs optimized).
+  // 7. Comprehensive 95-component mutation/freeze parity matrix (step-by-step dev vs optimized).
   for (const name of PARITY_MATRIX_COMPONENTS) {
-    const Comp = mod[name];
-    assert.equal(typeof Comp, "function", `${profile}: missing exported parity component ${name}`);
+    const rawComp = mod[name];
+    assert.equal(typeof rawComp, "function", `${profile}: missing exported parity component ${name}`);
+    const Comp = name.startsWith("Mob") ? wrapMobObserver(rawComp) : rawComp;
     const r = createTreeRenderer(Comp);
     const steps = [];
+    const contentTexts = [];
     r.render({});
     for (let step = 0; step < 4; step += 1) {
       if (step > 0) {
@@ -1083,8 +1529,22 @@ for (const profile of ["dev", "release-speed", "release-size"]) {
         }
       }
       steps.push(serializeNode(r.tree));
+      contentTexts.push(textOf(r.tree.children.slice(1)));
     }
     r.unmount();
+
+    if (
+      name === "PrevHookGet" ||
+      name === "PrevHookWith" ||
+      name === "PrevInlineGet" ||
+      name === "PrevInlineJsx"
+    ) {
+      assert.deepEqual(
+        contentTexts,
+        ["0 was -1", "1 was 0", "2 was 1", "3 was 2"],
+        `${profile} ${name}: use_previous ref value did not track previous render`
+      );
+    }
 
     if (profile === "dev") {
       assert.ok(
@@ -1101,6 +1561,27 @@ for (const profile of ["dev", "release-speed", "release-size"]) {
           `${profile} ${name} diverged from dev at step ${step}`
         );
       }
+    }
+  }
+
+  // 8. `rcbox` HostBox<Rc/Arc> semantics + cross-profile parity (7 exported functions).
+  for (const [fnName, expected] of RCBOX_CASES) {
+    const fn = mod[fnName];
+    assert.equal(typeof fn, "function", `${profile}: missing exported rcbox function ${fnName}`);
+    const actual = fn();
+    assert.equal(
+      actual,
+      expected,
+      `${profile} ${fnName}: unexpected HostBox<Rc/Arc> semantics`
+    );
+    if (profile === "dev") {
+      devRcbox[fnName] = actual;
+    } else {
+      assert.equal(
+        actual,
+        devRcbox[fnName],
+        `${profile} ${fnName}: diverged from dev`
+      );
     }
   }
 

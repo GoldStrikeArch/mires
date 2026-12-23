@@ -57,6 +57,7 @@ use super::eq_synth::{
     ensure_synth_interns, push_empty_block, BoxRefFieldsDep, CacheSlot, EqPair, EqSynthCtx,
     EqTargets, SynthIds,
 };
+use super::mutable_box::BoxReadCheckCtx;
 use super::read_only::{is_effectively_noop_drop, is_read_only_gc_result, ReadOnlyAuditEnv};
 
 const MAX_SCOPE_DEPS: usize = 24;
@@ -1076,6 +1077,7 @@ impl<'a> ScopePlanner<'a> {
         };
         if !self.cell_facts.val_mut_locs[out_val].is_empty()
             || self.cell_facts.val_mut_fields.contains_key(&out_val)
+            || self.ctx.an.mutable_box.vals[out_val]
         {
             return;
         }
@@ -1179,8 +1181,27 @@ impl<'a> ScopePlanner<'a> {
         }));
     }
 
+    fn box_read_check_ctx(&self) -> BoxReadCheckCtx<'a> {
+        let ctx = &self.ctx;
+        BoxReadCheckCtx {
+            func: ctx.func,
+            interns: ctx.interns,
+            items: ctx.items,
+            mb_facts: &ctx.facts.mutable_box,
+            du: &ctx.an.du,
+            stable_values: Some(&ctx.an.stable_values),
+        }
+    }
+
     fn classify_scope_root(&self, op: &Op, bi: RBlockId, oi: usize) -> Option<ScopeKind> {
         let ctx = &self.ctx;
+        if ctx
+            .an
+            .mutable_box
+            .op_reads_mutable_host_box(op, &self.box_read_check_ctx())
+        {
+            return None;
+        }
         if ctx.an.jsx_ops.contains(&(bi, oi)) {
             return Some(ScopeKind::Jsx);
         }
@@ -1197,7 +1218,7 @@ impl<'a> ScopePlanner<'a> {
             return match intr {
                 HostIntrinsic::BoxNew if args.len() == 1 => {
                     let res = op.result?;
-                    self.is_immutable_box_alloc(res)
+                    (!ctx.an.mutable_box.vals[res] && self.is_immutable_box_alloc(res))
                         .then_some(ScopeKind::BoxAlloc)
                 }
                 HostIntrinsic::BoxRef if args.len() == 2 => {
@@ -2087,14 +2108,15 @@ impl<'a> ScopeSliceBuilder<'a> {
             ctx.heap,
             ctx.facts,
         ) {
-            if self.cell_facts.val_mut_locs[box_handle].is_empty() {
-                if !ctx.an.stable_values[box_handle] {
-                    self.dep_set.insert(ScopeDep::BoxRefFields {
-                        box_handle,
-                        struct_ty,
-                        fields: field_paths,
-                    });
-                }
+            if self.cell_facts.val_mut_locs[box_handle].is_empty()
+                && !ctx.an.mutable_box.vals[box_handle]
+                && !ctx.an.stable_values[box_handle]
+            {
+                self.dep_set.insert(ScopeDep::BoxRefFields {
+                    box_handle,
+                    struct_ty,
+                    fields: field_paths,
+                });
                 if let OpKind::Call { args, .. } = &anchor_op.kind {
                     if let Some(&clos) = args.get(1) {
                         self.worklist.push(clos);
@@ -2346,10 +2368,19 @@ impl<'a> ScopeSliceBuilder<'a> {
                         .is_none()
                 )));
 
-        // Never sink `PropGet`/`SlotGet` across an in-place JS mutation of its base, and never
-        // absorb a reactive property/slot read off a stable handle (such as `useRef().current` or
-        // `HostIntrinsic::Init`), which would collapse a reactive read into 0 dependencies.
-        let unsafe_host_read = matches!(
+        // Never sink `PropGet`/`SlotGet` across an in-place JS mutation of its base, never absorb
+        // a reactive property/slot read off a stable handle (such as `useRef().current` or
+        // `HostIntrinsic::Init`), and never absorb any read of a mutable `HostBox` / `useRef`
+        // handle (direct `BoxRef`/`BoxVal`/`BoxAlive` or a `render_pure` wrapper reading one).
+        let box_read_ctx = BoxReadCheckCtx {
+            func: ctx.func,
+            interns: ctx.interns,
+            items: ctx.items,
+            mb_facts: &ctx.facts.mutable_box,
+            du: &ctx.an.du,
+            stable_values: Some(&ctx.an.stable_values),
+        };
+        let unsafe_host_read = (matches!(
             call_host_intrinsic(def_op, ctx.interns),
             Some(HostIntrinsic::PropGet | HostIntrinsic::SlotGet)
         ) && matches!(
@@ -2358,7 +2389,10 @@ impl<'a> ScopeSliceBuilder<'a> {
                 !self.cell_facts.val_mut_locs[base].is_empty()
                     || (!is_stable && ctx.an.stable_values[base])
             })
-        );
+        )) || ctx
+            .an
+            .mutable_box
+            .op_reads_mutable_host_box(def_op, &box_read_ctx);
 
         !is_reactive_nontrivial_call
             && !keep_as_comparable_dep

@@ -26,6 +26,7 @@ mod custom_hooks;
 mod eq_synth;
 mod island;
 mod keyed;
+mod mutable_box;
 mod purity;
 mod read_only;
 mod scopes;

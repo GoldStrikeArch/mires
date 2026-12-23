@@ -107,6 +107,112 @@ function commonAncestorDir(paths) {
   return prefix.length > 0 ? path.join(root, ...prefix) : root;
 }
 
+function isExistingFile(filePath) {
+  try {
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function isExistingDirectory(dirPath) {
+  try {
+    return fs.statSync(dirPath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function toCanonicalPosixRelativeImport(fromDir, targetPath) {
+  return toPosixRelativeImport(canonicalPath(fromDir), canonicalPath(targetPath));
+}
+
+function hasPackageJsonWorkspaces(dirPath) {
+  const pkgPath = path.join(dirPath, "package.json");
+  if (!isExistingFile(pkgPath)) {
+    return false;
+  }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+    if (!parsed || typeof parsed !== "object") {
+      return false;
+    }
+    if (Array.isArray(parsed.workspaces)) {
+      return parsed.workspaces.some(
+        (entry) => typeof entry === "string" && entry.trim().length > 0
+      );
+    }
+    if (
+      parsed.workspaces &&
+      typeof parsed.workspaces === "object" &&
+      Array.isArray(parsed.workspaces.packages)
+    ) {
+      return parsed.workspaces.packages.some(
+        (entry) => typeof entry === "string" && entry.trim().length > 0
+      );
+    }
+  } catch {
+    // ignore malformed package.json
+  }
+  return false;
+}
+
+function isJsWorkspaceRootWithDeps(dirPath) {
+  const hasWorkspaceManifest =
+    isExistingFile(path.join(dirPath, "pnpm-workspace.yaml")) || hasPackageJsonWorkspaces(dirPath);
+  if (!hasWorkspaceManifest) {
+    return false;
+  }
+  return (
+    isExistingDirectory(path.join(dirPath, "node_modules")) ||
+    isExistingFile(path.join(dirPath, ".pnp.cjs")) ||
+    isExistingFile(path.join(dirPath, ".pnp.mjs"))
+  );
+}
+
+function findNearestNextHostDir(startDir) {
+  let cur = canonicalPath(startDir);
+  while (true) {
+    // Check logical ancestor existence without calling realpath on `node_modules/next`,
+    // so symlinks into a global pnpm store never pull `turbopack.root` outside the repo.
+    if (isExistingDirectory(path.join(cur, "node_modules", "next"))) {
+      return cur;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) {
+      return null;
+    }
+    cur = parent;
+  }
+}
+
+function findNearestWorkspaceRoot(startDir) {
+  let cur = canonicalPath(startDir);
+  while (true) {
+    if (isJsWorkspaceRootWithDeps(cur)) {
+      return cur;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) {
+      return null;
+    }
+    cur = parent;
+  }
+}
+
+function collectNextResolutionAnchors(projectRoot) {
+  const anchors = [];
+  const nextHostDir = findNearestNextHostDir(projectRoot);
+  if (nextHostDir) {
+    anchors.push(nextHostDir);
+  }
+  const workspaceRoot = findNearestWorkspaceRoot(projectRoot);
+  if (workspaceRoot && !anchors.includes(workspaceRoot)) {
+    anchors.push(workspaceRoot);
+  }
+  return anchors;
+}
+
 function isSafeAutoTurbopackRoot(candidateDir, projectRoot) {
   const candidate = canonicalPath(candidateDir);
   const project = canonicalPath(projectRoot);
@@ -117,20 +223,26 @@ function isSafeAutoTurbopackRoot(candidateDir, projectRoot) {
     return false;
   }
   try {
-    const homeDir = canonicalPath(os.homedir());
-    if (isPathInsideOrEqualDir(candidate, homeDir)) {
+    const rawHome = os.homedir();
+    if (rawHome && isPathInsideOrEqualDir(candidate, canonicalPath(rawHome))) {
       return false;
     }
   } catch {
     // ignore unavailable homedir
   }
   try {
-    const tmpDir = canonicalPath(os.tmpdir());
-    if (isPathInsideOrEqualDir(candidate, tmpDir)) {
+    const rawTmp = os.tmpdir();
+    if (rawTmp && isPathInsideOrEqualDir(candidate, canonicalPath(rawTmp))) {
       return false;
     }
   } catch {
     // ignore unavailable tmpdir
+  }
+  if (process.platform !== "win32") {
+    const posixTmp = canonicalPath("/tmp");
+    if (isPathInsideOrEqualDir(candidate, posixTmp)) {
+      return false;
+    }
   }
   return true;
 }
@@ -665,8 +777,8 @@ function buildMiresTurbopackConfig(miresOptions = {}, rootContext = {}) {
     `// mires-turbopack-sentinel:${JSON.stringify({ chunk: null })}\n`
   );
 
-  const aliases = report ? session.getVirtualAliases(projectRoot) : {};
-  aliases[virtualId] = toPosixRelativeImport(projectRoot, entrySentinel);
+  const aliases = {};
+  aliases[virtualId] = toCanonicalPosixRelativeImport(projectRoot, entrySentinel);
 
   const chunkNames = new Set();
   if (report) {
@@ -709,7 +821,10 @@ function buildMiresTurbopackConfig(miresOptions = {}, rootContext = {}) {
       chunkSentinel,
       `// mires-turbopack-sentinel:${JSON.stringify({ chunk: chunkName })}\n`
     );
-    aliases[`${virtualId}/${chunkName}`] = toPosixRelativeImport(projectRoot, chunkSentinel);
+    aliases[`${virtualId}/${chunkName}`] = toCanonicalPosixRelativeImport(
+      projectRoot,
+      chunkSentinel
+    );
   }
 
   const prevDepFiles = Array.isArray(prevCachedEntry?.report?.dep_files)
@@ -772,9 +887,18 @@ function buildMiresTurbopackConfig(miresOptions = {}, rootContext = {}) {
   let autoRoot;
   let effectiveTurbopackRoot = baselineRoot;
   if (outsidePaths.length > 0) {
-    const suggestedRoot = commonAncestorDir([baselineRoot, ...outsidePaths]);
-    if (!configuredRoot && suggestedRoot && isSafeAutoTurbopackRoot(suggestedRoot, projectRoot)) {
-      autoRoot = suggestedRoot;
+    // Include hoisted `node_modules/next` and enclosing JS workspace roots so auto-widening
+    // `turbopack.root` never cuts off `next` or hoisted workspace dependencies above the app.
+    const resolutionAnchors = collectNextResolutionAnchors(projectRoot);
+    const suggestedRoot = commonAncestorDir([
+      baselineRoot,
+      ...outsidePaths,
+      ...resolutionAnchors,
+    ]);
+    const safeSuggestedRoot =
+      suggestedRoot && isSafeAutoTurbopackRoot(suggestedRoot, projectRoot) ? suggestedRoot : null;
+    if (!configuredRoot && safeSuggestedRoot) {
+      autoRoot = safeSuggestedRoot;
       effectiveTurbopackRoot = autoRoot;
     } else {
       const warnKey = `${configKey}\0${canonicalPath(baselineRoot)}\0${suggestedRoot ?? ""}`;
@@ -784,7 +908,7 @@ function buildMiresTurbopackConfig(miresOptions = {}, rootContext = {}) {
           formatOutOfRootWarning(
             baselineRoot,
             outsidePaths,
-            suggestedRoot,
+            safeSuggestedRoot,
             rootContext.hasOutputFileTracingRoot === true
           )
         );
@@ -839,7 +963,7 @@ function buildMiresTurbopackConfig(miresOptions = {}, rootContext = {}) {
       localLoaderPath,
       `module.exports = require(${JSON.stringify(TURBOPACK_LOADER_PATH)});\n`
     );
-    turbopackLoader = toPosixRelativeImport(projectRoot, localLoaderPath);
+    turbopackLoader = toCanonicalPosixRelativeImport(projectRoot, localLoaderPath);
   }
 
   return {
@@ -885,13 +1009,14 @@ export function withMires(nextConfig = {}, miresOptions = {}) {
     const id = normalizeVirtualId(effectiveOptions.virtualId, "next-plugin-mires");
     // Older scaffolds already installed their own aliases via getMiresTurbopackConfig.
     if (!Object.hasOwn(turbo.resolveAlias ?? {}, id)) {
+      const hasTurboRoot = typeof turbo.root === "string" && turbo.root.trim().length > 0;
       const hasOutputFileTracingRoot =
         typeof nextConfig.outputFileTracingRoot === "string" &&
         nextConfig.outputFileTracingRoot.trim().length > 0;
-      const existingRoot = hasOutputFileTracingRoot
-        ? nextConfig.outputFileTracingRoot
-        : typeof turbo.root === "string" && turbo.root.trim().length > 0
-          ? turbo.root
+      const existingRoot = hasTurboRoot
+        ? turbo.root
+        : hasOutputFileTracingRoot
+          ? nextConfig.outputFileTracingRoot
           : null;
       const generated = buildMiresTurbopackConfig(effectiveOptions, {
         existingRoot,
@@ -990,7 +1115,12 @@ export function getMiresTurbopackAliases(miresOptions = {}) {
     }
   );
   session.buildSync();
-  return session.getVirtualAliases(projectRoot);
+  const rawAliases = session.getVirtualAliases();
+  const aliases = {};
+  for (const [key, targetPath] of Object.entries(rawAliases)) {
+    aliases[key] = toCanonicalPosixRelativeImport(projectRoot, targetPath);
+  }
+  return aliases;
 }
 
 export default withMires;
