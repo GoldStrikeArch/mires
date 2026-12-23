@@ -1239,4 +1239,27 @@ fn parses_boundary_checks_types_target_test_extras_bindgen_sync_and_add_bundlers
     assert!(add_opts.nextjs);
     assert!(add_opts.esbuild);
     assert!(add_opts.react);
+    assert_eq!(add_opts.js_dir, None);
+
+    let Command::Add(add_js_dir) =
+        parse_args(["cargo-mires", "add", ".", "--vite", "--js-dir", "web"]).unwrap()
+    else {
+        panic!("expected Add with --js-dir");
+    };
+    assert!(add_js_dir.vite);
+    assert_eq!(add_js_dir.js_dir, Some(PathBuf::from("web")));
+
+    let Command::Add(add_js_dir_eq) =
+        parse_args(["cargo-mires", "add", "--vite", "--js-dir=../frontend"]).unwrap()
+    else {
+        panic!("expected Add with --js-dir=");
+    };
+    assert_eq!(add_js_dir_eq.js_dir, Some(PathBuf::from("../frontend")));
+
+    assert!(parse_args(["cargo-mires", "add", "--vite", "--js-dir"]).is_err());
+    assert!(parse_args(["cargo-mires", "add", "--vite", "--js-dir="]).is_err());
+    assert!(parse_args(["cargo-mires", "add", "--vite", "--js-dir", ""]).is_err());
+
+    let add_help = help_text(Some("add"));
+    assert!(add_help.contains("--js-dir <DIR>"), "{add_help}");
 }

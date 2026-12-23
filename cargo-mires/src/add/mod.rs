@@ -9,6 +9,7 @@ mod ordered_json;
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -67,11 +68,46 @@ pub enum WorkspaceMembership {
     ExternalWorkspace,
 }
 
+/// JavaScript package manager detected for `cargo mires add` next-step commands.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum JsPackageManager {
+    #[default]
+    Npm,
+    Pnpm,
+    Yarn,
+    Bun,
+}
+
+impl JsPackageManager {
+    /// Command to install dependencies inside the JS project directory.
+    #[must_use]
+    pub const fn install_cmd(self) -> &'static str {
+        match self {
+            Self::Npm => "npm install",
+            Self::Pnpm => "pnpm install",
+            Self::Yarn => "yarn install",
+            Self::Bun => "bun install",
+        }
+    }
+
+    /// Command to invoke a `package.json` script (such as `"dev"` or `"build"`).
+    #[must_use]
+    pub fn run_script_cmd(self, script: &str) -> String {
+        match self {
+            Self::Npm => format!("npm run {script}"),
+            Self::Pnpm => format!("pnpm run {script}"),
+            Self::Yarn => format!("yarn {script}"),
+            Self::Bun => format!("bun run {script}"),
+        }
+    }
+}
+
 /// Complete report returned by [`add_to_project`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AddReport {
     pub root: PathBuf,
     pub js_root: Option<PathBuf>,
+    pub js_package_manager: JsPackageManager,
     pub package_name: Option<String>,
     pub workspace_membership: WorkspaceMembership,
     pub actions: Vec<AddAction>,
@@ -136,13 +172,14 @@ pub fn run(opts: &AddCliOptions) -> Result<()> {
 pub(super) fn next_steps_lines(report: &AddReport, opts: &AddCliOptions) -> Vec<String> {
     let target = cargo_target_flag(report);
     let js_run_cmd = if opts.vite || opts.nextjs {
-        Some("npm run dev")
+        Some(report.js_package_manager.run_script_cmd("dev"))
     } else if opts.esbuild {
-        Some("node build.mjs")
+        Some("node build.mjs".to_owned())
     } else {
         None
     };
     if let Some(run_cmd) = js_run_cmd {
+        let install_cmd = report.js_package_manager.install_cmd().to_owned();
         if let Some(js_dir) = report
             .js_root
             .as_deref()
@@ -151,15 +188,11 @@ pub(super) fn next_steps_lines(report: &AddReport, opts: &AddCliOptions) -> Vec<
             return vec![
                 format!("cargo mires types{target}"),
                 format!("cd {}", format_shell_path(js_dir)),
-                "npm install".to_owned(),
-                run_cmd.to_owned(),
+                install_cmd,
+                run_cmd,
             ];
         }
-        return vec![
-            "npm install".to_owned(),
-            format!("cargo mires types{target}"),
-            run_cmd.to_owned(),
-        ];
+        return vec![install_cmd, format!("cargo mires types{target}"), run_cmd];
     }
     vec![
         format!("cargo test{target}"),
@@ -299,10 +332,21 @@ pub(super) fn add_to_project_with_cwd(opts: &AddCliOptions, cwd: &Path) -> Resul
         });
     }
 
-    // 2. Plan JS bundler integration (walking up parent directories when the Rust crate lives in a
-    // subfolder of an existing JS app).
+    // 2. Plan JS bundler integration (using explicit `--js-dir`, walking up parent directories
+    // when the Rust crate lives in a subfolder of an existing JS app, or discovering a unique
+    // child JS app directory).
     let wants_js_bundler = opts.vite || opts.nextjs || opts.esbuild;
-    let js_location = wants_js_bundler.then(|| locate_js_project_root(&fs_root, opts));
+    if !wants_js_bundler && opts.js_dir.is_some() {
+        return Err(MiresError::Cli(
+            "`--js-dir` requires a JS bundler flag (`--vite`, `--nextjs`, or `--esbuild`)"
+                .to_owned(),
+        ));
+    }
+    let js_location = if wants_js_bundler {
+        Some(locate_js_project_root(&fs_root, &display_root, opts, cwd)?)
+    } else {
+        None
+    };
 
     if let Some(js_loc) = &js_location {
         let vite_react =
@@ -344,7 +388,7 @@ pub(super) fn add_to_project_with_cwd(opts: &AddCliOptions, cwd: &Path) -> Resul
             &js_loc.js_root,
             GitignoreRequirements {
                 mires_env_dts: true,
-                target_dir: true,
+                target_dir: !js_loc.crate_dir_posix.starts_with(".."),
             },
             &mut actions,
             &mut planned_writes,
@@ -399,12 +443,20 @@ pub(super) fn add_to_project_with_cwd(opts: &AddCliOptions, cwd: &Path) -> Resul
     }
 
     let has_existing_exports = crate_has_mires_exports(&fs_root);
+    let js_package_manager = js_location.as_ref().map_or(JsPackageManager::Npm, |loc| {
+        detect_js_package_manager(&loc.js_root)
+    });
+    let prefer_abs_js_root = opts
+        .js_dir
+        .as_deref()
+        .map_or(display_root.is_absolute(), Path::is_absolute);
     let js_root = js_location
         .as_ref()
-        .map(|loc| display_js_root(&loc.js_root, cwd, display_root.is_absolute()));
+        .map(|loc| display_js_root(&loc.js_root, cwd, prefer_abs_js_root));
     Ok(AddReport {
         root: display_root,
         js_root,
+        js_package_manager,
         package_name,
         workspace_membership,
         actions,
@@ -516,43 +568,212 @@ pub(super) struct JsProjectLocation {
     pub(super) crate_dir_posix: String,
 }
 
-fn locate_js_project_root(abs_crate: &Path, opts: &AddCliOptions) -> JsProjectLocation {
-    let mut found_js_root: Option<PathBuf> = None;
-    for ancestor in abs_crate.ancestors() {
-        if dir_has_js_project_markers(ancestor, opts) {
-            found_js_root = Some(ancestor.to_path_buf());
-            break;
-        }
-        // Never walk above the repository root.
+const SKIP_CHILD_JS_DIRS: &[&str] = &[
+    "target",
+    "src",
+    "tests",
+    "benches",
+    "examples",
+    "node_modules",
+];
+
+fn ancestors_up_to_git(start: &Path) -> Vec<&Path> {
+    let mut dirs = Vec::new();
+    for ancestor in start.ancestors() {
+        dirs.push(ancestor);
         if ancestor.join(".git").exists() {
             break;
         }
     }
+    dirs
+}
 
-    match found_js_root {
-        Some(js_abs) if js_abs == abs_crate => JsProjectLocation {
-            js_root: abs_crate.to_path_buf(),
-            crate_dir_posix: ".".to_owned(),
-        },
-        Some(js_abs) => {
-            let rel = abs_crate
-                .strip_prefix(&js_abs)
-                .expect("invariant: js_abs is an ancestor of abs_crate");
-            let posix = path_to_posix_rel(rel);
-            let crate_dir_posix = if posix.is_empty() {
-                ".".to_owned()
-            } else {
-                format!("./{posix}")
-            };
-            JsProjectLocation {
-                js_root: js_abs,
-                crate_dir_posix,
+fn parse_package_manager_field(raw: &str) -> Option<JsPackageManager> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("pnpm@") || trimmed == "pnpm" {
+        Some(JsPackageManager::Pnpm)
+    } else if trimmed.starts_with("yarn@") || trimmed == "yarn" {
+        Some(JsPackageManager::Yarn)
+    } else if trimmed.starts_with("bun@") || trimmed == "bun" {
+        Some(JsPackageManager::Bun)
+    } else if trimmed.starts_with("npm@") || trimmed == "npm" {
+        Some(JsPackageManager::Npm)
+    } else {
+        None
+    }
+}
+
+fn detect_js_package_manager(js_root: &Path) -> JsPackageManager {
+    let search_dirs = ancestors_up_to_git(js_root);
+
+    // 1. Explicit `package.json` `"packageManager"` field (nearest first, up to `.git`).
+    for dir in &search_dirs {
+        let pkg_path = dir.join("package.json");
+        if !pkg_path.is_file() {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&pkg_path) else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        if let Some(pm_str) = parsed
+            .get("packageManager")
+            .and_then(serde_json::Value::as_str)
+        {
+            if let Some(pm) = parse_package_manager_field(pm_str) {
+                return pm;
             }
         }
-        None => JsProjectLocation {
+    }
+
+    // 2. Lockfiles (nearest first, up to `.git`).
+    for dir in &search_dirs {
+        if dir.join("pnpm-lock.yaml").is_file() {
+            return JsPackageManager::Pnpm;
+        }
+        if dir.join("yarn.lock").is_file() {
+            return JsPackageManager::Yarn;
+        }
+        if dir.join("bun.lock").is_file() || dir.join("bun.lockb").is_file() {
+            return JsPackageManager::Bun;
+        }
+        if dir.join("package-lock.json").is_file() {
+            return JsPackageManager::Npm;
+        }
+    }
+
+    JsPackageManager::Npm
+}
+
+fn format_relative_crate_dir_posix(rel: &Path) -> String {
+    let mut segs = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::ParentDir => segs.push("..".to_owned()),
+            Component::Normal(s) => segs.push(s.to_string_lossy().into_owned()),
+            Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+        }
+    }
+    if segs.is_empty() {
+        ".".to_owned()
+    } else if segs[0] == ".." {
+        segs.join("/")
+    } else {
+        format!("./{}", segs.join("/"))
+    }
+}
+
+fn compute_crate_dir_posix(js_root: &Path, abs_crate: &Path) -> String {
+    if let Some(rel) = best_relative_path(js_root, abs_crate) {
+        return format_relative_crate_dir_posix(&rel);
+    }
+    let raw = normalize_lexical(abs_crate).to_string_lossy().into_owned();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    stripped.replace('\\', "/")
+}
+
+fn child_display_path(display_root: &Path, child_name: &str) -> PathBuf {
+    if is_current_dir_path(display_root) {
+        PathBuf::from(child_name)
+    } else {
+        display_root.join(child_name)
+    }
+}
+
+fn locate_js_project_root(
+    abs_crate: &Path,
+    display_root: &Path,
+    opts: &AddCliOptions,
+    cwd: &Path,
+) -> Result<JsProjectLocation> {
+    if let Some(raw_js_dir) = &opts.js_dir {
+        if raw_js_dir.as_os_str().is_empty() {
+            return Err(MiresError::Cli(
+                "`--js-dir` requires a non-empty directory path".to_owned(),
+            ));
+        }
+        let js_abs = resolve_lexical_abs_with_cwd(raw_js_dir, cwd);
+        if !js_abs.is_dir() {
+            return Err(MiresError::Cli(format!(
+                "JS project directory `{}` does not exist (no files were modified)",
+                raw_js_dir.display()
+            )));
+        }
+        let crate_dir_posix = compute_crate_dir_posix(&js_abs, abs_crate);
+        return Ok(JsProjectLocation {
+            js_root: js_abs,
+            crate_dir_posix,
+        });
+    }
+
+    // 1. Check `abs_crate` and its ancestors up to `.git`.
+    for ancestor in ancestors_up_to_git(abs_crate) {
+        if dir_has_js_project_markers(ancestor, opts) {
+            let js_abs = ancestor.to_path_buf();
+            let crate_dir_posix = compute_crate_dir_posix(&js_abs, abs_crate);
+            return Ok(JsProjectLocation {
+                js_root: js_abs,
+                crate_dir_posix,
+            });
+        }
+    }
+
+    // 2. Scan immediate child directories of `abs_crate` in deterministic sorted order.
+    let mut child_candidates: BTreeMap<String, PathBuf> = BTreeMap::new();
+    if let Ok(entries) = fs::read_dir(abs_crate) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || SKIP_CHILD_JS_DIRS.contains(&name.as_str()) {
+                continue;
+            }
+            if dir_has_js_project_markers(&path, opts) {
+                child_candidates.insert(name, path);
+            }
+        }
+    }
+
+    match child_candidates.len() {
+        0 => Ok(JsProjectLocation {
             js_root: abs_crate.to_path_buf(),
             crate_dir_posix: ".".to_owned(),
-        },
+        }),
+        1 => {
+            let (_, child_abs) = child_candidates
+                .into_iter()
+                .next()
+                .expect("invariant: child_candidates has length 1");
+            let crate_dir_posix = compute_crate_dir_posix(&child_abs, abs_crate);
+            Ok(JsProjectLocation {
+                js_root: child_abs,
+                crate_dir_posix,
+            })
+        }
+        _ => {
+            let formatted: Vec<String> = child_candidates
+                .keys()
+                .map(|name| {
+                    let p = child_display_path(display_root, name);
+                    format!("`{}`", p.display())
+                })
+                .collect();
+            let first_name = child_candidates
+                .keys()
+                .next()
+                .expect("invariant: child_candidates has length > 1");
+            let first_path = child_display_path(display_root, first_name);
+            Err(MiresError::Config(format!(
+                "multiple child JS projects found in `{}` ({}); pass `--js-dir <DIR>` to select one, for example `--js-dir {}` (no files were modified)",
+                display_root.display(),
+                formatted.join(", "),
+                format_shell_path(&first_path),
+            )))
+        }
     }
 }
 
@@ -583,7 +804,7 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
-fn display_js_root(js_root: &Path, cwd: &Path, display_root_is_abs: bool) -> PathBuf {
+fn display_js_root(js_root: &Path, cwd: &Path, prefer_abs: bool) -> PathBuf {
     let norm_js = normalize_lexical(js_root);
     let norm_cwd = normalize_lexical(cwd);
     if norm_js == norm_cwd {
@@ -600,12 +821,45 @@ fn display_js_root(js_root: &Path, cwd: &Path, display_root_is_abs: bool) -> Pat
     if let Some(rel) = relative_if_ancestor_or_descendant(&canon_cwd, &canon_js) {
         return rel;
     }
-    if !display_root_is_abs {
-        if let Some(rel) = relative_path_between(&norm_cwd, &norm_js) {
+    if !prefer_abs {
+        if let Some(rel) = best_relative_path(&norm_cwd, &norm_js) {
             return rel;
         }
     }
     norm_js
+}
+
+fn best_relative_path(from: &Path, to: &Path) -> Option<PathBuf> {
+    let norm_from = normalize_lexical(from);
+    let norm_to = normalize_lexical(to);
+    if norm_from == norm_to {
+        return Some(PathBuf::from("."));
+    }
+    if let Some(rel) = relative_if_ancestor_or_descendant(&norm_from, &norm_to) {
+        return Some(rel);
+    }
+    let canon_from = canonicalize_or_lexical(&norm_from);
+    let canon_to = canonicalize_or_lexical(&norm_to);
+    if canon_from == canon_to {
+        return Some(PathBuf::from("."));
+    }
+    if let Some(rel) = relative_if_ancestor_or_descendant(&canon_from, &canon_to) {
+        return Some(rel);
+    }
+    let lex = relative_path_between(&norm_from, &norm_to);
+    let canon = relative_path_between(&canon_from, &canon_to);
+    match (lex, canon) {
+        (Some(l), Some(c)) => {
+            if c.components().count() < l.components().count() {
+                Some(c)
+            } else {
+                Some(l)
+            }
+        }
+        (Some(l), None) => Some(l),
+        (None, Some(c)) => Some(c),
+        (None, None) => None,
+    }
 }
 
 fn relative_if_ancestor_or_descendant(from: &Path, to: &Path) -> Option<PathBuf> {

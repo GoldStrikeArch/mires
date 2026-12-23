@@ -472,6 +472,10 @@ pub(super) fn parse_add(args: &[String]) -> Result<ParsedSubcommand<AddCliOption
                 reject_value(flag, inline_value)?;
                 opts.esbuild = true;
             }
+            "--js-dir" => {
+                let raw = parser.take_non_empty(flag, inline_value, "directory path")?;
+                opts.js_dir = Some(PathBuf::from(raw));
+            }
             "--mires-path" => {
                 opts.mires_path = Some(parser.take_path(flag, inline_value)?);
             }

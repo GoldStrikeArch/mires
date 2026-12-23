@@ -224,7 +224,7 @@ fn scaffolds_all_templates_with_new_and_mires_path() {
         let _ = fs::remove_dir_all(dest.parent().unwrap());
     }
 
-    // Opt-in `--ssr` adds the `renderGreetingHtml` SSR chunk export and enables `mires-react/ssr`.
+    // Opt-in `--ssr` adds the `renderGreetingHtml` SSR chunk export to `vite-react`.
     let ssr_dest = temp_dir("vite-ssr").join("sample-vite-ssr");
     scaffold_project(&ScaffoldCliOptions {
         mode: ScaffoldMode::New,
@@ -241,8 +241,8 @@ fn scaffolds_all_templates_with_new_and_mires_path() {
     assert!(ssr_lib.contains("chunk = \"ssr\""));
     let ssr_cargo = fs::read_to_string(ssr_dest.join("Cargo.toml")).unwrap();
     assert!(
-        ssr_cargo.contains(r#", features = ["ssr"] }"#),
-        "vite-react --ssr with --mires-path must enable mires-react/ssr:\n{ssr_cargo}"
+        !ssr_cargo.contains(r#"features = ["ssr"]"#),
+        "vite-react --ssr must not request unavailable mires-react/ssr feature:\n{ssr_cargo}"
     );
     let _ = fs::remove_dir_all(ssr_dest.parent().unwrap());
 
@@ -259,8 +259,8 @@ fn scaffolds_all_templates_with_new_and_mires_path() {
     .unwrap();
     let ssr_registry_cargo = fs::read_to_string(ssr_registry_dest.join("Cargo.toml")).unwrap();
     assert!(
-        ssr_registry_cargo.contains(r#"mires-react = { version = "0.2", features = ["ssr"] }"#),
-        "vite-react --ssr without --mires-path must enable mires-react/ssr:\n{ssr_registry_cargo}"
+        !ssr_registry_cargo.contains(r#"features = ["ssr"]"#),
+        "vite-react --ssr without --mires-path must not request unavailable mires-react/ssr feature:\n{ssr_registry_cargo}"
     );
     let _ = fs::remove_dir_all(ssr_registry_dest.parent().unwrap());
 

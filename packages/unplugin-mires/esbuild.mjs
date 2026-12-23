@@ -23,12 +23,13 @@ export function miresEsbuildPlugin(options = {}) {
     name: "esbuild-plugin-mires",
 
     setup(build) {
-      if (
-        !options.projectRoot &&
-        typeof build?.initialOptions?.absWorkingDir === "string" &&
-        build.initialOptions.absWorkingDir.trim().length > 0
-      ) {
-        session.setProjectRoot(build.initialOptions.absWorkingDir);
+      if (!options.projectRoot) {
+        const workingDir =
+          typeof build?.initialOptions?.absWorkingDir === "string" &&
+          build.initialOptions.absWorkingDir.trim().length > 0
+            ? build.initialOptions.absWorkingDir
+            : process.cwd();
+        session.setProjectRoot(workingDir);
       }
 
       build.onStart(async () => {

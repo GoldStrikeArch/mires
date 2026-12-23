@@ -1053,6 +1053,7 @@ fn next_steps_use_package_flag_in_workspace_and_manifest_path_for_standalone_sub
     let cwd_report = AddReport {
         root: PathBuf::from("."),
         js_root: Some(PathBuf::from(".")),
+        js_package_manager: JsPackageManager::Npm,
         package_name: Some("solo".to_owned()),
         workspace_membership: WorkspaceMembership::Standalone,
         actions: Vec::new(),
@@ -1429,4 +1430,473 @@ fn nested_js_project_next_steps_cd_into_child_and_preserve_cwd_case() {
 
     fs::remove_dir_all(&parent).unwrap();
     fs::remove_dir_all(&colocated).unwrap();
+}
+
+#[test]
+fn detects_js_package_manager_for_next_steps_across_lockfiles_field_and_workspace_root() {
+    // 0. Exhaustive command formatting helper checks.
+    assert_eq!(JsPackageManager::Npm.install_cmd(), "npm install");
+    assert_eq!(JsPackageManager::Pnpm.install_cmd(), "pnpm install");
+    assert_eq!(JsPackageManager::Yarn.install_cmd(), "yarn install");
+    assert_eq!(JsPackageManager::Bun.install_cmd(), "bun install");
+    assert_eq!(JsPackageManager::Npm.run_script_cmd("dev"), "npm run dev");
+    assert_eq!(
+        JsPackageManager::Npm.run_script_cmd("build"),
+        "npm run build"
+    );
+    assert_eq!(JsPackageManager::Pnpm.run_script_cmd("dev"), "pnpm run dev");
+    assert_eq!(
+        JsPackageManager::Pnpm.run_script_cmd("build"),
+        "pnpm run build"
+    );
+    assert_eq!(JsPackageManager::Yarn.run_script_cmd("dev"), "yarn dev");
+    assert_eq!(JsPackageManager::Yarn.run_script_cmd("build"), "yarn build");
+    assert_eq!(JsPackageManager::Bun.run_script_cmd("dev"), "bun run dev");
+    assert_eq!(
+        JsPackageManager::Bun.run_script_cmd("build"),
+        "bun run build"
+    );
+
+    struct PmCase {
+        tag: &'static str,
+        pkg_json: &'static str,
+        lockfile: Option<&'static str>,
+        expected_pm: JsPackageManager,
+        expected_install: &'static str,
+        expected_dev: &'static str,
+    }
+
+    let cases = [
+        PmCase {
+            tag: "pm-pnpm-lock",
+            pkg_json: "{\"name\": \"demo\"}\n",
+            lockfile: Some("pnpm-lock.yaml"),
+            expected_pm: JsPackageManager::Pnpm,
+            expected_install: "pnpm install",
+            expected_dev: "pnpm run dev",
+        },
+        PmCase {
+            tag: "pm-pnpm-field-overrides-lock",
+            pkg_json: "{\"name\": \"demo\", \"packageManager\": \"pnpm@9.12.0+sha256.deadbeef\"}\n",
+            lockfile: Some("package-lock.json"),
+            expected_pm: JsPackageManager::Pnpm,
+            expected_install: "pnpm install",
+            expected_dev: "pnpm run dev",
+        },
+        PmCase {
+            tag: "pm-yarn-lock",
+            pkg_json: "{\"name\": \"demo\"}\n",
+            lockfile: Some("yarn.lock"),
+            expected_pm: JsPackageManager::Yarn,
+            expected_install: "yarn install",
+            expected_dev: "yarn dev",
+        },
+        PmCase {
+            tag: "pm-bun-lock",
+            pkg_json: "{\"name\": \"demo\"}\n",
+            lockfile: Some("bun.lock"),
+            expected_pm: JsPackageManager::Bun,
+            expected_install: "bun install",
+            expected_dev: "bun run dev",
+        },
+        PmCase {
+            tag: "pm-bun-lockb",
+            pkg_json: "{\"name\": \"demo\"}\n",
+            lockfile: Some("bun.lockb"),
+            expected_pm: JsPackageManager::Bun,
+            expected_install: "bun install",
+            expected_dev: "bun run dev",
+        },
+        PmCase {
+            tag: "pm-default-npm",
+            pkg_json: "{\"name\": \"demo\"}\n",
+            lockfile: None,
+            expected_pm: JsPackageManager::Npm,
+            expected_install: "npm install",
+            expected_dev: "npm run dev",
+        },
+    ];
+
+    for case in &cases {
+        let root = temp_dir(case.tag);
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"pm-demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(root.join("src").join("lib.rs"), "").unwrap();
+        fs::write(root.join("package.json"), case.pkg_json).unwrap();
+        if let Some(lock) = case.lockfile {
+            fs::write(root.join(lock), "").unwrap();
+        }
+
+        let opts = AddCliOptions {
+            path: PathBuf::from("."),
+            vite: true,
+            ..AddCliOptions::default()
+        };
+        let report = add_to_project_with_cwd(&opts, &root).unwrap();
+        assert_eq!(report.js_package_manager, case.expected_pm, "{}", case.tag);
+        assert_eq!(
+            next_steps_lines(&report, &opts),
+            vec![
+                case.expected_install.to_owned(),
+                "cargo mires types".to_owned(),
+                case.expected_dev.to_owned(),
+            ],
+            "{}",
+            case.tag
+        );
+
+        let esbuild_opts = AddCliOptions {
+            path: PathBuf::from("."),
+            esbuild: true,
+            ..AddCliOptions::default()
+        };
+        assert_eq!(
+            next_steps_lines(&report, &esbuild_opts),
+            vec![
+                case.expected_install.to_owned(),
+                "cargo mires types".to_owned(),
+                "node build.mjs".to_owned(),
+            ],
+            "{} esbuild",
+            case.tag
+        );
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    // Workspace-root lockfile with nested JS app walks upward up to `.git`, and does not cross `.git`.
+    let outer = temp_dir("pm-workspace-root");
+    fs::write(outer.join("yarn.lock"), "").unwrap();
+    let repo = outer.join("repo");
+    let nested_js = repo.join("apps").join("web");
+    let nested_crate = nested_js.join("rust");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(nested_crate.join("src")).unwrap();
+    fs::write(repo.join("pnpm-lock.yaml"), "").unwrap();
+    fs::write(
+        nested_js.join("package.json"),
+        "{\"name\": \"web\", \"private\": true}\n",
+    )
+    .unwrap();
+    fs::write(
+        nested_crate.join("Cargo.toml"),
+        "[package]\nname = \"web-rust\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(nested_crate.join("src").join("lib.rs"), "").unwrap();
+
+    let nested_rel = PathBuf::from("apps").join("web").join("rust");
+    let nested_opts = AddCliOptions {
+        path: nested_rel.clone(),
+        vite: true,
+        ..AddCliOptions::default()
+    };
+    let nested_report = add_to_project_with_cwd(&nested_opts, &repo).unwrap();
+    assert_eq!(nested_report.js_package_manager, JsPackageManager::Pnpm);
+    let expected_js_dir = PathBuf::from("apps").join("web");
+    let expected_manifest = nested_rel.join("Cargo.toml").display().to_string();
+    assert_eq!(
+        next_steps_lines(&nested_report, &nested_opts),
+        vec![
+            format!("cargo mires types --manifest-path {expected_manifest}"),
+            format!("cd {}", expected_js_dir.display()),
+            "pnpm install".to_owned(),
+            "pnpm run dev".to_owned(),
+        ]
+    );
+
+    // Removing `repo/pnpm-lock.yaml` must NOT leak `outer/yarn.lock` across `repo/.git`.
+    fs::remove_file(repo.join("pnpm-lock.yaml")).unwrap();
+    let after_remove = add_to_project_with_cwd(&nested_opts, &repo).unwrap();
+    assert_eq!(after_remove.js_package_manager, JsPackageManager::Npm);
+
+    fs::remove_dir_all(&outer).unwrap();
+}
+
+#[test]
+fn discovers_single_child_js_app_and_rejects_ambiguous_children_atomically() {
+    // 1. Rust root with single child `web/` Vite app (plus ignored dirs like `target/`, `src/`, `.hidden/`).
+    let root = temp_dir("child-js-single");
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("target")).unwrap();
+    fs::create_dir_all(root.join(".hidden")).unwrap();
+    fs::create_dir_all(root.join("web")).unwrap();
+
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"my-crate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(root.join("src").join("lib.rs"), "").unwrap();
+    // Stray package.json in skipped directories must be ignored.
+    fs::write(root.join("target").join("package.json"), "{}\n").unwrap();
+    fs::write(root.join(".hidden").join("package.json"), "{}\n").unwrap();
+    fs::write(root.join("pnpm-lock.yaml"), "").unwrap();
+    fs::write(
+        root.join("web").join("package.json"),
+        "{\n  \"name\": \"web\",\n  \"private\": true,\n  \"scripts\": {\n    \"build\": \"tsc -b && vite build\"\n  },\n  \"devDependencies\": {\n    \"vite\": \"^6.0.0\"\n  }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("web").join("vite.config.ts"),
+        "import { defineConfig } from \"vite\";\n\nexport default defineConfig({\n  plugins: [],\n});\n",
+    )
+    .unwrap();
+
+    let opts = AddCliOptions {
+        path: PathBuf::from("."),
+        vite: true,
+        react: true,
+        ..AddCliOptions::default()
+    };
+    let report = add_to_project_with_cwd(&opts, &root).unwrap();
+
+    assert!(
+        !root.join("vite.config.ts").exists(),
+        "must not create a duplicate vite.config.ts at Rust root"
+    );
+    let web_vite = fs::read_to_string(root.join("web").join("vite.config.ts")).unwrap();
+    assert!(web_vite.contains("crateDir: \"..\""), "{web_vite}");
+    assert!(web_vite.contains("miresVitePlugin("), "{web_vite}");
+
+    let web_pkg: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(root.join("web").join("package.json")).unwrap())
+            .unwrap();
+    assert_eq!(web_pkg["devDependencies"]["unplugin-mires"], "^0.2.1");
+    assert_eq!(
+        web_pkg["scripts"]["build"],
+        r#"cargo mires types --manifest-path "../Cargo.toml" && tsc -b && vite build"#
+    );
+
+    let root_gi = fs::read_to_string(root.join(".gitignore")).unwrap();
+    assert!(root_gi.contains("/target"), "{root_gi}");
+    let web_gi = fs::read_to_string(root.join("web").join(".gitignore")).unwrap();
+    assert!(web_gi.contains("mires-env.d.ts"), "{web_gi}");
+    assert!(!web_gi.contains("/target"), "{web_gi}");
+
+    assert_eq!(report.js_root, Some(PathBuf::from("web")));
+    assert_eq!(report.js_package_manager, JsPackageManager::Pnpm);
+    assert_eq!(
+        next_steps_lines(&report, &opts),
+        vec![
+            "cargo mires types",
+            "cd web",
+            "pnpm install",
+            "pnpm run dev",
+        ]
+    );
+
+    // Second run is a clean no-op.
+    let second = add_to_project_with_cwd(&opts, &root).unwrap();
+    assert!(second
+        .actions
+        .iter()
+        .all(|a| a.status == ActionStatus::Unchanged));
+
+    fs::remove_dir_all(&root).unwrap();
+
+    // 2. Rust root with two child JS apps (`web/` and `admin/`) fails cleanly and touches zero files.
+    let multi = temp_dir("child-js-ambiguous");
+    fs::create_dir_all(multi.join(".git")).unwrap();
+    fs::create_dir_all(multi.join("src")).unwrap();
+    fs::create_dir_all(multi.join("web")).unwrap();
+    fs::create_dir_all(multi.join("admin")).unwrap();
+
+    let orig_cargo = "[package]\nname = \"multi\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    let orig_web_pkg = "{\"name\": \"web\"}\n";
+    let orig_admin_pkg = "{\"name\": \"admin\"}\n";
+    fs::write(multi.join("Cargo.toml"), orig_cargo).unwrap();
+    fs::write(multi.join("src").join("lib.rs"), "").unwrap();
+    fs::write(multi.join("web").join("package.json"), orig_web_pkg).unwrap();
+    fs::write(multi.join("admin").join("package.json"), orig_admin_pkg).unwrap();
+
+    let err = add_to_project_with_cwd(
+        &AddCliOptions {
+            path: PathBuf::from("."),
+            vite: true,
+            ..AddCliOptions::default()
+        },
+        &multi,
+    )
+    .expect_err("multiple child JS dirs must require --js-dir")
+    .to_string();
+    assert!(err.contains("`admin`"), "{err}");
+    assert!(err.contains("`web`"), "{err}");
+    assert!(err.contains("--js-dir"), "{err}");
+    assert!(err.contains("no files were modified"), "{err}");
+    assert_eq!(
+        fs::read_to_string(multi.join("Cargo.toml")).unwrap(),
+        orig_cargo
+    );
+    assert_eq!(
+        fs::read_to_string(multi.join("web").join("package.json")).unwrap(),
+        orig_web_pkg
+    );
+    assert_eq!(
+        fs::read_to_string(multi.join("admin").join("package.json")).unwrap(),
+        orig_admin_pkg
+    );
+    assert!(!multi.join(".gitignore").exists());
+    assert!(!multi.join("web").join("vite.config.ts").exists());
+    assert!(!multi.join("admin").join("vite.config.ts").exists());
+
+    // 3. Explicit `--js-dir web` resolves the ambiguity and touches only `web/`.
+    let explicit_opts = AddCliOptions {
+        path: PathBuf::from("."),
+        js_dir: Some(PathBuf::from("web")),
+        vite: true,
+        ..AddCliOptions::default()
+    };
+    let explicit_report = add_to_project_with_cwd(&explicit_opts, &multi).unwrap();
+    assert_eq!(
+        fs::read_to_string(multi.join("admin").join("package.json")).unwrap(),
+        orig_admin_pkg,
+        "unselected admin/ must remain untouched"
+    );
+    let web_vite = fs::read_to_string(multi.join("web").join("vite.config.ts")).unwrap();
+    assert!(web_vite.contains("crateDir: \"..\""), "{web_vite}");
+    assert_eq!(explicit_report.js_root, Some(PathBuf::from("web")));
+    assert_eq!(
+        next_steps_lines(&explicit_report, &explicit_opts),
+        vec!["cargo mires types", "cd web", "npm install", "npm run dev"]
+    );
+
+    fs::remove_dir_all(&multi).unwrap();
+}
+
+#[test]
+fn explicit_js_dir_supports_sibling_app_bundlers_and_errors_cleanly() {
+    let repo = temp_dir("explicit-js-dir-sibling");
+    let crate_dir = repo.join("crate");
+    let frontend_dir = repo.join("frontend");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(crate_dir.join("src")).unwrap();
+    fs::create_dir_all(&frontend_dir).unwrap();
+
+    let orig_cargo =
+        "[package]\nname = \"sibling-crate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+    fs::write(crate_dir.join("Cargo.toml"), orig_cargo).unwrap();
+    fs::write(crate_dir.join("src").join("lib.rs"), "").unwrap();
+    fs::write(
+        frontend_dir.join("package.json"),
+        "{\n  \"name\": \"frontend\",\n  \"scripts\": {\n    \"typecheck\": \"tsc --noEmit\"\n  },\n  \"devDependencies\": {\n    \"vite\": \"^6.0.0\"\n  }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        frontend_dir.join("vite.config.ts"),
+        "import { defineConfig } from \"vite\";\nexport default defineConfig({ plugins: [] });\n",
+    )
+    .unwrap();
+    fs::write(frontend_dir.join("yarn.lock"), "").unwrap();
+
+    // Missing `--js-dir` fails atomically without modifying Cargo.toml.
+    let missing_err = add_to_project_with_cwd(
+        &AddCliOptions {
+            path: PathBuf::from("."),
+            js_dir: Some(PathBuf::from("..").join("does-not-exist")),
+            vite: true,
+            ..AddCliOptions::default()
+        },
+        &crate_dir,
+    )
+    .expect_err("nonexistent --js-dir must fail")
+    .to_string();
+    assert!(missing_err.contains("does not exist"), "{missing_err}");
+    assert_eq!(
+        fs::read_to_string(crate_dir.join("Cargo.toml")).unwrap(),
+        orig_cargo
+    );
+
+    // `--js-dir` without any bundler flag fails cleanly without modifying Cargo.toml.
+    let no_bundler_err = add_to_project_with_cwd(
+        &AddCliOptions {
+            path: PathBuf::from("."),
+            js_dir: Some(PathBuf::from("..").join("frontend")),
+            ..AddCliOptions::default()
+        },
+        &crate_dir,
+    )
+    .expect_err("--js-dir without bundler flag must fail")
+    .to_string();
+    assert!(no_bundler_err.contains("--js-dir"), "{no_bundler_err}");
+    assert_eq!(
+        fs::read_to_string(crate_dir.join("Cargo.toml")).unwrap(),
+        orig_cargo
+    );
+
+    // Explicit `--js-dir ../frontend` with `--vite`.
+    let rel_frontend = PathBuf::from("..").join("frontend");
+    let vite_opts = AddCliOptions {
+        path: PathBuf::from("."),
+        js_dir: Some(rel_frontend.clone()),
+        vite: true,
+        ..AddCliOptions::default()
+    };
+    let vite_report = add_to_project_with_cwd(&vite_opts, &crate_dir).unwrap();
+    let frontend_vite = fs::read_to_string(frontend_dir.join("vite.config.ts")).unwrap();
+    assert!(
+        frontend_vite.contains("crateDir: \"../crate\""),
+        "{frontend_vite}"
+    );
+    let frontend_pkg: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(frontend_dir.join("package.json")).unwrap())
+            .unwrap();
+    assert_eq!(frontend_pkg["devDependencies"]["unplugin-mires"], "^0.2.1");
+    assert_eq!(
+        frontend_pkg["scripts"]["typecheck"],
+        r#"cargo mires types --manifest-path "../crate/Cargo.toml" && tsc --noEmit"#
+    );
+    assert_eq!(vite_report.js_root, Some(rel_frontend.clone()));
+    assert_eq!(vite_report.js_package_manager, JsPackageManager::Yarn);
+    assert_eq!(
+        next_steps_lines(&vite_report, &vite_opts),
+        vec![
+            "cargo mires types".to_owned(),
+            format!("cd {}", rel_frontend.display()),
+            "yarn install".to_owned(),
+            "yarn dev".to_owned(),
+        ]
+    );
+
+    // Explicit `--js-dir ../next-app` with `--nextjs` and `--js-dir ../esb-app` with `--esbuild`.
+    let next_dir = repo.join("next-app");
+    fs::create_dir_all(&next_dir).unwrap();
+    fs::write(next_dir.join("package.json"), "{\"name\": \"next-app\"}\n").unwrap();
+    add_to_project_with_cwd(
+        &AddCliOptions {
+            path: PathBuf::from("."),
+            js_dir: Some(PathBuf::from("..").join("next-app")),
+            nextjs: true,
+            ..AddCliOptions::default()
+        },
+        &crate_dir,
+    )
+    .unwrap();
+    let next_cfg = fs::read_to_string(next_dir.join("next.config.mjs")).unwrap();
+    assert!(next_cfg.contains("crateDir: \"../crate\""), "{next_cfg}");
+
+    let esb_dir = repo.join("esb-app");
+    fs::create_dir_all(&esb_dir).unwrap();
+    fs::write(esb_dir.join("package.json"), "{\"name\": \"esb-app\"}\n").unwrap();
+    add_to_project_with_cwd(
+        &AddCliOptions {
+            path: PathBuf::from("."),
+            js_dir: Some(PathBuf::from("..").join("esb-app")),
+            esbuild: true,
+            ..AddCliOptions::default()
+        },
+        &crate_dir,
+    )
+    .unwrap();
+    let esb_cfg = fs::read_to_string(esb_dir.join("build.mjs")).unwrap();
+    assert!(esb_cfg.contains("crateDir: \"../crate\""), "{esb_cfg}");
+    assert!(esb_cfg.contains("projectRoot: \".\""), "{esb_cfg}");
+
+    fs::remove_dir_all(&repo).unwrap();
 }

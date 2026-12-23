@@ -160,7 +160,7 @@ source-map = true
 unexpected_cfgs = {{ level = "warn", check-cfg = ['cfg(mires)'] }}
 "#,
             mires = deps.mires,
-            mires_react = deps.mires_react_spec(include_ssr),
+            mires_react = deps.mires_react,
             mires_web = deps.mires_web
         ),
     );

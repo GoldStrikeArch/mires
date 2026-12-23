@@ -2845,12 +2845,21 @@ globalThis.__rt._opaque_prop = (dBuf, dOff, sBuf, sOff, count) => {
 
 globalThis.__rt.copy = (dst, src, count, clone, plain, es) => {
   if (count === 0) return;
-  if (
-    globalThis.__rt._w2 !== null && globalThis.__rt._w2.active &&
-    ((typeof dst === "number" && (dst | 0) < 0) || (typeof src === "number" && (src | 0) < 0))
-  ) {
-    globalThis.__rt._w2.copy(dst, src, count, clone, plain, es);
-    return;
+  if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.active) {
+    const dW2 = typeof dst === "number" && (dst | 0) < 0;
+    const sW2 = typeof src === "number" && (src | 0) < 0;
+    if (dW2 || sW2) {
+      if (es === -1) {
+        if (dW2 && sW2) {
+          globalThis.__rt._w2.copy(dst, src, count, clone, plain, 1);
+        } else {
+          _w2_copy_bool(globalThis.__rt._w2.u8, dst, src, count, dW2);
+        }
+        return;
+      }
+      globalThis.__rt._w2.copy(dst, src, count, clone, plain, es);
+      return;
+    }
   }
   if (globalThis.__rt._opaque_bytes !== null) {
     globalThis.__rt._copy_slow(dst, src, count, clone, plain, true);
@@ -3077,6 +3086,44 @@ globalThis.__rt._copy_slow = (dst, src, count, clone, plain, overlap) => {
   if (down) { for (let i = s.n - 1; i >= 0; i--) put(d.buf, d.off + i, each(s.buf[s.off + i]), dIsHeap); }
   else { for (let i = 0; i < s.n; i++) put(d.buf, d.off + i, each(s.buf[s.off + i]), dIsHeap); }
 };
+// Straddling World-2 <-> World-1 copy for `bool` / `MaybeUninit<bool>` (`es === -1`):
+// maps `0`/`1` to strict JS `false`/`true` when writing into World-1 while preserving
+// raw non-`0`/`1` bytes losslessly in both directions.
+function _w2_copy_bool(u8, dst, src, count, dW2) {
+  if (dW2) {
+    if (typeof src === "number" && globalThis.__rt._live_addrs !== null && src >= 4096) {
+      src = globalThis.__rt.resolve_addr(src);
+    }
+    const s = globalThis.__rt._run(src, count, "copy");
+    const doff = dst & 0x7fffffff;
+    if (typeof s.off === "string") {
+      const v = Object.prototype.hasOwnProperty.call(s.buf, s.off) ? s.buf[s.off] : undefined;
+      u8[doff] = typeof v === "number" ? v & 255 : v ? 1 : 0;
+      return;
+    }
+    for (let i = 0; i < s.n; i++) {
+      const v = s.buf[s.off + i];
+      u8[doff + i] = typeof v === "number" ? v & 255 : v ? 1 : 0;
+    }
+    return;
+  }
+  if (typeof dst === "number" && globalThis.__rt._live_addrs !== null && dst >= 4096) {
+    dst = globalThis.__rt.resolve_addr(dst);
+  }
+  const d = globalThis.__rt._run(dst, count, "copy");
+  const dBlk = globalThis.__rt._blk_get(d.buf);
+  if (dBlk !== undefined && dBlk.es === 1 && dBlk.fresh) dBlk.fresh = false;
+  const soff = src & 0x7fffffff;
+  if (typeof d.off === "string") {
+    const b = u8[soff];
+    globalThis.__rt._set_prop(d.buf, d.off, b === 0 ? false : b === 1 ? true : b);
+    return;
+  }
+  for (let i = 0; i < d.n; i++) {
+    const b = u8[soff + i];
+    d.buf[d.off + i] = b === 0 ? false : b === 1 ? true : b;
+  }
+}
 
 // Whether an element move with no `clone` into `buf` (the buffer of the
 // destination `dst`, the source run being `s`) rebinds each place, an
@@ -3325,12 +3372,21 @@ globalThis.__rt.dyn_from_raw = (data, meta) => {
 // the direction never matters.
 globalThis.__rt.copy_nonoverlapping = (dst, src, count, clone, plain, es) => {
   if (count === 0) return;
-  if (
-    globalThis.__rt._w2 !== null && globalThis.__rt._w2.active &&
-    ((typeof dst === "number" && (dst | 0) < 0) || (typeof src === "number" && (src | 0) < 0))
-  ) {
-    globalThis.__rt._w2.copy(dst, src, count, clone, plain, es);
-    return;
+  if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.active) {
+    const dW2 = typeof dst === "number" && (dst | 0) < 0;
+    const sW2 = typeof src === "number" && (src | 0) < 0;
+    if (dW2 || sW2) {
+      if (es === -1) {
+        if (dW2 && sW2) {
+          globalThis.__rt._w2.copy(dst, src, count, clone, plain, 1);
+        } else {
+          _w2_copy_bool(globalThis.__rt._w2.u8, dst, src, count, dW2);
+        }
+        return;
+      }
+      globalThis.__rt._w2.copy(dst, src, count, clone, plain, es);
+      return;
+    }
   }
   if (globalThis.__rt._opaque_bytes !== null) {
     globalThis.__rt._copy_slow(dst, src, count, clone, plain, false);
@@ -6837,6 +6893,13 @@ globalThis.__rt.pod_view = (p, readFn, writeFn, direct, tag, unwrapTag) => {
       }
     }
   }
+  if (tag === "u2b" || tag === "i2b") {
+    readFn = _byte_to_bool;
+    if (typeof writeFn === "function") writeFn = tag === "i2b" ? _bool_to_i8 : _bool_to_u8;
+  } else if (tag === "b2u" || tag === "b2i") {
+    readFn = tag === "b2i" ? _bool_to_i8 : _bool_to_u8;
+    if (typeof writeFn === "function") writeFn = _byte_to_bool;
+  }
   if (globalThis.__rt._pod_view_of === null) globalThis.__rt._pod_view_of = new WeakMap();
   const isFieldKey = typeof p.$o === "string" || p.$f === 1;
   const wrapSlot = (view, off) => {
@@ -7072,6 +7135,20 @@ globalThis.__rt.pod_view = (p, readFn, writeFn, direct, tag, unwrapTag) => {
   );
   return wrapSlot(view, off);
 };
+// Lossless `u8`/`i8` <-> `bool` view conversions: valid booleans (`0`/`1`) observe strict JS
+// `false`/`true`, while non-`0`/`1` bytes survive untyped copies, `ptr::swap`, and
+// `MaybeUninit<bool>` round-trips without collapsing to `1`.
+function _byte_to_bool(v) {
+  if (v === undefined || typeof v === "boolean") return v;
+  const b = v & 255;
+  return b === 0 ? false : b === 1 ? true : b;
+}
+function _bool_to_u8(v) {
+  return v === undefined ? undefined : typeof v === "number" ? v & 255 : v ? 1 : 0;
+}
+function _bool_to_i8(v) {
+  return v === undefined ? undefined : typeof v === "number" ? (v << 24) >> 24 : v ? 1 : 0;
+}
 
 // Field-offset layout metadata for `(p as *const Agg).byte_add(offset_of!(...)).cast::<Field>()`
 // (e.g. `Option::as_slice` / `Option::as_mut_slice`). Populated lazily by `scale(..., fm)`.

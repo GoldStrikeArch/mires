@@ -432,6 +432,13 @@ globalThis.__rt.pod_view = (p, readFn, writeFn, direct, tag, unwrapTag) => {
       }
     }
   }
+  if (tag === "u2b" || tag === "i2b") {
+    readFn = _byte_to_bool;
+    if (typeof writeFn === "function") writeFn = tag === "i2b" ? _bool_to_i8 : _bool_to_u8;
+  } else if (tag === "b2u" || tag === "b2i") {
+    readFn = tag === "b2i" ? _bool_to_i8 : _bool_to_u8;
+    if (typeof writeFn === "function") writeFn = _byte_to_bool;
+  }
   if (globalThis.__rt._pod_view_of === null) globalThis.__rt._pod_view_of = new WeakMap();
   const isFieldKey = typeof p.$o === "string" || p.$f === 1;
   const wrapSlot = (view, off) => {
@@ -667,6 +674,20 @@ globalThis.__rt.pod_view = (p, readFn, writeFn, direct, tag, unwrapTag) => {
   );
   return wrapSlot(view, off);
 };
+// Lossless `u8`/`i8` <-> `bool` view conversions: valid booleans (`0`/`1`) observe strict JS
+// `false`/`true`, while non-`0`/`1` bytes survive untyped copies, `ptr::swap`, and
+// `MaybeUninit<bool>` round-trips without collapsing to `1`.
+function _byte_to_bool(v) {
+  if (v === undefined || typeof v === "boolean") return v;
+  const b = v & 255;
+  return b === 0 ? false : b === 1 ? true : b;
+}
+function _bool_to_u8(v) {
+  return v === undefined ? undefined : typeof v === "number" ? v & 255 : v ? 1 : 0;
+}
+function _bool_to_i8(v) {
+  return v === undefined ? undefined : typeof v === "number" ? (v << 24) >> 24 : v ? 1 : 0;
+}
 
 // Field-offset layout metadata for `(p as *const Agg).byte_add(offset_of!(...)).cast::<Field>()`
 // (e.g. `Option::as_slice` / `Option::as_mut_slice`). Populated lazily by `scale(..., fm)`.

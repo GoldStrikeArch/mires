@@ -1283,14 +1283,17 @@ export function indexEmittedFiles(report) {
     const chunkPath = path.resolve(chunk.path);
     const chunkMap = chunk.source_map ? path.resolve(chunk.source_map) : null;
     chunksByName.set(chunk.name, { ...chunk, path: chunkPath, source_map: chunkMap });
+    const isSharedChunk = chunk.kind === "shared";
+    const isSharedRuntimeChunk =
+      isSharedChunk && (chunk.name === "runtime" || chunk.name.endsWith(".runtime"));
     emitted.set(chunkPath, {
       path: chunkPath,
       sourceMap: chunkMap,
-      kind: "chunk",
+      kind: isSharedRuntimeChunk ? "runtime" : "chunk",
       isLocalAsset: false,
-      refreshEligible: true,
+      refreshEligible: !isSharedChunk,
     });
-    if (chunk.kind !== "shared") {
+    if (!isSharedChunk) {
       indexDevEsmPartsForModule(chunkPath, emitted);
     }
   }
@@ -1317,6 +1320,22 @@ export function indexEmittedFiles(report) {
     typeof report.manifest.artifacts === "object"
   ) {
     const outDir = path.resolve(report.out_dir);
+    const manifestEntryByPath = new Map();
+    if (report.manifest.entries && typeof report.manifest.entries === "object") {
+      for (const [entryName, entryMeta] of Object.entries(report.manifest.entries)) {
+        if (
+          entryMeta &&
+          typeof entryMeta === "object" &&
+          typeof entryMeta.program === "string" &&
+          entryMeta.program.length > 0
+        ) {
+          manifestEntryByPath.set(path.resolve(outDir, entryMeta.program), {
+            name: entryName,
+            kind: entryMeta.kind ?? null,
+          });
+        }
+      }
+    }
     for (const [relName, artifact] of Object.entries(report.manifest.artifacts)) {
       if (!/\.(?:m?js)$/.test(relName)) {
         continue;
@@ -1327,14 +1346,18 @@ export function indexEmittedFiles(report) {
           artifact && typeof artifact === "object" && typeof artifact.source_map === "string"
             ? path.resolve(outDir, artifact.source_map)
             : null;
+        const manifestEntry = manifestEntryByPath.get(absPath);
         const isRuntimeArtifact =
-          artifact && typeof artifact === "object" && artifact.role === "runtime";
+          (artifact && typeof artifact === "object" && artifact.role === "runtime") ||
+          (manifestEntry?.kind === "shared" &&
+            (manifestEntry.name === "runtime" || manifestEntry.name.endsWith(".runtime")));
+        const isEntryArtifact = manifestEntry?.kind === "entry";
         emitted.set(absPath, {
           path: absPath,
           sourceMap: relMap,
           kind: isRuntimeArtifact ? "runtime" : "chunk",
           isLocalAsset: false,
-          refreshEligible: !isRuntimeArtifact,
+          refreshEligible: !isRuntimeArtifact && isEntryArtifact,
         });
       }
     }

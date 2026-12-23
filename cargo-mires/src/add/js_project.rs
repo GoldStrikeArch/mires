@@ -561,9 +561,15 @@ pub(super) fn plan_esbuild_config_update(
 ) -> Result<()> {
     let existing = find_existing_esbuild_config(js_root);
     let crate_dir_json = json_str(crate_dir_posix);
+    let project_root_opt = if crate_dir_posix == "." {
+        ""
+    } else {
+        "\n      projectRoot: \".\","
+    };
     let extra_opts = deps.js_plugin_extra_options("      ");
-    let plugin_call =
-        format!("miresEsbuildPlugin({{\n      crateDir: {crate_dir_json},{extra_opts}\n    }})");
+    let plugin_call = format!(
+        "miresEsbuildPlugin({{\n      crateDir: {crate_dir_json},{project_root_opt}{extra_opts}\n    }})"
+    );
 
     match existing {
         Some(cfg_path) => {

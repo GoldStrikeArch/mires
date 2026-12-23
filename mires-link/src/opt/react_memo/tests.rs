@@ -28960,3 +28960,1236 @@ fn custom_hook_use_previous_ref_and_uninlined_boxref_helpers_fail_closed() {
         );
     }
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "PreAbi unit test verifying BoxRef/BoxAlive non-Freeze payload rejection while Freeze struct and Rc<Freeze> preserve memoization"
+)]
+fn boxref_non_freeze_payload_not_cached_while_freeze_pair_and_rc_freeze_memoize() {
+    use crate::jir::types::{
+        FieldDescriptor, FieldIdx, FieldKey, HeapAllocator, StructCandidate, StructMeta,
+        TransparentField,
+    };
+
+    let mut env = HostMutTestEnv::new();
+    let e = FuncBuilder::ENTRY;
+    let s_boxref = env.interns.intern_str(HostIntrinsic::BoxRef.section_name());
+    let s_boxalive = env
+        .interns
+        .intern_str(HostIntrinsic::BoxAlive.section_name());
+    let s_pair = env.interns.intern_str("Pair");
+    let s_a = env.interns.intern_str("a");
+    let s_b = env.interns.intern_str("b");
+    let s_cell = env.interns.intern_str("Cell");
+    let s_ucell = env.interns.intern_str("UnsafeCell");
+    let s_value = env.interns.intern_str("value");
+    let s_hbox = env.interns.intern_str("HostBox");
+    let s_handle = env.interns.intern_str("handle");
+    let s_rc = env.interns.intern_str("Rc");
+
+    const PAIR: TypeId = TypeId(40);
+    const REF_PAIR: TypeId = TypeId(41);
+    const UNSAFE_CELL_U32: TypeId = TypeId(42);
+    const CELL_U32: TypeId = TypeId(43);
+    const REF_CELL_U32: TypeId = TypeId(44);
+    const HOST_BOX_U32: TypeId = TypeId(45);
+    const REF_HOST_BOX_U32: TypeId = TypeId(46);
+    const RC_PAIR: TypeId = TypeId(47);
+    const REF_RC_PAIR: TypeId = TypeId(48);
+    const RC_CELL: TypeId = TypeId(49);
+    const REF_RC_CELL: TypeId = TypeId(50);
+    const CLOS_PAIR: TypeId = TypeId(51);
+    const CLOS_CELL: TypeId = TypeId(52);
+    const CLOS_HBOX: TypeId = TypeId(53);
+    const CLOS_RC_PAIR: TypeId = TypeId(54);
+    const CLOS_RC_CELL: TypeId = TypeId(55);
+
+    let nz4 = std::num::NonZeroU64::new(4).unwrap();
+    let nz8 = std::num::NonZeroU64::new(8).unwrap();
+
+    let mk_entry = |name: &str, args: Vec<TypeId>, res: TypeId| ItemEntry {
+        name: name.to_owned(),
+        params: Some(args.len()),
+        result: Some(res),
+        arguments: args,
+        caller_location: false,
+        caller_location_def: None,
+        is_core: false,
+        is_zst_closure_receiver: false,
+        standard: None,
+    };
+
+    env.interns.intern_type(TypeDescriptor {
+        id: PAIR,
+        name: Some(s_pair),
+        kind: TypeKind::Adt {
+            def: synthetic_def(7001),
+            args: Vec::new(),
+            kind: AdtKind::Struct {
+                name: s_pair,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_a),
+                        ty: U32,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_b),
+                        ty: U32,
+                        offset: 4,
+                    },
+                ]),
+                meta: StructMeta::default(),
+            },
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+        },
+        layout: LayoutFacts::sized(8, nz4),
+        js: JsFacts::plain(PAIR),
+    });
+    env.interns.intern_type(TypeDescriptor {
+        id: UNSAFE_CELL_U32,
+        name: Some(s_ucell),
+        kind: TypeKind::Adt {
+            def: synthetic_def(7002),
+            args: vec![U32],
+            kind: AdtKind::Struct {
+                name: s_ucell,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(s_value),
+                    ty: U32,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts {
+            transparent: Some(TransparentField {
+                field: FieldIdx(0),
+                ty: U32,
+            }),
+            ..JsFacts::plain(U32)
+        },
+    });
+    env.interns.intern_type(TypeDescriptor {
+        id: CELL_U32,
+        name: Some(s_cell),
+        kind: TypeKind::Adt {
+            def: synthetic_def(7003),
+            args: vec![U32],
+            kind: AdtKind::Struct {
+                name: s_cell,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(s_value),
+                    ty: UNSAFE_CELL_U32,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts {
+            transparent: Some(TransparentField {
+                field: FieldIdx(0),
+                ty: UNSAFE_CELL_U32,
+            }),
+            ..JsFacts::plain(U32)
+        },
+    });
+    env.interns.intern_type(TypeDescriptor {
+        id: HOST_BOX_U32,
+        name: Some(s_hbox),
+        kind: TypeKind::Adt {
+            def: synthetic_def(7004),
+            args: vec![U32],
+            kind: AdtKind::Struct {
+                name: s_hbox,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(s_handle),
+                    ty: JS_VAL,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts {
+            transparent: Some(TransparentField {
+                field: FieldIdx(0),
+                ty: JS_VAL,
+            }),
+            peeled: U32,
+            ..JsFacts::plain(U32)
+        },
+    });
+
+    for (rc_id, arg_ty, def_h) in [(RC_PAIR, PAIR, 7005_u64), (RC_CELL, CELL_U32, 7006_u64)] {
+        env.interns.intern_type(TypeDescriptor {
+            id: rc_id,
+            name: Some(s_rc),
+            kind: TypeKind::Adt {
+                def: synthetic_def(def_h),
+                args: vec![arg_ty],
+                kind: AdtKind::Struct {
+                    name: s_rc,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_value),
+                        ty: U32,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Rc(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+            },
+            layout: LayoutFacts::sized(8, nz8),
+            js: JsFacts {
+                transparent: Some(TransparentField {
+                    field: FieldIdx(0),
+                    ty: U32,
+                }),
+                ..JsFacts::plain(rc_id)
+            },
+        });
+    }
+
+    for (ref_id, pointee) in [
+        (REF_PAIR, PAIR),
+        (REF_CELL_U32, CELL_U32),
+        (REF_HOST_BOX_U32, HOST_BOX_U32),
+        (REF_RC_PAIR, RC_PAIR),
+        (REF_RC_CELL, RC_CELL),
+    ] {
+        env.interns.intern_type(TypeDescriptor {
+            id: ref_id,
+            name: None,
+            kind: TypeKind::Reference {
+                mutable: false,
+                pointee,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(ref_id),
+        });
+    }
+
+    let clos_specs = [
+        (CLOS_PAIR, REF_PAIR, "clos_pair", 7101_u64),
+        (CLOS_CELL, REF_CELL_U32, "clos_cell", 7102_u64),
+        (CLOS_HBOX, REF_HOST_BOX_U32, "clos_hbox", 7103_u64),
+        (CLOS_RC_PAIR, REF_RC_PAIR, "clos_rc_pair", 7104_u64),
+        (CLOS_RC_CELL, REF_RC_CELL, "clos_rc_cell", 7105_u64),
+    ];
+    for &(cid, _, _, def_h) in &clos_specs {
+        env.interns.intern_type(TypeDescriptor {
+            id: cid,
+            name: None,
+            kind: TypeKind::Closure {
+                def: synthetic_def(def_h),
+                upvars: Vec::new(),
+                fn_pointer_shim: None,
+            },
+            layout: LayoutFacts::zst(),
+            js: JsFacts::plain(cid),
+        });
+    }
+
+    let mut table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+    let mut funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> = BTreeMap::new();
+    let mut live: BTreeSet<JsName> = BTreeSet::new();
+    let mut items = ItemIndex::new();
+    let mut add_fn = |name: &str, item_id: ItemId, func: Func| {
+        let jn = JsName::new(name.to_owned());
+        table.insert(jn.clone(), mk_item(name, item_id, &env.interns, &[]));
+        let verified = func
+            .into_verified::<PreAbi>(&env.interns.types)
+            .unwrap_or_else(|err| panic!("{name} verifies: {err:?}"));
+        funcs.insert(jn.clone(), Ok(verified));
+        live.insert(jn);
+    };
+
+    // Build nontrivial pure closure bodies for each payload type.
+    for &(cid, ref_ty, cname, def_h) in &clos_specs {
+        let item_id = ItemId {
+            definition: synthetic_def(def_h),
+            instantiation: cid.0,
+        };
+        let mut b = FuncBuilder::new(item_id, HostMutTestEnv::sig(vec![cid, ref_ty], U32));
+        let _env_p = b.param(cid, O);
+        let _payload = b.param(ref_ty, O);
+        let one = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            U32,
+            O,
+        );
+        let mut acc = one;
+        for _ in 0..8 {
+            acc = b.op(
+                e,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: acc,
+                    r: one,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+        }
+        b.terminate(e, RTerm::Return(Some(acc)));
+        add_fn(cname, item_id, b.finish());
+        items.insert(item_id, mk_entry(cname, vec![cid, ref_ty], U32));
+    }
+
+    // Build components calling `BoxRef(state, clos)` and rendering `<div>{val}</div>`.
+    let comp_specs = [
+        ("comp_state_pair", CLOS_PAIR, 7201_u64),
+        ("comp_state_cell", CLOS_CELL, 7202_u64),
+        ("comp_state_host_box", CLOS_HBOX, 7203_u64),
+        ("comp_state_rc_pair", CLOS_RC_PAIR, 7204_u64),
+        ("comp_state_rc_cell", CLOS_RC_CELL, 7205_u64),
+    ];
+    for &(comp_name, cid, hash) in &comp_specs {
+        let mut b = FuncBuilder::new(
+            HostMutTestEnv::item_id(hash),
+            HostMutTestEnv::sig(vec![JS_VAL], JS_VAL),
+        );
+        let state = b.param(JS_VAL, O);
+        let _c0 = env.emit_c0(&mut b, hash * 10);
+        let clos = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: cid,
+                variant: 0,
+                active_field: None,
+                fields: Vec::new(),
+            },
+            cid,
+            O,
+        );
+        let read_v =
+            HostMutTestEnv::marker(&mut b, hash * 10 + 1, s_boxref, vec![state, clos], U32);
+        let k_children = env.const_str(&mut b, env.s_children);
+        let props = HostMutTestEnv::marker(
+            &mut b,
+            hash * 10 + 2,
+            env.s_objlit,
+            vec![k_children, read_v],
+            JS_VAL,
+        );
+        let div = env.const_str(&mut b, env.s_div);
+        let el = HostMutTestEnv::ext(
+            &mut b,
+            hash * 10 + 3,
+            env.s_jsx,
+            env.jsx_bytes,
+            vec![div, props],
+        );
+        b.terminate(e, RTerm::Return(Some(el)));
+        add_fn(comp_name, HostMutTestEnv::item_id(hash), b.finish());
+    }
+
+    // Component calling `BoxAlive(state)` and rendering `<div>{alive}</div>`.
+    {
+        let mut b = FuncBuilder::new(
+            HostMutTestEnv::item_id(7206),
+            HostMutTestEnv::sig(vec![JS_VAL], JS_VAL),
+        );
+        let state = b.param(JS_VAL, O);
+        let _c0 = env.emit_c0(&mut b, 72060);
+        let alive = HostMutTestEnv::marker(&mut b, 72061, s_boxalive, vec![state], BOOL);
+        let k_children = env.const_str(&mut b, env.s_children);
+        let props =
+            HostMutTestEnv::marker(&mut b, 72062, env.s_objlit, vec![k_children, alive], JS_VAL);
+        let div = env.const_str(&mut b, env.s_div);
+        let el = HostMutTestEnv::ext(&mut b, 72063, env.s_jsx, env.jsx_bytes, vec![div, props]);
+        b.terminate(e, RTerm::Return(Some(el)));
+        add_fn("comp_box_alive", HostMutTestEnv::item_id(7206), b.finish());
+    }
+
+    let heap = HeapPlan::default();
+    let _outcome = super::run(&mut table, &mut funcs, &live, &items, &heap);
+
+    let intrinsic_runs_in_entry = |name: &str, intr: HostIntrinsic| -> bool {
+        let jn = JsName::from(name);
+        let out_fn = funcs[&jn].as_ref().unwrap();
+        let out_ins = table[&jn].jir.interns().unwrap();
+        out_fn
+            .verify(&out_ins.types)
+            .unwrap_or_else(|err| panic!("{name} verifies: {err:?}"));
+        out_fn.blocks[RBlockId(0)]
+            .all_ops()
+            .any(|op| call_host_intrinsic(op, out_ins) == Some(intr))
+    };
+
+    assert!(
+        !intrinsic_runs_in_entry("comp_state_pair", HostIntrinsic::BoxRef),
+        "State<Pair> (deeply Freeze) BoxRef MUST still be memoized inside a cache miss block"
+    );
+    assert!(
+        !intrinsic_runs_in_entry("comp_state_rc_pair", HostIntrinsic::BoxRef),
+        "State<Rc<Pair>> (Rc of deeply Freeze) BoxRef MUST still be memoized inside a cache miss block"
+    );
+    assert!(
+        intrinsic_runs_in_entry("comp_state_cell", HostIntrinsic::BoxRef),
+        "State<Cell<u32>> BoxRef MUST execute unconditionally in entry (never cached on handle identity)"
+    );
+    assert!(
+        intrinsic_runs_in_entry("comp_state_host_box", HostIntrinsic::BoxRef),
+        "State<HostBox<u32>> BoxRef MUST execute unconditionally in entry (never cached on handle identity)"
+    );
+    assert!(
+        intrinsic_runs_in_entry("comp_state_rc_cell", HostIntrinsic::BoxRef),
+        "State<Rc<Cell<u32>>> BoxRef MUST execute unconditionally in entry (never cached on handle identity)"
+    );
+    assert!(
+        intrinsic_runs_in_entry("comp_box_alive", HostIntrinsic::BoxAlive),
+        "BoxAlive MUST execute unconditionally in entry (never cached on handle identity)"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "PreAbi unit test verifying RefEnum variant-0, opaque Ref (RefMap), and opaque HostBox (BoxTls) fail closed while State<Freeze> preserves memoization"
+)]
+fn ref_enum_variant0_and_opaque_ref_and_host_box_fail_closed_while_state_preserves_memo() {
+    use crate::jir::types::{
+        EnumMeta, EnumTagLayout, FieldDescriptor, FieldIdx, FieldKey, StructMeta, TransparentField,
+        VariantDescriptor,
+    };
+
+    let mut env = HostMutTestEnv::new();
+    let e = FuncBuilder::ENTRY;
+    let s_boxref = env.interns.intern_str(HostIntrinsic::BoxRef.section_name());
+    let s_boxmut = env.interns.intern_str(HostIntrinsic::BoxMut.section_name());
+    let s_read = env.interns.intern_str(HostIntrinsic::Read.section_name());
+    let s_use_state = env.interns.intern_str("useState");
+    let use_state_bytes = env
+        .interns
+        .intern_bytes(&encode_extern("react", "useState"));
+    let s_use_ref = env.interns.intern_str("useRef");
+    let use_ref_bytes = env.interns.intern_bytes(&encode_extern("react", "useRef"));
+    let s_map_get = env.interns.intern_str("map_get_ref");
+    let map_get_bytes = env.interns.intern_bytes(&encode_extern("host", "mapGet"));
+    let s_tls_get = env.interns.intern_str("tls_get_host_box");
+    let tls_get_bytes = env.interns.intern_bytes(&encode_extern("host", "tlsGet"));
+    let s_use_ref_u32 = env.interns.intern_str("use_ref_u32");
+    let s_use_state_u32 = env.interns.intern_str("use_state_u32");
+    let s_hb_from_val = env.interns.intern_str("host_box_from_value");
+    let s_hb_with_ref = env.interns.intern_str("host_box_with_ref");
+    let s_hbox = env.interns.intern_str("HostBox");
+    let s_ref = env.interns.intern_str("Ref");
+    let s_state = env.interns.intern_str("State");
+    let s_slot = env.interns.intern_str("Slot");
+    let s_v0 = env.interns.intern_str("A");
+    let s_v1 = env.interns.intern_str("B");
+
+    const HOST_BOX_TY: TypeId = TypeId(60);
+    const REF_HOST_BOX_TY: TypeId = TypeId(61);
+    const REF_TY: TypeId = TypeId(62);
+    const STATE_TY: TypeId = TypeId(63);
+    const SLOT_ENUM: TypeId = TypeId(64);
+    const REF_U32: TypeId = TypeId(65);
+    const MUT_REF_U32: TypeId = TypeId(66);
+    const READ_CLOS: TypeId = TypeId(67);
+    const MUT_CLOS: TypeId = TypeId(68);
+
+    let nz4 = std::num::NonZeroU64::new(4).unwrap();
+    let nz8 = std::num::NonZeroU64::new(8).unwrap();
+
+    let mk_entry = |name: &str, args: Vec<TypeId>, res: TypeId| ItemEntry {
+        name: name.to_owned(),
+        params: Some(args.len()),
+        result: Some(res),
+        arguments: args,
+        caller_location: false,
+        caller_location_def: None,
+        is_core: false,
+        is_zst_closure_receiver: false,
+        standard: None,
+    };
+
+    for (tid, name, def_h) in [
+        (HOST_BOX_TY, s_hbox, 8001_u64),
+        (REF_TY, s_ref, 8002_u64),
+        (STATE_TY, s_state, 8003_u64),
+    ] {
+        env.interns.intern_type(TypeDescriptor {
+            id: tid,
+            name: Some(name),
+            kind: TypeKind::Adt {
+                def: synthetic_def(def_h),
+                args: vec![U32],
+                kind: AdtKind::Struct {
+                    name,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: JS_VAL,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts {
+                transparent: Some(TransparentField {
+                    field: FieldIdx(0),
+                    ty: JS_VAL,
+                }),
+                peeled: U32,
+                ..JsFacts::plain(U32)
+            },
+        });
+    }
+
+    env.interns.intern_type(TypeDescriptor {
+        id: SLOT_ENUM,
+        name: Some(s_slot),
+        kind: TypeKind::Adt {
+            def: synthetic_def(8004),
+            args: Vec::new(),
+            kind: AdtKind::Enum {
+                variants: IndexVec::from(vec![
+                    VariantDescriptor {
+                        name: s_v0,
+                        logical_discr: 0,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: REF_TY,
+                            offset: 4,
+                        }]),
+                    },
+                    VariantDescriptor {
+                        name: s_v1,
+                        logical_discr: 1,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: U32,
+                            offset: 4,
+                        }]),
+                    },
+                ]),
+                tag_layout: EnumTagLayout::None,
+                result_ok_variant: None,
+                tag_key: None,
+                meta: EnumMeta::default(),
+            },
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+        },
+        layout: LayoutFacts::sized(8, nz8),
+        js: JsFacts::plain(SLOT_ENUM),
+    });
+
+    for (rid, pointee, mutable) in [
+        (REF_HOST_BOX_TY, HOST_BOX_TY, false),
+        (REF_U32, U32, false),
+        (MUT_REF_U32, U32, true),
+    ] {
+        env.interns.intern_type(TypeDescriptor {
+            id: rid,
+            name: None,
+            kind: TypeKind::Reference { mutable, pointee },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(rid),
+        });
+    }
+
+    let d_read = synthetic_def(8101);
+    let d_mut = synthetic_def(8102);
+    for (cid, def) in [(READ_CLOS, d_read), (MUT_CLOS, d_mut)] {
+        env.interns.intern_type(TypeDescriptor {
+            id: cid,
+            name: None,
+            kind: TypeKind::Closure {
+                def,
+                upvars: Vec::new(),
+                fn_pointer_shim: None,
+            },
+            layout: LayoutFacts::zst(),
+            js: JsFacts::plain(cid),
+        });
+    }
+
+    let mut table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+    let mut funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> = BTreeMap::new();
+    let mut live: BTreeSet<JsName> = BTreeSet::new();
+    let c_import = JsName::new(mires_jsast::host::extern_import_name(
+        "react/compiler-runtime",
+        "c",
+    ));
+    live.insert(c_import);
+    let mut items = ItemIndex::new();
+    let mut add_fn = |name: &str, item_id: ItemId, func: Func, deps: &[&str]| {
+        let jn = JsName::new(name.to_owned());
+        table.insert(jn.clone(), mk_item(name, item_id, &env.interns, deps));
+        let verified = func
+            .into_verified::<PreAbi>(&env.interns.types)
+            .unwrap_or_else(|err| panic!("{name} verifies: {err:?}"));
+        funcs.insert(jn.clone(), Ok(verified));
+        live.insert(jn);
+    };
+
+    // Nontrivial pure `read_u32_clos(env, x: &u32) -> u32`.
+    {
+        let item_id = ItemId {
+            definition: d_read,
+            instantiation: READ_CLOS.0,
+        };
+        let mut b = FuncBuilder::new(item_id, HostMutTestEnv::sig(vec![READ_CLOS, REF_U32], U32));
+        let _env_p = b.param(READ_CLOS, O);
+        let x = b.param(REF_U32, O);
+        let mut acc = b.op(e, OpKind::Deref(x), U32, O);
+        let one = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            U32,
+            O,
+        );
+        for _ in 0..8 {
+            acc = b.op(
+                e,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: acc,
+                    r: one,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+        }
+        b.terminate(e, RTerm::Return(Some(acc)));
+        add_fn("read_u32_clos", item_id, b.finish(), &[]);
+        items.insert(
+            item_id,
+            mk_entry("read_u32_clos", vec![READ_CLOS, REF_U32], U32),
+        );
+    }
+
+    // `mut_u32_clos(env, x: &mut u32) -> ()`.
+    {
+        let item_id = ItemId {
+            definition: d_mut,
+            instantiation: MUT_CLOS.0,
+        };
+        let mut b = FuncBuilder::new(
+            item_id,
+            HostMutTestEnv::sig(vec![MUT_CLOS, MUT_REF_U32], UNIT),
+        );
+        let _env_p = b.param(MUT_CLOS, O);
+        let _x = b.param(MUT_REF_U32, O);
+        let u = b.op(e, OpKind::Const(ConstTree::Unit), UNIT, O);
+        b.terminate(e, RTerm::Return(Some(u)));
+        add_fn("mut_u32_clos", item_id, b.finish(), &[]);
+        items.insert(
+            item_id,
+            mk_entry("mut_u32_clos", vec![MUT_CLOS, MUT_REF_U32], UNIT),
+        );
+    }
+
+    // Helper mutating `HostBox<u32>` via `BoxMut` (puts `HostBox` into both `mutable_box_adt_defs`
+    // and `host_box_adt_defs`, matching a crate that mutates a `HostBox` in a click handler).
+    {
+        let item_id = HostMutTestEnv::item_id(8201);
+        let mut b = FuncBuilder::new(item_id, HostMutTestEnv::sig(vec![HOST_BOX_TY], UNIT));
+        let hb = b.param(HOST_BOX_TY, O);
+        let mclos = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: MUT_CLOS,
+                variant: 0,
+                active_field: None,
+                fields: Vec::new(),
+            },
+            MUT_CLOS,
+            O,
+        );
+        let _ = HostMutTestEnv::marker(&mut b, 82011, s_boxmut, vec![hb, mclos], UNIT);
+        let u = b.op(e, OpKind::Const(ConstTree::Unit), UNIT, O);
+        b.terminate(e, RTerm::Return(Some(u)));
+        add_fn("mutate_host_box", item_id, b.finish(), &["mut_u32_clos"]);
+    }
+
+    // `use_ref_u32() -> Ref<u32>` (puts `Ref` into dedicated `mutable_box_adt_defs`).
+    {
+        let item_id = HostMutTestEnv::item_id(8202);
+        let mut b = FuncBuilder::new(item_id, HostMutTestEnv::sig(Vec::new(), REF_TY));
+        let raw = HostMutTestEnv::ext(&mut b, 82021, s_use_ref, use_ref_bytes, Vec::new());
+        let r = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: REF_TY,
+                variant: 0,
+                active_field: None,
+                fields: vec![raw],
+            },
+            REF_TY,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(r)));
+        add_fn("use_ref_u32", item_id, b.finish(), &[]);
+    }
+
+    // `use_state_u32() -> State<u32>` (non-mutable nominal ADT).
+    {
+        let item_id = HostMutTestEnv::item_id(8203);
+        let mut b = FuncBuilder::new(item_id, HostMutTestEnv::sig(Vec::new(), STATE_TY));
+        let raw = HostMutTestEnv::ext(&mut b, 82031, s_use_state, use_state_bytes, Vec::new());
+        let st = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: STATE_TY,
+                variant: 0,
+                active_field: None,
+                fields: vec![raw],
+            },
+            STATE_TY,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(st)));
+        add_fn("use_state_u32", item_id, b.finish(), &[]);
+    }
+
+    // `host_box_from_value(v: JsValue) -> HostBox<u32>` (forwarding helper, as in `mires`).
+    {
+        let item_id = HostMutTestEnv::item_id(8204);
+        let mut b = FuncBuilder::new(item_id, HostMutTestEnv::sig(vec![JS_VAL], HOST_BOX_TY));
+        let v = b.param(JS_VAL, O);
+        let rd = HostMutTestEnv::marker(&mut b, 82041, s_read, vec![v], JS_VAL);
+        let hb = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: HOST_BOX_TY,
+                variant: 0,
+                active_field: None,
+                fields: vec![rd],
+            },
+            HOST_BOX_TY,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(hb)));
+        add_fn("host_box_from_value", item_id, b.finish(), &[]);
+    }
+
+    // `host_box_with_ref(b: &HostBox<u32>) -> u32` (uninlined render-pure nontrivial reader).
+    {
+        let item_id = HostMutTestEnv::item_id(8205);
+        let mut b = FuncBuilder::new(item_id, HostMutTestEnv::sig(vec![REF_HOST_BOX_TY], U32));
+        let hb_ref = b.param(REF_HOST_BOX_TY, O);
+        let hb = b.op(e, OpKind::Deref(hb_ref), HOST_BOX_TY, O);
+        let clos = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: READ_CLOS,
+                variant: 0,
+                active_field: None,
+                fields: Vec::new(),
+            },
+            READ_CLOS,
+            O,
+        );
+        let out = HostMutTestEnv::marker(&mut b, 82051, s_boxref, vec![hb, clos], U32);
+        b.terminate(e, RTerm::Return(Some(out)));
+        add_fn("host_box_with_ref", item_id, b.finish(), &["read_u32_clos"]);
+    }
+
+    // 1. `comp_ref_enum` (`RefEnum` pattern): `Slot::A(r)` (variant 0!) merged with `Slot::B(n)`
+    //    at a block param, projected via `Field { variant: Some(0), field: 0 }`, then `BoxRef`.
+    {
+        let item_id = HostMutTestEnv::item_id(8301);
+        let mut b = FuncBuilder::new(item_id, HostMutTestEnv::sig(vec![BOOL, U32], JS_VAL));
+        let cond = b.param(BOOL, O);
+        let n = b.param(U32, O);
+        let _c0 = env.emit_c0(&mut b, 83010);
+        let r = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(8202),
+                    link_name: s_use_ref_u32,
+                },
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            REF_TY,
+            O,
+        );
+        let b_a = b.block();
+        let b_b = b.block();
+        let b_join = b.block();
+        let s_phi = b.block_param(b_join, SLOT_ENUM, O);
+        b.terminate(
+            e,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase {
+                    value: 1,
+                    target: BlockTarget::bare(b_a),
+                }],
+                default: BlockTarget::bare(b_b),
+            },
+        );
+        let slot_a = b.op(
+            b_a,
+            OpKind::Aggregate {
+                ty: SLOT_ENUM,
+                variant: 0,
+                active_field: None,
+                fields: vec![r],
+            },
+            SLOT_ENUM,
+            O,
+        );
+        b.terminate(b_a, RTerm::Goto(BlockTarget::new(b_join, vec![slot_a])));
+        let slot_b = b.op(
+            b_b,
+            OpKind::Aggregate {
+                ty: SLOT_ENUM,
+                variant: 1,
+                active_field: None,
+                fields: vec![n],
+            },
+            SLOT_ENUM,
+            O,
+        );
+        b.terminate(b_b, RTerm::Goto(BlockTarget::new(b_join, vec![slot_b])));
+
+        let r_unpacked = b.op(
+            b_join,
+            OpKind::Field {
+                base: s_phi,
+                variant: Some(0),
+                field: 0,
+            },
+            REF_TY,
+            O,
+        );
+        let r_raw = b.op(
+            b_join,
+            OpKind::Field {
+                base: r_unpacked,
+                variant: None,
+                field: 0,
+            },
+            JS_VAL,
+            O,
+        );
+        let hb = b.op(
+            b_join,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(8204),
+                    link_name: s_hb_from_val,
+                },
+                args: vec![r_raw],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            HOST_BOX_TY,
+            O,
+        );
+        let clos = b.op(
+            b_join,
+            OpKind::Aggregate {
+                ty: READ_CLOS,
+                variant: 0,
+                active_field: None,
+                fields: Vec::new(),
+            },
+            READ_CLOS,
+            O,
+        );
+        let read_v = b.op(
+            b_join,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(83011),
+                    link_name: s_boxref,
+                },
+                args: vec![hb, clos],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Marker {
+                    section: s_boxref,
+                    def: synthetic_def(83011),
+                    helpers: Vec::new(),
+                }),
+            },
+            U32,
+            O,
+        );
+        let k_children = b.op(
+            b_join,
+            OpKind::Const(ConstTree::Str(env.s_children)),
+            env.ref_str,
+            O,
+        );
+        let props = b.op(
+            b_join,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(83012),
+                    link_name: env.s_objlit,
+                },
+                args: vec![k_children, read_v],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Marker {
+                    section: env.s_objlit,
+                    def: synthetic_def(83012),
+                    helpers: Vec::new(),
+                }),
+            },
+            JS_VAL,
+            O,
+        );
+        let div = b.op(
+            b_join,
+            OpKind::Const(ConstTree::Str(env.s_div)),
+            env.ref_str,
+            O,
+        );
+        let el = b.op(
+            b_join,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(83013),
+                    link_name: env.s_jsx,
+                },
+                args: vec![div, props],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Extern(env.jsx_bytes)),
+            },
+            JS_VAL,
+            O,
+        );
+        b.terminate(b_join, RTerm::Return(Some(el)));
+        add_fn(
+            "comp_ref_enum",
+            item_id,
+            b.finish(),
+            &["use_ref_u32", "host_box_from_value", "read_u32_clos"],
+        );
+    }
+
+    // 2. `hook_ref_map` (`RefMap`/`RefHashMap` pattern in `release-fast`): opaque call returning
+    //    `Ref<u32>` -> `host_box_from_value` -> uninlined `host_box_with_ref` in a custom hook.
+    {
+        let item_id = HostMutTestEnv::item_id(8302);
+        let mut b = FuncBuilder::new(item_id, HostMutTestEnv::sig(vec![U32], U32));
+        let k = b.param(U32, O);
+        let _st = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(8203),
+                    link_name: s_use_state_u32,
+                },
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            STATE_TY,
+            O,
+        );
+        let r_opaque = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(83021),
+                    link_name: s_map_get,
+                },
+                args: vec![k],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Extern(map_get_bytes)),
+            },
+            REF_TY,
+            O,
+        );
+        let r_raw = b.op(
+            e,
+            OpKind::Field {
+                base: r_opaque,
+                variant: None,
+                field: 0,
+            },
+            JS_VAL,
+            O,
+        );
+        let hb = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(8204),
+                    link_name: s_hb_from_val,
+                },
+                args: vec![r_raw],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            HOST_BOX_TY,
+            O,
+        );
+        let hb_cell = b.cell(HOST_BOX_TY, false, O);
+        b.effect(e, OpKind::CellAlloc(hb_cell), O);
+        b.effect(
+            e,
+            OpKind::CellStore {
+                cell: hb_cell,
+                v: hb,
+            },
+            O,
+        );
+        let hb_ref = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Cell(hb_cell),
+                path: Vec::new(),
+                mutable: false,
+            },
+            REF_HOST_BOX_TY,
+            O,
+        );
+        let out = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(8205),
+                    link_name: s_hb_with_ref,
+                },
+                args: vec![hb_ref],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            U32,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(out)));
+        add_fn(
+            "hook_ref_map",
+            item_id,
+            b.finish(),
+            &["use_state_u32", "host_box_from_value", "host_box_with_ref"],
+        );
+    }
+
+    // 3. `hook_box_tls` (`BoxTls` pattern in `release-fast`): opaque call returning `HostBox<u32>`
+    //    -> direct `BoxRef` in a custom hook.
+    {
+        let item_id = HostMutTestEnv::item_id(8303);
+        let mut b = FuncBuilder::new(item_id, HostMutTestEnv::sig(Vec::new(), U32));
+        let _st = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(8203),
+                    link_name: s_use_state_u32,
+                },
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            STATE_TY,
+            O,
+        );
+        let hb_tls = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(83031),
+                    link_name: s_tls_get,
+                },
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Extern(tls_get_bytes)),
+            },
+            HOST_BOX_TY,
+            O,
+        );
+        let clos = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: READ_CLOS,
+                variant: 0,
+                active_field: None,
+                fields: Vec::new(),
+            },
+            READ_CLOS,
+            O,
+        );
+        let out = HostMutTestEnv::marker(&mut b, 83032, s_boxref, vec![hb_tls, clos], U32);
+        b.terminate(e, RTerm::Return(Some(out)));
+        add_fn(
+            "hook_box_tls",
+            item_id,
+            b.finish(),
+            &["use_state_u32", "read_u32_clos"],
+        );
+    }
+
+    // 4. Positive control: `comp_state_with_positive` in the SAME program (where `HostBox` IS
+    //    mutated!) converts `State<u32>` -> `HostBox<u32>` via `host_box_from_value` and reads
+    //    via `BoxRef` -> MUST STILL MEMOIZE!
+    {
+        let item_id = HostMutTestEnv::item_id(8304);
+        let mut b = FuncBuilder::new(item_id, HostMutTestEnv::sig(Vec::new(), JS_VAL));
+        let _c0 = env.emit_c0(&mut b, 83040);
+        let st = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(8203),
+                    link_name: s_use_state_u32,
+                },
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            STATE_TY,
+            O,
+        );
+        let st_raw = b.op(
+            e,
+            OpKind::Field {
+                base: st,
+                variant: None,
+                field: 0,
+            },
+            JS_VAL,
+            O,
+        );
+        let hb = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(8204),
+                    link_name: s_hb_from_val,
+                },
+                args: vec![st_raw],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            HOST_BOX_TY,
+            O,
+        );
+        let clos = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: READ_CLOS,
+                variant: 0,
+                active_field: None,
+                fields: Vec::new(),
+            },
+            READ_CLOS,
+            O,
+        );
+        let read_v = HostMutTestEnv::marker(&mut b, 83041, s_boxref, vec![hb, clos], U32);
+        let k_children = env.const_str(&mut b, env.s_children);
+        let props = HostMutTestEnv::marker(
+            &mut b,
+            83042,
+            env.s_objlit,
+            vec![k_children, read_v],
+            JS_VAL,
+        );
+        let div = env.const_str(&mut b, env.s_div);
+        let el = HostMutTestEnv::ext(&mut b, 83043, env.s_jsx, env.jsx_bytes, vec![div, props]);
+        b.terminate(e, RTerm::Return(Some(el)));
+        add_fn(
+            "comp_state_with_positive",
+            item_id,
+            b.finish(),
+            &["use_state_u32", "host_box_from_value", "read_u32_clos"],
+        );
+    }
+
+    let heap = HeapPlan::default();
+    let _outcome = super::run(&mut table, &mut funcs, &live, &items, &heap);
+
+    // Check `comp_ref_enum`: `BoxRef` must NOT be gated by a memo cache check (must stay in the
+    // join block, not inside a miss block guarded by StrictEq on the enum-extracted Ref).
+    {
+        let jn = JsName::from("comp_ref_enum");
+        let out_fn = funcs[&jn].as_ref().unwrap();
+        let out_ins = table[&jn].jir.interns().unwrap();
+        out_fn
+            .verify(&out_ins.types)
+            .expect("comp_ref_enum verifies");
+        let doms = Dominators::of(out_fn);
+        let boxref_bb = out_fn
+            .blocks
+            .iter_enumerated()
+            .find_map(|(bi, blk)| {
+                blk.all_ops()
+                    .any(|op| call_host_intrinsic(op, out_ins) == Some(HostIntrinsic::BoxRef))
+                    .then_some(bi)
+            })
+            .expect("comp_ref_enum retains BoxRef");
+        let jsx_bb = out_fn
+            .blocks
+            .iter_enumerated()
+            .find_map(|(bi, blk)| {
+                blk.all_ops()
+                    .any(|op| is_jsx_element_creation_call(op, out_ins))
+                    .then_some(bi)
+            })
+            .expect("comp_ref_enum retains jsx");
+        assert!(
+            doms.dominates(boxref_bb, jsx_bb),
+            "RefEnum BoxRef MUST dominate jsx unconditionally (never inside a memo cache miss branch)"
+        );
+    }
+
+    // Check `hook_ref_map` and `hook_box_tls`: custom-hook pass MUST NOT synthesize `c(N)`.
+    for hook_name in ["hook_ref_map", "hook_box_tls"] {
+        let jn = JsName::from(hook_name);
+        let out_fn = funcs[&jn].as_ref().unwrap();
+        let out_ins = table[&jn].jir.interns().unwrap();
+        out_fn
+            .verify(&out_ins.types)
+            .unwrap_or_else(|err| panic!("{hook_name} verifies: {err:?}"));
+        assert_eq!(
+            HostMutTestEnv::cache_size_in(out_fn, out_ins),
+            None,
+            "{hook_name}: opaque Ref / HostBox read MUST NOT be memoized by custom_hooks"
+        );
+    }
+
+    // Check `comp_state_with_positive`: `State<u32>` -> `HostBox<u32>` `BoxRef` MUST still cache!
+    {
+        let jn = JsName::from("comp_state_with_positive");
+        let out_fn = funcs[&jn].as_ref().unwrap();
+        let out_ins = table[&jn].jir.interns().unwrap();
+        out_fn
+            .verify(&out_ins.types)
+            .expect("comp_state_with_positive verifies");
+        let boxref_in_entry = out_fn.blocks[RBlockId(0)]
+            .all_ops()
+            .any(|op| call_host_intrinsic(op, out_ins) == Some(HostIntrinsic::BoxRef));
+        assert!(
+            !boxref_in_entry,
+            "State<u32> BoxRef MUST still be memoized inside a cache miss block even when HostBox is mutated elsewhere"
+        );
+    }
+}

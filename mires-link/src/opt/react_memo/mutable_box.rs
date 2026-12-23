@@ -29,14 +29,14 @@ use crate::jir::repr::{
     VerifiedFunc,
 };
 use crate::jir::semantic::{CallSemantic, DefinitionId, TypeId};
-use crate::jir::types::{AdtKind, TypeKind, TypeTable};
+use crate::jir::types::{AdtKind, RepresentationCandidate, TypeKind, TypeTable};
 use crate::lower::js::host::ItemIndex;
 use crate::opt::memo_slots::{call_host_intrinsic, is_memo_cache_alloc};
 
 use super::common::{
     build_defs_and_uses, decode_extern_desc, host_closure_arg_specs, is_direct_react_hook_call,
-    is_host_handle_like, resolve_closure_fn_name, resolve_env_closure_fn_name,
-    single_non_zst_field, type_may_contain_host_handle, DefsAndUses,
+    is_enum_adt, is_freeze_box_payload, is_host_handle_like, resolve_closure_fn_name,
+    resolve_env_closure_fn_name, single_non_zst_field, type_may_contain_host_handle, DefsAndUses,
 };
 
 /// How a function parameter (or closure environment) accesses a `HostBox` or host-ref handle.
@@ -143,6 +143,16 @@ pub(super) struct MutableBoxProgramFacts {
     pub(super) reads_host_box_params: BTreeMap<JsName, HostReadParamSummary>,
     pub(super) returns_mutable_host_box: BTreeMap<JsName, MutableBoxReturnSummary>,
     pub(super) mutable_box_adt_defs: BTreeSet<DefinitionId>,
+    /// Nominal typed host-handle ADTs passed directly to `Box*` intrinsics (`HostBox<T>`).
+    /// Distinguished from dedicated mutable wrapper ADTs (`Ref<T>`, `NodeRef<T>`) so `State<T>` /
+    /// `Memo<T>` local `HostBox<T>` conversions are not falsely tainted when `HostBox<T>` is
+    /// mutated elsewhere.
+    pub(super) host_box_adt_defs: BTreeSet<DefinitionId>,
+    /// `BoxRef` closure bodies whose payload parameter `&T` is not deeply `Freeze`.
+    pub(super) non_freeze_boxref_closures: BTreeSet<JsName>,
+    /// Functions that transitively execute a `BoxAlive` read or a `BoxRef`/`BoxVal` read on a
+    /// non-`Freeze` payload type (e.g. `Cell`, `RefCell`, `Mutex`, `Atomic*`, `HostBox`).
+    pub(super) reads_non_freeze_box: BTreeSet<JsName>,
 }
 
 /// Intra-function may-analysis of values (and product fields) that may hold a mutable `HostBox`
@@ -196,19 +206,24 @@ pub(super) fn analyze_mutable_boxes_program(
         &forwards_param_to_return,
         &mutates_host_box_params,
     );
-    let mutable_box_adt_defs = collect_mutable_box_adt_defs(
+    let (mutable_box_adt_defs, host_box_adt_defs) = collect_mutable_box_adt_defs(
         funcs,
         interns_map,
         live,
         &returns_mutable_host_box,
         &mutates_host_box_params,
     );
+    let (non_freeze_boxref_closures, reads_non_freeze_box) =
+        compute_non_freeze_box_reads(graph, funcs, interns_map, live, items);
     MutableBoxProgramFacts {
         forwards_param_to_return,
         mutates_host_box_params,
         reads_host_box_params,
         returns_mutable_host_box,
         mutable_box_adt_defs,
+        host_box_adt_defs,
+        non_freeze_boxref_closures,
+        reads_non_freeze_box,
     }
 }
 
@@ -1083,9 +1098,8 @@ fn compute_returns_mutable_host_box(
         let tmp_facts = MutableBoxProgramFacts {
             forwards_param_to_return: forwards_param_to_return.clone(),
             mutates_host_box_params: mutates_host_box_params.clone(),
-            reads_host_box_params: BTreeMap::new(),
             returns_mutable_host_box: returns_mutable.clone(),
-            mutable_box_adt_defs: BTreeSet::new(),
+            ..MutableBoxProgramFacts::default()
         };
         for scc in &graph.sccs {
             for name in scc {
@@ -1206,7 +1220,7 @@ fn collect_mutable_box_adt_defs(
     live: &BTreeSet<JsName>,
     returns_mutable: &BTreeMap<JsName, MutableBoxReturnSummary>,
     mutates_params: &BTreeMap<JsName, ParamAccessSummary>,
-) -> BTreeSet<DefinitionId> {
+) -> (BTreeSet<DefinitionId>, BTreeSet<DefinitionId>) {
     // 1. Identify untyped JS carrier ADTs (`JsValue`) produced directly by untyped host ops.
     let mut untyped_js_defs: BTreeSet<DefinitionId> = BTreeSet::new();
     for name in live {
@@ -1244,6 +1258,7 @@ fn collect_mutable_box_adt_defs(
     }
 
     let mut mutable_defs: BTreeSet<DefinitionId> = BTreeSet::new();
+    let mut host_box_defs: BTreeSet<DefinitionId> = BTreeSet::new();
 
     // 2. Nominal ADT wrappers returned by `returns_mutable_host_box` (e.g. `Ref<T>`, `NodeRef<T>`).
     for (name, summary) in returns_mutable {
@@ -1271,8 +1286,8 @@ fn collect_mutable_box_adt_defs(
         }
     }
 
-    // 3. Nominal ADT wrappers mutated via `BoxMut` / `BoxTake` / `BoxDrop` / 2-arg `BoxNew` or
-    //    `mutates_host_box_params` (e.g. `Ref<T>`, `HostBox<T>`).
+    // 3. Nominal ADT wrappers used directly with `Box*` intrinsics (`HostBox<T>`) and those
+    //    mutated via `BoxMut` / `BoxTake` / `BoxDrop` / 2-arg `BoxNew` or `mutates_host_box_params`.
     for name in live {
         let (Some(Ok(func)), Some(&interns)) = (funcs.get(name), interns_map.get(name)) else {
             continue;
@@ -1283,11 +1298,31 @@ fn collect_mutable_box_adt_defs(
                 let OpKind::Call { args, .. } = &op.kind else {
                     continue;
                 };
-                let target_arg = match call_host_intrinsic(op, interns) {
-                    Some(
-                        HostIntrinsic::BoxMut | HostIntrinsic::BoxTake | HostIntrinsic::BoxDrop,
-                    ) => args.first().copied(),
-                    Some(HostIntrinsic::BoxNew) if args.len() >= 2 => Some(args[1]),
+                let Some(intr) = call_host_intrinsic(op, interns) else {
+                    continue;
+                };
+                let box_carrier_val = match intr {
+                    HostIntrinsic::BoxRef
+                    | HostIntrinsic::BoxVal
+                    | HostIntrinsic::BoxAlive
+                    | HostIntrinsic::BoxMut
+                    | HostIntrinsic::BoxTake
+                    | HostIntrinsic::BoxDrop => args.first().copied(),
+                    HostIntrinsic::BoxNew => op.result.or_else(|| args.get(1).copied()),
+                    _ => None,
+                };
+                if let Some(v) = box_carrier_val {
+                    if let Some(def) =
+                        typed_host_handle_adt_def(types, func.values[v].ty, &untyped_js_defs)
+                    {
+                        host_box_defs.insert(def);
+                    }
+                }
+                let target_arg = match intr {
+                    HostIntrinsic::BoxMut | HostIntrinsic::BoxTake | HostIntrinsic::BoxDrop => {
+                        args.first().copied()
+                    }
+                    HostIntrinsic::BoxNew if args.len() >= 2 => Some(args[1]),
                     _ => None,
                 };
                 if let Some(v) = target_arg {
@@ -1295,6 +1330,7 @@ fn collect_mutable_box_adt_defs(
                         typed_host_handle_adt_def(types, func.values[v].ty, &untyped_js_defs)
                     {
                         mutable_defs.insert(def);
+                        host_box_defs.insert(def);
                     }
                 }
             }
@@ -1319,7 +1355,408 @@ fn collect_mutable_box_adt_defs(
         }
     }
 
-    mutable_defs
+    (mutable_defs, host_box_defs)
+}
+
+fn peel_ref_first_adt_arg(types: &TypeTable, mut ty: TypeId) -> Option<TypeId> {
+    for _ in 0..4 {
+        let desc = types.get(ty)?;
+        match &desc.kind {
+            TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
+                ty = *pointee;
+            }
+            _ => break,
+        }
+    }
+    let TypeKind::Adt { args, .. } = &types.get(ty)?.kind else {
+        return None;
+    };
+    args.first().copied()
+}
+
+fn boxref_closure_has_freeze_payload(
+    clos_ty: TypeId,
+    caller_interns: &Interns,
+    cfn_func: &Func,
+    cfn_interns: &Interns,
+) -> bool {
+    let mut cur = caller_interns.types.peeled(clos_ty);
+    for _ in 0..4 {
+        let Some(desc) = caller_interns.types.get(cur) else {
+            break;
+        };
+        if let TypeKind::Reference { pointee, .. } = desc.kind {
+            cur = caller_interns.types.peeled(pointee);
+        } else {
+            break;
+        }
+    }
+    let is_fndef = matches!(
+        caller_interns.types.get(cur).map(|d| &d.kind),
+        Some(TypeKind::FnDef { .. })
+    );
+    let payload_idx = if is_fndef && cfn_func.sig.arguments.len() == 1 {
+        0
+    } else {
+        1
+    };
+    let Some(&raw_arg_ty) = cfn_func.sig.arguments.get(payload_idx) else {
+        return false;
+    };
+    let cfn_types = &cfn_interns.types;
+    let unwrapped = match cfn_types.get(raw_arg_ty).map(|d| &d.kind) {
+        Some(TypeKind::Tuple(elems)) if elems.len() == 1 => elems[0],
+        _ => raw_arg_ty,
+    };
+    let payload_ty = match cfn_types.get(unwrapped).map(|d| &d.kind) {
+        Some(
+            TypeKind::Reference {
+                mutable: false,
+                pointee,
+            }
+            | TypeKind::RawPointer {
+                mutable: false,
+                pointee,
+            },
+        ) => *pointee,
+        Some(
+            TypeKind::Reference { mutable: true, .. } | TypeKind::RawPointer { mutable: true, .. },
+        ) => {
+            return false;
+        }
+        _ => unwrapped,
+    };
+    is_freeze_box_payload(cfn_interns, payload_ty, 12)
+}
+
+fn box_op_has_freeze_payload(
+    op: &Op,
+    func: &Func,
+    interns: &Interns,
+    items: &ItemIndex,
+    non_freeze_boxref_closures: &BTreeSet<JsName>,
+    reads_non_freeze_box: &BTreeSet<JsName>,
+) -> bool {
+    let OpKind::Call { args, .. } = &op.kind else {
+        return true;
+    };
+    let Some(intr) = call_host_intrinsic(op, interns) else {
+        return true;
+    };
+    match intr {
+        HostIntrinsic::BoxAlive => false,
+        HostIntrinsic::BoxVal => {
+            let mut checked_any = false;
+            if let Some(&a0) = args.first() {
+                if let Some(payload_ty) = peel_ref_first_adt_arg(&interns.types, func.values[a0].ty)
+                {
+                    checked_any = true;
+                    if !is_freeze_box_payload(interns, payload_ty, 12) {
+                        return false;
+                    }
+                }
+            }
+            if let Some(res) = op.result {
+                checked_any = true;
+                if !is_freeze_box_payload(interns, func.values[res].ty, 12) {
+                    return false;
+                }
+            }
+            checked_any
+        }
+        HostIntrinsic::BoxRef if args.len() >= 2 => {
+            if let Some(payload_ty) =
+                peel_ref_first_adt_arg(&interns.types, func.values[args[0]].ty)
+            {
+                if !is_freeze_box_payload(interns, payload_ty, 12) {
+                    return false;
+                }
+            }
+            let clos = args[1];
+            let Some(cfn) = resolve_closure_fn_name(func.values[clos].ty, interns, items) else {
+                return false;
+            };
+            !non_freeze_boxref_closures.contains(&cfn) && !reads_non_freeze_box.contains(&cfn)
+        }
+        _ => true,
+    }
+}
+
+fn compute_non_freeze_box_reads(
+    graph: &Callgraph,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    interns_map: &BTreeMap<JsName, &Interns>,
+    live: &BTreeSet<JsName>,
+    items: &ItemIndex,
+) -> (BTreeSet<JsName>, BTreeSet<JsName>) {
+    let mut non_freeze_clos: BTreeSet<JsName> = BTreeSet::new();
+    for name in live {
+        let (Some(Ok(func)), Some(&interns)) = (funcs.get(name), interns_map.get(name)) else {
+            continue;
+        };
+        let doms = Dominators::of(func);
+        for (bi, block) in func.blocks.iter_enumerated() {
+            if !doms.is_reachable(bi) {
+                continue;
+            }
+            for op in block.all_ops() {
+                let OpKind::Call { args, .. } = &op.kind else {
+                    continue;
+                };
+                if call_host_intrinsic(op, interns) != Some(HostIntrinsic::BoxRef) || args.len() < 2
+                {
+                    continue;
+                }
+                let clos = args[1];
+                let clos_ty = func.values[clos].ty;
+                let Some(cfn) = resolve_closure_fn_name(clos_ty, interns, items) else {
+                    continue;
+                };
+                if non_freeze_clos.contains(&cfn) {
+                    continue;
+                }
+                let is_freeze = match (funcs.get(&cfn), interns_map.get(&cfn)) {
+                    (Some(Ok(cfn_func)), Some(&cfn_interns)) => {
+                        boxref_closure_has_freeze_payload(clos_ty, interns, cfn_func, cfn_interns)
+                    }
+                    _ => false,
+                };
+                if !is_freeze {
+                    non_freeze_clos.insert(cfn);
+                }
+            }
+        }
+    }
+
+    let mut reads_non_freeze: BTreeSet<JsName> = BTreeSet::new();
+    for _ in 0..8 {
+        let mut progress = false;
+        for scc in &graph.sccs {
+            for name in scc {
+                if reads_non_freeze.contains(name) {
+                    continue;
+                }
+                let (Some(Ok(func)), Some(&interns)) = (funcs.get(name), interns_map.get(name))
+                else {
+                    continue;
+                };
+                let doms = Dominators::of(func);
+                let mut hits = false;
+                'scan: for (bi, block) in func.blocks.iter_enumerated() {
+                    if !doms.is_reachable(bi) {
+                        continue;
+                    }
+                    for op in block.all_ops() {
+                        let OpKind::Call {
+                            callee,
+                            args,
+                            semantic,
+                            ..
+                        } = &op.kind
+                        else {
+                            continue;
+                        };
+                        if let Some(intr) = call_host_intrinsic(op, interns) {
+                            let bad = match intr {
+                                HostIntrinsic::BoxAlive => true,
+                                HostIntrinsic::BoxVal | HostIntrinsic::BoxRef => {
+                                    !box_op_has_freeze_payload(
+                                        op,
+                                        func,
+                                        interns,
+                                        items,
+                                        &non_freeze_clos,
+                                        &reads_non_freeze,
+                                    )
+                                }
+                                HostIntrinsic::Try => args.first().is_some_and(|&clos| {
+                                    resolve_closure_fn_name(func.values[clos].ty, interns, items)
+                                        .is_some_and(|cfn| reads_non_freeze.contains(&cfn))
+                                }),
+                                _ => false,
+                            };
+                            if bad {
+                                hits = true;
+                                break 'scan;
+                            }
+                        } else if let (CallSemantic::Ordinary, RCallee::Direct { link_name, .. }) =
+                            (semantic, callee)
+                        {
+                            if interns
+                                .str(*link_name)
+                                .is_some_and(|s| reads_non_freeze.contains(s))
+                            {
+                                hits = true;
+                                break 'scan;
+                            }
+                        }
+                    }
+                }
+                if hits {
+                    reads_non_freeze.insert(name.clone());
+                    progress = true;
+                }
+            }
+        }
+        if !progress {
+            break;
+        }
+    }
+
+    (non_freeze_clos, reads_non_freeze)
+}
+
+fn type_contains_adt_def(
+    types: &TypeTable,
+    ty: TypeId,
+    defs: &BTreeSet<DefinitionId>,
+    depth: u8,
+) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    let Some(desc) = types.get(ty) else {
+        return false;
+    };
+    if desc.layout.is_zst() {
+        return false;
+    }
+    match &desc.kind {
+        TypeKind::Reference { pointee, .. }
+        | TypeKind::RawPointer { pointee, .. }
+        | TypeKind::Array {
+            element: pointee, ..
+        }
+        | TypeKind::Slice(pointee)
+        | TypeKind::Pattern(pointee) => type_contains_adt_def(types, *pointee, defs, depth - 1),
+        TypeKind::Tuple(elems) => elems
+            .iter()
+            .any(|&e| type_contains_adt_def(types, e, defs, depth - 1)),
+        TypeKind::Closure { upvars, .. } => upvars
+            .iter()
+            .any(|&u| type_contains_adt_def(types, u, defs, depth - 1)),
+        TypeKind::Adt {
+            def, args, kind, ..
+        } => {
+            if defs.contains(def) {
+                return true;
+            }
+            if matches!(
+                desc.candidate(),
+                RepresentationCandidate::Vec
+                    | RepresentationCandidate::Box
+                    | RepresentationCandidate::Rc
+                    | RepresentationCandidate::Arc
+                    | RepresentationCandidate::BTreeMap
+            ) && !args.is_empty()
+            {
+                return args
+                    .iter()
+                    .any(|&a| type_contains_adt_def(types, a, defs, depth - 1));
+            }
+            if let Some(tf) = desc.js.transparent {
+                if tf.ty != ty && type_contains_adt_def(types, tf.ty, defs, depth - 1) {
+                    return true;
+                }
+            }
+            match kind {
+                AdtKind::Struct { fields, .. } => fields
+                    .iter()
+                    .any(|f| type_contains_adt_def(types, f.ty, defs, depth - 1)),
+                AdtKind::Enum { variants, .. } => variants.iter().any(|v| {
+                    v.fields
+                        .iter()
+                        .any(|f| type_contains_adt_def(types, f.ty, defs, depth - 1))
+                }),
+                AdtKind::Union { .. } | AdtKind::Opaque => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn seed_value_for_adt_defs(
+    types: &TypeTable,
+    ty: TypeId,
+    v: ValueId,
+    defs: &BTreeSet<DefinitionId>,
+    prop: &mut MutPropState<'_>,
+) {
+    let mut inner_ty = ty;
+    for _ in 0..4 {
+        let Some(desc) = types.get(inner_ty) else {
+            return;
+        };
+        match &desc.kind {
+            TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
+                inner_ty = *pointee;
+            }
+            _ => break,
+        }
+    }
+    if peel_ref_adt_def(types, inner_ty).is_some_and(|def| defs.contains(&def)) {
+        prop.vals[v] = true;
+        return;
+    }
+    if single_non_zst_field(types, inner_ty).is_none() {
+        if let Some(desc) = types.get(inner_ty) {
+            match &desc.kind {
+                TypeKind::Adt {
+                    kind: AdtKind::Struct { fields, .. },
+                    ..
+                } if desc.js.transparent.is_none() => {
+                    for (fi, f) in fields.iter().enumerate() {
+                        if !types.is_zst(f.ty) && type_contains_adt_def(types, f.ty, defs, 6) {
+                            prop.fields.entry(v).or_default().insert(fi as u32);
+                        }
+                    }
+                    return;
+                }
+                TypeKind::Tuple(elems) => {
+                    for (fi, &ety) in elems.iter().enumerate() {
+                        if !types.is_zst(ety) && type_contains_adt_def(types, ety, defs, 6) {
+                            prop.fields.entry(v).or_default().insert(fi as u32);
+                        }
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+    if type_contains_adt_def(types, inner_ty, defs, 6) {
+        prop.vals[v] = true;
+    }
+}
+
+fn is_opaque_host_box_producer(
+    op: &Op,
+    interns: &Interns,
+    forwards: &BTreeMap<JsName, BTreeSet<usize>>,
+) -> bool {
+    match &op.kind {
+        OpKind::Const(_) => true,
+        OpKind::Call {
+            callee,
+            args,
+            semantic,
+            ..
+        } => {
+            if let Some(intr) = call_host_intrinsic(op, interns) {
+                !(intr == HostIntrinsic::BoxNew && args.len() == 1)
+                    && !(is_handle_passthrough_intrinsic(intr) && args.len() == 1)
+            } else if let (CallSemantic::Ordinary, RCallee::Direct { link_name, .. }) =
+                (semantic, callee)
+            {
+                !interns
+                    .str(*link_name)
+                    .is_some_and(|s| forwards.contains_key(s))
+            } else {
+                true
+            }
+        }
+        _ => false,
+    }
 }
 
 fn mark_arg_mutable(
@@ -1682,12 +2119,85 @@ impl MutableBoxAnalysis {
             }
         }
         if use_adt_defs && !mb_facts.mutable_box_adt_defs.is_empty() {
-            let unpacked = collect_entry_param_unpacked(func, interns, &doms, &incoming);
-            for (v, &is_unpacked) in unpacked.iter_enumerated() {
-                if is_unpacked {
-                    if let Some(def) = peel_ref_adt_def(types, func.values[v].ty) {
-                        if mb_facts.mutable_box_adt_defs.contains(&def) {
-                            prop.vals[v] = true;
+            let dedicated_defs: BTreeSet<DefinitionId> = mb_facts
+                .mutable_box_adt_defs
+                .difference(&mb_facts.host_box_adt_defs)
+                .copied()
+                .collect();
+            let mutated_host_box_defs: BTreeSet<DefinitionId> = mb_facts
+                .mutable_box_adt_defs
+                .intersection(&mb_facts.host_box_adt_defs)
+                .copied()
+                .collect();
+
+            if !dedicated_defs.is_empty() {
+                for &p in func.params() {
+                    seed_value_for_adt_defs(
+                        types,
+                        func.values[p].ty,
+                        p,
+                        &dedicated_defs,
+                        &mut prop,
+                    );
+                }
+                for (bi, block) in func.blocks.iter_enumerated() {
+                    if !doms.is_reachable(bi) {
+                        continue;
+                    }
+                    for &p in &block.params {
+                        seed_value_for_adt_defs(
+                            types,
+                            func.values[p].ty,
+                            p,
+                            &dedicated_defs,
+                            &mut prop,
+                        );
+                    }
+                    for op in block.all_ops() {
+                        if let Some(res) = op.result {
+                            seed_value_for_adt_defs(
+                                types,
+                                func.values[res].ty,
+                                res,
+                                &dedicated_defs,
+                                &mut prop,
+                            );
+                        }
+                    }
+                }
+            }
+
+            if !mutated_host_box_defs.is_empty() {
+                let unpacked = collect_entry_param_unpacked(func, interns, &doms, &incoming);
+                for (v, &is_unpacked) in unpacked.iter_enumerated() {
+                    if is_unpacked {
+                        seed_value_for_adt_defs(
+                            types,
+                            func.values[v].ty,
+                            v,
+                            &mutated_host_box_defs,
+                            &mut prop,
+                        );
+                    }
+                }
+                for (bi, block) in func.blocks.iter_enumerated() {
+                    if !doms.is_reachable(bi) {
+                        continue;
+                    }
+                    for op in block.all_ops() {
+                        let Some(res) = op.result else { continue };
+                        if is_opaque_host_box_producer(
+                            op,
+                            interns,
+                            &mb_facts.forwards_param_to_return,
+                        ) {
+                            seed_value_for_adt_defs(
+                                types,
+                                func.values[res].ty,
+                                res,
+                                &mutated_host_box_defs,
+                                &mut prop,
+                            );
                         }
                     }
                 }
@@ -1700,8 +2210,9 @@ impl MutableBoxAnalysis {
     }
 
     /// Returns `true` iff `op` reads the payload or property of a mutable `HostBox` / `useRef`
-    /// handle (or reads a `HostBox` whose handle is `stable_values[h] == true` and NOT a
-    /// proven-immutable local `BoxNew`).
+    /// handle, reads a `HostBox` with a non-`Freeze` payload (e.g. `Cell`/`RefCell`/`Mutex`/
+    /// `Atomic*`/`HostBox`), probes box liveness (`BoxAlive`), or reads a `HostBox` whose handle
+    /// is `stable_values[h] == true` and NOT a proven-immutable local `BoxNew`.
     pub(super) fn op_reads_mutable_host_box(&self, op: &Op, ctx: &BoxReadCheckCtx<'_>) -> bool {
         let OpKind::Call {
             callee,
@@ -1715,6 +2226,16 @@ impl MutableBoxAnalysis {
         if let Some(intr) = call_host_intrinsic(op, ctx.interns) {
             return match intr {
                 HostIntrinsic::BoxRef if args.len() >= 2 => {
+                    if !box_op_has_freeze_payload(
+                        op,
+                        ctx.func,
+                        ctx.interns,
+                        ctx.items,
+                        &ctx.mb_facts.non_freeze_boxref_closures,
+                        &ctx.mb_facts.reads_non_freeze_box,
+                    ) {
+                        return true;
+                    }
                     if self.is_mutable_or_stable_nonlocal_box(args[0], true, ctx) {
                         return true;
                     }
@@ -1723,30 +2244,47 @@ impl MutableBoxAnalysis {
                         .and_then(|cfn| ctx.mb_facts.reads_host_box_params.get(&cfn))
                         .is_some_and(|rs| self.closure_arg_reads_mutable(clos, rs, ctx))
                 }
-                HostIntrinsic::BoxVal | HostIntrinsic::BoxAlive => args
-                    .first()
-                    .is_some_and(|&a0| self.is_mutable_or_stable_nonlocal_box(a0, true, ctx)),
+                HostIntrinsic::BoxAlive => true,
+                HostIntrinsic::BoxVal => {
+                    if !box_op_has_freeze_payload(
+                        op,
+                        ctx.func,
+                        ctx.interns,
+                        ctx.items,
+                        &ctx.mb_facts.non_freeze_boxref_closures,
+                        &ctx.mb_facts.reads_non_freeze_box,
+                    ) {
+                        return true;
+                    }
+                    args.first()
+                        .is_some_and(|&a0| self.is_mutable_or_stable_nonlocal_box(a0, true, ctx))
+                }
                 HostIntrinsic::PropGet | HostIntrinsic::SlotGet => args
                     .first()
                     .is_some_and(|&a0| self.is_mutable_or_stable_nonlocal_box(a0, false, ctx)),
-                HostIntrinsic::Try => args
-                    .first()
-                    .and_then(|&clos| {
+                HostIntrinsic::Try => {
+                    args.first().is_some_and(|&clos| {
                         resolve_closure_fn_name(ctx.func.values[clos].ty, ctx.interns, ctx.items)
-                            .and_then(|cfn| ctx.mb_facts.reads_host_box_params.get(&cfn))
-                            .map(|rs| self.closure_arg_reads_mutable(clos, rs, ctx))
+                            .is_some_and(|cfn| {
+                                ctx.mb_facts.reads_non_freeze_box.contains(&cfn)
+                                    || ctx.mb_facts.reads_host_box_params.get(&cfn).is_some_and(
+                                        |rs| self.closure_arg_reads_mutable(clos, rs, ctx),
+                                    )
+                            })
                     })
-                    .unwrap_or(false),
+                }
                 _ => false,
             };
         }
 
         if let (CallSemantic::Ordinary, RCallee::Direct { link_name, .. }) = (semantic, callee) {
-            let Some(rs) = ctx
-                .interns
-                .str(*link_name)
-                .and_then(|s| ctx.mb_facts.reads_host_box_params.get(s))
-            else {
+            let Some(cname) = ctx.interns.str(*link_name) else {
+                return false;
+            };
+            if ctx.mb_facts.reads_non_freeze_box.contains(cname) {
+                return true;
+            }
+            let Some(rs) = ctx.mb_facts.reads_host_box_params.get(cname) else {
                 return false;
             };
             for (&pi, acc) in &rs.box_reads.params {
@@ -2137,7 +2675,7 @@ fn step_backward_op(ctx: &MutPropCtx<'_>, st: &mut MutPropState<'_>, op: &Op) ->
         changed = true;
     }
     if let Some(rfs) = st.fields.get(&res).cloned() {
-        if step_backward_fields(st, op, &rfs) {
+        if step_backward_fields(ctx, st, op, res, &rfs) {
             changed = true;
         }
     }
@@ -2214,6 +2752,16 @@ fn step_backward_whole_val(
                         changed = true;
                     }
                 }
+            } else if is_enum_adt(types, func.values[res].ty) {
+                for &fv in agg_fields {
+                    if !types.is_zst(func.values[fv].ty)
+                        && type_may_contain_host_handle(types, func.values[fv].ty, 6)
+                        && !st.vals[fv]
+                    {
+                        st.vals[fv] = true;
+                        changed = true;
+                    }
+                }
             }
         }
         OpKind::Field {
@@ -2278,7 +2826,13 @@ fn step_backward_whole_val(
     changed
 }
 
-fn step_backward_fields(st: &mut MutPropState<'_>, op: &Op, rfs: &BTreeSet<u32>) -> bool {
+fn step_backward_fields(
+    ctx: &MutPropCtx<'_>,
+    st: &mut MutPropState<'_>,
+    op: &Op,
+    res: ValueId,
+    rfs: &BTreeSet<u32>,
+) -> bool {
     let mut changed = false;
     match &op.kind {
         OpKind::Copy(s) | OpKind::Move(s) | OpKind::Cast { v: s, .. } | OpKind::Deref(s) => {
@@ -2323,7 +2877,7 @@ fn step_backward_fields(st: &mut MutPropState<'_>, op: &Op, rfs: &BTreeSet<u32>)
             variant: 0,
             fields: agg_fields,
             ..
-        } => {
+        } if !is_enum_adt(&ctx.interns.types, ctx.func.values[res].ty) => {
             for &fi in rfs {
                 if let Some(&fv) = agg_fields.get(fi as usize) {
                     if !st.vals[fv] {
@@ -2530,7 +3084,7 @@ fn step_forward_op(ctx: &MutPropCtx<'_>, st: &mut MutPropState<'_>, op: &Op) -> 
                         }
                     }
                 }
-            } else if *variant == 0 {
+            } else if *variant == 0 && !is_enum_adt(types, func.values[res].ty) {
                 let mut mut_idx = BTreeSet::new();
                 for (i, &fv) in agg_fields.iter().enumerate() {
                     if st.vals[fv] || st.fields.contains_key(&fv) {
@@ -2555,8 +3109,11 @@ fn step_forward_op(ctx: &MutPropCtx<'_>, st: &mut MutPropState<'_>, op: &Op) -> 
             field,
         } => {
             let is_mut = st.vals[*base]
-                || (variant.is_none()
-                    && st.fields.get(base).is_some_and(|bfs| bfs.contains(field)));
+                || if variant.is_none() {
+                    st.fields.get(base).is_some_and(|bfs| bfs.contains(field))
+                } else {
+                    st.fields.get(base).is_some_and(|bfs| !bfs.is_empty())
+                };
             if is_mut && !st.vals[res] {
                 st.vals[res] = true;
                 changed = true;

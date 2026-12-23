@@ -1723,15 +1723,31 @@ impl Intrinsic<'_, '_> {
     /// `typed_swap_nonoverlapping(x, y)`: exchange the two pointees.
     fn typed_swap(&mut self) -> Res<Outcome> {
         let pointee = self.type_at(0)?;
-        let x_direct = self
-            .args
-            .first()
-            .is_some_and(|v| self.cx.is_direct_ref_copy_cast(*v));
-        let y_direct = self
-            .args
-            .get(1)
-            .is_some_and(|v| self.cx.is_direct_ref_copy_cast(*v));
+        let x_val = self.args.first().copied();
+        let y_val = self.args.get(1).copied();
+        let x_direct = x_val.is_some_and(|v| self.cx.is_direct_ref_copy_cast(v));
+        let y_direct = y_val.is_some_and(|v| self.cx.is_direct_ref_copy_cast(v));
         let (mut x, mut y) = (self.arg(0)?, self.arg(1)?);
+        let x_world = self.cx.ptr_summary_of_val_or_expr(x_val, &x).world;
+        let y_world = self.cx.ptr_summary_of_val_or_expr(y_val, &y).world;
+        let both_w2 =
+            !x_direct && !y_direct && x_world.is_world2_linear() && y_world.is_world2_linear();
+        let any_w2_guarded = !x_direct
+            && !y_direct
+            && (x_world.is_world2_linear()
+                || x_world.needs_w2_guard()
+                || y_world.is_world2_linear()
+                || y_world.needs_w2_guard());
+        if any_w2_guarded
+            && matches!(
+                value::kind(self.cx.table, self.cx.table.peeled(pointee)),
+                Some(TypeKind::Bool)
+            )
+        {
+            return Ok(Outcome::Done(
+                self.typed_swap_bool_w2(x, y, x_world, y_world, both_w2),
+            ));
+        }
         if x_direct && !matches!(x, Expr::Ident(_)) {
             x = self.temp(x);
         }
@@ -1767,6 +1783,129 @@ impl Intrinsic<'_, '_> {
             self.cx.deref_write(pointee, y, saved)?
         });
         Ok(Outcome::Done(statements))
+    }
+
+    /// Raw-byte-preserving `typed_swap_nonoverlapping::<bool>` when either operand is
+    /// `World2Linear` or `MixedStraddling`: avoids `!== 0` / `? 1 : 0` boolean normalization so
+    /// non-`0`/`1` bytes survive untyped swaps while valid `0`/`1` bytes land as strict JS
+    /// booleans in World-1 slots.
+    fn typed_swap_bool_w2(
+        &mut self,
+        x: Expr,
+        y: Expr,
+        x_world: crate::analysis::ptr_world::PtrWorldKind,
+        y_world: crate::analysis::ptr_world::PtrWorldKind,
+        both_w2: bool,
+    ) -> Vec<Stmt> {
+        let mut stmts = Vec::new();
+        let w2_u8 = || jsast::member(jsast::id("__rt"), ShimHelper::W2U8.name());
+        if both_w2 {
+            let xo = self.cx.bind_temp_if_needed(
+                jsast::binary(BinOp::BitAnd, x, jsast::num(0x7fff_ffff_u32)),
+                &mut stmts,
+            );
+            let yo = self.cx.bind_temp_if_needed(
+                jsast::binary(BinOp::BitAnd, y, jsast::num(0x7fff_ffff_u32)),
+                &mut stmts,
+            );
+            let (bind_t, t) = self.cx.temp(jsast::index(w2_u8(), xo.clone()));
+            stmts.push(bind_t);
+            stmts.push(jsast::assign_stmt(
+                jsast::AssignTarget::index(w2_u8(), xo),
+                jsast::index(w2_u8(), yo.clone()),
+            ));
+            stmts.push(jsast::assign_stmt(
+                jsast::AssignTarget::index(w2_u8(), yo),
+                t,
+            ));
+            return stmts;
+        }
+        let x = self.cx.bind_atom(&mut stmts, x).into_expr();
+        let y = self.cx.bind_atom(&mut stmts, y).into_expr();
+        let read_side = |cx: &mut super::super::JsCx<'_>,
+                         p: &Expr,
+                         world: crate::analysis::ptr_world::PtrWorldKind|
+         -> Expr {
+            let w2_read = jsast::index(
+                w2_u8(),
+                jsast::binary(BinOp::BitAnd, p.clone(), jsast::num(0x7fff_ffff_u32)),
+            );
+            if world.is_world2_linear() {
+                w2_read
+            } else {
+                let w1_read = super::super::ptr::SlotExpr::from_expr(p.clone()).read(cx);
+                if world.needs_w2_guard() {
+                    jsast::cond(super::super::JsCx::world2_ptr_guard(p), w2_read, w1_read)
+                } else {
+                    w1_read
+                }
+            }
+        };
+        let rx = read_side(self.cx, &x, x_world);
+        let (bind_xv, xv) = self.cx.temp(rx);
+        let ry = read_side(self.cx, &y, y_world);
+        let (bind_yv, yv) = self.cx.temp(ry);
+        stmts.push(bind_xv);
+        stmts.push(bind_yv);
+        let write_side = |cx: &mut super::super::JsCx<'_>,
+                          p: &Expr,
+                          world: crate::analysis::ptr_world::PtrWorldKind,
+                          v: &Expr|
+         -> Vec<Stmt> {
+            let is_num = jsast::binary(
+                BinOp::StrictEq,
+                jsast::unary(jsast::UnOp::TypeOf, v.clone()),
+                jsast::string("number"),
+            );
+            let w2_byte = jsast::cond(
+                is_num.clone(),
+                jsast::binary(BinOp::BitAnd, v.clone(), jsast::num(255)),
+                jsast::cond(v.clone(), jsast::num(1), jsast::num(0)),
+            );
+            let w2_stmt = jsast::assign_stmt(
+                jsast::AssignTarget::index(
+                    w2_u8(),
+                    jsast::binary(BinOp::BitAnd, p.clone(), jsast::num(0x7fff_ffff_u32)),
+                ),
+                w2_byte,
+            );
+            if world.is_world2_linear() {
+                return vec![w2_stmt];
+            }
+            let w1_val = jsast::cond(
+                is_num,
+                jsast::cond(
+                    jsast::binary(BinOp::StrictEq, v.clone(), jsast::num(0)),
+                    Expr::Bool(false),
+                    jsast::cond(
+                        jsast::binary(BinOp::StrictEq, v.clone(), jsast::num(1)),
+                        Expr::Bool(true),
+                        jsast::binary(BinOp::BitAnd, v.clone(), jsast::num(255)),
+                    ),
+                ),
+                v.clone(),
+            );
+            let (mut w1_stmts, target) =
+                super::super::ptr::SlotExpr::from_expr(p.clone()).element_target(cx);
+            if let jsast::AssignTarget::Member { object: parent, .. } = &target {
+                w1_stmts.extend(super::super::emit::places::raw_slot_parent_init_guards(
+                    parent.as_ref(),
+                ));
+            }
+            w1_stmts.push(super::super::place::assign_slot_target_stmt(target, w1_val));
+            if world.needs_w2_guard() {
+                vec![jsast::if_else(
+                    super::super::JsCx::world2_ptr_guard(p),
+                    vec![w2_stmt],
+                    w1_stmts,
+                )]
+            } else {
+                w1_stmts
+            }
+        };
+        stmts.extend(write_side(self.cx, &x, x_world, &yv));
+        stmts.extend(write_side(self.cx, &y, y_world, &xv));
+        stmts
     }
 
     /// `compare_bytes(a, b, count)`: lexicographic byte comparison with a Tier-A `Uint8Array`
@@ -2008,9 +2147,28 @@ impl Intrinsic<'_, '_> {
         }
         let one_byte =
             size == 1 && (table.int_info(peeled).is_some() || value::is_bool(table, peeled));
+        let mut stmts = Vec::new();
         let mut args = if one_byte {
             let value = if value::is_bool(table, peeled) {
-                jsast::not(jsast::not(byte))
+                match byte {
+                    Expr::Num(n) if n.is_finite() => match (n as i64) & 255 {
+                        0 => Expr::Bool(false),
+                        1 => Expr::Bool(true),
+                        b => jsast::num(b as f64),
+                    },
+                    other => {
+                        let b = self.cx.bind_atom(&mut stmts, other).into_expr();
+                        jsast::cond(
+                            jsast::binary(BinOp::StrictEq, b.clone(), jsast::num(0)),
+                            Expr::Bool(false),
+                            jsast::cond(
+                                jsast::binary(BinOp::StrictEq, b.clone(), jsast::num(1)),
+                                Expr::Bool(true),
+                                jsast::binary(BinOp::BitAnd, b, jsast::num(255)),
+                            ),
+                        )
+                    }
+                }
             } else {
                 match table.int_info(peeled) {
                     Some((true, bits)) => value::mask(table.int_repr(peeled), true, bits, byte),
@@ -2033,7 +2191,8 @@ impl Intrinsic<'_, '_> {
         if size > 1 && dst_w.needs_w2_guard() {
             args.push(jsast::num(size as f64));
         }
-        vec![jsast::expr_stmt(shim_call(ShimHelper::WriteBytes, args))]
+        stmts.push(jsast::expr_stmt(shim_call(ShimHelper::WriteBytes, args)));
+        stmts
     }
 
     /// `raw_eq(a, b)`: whether the two pointees have the same bytes.

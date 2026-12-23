@@ -86,21 +86,6 @@ impl DependencySpecs {
         })
     }
 
-    pub(crate) fn mires_react_spec(&self, include_ssr: bool) -> String {
-        if !include_ssr {
-            return self.mires_react.clone();
-        }
-        if let Some(inner) = self
-            .mires_react
-            .strip_prefix('{')
-            .and_then(|s| s.strip_suffix('}'))
-        {
-            format!("{{ {}, features = [\"ssr\"] }}", inner.trim())
-        } else {
-            format!("{{ version = {}, features = [\"ssr\"] }}", self.mires_react)
-        }
-    }
-
     pub(crate) fn nextjs_config(&self, crate_dir: &str, expr: &str, typescript: bool) -> String {
         self.nextjs_config_with_chunks(crate_dir, expr, typescript, &[])
     }

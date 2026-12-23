@@ -594,6 +594,7 @@ pub struct BindgenCliOptions {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AddCliOptions {
     pub path: PathBuf,
+    pub js_dir: Option<PathBuf>,
     pub react: bool,
     pub vite: bool,
     pub nextjs: bool,
@@ -606,6 +607,7 @@ impl Default for AddCliOptions {
     fn default() -> Self {
         Self {
             path: PathBuf::from("."),
+            js_dir: None,
             react: false,
             vite: false,
             nextjs: false,

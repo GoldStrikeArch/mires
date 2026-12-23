@@ -9,6 +9,7 @@ use mires_marker_abi::host::{HostIntrinsic, MapIntrinsic};
 use mires_object::index_vec::IndexVec;
 use mires_object::jir::{BytesId, StrId};
 
+use crate::analysis::heap::is_unsafe_cell_descriptor;
 use crate::item::JsName;
 use crate::jir::decline::Decline;
 use crate::jir::interns::Interns;
@@ -811,6 +812,125 @@ pub(super) fn contains_reference(table: &TypeTable, ty: TypeId, depth: u8) -> bo
         | TypeKind::Coroutine(_)
         | TypeKind::CoroutineClosure { .. }
         | TypeKind::Foreign(_) => true,
+    }
+}
+
+pub(super) fn is_enum_adt(table: &TypeTable, ty: TypeId) -> bool {
+    matches!(
+        table.get(table.peeled(ty)).map(|d| &d.kind),
+        Some(TypeKind::Adt {
+            kind: AdtKind::Enum { .. },
+            ..
+        })
+    )
+}
+
+/// Whether `ty` is deeply immutable (`Freeze`) when stored inside a `HostBox<T>` (`State<T>` /
+/// `Memo<T>` / `Context<T>`), so caching a `BoxRef` / `BoxVal` read keyed on handle identity is
+/// sound.
+///
+/// Rejects Rust interior mutability (`UnsafeCell`/`SyncUnsafeCell`/`Cell`/`RefCell`/`Mutex`/
+/// `RwLock`/atomics/other non-allowlisted transparent wrappers) and all JS host handles
+/// (`HostBox`, `Ref`, `JsValue`, `JsObject`, `JsArray`, etc.), while recursing through `Rc<U>`,
+/// `Arc<U>`, `Box<U>`, `Vec<U>`, `BTreeMap<K, V>`, shared immutable `&U`, structs, enums, tuples,
+/// arrays, and slices.
+pub(super) fn is_freeze_box_payload(interns: &Interns, ty: TypeId, depth: u8) -> bool {
+    let table = &interns.types;
+    let Some(desc) = table.get(ty) else {
+        return false;
+    };
+    if is_unsafe_cell_descriptor(desc, interns) {
+        return false;
+    }
+    if matches!(
+        desc.candidate(),
+        RepresentationCandidate::RefCell
+            | RepresentationCandidate::RefCellRef
+            | RepresentationCandidate::RefCellRefMut
+            | RepresentationCandidate::Mutex
+            | RepresentationCandidate::MutexGuard
+            | RepresentationCandidate::RwLock
+            | RepresentationCandidate::RwLockReadGuard
+            | RepresentationCandidate::RwLockWriteGuard
+    ) {
+        return false;
+    }
+    if desc.layout.is_zst() {
+        return true;
+    }
+    if is_host_handle_like(table, ty) {
+        return false;
+    }
+    if depth == 0 {
+        return false;
+    }
+    match &desc.kind {
+        TypeKind::Bool
+        | TypeKind::Char
+        | TypeKind::Integer { .. }
+        | TypeKind::Float(_)
+        | TypeKind::Never
+        | TypeKind::Str => true,
+        TypeKind::Array { element, .. } | TypeKind::Slice(element) => {
+            is_freeze_box_payload(interns, *element, depth - 1)
+        }
+        TypeKind::Reference {
+            mutable: false,
+            pointee,
+        } => is_freeze_box_payload(interns, *pointee, depth - 1),
+        TypeKind::Tuple(elems) => elems
+            .iter()
+            .all(|&e| is_freeze_box_payload(interns, e, depth - 1)),
+        TypeKind::Pattern(inner) => is_freeze_box_payload(interns, *inner, depth - 1),
+        TypeKind::Adt { args, kind, .. } => {
+            if desc.candidate() == RepresentationCandidate::String {
+                return true;
+            }
+            if matches!(
+                desc.candidate(),
+                RepresentationCandidate::Vec
+                    | RepresentationCandidate::Box
+                    | RepresentationCandidate::Rc
+                    | RepresentationCandidate::Arc
+                    | RepresentationCandidate::BTreeMap
+            ) {
+                if !args.is_empty() {
+                    return args
+                        .iter()
+                        .all(|&a| is_freeze_box_payload(interns, a, depth - 1));
+                }
+                if let AdtKind::Struct { fields, .. } = kind {
+                    return fields
+                        .iter()
+                        .all(|f| is_freeze_box_payload(interns, f.ty, depth - 1));
+                }
+                return false;
+            }
+            if desc.js.transparent.is_some() {
+                return false;
+            }
+            match kind {
+                AdtKind::Struct { fields, .. } => fields
+                    .iter()
+                    .all(|f| is_freeze_box_payload(interns, f.ty, depth - 1)),
+                AdtKind::Enum { variants, .. } => variants.iter().all(|v| {
+                    v.fields
+                        .iter()
+                        .all(|f| is_freeze_box_payload(interns, f.ty, depth - 1))
+                }),
+                AdtKind::Union { .. } | AdtKind::Opaque => false,
+            }
+        }
+        TypeKind::Reference { mutable: true, .. }
+        | TypeKind::RawPointer { .. }
+        | TypeKind::FnDef { .. }
+        | TypeKind::FnPtr { .. }
+        | TypeKind::Closure { .. }
+        | TypeKind::Dynamic { .. }
+        | TypeKind::Opaque
+        | TypeKind::Coroutine(_)
+        | TypeKind::CoroutineClosure { .. }
+        | TypeKind::Foreign(_) => false,
     }
 }
 
@@ -1919,7 +2039,7 @@ impl HostMutationGraph {
                             {
                                 continue;
                             }
-                            if *variant == 0 {
+                            if *variant == 0 && !is_enum_adt(types, func.values[r].ty) {
                                 let fi = i as u32;
                                 self.fwd_edges
                                     .entry(HostAliasNode::Val(r))

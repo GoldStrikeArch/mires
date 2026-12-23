@@ -1,21 +1,23 @@
 #!/usr/bin/env bash
-# End-to-end React parity verification across `dev`, `release-speed`, and `release-size` profiles.
+# End-to-end React parity verification across `dev`, `release-fast`, `release-speed`, and `release-size` profiles.
 #
 # Catches optimizer-only regressions in `react_memo` and verifies React ergonomics end-to-end:
-#   1. HTML `{...spread}` with reactive state updates (must not freeze in release-speed/release-size)
+#   1. HTML `{...spread}` with reactive state updates (must not freeze in release-fast/release-speed/release-size)
 #   2. HTML >12 props with static prefix + reactive overflow prop/children (same mutation-stability invariant)
 #   3. `Option<Callback<MouseEvent>>` passed directly to HTML `on_click` (`Some` and `None`)
 #   4. Opt-in `RestProps` (`#[props(html = "button")]` and `#[prop(rest)]`) forwarding Radix `asChild`-style
 #      props (`aria-*`, `data-*`, `disabled`, `onPointerEnter`, `ref`) without leaking declared props,
 #      plus internal Rust RSX callers using mixed-in HTML setters
-#   5. Comprehensive `react_memo` mutation/freeze parity suite (95 components comparing `dev` vs
-#      `release-speed` and `release-size` step-by-step): `Style::new().set(...)` without spread,
+#   5. Comprehensive `react_memo` mutation/freeze parity suite (143 components comparing `dev` vs
+#      `release-fast`, `release-speed`, and `release-size` step-by-step): `Style::new().set(...)` without spread,
 #      conditional/nested/loop spreads, builder chains, mutated `JsObject`/`JsArray` locals,
 #      stale event handler closures, >16 children, host-mutated / identity-stable hook objects
 #      (`useForm`/`useVirt`/`useStore`/`useSyncExternalStore`/`TanTable*`/`TanVirt*`/`MobView`/`Valtio`/`RhfErrors`),
-#      `use_reducer`, `use_effect`, `use_ref` (`PrevHookWith`, `RenderCount`, typed ref handlers),
-#      and `Rc`/`Arc`/interior-mutability (`RcMakeMutState`, `RcRefMakeMut`, `RcRefGetMut`, `RcPtrEq`,
-#      `ArcAtomic`, `ArcMutex`, `RcUnsized`, etc.)
+#      `use_reducer`, `use_effect`, `use_ref` (`PrevHookWith`, `RenderCount`, typed ref handlers,
+#      refs in structs/enums/maps/tuples/dyn/fn-ptrs/closures/components), raw `HostBox` (`BoxState`/
+#      `BoxMemo`/`BoxAlive`/`BoxRc`/`BoxTls`), `JsRef`, and `Rc`/`Arc`/interior-mutability inside
+#      `State`/`Memo`/statics (`StCell`, `StRefCell`, `StAtomic`, `StMutex`, `StRcCell`, `StModel`,
+#      `MemoCell`, `StCellRender`, `KidStCell`, `RcMakeMutState`, `RcPtrEq`, `ArcAtomic`, `ArcMutex`, etc.)
 #   6. `HostBox<Rc/Arc>` semantic + cross-profile parity suite (`rcbox_*` 7 exported functions)
 #   7. Strict `tsc --noEmit --strict --exactOptionalPropertyTypes` on generated `.d.mts` (including
 #      `ActionButtonProps` carrying forwarded button attributes)
@@ -395,6 +397,7 @@ js_bindings! {
     #[js(module = "./host.mjs", call = "getMob")] fn get_mob() -> JsValue;
     #[js(module = "./host.mjs", call = "useV")] fn use_v() -> JsValue;
     #[js(module = "./host.mjs", call = "incV")] fn inc_v();
+    #[js(module = "react", call = "useRef")] fn js_use_ref(o: JsValue) -> JsValue;
 }
 
 /// Repro for release-build `{...spread}` freeze: `obj0()` + `Object.assign` + reactive children.
@@ -833,10 +836,175 @@ pub fn ItemView(item: Item, #[prop(default)] opt: Option<Rc<Vec<String>>>) -> El
 pub fn TBody(table: JsValue) -> Element {
     rsx! { <output>{js!(#{table}.getRowModel().rows.map((r) => r.original.n).join(","))}</output> }
 }
+
+// --- `refs2` parity suite (48 components): refs behind structs/enums/maps/dyn/fn-ptrs/components,
+//     direct `HostBox` in state/memo/Rc/TLS, raw JS `useRef`, and interior mutability in `State`/`Memo`/TLS/statics.
+macro_rules! show_ref_case {
+    ($n:expr, $h:expr, $v:expr) => {{
+        let h = $h;
+        let v = $v;
+        let n = $n;
+        rsx! { <div><button type="button" class="inner" on_click={move |_| h()}>"h"</button><p>{n}"/"{v}</p></div> }
+    }};
+}
+
+#[derive(Clone, Copy)]
+pub struct Ctl {
+    r: Ref<i32>,
+    label: i32,
+}
+impl Ctl {
+    fn read(&self) -> i32 {
+        self.r.with_ref(|x| *x) + self.label
+    }
+    fn bump(&self) {
+        self.r.with_mut(|x| *x += 1)
+    }
+}
+fn use_ctl() -> Ctl {
+    let r = use_ref(|| 0);
+    Ctl { r, label: 100 }
+}
+parity_case!(RefStruct, |n| { let c = use_ctl(); show_ref_case!(n, move || c.bump(), c.r.with_ref(|x| *x)) });
+parity_case!(RefStructMethod, |n| { let c = use_ctl(); show_ref_case!(n, move || c.bump(), c.read()) });
+parity_case!(RefOption, |n| { let r = use_ref(|| 0); let o = if n >= 0 { Some(r) } else { None }; show_ref_case!(n, move || r.set(n + 1), o.as_ref().map(|r| r.with_ref(|x| *x)).unwrap_or(-1)) });
+parity_case!(RefVec, |n| { let a = use_ref(|| 0); let b = use_ref(|| 0); let v = vec![a, b]; show_ref_case!(n, move || { a.set(n + 1); b.set(10) }, v.iter().map(|r| r.with_ref(|x| *x)).sum::<i32>()) });
+parity_case!(RefArray, |n| { let a = use_ref(|| 0); let b = use_ref(|| 0); let v = [a, b]; show_ref_case!(n, move || { a.set(n + 1); b.set(10) }, v[(n % 2) as usize].with_ref(|x| *x)) });
+parity_case!(RefMap, |n| { let a = use_ref(|| 0); let mut m = BTreeMap::new(); m.insert(1, a); show_ref_case!(n, move || a.set(n + 1), m[&1].with_ref(|x| *x)) });
+parity_case!(RefHashMap, |n| { let a = use_ref(|| 0); let mut m = HashMap::new(); m.insert("k", a); show_ref_case!(n, move || a.set(n + 1), m.get("k").map(|r| r.with_ref(|x| *x)).unwrap_or(-1)) });
+fn use_pair() -> (i32, Ref<i32>) {
+    let r = use_ref(|| 0);
+    (7, r)
+}
+parity_case!(RefTuple, |n| { let (k, r) = use_pair(); show_ref_case!(n, move || r.set(n + 1), r.with_ref(|x| *x) + k) });
+trait Src {
+    fn read(&self) -> i32;
+}
+struct RS(Ref<i32>);
+impl Src for RS {
+    fn read(&self) -> i32 {
+        self.0.with_ref(|x| *x)
+    }
+}
+parity_case!(RefDyn, |n| { let r = use_ref(|| 0); let d: Box<dyn Src> = Box::new(RS(r)); show_ref_case!(n, move || r.set(n + 1), d.read()) });
+#[inline(never)]
+fn read_it(r: &Ref<i32>) -> i32 {
+    r.with_ref(|x| *x)
+}
+parity_case!(RefFnPtr, |n| { let r = use_ref(|| 0); let f: fn(&Ref<i32>) -> i32 = std::hint::black_box(read_it); show_ref_case!(n, move || r.set(n + 1), f(&r)) });
+parity_case!(RefRcClosure, |n| { let r = use_ref(|| 0); let f: Rc<dyn Fn() -> i32> = Rc::new(move || r.with_ref(|x| *x)); show_ref_case!(n, move || r.set(n + 1), f()) });
+#[inline(never)]
+fn d1(r: &Ref<i32>, k: i32) -> i32 {
+    d2(r, k + 1)
+}
+#[inline(never)]
+fn d2(r: &Ref<i32>, k: i32) -> i32 {
+    d3(r, k + 1)
+}
+#[inline(never)]
+fn d3(r: &Ref<i32>, k: i32) -> i32 {
+    d4(r, k + 1)
+}
+#[inline(never)]
+fn d4(r: &Ref<i32>, k: i32) -> i32 {
+    d5(r, k + 1)
+}
+#[inline(never)]
+fn d5(r: &Ref<i32>, k: i32) -> i32 {
+    d6(r, k + 1)
+}
+#[inline(never)]
+fn d6(r: &Ref<i32>, k: i32) -> i32 {
+    r.with_ref(|x| *x) + k
+}
+parity_case!(RefDeep, |n| { let r = use_ref(|| 0); show_ref_case!(n, move || r.set(n + 1), d1(&r, 0)) });
+#[inline(never)]
+fn rec(r: &Ref<i32>, k: i32) -> i32 {
+    if k == 0 {
+        r.with_ref(|x| *x)
+    } else {
+        rec(r, k - 1) + 1
+    }
+}
+parity_case!(RefRec, |n| { let r = use_ref(|| 0); show_ref_case!(n, move || r.set(n + 1), rec(&r, 3)) });
+#[derive(Clone, Copy)]
+enum Slot {
+    A(Ref<i32>),
+    B(i32),
+}
+parity_case!(RefEnum, |n| { let r = use_ref(|| 0); let s = if n < 100 { Slot::A(r) } else { Slot::B(n) }; show_ref_case!(n, move || r.set(n + 1), match s { Slot::A(r) => r.with_ref(|x| *x), Slot::B(x) => x }) });
+parity_case!(RefNested, |n| { let r = use_ref(|| 0); let q = use_ref(move || r); show_ref_case!(n, move || r.set(n + 1), q.with_ref(|q| q.with_ref(|x| *x))) });
+parity_case!(RefIf, |n| { let a = use_ref(|| 0); let b = use_ref(|| 50); let q = if n % 2 == 0 { a } else { b }; show_ref_case!(n, move || { a.with_mut(|x| *x += 1); b.with_mut(|x| *x += 1) }, q.with_ref(|x| *x)) });
+parity_case!(RefSwapLoop, |n| { let mut a = use_ref(|| 0); let mut b = use_ref(|| 50); let (h1, h2) = (a, b); for _ in 0..n { std::mem::swap(&mut a, &mut b); } show_ref_case!(n, move || { h1.with_mut(|x| *x += 1); h2.with_mut(|x| *x += 1) }, a.with_ref(|x| *x)) });
+parity_case!(RefGate, |n| { let r = use_ref(|| 0); show_ref_case!(n, move || r.with_mut(|x| *x += 1), if r.with_ref(|x| *x > 1) { "open" } else { "shut" }) });
+parity_case!(RefReplace, |n| { let r = use_ref(|| -1); let old = r.replace(n); rsx! { <p>{n}" was "{old}</p> } });
+parity_case!(RefBareP, |n| { let r = use_ref(|| 0); let _ = n; rsx! { <div><button type="button" class="inner" on_click={move |_| r.with_mut(|x| *x += 1)}>"h"</button><p>{r.with_ref(|x| *x)}</p></div> } });
+#[component]
+pub fn KidRef(r: Ref<i32>) -> Element {
+    rsx! { <p>{r.with_ref(|x| *x)}</p> }
+}
+parity_case!(RefKid, |n| { let r = use_ref(|| 0); let _ = n; rsx! { <div><button type="button" class="inner" on_click={move |_| r.set(n + 1)}>"h"</button><KidRef r={r} /></div> } });
+#[component]
+pub fn KidCtl(c: Ctl) -> Element {
+    rsx! { <p>{c.read()}</p> }
+}
+parity_case!(RefKidStruct, |n| { let c = use_ctl(); let _ = n; rsx! { <div><button type="button" class="inner" on_click={move |_| c.bump()}>"h"</button><KidCtl c={c} /></div> } });
+parity_case!(BoxState, |n| { let (b, _) = use_state(|| HostBox::new(0)); show_ref_case!(n, move || { b.with(|b| b.set(b.get_cloned() + 1)); }, b.with(|b| b.with_ref(|x| *x))) });
+parity_case!(BoxMemo, |n| { let b = use_memo(|| HostBox::new(0), ()); show_ref_case!(n, move || { b.with(|b| b.set(n + 1)); }, b.with(|b| b.get_cloned())) });
+parity_case!(BoxAlive, |n| { let (b, _) = use_state(|| HostBox::new(0)); show_ref_case!(n, move || b.with(|b| if n == 1 { b.drop_now() }), if b.with(|b| b.is_alive()) { "alive" } else { "gone" }) });
+parity_case!(BoxRc, |n| { let (b, _) = use_state(|| Rc::new(HostBox::new(0))); show_ref_case!(n, move || { b.with(|b| b.set(n + 1)); }, b.with(|b| b.with_ref(|x| *x))) });
+thread_local! {
+    static TB: HostBox<i32> = HostBox::new(0);
+    static TC: Cell<i32> = const { Cell::new(0) };
+    static TV: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
+}
+static AT: AtomicI32 = AtomicI32::new(0);
+parity_case!(BoxTls, |n| show_ref_case!(n, move || { TB.with(|b| b.set(n + 1)); }, TB.with(|b| b.with_ref(|x| *x))));
+parity_case!(JsRef, |n| { let r = js_use_ref(js!(0)); let r2 = r; show_ref_case!(n, move || { js!(#{r2}.current++); }, js!(#{r}.current)) });
+parity_case!(StCell, |n| { let (s, _) = use_state(|| Cell::new(0)); show_ref_case!(n, move || s.with(|c| c.set(c.get() + 1)), s.with(|c| c.get())) });
+parity_case!(StCellBare, |n| { let (s, _) = use_state(|| Cell::new(0)); let _ = n; rsx! { <div><button type="button" class="inner" on_click={move |_| s.with(|c| c.set(c.get() + 1))}>"h"</button><p>{s.with(|c| c.get())}</p></div> } });
+parity_case!(StRefCell, |n| { let (s, _) = use_state(|| RefCell::new(vec![0])); show_ref_case!(n, move || s.with(|c| c.borrow_mut().push(n)), s.with(|c| c.borrow().len() as i32)) });
+parity_case!(StAtomic, |n| { let (s, _) = use_state(|| AtomicI32::new(0)); show_ref_case!(n, move || { s.with(|c| c.fetch_add(1, Ordering::SeqCst)); }, s.with(|c| c.load(Ordering::SeqCst))) });
+parity_case!(StMutex, |n| { let (s, _) = use_state(|| Mutex::new(0)); show_ref_case!(n, move || s.with(|c| *c.lock().unwrap() += 1), s.with(|c| *c.lock().unwrap())) });
+parity_case!(StRcCell, |n| { let (s, _) = use_state(|| Rc::new(Cell::new(0))); show_ref_case!(n, move || s.with(|c| c.set(c.get() + 1)), s.with(|c| c.get())) });
+parity_case!(StRcCellGet, |n| { let (s, _) = use_state(|| Rc::new(Cell::new(0))); show_ref_case!(n, move || { let c = s.get(); c.set(c.get() + 1) }, s.get().get()) });
+parity_case!(StArcMutex, |n| { let (s, _) = use_state(|| Arc::new(Mutex::new(vec![0]))); show_ref_case!(n, move || s.get().lock().unwrap().push(n), s.get().lock().unwrap().len() as i32) });
+pub struct CellModel {
+    hits: Cell<i32>,
+    name: String,
+}
+parity_case!(StModel, |n| { let (s, _) = use_state(|| CellModel { hits: Cell::new(0), name: "m".into() }); show_ref_case!(n, move || s.with(|m| m.hits.set(m.hits.get() + 1)), s.with(|m| format!("{}{}", m.name, m.hits.get()))) });
+parity_case!(MemoCell, |n| { let m = use_memo(|| Cell::new(0), ()); show_ref_case!(n, move || m.with(|c| c.set(c.get() + 1)), m.with(|c| c.get())) });
+parity_case!(MemoRcCell, |n| { let m = use_memo(|| Rc::new(RefCell::new(String::new())), ()); show_ref_case!(n, move || m.get().borrow_mut().push('x'), m.get().borrow().clone()) });
+parity_case!(StCellRender, |n| { let (s, _) = use_state(|| Cell::new(0)); s.with(|c| c.set(c.get() + 1)); rsx! { <p>{n}" renders "{s.with(|c| c.get())}</p> } });
+parity_case!(TlsCell, |n| { let _ = n; rsx! { <div><button type="button" class="inner" on_click={move |_| TC.with(|c| c.set(c.get() + 1))}>"h"</button><p>{TC.with(|c| c.get())}</p></div> } });
+parity_case!(TlsVec, |n| { let _ = n; rsx! { <div><button type="button" class="inner" on_click={move |_| TV.with(|c| c.borrow_mut().push(n))}>"h"</button><p>{TV.with(|c| c.borrow().len() as i32)}</p></div> } });
+parity_case!(StaticAtomic, |n| { let _ = n; rsx! { <div><button type="button" class="inner" on_click={move |_| { AT.fetch_add(1, Ordering::SeqCst); }}>"h"</button><p>{AT.load(Ordering::SeqCst)}</p></div> } });
+parity_case!(RefHoldsRcCell, |n| { let r = use_ref(|| Rc::new(Cell::new(0))); show_ref_case!(n, move || { let c = r.get(); c.set(c.get() + 1) }, r.get().get()) });
+#[component]
+pub fn KidRcCell(c: Rc<Cell<i32>>) -> Element {
+    rsx! { <p>{c.get()}</p> }
+}
+parity_case!(KidCell, |n| { let (s, _) = use_state(|| Rc::new(Cell::new(0))); let _ = n; rsx! { <div><button type="button" class="inner" on_click={move |_| { let c = s.get(); c.set(c.get() + 1) }}>"h"</button><KidRcCell c={s.get()} /></div> } });
+#[component]
+pub fn KidRcVec(c: Rc<RefCell<Vec<i32>>>) -> Element {
+    rsx! { <p>{format!("{:?}", c.borrow())}</p> }
+}
+parity_case!(KidVec, |n| { let (s, _) = use_state(|| Rc::new(RefCell::new(vec![0]))); rsx! { <div><button type="button" class="inner" on_click={move |_| s.get().borrow_mut().push(n)}>"h"</button><KidRcVec c={s.get()} /></div> } });
+#[component]
+pub fn KidArc(c: Arc<Mutex<i32>>) -> Element {
+    rsx! { <p>{*c.lock().unwrap()}</p> }
+}
+parity_case!(KidArcMutex, |n| { let (s, _) = use_state(|| Arc::new(Mutex::new(0))); let _ = n; rsx! { <div><button type="button" class="inner" on_click={move |_| *s.get().lock().unwrap() += 1}>"h"</button><KidArc c={s.get()} /></div> } });
+#[component]
+pub fn KidState(s: State<Cell<i32>>) -> Element {
+    rsx! { <p>{s.with(|c| c.get())}</p> }
+}
+parity_case!(KidStCell, |n| { let (s, _) = use_state(|| Cell::new(0)); let _ = n; rsx! { <div><button type="button" class="inner" on_click={move |_| s.with(|c| c.set(c.get() + 1))}>"h"</button><KidState s={s} /></div> } });
 EOF
 
-echo "==> Building react_release_parity across dev, release-speed, and release-size"
-for profile in dev release-speed release-size; do
+echo "==> Building react_release_parity across dev, release-fast, release-speed, and release-size"
+for profile in dev release-fast release-speed release-size; do
 	out_dir="$tmp/out-$profile"
 	"$cargo_mires" build \
 		--manifest-path "$crate_dir/Cargo.toml" \
@@ -1050,7 +1218,7 @@ export const jsxs = makeElement;
 export const jsxDEV = makeElement;
 EOF
 
-echo "==> Running interactive React parity checks across dev, release-speed, and release-size"
+echo "==> Running interactive React parity checks across dev, release-fast, release-speed, and release-size"
 TMP_DIR="$tmp" HARNESS_DIR="$harness_dir" node --input-type=module <<'EOF'
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -1348,6 +1516,55 @@ const PARITY_MATRIX_COMPONENTS = [
   "RcHandler",
   "RcVecRc",
   "RcUnsized",
+  // `refs2` suite (48 components)
+  "RefStruct",
+  "RefStructMethod",
+  "RefOption",
+  "RefVec",
+  "RefArray",
+  "RefMap",
+  "RefHashMap",
+  "RefTuple",
+  "RefDyn",
+  "RefFnPtr",
+  "RefRcClosure",
+  "RefDeep",
+  "RefRec",
+  "RefEnum",
+  "RefNested",
+  "RefIf",
+  "RefSwapLoop",
+  "RefGate",
+  "RefReplace",
+  "RefBareP",
+  "RefKid",
+  "RefKidStruct",
+  "BoxState",
+  "BoxMemo",
+  "BoxAlive",
+  "BoxRc",
+  "BoxTls",
+  "JsRef",
+  "StCell",
+  "StCellBare",
+  "StRefCell",
+  "StAtomic",
+  "StMutex",
+  "StRcCell",
+  "StRcCellGet",
+  "StArcMutex",
+  "StModel",
+  "MemoCell",
+  "MemoRcCell",
+  "StCellRender",
+  "TlsCell",
+  "TlsVec",
+  "StaticAtomic",
+  "RefHoldsRcCell",
+  "KidCell",
+  "KidVec",
+  "KidArcMutex",
+  "KidStCell",
 ];
 
 const RCBOX_CASES = [
@@ -1363,7 +1580,7 @@ const RCBOX_CASES = [
 const devSnapshots = {};
 const devRcbox = {};
 
-for (const profile of ["dev", "release-speed", "release-size"]) {
+for (const profile of ["dev", "release-fast", "release-speed", "release-size"]) {
   const report = JSON.parse(fs.readFileSync(path.join(tmpDir, `report-${profile}.json`), "utf8"));
   const mod = await import(`${pathToFileURL(report.program).href}?profile=${profile}`);
   const hostMod = await import(
@@ -1508,7 +1725,7 @@ for (const profile of ["dev", "release-speed", "release-size"]) {
     assert.deepEqual(pressed, ["Inner"], `${profile}: Rust internal ActionButton click`);
   }
 
-  // 7. Comprehensive 95-component mutation/freeze parity matrix (step-by-step dev vs optimized).
+  // 7. Comprehensive 143-component mutation/freeze parity matrix (step-by-step dev vs optimized).
   for (const name of PARITY_MATRIX_COMPONENTS) {
     const rawComp = mod[name];
     assert.equal(typeof rawComp, "function", `${profile}: missing exported parity component ${name}`);
@@ -1717,4 +1934,4 @@ void bad2;
 EOF
 
 "$tsc_bin" -p "$ts_dir/tsconfig.json"
-echo "=== REACT RELEASE PARITY E2E (DEV + RELEASE-SPEED + RELEASE-SIZE) PASSED ==="
+echo "=== REACT RELEASE PARITY E2E (DEV + RELEASE-FAST + RELEASE-SPEED + RELEASE-SIZE) PASSED ==="

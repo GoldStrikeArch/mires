@@ -143,21 +143,14 @@ impl<'a> JsCx<'a> {
                     bits: 8,
                 },
             ) => {
-                if to_s {
-                    Some(Ok(pod_view_direct(
-                        value.clone(),
-                        bool_to_byte_arrow(),
-                        byte_to_bool_arrow(),
-                    )))
-                } else {
-                    Some(Ok(pod_view_direct_tagged(
-                        value.clone(),
-                        bool_to_byte_arrow(),
-                        byte_to_bool_arrow(),
-                        "b2u",
-                        "u2b",
-                    )))
-                }
+                let (tag, unwrap_tag) = if to_s { ("b2i", "i2b") } else { ("b2u", "u2b") };
+                Some(Ok(pod_view_direct_tagged(
+                    value.clone(),
+                    bool_to_byte_arrow(),
+                    byte_to_bool_arrow(),
+                    tag,
+                    unwrap_tag,
+                )))
             }
             (
                 DirectRepr::Int {
@@ -167,10 +160,12 @@ impl<'a> JsCx<'a> {
                 DirectRepr::Bool,
             ) => {
                 if from_s {
-                    Some(Ok(pod_view_direct(
+                    Some(Ok(pod_view_direct_tagged(
                         value.clone(),
                         byte_to_bool_arrow(),
                         bool_to_byte_arrow(),
+                        "i2b",
+                        "b2i",
                     )))
                 } else {
                     Some(Ok(shim_call(
@@ -1358,12 +1353,31 @@ impl<'a> JsCx<'a> {
                 };
                 Some(value::mask(repr, s2, b1, f_id))
             }
-            (DirectRepr::Bool, DirectRepr::Int { bits: 8, .. }) => {
-                Some(jsast::cond(f_id, jsast::num(1), jsast::num(0)))
+            (DirectRepr::Bool, DirectRepr::Int { signed, bits: 8 }) => {
+                let num_expr = if signed {
+                    value::mask(IntRepr::Number, true, 8, f_id.clone())
+                } else {
+                    jsast::binary(BinOp::BitAnd, f_id.clone(), jsast::num(255))
+                };
+                Some(jsast::cond(
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::unary(UnOp::TypeOf, f_id.clone()),
+                        jsast::string("number"),
+                    ),
+                    num_expr,
+                    jsast::cond(f_id, jsast::num(1), jsast::num(0)),
+                ))
             }
-            (DirectRepr::Int { bits: 8, .. }, DirectRepr::Bool) => {
-                Some(jsast::binary(BinOp::StrictNe, f_id, jsast::num(0)))
-            }
+            (DirectRepr::Int { bits: 8, .. }, DirectRepr::Bool) => Some(jsast::cond(
+                jsast::binary(BinOp::StrictEq, f_id.clone(), jsast::num(0)),
+                Expr::Bool(false),
+                jsast::cond(
+                    jsast::binary(BinOp::StrictEq, f_id.clone(), jsast::num(1)),
+                    Expr::Bool(true),
+                    jsast::binary(BinOp::BitAnd, f_id, jsast::num(255)),
+                ),
+            )),
             (DirectRepr::Float(32), DirectRepr::Int { signed, bits: 32 }) => {
                 let bits = u32_from_f32_expr(f_id);
                 Some(if signed {

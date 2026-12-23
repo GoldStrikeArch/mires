@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # End-to-end verification of all 5 `cargo mires new` templates (`lib`, `vite-react`, `nextjs`,
-# `esbuild`, `fullstack`) in an isolated temp workspace:
+# `esbuild`, `fullstack`) plus `vite-react --ssr` in an isolated temp workspace:
 #   - native `cargo +stable test` (or active toolchain fallback)
 #   - `cargo-mires build` / `cargo-mires test` / real bundler plugin invocation
 #   - auto-generated `mires-env.d.ts` type-checked with strict `tsc --noEmit`
@@ -156,7 +156,7 @@ assert_no_react_test_imports() {
 	fi
 }
 
-echo "==> [scaffold-e2e] 1/5: lib template"
+echo "==> [scaffold-e2e] 1/6: lib template"
 lib_dir="$tmp/demo-lib"
 "$cargo_mires" new "$lib_dir" --template lib --mires-path "$root"
 cp "$root/Cargo.lock" "$lib_dir/Cargo.lock"
@@ -217,7 +217,7 @@ EOF
 "$tsc_bin" -p "$tmp/ts-check/tsconfig.json"
 echo "SCAFFOLD_LIB_OK"
 
-echo "==> [scaffold-e2e] 2/5: vite-react template"
+echo "==> [scaffold-e2e] 2/6: vite-react template"
 vite_dir="$tmp/demo-vite-react"
 "$cargo_mires" new "$vite_dir" --template vite-react --mires-path "$root"
 cp "$root/Cargo.lock" "$vite_dir/Cargo.lock"
@@ -259,7 +259,7 @@ install_offline_react_types "$vite_dir"
 "$tsc_bin" -p "$vite_dir/tsconfig.json"
 echo "SCAFFOLD_VITE_REACT_OK"
 
-echo "==> [scaffold-e2e] 3/5: nextjs template"
+echo "==> [scaffold-e2e] 3/6: nextjs template"
 next_dir="$tmp/demo-next"
 "$cargo_mires" new "$next_dir" --template nextjs --mires-path "$root"
 cp "$root/Cargo.lock" "$next_dir/Cargo.lock"
@@ -314,7 +314,7 @@ EOF
 "$tsc_bin" -p "$next_dir/tsconfig.check.json"
 echo "SCAFFOLD_NEXTJS_OK"
 
-echo "==> [scaffold-e2e] 4/5: esbuild template"
+echo "==> [scaffold-e2e] 4/6: esbuild template"
 esbuild_dir="$tmp/demo-esbuild"
 "$cargo_mires" new "$esbuild_dir" --template esbuild --mires-path "$root"
 cp "$root/Cargo.lock" "$esbuild_dir/Cargo.lock"
@@ -350,7 +350,7 @@ EOF
 "$tsc_bin" -p "$esbuild_dir/tsconfig.json"
 echo "SCAFFOLD_ESBUILD_OK"
 
-echo "==> [scaffold-e2e] 5/5: fullstack template"
+echo "==> [scaffold-e2e] 5/6: fullstack template"
 fullstack_dir="$tmp/demo-fullstack"
 "$cargo_mires" new "$fullstack_dir" --template fullstack --mires-path "$root"
 cp "$root/Cargo.lock" "$fullstack_dir/Cargo.lock"
@@ -388,4 +388,156 @@ CARGO_MIRES="$cargo_mires" MIRES_ROOT="$root" \
 	"${cargo_host[@]}" check --manifest-path "$fullstack_dir/Cargo.toml" -p server --target-dir "$target_dir"
 echo "SCAFFOLD_FULLSTACK_OK"
 
-echo "=== ALL 5 SCAFFOLD TEMPLATES E2E PASSED ==="
+echo "==> [scaffold-e2e] 6/6: vite-react --ssr template"
+ssr_dir="$tmp/demo-ssr"
+"$cargo_mires" new "$ssr_dir" --template vite-react --ssr --mires-path "$root"
+cp "$root/Cargo.lock" "$ssr_dir/Cargo.lock"
+"${cargo_host[@]}" test --manifest-path "$ssr_dir/Cargo.toml" --target-dir "$target_dir"
+# Verify pure-Rust tests run via `cargo mires test` with zero `node_modules/react`
+# (uncalled `#[component(export)]` and SSR exports must be DCE'd by `test_main` reachability).
+test ! -e "$ssr_dir/node_modules"
+"$cargo_mires" test --manifest-path "$ssr_dir/Cargo.toml" --target-dir "$target_dir" --mires-root "$root"
+assert_no_react_test_imports "$target_dir" "demo_ssr"
+
+ssr_out_dir="$tmp/demo-ssr-out"
+"$cargo_mires" build \
+	--manifest-path "$ssr_dir/Cargo.toml" \
+	--release \
+	--out-dir "$ssr_out_dir" \
+	--target-dir "$target_dir" \
+	--mires-root "$root"
+
+SSR_OUT_DIR="$ssr_out_dir" node --input-type=module <<'EOF'
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const outDir = process.env.SSR_OUT_DIR;
+const manifestPath = path.join(outDir, "demo_ssr.artifacts.json");
+assert.ok(fs.existsSync(manifestPath), `expected artifact manifest at ${manifestPath}`);
+const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+const ssrEntry = manifest.entries?.ssr?.program;
+assert.ok(
+  typeof ssrEntry === "string" && ssrEntry.length > 0,
+  `expected "ssr" chunk in manifest entries: ${JSON.stringify(manifest.entries)}`
+);
+const ssrPath = path.join(outDir, ssrEntry);
+assert.ok(fs.existsSync(ssrPath), `expected emitted ssr chunk at ${ssrPath}`);
+
+// Stage minimal offline React / ReactDOM ESM shims under outDir/node_modules so Node can import
+// and render the emitted SSR chunk without network access.
+const nm = path.join(outDir, "node_modules");
+fs.mkdirSync(path.join(nm, "react"), { recursive: true });
+fs.writeFileSync(
+  path.join(nm, "react", "package.json"),
+  JSON.stringify({
+    name: "react",
+    type: "module",
+    exports: {
+      ".": "./index.mjs",
+      "./jsx-runtime": "./jsx-runtime.mjs",
+      "./compiler-runtime": "./compiler-runtime.mjs",
+    },
+  })
+);
+fs.writeFileSync(
+  path.join(nm, "react", "index.mjs"),
+  [
+    "export const Fragment = Symbol.for('react.fragment');",
+    "export const Suspense = Symbol.for('react.suspense');",
+    "export class Component { constructor(props) { this.props = props; } }",
+    "export const createElement = (type, props, ...children) => ({",
+    "  $$typeof: Symbol.for('react.transitional.element'),",
+    "  type,",
+    "  props: children.length === 0 ? (props ?? {}) : { ...(props ?? {}), children: children.length === 1 ? children[0] : children },",
+    "  key: props?.key ?? null,",
+    "});",
+    "export const createContext = (defaultValue) => ({ Provider: () => null, _currentValue: defaultValue });",
+    "export const useState = (init) => [typeof init === 'function' ? init() : init, () => {}];",
+    "export const useReducer = (reducer, init, initFn) => [initFn ? initFn(init) : init, () => {}];",
+    "export const useContext = (ctx) => ctx._currentValue;",
+    "export const useMemo = (fn) => fn();",
+    "export const useRef = (v) => ({ current: v });",
+    "export const useEffect = () => {};",
+    "export const useLayoutEffect = () => {};",
+    "export const useCallback = (fn) => fn;",
+    "export const useId = () => ':r0:';",
+    "export const useTransition = () => [false, (fn) => fn()];",
+    "export const useDeferredValue = (v) => v;",
+    "export const useSyncExternalStore = (_sub, getSnap) => getSnap();",
+    "export const use = (v) => v;",
+    "",
+  ].join("\n")
+);
+fs.writeFileSync(
+  path.join(nm, "react", "jsx-runtime.mjs"),
+  [
+    "export const Fragment = Symbol.for('react.fragment');",
+    "export const jsx = (type, props, key) => ({ $$typeof: Symbol.for('react.transitional.element'), type, props: props ?? {}, key: key ?? null });",
+    "export const jsxs = jsx;",
+    "",
+  ].join("\n")
+);
+fs.writeFileSync(
+  path.join(nm, "react", "compiler-runtime.mjs"),
+  "const S = Symbol.for('react.memo_cache_sentinel');\nexport const c = (n) => new Array(n).fill(S);\n"
+);
+fs.mkdirSync(path.join(nm, "react-dom"), { recursive: true });
+fs.writeFileSync(
+  path.join(nm, "react-dom", "package.json"),
+  JSON.stringify({
+    name: "react-dom",
+    type: "module",
+    exports: {
+      ".": "./index.mjs",
+      "./client": "./client.mjs",
+      "./server": "./server.mjs",
+    },
+  })
+);
+fs.writeFileSync(
+  path.join(nm, "react-dom", "index.mjs"),
+  "export const createPortal = (children) => children;\n"
+);
+fs.writeFileSync(
+  path.join(nm, "react-dom", "client.mjs"),
+  "export const createRoot = () => ({ render() {}, unmount() {} });\nexport const hydrateRoot = createRoot;\n"
+);
+fs.writeFileSync(
+  path.join(nm, "react-dom", "server.mjs"),
+  [
+    "const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');",
+    "function renderNode(node) {",
+    "  if (node == null || typeof node === 'boolean') return '';",
+    "  if (typeof node === 'string' || typeof node === 'number') return esc(node);",
+    "  if (Array.isArray(node)) return node.map(renderNode).join('');",
+    "  if (typeof node === 'object' && 'type' in node) {",
+    "    if (typeof node.type === 'function') return renderNode(node.type(node.props ?? {}));",
+    "    if (typeof node.type === 'symbol') return renderNode(node.props?.children);",
+    "    if (typeof node.type === 'string') return `<${node.type}>${renderNode(node.props?.children)}</${node.type}>`;",
+    "  }",
+    "  return esc(node);",
+    "}",
+    "export const renderToString = (el) => renderNode(el);",
+    "export const renderToStaticMarkup = (el) => renderNode(el);",
+    "",
+  ].join("\n")
+);
+
+const mod = await import(pathToFileURL(ssrPath).href);
+assert.equal(typeof mod.renderGreetingHtml, "function", "expected renderGreetingHtml export on ssr chunk");
+const html = mod.renderGreetingHtml("Mires <SSR> & Co");
+assert.equal(typeof html, "string", `expected HTML string, got: ${typeof html}`);
+assert.ok(
+  html.includes("Mires &lt;SSR&gt; &amp; Co"),
+  `expected compiled SSR HTML to escape title, got:\n${html}`
+);
+assert.ok(
+  !html.includes("<SSR>"),
+  `expected compiled SSR HTML not to contain raw unescaped <SSR>, got:\n${html}`
+);
+EOF
+echo "SCAFFOLD_VITE_REACT_SSR_OK"
+
+echo "=== ALL 6 SCAFFOLD TEMPLATES E2E PASSED ==="

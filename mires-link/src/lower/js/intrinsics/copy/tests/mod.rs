@@ -1,3 +1,4 @@
+mod bool_untyped;
 mod bytes_loop;
 mod guarded_byte;
 mod tier_a;

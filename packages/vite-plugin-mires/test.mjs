@@ -950,7 +950,21 @@ test("triggerDevRebuild dispatches targeted js-update HMR payloads when React Fa
     assert.equal(update.acceptedPath, update.path);
     assert.equal(typeof update.timestamp, "number");
   }
-  assert.ok(mock1.invalidatedIds.includes(fx.runtimePath), "runtime shim is still invalidated in moduleGraph");
+  assert.ok(
+    !mock1.invalidatedIds.includes(fx.runtimePath),
+    "unchanged runtime shim must remain cached in moduleGraph to preserve live runtime symbols"
+  );
+
+  // When runtime shim changes on disk, it MUST be invalidated and trigger a full-reload.
+  fs.writeFileSync(fx.runtimePath, "export const __rt = { version: 2 };\n");
+  mock1.watcher.emit("change", fx.libRs);
+  await new Promise((r) => setTimeout(r, 45));
+  assert.equal(mock1.wsPayloads.length, 2);
+  assert.deepEqual(mock1.wsPayloads[1], { type: "full-reload", path: "*" });
+  assert.ok(
+    mock1.invalidatedIds.includes(fx.runtimePath),
+    "changed runtime shim must be invalidated in moduleGraph"
+  );
   mock1.httpServer.emit("close");
 
   // 2. Active Fast Refresh with empty moduleGraph falls back to full-reload.
@@ -1525,9 +1539,17 @@ test("config() automatically allows out-of-root crateDir, target, and outDir in 
   assert.ok(merged.server.fs.allow.includes(existingExtra));
   assert.ok(merged.server.fs.allow.includes(rustCrate));
 
-  // 3. Crate inside Vite root with no custom `server.fs.allow` returns undefined.
+  // 3. Crate inside Vite root with no custom `server.fs.allow` omits `server.fs` while still configuring `server.watch.ignored`.
   const insidePlugin = miresPlugin({ crateDir: webRoot });
-  assert.equal(insidePlugin.config({ root: webRoot }), undefined);
+  const insidePatch = insidePlugin.config({ root: webRoot });
+  assert.equal(insidePatch?.server?.fs, undefined);
+  assert.ok(Array.isArray(insidePatch?.server?.watch?.ignored));
+  assert.ok(insidePatch.server.watch.ignored.includes("**/target/mires/**"));
+  assert.ok(
+    insidePatch.server.watch.ignored.includes(
+      `${path.join(webRoot, "target", "mires").split(path.sep).join("/")}/**`
+    )
+  );
 });
 
 test("React Fast Refresh skips non-component PascalCase classes and registers only functions and React class components", async (t) => {
@@ -1835,6 +1857,479 @@ test("Vite error overlay parses rustc spans, Windows paths, structured JSON, and
     column: 3,
   });
   plugin.closeWatcher();
+});
+
+test("config() adds Mires output globs to server.watch.ignored while preserving user matchers and handleHotUpdate suppresses emitted outputs", async (t) => {
+  const fx = createFixtureDir(t);
+  const customOut = path.join(fx.root, "custom-out");
+  const customTarget = path.join(fx.root, "custom-target");
+  const plugin = miresPlugin({
+    crateDir: fx.root,
+    outDir: customOut,
+    targetDir: customTarget,
+    execBuild: async () => fx.report,
+  });
+
+  const expectedOutGlob = `${customOut.split(path.sep).join("/")}/**`;
+  const expectedTargetGlob = `${path.join(customTarget, "mires").split(path.sep).join("/")}/**`;
+  const expectedDefaultGlob = `${path.join(fx.root, "target", "mires").split(path.sep).join("/")}/**`;
+
+  // 1. Default (no user `server.watch.ignored`).
+  const basePatch = plugin.config({ root: fx.root });
+  assert.ok(basePatch.server.watch.ignored.includes(expectedOutGlob));
+  assert.ok(basePatch.server.watch.ignored.includes(expectedTargetGlob));
+  assert.ok(basePatch.server.watch.ignored.includes(expectedDefaultGlob));
+  assert.ok(basePatch.server.watch.ignored.includes("**/target/mires/**"));
+
+  // 2. Preserves string, RegExp, function, and mixed array matchers without duplicating strings.
+  const strPatch = plugin.config({
+    root: fx.root,
+    server: { watch: { ignored: "**/dist/**" } },
+  });
+  assert.equal(strPatch.server.watch.ignored[0], "**/dist/**");
+  assert.ok(strPatch.server.watch.ignored.includes("**/target/mires/**"));
+
+  const regexMatcher = /\.bak$/;
+  const regexPatch = plugin.config({
+    root: fx.root,
+    server: { watch: { ignored: regexMatcher } },
+  });
+  assert.strictEqual(regexPatch.server.watch.ignored[0], regexMatcher);
+  assert.ok(regexPatch.server.watch.ignored.includes("**/target/mires/**"));
+
+  const fnMatcher = (p) => p.endsWith(".tmp");
+  const fnPatch = plugin.config({
+    root: fx.root,
+    server: { watch: { ignored: fnMatcher } },
+  });
+  assert.strictEqual(fnPatch.server.watch.ignored[0], fnMatcher);
+  assert.ok(fnPatch.server.watch.ignored.includes("**/target/mires/**"));
+
+  const arrPatch = plugin.config({
+    root: fx.root,
+    server: { watch: { ignored: ["**/target/mires/**", regexMatcher, fnMatcher] } },
+  });
+  assert.equal(
+    arrPatch.server.watch.ignored.filter((x) => x === "**/target/mires/**").length,
+    1,
+    "duplicate string globs should be deduplicated"
+  );
+  assert.ok(arrPatch.server.watch.ignored.includes(regexMatcher));
+  assert.ok(arrPatch.server.watch.ignored.includes(fnMatcher));
+
+  // 3. `handleHotUpdate` returns `[]` for emitted artifacts, out_dir files, and auto-generated mires-env.d.ts,
+  //    and passes through (`undefined`) for user source files.
+  plugin.configResolved({ command: "serve", root: fx.root });
+  await plugin.buildStart.call({});
+
+  assert.deepEqual(plugin.handleHotUpdate({ file: fx.entryPath }), []);
+  assert.deepEqual(plugin.handleHotUpdate({ file: fx.sharedPath }), []);
+  assert.deepEqual(plugin.handleHotUpdate({ file: fx.runtimePath }), []);
+  assert.deepEqual(plugin.handleHotUpdate({ file: `${fx.entryPath}.map` }), []);
+  assert.deepEqual(plugin.handleHotUpdate({ file: path.join(fx.outDir, "demo.d.mts") }), []);
+  assert.deepEqual(plugin.handleHotUpdate({ file: path.join(fx.srcDir, "mires-env.d.ts") }), []);
+  assert.equal(plugin.handleHotUpdate({ file: path.join(fx.srcDir, "App.tsx") }), undefined);
+  assert.equal(plugin.handleHotUpdate({ file: path.join(fx.root, "styles.css") }), undefined);
+});
+
+test("split React app HMR excludes shared/runtime chunks from Fast Refresh and sends one targeted js-update for component and shared-helper edits", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "vite-plugin-mires-split-hmr-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const srcDir = path.join(root, "src");
+  const outDir = path.join(root, "target", "mires");
+  fs.mkdirSync(srcDir, { recursive: true });
+  fs.mkdirSync(outDir, { recursive: true });
+
+  const cargoToml = path.join(root, "Cargo.toml");
+  const libRs = path.join(srcDir, "lib.rs");
+  fs.writeFileSync(cargoToml, '[package]\nname = "native_card"\nversion = "0.1.0"\n');
+  fs.writeFileSync(libRs, "// initial\n");
+
+  const entryPath = path.join(outDir, "native_card.mjs");
+  const sharedPath = path.join(outDir, "shared.mjs");
+  const sharedRuntimePath = path.join(outDir, "shared.runtime.mjs");
+  const ssrPath = path.join(outDir, "ssr.mjs");
+  const extraSharedPath = path.join(outDir, "extra_shared.mjs");
+
+  fs.writeFileSync(
+    entryPath,
+    [
+      'import { jsx } from "react/jsx-runtime";',
+      'import { click_summary } from "./shared.mjs";',
+      'import * as rt from "./shared.runtime.mjs";',
+      'export function GreetingCard() { return jsx("button", { children: click_summary(rt.read()) }); }',
+      "",
+    ].join("\n")
+  );
+  fs.writeFileSync(
+    sharedPath,
+    [
+      'import * as rt from "./shared.runtime.mjs";',
+      'export function click_summary(n) { return rt ? `Clicked ${n} times` : ""; }',
+      "",
+    ].join("\n")
+  );
+  fs.writeFileSync(sharedRuntimePath, "export function read() { return 2; }\n");
+  fs.writeFileSync(
+    ssrPath,
+    [
+      'import { click_summary } from "./shared.mjs";',
+      "export function renderGreetingHtml() { return click_summary(0); }",
+      "",
+    ].join("\n")
+  );
+  fs.writeFileSync(extraSharedPath, "export function extraHelper() { return 1; }\n");
+
+  const report = {
+    schema: 2,
+    package: "native_card",
+    profile: "dev",
+    format: "esm",
+    runtime: "inline",
+    out_dir: outDir,
+    program: entryPath,
+    source_map: null,
+    dts: null,
+    runtime_file: null,
+    package_json: null,
+    manifest_path: path.join(outDir, "native_card.artifacts.json"),
+    manifest: {
+      entries: {
+        shared: { kind: "shared", program: "shared.mjs" },
+        "shared.runtime": { kind: "shared", program: "shared.runtime.mjs" },
+        ssr: { kind: "entry", program: "ssr.mjs" },
+      },
+      artifacts: {
+        "native_card.mjs": { kind: "program", source_map: null },
+        "shared.mjs": { kind: "program", source_map: null },
+        "shared.runtime.mjs": { kind: "program", source_map: null },
+        "ssr.mjs": { kind: "program", source_map: null },
+        "extra_shared.mjs": { kind: "program", source_map: null },
+      },
+    },
+    chunks: [
+      { name: "shared", kind: "shared", path: sharedPath, source_map: null, dts: null, sha256: "a".repeat(64), bytes: 80 },
+      { name: "shared.runtime", kind: "shared", path: sharedRuntimePath, source_map: null, dts: null, sha256: "b".repeat(64), bytes: 40 },
+      { name: "ssr", kind: "entry", path: ssrPath, source_map: null, dts: null, sha256: "c".repeat(64), bytes: 80 },
+    ],
+    external_imports: ["react", "react/jsx-runtime", "react-dom/server"],
+    dep_files: [cargoToml, srcDir, libRs],
+  };
+
+  const plugin = miresPlugin({
+    crateDir: root,
+    debounceMs: 10,
+    execBuild: async () => report,
+  });
+
+  const watcher = new EventEmitter();
+  watcher.add = () => {};
+  const httpServer = new EventEmitter();
+  const invalidatedIds = [];
+  const wsPayloads = [];
+
+  const appMod = { id: path.join(srcDir, "App.tsx"), file: path.join(srcDir, "App.tsx"), url: "/src/App.tsx", importers: new Set() };
+  const entryMod = { id: entryPath, file: entryPath, url: "/target/mires/native_card.mjs", importers: new Set([appMod]), transformResult: { code: "" } };
+  const ssrMod = { id: ssrPath, file: ssrPath, url: "/target/mires/ssr.mjs", importers: new Set(), transformResult: null, ssrTransformResult: { code: "" } };
+  const sharedMod = { id: sharedPath, file: sharedPath, url: "/target/mires/shared.mjs", importers: new Set([entryMod, ssrMod]), transformResult: { code: "" } };
+  const runtimeMod = { id: sharedRuntimePath, file: sharedRuntimePath, url: "/target/mires/shared.runtime.mjs", importers: new Set([entryMod, sharedMod, ssrMod]), transformResult: { code: "" } };
+
+  const modules = new Map([
+    [entryPath, entryMod],
+    [sharedPath, sharedMod],
+    [sharedRuntimePath, runtimeMod],
+    [ssrPath, ssrMod],
+  ]);
+
+  plugin.configResolved({ command: "serve", root });
+  plugin.configureServer({
+    watcher,
+    httpServer,
+    moduleGraph: {
+      getModuleById: (id) => modules.get(id),
+      getModulesByFile: (file) => (modules.has(file) ? new Set([modules.get(file)]) : undefined),
+      invalidateModule: (mod) => invalidatedIds.push(mod.id),
+    },
+    ws: { send: (payload) => wsPayloads.push(payload) },
+    config: { logger: { error() {} } },
+  });
+  await plugin.buildStart.call({});
+
+  // Load modules just as Vite does during initial SSR + client hydration.
+  const loadedEntry = await plugin.load(entryPath, { ssr: false });
+  const loadedShared = await plugin.load(sharedPath, { ssr: false });
+  const loadedRuntime = await plugin.load(sharedRuntimePath, { ssr: false });
+  const loadedExtraShared = await plugin.load(extraSharedPath, { ssr: false });
+  const loadedSsr = await plugin.load(ssrPath, { ssr: true });
+
+  assert.ok(loadedEntry.code.includes("import.meta.hot.accept"), "component entry must be Fast Refresh wrapped");
+  assert.ok(!loadedShared.code.includes("import.meta.hot"), "shared chunk must NEVER be Fast Refresh wrapped");
+  assert.ok(!loadedRuntime.code.includes("import.meta.hot"), "shared.runtime chunk must NEVER be Fast Refresh wrapped");
+  assert.ok(!loadedExtraShared.code.includes("import.meta.hot"), "extra shared manifest artifact must NEVER be Fast Refresh wrapped");
+  assert.ok(!loadedSsr.code.includes("import.meta.hot"), "SSR load must NEVER be Fast Refresh wrapped");
+
+  // 1. Edit component label in `native_card.mjs` -> exactly 1 targeted `js-update` for `native_card.mjs`.
+  fs.writeFileSync(
+    entryPath,
+    [
+      'import { jsx } from "react/jsx-runtime";',
+      'import { click_summary } from "./shared.mjs";',
+      'import * as rt from "./shared.runtime.mjs";',
+      'export function GreetingCard() { return jsx("button", { title: "Contact host", children: click_summary(rt.read()) }); }',
+      "",
+    ].join("\n")
+  );
+  watcher.emit("change", libRs);
+  await new Promise((r) => setTimeout(r, 45));
+
+  assert.equal(wsPayloads.length, 1);
+  assert.equal(wsPayloads[0].type, "update");
+  assert.deepEqual(
+    wsPayloads[0].updates.map((u) => u.path),
+    ["/target/mires/native_card.mjs"],
+    "only the Refresh-wrapped component entry should receive a js-update"
+  );
+  assert.ok(invalidatedIds.includes(entryPath));
+  assert.ok(invalidatedIds.includes(sharedPath));
+  assert.ok(invalidatedIds.includes(ssrPath), "SSR chunk is still invalidated for the next server render");
+  assert.ok(!invalidatedIds.includes(sharedRuntimePath), "unchanged shared.runtime.mjs must stay cached");
+
+  // 2. Edit shared helper in `shared.mjs` (`Clicked` -> `Pressed`) -> still exactly 1 targeted `js-update` for `native_card.mjs`.
+  invalidatedIds.length = 0;
+  fs.writeFileSync(
+    sharedPath,
+    [
+      'import * as rt from "./shared.runtime.mjs";',
+      'export function click_summary(n) { return rt ? `Pressed ${n} times` : ""; }',
+      "",
+    ].join("\n")
+  );
+  watcher.emit("change", libRs);
+  await new Promise((r) => setTimeout(r, 45));
+
+  assert.equal(wsPayloads.length, 2);
+  assert.equal(wsPayloads[1].type, "update");
+  assert.deepEqual(wsPayloads[1].updates.map((u) => u.path), ["/target/mires/native_card.mjs"]);
+  assert.ok(invalidatedIds.includes(sharedPath), "shared.mjs must be invalidated so entry re-imports fresh helper");
+  assert.ok(!invalidatedIds.includes(sharedRuntimePath), "unchanged shared.runtime.mjs must stay cached");
+
+  // 3. Edit that changes `shared.runtime.mjs` -> invalidates runtime and falls back to `full-reload`.
+  invalidatedIds.length = 0;
+  fs.writeFileSync(sharedRuntimePath, "export function read() { return 3; }\nexport const extra = true;\n");
+  watcher.emit("change", libRs);
+  await new Promise((r) => setTimeout(r, 45));
+
+  assert.equal(wsPayloads.length, 3);
+  assert.deepEqual(wsPayloads[2], { type: "full-reload", path: "*" });
+  assert.ok(invalidatedIds.includes(sharedRuntimePath), "changed shared.runtime.mjs must be invalidated");
+
+  httpServer.emit("close");
+});
+
+test("Vite HMR fails closed to full-reload for non-React logic chunks, removed chunks, removed components, and non-boundary shared importers", async (t) => {
+  function setupSplitScenario(name) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), `vite-plugin-mires-fallback-${name}-`));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const srcDir = path.join(root, "src");
+    const outDir = path.join(root, "target", "mires");
+    fs.mkdirSync(srcDir, { recursive: true });
+    fs.mkdirSync(outDir, { recursive: true });
+
+    const cargoToml = path.join(root, "Cargo.toml");
+    const libRs = path.join(srcDir, "lib.rs");
+    fs.writeFileSync(cargoToml, '[package]\nname = "app"\nversion = "0.1.0"\n');
+    fs.writeFileSync(libRs, "// rust\n");
+
+    const entryPath = path.join(outDir, "app.mjs");
+    const logicPath = path.join(outDir, "logic.mjs");
+    const panelPath = path.join(outDir, "panel.mjs");
+    const sharedPath = path.join(outDir, "shared.mjs");
+
+    fs.writeFileSync(entryPath, 'import { jsx } from "react/jsx-runtime";\nexport function App() { return jsx("div", {}); }\n');
+    fs.writeFileSync(logicPath, "export function add(a, b) { return a + b; }\n");
+    fs.writeFileSync(panelPath, 'import { jsx } from "react/jsx-runtime";\nexport function Panel() { return jsx("section", {}); }\n');
+    fs.writeFileSync(sharedPath, "export function fmt(n) { return String(n); }\n");
+
+    return { root, srcDir, outDir, cargoToml, libRs, entryPath, logicPath, panelPath, sharedPath };
+  }
+
+  // 1. Pure-logic chunk (`virtual:mires/logic`, no React components) imported by user `main.ts`:
+  //    must NOT be wrapped in Fast Refresh and must trigger `full-reload` on rebuild.
+  {
+    const fx = setupSplitScenario("logic");
+    const report = {
+      program: fx.entryPath,
+      out_dir: fx.outDir,
+      chunks: [{ name: "logic", kind: "entry", path: fx.logicPath }],
+      external_imports: ["react", "react/jsx-runtime"],
+      dep_files: [fx.cargoToml, fx.srcDir, fx.libRs],
+    };
+    const watcher = new EventEmitter();
+    watcher.add = () => {};
+    const wsPayloads = [];
+    const mainTs = { id: path.join(fx.srcDir, "main.ts"), file: path.join(fx.srcDir, "main.ts"), importers: new Set() };
+    const entryMod = { id: fx.entryPath, file: fx.entryPath, url: "/target/mires/app.mjs", importers: new Set([mainTs]) };
+    const logicMod = { id: fx.logicPath, file: fx.logicPath, url: "/target/mires/logic.mjs", importers: new Set([mainTs]) };
+    const modules = new Map([
+      [fx.entryPath, entryMod],
+      [fx.logicPath, logicMod],
+    ]);
+
+    const plugin = miresPlugin({ crateDir: fx.root, debounceMs: 10, execBuild: async () => report });
+    plugin.configResolved({ command: "serve", root: fx.root });
+    plugin.configureServer({
+      watcher,
+      moduleGraph: {
+        getModuleById: (id) => modules.get(id),
+        getModulesByFile: (f) => (modules.has(f) ? new Set([modules.get(f)]) : undefined),
+        invalidateModule() {},
+      },
+      ws: { send: (p) => wsPayloads.push(p) },
+      config: { logger: { error() {} } },
+    });
+    await plugin.buildStart.call({});
+
+    const loadedEntry = await plugin.load(fx.entryPath);
+    const loadedLogic = await plugin.load(fx.logicPath);
+    assert.ok(loadedEntry.code.includes("import.meta.hot.accept"));
+    assert.ok(!loadedLogic.code.includes("import.meta.hot"), "pure-logic chunk without components must not be Refresh-wrapped");
+
+    watcher.emit("change", fx.libRs);
+    await new Promise((r) => setTimeout(r, 45));
+    assert.deepEqual(wsPayloads, [{ type: "full-reload", path: "*" }]);
+    plugin.closeWatcher();
+  }
+
+  // 2. Removed chunk (`panel.mjs` removed in build 2) -> falls back to `full-reload`.
+  {
+    const fx = setupSplitScenario("removed");
+    let includePanel = true;
+    const watcher = new EventEmitter();
+    watcher.add = () => {};
+    const wsPayloads = [];
+    const appTsx = { id: path.join(fx.srcDir, "App.tsx"), file: path.join(fx.srcDir, "App.tsx"), importers: new Set() };
+    const entryMod = { id: fx.entryPath, file: fx.entryPath, url: "/target/mires/app.mjs", importers: new Set([appTsx]) };
+    const panelMod = { id: fx.panelPath, file: fx.panelPath, url: "/target/mires/panel.mjs", importers: new Set([appTsx]) };
+    const modules = new Map([
+      [fx.entryPath, entryMod],
+      [fx.panelPath, panelMod],
+    ]);
+
+    const plugin = miresPlugin({
+      crateDir: fx.root,
+      debounceMs: 10,
+      execBuild: async () => ({
+        program: fx.entryPath,
+        out_dir: fx.outDir,
+        chunks: includePanel ? [{ name: "panel", kind: "entry", path: fx.panelPath }] : [],
+        external_imports: ["react", "react/jsx-runtime"],
+        dep_files: [fx.cargoToml, fx.srcDir, fx.libRs],
+      }),
+    });
+    plugin.configResolved({ command: "serve", root: fx.root });
+    plugin.configureServer({
+      watcher,
+      moduleGraph: {
+        getModuleById: (id) => modules.get(id),
+        getModulesByFile: (f) => (modules.has(f) ? new Set([modules.get(f)]) : undefined),
+        invalidateModule() {},
+      },
+      ws: { send: (p) => wsPayloads.push(p) },
+      config: { logger: { error() {} } },
+    });
+    await plugin.buildStart.call({});
+    await plugin.load(fx.entryPath);
+    await plugin.load(fx.panelPath);
+
+    includePanel = false;
+    watcher.emit("change", fx.libRs);
+    await new Promise((r) => setTimeout(r, 45));
+    assert.deepEqual(wsPayloads, [{ type: "full-reload", path: "*" }]);
+    plugin.closeWatcher();
+  }
+
+  // 3. Previously wrapped component entry loses all React components on rebuild -> falls back to `full-reload`.
+  {
+    const fx = setupSplitScenario("lost-component");
+    const report = {
+      program: fx.entryPath,
+      out_dir: fx.outDir,
+      chunks: [],
+      external_imports: ["react", "react/jsx-runtime"],
+      dep_files: [fx.cargoToml, fx.srcDir, fx.libRs],
+    };
+    const watcher = new EventEmitter();
+    watcher.add = () => {};
+    const wsPayloads = [];
+    const entryMod = { id: fx.entryPath, file: fx.entryPath, url: "/target/mires/app.mjs", importers: new Set() };
+    const modules = new Map([[fx.entryPath, entryMod]]);
+
+    const plugin = miresPlugin({ crateDir: fx.root, debounceMs: 10, execBuild: async () => report });
+    plugin.configResolved({ command: "serve", root: fx.root });
+    plugin.configureServer({
+      watcher,
+      moduleGraph: {
+        getModuleById: (id) => modules.get(id),
+        getModulesByFile: (f) => (modules.has(f) ? new Set([modules.get(f)]) : undefined),
+        invalidateModule() {},
+      },
+      ws: { send: (p) => wsPayloads.push(p) },
+      config: { logger: { error() {} } },
+    });
+    await plugin.buildStart.call({});
+    const loadedV1 = await plugin.load(fx.entryPath);
+    assert.ok(loadedV1.code.includes("import.meta.hot.accept"));
+
+    fs.writeFileSync(fx.entryPath, "export function plainHelper() { return 1; }\n");
+    watcher.emit("change", fx.libRs);
+    await new Promise((r) => setTimeout(r, 45));
+    assert.deepEqual(wsPayloads, [{ type: "full-reload", path: "*" }]);
+    plugin.closeWatcher();
+  }
+
+  // 4. Shared chunk imported by a non-boundary user module (`src/direct.ts`) alongside `App` -> falls back to `full-reload`.
+  {
+    const fx = setupSplitScenario("shared-direct");
+    const report = {
+      program: fx.entryPath,
+      out_dir: fx.outDir,
+      chunks: [{ name: "shared", kind: "shared", path: fx.sharedPath }],
+      external_imports: ["react", "react/jsx-runtime"],
+      dep_files: [fx.cargoToml, fx.srcDir, fx.libRs],
+    };
+    const watcher = new EventEmitter();
+    watcher.add = () => {};
+    const wsPayloads = [];
+    const directTs = { id: path.join(fx.srcDir, "direct.ts"), file: path.join(fx.srcDir, "direct.ts"), importers: new Set() };
+    const entryMod = { id: fx.entryPath, file: fx.entryPath, url: "/target/mires/app.mjs", importers: new Set() };
+    const sharedMod = { id: fx.sharedPath, file: fx.sharedPath, url: "/target/mires/shared.mjs", importers: new Set([entryMod, directTs]) };
+    const modules = new Map([
+      [fx.entryPath, entryMod],
+      [fx.sharedPath, sharedMod],
+    ]);
+
+    const plugin = miresPlugin({ crateDir: fx.root, debounceMs: 10, execBuild: async () => report });
+    plugin.configResolved({ command: "serve", root: fx.root });
+    plugin.configureServer({
+      watcher,
+      moduleGraph: {
+        getModuleById: (id) => modules.get(id),
+        getModulesByFile: (f) => (modules.has(f) ? new Set([modules.get(f)]) : undefined),
+        invalidateModule() {},
+      },
+      ws: { send: (p) => wsPayloads.push(p) },
+      config: { logger: { error() {} } },
+    });
+    await plugin.buildStart.call({});
+    await plugin.load(fx.entryPath);
+    await plugin.load(fx.sharedPath);
+
+    watcher.emit("change", fx.libRs);
+    await new Promise((r) => setTimeout(r, 45));
+    assert.deepEqual(wsPayloads, [{ type: "full-reload", path: "*" }]);
+    plugin.closeWatcher();
+  }
 });
 
 

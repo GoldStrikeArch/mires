@@ -47,6 +47,7 @@ Options:
       --vite                  Add `unplugin-mires` to `package.json` and wire `vite.config.*`
       --nextjs                Add `unplugin-mires` to `package.json` and wire `next.config.*`
       --esbuild               Add `unplugin-mires` to `package.json` and scaffold/wire esbuild config
+      --js-dir <DIR>          JavaScript/bundler project directory (default: auto-detect)
       --mires-path <DIR>      Use local path dependencies from a Mires checkout instead of registry versions
       --dry-run               Print planned edits without modifying any files
   -h, --help                  Print help

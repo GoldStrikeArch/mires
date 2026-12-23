@@ -1455,3 +1455,185 @@ test("pod_view unwrap preserves fat-slice $l, overlap copy unwraps pod_views, by
     assert.strictEqual(box.$b[0], 0);
   }
 });
+
+test("bool <-> u8/i8 pod_view and untyped copy/swap preserve non-0/1 bytes and strict JS booleans", () => {
+  const rt = makeRuntime();
+  const rdBool = (v) => (v === undefined ? undefined : !!v);
+  const wrBool = (v) => (v === undefined ? undefined : v ? 1 : 0);
+
+  // Helper replicating `core::ptr::swap::<bool>(x, y)`:
+  // `let mut tmp = MaybeUninit::<bool>::uninit(); copy_nonoverlapping(x, tmp, 1); copy(y, x, 1); copy_nonoverlapping(tmp, y, 1);`
+  const swapBool = (x, y) => {
+    const tmp = rt.box(undefined);
+    rt.copy_nonoverlapping(tmp, x, 1);
+    rt.copy(x, y, 1);
+    rt.copy_nonoverlapping(y, tmp, 1);
+  };
+
+  // 1. Boxed u8 locals (`5` & `6`, and `0` & `1`) swapped via `unscale_1_ind(..., 1)` (`"u2b"`).
+  {
+    const a = rt.box(5);
+    const b = rt.box(6);
+    const pa = rt.unscale_1_ind(a, () => false, rdBool, wrBool, 1);
+    const pb = rt.unscale_1_ind(b, () => false, rdBool, wrBool, 1);
+    swapBool(pa, pb);
+    assert.strictEqual(a.$b[0], 6);
+    assert.strictEqual(b.$b[0], 5);
+
+    const z = rt.box(0);
+    const o = rt.box(1);
+    const pz = rt.unscale_1_ind(z, () => false, rdBool, wrBool, 1);
+    const po = rt.unscale_1_ind(o, () => false, rdBool, wrBool, 1);
+    swapBool(pz, po);
+    assert.strictEqual(z.$b[0], 1);
+    assert.strictEqual(o.$b[0], 0);
+  }
+
+  // 2. Genuine `bool` copy: `0`/`1` bytes yield strict JS `false`/`true`, and `true`/`false` write `1`/`0`.
+  {
+    const u1 = rt.box(1);
+    const u0 = rt.box(0);
+    const bTrue = rt.box(false);
+    const bFalse = rt.box(true);
+    rt.copy_nonoverlapping(bTrue, rt.unscale_1_ind(u1, () => false, rdBool, wrBool, 1), 1);
+    rt.copy_nonoverlapping(bFalse, rt.unscale_1_ind(u0, () => false, rdBool, wrBool, 1), 1);
+    assert.strictEqual(bTrue.$b[0], true);
+    assert.strictEqual(bFalse.$b[0], false);
+
+    const dstU8 = rt.box(99);
+    const dstBool = rt.unscale_1_ind(dstU8, () => false, rdBool, wrBool, 1);
+    rt.copy_nonoverlapping(dstBool, bTrue, 1);
+    assert.strictEqual(dstU8.$b[0], 1);
+    rt.copy_nonoverlapping(dstBool, bFalse, 1);
+    assert.strictEqual(dstU8.$b[0], 0);
+  }
+
+  // 3. Boxed i8 locals (`-5` & `127`, `-128` & `0`) via `"i2b"` / `"b2i"`, plus unwrap round-trip.
+  {
+    const a = rt.box(-5);
+    const b = rt.box(127);
+    const pa = rt.pod_view(a, rdBool, wrBool, true, "i2b", "b2i");
+    const pb = rt.pod_view(b, rdBool, wrBool, true, "i2b", "b2i");
+    swapBool(pa, pb);
+    assert.strictEqual(a.$b[0], 127);
+    assert.strictEqual(b.$b[0], -5);
+    const unwrapped = rt.pod_view(pb, wrBool, rdBool, true, "b2i", "i2b");
+    assert.strictEqual(unwrapped.$b, b.$b);
+    assert.strictEqual(unwrapped.$b[unwrapped.$o], -5);
+
+    const c = rt.box(-128);
+    const d = rt.box(0);
+    swapBool(
+      rt.pod_view(c, rdBool, wrBool, true, "i2b", "b2i"),
+      rt.pod_view(d, rdBool, wrBool, true, "i2b", "b2i"),
+    );
+    assert.strictEqual(c.$b[0], 0);
+    assert.strictEqual(d.$b[0], -128);
+  }
+
+  // 4. Cross-sign `i8` (`-5`) <-> `u8` (`250`) swap through `*mut bool` preserves raw bit patterns.
+  {
+    const s = rt.box(-5);
+    const u = rt.box(250);
+    swapBool(
+      rt.pod_view(s, rdBool, wrBool, true, "i2b", "b2i"),
+      rt.unscale_1_ind(u, () => false, rdBool, wrBool, 1),
+    );
+    assert.strictEqual(s.$b[0], -6);
+    assert.strictEqual(u.$b[0], 251);
+  }
+
+  // 5. `Uint8Array` and `Int8Array` bulk & overlapping copies through `"u2b"` / `"i2b"`.
+  {
+    const u8 = new Uint8Array([5, 6, 0, 1, 255]);
+    const p0 = rt.unscale_1_ind({ $b: u8, $o: 0 }, () => false, rdBool, wrBool, 1);
+    const p1 = rt.unscale_1_ind({ $b: u8, $o: 1 }, () => false, rdBool, wrBool, 1);
+    swapBool(p0, p1);
+    assert.deepEqual(Array.from(u8), [6, 5, 0, 1, 255]);
+    rt.copy(p1, p0, 4);
+    assert.deepEqual(Array.from(u8), [6, 6, 5, 0, 1]);
+
+    const i8 = new Int8Array([-5, 6, 0, 1, -128]);
+    const ip0 = rt.pod_view({ $b: i8, $o: 0 }, rdBool, wrBool, true, "i2b", "b2i");
+    const ip1 = rt.pod_view({ $b: i8, $o: 1 }, rdBool, wrBool, true, "i2b", "b2i");
+    swapBool(ip0, ip1);
+    assert.deepEqual(Array.from(i8), [6, -5, 0, 1, -128]);
+    rt.copy(ip0, ip1, 4);
+    assert.deepEqual(Array.from(i8), [-5, 0, 1, -128, -128]);
+  }
+
+  // 6. `MaybeUninit<bool>` round-trip via `"b2u"` and `"b2i"` views.
+  {
+    const tmp = rt.box(undefined);
+    const asU8 = rt.pod_view(tmp, wrBool, rdBool, true, "b2u", "u2b");
+    const asI8 = rt.pod_view(tmp, wrBool, rdBool, true, "b2i", "i2b");
+    asU8.$b[asU8.$o] = 251;
+    assert.strictEqual(asU8.$b[asU8.$o], 251);
+    assert.strictEqual(asI8.$b[asI8.$o], -5);
+    asU8.$b[asU8.$o] = 1;
+    assert.strictEqual(tmp.$b[0], true);
+    asI8.$b[asI8.$o] = 0;
+    assert.strictEqual(tmp.$b[0], false);
+    asU8.$b[asU8.$o] = undefined;
+    assert.strictEqual(tmp.$b[0], undefined);
+  }
+
+  // 7. Struct field slots (including `__proto__`) and scaled `Uint32Array` bytes.
+  {
+    const obj = { a: 5, b: 6 };
+    const fa = rt.unscale_1_ind({ $b: obj, $o: "a", $f: 1 }, () => false, rdBool, wrBool, 1);
+    const fb = rt.unscale_1_ind({ $b: obj, $o: "b", $f: 1 }, () => false, rdBool, wrBool, 1);
+    swapBool(fa, fb);
+    assert.strictEqual(obj.a, 6);
+    assert.strictEqual(obj.b, 5);
+
+    const u32 = new Uint32Array([0x05060100]);
+    const scaled = rt.scale({ $b: u32, $o: 0 }, 4);
+    const bv = rt.unscale_1_ind(scaled, () => false, rdBool, wrBool, 1);
+    assert.strictEqual(bv.$b[0], false);
+    assert.strictEqual(bv.$b[1], true);
+    swapBool({ $b: bv.$b, $o: 2 }, { $b: bv.$b, $o: 3 });
+    assert.strictEqual(u32[0], 0x06050100);
+
+    // Read-only `"u2b"` view must still reject writes.
+    const ro = rt.pod_view(rt.box(5), rdBool, null, true, "u2b", "b2u");
+    assert.strictEqual(ro.$b[0], 5);
+    assert.throws(() => { ro.$b[0] = true; }, /read-only POD pointer view/);
+  }
+
+  // 8. World-2 linear <-> World-1 straddling bool copies (`es === -1`).
+  {
+    const w2p = rt.w2_alloc(8, 1);
+    rt._w2_u8[w2p & 0x7fffffff] = 5;
+    rt._w2_u8[(w2p + 1) & 0x7fffffff] = 6;
+    rt._w2_u8[(w2p + 2) & 0x7fffffff] = 0;
+    rt._w2_u8[(w2p + 3) & 0x7fffffff] = 1;
+    rt._w2_u8[(w2p + 4) & 0x7fffffff] = 251;
+
+    // W2 -> W1 MaybeUninit<bool> -> W2 swap preserves `5` and `6`.
+    const tmp = rt.box(undefined);
+    rt.copy_nonoverlapping(tmp, w2p, 1, undefined, undefined, -1);
+    rt.copy(w2p, (w2p + 1) >>> 0, 1, undefined, undefined, -1);
+    rt.copy_nonoverlapping((w2p + 1) >>> 0, tmp, 1, undefined, undefined, -1);
+    assert.strictEqual(rt._w2_u8[w2p & 0x7fffffff], 6);
+    assert.strictEqual(rt._w2_u8[(w2p + 1) & 0x7fffffff], 5);
+
+    // W2 (`0`, `1`) -> W1 `bool` array yields strict JS `false` and `true`.
+    const bools = [true, false];
+    rt.copy_nonoverlapping({ $b: bools, $o: 0 }, (w2p + 2) >>> 0, 2, undefined, undefined, -1);
+    assert.strictEqual(bools[0], false);
+    assert.strictEqual(bools[1], true);
+
+    // W2 (`251`) -> W1 `"i2b"` view preserves `-5`, and W1 field `{ flag: true }` -> W2 writes `1`.
+    const ib = rt.box(0);
+    const iView = rt.pod_view(ib, rdBool, wrBool, true, "i2b", "b2i");
+    rt.copy_nonoverlapping(iView, (w2p + 4) >>> 0, 1, undefined, undefined, -1);
+    assert.strictEqual(ib.$b[0], -5);
+    const holder = { flag: true };
+    rt.copy_nonoverlapping((w2p + 5) >>> 0, { $b: holder, $o: "flag" }, 1, undefined, undefined, -1);
+    assert.strictEqual(rt._w2_u8[(w2p + 5) & 0x7fffffff], 1);
+    rt.copy_nonoverlapping({ $b: holder, $o: "flag" }, (w2p + 2) >>> 0, 1, undefined, undefined, -1);
+    assert.strictEqual(holder.flag, false);
+    rt.w2_dealloc(w2p, 8, 1);
+  }
+});

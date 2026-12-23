@@ -717,7 +717,14 @@ impl<'a> JsCx<'a> {
             )));
             return stmts;
         }
-        if (count_is_one || count == jsast::num(1)) && self.can_inline_copy_one(pointee) {
+        let w2_guarded = dst_w.needs_w2_guard()
+            || src_w.needs_w2_guard()
+            || dst_w.is_world2_linear()
+            || src_w.is_world2_linear();
+        if !w2_guarded
+            && (count_is_one || count == jsast::num(1))
+            && self.can_inline_copy_one(pointee)
+        {
             let src_elem = SlotExpr::from_expr(src).read(self);
             let (mut dst_stmts, dst_target) = SlotExpr::from_expr(dst).element_target(self);
             if self.table.needs_clone(pointee) {
@@ -737,11 +744,21 @@ impl<'a> JsCx<'a> {
         } else {
             ShimHelper::CopyNonoverlapping
         };
-        let needs_stride_arg = size > 1
-            && (dst_w.needs_w2_guard()
-                || src_w.needs_w2_guard()
-                || dst_w.is_world2_linear()
-                || src_w.is_world2_linear());
+        let is_bool_pointee = matches!(
+            value::kind(self.table, self.table.peeled(pointee)),
+            Some(TypeKind::Bool)
+        );
+        let stride_arg = if w2_guarded {
+            if size > 1 {
+                Some(jsast::num(size as f64))
+            } else if is_bool_pointee {
+                Some(jsast::num(-1.0))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let mut args = vec![dst, src, count];
         if self.table.needs_clone(pointee) {
             args.push(jsast::arrow(
@@ -750,15 +767,15 @@ impl<'a> JsCx<'a> {
             ));
             if self.can_direct_plain_store(pointee) {
                 args.push(Expr::Bool(true));
-            } else if needs_stride_arg {
+            } else if stride_arg.is_some() {
                 args.push(jsast::undefined());
             }
-        } else if needs_stride_arg {
+        } else if stride_arg.is_some() {
             args.push(jsast::undefined());
             args.push(jsast::undefined());
         }
-        if needs_stride_arg {
-            args.push(jsast::num(size as f64));
+        if let Some(stride) = stride_arg {
+            args.push(stride);
         }
         vec![jsast::expr_stmt(shim_call(helper, args))]
     }
