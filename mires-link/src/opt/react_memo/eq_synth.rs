@@ -24,8 +24,8 @@ use crate::jir::repr::{
 
 use super::analysis::{eq_class_of, field_path_ty, EqClass};
 use super::common::{
-    ensure_memo_interns, host_marker_op, is_fieldless_comparable_enum, is_host_handle_like,
-    is_plain_primitive_scalar, synthetic_def, MemoInternIds, SmallFieldPath,
+    ensure_memo_interns, host_handle_may_be_js_float, host_marker_op, is_fieldless_comparable_enum,
+    is_host_handle_like, is_plain_primitive_scalar, synthetic_def, MemoInternIds, SmallFieldPath,
 };
 
 /// Extended interned strings, descriptors, and types for synthesizing SSA memo caches, structural
@@ -1011,10 +1011,13 @@ pub(super) fn emit_branch_bool(
 }
 
 /// Whether values of `ty` can be compared directly via JS `===` (`StrictEq`) against a React memo
-/// cache slot without a separate sentinel guard (handles, booleans, chars, <=32-bit ints, fieldless
-/// enums — never floats due to `NaN` or 64/128-bit ints due to ES2018 pair objects).
+/// cache slot without a separate sentinel guard (non-float host handles, booleans, chars, <=32-bit
+/// ints, fieldless enums — never floats or float-capable host handles like `State<f64>`/`JsValue`
+/// due to `NaN`/`-0.0`, and never 64/128-bit ints due to ES2018 pair objects).
 pub(super) fn is_direct_strict_eq_slot_ty(types: &TypeTable, ty: TypeId) -> bool {
-    if is_host_handle_like(types, ty) || is_fieldless_comparable_enum(types, ty) {
+    if (is_host_handle_like(types, ty) && !host_handle_may_be_js_float(types, ty))
+        || is_fieldless_comparable_enum(types, ty)
+    {
         return true;
     }
     if !is_plain_primitive_scalar(types, ty) {
@@ -1086,6 +1089,32 @@ impl<'a> EqSynthCtx<'a> {
                 return true;
             }
             EqClass::HandleStrictEq => {
+                if host_handle_may_be_js_float(types, pair.ty) {
+                    let l_js = emit_raw_to_js(self.func, cur_bb, self.ids, pair.lhs, self.origin);
+                    let r_js = emit_raw_to_js(self.func, cur_bb, self.ids, pair.rhs, self.origin);
+                    let eq_raw = emit_extern_call(
+                        self.func,
+                        cur_bb,
+                        ExternCall {
+                            res_ty: Some(self.ids.base.bool_ty),
+                            bytes_id: self.ids.object_is_bytes,
+                            link_name: self.ids.base.s_memo_synth,
+                            salt: 114,
+                        },
+                        vec![l_js, r_js],
+                        self.origin,
+                    )
+                    .expect("Object.is returns bool");
+                    emit_branch_bool(
+                        self.func,
+                        cur_bb,
+                        self.ids,
+                        eq_raw,
+                        targets.on_eq,
+                        targets.on_ne,
+                    );
+                    return true;
+                }
                 let eq =
                     emit_strict_eq(self.func, cur_bb, self.ids, pair.lhs, pair.rhs, self.origin);
                 emit_branch_bool(
@@ -1761,6 +1790,16 @@ pub(super) fn emit_ref_eq_dep_check_from_slot(
     emit_branch_bool(ctx.func, cur_bb, ctx.ids, eq, targets.on_eq, targets.on_ne);
 }
 
+/// Whether a dependency of `ty` compares directly against a React memo cache slot without needing a
+/// separate `Symbol.for("react.memo_cache_sentinel")` guard (host handles including `Object.is`-
+/// checked float handles, booleans, chars, <=32-bit ints, fieldless enums, and bare floats).
+pub(super) fn is_sentinel_free_slot_dep_ty(types: &TypeTable, ty: TypeId) -> bool {
+    is_direct_strict_eq_slot_ty(types, ty)
+        || is_host_handle_like(types, ty)
+        || (is_plain_primitive_scalar(types, ty)
+            && matches!(types.get(ty).map(|d| &d.kind), Some(TypeKind::Float(_))))
+}
+
 /// Emits a dependency check comparing `slot.arr[slot.slot]` against `dep_val: dep_ty` (with
 /// sentinel handling and structural equality fallback when applicable).
 pub(super) fn emit_dep_check_from_slot(
@@ -1789,6 +1828,27 @@ pub(super) fn emit_dep_check_from_slot(
     let prev_raw = emit_slot_get(ctx.func, cur_bb, ctx.ids, slot.arr, slot.slot, origin);
     if is_direct_strict_eq_slot_ty(types, dep_ty) {
         let eq = emit_strict_eq(ctx.func, cur_bb, ctx.ids, prev_raw, dep_val, origin);
+        emit_branch_bool(ctx.func, cur_bb, ctx.ids, eq, on_hit, on_miss);
+        return true;
+    }
+    if matches!(eq_cls, EqClass::FloatEq | EqClass::HandleStrictEq) {
+        // `Object.is(Symbol.for(...), value)` is always `false`, so floats and float-capable host
+        // handles (`State<f64>`, `HostBox<f64>`, `JsValue`) need no separate sentinel check while
+        // preserving `Object.is(NaN, NaN) === true` and `Object.is(-0.0, +0.0) === false`.
+        let cur_raw = emit_raw_to_js(ctx.func, cur_bb, ctx.ids, dep_val, origin);
+        let eq = emit_extern_call(
+            ctx.func,
+            cur_bb,
+            ExternCall {
+                res_ty: Some(ctx.ids.base.bool_ty),
+                bytes_id: ctx.ids.object_is_bytes,
+                link_name: ctx.ids.base.s_memo_synth,
+                salt: 114,
+            },
+            vec![prev_raw, cur_raw],
+            origin,
+        )
+        .expect("Object.is returns bool");
         emit_branch_bool(ctx.func, cur_bb, ctx.ids, eq, on_hit, on_miss);
         return true;
     }

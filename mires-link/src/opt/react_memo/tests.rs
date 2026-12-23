@@ -28968,8 +28968,8 @@ fn custom_hook_use_previous_ref_and_uninlined_boxref_helpers_fail_closed() {
 )]
 fn boxref_non_freeze_payload_not_cached_while_freeze_pair_and_rc_freeze_memoize() {
     use crate::jir::types::{
-        FieldDescriptor, FieldIdx, FieldKey, HeapAllocator, StructCandidate, StructMeta,
-        TransparentField,
+        FieldDescriptor, FieldIdx, FieldKey, HeapAllocator, StructBoundaryKind, StructCandidate,
+        StructMeta, TransparentField,
     };
 
     let mut env = HostMutTestEnv::new();
@@ -29115,7 +29115,10 @@ fn boxref_non_freeze_payload_not_cached_while_freeze_pair_and_rc_freeze_memoize(
                     ty: JS_VAL,
                     offset: 0,
                 }]),
-                meta: StructMeta::default(),
+                meta: StructMeta {
+                    boundary_kind: StructBoundaryKind::HostBox,
+                    ..StructMeta::default()
+                },
             },
             abi: NominalAbi::Rust,
             boundary: PinnedBoundary::None,
@@ -30190,6 +30193,2002 @@ fn ref_enum_variant0_and_opaque_ref_and_host_box_fail_closed_while_state_preserv
         assert!(
             !boxref_in_entry,
             "State<u32> BoxRef MUST still be memoized inside a cache miss block even when HostBox is mutated elsewhere"
+        );
+    }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "unit test constructing representative TypeDescriptors for transparent newtypes, RawVec/VecDeque, UnsafeCell/Cell/Rc, and float-capable host handles"
+)]
+fn freeze_box_payload_allows_newtypes_and_rawvec_and_float_handles_require_object_is() {
+    use mires_object::jir::types::{
+        FloatWidth, HeapAllocator, StructBoundaryKind, StructCandidate, StructMeta,
+        TransparentField,
+    };
+
+    let mut interns = base_interns();
+    let nz4 = std::num::NonZeroU64::new(4).unwrap();
+    let nz8 = std::num::NonZeroU64::new(8).unwrap();
+
+    const F64_TY: TypeId = TypeId(70);
+    const PAT_U32: TypeId = TypeId(71);
+    const USER_ID: TypeId = TypeId(72);
+    const NON_ZERO_U32: TypeId = TypeId(73);
+    const UNSAFE_CELL_U32: TypeId = TypeId(74);
+    const CELL_U32: TypeId = TypeId(75);
+    const RC_U32: TypeId = TypeId(76);
+    const RC_CELL_U32: TypeId = TypeId(77);
+    const GLOBAL_ALLOC: TypeId = TypeId(78);
+    const RAW_PTR_U8: TypeId = TypeId(79);
+    const RAW_VEC_U32: TypeId = TypeId(80);
+    const RAW_VEC_CELL: TypeId = TypeId(81);
+    const VEC_DEQUE_U32: TypeId = TypeId(82);
+    const VEC_DEQUE_CELL: TypeId = TypeId(83);
+    const HOST_ANY_TY: TypeId = TypeId(84);
+    const HOST_BOX_F64: TypeId = TypeId(85);
+    const HOST_BOX_U32: TypeId = TypeId(86);
+    const STATE_F64: TypeId = TypeId(87);
+    const STATE_U32: TypeId = TypeId(88);
+    const JS_FN_TY: TypeId = TypeId(89);
+    const SETTER_F64: TypeId = TypeId(90);
+    const ELEMENT_TY: TypeId = TypeId(91);
+    const SLICE_RC_CELL: TypeId = TypeId(92);
+    const REF_SLICE_RC_CELL: TypeId = TypeId(93);
+
+    let s_user_id = interns.intern_str("UserId");
+    let s_nonzero = interns.intern_str("NonZero");
+    let s_unsafe_cell = interns.intern_str("UnsafeCell");
+    let s_cell = interns.intern_str("Cell");
+    let s_rc = interns.intern_str("Rc");
+    let s_global = interns.intern_str("Global");
+    let s_raw_vec = interns.intern_str("RawVec");
+    let s_raw_vec_full = interns.intern_str("alloc::raw_vec::RawVec");
+    let s_inner = interns.intern_str("inner");
+    let s_vec_deque = interns.intern_str("VecDeque");
+    let s_js_value = interns.intern_str("JsValue");
+    let s_host_box = interns.intern_str("HostBox");
+    let s_state = interns.intern_str("State");
+    let s_js_fn = interns.intern_str("JsFn");
+    let s_setter = interns.intern_str("StateSetter");
+    let s_element = interns.intern_str("Element");
+
+    interns.intern_type(TypeDescriptor {
+        id: F64_TY,
+        name: None,
+        kind: TypeKind::Float(FloatWidth::F64),
+        layout: LayoutFacts::sized(8, nz8),
+        js: JsFacts::plain(F64_TY),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: PAT_U32,
+        name: None,
+        kind: TypeKind::Pattern(U32),
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts::plain(U32),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: USER_ID,
+        name: Some(s_user_id),
+        kind: TypeKind::Adt {
+            def: synthetic_def(93001),
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_user_id,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: U32,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts {
+            transparent: Some(TransparentField {
+                field: FieldIdx(0),
+                ty: U32,
+            }),
+            peeled: U32,
+            ..JsFacts::plain(U32)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: NON_ZERO_U32,
+        name: Some(s_nonzero),
+        kind: TypeKind::Adt {
+            def: synthetic_def(93002),
+            args: vec![U32],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_nonzero,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: PAT_U32,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts {
+            transparent: Some(TransparentField {
+                field: FieldIdx(0),
+                ty: PAT_U32,
+            }),
+            peeled: U32,
+            ..JsFacts::plain(U32)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: UNSAFE_CELL_U32,
+        name: Some(s_unsafe_cell),
+        kind: TypeKind::Adt {
+            def: synthetic_def(93003),
+            args: vec![U32],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_unsafe_cell,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: U32,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts {
+            transparent: Some(TransparentField {
+                field: FieldIdx(0),
+                ty: U32,
+            }),
+            peeled: U32,
+            ..JsFacts::plain(U32)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: CELL_U32,
+        name: Some(s_cell),
+        kind: TypeKind::Adt {
+            def: synthetic_def(93004),
+            args: vec![U32],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_cell,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: UNSAFE_CELL_U32,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts {
+            transparent: Some(TransparentField {
+                field: FieldIdx(0),
+                ty: UNSAFE_CELL_U32,
+            }),
+            peeled: U32,
+            ..JsFacts::plain(U32)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: RAW_PTR_U8,
+        name: None,
+        kind: TypeKind::RawPointer {
+            pointee: U32,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts::plain(RAW_PTR_U8),
+    });
+    for (tid, inner) in [(RC_U32, U32), (RC_CELL_U32, CELL_U32)] {
+        interns.intern_type(TypeDescriptor {
+            id: tid,
+            name: Some(s_rc),
+            kind: TypeKind::Adt {
+                def: synthetic_def(93005),
+                args: vec![inner],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_rc,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: RAW_PTR_U8,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Rc(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(tid),
+        });
+    }
+    interns.intern_type(TypeDescriptor {
+        id: GLOBAL_ALLOC,
+        name: Some(s_global),
+        kind: TypeKind::Adt {
+            def: synthetic_def(93006),
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_global,
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::zst(),
+        js: JsFacts::plain(GLOBAL_ALLOC),
+    });
+    for (tid, elem) in [(RAW_VEC_U32, U32), (RAW_VEC_CELL, CELL_U32)] {
+        interns.intern_type(TypeDescriptor {
+            id: tid,
+            name: Some(s_raw_vec_full),
+            kind: TypeKind::Adt {
+                def: synthetic_def(93007),
+                args: vec![elem, GLOBAL_ALLOC],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_raw_vec,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_inner),
+                        ty: RAW_PTR_U8,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, nz4),
+            js: JsFacts::plain(tid),
+        });
+    }
+    for (tid, rv, elem) in [
+        (VEC_DEQUE_U32, RAW_VEC_U32, U32),
+        (VEC_DEQUE_CELL, RAW_VEC_CELL, CELL_U32),
+    ] {
+        interns.intern_type(TypeDescriptor {
+            id: tid,
+            name: Some(s_vec_deque),
+            kind: TypeKind::Adt {
+                def: synthetic_def(93008),
+                args: vec![elem, GLOBAL_ALLOC],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_vec_deque,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: U32,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Index(1),
+                            ty: rv,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(12, nz4),
+            js: JsFacts::plain(tid),
+        });
+    }
+
+    let mk_handle = |id: TypeId,
+                     name: StrId,
+                     def_h: u64,
+                     args: Vec<TypeId>,
+                     field_ty: TypeId,
+                     bk: StructBoundaryKind| TypeDescriptor {
+        id,
+        name: Some(name),
+        kind: TypeKind::Adt {
+            def: synthetic_def(def_h),
+            args,
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: field_ty,
+                    offset: 0,
+                }]),
+                meta: StructMeta {
+                    boundary_kind: bk,
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts {
+            transparent: Some(TransparentField {
+                field: FieldIdx(0),
+                ty: field_ty,
+            }),
+            peeled: U32,
+            ..JsFacts::plain(U32)
+        },
+    };
+    interns.intern_type(mk_handle(
+        HOST_ANY_TY,
+        s_js_value,
+        93010,
+        Vec::new(),
+        U32,
+        StructBoundaryKind::HostAny,
+    ));
+    interns.intern_type(mk_handle(
+        HOST_BOX_F64,
+        s_host_box,
+        93011,
+        vec![F64_TY],
+        HOST_ANY_TY,
+        StructBoundaryKind::HostBox,
+    ));
+    interns.intern_type(mk_handle(
+        HOST_BOX_U32,
+        s_host_box,
+        93011,
+        vec![U32],
+        HOST_ANY_TY,
+        StructBoundaryKind::HostBox,
+    ));
+    interns.intern_type(mk_handle(
+        STATE_F64,
+        s_state,
+        93012,
+        vec![F64_TY],
+        HOST_ANY_TY,
+        StructBoundaryKind::None,
+    ));
+    interns.intern_type(mk_handle(
+        STATE_U32,
+        s_state,
+        93012,
+        vec![U32],
+        HOST_ANY_TY,
+        StructBoundaryKind::None,
+    ));
+    interns.intern_type(mk_handle(
+        JS_FN_TY,
+        s_js_fn,
+        93013,
+        Vec::new(),
+        U32,
+        StructBoundaryKind::JsFn,
+    ));
+    interns.intern_type(mk_handle(
+        SETTER_F64,
+        s_setter,
+        93014,
+        vec![F64_TY],
+        JS_FN_TY,
+        StructBoundaryKind::None,
+    ));
+    interns.intern_type(mk_handle(
+        ELEMENT_TY,
+        s_element,
+        93015,
+        Vec::new(),
+        HOST_ANY_TY,
+        StructBoundaryKind::Opaque,
+    ));
+    interns.intern_type(TypeDescriptor {
+        id: SLICE_RC_CELL,
+        name: None,
+        kind: TypeKind::Slice(RC_CELL_U32),
+        layout: LayoutFacts::unsized_layout(0, nz4),
+        js: JsFacts::plain(SLICE_RC_CELL),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: REF_SLICE_RC_CELL,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: SLICE_RC_CELL,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(8, nz4),
+        js: JsFacts::plain(REF_SLICE_RC_CELL),
+    });
+
+    // Single-field newtypes, `NonZero`, `Rc<Freeze>`, and `VecDeque<Freeze>` are Freeze payloads;
+    // `Cell`, `UnsafeCell`, `Rc<Cell>`, `VecDeque<Cell>`, and host handles are rejected.
+    assert!(is_freeze_box_payload(&interns, USER_ID, 24));
+    assert!(is_freeze_box_payload(&interns, NON_ZERO_U32, 24));
+    assert!(is_freeze_box_payload(&interns, RC_U32, 24));
+    assert!(is_freeze_box_payload(&interns, VEC_DEQUE_U32, 24));
+    assert!(!is_freeze_box_payload(&interns, UNSAFE_CELL_U32, 24));
+    assert!(!is_freeze_box_payload(&interns, CELL_U32, 24));
+    assert!(!is_freeze_box_payload(&interns, RC_CELL_U32, 24));
+    assert!(!is_freeze_box_payload(&interns, VEC_DEQUE_CELL, 24));
+    assert!(!is_freeze_box_payload(&interns, HOST_BOX_U32, 24));
+
+    // Interior mutability detection: `Rc<Cell<u32>>` / `&[Rc<Cell<u32>>]` / `VecDeque<Cell<u32>>`
+    // are flagged, while `Rc<u32>`, `UserId`, `VecDeque<u32>`, and `State<f64>` are not.
+    assert!(type_contains_interior_mutability(&interns, CELL_U32, 16));
+    assert!(type_contains_interior_mutability(&interns, RC_CELL_U32, 16));
+    assert!(type_contains_interior_mutability(
+        &interns,
+        REF_SLICE_RC_CELL,
+        16
+    ));
+    assert!(type_contains_interior_mutability(
+        &interns,
+        VEC_DEQUE_CELL,
+        16
+    ));
+    assert!(!type_contains_interior_mutability(&interns, RC_U32, 16));
+    assert!(!type_contains_interior_mutability(&interns, USER_ID, 16));
+    assert!(!type_contains_interior_mutability(
+        &interns,
+        VEC_DEQUE_U32,
+        16
+    ));
+    assert!(!type_contains_interior_mutability(&interns, STATE_F64, 16));
+
+    // Float-capable host handles (`JsValue`, `HostBox<f64>`, `State<f64>`) must NOT use direct
+    // `===` (`Object.is` preserves `-0.0` vs `+0.0` and `NaN`); non-float handles keep `===`.
+    assert!(host_handle_may_be_js_float(&interns.types, HOST_ANY_TY));
+    assert!(host_handle_may_be_js_float(&interns.types, HOST_BOX_F64));
+    assert!(host_handle_may_be_js_float(&interns.types, STATE_F64));
+    assert!(!host_handle_may_be_js_float(&interns.types, HOST_BOX_U32));
+    assert!(!host_handle_may_be_js_float(&interns.types, STATE_U32));
+    assert!(!host_handle_may_be_js_float(&interns.types, SETTER_F64));
+    assert!(!host_handle_may_be_js_float(&interns.types, ELEMENT_TY));
+
+    assert!(!super::eq_synth::is_direct_strict_eq_slot_ty(
+        &interns.types,
+        HOST_ANY_TY
+    ));
+    assert!(!super::eq_synth::is_direct_strict_eq_slot_ty(
+        &interns.types,
+        STATE_F64
+    ));
+    assert!(super::eq_synth::is_direct_strict_eq_slot_ty(
+        &interns.types,
+        STATE_U32
+    ));
+    assert!(super::eq_synth::is_direct_strict_eq_slot_ty(
+        &interns.types,
+        SETTER_F64
+    ));
+    assert!(super::eq_synth::is_direct_strict_eq_slot_ty(
+        &interns.types,
+        ELEMENT_TY
+    ));
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end PreAbi react_memo test covering untracked Ref-slice helpers, Rc<Cell> slice helpers, State-slice positive control, transparent newtype BoxRef caching, and Object.is on State<f64>"
+)]
+fn ref_slice_cell_slice_newtype_boxref_and_float_state_object_is_end_to_end() {
+    use mires_object::jir::types::{
+        FloatWidth, HeapAllocator, StructBoundaryKind, StructCandidate, StructMeta,
+        TransparentField,
+    };
+
+    let mut env = HostMutTestEnv::new();
+    let e = FuncBuilder::ENTRY;
+    let s_boxref = env.interns.intern_str(HostIntrinsic::BoxRef.section_name());
+    let s_boxmut = env.interns.intern_str(HostIntrinsic::BoxMut.section_name());
+    let s_use_ref = env.interns.intern_str("useRef");
+    let use_ref_bytes = env.interns.intern_bytes(&encode_extern("react", "useRef"));
+    let s_use_state = env.interns.intern_str("useState");
+    let use_state_bytes = env
+        .interns
+        .intern_bytes(&encode_extern("react", "useState"));
+    let s_use_ref_u32 = env.interns.intern_str("use_ref_u32");
+    let s_use_state_u32 = env.interns.intern_str("use_state_u32");
+    let s_use_state_f64 = env.interns.intern_str("use_state_f64");
+    let s_use_state_newtype = env.interns.intern_str("use_state_newtype");
+    let s_hb_with_ref = env.interns.intern_str("host_box_with_ref");
+    let s_ref_get = env.interns.intern_str("ref_get_u32");
+    let s_state_get = env.interns.intern_str("state_get_u32");
+    let s_sum_refs = env.interns.intern_str("sum_refs_slice");
+    let s_sum_states = env.interns.intern_str("sum_states_slice");
+    let s_sum_cells = env.interns.intern_str("sum_cells_slice");
+    let s_hb_from_val = env.interns.intern_str("host_box_from_val");
+    let s_hbox = env.interns.intern_str("HostBox");
+    let s_ref = env.interns.intern_str("Ref");
+    let s_state = env.interns.intern_str("State");
+    let s_js_value = env.interns.intern_str("JsValue");
+    let s_user_id = env.interns.intern_str("UserId");
+    let s_unsafe_cell = env.interns.intern_str("UnsafeCell");
+    let s_cell = env.interns.intern_str("Cell");
+    let s_rc = env.interns.intern_str("Rc");
+
+    const F64_TY: TypeId = TypeId(70);
+    const HOST_ANY_TY: TypeId = TypeId(71);
+    const HOST_BOX_U32: TypeId = TypeId(72);
+    const REF_HOST_BOX_U32: TypeId = TypeId(73);
+    const REF_U32_HANDLE: TypeId = TypeId(74);
+    const REF_TO_REF_HANDLE: TypeId = TypeId(75);
+    const STATE_U32: TypeId = TypeId(76);
+    const REF_TO_STATE_U32: TypeId = TypeId(77);
+    const STATE_F64: TypeId = TypeId(78);
+    const USER_ID: TypeId = TypeId(79);
+    const REF_USER_ID: TypeId = TypeId(80);
+    const STATE_USER_ID: TypeId = TypeId(81);
+    const REF_U32: TypeId = TypeId(82);
+    const MUT_REF_U32: TypeId = TypeId(83);
+    const SLICE_REF: TypeId = TypeId(84);
+    const REF_SLICE_REF: TypeId = TypeId(85);
+    const SLICE_STATE: TypeId = TypeId(86);
+    const REF_SLICE_STATE: TypeId = TypeId(87);
+    const ARR2_REF: TypeId = TypeId(88);
+    const ARR2_STATE: TypeId = TypeId(89);
+    const REF_ARR2_REF: TypeId = TypeId(99);
+    const REF_ARR2_STATE: TypeId = TypeId(100);
+    const UNSAFE_CELL_U32: TypeId = TypeId(90);
+    const CELL_U32: TypeId = TypeId(91);
+    const RAW_PTR_U32: TypeId = TypeId(92);
+    const RC_CELL_U32: TypeId = TypeId(93);
+    const SLICE_RC_CELL: TypeId = TypeId(94);
+    const REF_SLICE_RC_CELL: TypeId = TypeId(95);
+    const READ_CLOS: TypeId = TypeId(96);
+    const MUT_CLOS: TypeId = TypeId(97);
+    const READ_NEWTYPE_CLOS: TypeId = TypeId(98);
+
+    let nz4 = std::num::NonZeroU64::new(4).unwrap();
+    let nz8 = std::num::NonZeroU64::new(8).unwrap();
+
+    let mk_entry = |name: &str, args: Vec<TypeId>, res: TypeId| ItemEntry {
+        name: name.to_owned(),
+        params: Some(args.len()),
+        result: Some(res),
+        arguments: args,
+        caller_location: false,
+        caller_location_def: None,
+        is_core: false,
+        is_zst_closure_receiver: false,
+        standard: None,
+    };
+
+    env.interns.intern_type(TypeDescriptor {
+        id: F64_TY,
+        name: None,
+        kind: TypeKind::Float(FloatWidth::F64),
+        layout: LayoutFacts::sized(8, nz8),
+        js: JsFacts::plain(F64_TY),
+    });
+    let mk_handle = |id: TypeId,
+                     name: StrId,
+                     def_h: u64,
+                     args: Vec<TypeId>,
+                     field_ty: TypeId,
+                     bk: StructBoundaryKind| TypeDescriptor {
+        id,
+        name: Some(name),
+        kind: TypeKind::Adt {
+            def: synthetic_def(def_h),
+            args,
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: field_ty,
+                    offset: 0,
+                }]),
+                meta: StructMeta {
+                    boundary_kind: bk,
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts {
+            transparent: Some(TransparentField {
+                field: FieldIdx(0),
+                ty: field_ty,
+            }),
+            peeled: U32,
+            ..JsFacts::plain(U32)
+        },
+    };
+    env.interns.intern_type(mk_handle(
+        HOST_ANY_TY,
+        s_js_value,
+        94001,
+        Vec::new(),
+        U32,
+        StructBoundaryKind::HostAny,
+    ));
+    env.interns.intern_type(mk_handle(
+        HOST_BOX_U32,
+        s_hbox,
+        94002,
+        vec![U32],
+        HOST_ANY_TY,
+        StructBoundaryKind::HostBox,
+    ));
+    env.interns.intern_type(mk_handle(
+        REF_U32_HANDLE,
+        s_ref,
+        94003,
+        vec![U32],
+        HOST_ANY_TY,
+        StructBoundaryKind::None,
+    ));
+    env.interns.intern_type(mk_handle(
+        STATE_U32,
+        s_state,
+        94004,
+        vec![U32],
+        HOST_ANY_TY,
+        StructBoundaryKind::None,
+    ));
+    env.interns.intern_type(mk_handle(
+        STATE_F64,
+        s_state,
+        94004,
+        vec![F64_TY],
+        HOST_ANY_TY,
+        StructBoundaryKind::None,
+    ));
+    env.interns.intern_type(TypeDescriptor {
+        id: USER_ID,
+        name: Some(s_user_id),
+        kind: TypeKind::Adt {
+            def: synthetic_def(94005),
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_user_id,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: U32,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts {
+            transparent: Some(TransparentField {
+                field: FieldIdx(0),
+                ty: U32,
+            }),
+            peeled: U32,
+            ..JsFacts::plain(U32)
+        },
+    });
+    env.interns.intern_type(mk_handle(
+        STATE_USER_ID,
+        s_state,
+        94004,
+        vec![USER_ID],
+        HOST_ANY_TY,
+        StructBoundaryKind::None,
+    ));
+    env.interns.intern_type(TypeDescriptor {
+        id: UNSAFE_CELL_U32,
+        name: Some(s_unsafe_cell),
+        kind: TypeKind::Adt {
+            def: synthetic_def(94006),
+            args: vec![U32],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_unsafe_cell,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: U32,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts {
+            transparent: Some(TransparentField {
+                field: FieldIdx(0),
+                ty: U32,
+            }),
+            peeled: U32,
+            ..JsFacts::plain(U32)
+        },
+    });
+    env.interns.intern_type(TypeDescriptor {
+        id: CELL_U32,
+        name: Some(s_cell),
+        kind: TypeKind::Adt {
+            def: synthetic_def(94007),
+            args: vec![U32],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_cell,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: UNSAFE_CELL_U32,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts {
+            transparent: Some(TransparentField {
+                field: FieldIdx(0),
+                ty: UNSAFE_CELL_U32,
+            }),
+            peeled: U32,
+            ..JsFacts::plain(U32)
+        },
+    });
+    env.interns.intern_type(TypeDescriptor {
+        id: RAW_PTR_U32,
+        name: None,
+        kind: TypeKind::RawPointer {
+            pointee: U32,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts::plain(RAW_PTR_U32),
+    });
+    env.interns.intern_type(TypeDescriptor {
+        id: RC_CELL_U32,
+        name: Some(s_rc),
+        kind: TypeKind::Adt {
+            def: synthetic_def(94008),
+            args: vec![CELL_U32],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_rc,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: RAW_PTR_U32,
+                    offset: 0,
+                }]),
+                meta: StructMeta {
+                    candidate: StructCandidate::Rc(HeapAllocator::Global),
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts::plain(RC_CELL_U32),
+    });
+    for (sid, elem) in [
+        (SLICE_REF, REF_U32_HANDLE),
+        (SLICE_STATE, STATE_U32),
+        (SLICE_RC_CELL, RC_CELL_U32),
+    ] {
+        env.interns.intern_type(TypeDescriptor {
+            id: sid,
+            name: None,
+            kind: TypeKind::Slice(elem),
+            layout: LayoutFacts::unsized_layout(0, nz4),
+            js: JsFacts::plain(sid),
+        });
+    }
+    for (aid, elem) in [(ARR2_REF, REF_U32_HANDLE), (ARR2_STATE, STATE_U32)] {
+        env.interns.intern_type(TypeDescriptor {
+            id: aid,
+            name: None,
+            kind: TypeKind::Array {
+                element: elem,
+                length: 2,
+            },
+            layout: LayoutFacts::sized(8, nz4),
+            js: JsFacts::plain(aid),
+        });
+    }
+    for (rid, pointee, mutable, size) in [
+        (REF_HOST_BOX_U32, HOST_BOX_U32, false, 4),
+        (REF_TO_REF_HANDLE, REF_U32_HANDLE, false, 4),
+        (REF_TO_STATE_U32, STATE_U32, false, 4),
+        (REF_USER_ID, USER_ID, false, 4),
+        (REF_U32, U32, false, 4),
+        (MUT_REF_U32, U32, true, 4),
+        (REF_SLICE_REF, SLICE_REF, false, 8),
+        (REF_SLICE_STATE, SLICE_STATE, false, 8),
+        (REF_SLICE_RC_CELL, SLICE_RC_CELL, false, 8),
+        (REF_ARR2_REF, ARR2_REF, false, 4),
+        (REF_ARR2_STATE, ARR2_STATE, false, 4),
+    ] {
+        env.interns.intern_type(TypeDescriptor {
+            id: rid,
+            name: None,
+            kind: TypeKind::Reference { mutable, pointee },
+            layout: LayoutFacts::sized(size, nz4),
+            js: JsFacts::plain(rid),
+        });
+    }
+
+    let d_read = synthetic_def(94101);
+    let d_mut = synthetic_def(94102);
+    let d_read_nt = synthetic_def(94103);
+    for (cid, def) in [
+        (READ_CLOS, d_read),
+        (MUT_CLOS, d_mut),
+        (READ_NEWTYPE_CLOS, d_read_nt),
+    ] {
+        env.interns.intern_type(TypeDescriptor {
+            id: cid,
+            name: None,
+            kind: TypeKind::Closure {
+                def,
+                upvars: Vec::new(),
+                fn_pointer_shim: None,
+            },
+            layout: LayoutFacts::zst(),
+            js: JsFacts::plain(cid),
+        });
+    }
+
+    let mut table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+    let mut funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> = BTreeMap::new();
+    let mut live: BTreeSet<JsName> = BTreeSet::new();
+    let c_import = JsName::new(mires_jsast::host::extern_import_name(
+        "react/compiler-runtime",
+        "c",
+    ));
+    live.insert(c_import);
+    let mut items = ItemIndex::new();
+    let mut add_fn = |name: &str, item_id: ItemId, func: Func, deps: &[&str]| {
+        let jn = JsName::new(name.to_owned());
+        table.insert(jn.clone(), mk_item(name, item_id, &env.interns, deps));
+        let verified = func
+            .into_verified::<PreAbi>(&env.interns.types)
+            .unwrap_or_else(|err| panic!("{name} verifies: {err:?}"));
+        funcs.insert(jn.clone(), Ok(verified));
+        live.insert(jn);
+    };
+
+    // Pure closure `read_u32_clos(env, x: &u32) -> u32`.
+    {
+        let item_id = ItemId {
+            definition: d_read,
+            instantiation: READ_CLOS.0,
+        };
+        let mut b = FuncBuilder::new(item_id, HostMutTestEnv::sig(vec![READ_CLOS, REF_U32], U32));
+        let _env_p = b.param(READ_CLOS, O);
+        let x = b.param(REF_U32, O);
+        let mut acc = b.op(e, OpKind::Deref(x), U32, O);
+        let one = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            U32,
+            O,
+        );
+        for _ in 0..8 {
+            acc = b.op(
+                e,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: acc,
+                    r: one,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+        }
+        b.terminate(e, RTerm::Return(Some(acc)));
+        items.insert(
+            item_id,
+            mk_entry("read_u32_clos", vec![READ_CLOS, REF_U32], U32),
+        );
+        add_fn("read_u32_clos", item_id, b.finish(), &[]);
+    }
+
+    // Pure closure `read_newtype_clos(env, x: &UserId) -> u32`.
+    {
+        let item_id = ItemId {
+            definition: d_read_nt,
+            instantiation: READ_NEWTYPE_CLOS.0,
+        };
+        let mut b = FuncBuilder::new(
+            item_id,
+            HostMutTestEnv::sig(vec![READ_NEWTYPE_CLOS, REF_USER_ID], U32),
+        );
+        let _env_p = b.param(READ_NEWTYPE_CLOS, O);
+        let x = b.param(REF_USER_ID, O);
+        let uid = b.op(e, OpKind::Deref(x), USER_ID, O);
+        let mut acc = b.op(
+            e,
+            OpKind::Field {
+                base: uid,
+                variant: None,
+                field: 0,
+            },
+            U32,
+            O,
+        );
+        let one = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            U32,
+            O,
+        );
+        for _ in 0..8 {
+            acc = b.op(
+                e,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: acc,
+                    r: one,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+        }
+        b.terminate(e, RTerm::Return(Some(acc)));
+        items.insert(
+            item_id,
+            mk_entry(
+                "read_newtype_clos",
+                vec![READ_NEWTYPE_CLOS, REF_USER_ID],
+                U32,
+            ),
+        );
+        add_fn("read_newtype_clos", item_id, b.finish(), &[]);
+    }
+
+    // Mutating closure + `mutate_host_box` so `HostBox<u32>` is in `mutable_box_adt_defs ∩ host_box_adt_defs`.
+    {
+        let item_id = ItemId {
+            definition: d_mut,
+            instantiation: MUT_CLOS.0,
+        };
+        let mut b = FuncBuilder::new(
+            item_id,
+            HostMutTestEnv::sig(vec![MUT_CLOS, MUT_REF_U32], UNIT),
+        );
+        let _env_p = b.param(MUT_CLOS, O);
+        let _x = b.param(MUT_REF_U32, O);
+        b.terminate(e, RTerm::Return(None));
+        items.insert(
+            item_id,
+            mk_entry("mut_u32_clos", vec![MUT_CLOS, MUT_REF_U32], UNIT),
+        );
+        add_fn("mut_u32_clos", item_id, b.finish(), &[]);
+
+        let mut_id = HostMutTestEnv::item_id(94200);
+        let mut bm = FuncBuilder::new(mut_id, HostMutTestEnv::sig(vec![HOST_BOX_U32], UNIT));
+        let hb = bm.param(HOST_BOX_U32, O);
+        let mc = bm.op(
+            e,
+            OpKind::Aggregate {
+                variant: 0,
+                fields: Vec::new(),
+                ty: MUT_CLOS,
+                active_field: None,
+            },
+            MUT_CLOS,
+            O,
+        );
+        bm.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(94201),
+                    link_name: s_boxmut,
+                },
+                args: vec![hb, mc],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Marker {
+                    section: s_boxmut,
+                    def: synthetic_def(94201),
+                    helpers: Vec::new(),
+                }),
+            },
+            UNIT,
+            O,
+        );
+        bm.terminate(e, RTerm::Return(None));
+        add_fn("mutate_host_box", mut_id, bm.finish(), &["mut_u32_clos"]);
+    }
+
+    // `host_box_from_val(v: JsValue) -> HostBox<u32>` (forwarding wrapper).
+    {
+        let item_id = HostMutTestEnv::item_id(94202);
+        let mut b = FuncBuilder::new(
+            item_id,
+            HostMutTestEnv::sig(vec![HOST_ANY_TY], HOST_BOX_U32),
+        );
+        let v = b.param(HOST_ANY_TY, O);
+        let hb = b.op(
+            e,
+            OpKind::Aggregate {
+                variant: 0,
+                fields: vec![v],
+                ty: HOST_BOX_U32,
+                active_field: None,
+            },
+            HOST_BOX_U32,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(hb)));
+        items.insert(
+            item_id,
+            mk_entry("host_box_from_val", vec![HOST_ANY_TY], HOST_BOX_U32),
+        );
+        add_fn("host_box_from_val", item_id, b.finish(), &[]);
+    }
+
+    // `host_box_with_ref(hb: &HostBox<u32>) -> u32`.
+    {
+        let item_id = HostMutTestEnv::item_id(94203);
+        let mut b = FuncBuilder::new(item_id, HostMutTestEnv::sig(vec![REF_HOST_BOX_U32], U32));
+        let hb_ref = b.param(REF_HOST_BOX_U32, O);
+        let hb = b.op(e, OpKind::Deref(hb_ref), HOST_BOX_U32, O);
+        let clos = b.op(
+            e,
+            OpKind::Aggregate {
+                variant: 0,
+                fields: Vec::new(),
+                ty: READ_CLOS,
+                active_field: None,
+            },
+            READ_CLOS,
+            O,
+        );
+        let out = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(94204),
+                    link_name: s_boxref,
+                },
+                args: vec![hb, clos],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Marker {
+                    section: s_boxref,
+                    def: synthetic_def(94204),
+                    helpers: Vec::new(),
+                }),
+            },
+            U32,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(out)));
+        items.insert(
+            item_id,
+            mk_entry("host_box_with_ref", vec![REF_HOST_BOX_U32], U32),
+        );
+        add_fn("host_box_with_ref", item_id, b.finish(), &["read_u32_clos"]);
+    }
+
+    // `ref_get_u32(r: &Ref<u32>) -> u32` (dedicated mutable ref wrapper read).
+    {
+        let item_id = HostMutTestEnv::item_id(94205);
+        let mut b = FuncBuilder::new(item_id, HostMutTestEnv::sig(vec![REF_TO_REF_HANDLE], U32));
+        let r_ref = b.param(REF_TO_REF_HANDLE, O);
+        let r = b.op(e, OpKind::Deref(r_ref), REF_U32_HANDLE, O);
+        let raw = b.op(
+            e,
+            OpKind::Field {
+                base: r,
+                variant: None,
+                field: 0,
+            },
+            HOST_ANY_TY,
+            O,
+        );
+        let hb = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(94202),
+                    link_name: s_hb_from_val,
+                },
+                args: vec![raw],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            HOST_BOX_U32,
+            O,
+        );
+        let hb_cell = b.cell(HOST_BOX_U32, false, O);
+        b.effect(e, OpKind::CellAlloc(hb_cell), O);
+        b.effect(
+            e,
+            OpKind::CellStore {
+                cell: hb_cell,
+                v: hb,
+            },
+            O,
+        );
+        let hb_ref = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Cell(hb_cell),
+                path: Vec::new(),
+                mutable: false,
+            },
+            REF_HOST_BOX_U32,
+            O,
+        );
+        let out = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(94203),
+                    link_name: s_hb_with_ref,
+                },
+                args: vec![hb_ref],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            U32,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(out)));
+        items.insert(
+            item_id,
+            mk_entry("ref_get_u32", vec![REF_TO_REF_HANDLE], U32),
+        );
+        add_fn(
+            "ref_get_u32",
+            item_id,
+            b.finish(),
+            &["host_box_from_val", "host_box_with_ref"],
+        );
+    }
+
+    // `state_get_u32(s: &State<u32>) -> u32` (immutable state wrapper read).
+    {
+        let item_id = HostMutTestEnv::item_id(94206);
+        let mut b = FuncBuilder::new(item_id, HostMutTestEnv::sig(vec![REF_TO_STATE_U32], U32));
+        let s_ref = b.param(REF_TO_STATE_U32, O);
+        let s = b.op(e, OpKind::Deref(s_ref), STATE_U32, O);
+        let raw = b.op(
+            e,
+            OpKind::Field {
+                base: s,
+                variant: None,
+                field: 0,
+            },
+            HOST_ANY_TY,
+            O,
+        );
+        let hb = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(94202),
+                    link_name: s_hb_from_val,
+                },
+                args: vec![raw],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            HOST_BOX_U32,
+            O,
+        );
+        let hb_cell = b.cell(HOST_BOX_U32, false, O);
+        b.effect(e, OpKind::CellAlloc(hb_cell), O);
+        b.effect(
+            e,
+            OpKind::CellStore {
+                cell: hb_cell,
+                v: hb,
+            },
+            O,
+        );
+        let hb_ref = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Cell(hb_cell),
+                path: Vec::new(),
+                mutable: false,
+            },
+            REF_HOST_BOX_U32,
+            O,
+        );
+        let out = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(94203),
+                    link_name: s_hb_with_ref,
+                },
+                args: vec![hb_ref],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            U32,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(out)));
+        items.insert(
+            item_id,
+            mk_entry("state_get_u32", vec![REF_TO_STATE_U32], U32),
+        );
+        add_fn(
+            "state_get_u32",
+            item_id,
+            b.finish(),
+            &["host_box_from_val", "host_box_with_ref"],
+        );
+    }
+
+    // Hook wrappers returning `Ref<u32>`, `State<u32>`, `State<f64>`, `State<UserId>`.
+    for (fname, iid, ret_ty, hook_sym, hook_bytes) in [
+        (
+            "use_ref_u32",
+            94210_u64,
+            REF_U32_HANDLE,
+            s_use_ref,
+            use_ref_bytes,
+        ),
+        (
+            "use_state_u32",
+            94211_u64,
+            STATE_U32,
+            s_use_state,
+            use_state_bytes,
+        ),
+        (
+            "use_state_f64",
+            94212_u64,
+            STATE_F64,
+            s_use_state,
+            use_state_bytes,
+        ),
+        (
+            "use_state_newtype",
+            94213_u64,
+            STATE_USER_ID,
+            s_use_state,
+            use_state_bytes,
+        ),
+    ] {
+        let item_id = HostMutTestEnv::item_id(iid);
+        let mut b = FuncBuilder::new(item_id, HostMutTestEnv::sig(vec![], ret_ty));
+        let raw = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(iid + 100),
+                    link_name: hook_sym,
+                },
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Extern(hook_bytes)),
+            },
+            HOST_ANY_TY,
+            O,
+        );
+        let wrapped = b.op(
+            e,
+            OpKind::Aggregate {
+                variant: 0,
+                fields: vec![raw],
+                ty: ret_ty,
+                active_field: None,
+            },
+            ret_ty,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(wrapped)));
+        items.insert(item_id, mk_entry(fname, vec![], ret_ty));
+        add_fn(fname, item_id, b.finish(), &[]);
+    }
+
+    // Helper `sum_refs_slice(rs: &[Ref<u32>]) -> u32` (MUST be flagged in `reads_mutable_box_anywhere`,
+    // even though `BorrowView([Deref, Index])` loses parameter origin in `eval_op_param_origins`).
+    {
+        let item_id = HostMutTestEnv::item_id(94222);
+        let mut b = FuncBuilder::new(item_id, HostMutTestEnv::sig(vec![REF_SLICE_REF], U32));
+        let rs = b.param(REF_SLICE_REF, O);
+        let z = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            U32,
+            O,
+        );
+        let r0 = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(rs),
+                path: vec![Proj::Deref, Proj::Index(z)],
+                mutable: false,
+            },
+            REF_TO_REF_HANDLE,
+            O,
+        );
+        let mut acc = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(94205),
+                    link_name: s_ref_get,
+                },
+                args: vec![r0],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            U32,
+            O,
+        );
+        for _ in 0..4 {
+            acc = b.op(
+                e,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: acc,
+                    r: z,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+        }
+        b.terminate(e, RTerm::Return(Some(acc)));
+        items.insert(
+            item_id,
+            mk_entry("sum_refs_slice", vec![REF_SLICE_REF], U32),
+        );
+        add_fn("sum_refs_slice", item_id, b.finish(), &["ref_get_u32"]);
+    }
+
+    // Helper `sum_states_slice(rs: &[State<u32>]) -> u32` (positive control: MUST stay cacheable!).
+    {
+        let item_id = HostMutTestEnv::item_id(94223);
+        let mut b = FuncBuilder::new(item_id, HostMutTestEnv::sig(vec![REF_SLICE_STATE], U32));
+        let rs = b.param(REF_SLICE_STATE, O);
+        let z = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            U32,
+            O,
+        );
+        let s0 = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(rs),
+                path: vec![Proj::Deref, Proj::Index(z)],
+                mutable: false,
+            },
+            REF_TO_STATE_U32,
+            O,
+        );
+        let mut acc = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(94206),
+                    link_name: s_state_get,
+                },
+                args: vec![s0],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            U32,
+            O,
+        );
+        for _ in 0..4 {
+            acc = b.op(
+                e,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: acc,
+                    r: z,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+        }
+        b.terminate(e, RTerm::Return(Some(acc)));
+        items.insert(
+            item_id,
+            mk_entry("sum_states_slice", vec![REF_SLICE_STATE], U32),
+        );
+        add_fn("sum_states_slice", item_id, b.finish(), &["state_get_u32"]);
+    }
+
+    // Helper `sum_cells_slice(rs: &[Rc<Cell<u32>>]) -> u32` (MUST NOT be cached by caller!).
+    {
+        let item_id = HostMutTestEnv::item_id(94224);
+        let mut b = FuncBuilder::new(item_id, HostMutTestEnv::sig(vec![REF_SLICE_RC_CELL], U32));
+        let _rs = b.param(REF_SLICE_RC_CELL, O);
+        let one = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            U32,
+            O,
+        );
+        let mut acc = one;
+        for _ in 0..8 {
+            acc = b.op(
+                e,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: acc,
+                    r: one,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+        }
+        b.terminate(e, RTerm::Return(Some(acc)));
+        items.insert(
+            item_id,
+            mk_entry("sum_cells_slice", vec![REF_SLICE_RC_CELL], U32),
+        );
+        add_fn("sum_cells_slice", item_id, b.finish(), &[]);
+    }
+
+    let emit_div_with_u32 = |b: &mut FuncBuilder, child: ValueId, salt: u64| -> ValueId {
+        let k_children = b.op(
+            e,
+            OpKind::Const(ConstTree::Str(env.s_children)),
+            env.ref_str,
+            O,
+        );
+        let props = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(salt),
+                    link_name: env.s_objlit,
+                },
+                args: vec![k_children, child],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Marker {
+                    section: env.s_objlit,
+                    def: synthetic_def(salt),
+                    helpers: Vec::new(),
+                }),
+            },
+            JS_VAL,
+            O,
+        );
+        let tag = b.op(e, OpKind::Const(ConstTree::Str(env.s_div)), env.ref_str, O);
+        b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(salt + 1),
+                    link_name: env.s_jsx,
+                },
+                args: vec![tag, props],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Extern(env.jsx_bytes)),
+            },
+            JS_VAL,
+            O,
+        )
+    };
+
+    // Component 1: `comp_ref_slice` calls `sum_refs_slice(&[a, b])` — MUST NOT cache `sum_refs_slice`!
+    {
+        let item_id = HostMutTestEnv::item_id(94230);
+        let mut b = FuncBuilder::new(item_id, HostMutTestEnv::sig(vec![], JS_VAL));
+        let _c0 = env.emit_c0(&mut b, 94231);
+        let a = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(94210),
+                    link_name: s_use_ref_u32,
+                },
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            REF_U32_HANDLE,
+            O,
+        );
+        let b_ref = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(94210),
+                    link_name: s_use_ref_u32,
+                },
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            REF_U32_HANDLE,
+            O,
+        );
+        let arr = b.op(
+            e,
+            OpKind::Aggregate {
+                variant: 0,
+                fields: vec![a, b_ref],
+                ty: ARR2_REF,
+                active_field: None,
+            },
+            ARR2_REF,
+            O,
+        );
+        let arr_cell = b.cell(ARR2_REF, false, O);
+        b.effect(e, OpKind::CellAlloc(arr_cell), O);
+        b.effect(
+            e,
+            OpKind::CellStore {
+                cell: arr_cell,
+                v: arr,
+            },
+            O,
+        );
+        let arr_ref = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Cell(arr_cell),
+                path: Vec::new(),
+                mutable: false,
+            },
+            REF_ARR2_REF,
+            O,
+        );
+        let sl = b.op(
+            e,
+            OpKind::Cast {
+                kind: crate::jir::semantic::CastKind::PointerCoercion,
+                v: arr_ref,
+                from: REF_ARR2_REF,
+                to: REF_SLICE_REF,
+            },
+            REF_SLICE_REF,
+            O,
+        );
+        let total = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(94222),
+                    link_name: s_sum_refs,
+                },
+                args: vec![sl],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            U32,
+            O,
+        );
+        let el = emit_div_with_u32(&mut b, total, 94300);
+        b.terminate(e, RTerm::Return(Some(el)));
+        add_fn(
+            "comp_ref_slice",
+            item_id,
+            b.finish(),
+            &["use_ref_u32", "sum_refs_slice"],
+        );
+    }
+
+    // Component 2: `comp_state_slice` calls `sum_states_slice(&[a, b])` — MUST cache `sum_states_slice` inside the memo branch!
+    {
+        let item_id = HostMutTestEnv::item_id(94232);
+        let mut b = FuncBuilder::new(item_id, HostMutTestEnv::sig(vec![], JS_VAL));
+        let _c0 = env.emit_c0(&mut b, 94233);
+        let a = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(94211),
+                    link_name: s_use_state_u32,
+                },
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            STATE_U32,
+            O,
+        );
+        let b_st = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(94211),
+                    link_name: s_use_state_u32,
+                },
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            STATE_U32,
+            O,
+        );
+        let arr = b.op(
+            e,
+            OpKind::Aggregate {
+                variant: 0,
+                fields: vec![a, b_st],
+                ty: ARR2_STATE,
+                active_field: None,
+            },
+            ARR2_STATE,
+            O,
+        );
+        let arr_cell = b.cell(ARR2_STATE, false, O);
+        b.effect(e, OpKind::CellAlloc(arr_cell), O);
+        b.effect(
+            e,
+            OpKind::CellStore {
+                cell: arr_cell,
+                v: arr,
+            },
+            O,
+        );
+        let arr_ref = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Cell(arr_cell),
+                path: Vec::new(),
+                mutable: false,
+            },
+            REF_ARR2_STATE,
+            O,
+        );
+        let sl = b.op(
+            e,
+            OpKind::Cast {
+                kind: crate::jir::semantic::CastKind::PointerCoercion,
+                v: arr_ref,
+                from: REF_ARR2_STATE,
+                to: REF_SLICE_STATE,
+            },
+            REF_SLICE_STATE,
+            O,
+        );
+        let total = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(94223),
+                    link_name: s_sum_states,
+                },
+                args: vec![sl],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            U32,
+            O,
+        );
+        let el = emit_div_with_u32(&mut b, total, 94310);
+        b.terminate(e, RTerm::Return(Some(el)));
+        add_fn(
+            "comp_state_slice",
+            item_id,
+            b.finish(),
+            &["use_state_u32", "sum_states_slice"],
+        );
+    }
+
+    // Component 3: `comp_cell_slice(rs: &[Rc<Cell<u32>>])` calls `sum_cells_slice(rs)` — MUST NOT cache `sum_cells_slice`!
+    {
+        let item_id = HostMutTestEnv::item_id(94234);
+        let mut b = FuncBuilder::new(
+            item_id,
+            HostMutTestEnv::sig(vec![REF_SLICE_RC_CELL], JS_VAL),
+        );
+        let rs = b.param(REF_SLICE_RC_CELL, O);
+        let _c0 = env.emit_c0(&mut b, 94235);
+        let total = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(94224),
+                    link_name: s_sum_cells,
+                },
+                args: vec![rs],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            U32,
+            O,
+        );
+        let el = emit_div_with_u32(&mut b, total, 94320);
+        b.terminate(e, RTerm::Return(Some(el)));
+        add_fn("comp_cell_slice", item_id, b.finish(), &["sum_cells_slice"]);
+    }
+
+    // Component 4: `comp_newtype_boxref` reads `State<UserId>` via `BoxRef` — MUST cache `BoxRef` inside memo branch!
+    {
+        let item_id = HostMutTestEnv::item_id(94236);
+        let mut b = FuncBuilder::new(item_id, HostMutTestEnv::sig(vec![], JS_VAL));
+        let _c0 = env.emit_c0(&mut b, 94237);
+        let st = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(94213),
+                    link_name: s_use_state_newtype,
+                },
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            STATE_USER_ID,
+            O,
+        );
+        let clos = b.op(
+            e,
+            OpKind::Aggregate {
+                variant: 0,
+                fields: Vec::new(),
+                ty: READ_NEWTYPE_CLOS,
+                active_field: None,
+            },
+            READ_NEWTYPE_CLOS,
+            O,
+        );
+        let val = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(94238),
+                    link_name: s_boxref,
+                },
+                args: vec![st, clos],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Marker {
+                    section: s_boxref,
+                    def: synthetic_def(94238),
+                    helpers: Vec::new(),
+                }),
+            },
+            U32,
+            O,
+        );
+        let el = emit_div_with_u32(&mut b, val, 94330);
+        b.terminate(e, RTerm::Return(Some(el)));
+        add_fn(
+            "comp_newtype_boxref",
+            item_id,
+            b.finish(),
+            &["use_state_newtype", "read_newtype_clos"],
+        );
+    }
+
+    // Component 5: `comp_float_state_dep` caches JSX keyed on `State<f64>` — MUST use `Object.is`
+    //              (NOT `StrictEq`) and skip `Symbol.for` sentinel!
+    {
+        let item_id = HostMutTestEnv::item_id(94240);
+        let mut b = FuncBuilder::new(item_id, HostMutTestEnv::sig(vec![], JS_VAL));
+        let _c0 = env.emit_c0(&mut b, 94241);
+        let st = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(94212),
+                    link_name: s_use_state_f64,
+                },
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            STATE_F64,
+            O,
+        );
+        let k_children = b.op(
+            e,
+            OpKind::Const(ConstTree::Str(env.s_children)),
+            env.ref_str,
+            O,
+        );
+        let props = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(94242),
+                    link_name: env.s_objlit,
+                },
+                args: vec![k_children, st],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Marker {
+                    section: env.s_objlit,
+                    def: synthetic_def(94242),
+                    helpers: Vec::new(),
+                }),
+            },
+            JS_VAL,
+            O,
+        );
+        let tag = b.op(e, OpKind::Const(ConstTree::Str(env.s_div)), env.ref_str, O);
+        let el = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(94243),
+                    link_name: env.s_jsx,
+                },
+                args: vec![tag, props],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Extern(env.jsx_bytes)),
+            },
+            JS_VAL,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(el)));
+        add_fn(
+            "comp_float_state_dep",
+            item_id,
+            b.finish(),
+            &["use_state_f64"],
+        );
+    }
+
+    let diag = super::analysis::analyze_program(&table, &funcs, &live, &items);
+    let diag_mb = &diag.mutable_box;
+    assert!(
+        diag_mb
+            .reads_mutable_box_anywhere
+            .contains(&JsName::from("sum_refs_slice")),
+        "sum_refs_slice must be in reads_mutable_box_anywhere: {:?}",
+        diag_mb.reads_mutable_box_anywhere
+    );
+    assert!(
+        !diag_mb
+            .reads_mutable_box_anywhere
+            .contains(&JsName::from("sum_states_slice")),
+        "sum_states_slice positive control must NOT be in reads_mutable_box_anywhere: {:?}",
+        diag_mb.reads_mutable_box_anywhere
+    );
+    let heap = HeapPlan::default();
+    let _outcome = super::run(&mut table, &mut funcs, &live, &items, &heap);
+
+    let has_extern_name = |func: &Func, ins: &Interns, needle: &str| -> bool {
+        func.blocks.iter().any(|blk| {
+            blk.all_ops().any(|op| {
+                let OpKind::Call {
+                    semantic: CallSemantic::Host(HostPayload::Extern(bid)),
+                    ..
+                } = &op.kind
+                else {
+                    return false;
+                };
+                ins.bytes(*bid)
+                    .is_some_and(|raw| std::str::from_utf8(raw).is_ok_and(|s| s.contains(needle)))
+            })
+        })
+    };
+    let has_strict_eq = |func: &Func, ins: &Interns| -> bool {
+        func.blocks.iter().any(|blk| {
+            blk.all_ops()
+                .any(|op| call_host_intrinsic(op, ins) == Some(HostIntrinsic::StrictEq))
+        })
+    };
+    let call_in_entry_block = |func: &Func, ins: &Interns, callee_name: &str| -> bool {
+        func.blocks[RBlockId(0)].all_ops().any(|op| {
+            let OpKind::Call {
+                callee: RCallee::Direct { link_name, .. },
+                ..
+            } = &op.kind
+            else {
+                return false;
+            };
+            ins.str(*link_name) == Some(callee_name)
+        })
+    };
+    let boxref_in_entry_block = |func: &Func, ins: &Interns| -> bool {
+        func.blocks[RBlockId(0)]
+            .all_ops()
+            .any(|op| call_host_intrinsic(op, ins) == Some(HostIntrinsic::BoxRef))
+    };
+
+    // 1. `comp_ref_slice`: `sum_refs_slice(&[a, b])` MUST execute unconditionally in entry block
+    //    (NOT sunk into the memo cache branch!).
+    {
+        let jn = JsName::from("comp_ref_slice");
+        let f = funcs[&jn].as_ref().unwrap();
+        let ins = table[&jn].jir.interns().unwrap();
+        f.verify(&ins.types).expect("comp_ref_slice verifies");
+        assert!(
+            call_in_entry_block(f, ins, "sum_refs_slice"),
+            "comp_ref_slice must NOT cache helper reading &[Ref<u32>] inside memo branch"
+        );
+    }
+
+    // 2. `comp_state_slice`: `sum_states_slice(&[a, b])` MUST stay sunk inside the memo branch
+    //    keyed on `(a, b)` (NOT running unconditionally in entry block!).
+    {
+        let jn = JsName::from("comp_state_slice");
+        let f = funcs[&jn].as_ref().unwrap();
+        let ins = table[&jn].jir.interns().unwrap();
+        f.verify(&ins.types).expect("comp_state_slice verifies");
+        let csz = HostMutTestEnv::cache_size_in(f, ins);
+        let in_entry = call_in_entry_block(f, ins, "sum_states_slice");
+        assert!(
+            csz.is_some_and(|n| n >= 2),
+            "comp_state_slice positive control must remain cached: csz={csz:?}, in_entry={in_entry}"
+        );
+        assert!(
+            !in_entry,
+            "comp_state_slice positive control must sink sum_states_slice into memo miss branch"
+        );
+    }
+
+    // 3. `comp_cell_slice`: `sum_cells_slice(&[Rc<Cell<u32>>])` MUST execute unconditionally in entry block.
+    {
+        let jn = JsName::from("comp_cell_slice");
+        let f = funcs[&jn].as_ref().unwrap();
+        let ins = table[&jn].jir.interns().unwrap();
+        f.verify(&ins.types).expect("comp_cell_slice verifies");
+        assert!(
+            call_in_entry_block(f, ins, "sum_cells_slice"),
+            "comp_cell_slice must NOT cache helper taking &[Rc<Cell<u32>>] inside memo branch"
+        );
+    }
+
+    // 4. `comp_newtype_boxref`: `BoxRef` on single-field transparent `UserId(u32)` MUST sink into
+    //    the memo miss branch keyed on `st` (`c(2)`).
+    {
+        let jn = JsName::from("comp_newtype_boxref");
+        let f = funcs[&jn].as_ref().unwrap();
+        let ins = table[&jn].jir.interns().unwrap();
+        f.verify(&ins.types).expect("comp_newtype_boxref verifies");
+        assert_eq!(
+            HostMutTestEnv::cache_size_in(f, ins),
+            Some(2),
+            "comp_newtype_boxref must memoize BoxRef + JSX on State<UserId> (c(2))"
+        );
+        assert!(
+            !boxref_in_entry_block(f, ins),
+            "comp_newtype_boxref must sink BoxRef on transparent newtype UserId into memo branch"
+        );
+    }
+
+    // 5. `comp_float_state_dep` MUST cache `<div />` with `Object.is` (never `StrictEq`, no sentinel).
+    {
+        let jn = JsName::from("comp_float_state_dep");
+        let f = funcs[&jn].as_ref().unwrap();
+        let ins = table[&jn].jir.interns().unwrap();
+        f.verify(&ins.types).expect("comp_float_state_dep verifies");
+        assert_eq!(
+            HostMutTestEnv::cache_size_in(f, ins),
+            Some(2),
+            "comp_float_state_dep must memoize JSX on State<f64> (c(2))"
+        );
+        assert!(
+            has_extern_name(f, ins, "Object.is"),
+            "State<f64> dep must compare via Object.is to distinguish -0.0 from +0.0"
+        );
+        assert!(
+            !has_strict_eq(f, ins),
+            "State<f64> dep must not compare via ==="
+        );
+        assert!(
+            !has_extern_name(f, ins, "Symbol.for"),
+            "State<f64> Object.is dep must skip Symbol.for sentinel check"
         );
     }
 }

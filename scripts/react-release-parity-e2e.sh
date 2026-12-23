@@ -356,16 +356,18 @@ EOF
 
 cat >"$crate_dir/src/lib.rs" <<'EOF'
 #![forbid(unsafe_code)]
-#![allow(non_snake_case)]
+#![allow(non_snake_case, dead_code)]
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
+    num::NonZeroU32,
     rc::Rc,
     sync::{
         atomic::{AtomicI32, Ordering},
         Arc, Mutex,
     },
+    time::Duration,
 };
 
 use mires::prelude::*;
@@ -1001,6 +1003,149 @@ pub fn KidState(s: State<Cell<i32>>) -> Element {
     rsx! { <p>{s.with(|c| c.get())}</p> }
 }
 parity_case!(KidStCell, |n| { let (s, _) = use_state(|| Cell::new(0)); let _ = n; rsx! { <div><button type="button" class="inner" on_click={move |_| s.with(|c| c.set(c.get() + 1))}>"h"</button><KidState s={s} /></div> } });
+
+// --- `r6` parity suite (22 components): helpers reading &[Ref<T>], &[Rc<Cell<T>>], &[HostBox<T>], tuples/options/structs.
+#[inline(never)] fn r6_sum(rs: &[Ref<i32>]) -> i32 { rs.iter().map(|r| r.with_ref(|x| *x)).sum() }
+#[inline(never)] fn r6_sum_get(rs: &[Ref<i32>]) -> i32 { rs.iter().map(|r| r.get()).sum() }
+#[inline(never)] fn r6_sum_idx(rs: &[Ref<i32>]) -> i32 { let mut t = 0; for i in 0..rs.len() { t += rs[i].with_ref(|x| *x); } t }
+#[inline(never)] fn r6_sum_for(rs: &[Ref<i32>]) -> i32 { let mut t = 0; for r in rs { t += r.with_ref(|x| *x); } t }
+#[inline(never)] fn r6_sum_arr(rs: &[Ref<i32>; 2]) -> i32 { rs[0].with_ref(|x| *x) + rs[1].with_ref(|x| *x) }
+#[inline(never)] fn r6_sum_own(rs: [Ref<i32>; 2]) -> i32 { rs.iter().map(|r| r.with_ref(|x| *x)).sum() }
+#[inline(never)] fn r6_sum_vec(rs: Vec<Ref<i32>>) -> i32 { rs.into_iter().map(|r| r.with_ref(|x| *x)).sum() }
+#[inline(never)] fn r6_sum_it<'a>(rs: impl Iterator<Item = &'a Ref<i32>>) -> i32 { rs.map(|r| r.with_ref(|x| *x)).sum() }
+#[inline(never)] fn r6_first(rs: &[Ref<i32>]) -> i32 { rs.first().map(|r| r.with_ref(|x| *x)).unwrap_or(-1) }
+#[inline(never)] fn r6_any(rs: &[Ref<String>]) -> bool { rs.iter().any(|r| r.with_ref(|x| x.is_empty())) }
+#[inline(never)] fn r6_total(rs: &[(&str, Ref<i32>)]) -> i32 { rs.iter().map(|(k, r)| k.len() as i32 + r.with_ref(|x| *x)).sum() }
+#[inline(never)] fn r6_cells(rs: &[Rc<Cell<i32>>]) -> i32 { rs.iter().map(|r| r.get()).sum() }
+#[inline(never)] fn r6_boxes(rs: &[HostBox<i32>]) -> i32 { rs.iter().map(|r| r.with_ref(|x| *x)).sum() }
+#[inline(never)] fn r6_pair(p: &(Ref<i32>, Ref<i32>)) -> i32 { p.0.with_ref(|x| *x) + p.1.with_ref(|x| *x) }
+#[inline(never)] fn r6_opt(p: Option<&Ref<i32>>) -> i32 { p.map(|r| r.with_ref(|x| *x)).unwrap_or(-1) }
+struct R6S2 { a: Ref<i32>, b: [Ref<i32>; 2] }
+#[inline(never)] fn r6_s2(s: &R6S2) -> i32 { s.a.with_ref(|x| *x) + r6_sum(&s.b) }
+#[inline(never)] fn r6_gen_sum<T: Copy + Into<i64> + 'static>(rs: &[Ref<T>]) -> i32 { rs.iter().map(|r| r.with_ref(|x| (*x).into())).sum::<i64>() as i32 }
+#[derive(Clone, Copy)] struct R6Field { name: &'static str, value: Ref<String> }
+#[inline(never)] fn r6_errors(fs: &[R6Field]) -> Vec<String> { fs.iter().filter(|f| f.value.with_ref(|v| v.is_empty())).map(|f| f.name.to_string()).collect() }
+
+parity_case!(SlIterMap, |n| { let (a, b) = (use_ref(|| 0), use_ref(|| 1)); show_ref_case!(n, move || a.set(n + 1), r6_sum(&[a, b])) });
+parity_case!(SlGet, |n| { let (a, b) = (use_ref(|| 0), use_ref(|| 1)); show_ref_case!(n, move || a.set(n + 1), r6_sum_get(&[a, b])) });
+parity_case!(SlIdx, |n| { let (a, b) = (use_ref(|| 0), use_ref(|| 1)); show_ref_case!(n, move || a.set(n + 1), r6_sum_idx(&[a, b])) });
+parity_case!(SlFor, |n| { let (a, b) = (use_ref(|| 0), use_ref(|| 1)); show_ref_case!(n, move || a.set(n + 1), r6_sum_for(&[a, b])) });
+parity_case!(SlArr, |n| { let (a, b) = (use_ref(|| 0), use_ref(|| 1)); show_ref_case!(n, move || a.set(n + 1), r6_sum_arr(&[a, b])) });
+parity_case!(SlOwn, |n| { let (a, b) = (use_ref(|| 0), use_ref(|| 1)); show_ref_case!(n, move || a.set(n + 1), r6_sum_own([a, b])) });
+parity_case!(SlVecRef, |n| { let (a, b) = (use_ref(|| 0), use_ref(|| 1)); let v = vec![a, b]; show_ref_case!(n, move || a.set(n + 1), r6_sum(&v)) });
+parity_case!(SlVecOwn, |n| { let (a, b) = (use_ref(|| 0), use_ref(|| 1)); show_ref_case!(n, move || a.set(n + 1), r6_sum_vec(vec![a, b])) });
+parity_case!(SlIterArg, |n| { let (a, b) = (use_ref(|| 0), use_ref(|| 1)); show_ref_case!(n, move || a.set(n + 1), r6_sum_it([a, b].iter())) });
+parity_case!(SlFirst, |n| { let (a, b) = (use_ref(|| 0), use_ref(|| 1)); show_ref_case!(n, move || a.set(n + 1), r6_first(&[a, b])) });
+parity_case!(SlOne, |n| { let a = use_ref(|| 0); show_ref_case!(n, move || a.set(n + 1), r6_sum(std::slice::from_ref(&a))) });
+parity_case!(SlAny, |n| { let (a, b) = (use_ref(String::new), use_ref(|| "k".to_string())); show_ref_case!(n, move || a.with_mut(|s| s.push('x')), if r6_any(&[a, b]) { "missing" } else { "ok" }) });
+parity_case!(SlTuple, |n| { let (a, b) = (use_ref(|| 0), use_ref(|| 1)); show_ref_case!(n, move || a.set(n + 1), r6_total(&[("a", a), ("bb", b)])) });
+parity_case!(SlInline, |n| { let (a, b) = (use_ref(|| 0), use_ref(|| 1)); show_ref_case!(n, move || a.set(n + 1), [a, b].iter().map(|r| r.with_ref(|x| *x)).sum::<i32>()) });
+parity_case!(SlCells, |n| { let (s, _) = use_state(|| Rc::new(Cell::new(0))); let (a, b) = (s.get(), s.get()); show_ref_case!(n, move || s.with(|s| s.set(n + 1)), r6_cells(&[a, b])) });
+parity_case!(SlBoxes, |n| { let (s, _) = use_state(|| Rc::new([HostBox::new(0), HostBox::new(1)])); let a = s.get(); show_ref_case!(n, move || s.with(|s| { s[0].set(n + 1); }), r6_boxes(&a[..])) });
+parity_case!(SlWithMut, |n| { let (a, b) = (use_ref(|| 0), use_ref(|| 1)); show_ref_case!(n, move || a.with_mut(|x| *x += 1), r6_sum(&[a, b])) });
+parity_case!(HpPair, |n| { let (a, b) = (use_ref(|| 0), use_ref(|| 1)); show_ref_case!(n, move || a.set(n + 1), r6_pair(&(a, b))) });
+parity_case!(HpOpt, |n| { let a = use_ref(|| 0); show_ref_case!(n, move || a.set(n + 1), r6_opt(Some(&a))) });
+parity_case!(HpStruct, |n| { let (a, b) = (use_ref(|| 0), use_ref(|| 1)); show_ref_case!(n, move || b.set(n + 1), r6_s2(&R6S2 { a, b: [a, b] })) });
+parity_case!(HpGeneric, |n| { let (a, b) = (use_ref(|| 0_i32), use_ref(|| 1_i32)); show_ref_case!(n, move || a.set(n + 1), r6_gen_sum(&[a, b])) });
+parity_case!(RealForm, |n| { let (name, mail) = (use_ref(String::new), use_ref(String::new)); let e = r6_errors(&[R6Field { name: "name", value: name }, R6Field { name: "mail", value: mail }]); show_ref_case!(n, move || if n == 1 { name.set("Al".into()) } else { mail.set("a@b".into()) }, e.join("+")) });
+
+// --- `r7` parity suite (12 components): realistic un-annotated ref/NodeRef helpers + `CtlState` positive control.
+#[derive(Clone, Copy)] pub struct R7Field { name: &'static str, value: Ref<String>, required: bool }
+fn r7_errors(fs: &[R7Field]) -> Vec<String> { let mut out = Vec::new(); for f in fs { let v = f.value.get(); if f.required && v.trim().is_empty() { out.push(format!("{} is required", f.name)); } else if v.len() > 20 { out.push(format!("{} is too long ({})", f.name, v.len())); } } out }
+fn r7_filled(fs: &[R7Field]) -> usize { fs.iter().filter(|f| !f.value.with_ref(|v| v.is_empty())).count() }
+fn r7_use_fields() -> Vec<R7Field> { vec![R7Field { name: "name", value: use_ref(String::new), required: true }, R7Field { name: "mail", value: use_ref(String::new), required: true }] }
+fn r7_fill(fs: &[R7Field], n: i32) { if n == 1 { fs[0].value.set("Al".into()) } else { fs[1].value.set("a@b".into()) } }
+fn r7_total(rs: &[Ref<i32>]) -> i32 { rs.iter().map(|r| r.get()).sum() }
+fn r7_best(rs: &[Ref<i32>]) -> Option<i32> { rs.iter().map(|r| r.get()).max() }
+#[component] pub fn R7Summary(fields: Vec<R7Field>) -> Element { let e = r7_errors(&fields); rsx! { <p>{e.join("+")}</p> } }
+struct R7Model { fields: Vec<R7Field> }
+impl R7Model {
+    fn valid(&self) -> bool { self.fields.iter().all(|f| !f.value.with_ref(|v| v.is_empty())) }
+    fn report(&self) -> String { r7_errors(&self.fields).join("+") }
+}
+fn r7_mounted(rs: &[NodeRef]) -> i32 { rs.iter().filter(|r| r.current().is_some()).count() as i32 }
+fn r7_tot_state(rs: &[State<i32>]) -> i32 { rs.iter().map(|r| r.get()).sum() }
+
+parity_case!(FormErrors, |n| { let fs = r7_use_fields(); let e = r7_errors(&fs).join("+"); show_ref_case!(n, move || r7_fill(&fs, n), e) });
+parity_case!(FormFilled, |n| { let fs = r7_use_fields(); let e = r7_filled(&fs) as i32; show_ref_case!(n, move || r7_fill(&fs, n), e) });
+parity_case!(FormBoth, |n| { let fs = r7_use_fields(); let a = r7_filled(&fs); let e = r7_errors(&fs).len(); let k = fs.len(); show_ref_case!(n, move || r7_fill(&fs, n), format!("{a} of {k} ok, {e} errors")) });
+parity_case!(TotalOnce, |n| { let (a, b) = (use_ref(|| 0), use_ref(|| 1)); show_ref_case!(n, move || a.set(n + 1), r7_total(&[a, b])) });
+parity_case!(TotalTwice, |n| { let (a, b) = (use_ref(|| 0), use_ref(|| 1)); show_ref_case!(n, move || a.set(n + 1), r7_total(&[a, b]) + r7_total(&[b, a, b])) });
+parity_case!(BestOf, |n| { let (a, b) = (use_ref(|| 0), use_ref(|| 1)); show_ref_case!(n, move || a.set(n + 1), r7_best(&[a, b]).unwrap_or(-1)) });
+parity_case!(RsxFor, |n| { let fs = r7_use_fields(); let f2 = fs.clone(); rsx! { <div><button type="button" class="inner" on_click={move |_| r7_fill(&f2, n)}>"h"</button><p>{fs.iter().map(|f| rsx! { <i key={f.name}>{f.value.get()}</i> }).collect::<Vec<_>>()}</p></div> } });
+parity_case!(KidFields, |n| { let fs = r7_use_fields(); let f2 = fs.clone(); rsx! { <div><button type="button" class="inner" on_click={move |_| r7_fill(&f2, n)}>"h"</button><R7Summary fields={fs} /></div> } });
+parity_case!(ModelValid, |n| { let m = Rc::new(R7Model { fields: r7_use_fields() }); let k = m.clone(); show_ref_case!(n, move || r7_fill(&k.fields, n), format!("{} {}", m.valid(), m.report())) });
+parity_case!(NodesMounted, |n| { let (a, b) = (use_dom_ref(), use_dom_ref()); let k = r7_mounted(&[a, b]); rsx! { <div node_ref={a}><p node_ref={b}>{n}"/"{k}</p></div> } });
+parity_case!(CtlState, |n| { let (a, sa) = use_state(|| 0); let (b, _) = use_state(|| 1); show_ref_case!(n, move || sa.set(n + 1), r7_tot_state(&[a, b])) });
+parity_case!(WkCollect, |n| { let (a, b) = (use_ref(|| 0), use_ref(|| 1)); let vals = [a.get(), b.get()]; show_ref_case!(n, move || a.set(n + 1), vals.iter().sum::<i32>()) });
+
+// --- `r8` parity suite (22 components): -0.0 / NaN / State<f64> Object.is + Rc/Arc CoW + Rc<str> Unicode.
+#[inline(never)] fn r8_dbg(x: f64) -> String { format!("{x:?}") }
+#[inline(never)] fn r8_dbgv(x: &[f64]) -> String { format!("{x:?}") }
+#[inline(never)] fn r8_join(v: &Rc<Vec<i32>>) -> String { v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",") }
+#[derive(Clone, PartialEq)] pub struct R8P2 { x: f64, name: Rc<str> }
+#[derive(Clone, PartialEq)] pub enum R8Sh { C(f64), N }
+fn r8_z(n: i32) -> f64 { if n % 2 == 0 { 0.0 } else { -0.0 } }
+#[component] pub fn R8KF(v: f64) -> Element { rsx! { <p>{r8_dbg(v)}</p> } }
+#[component] pub fn R8KV(v: Vec<f64>) -> Element { rsx! { <p>{r8_dbgv(&v)}</p> } }
+#[component] pub fn R8KRc(v: Rc<Vec<i32>>) -> Element { rsx! { <p>{r8_join(&v)}</p> } }
+#[component] pub fn R8KArc(v: Arc<Vec<i32>>) -> Element { rsx! { <p>{v.len() as i32}"/"{v.iter().sum::<i32>()}</p> } }
+#[component] pub fn R8KP2(v: R8P2) -> Element { rsx! { <p>{r8_dbg(v.x)}{&*v.name}</p> } }
+#[component] pub fn R8KStr(v: Rc<str>, s: &'static str) -> Element { rsx! { <p>{&*v}{s}</p> } }
+macro_rules! r8_k { ($h:expr, $kid:expr) => {{ let h = $h; let kid = $kid; rsx! { <div><button type="button" class="inner" on_click={move |_| h()}>"h"</button>{kid}</div> } }} }
+
+parity_case!(NzFmt, |n| { let v = r8_z(n); let s = r8_dbg(v); rsx! { <p>{s}</p> } });
+parity_case!(NzState, |n| { let _ = n; let (v, set) = use_state(|| 0.0_f64); let s = r8_dbg(v.get()); r8_k!(move || set.set(-v.get()), rsx! { <p>{s}</p> }) });
+parity_case!(NzProp, |n| rsx! { <R8KF v={r8_z(n)} /> });
+parity_case!(NzVec, |n| { let v = vec![r8_z(n), 1.0]; let s = r8_dbgv(&v); rsx! { <p>{s}</p> } });
+parity_case!(NzVecProp, |n| rsx! { <R8KV v={vec![r8_z(n), 1.0]} /> });
+parity_case!(NzStruct, |n| rsx! { <R8KP2 v={R8P2 { x: r8_z(n), name: "a".into() }} /> });
+parity_case!(NzEnum, |n| { let v = R8Sh::C(r8_z(n)); let s = match &v { R8Sh::C(x) => r8_dbg(*x), R8Sh::N => String::new() }; rsx! { <p>{s}</p> } });
+parity_case!(NzRecip, |n| { let v = r8_z(n); rsx! { <p>{if 1.0 / v > 0.0 { "+inf" } else { "-inf" }}</p> } });
+parity_case!(NzMemo, |n| { let v = r8_z(n); let m = use_memo(move || r8_dbg(v), (v,)); rsx! { <p>{m.get()}</p> } });
+parity_case!(NanFmt, |n| { let v = if n % 2 == 0 { f64::NAN } else { 1.0 }; rsx! { <p>{r8_dbg(v)}</p> } });
+parity_case!(RcMakeMutRef, |n| { let r = use_ref(|| Rc::new(vec![0])); r8_k!(move || r.with_mut(|v| Rc::make_mut(v).push(n)), rsx! { <R8KRc v={r.get()} /> }) });
+parity_case!(RcMakeMutRead, |n| { let r = use_ref(|| Rc::new(vec![0])); let s = r8_join(&r.get()); r8_k!(move || r.with_mut(|v| Rc::make_mut(v).push(n)), rsx! { <p>{s}</p> }) });
+parity_case!(RcGetMut, |n| { let r = use_ref(|| Rc::new(vec![0])); let s = r.with_ref(|v| v.len() as i32); r8_k!(move || r.with_mut(|v| if let Some(v) = Rc::get_mut(v) { v.push(n) } else { *v = Rc::new(vec![7; 9]) }), rsx! { <p>{s}</p> }) });
+parity_case!(RcStateSet, |n| { let (s, set) = use_state(|| Rc::new(vec![0])); r8_k!(move || { let mut v = s.get(); Rc::make_mut(&mut v).push(n); set.set(v) }, rsx! { <R8KRc v={s.get()} /> }) });
+parity_case!(RcStateUpdate, |n| { let (s, set) = use_state(|| Rc::new(vec![0])); let t = s.with(r8_join); r8_k!(move || set.update(move |v| { let mut v = v.clone(); Rc::make_mut(&mut v).push(n); v }), rsx! { <p>{t}</p> }) });
+parity_case!(RcTryUnwrapState, |n| { let (s, set) = use_state(|| Rc::new(vec![0])); r8_k!(move || { let v = s.get(); let mut o = Rc::try_unwrap(v).unwrap_or_else(|r| (*r).clone()); o.push(n); set.set(Rc::new(o)) }, rsx! { <R8KRc v={s.get()} /> }) });
+parity_case!(ArcMakeMutRef, |n| { let r = use_ref(|| Arc::new(vec![0])); r8_k!(move || r.with_mut(|v| Arc::make_mut(v).push(n)), rsx! { <R8KArc v={r.get()} /> }) });
+parity_case!(RcFresh, |n| { let v = Rc::new(vec![n / 2]); rsx! { <R8KRc v={v} /> } });
+parity_case!(RcLoopMut, |n| { let mut v = Rc::new(vec![]); for i in 0..n { Rc::make_mut(&mut v).push(i); } let s = r8_join(&v); rsx! { <p>{s}</p> } });
+parity_case!(RcPairAlias, |n| { let a = Rc::new(vec![1]); let mut b = a.clone(); if n > 1 { Rc::make_mut(&mut b).push(n); } rsx! { <p>{r8_join(&a)}" "{r8_join(&b)}" "{if Rc::ptr_eq(&a, &b) { "same" } else { "diff" }}</p> } });
+parity_case!(StrSame, |n| { let v: Rc<str> = format!("k{}", n / 2).into(); rsx! { <R8KStr v={v} s={if n % 2 == 0 { "even" } else { "odd" }} /> } });
+parity_case!(StrUnicode, |n| { let v: Rc<str> = ["é", "e\u{301}", "é", "\u{1F600}"][n as usize % 4].into(); rsx! { <p>{v.len() as i32}{&*v}</p> } });
+
+// --- `mret` memo-retention suite (10 components): single-field newtypes, Duration, NonZero, VecDeque, Deep.
+macro_rules! mret_case {
+    ($name:ident, $init:expr, |$s:ident| $read:expr) => {
+        #[component(export)]
+        pub fn $name() -> Element {
+            let (st, _set) = use_state(|| $init);
+            let v = st.with(|$s| $read);
+            rsx! { <p>{v}</p> }
+        }
+    };
+}
+#[derive(Clone, PartialEq)] pub struct MretUserId(u32);
+#[derive(Clone)] pub struct MretEmail(String);
+#[derive(Clone)] pub struct MretUser { id: MretUserId, email: MretEmail, age: u32 }
+#[derive(Clone)] pub struct MretMeters(f64);
+#[derive(Clone)] pub enum MretLoad { Idle, Done(Vec<MretUser>), Err(String) }
+#[derive(Clone)] pub struct MretPt { x: f64, y: f64 }
+#[derive(Clone)] pub struct MretDeep { a: Vec<Vec<Option<Rc<MretPt>>>> }
+fn mret_user() -> MretUser { MretUser { id: MretUserId(1), email: MretEmail("a".into()), age: 3 } }
+mret_case!(MNewtype, MretUserId(4), |s| s.0 * 2);
+mret_case!(MNewtypeStr, MretEmail("x".into()), |s| s.0.to_uppercase());
+mret_case!(MNewtypeF, MretMeters(1.5), |s| s.0 * 2.0);
+mret_case!(MUser, mret_user(), |s| format!("{}{}", s.id.0, s.email.0));
+mret_case!(MUsers, vec![mret_user()], |s| s.iter().map(|x| x.id.0).sum::<u32>());
+mret_case!(MEnum, MretLoad::Done(vec![mret_user()]), |s| match s { MretLoad::Idle => 0, MretLoad::Done(v) => v.len() as i32, MretLoad::Err(_) => -1 });
+mret_case!(MDeep, MretDeep { a: vec![vec![None, Some(Rc::new(MretPt { x: 1.0, y: 2.0 }))]] }, |s| s.a.iter().flatten().filter(|x| x.is_some()).count() as i32);
+mret_case!(MDeque, VecDeque::from([1, 2]), |s| s.iter().sum::<i32>());
+mret_case!(MDuration, Duration::from_millis(1500), |s| s.as_secs_f64());
+mret_case!(MNonZero, NonZeroU32::new(4).unwrap(), |s| s.get() + 1);
 EOF
 
 echo "==> Building react_release_parity across dev, release-fast, release-speed, and release-size"
@@ -1297,13 +1442,17 @@ function createTreeRenderer(rootComp) {
     }
     if (typeof el === "object" && typeof el.type === "string") {
       const children = renderChildren(el.props?.children, `${pathKey}/${el.type}`);
-      return {
+      const node = {
         kind: "element",
         tag: el.type,
         key: el.key ?? null,
         props: el.props ?? {},
         children,
       };
+      if (el.props?.ref && typeof el.props.ref === "object" && "current" in el.props.ref) {
+        el.props.ref.current = { tag: el.type };
+      }
+      return node;
     }
     return null;
   }
@@ -1565,6 +1714,78 @@ const PARITY_MATRIX_COMPONENTS = [
   "KidVec",
   "KidArcMutex",
   "KidStCell",
+  // `r6` ref-slice / container / Cell-slice / HostBox-slice suite (22 components)
+  "SlIterMap",
+  "SlGet",
+  "SlIdx",
+  "SlFor",
+  "SlArr",
+  "SlOwn",
+  "SlVecRef",
+  "SlVecOwn",
+  "SlIterArg",
+  "SlFirst",
+  "SlOne",
+  "SlAny",
+  "SlTuple",
+  "SlInline",
+  "SlCells",
+  "SlBoxes",
+  "SlWithMut",
+  "HpPair",
+  "HpOpt",
+  "HpStruct",
+  "HpGeneric",
+  "RealForm",
+  // `r7` realistic ref/NodeRef helper suite + positive controls (12 components)
+  "FormErrors",
+  "FormFilled",
+  "FormBoth",
+  "TotalOnce",
+  "TotalTwice",
+  "BestOf",
+  "RsxFor",
+  "KidFields",
+  "ModelValid",
+  "NodesMounted",
+  "CtlState",
+  "WkCollect",
+  // `r8` -0.0 / NaN / State<f64> Object.is + Rc/Arc CoW + Rc<str> suite (22 components)
+  "NzFmt",
+  "NzState",
+  "NzProp",
+  "NzVec",
+  "NzVecProp",
+  "NzStruct",
+  "NzEnum",
+  "NzRecip",
+  "NzMemo",
+  "NanFmt",
+  "RcMakeMutRef",
+  "RcMakeMutRead",
+  "RcGetMut",
+  "RcStateSet",
+  "RcStateUpdate",
+  "RcTryUnwrapState",
+  "ArcMakeMutRef",
+  "RcFresh",
+  "RcLoopMut",
+  "RcPairAlias",
+  "StrSame",
+  "StrUnicode",
+];
+
+const MRET_CACHE_COMPONENTS = [
+  "MNewtype",
+  "MNewtypeStr",
+  "MNewtypeF",
+  "MUser",
+  "MUsers",
+  "MEnum",
+  "MDeep",
+  "MDeque",
+  "MDuration",
+  "MNonZero",
 ];
 
 const RCBOX_CASES = [
@@ -1762,6 +1983,20 @@ for (const profile of ["dev", "release-fast", "release-speed", "release-size"]) 
         `${profile} ${name}: use_previous ref value did not track previous render`
       );
     }
+    if (name === "NzState") {
+      assert.deepEqual(
+        contentTexts,
+        ["h0.0", "h-0.0", "h0.0", "h-0.0"],
+        `${profile} NzState: -0.0 -> 0.0 transition froze in optimized build`
+      );
+    }
+    if (name === "NodesMounted") {
+      assert.deepEqual(
+        contentTexts,
+        ["0/0", "1/2", "2/2", "3/2"],
+        `${profile} NodesMounted: mounted NodeRef slice count froze`
+      );
+    }
 
     if (profile === "dev") {
       assert.ok(
@@ -1798,6 +2033,66 @@ for (const profile of ["dev", "release-fast", "release-speed", "release-size"]) 
         actual,
         devRcbox[fnName],
         `${profile} ${fnName}: diverged from dev`
+      );
+    }
+  }
+
+  // 9. `mret` memo-retention parity + emitted cache check (single-field newtypes, Duration, NonZero, VecDeque, Deep)
+  //    and `CtlState` positive control.
+  {
+    const emittedSrc = fs.readFileSync(report.program, "utf8");
+    const cAliasMatch = emittedSrc.match(/\bc as ([\w$]+)/);
+    const cAlias = cAliasMatch ? cAliasMatch[1] : null;
+    const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const slotRe = cAlias ? new RegExp(`${escapeRe(cAlias)}\\((\\d+)\\)`) : null;
+    const findBody = (fnName, seen = new Set()) => {
+      if (seen.has(fnName)) return "";
+      seen.add(fnName);
+      const re = new RegExp(
+        `(?:^|\\n)(?:export )?(?:const|function|var|let)\\s+${escapeRe(fnName)}(?![\\w$])[\\s\\S]*?(?=\\n(?:export )?(?:const|function|var|let)\\s+|$)`
+      );
+      const m = emittedSrc.match(re);
+      if (!m) {
+        const aliasRe = new RegExp(`(?<![\\w$])([\\w$]+)\\s+as\\s+${escapeRe(fnName)}(?![\\w$])`);
+        const am = emittedSrc.match(aliasRe);
+        return am ? findBody(am[1], seen) : "";
+      }
+      const body = m[0];
+      if (slotRe && slotRe.test(body)) return body;
+      const deleg = body.match(/return\s+(?:\/\*#__NOINLINE__\*\/)?([\w$]+)\(/);
+      if (deleg && deleg[1] !== cAlias) {
+        const inner = findBody(deleg[1], seen);
+        if (inner) return inner;
+      }
+      return body;
+    };
+    for (const name of MRET_CACHE_COMPONENTS) {
+      const Comp = mod[name];
+      assert.equal(typeof Comp, "function", `${profile}: missing mret component ${name}`);
+      const r = createTreeRenderer(Comp);
+      r.render({});
+      const snap = serializeNode(r.tree);
+      r.unmount();
+      if (profile === "dev") {
+        devSnapshots[name] = [snap];
+      } else {
+        assert.equal(snap, devSnapshots[name][0], `${profile} ${name} diverged from dev`);
+        assert.ok(slotRe, `${profile}: missing react/compiler-runtime c() import`);
+        const body = findBody(name);
+        const slotMatch = body.match(slotRe);
+        assert.ok(
+          slotMatch && Number(slotMatch[1]) >= 2,
+          `${profile} ${name}: lost React memo caching (expected c(>=2), got ${slotMatch ? slotMatch[0] : "none"})`
+        );
+      }
+    }
+    if (profile === "release-speed") {
+      assert.ok(slotRe, "release-speed: missing c() import");
+      const ctlBody = findBody("CtlState");
+      const slotMatch = ctlBody.match(slotRe);
+      assert.ok(
+        slotMatch && Number(slotMatch[1]) >= 10,
+        `release-speed CtlState: positive control lost slice-helper memoization (got ${slotMatch ? slotMatch[0] : "none"}, body=${ctlBody.slice(0, 200)})`
       );
     }
   }

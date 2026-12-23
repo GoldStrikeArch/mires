@@ -3056,10 +3056,10 @@ fn upgrade_c0_anchor_and_sentinel(
                 ScopeDep::BoxRefFields { .. } => true,
                 ScopeDep::RetainedValue(_) => false,
                 ScopeDep::Value(v) => {
-                    !super::eq_synth::is_direct_strict_eq_slot_ty(types, candidate.values[*v].ty)
+                    !super::eq_synth::is_sentinel_free_slot_dep_ty(types, candidate.values[*v].ty)
                 }
                 ScopeDep::CellLoad(c) => {
-                    !super::eq_synth::is_direct_strict_eq_slot_ty(types, candidate.cells[*c].ty)
+                    !super::eq_synth::is_sentinel_free_slot_dep_ty(types, candidate.cells[*c].ty)
                 }
             })
     });

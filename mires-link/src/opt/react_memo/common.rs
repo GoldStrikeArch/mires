@@ -22,9 +22,10 @@ use crate::jir::semantic::{
     CallSemantic, ConstTree, DefinitionId, DropGlue, HostPayload, ItemId, TypeId,
 };
 use crate::jir::types::{
-    AdtKind, EnumRepr, FieldDescriptor, FieldIdx, FieldKey, IntFacts, IntWidth, JsFacts, JsShape,
-    LayoutFacts, NominalAbi, PinnedBoundary, RepresentationCandidate, SpecializedEnumRepr,
-    StructMeta, TransparentField, TypeDescriptor, TypeKind, TypeTable, WireEnumRepr,
+    AdtKind, BoundaryKind, EnumRepr, FieldDescriptor, FieldIdx, FieldKey, IntFacts, IntWidth,
+    JsFacts, JsShape, LayoutFacts, NominalAbi, PinnedBoundary, RepresentationCandidate,
+    SpecializedEnumRepr, StructMeta, TransparentField, TypeDescriptor, TypeKind, TypeTable,
+    WireEnumRepr,
 };
 use crate::lower::js::host::ItemIndex;
 use crate::opt::memo_slots::{call_host_intrinsic, is_memo_cache_alloc};
@@ -412,6 +413,149 @@ pub(super) fn is_host_handle_like(table: &TypeTable, ty: TypeId) -> bool {
                 width: IntWidth::W32,
             })
         )
+}
+
+/// Returns `true` iff `ty` is a JS host handle carrying an explicit host [`BoundaryKind`]
+/// (`HostAny`, `HostBox`, `JsObject`, `JsArray`, `JsFn`, `JsString`, `JsUint8Array`, `Promise`,
+/// `TypedPromise`, `Opaque`, `DisposableCallback`, `JsCallback`), directly or through transparent
+/// single-field wrappers (e.g. `State<T>`, `Ref<T>`, `Memo<T>`, `ReactNode`, `NodeRef`).
+///
+/// Unlike [`is_host_handle_like`], this never matches plain Rust `u32`-peeling newtypes such as
+/// `struct UserId(u32)`, `NonZeroU32`, `Duration`'s `Nanoseconds`, or `Cell<u32>`.
+pub(super) fn is_js_host_boundary_handle(table: &TypeTable, ty: TypeId) -> bool {
+    let mut cur = ty;
+    for _ in 0..8 {
+        let Some(desc) = table.get(cur) else {
+            return false;
+        };
+        if matches!(
+            desc.boundary_kind(),
+            BoundaryKind::HostAny
+                | BoundaryKind::JsString
+                | BoundaryKind::JsArray
+                | BoundaryKind::JsUint8Array
+                | BoundaryKind::JsFn
+                | BoundaryKind::Promise
+                | BoundaryKind::TypedPromise
+                | BoundaryKind::Opaque
+                | BoundaryKind::JsObject
+                | BoundaryKind::HostBox
+                | BoundaryKind::DisposableCallback
+                | BoundaryKind::JsCallback
+        ) {
+            return true;
+        }
+        let next = desc
+            .js
+            .transparent
+            .map(|tf| tf.ty)
+            .or_else(|| single_non_zst_field(table, cur).map(|(_, fty)| fty));
+        let Some(next) = next else {
+            return false;
+        };
+        if next == cur {
+            return false;
+        }
+        cur = next;
+    }
+    false
+}
+
+/// Returns `true` iff a JS host-handle type `ty` may hold a JS floating-point `number` at runtime
+/// (where `===` unsoundly equates `-0.0` with `+0.0` and fails `NaN === NaN`):
+/// - Untyped `JsValue` / `HostHandle` (`BoundaryKind::HostAny`, e.g. raw `react::useState` slot
+///   reads after `unbox_scalar` unboxes `HostBox<f64>` to a bare JS `number`), and unparameterized
+///   wrappers around them (`ReactNode`).
+/// - Parameterized `HostBox<T>` / `State<T>` / `Memo<T>` / etc. whose type argument peels to
+///   `f32`/`f64` or a float-capable host handle.
+///
+/// Typed non-float host handles (`JsObject`, `JsArray`, `JsUint8Array`, `JsFn`, `Promise`,
+/// `TypedPromise`, `Opaque` such as `Element`, `DisposableCallback`, `JsCallback`, `JsString`,
+/// `StateSetter<T>`, `Callback<T>`, and `HostBox<NonFloat>` / `State<NonFloat>`) are never JS
+/// floats and keep fast `===`.
+pub(super) fn host_handle_may_be_js_float(table: &TypeTable, ty: TypeId) -> bool {
+    host_handle_may_be_js_float_rec(table, ty, 8)
+}
+
+fn is_non_float_typed_host_boundary(kind: BoundaryKind) -> bool {
+    matches!(
+        kind,
+        BoundaryKind::JsObject
+            | BoundaryKind::JsArray
+            | BoundaryKind::JsUint8Array
+            | BoundaryKind::JsFn
+            | BoundaryKind::Promise
+            | BoundaryKind::TypedPromise
+            | BoundaryKind::Opaque
+            | BoundaryKind::DisposableCallback
+            | BoundaryKind::JsCallback
+            | BoundaryKind::JsString
+    )
+}
+
+fn type_peels_to_float_or_float_handle(table: &TypeTable, ty: TypeId, depth: u8) -> bool {
+    if depth == 0 {
+        return true;
+    }
+    let peeled = table.peeled(ty);
+    if matches!(table.get(peeled).map(|d| &d.kind), Some(TypeKind::Float(_))) {
+        return true;
+    }
+    is_host_handle_like(table, ty) && host_handle_may_be_js_float_rec(table, ty, depth - 1)
+}
+
+fn host_handle_may_be_js_float_rec(table: &TypeTable, ty: TypeId, depth: u8) -> bool {
+    if !is_host_handle_like(table, ty) {
+        return false;
+    }
+    if depth == 0 {
+        return true;
+    }
+    let Some(desc) = table.get(ty) else {
+        return true;
+    };
+    let bk = desc.boundary_kind();
+    if is_non_float_typed_host_boundary(bk) {
+        return false;
+    }
+    if bk == BoundaryKind::HostAny {
+        return true;
+    }
+    if bk == BoundaryKind::HostBox {
+        let TypeKind::Adt { args, .. } = &desc.kind else {
+            return true;
+        };
+        if args.is_empty() {
+            return true;
+        }
+        return args
+            .iter()
+            .any(|&a| type_peels_to_float_or_float_handle(table, a, depth - 1));
+    }
+    let inner_ty = desc
+        .js
+        .transparent
+        .map(|tf| tf.ty)
+        .or_else(|| single_non_zst_field(table, ty).map(|(_, fty)| fty));
+    if let Some(inner) = inner_ty {
+        if inner != ty
+            && table
+                .get(inner)
+                .is_some_and(|d| is_non_float_typed_host_boundary(d.boundary_kind()))
+        {
+            return false;
+        }
+    }
+    if let TypeKind::Adt { args, .. } = &desc.kind {
+        if !args.is_empty() {
+            return args
+                .iter()
+                .any(|&a| type_peels_to_float_or_float_handle(table, a, depth - 1));
+        }
+    }
+    inner_ty.is_some_and(|inner| {
+        inner != ty && host_handle_may_be_js_float_rec(table, inner, depth - 1)
+    })
 }
 
 /// Whether values of `ty` can be compared directly by JS `===` (`StrictEq`).
@@ -825,15 +969,62 @@ pub(super) fn is_enum_adt(table: &TypeTable, ty: TypeId) -> bool {
     )
 }
 
+/// Whether `desc` is standard-library `alloc::raw_vec::RawVec<T, A>` (an owned contiguous buffer
+/// backing `Vec<T>`, `VecDeque<T>`, etc. whose interior mutability depends solely on its `T` and
+/// allocator `A` type arguments, not on its internal `NonNull<u8>` raw pointer).
+fn is_alloc_raw_vec_descriptor(desc: &TypeDescriptor, interns: &Interns) -> bool {
+    let TypeKind::Adt { args, kind, .. } = &desc.kind else {
+        return false;
+    };
+    if args.is_empty() {
+        return false;
+    }
+    if desc
+        .name
+        .and_then(|s| interns.str(s))
+        .is_some_and(|n| n == "alloc::raw_vec::RawVec" || n.ends_with("::raw_vec::RawVec"))
+    {
+        return true;
+    }
+    let AdtKind::Struct { name, fields, .. } = kind else {
+        return false;
+    };
+    interns.str(*name) == Some("RawVec")
+        && fields.iter().any(|f| match f.key {
+            FieldKey::Name(s) => matches!(interns.str(s), Some("inner" | "ptr")),
+            FieldKey::Index(_) | FieldKey::Transparent => false,
+        })
+}
+
+fn is_arg_checked_container(desc: &TypeDescriptor, interns: &Interns) -> bool {
+    matches!(
+        desc.candidate(),
+        RepresentationCandidate::Vec
+            | RepresentationCandidate::Box
+            | RepresentationCandidate::Rc
+            | RepresentationCandidate::Arc
+            | RepresentationCandidate::BTreeMap
+    ) || matches!(
+        desc.boundary_kind(),
+        BoundaryKind::Vec
+            | BoundaryKind::Box
+            | BoundaryKind::BTreeMap
+            | BoundaryKind::BTreeSet
+            | BoundaryKind::StdHashMap
+            | BoundaryKind::StdHashSet
+    ) || is_alloc_raw_vec_descriptor(desc, interns)
+}
+
 /// Whether `ty` is deeply immutable (`Freeze`) when stored inside a `HostBox<T>` (`State<T>` /
 /// `Memo<T>` / `Context<T>`), so caching a `BoxRef` / `BoxVal` read keyed on handle identity is
 /// sound.
 ///
 /// Rejects Rust interior mutability (`UnsafeCell`/`SyncUnsafeCell`/`Cell`/`RefCell`/`Mutex`/
-/// `RwLock`/atomics/other non-allowlisted transparent wrappers) and all JS host handles
-/// (`HostBox`, `Ref`, `JsValue`, `JsObject`, `JsArray`, etc.), while recursing through `Rc<U>`,
-/// `Arc<U>`, `Box<U>`, `Vec<U>`, `BTreeMap<K, V>`, shared immutable `&U`, structs, enums, tuples,
-/// arrays, and slices.
+/// `RwLock`/atomics/opaque transparent wrappers) and all JS host handles (`HostBox`, `Ref`,
+/// `JsValue`, `JsObject`, `JsArray`, etc.), while recursing through single-field transparent
+/// newtypes (`struct UserId(u32)`, `NonZero<u32>`, `Duration`), `Rc<U>`, `Arc<U>`, `Box<U>`,
+/// `Vec<U>`, `VecDeque<U>` (`RawVec<U>`), `BTreeMap`/`BTreeSet`/`HashMap`/`HashSet`, shared
+/// immutable `&U`, structs, enums, tuples, arrays, and slices.
 pub(super) fn is_freeze_box_payload(interns: &Interns, ty: TypeId, depth: u8) -> bool {
     let table = &interns.types;
     let Some(desc) = table.get(ty) else {
@@ -858,7 +1049,7 @@ pub(super) fn is_freeze_box_payload(interns: &Interns, ty: TypeId, depth: u8) ->
     if desc.layout.is_zst() {
         return true;
     }
-    if is_host_handle_like(table, ty) {
+    if is_js_host_boundary_handle(table, ty) {
         return false;
     }
     if depth == 0 {
@@ -886,14 +1077,7 @@ pub(super) fn is_freeze_box_payload(interns: &Interns, ty: TypeId, depth: u8) ->
             if desc.candidate() == RepresentationCandidate::String {
                 return true;
             }
-            if matches!(
-                desc.candidate(),
-                RepresentationCandidate::Vec
-                    | RepresentationCandidate::Box
-                    | RepresentationCandidate::Rc
-                    | RepresentationCandidate::Arc
-                    | RepresentationCandidate::BTreeMap
-            ) {
+            if is_arg_checked_container(desc, interns) {
                 if !args.is_empty() {
                     return args
                         .iter()
@@ -904,9 +1088,6 @@ pub(super) fn is_freeze_box_payload(interns: &Interns, ty: TypeId, depth: u8) ->
                         .iter()
                         .all(|f| is_freeze_box_payload(interns, f.ty, depth - 1));
                 }
-                return false;
-            }
-            if desc.js.transparent.is_some() {
                 return false;
             }
             match kind {
@@ -926,6 +1107,91 @@ pub(super) fn is_freeze_box_payload(interns: &Interns, ty: TypeId, depth: u8) ->
         | TypeKind::FnDef { .. }
         | TypeKind::FnPtr { .. }
         | TypeKind::Closure { .. }
+        | TypeKind::Dynamic { .. }
+        | TypeKind::Opaque
+        | TypeKind::Coroutine(_)
+        | TypeKind::CoroutineClosure { .. }
+        | TypeKind::Foreign(_) => false,
+    }
+}
+
+/// Returns `true` iff a value of `ty` transitively contains Rust interior mutability
+/// (`UnsafeCell`, `SyncUnsafeCell`, `Cell`, `RefCell`, `Mutex`, `RwLock`, or atomics), reachable
+/// through references, raw pointers, arrays, slices, tuples, closures, structs, enums, unions, or
+/// standard containers (`Rc<T>` / `Arc<T>` / `Box<T>` / `Vec<T>` / `RawVec<T>` / maps / sets).
+///
+/// `Rc<Freeze>` / `Arc<Freeze>` return `false` because refcount cells are internal bookkeeping and
+/// not observable payload interior mutability; JS host handles return `false` because they are
+/// tracked separately by [`super::mutable_box::MutableBoxAnalysis`] and [`is_freeze_box_payload`].
+pub(super) fn type_contains_interior_mutability(interns: &Interns, ty: TypeId, depth: u8) -> bool {
+    let table = &interns.types;
+    let Some(desc) = table.get(ty) else {
+        return false;
+    };
+    if is_unsafe_cell_descriptor(desc, interns) {
+        return true;
+    }
+    if matches!(
+        desc.candidate(),
+        RepresentationCandidate::RefCell
+            | RepresentationCandidate::RefCellRef
+            | RepresentationCandidate::RefCellRefMut
+            | RepresentationCandidate::Mutex
+            | RepresentationCandidate::MutexGuard
+            | RepresentationCandidate::RwLock
+            | RepresentationCandidate::RwLockReadGuard
+            | RepresentationCandidate::RwLockWriteGuard
+    ) {
+        return true;
+    }
+    if desc.layout.is_zst() || is_js_host_boundary_handle(table, ty) || depth == 0 {
+        return false;
+    }
+    match &desc.kind {
+        TypeKind::Reference { pointee, .. }
+        | TypeKind::RawPointer { pointee, .. }
+        | TypeKind::Array {
+            element: pointee, ..
+        }
+        | TypeKind::Slice(pointee)
+        | TypeKind::Pattern(pointee) => {
+            type_contains_interior_mutability(interns, *pointee, depth - 1)
+        }
+        TypeKind::Tuple(elems) => elems
+            .iter()
+            .any(|&e| type_contains_interior_mutability(interns, e, depth - 1)),
+        TypeKind::Closure { upvars, .. } => upvars
+            .iter()
+            .any(|&u| type_contains_interior_mutability(interns, u, depth - 1)),
+        TypeKind::Adt { args, kind, .. } => {
+            if desc.candidate() == RepresentationCandidate::String {
+                return false;
+            }
+            if is_arg_checked_container(desc, interns) && !args.is_empty() {
+                return args
+                    .iter()
+                    .any(|&a| type_contains_interior_mutability(interns, a, depth - 1));
+            }
+            match kind {
+                AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => fields
+                    .iter()
+                    .any(|f| type_contains_interior_mutability(interns, f.ty, depth - 1)),
+                AdtKind::Enum { variants, .. } => variants.iter().any(|v| {
+                    v.fields
+                        .iter()
+                        .any(|f| type_contains_interior_mutability(interns, f.ty, depth - 1))
+                }),
+                AdtKind::Opaque => false,
+            }
+        }
+        TypeKind::Bool
+        | TypeKind::Char
+        | TypeKind::Integer { .. }
+        | TypeKind::Float(_)
+        | TypeKind::Never
+        | TypeKind::Str
+        | TypeKind::FnDef { .. }
+        | TypeKind::FnPtr { .. }
         | TypeKind::Dynamic { .. }
         | TypeKind::Opaque
         | TypeKind::Coroutine(_)
