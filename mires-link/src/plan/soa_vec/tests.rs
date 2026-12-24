@@ -749,7 +749,7 @@ fn rejects_needs_drop_and_interior_mutability_and_pinned_boundary() {
         let mut f = build_node_fixture();
         let func = build_clean_func(&mut f);
         let mut d = f.interns.types.get(f.t_node).unwrap().clone();
-        d.layout.drop = mires_object::jir::types::DropKind::Structural;
+        d.layout.drop = mires_object::jir::types::DropKind::Own;
         replace_type(&mut f.interns.types, d);
         let heap = enabled_heap(None);
         assert!(run_plan(func, f.interns, &speed_opts(), &heap, true).is_empty());
@@ -3441,9 +3441,9 @@ fn nested_flat_struct_fails_closed_on_escaping_sub_borrow_depth_and_column_limit
         "nesting depth exceeding MAX_SOA_DEPTH must be rejected"
     );
 
-    // 3. Total flattened columns > MAX_SOA_FIELDS (7 * Span = 14 cols > 12) must be rejected.
+    // 3. Total flattened columns > MAX_SOA_FIELDS (13 * Span = 26 cols > 24) must be rejected.
     let t_wide = TypeId(74);
-    let wide_fields: Vec<FieldDescriptor> = (0..7)
+    let wide_fields: Vec<FieldDescriptor> = (0..13)
         .map(|i| {
             let nm = interns.intern_str(&format!("s{i}"));
             FieldDescriptor {
@@ -3455,7 +3455,7 @@ fn nested_flat_struct_fails_closed_on_escaping_sub_borrow_depth_and_column_limit
         .collect();
     interns
         .types
-        .insert(mk_struct(t_wide, 704, s_l, wide_fields, 56));
+        .insert(mk_struct(t_wide, 704, s_l, wide_fields, 104));
     assert!(
         extract_candidate_shape(&interns.types, &interns, t_wide, &heap).is_none(),
         "flattened column count > MAX_SOA_FIELDS must be rejected"
@@ -5382,5 +5382,8964 @@ fn stale_item_refs_dealloc_does_not_disqualify_soa_while_live_dealloc_call_does(
     assert!(
         !run_case(true).layouts.contains_key(&TypeId(6)),
         "live post-SSA call to RawVec::deallocate MUST disqualify Node from SoA"
+    );
+}
+
+fn lower_soa_test_fn(
+    name: &str,
+    func: &Func,
+    interns: &Interns,
+    opts: &Opts,
+    heap: &HeapPlan,
+    soa: &SoaPlan,
+) -> String {
+    let plan_fn = crate::lower::fuse::plan_raw(func, None, &interns.types, interns, opts);
+    let structured =
+        crate::lower::structure::structure_raw(func, &plan_fn, &interns.types).expect("structure");
+    let summary = ItemSummary::synthetic_available(JsName::from(name), None);
+    let plans = crate::lower::WholeProgramPlans {
+        heap,
+        soa: Some(soa),
+        track_panic_unwind: true,
+        ..crate::lower::WholeProgramPlans::default()
+    };
+    let mut cx = crate::lower::js::JsCx::for_test(
+        func,
+        &plan_fn,
+        &interns.types,
+        interns,
+        opts,
+        &summary,
+        crate::lower::js::TestLowerConfig {
+            plans: &plans,
+            ..crate::lower::js::TestLowerConfig::default()
+        },
+    );
+    let (body, _tmps) = crate::lower::js::emit::emit(&mut cx, structured.region).expect("emit");
+    let params: Vec<String> = func
+        .params()
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            plan_fn
+                .names
+                .get(v)
+                .cloned()
+                .unwrap_or_else(|| format!("_unused{i}"))
+        })
+        .collect();
+    let param_set: BTreeSet<&str> = params.iter().map(String::as_str).collect();
+    let mut prelude = Vec::new();
+    for v in &plan_fn.declared_order {
+        if let Some(n) = plan_fn.names.get(v) {
+            if !param_set.contains(n.as_str()) {
+                prelude.push(mires_jsast::jsast::Stmt::Let(n.clone(), None));
+            }
+        }
+    }
+    for n in plan_fn.cell_names.values() {
+        prelude.push(mires_jsast::jsast::Stmt::Let(n.clone(), None));
+    }
+    for n in cx.temps() {
+        prelude.push(mires_jsast::jsast::Stmt::Let(n, None));
+    }
+    prelude.extend(body);
+    let decl = mires_jsast::jsast::function(name.to_owned(), params, prelude);
+    mires_jsast::jsast::stmt_to_string(&decl)
+}
+
+#[test]
+fn mixed_column_soa_jsref_and_promoted_smi_u32_packed_elements_in_node() {
+    use mires_object::jir::types::SpecializedEnumRepr;
+
+    let mut interns = Interns::new();
+    let s_quad = interns.intern_str("Quad");
+    let s_qv = interns.intern_str("qv");
+    let s_entry = interns.intern_str("StackEntry");
+    let s_f_quad = interns.intern_str("quad");
+    let s_f_id = interns.intern_str("id");
+    let s_f_x0 = interns.intern_str("x0");
+    let s_f_y0 = interns.intern_str("y0");
+    let s_f_next = interns.intern_str("next");
+    let s_opt_quad = interns.intern_str("OptionQuad");
+    let s_opt_nz = interns.intern_str("OptionNonZeroU32");
+    let s_opt_entry = interns.intern_str("OptionStackEntry");
+    let s_none = interns.intern_str("None");
+    let s_some = interns.intern_str("Some");
+    let s_f0 = interns.intern_str("_0");
+    let s_vec = interns.intern_str("Vec");
+    let s_buf = interns.intern_str("buf");
+    let s_len = interns.intern_str("len");
+    let s_new = interns.intern_str("vec_new");
+    let s_push = interns.intern_str("vec_push");
+    let s_pop = interns.intern_str("vec_pop");
+    let s_zeroed = interns.intern_str("vec_zeroed");
+    let s_as_slice = interns.intern_str("vec_as_slice");
+
+    let t_unit = TypeId(1);
+    let t_u32 = TypeId(2);
+    let t_f64 = TypeId(3);
+    let t_quad = TypeId(4);
+    let t_ref_quad = TypeId(5);
+    let t_opt_quad = TypeId(6);
+    let t_opt_nz = TypeId(7);
+    let t_entry = TypeId(8);
+    let t_vec = TypeId(9);
+    let t_mut_vec = TypeId(10);
+    let t_ref_vec = TypeId(11);
+    let t_opt_entry = TypeId(12);
+    let t_slice = TypeId(13);
+    let t_ref_slice = TypeId(14);
+    let t_ref_u32 = TypeId(15);
+    let t_raw_opt_quad = TypeId(16);
+
+    interns.types.insert(TypeDescriptor {
+        id: t_unit,
+        name: None,
+        kind: TypeKind::Tuple(Vec::new()),
+        layout: LayoutFacts::zst(),
+        js: base_facts(t_unit),
+    });
+    let mut u32_d = TypeDescriptor {
+        id: t_u32,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: base_facts(t_u32),
+    };
+    u32_d.js.shape = JsShape::Int(IntFacts {
+        signed: false,
+        width: IntWidth::W32,
+    });
+    interns.types.insert(u32_d);
+    interns.types.insert(TypeDescriptor {
+        id: t_f64,
+        name: None,
+        kind: TypeKind::Float(mires_object::jir::types::FloatWidth::F64),
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(8).unwrap()),
+        js: base_facts(t_f64),
+    });
+    let mut quad_d = TypeDescriptor {
+        id: t_quad,
+        name: Some(s_quad),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 9,
+                local_hash: 1,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_quad,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(s_qv),
+                    ty: t_u32,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: base_facts(t_quad),
+    };
+    quad_d.js.is_indirect = true;
+    quad_d.js.needs_clone = true;
+    interns.types.insert(quad_d);
+
+    let mk_ref = |id: TypeId, pointee: TypeId, mutable: bool, form: PointerForm, size: u64| {
+        let mut d = TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Reference { pointee, mutable },
+            layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(4).unwrap()),
+            js: base_facts(id),
+        };
+        d.js.shape = JsShape::Pointer(form);
+        d
+    };
+    interns
+        .types
+        .insert(mk_ref(t_ref_quad, t_quad, false, PointerForm::Thin, 4));
+    let mut raw_opt_q = TypeDescriptor {
+        id: t_raw_opt_quad,
+        name: None,
+        kind: TypeKind::RawPointer {
+            pointee: t_opt_quad,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: base_facts(t_raw_opt_quad),
+    };
+    raw_opt_q.js.shape = JsShape::Pointer(PointerForm::Slot);
+    interns.types.insert(raw_opt_q);
+
+    let add_null_niche_opt =
+        |interns: &mut Interns, id: TypeId, name: StrId, hash: u64, payload: TypeId| {
+            let mut d = TypeDescriptor {
+                id,
+                name: Some(name),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 9,
+                        local_hash: hash,
+                    },
+                    args: vec![payload],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Enum {
+                        variants: IndexVec::from(vec![
+                            VariantDescriptor {
+                                name: s_none,
+                                logical_discr: 0,
+                                fields: IndexVec::new(),
+                            },
+                            VariantDescriptor {
+                                name: s_some,
+                                logical_discr: 1,
+                                fields: IndexVec::from(vec![FieldDescriptor {
+                                    key: FieldKey::Name(s_f0),
+                                    ty: payload,
+                                    offset: 0,
+                                }]),
+                            },
+                        ]),
+                        tag_layout: mires_object::jir::types::EnumTagLayout::Direct(IntWidth::W8),
+                        result_ok_variant: None,
+                        tag_key: None,
+                        meta: EnumMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+                js: base_facts(id),
+            };
+            d.js.is_indirect = false;
+            d.js.needs_clone = false;
+            d.js.shape =
+                JsShape::Enum(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+            interns.types.insert(d);
+            interns.types.set_specialized_enum_repr(
+                id,
+                SpecializedEnumRepr::NullNiche {
+                    none_variant: VariantIdx(0),
+                    some_variant: VariantIdx(1),
+                },
+            );
+        };
+    add_null_niche_opt(&mut interns, t_opt_quad, s_opt_quad, 2, t_ref_quad);
+    add_null_niche_opt(&mut interns, t_opt_nz, s_opt_nz, 3, t_u32);
+
+    // `StackEntry { quad: Option<&Quad>, id: u32, x0: f64, y0: f64, next: Option<NonZeroU32> }`:
+    // Deliberately puts `JsRef` at field 0 (`f0`) so `cap_col_name()` MUST pick `f1`!
+    let mut entry_d = TypeDescriptor {
+        id: t_entry,
+        name: Some(s_entry),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 9,
+                local_hash: 4,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_entry,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_f_quad),
+                        ty: t_opt_quad,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_f_id),
+                        ty: t_u32,
+                        offset: 4,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_f_x0),
+                        ty: t_f64,
+                        offset: 8,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_f_y0),
+                        ty: t_f64,
+                        offset: 16,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_f_next),
+                        ty: t_opt_nz,
+                        offset: 24,
+                    },
+                ]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(32, std::num::NonZeroU64::new(8).unwrap()),
+        js: base_facts(t_entry),
+    };
+    entry_d.js.is_indirect = true;
+    entry_d.js.needs_clone = true;
+    interns.types.insert(entry_d);
+
+    let mut vec_d = TypeDescriptor {
+        id: t_vec,
+        name: Some(s_vec),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 9,
+                local_hash: 5,
+            },
+            args: vec![t_entry],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_vec,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_buf),
+                        ty: t_u32,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_len),
+                        ty: t_u32,
+                        offset: 4,
+                    },
+                ]),
+                meta: StructMeta {
+                    candidate: StructCandidate::Vec(HeapAllocator::Global),
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
+        js: base_facts(t_vec),
+    };
+    vec_d.js.is_indirect = true;
+    vec_d.js.needs_clone = true;
+    interns.types.insert(vec_d);
+    interns
+        .types
+        .insert(mk_ref(t_mut_vec, t_vec, true, PointerForm::Thin, 4));
+    interns
+        .types
+        .insert(mk_ref(t_ref_vec, t_vec, false, PointerForm::Thin, 4));
+    interns.types.insert(TypeDescriptor {
+        id: t_slice,
+        name: None,
+        kind: TypeKind::Slice(t_entry),
+        layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(8).unwrap()),
+        js: base_facts(t_slice),
+    });
+    interns.types.insert(mk_ref(
+        t_ref_slice,
+        t_slice,
+        false,
+        PointerForm::FatSlice,
+        8,
+    ));
+    interns
+        .types
+        .insert(mk_ref(t_ref_u32, t_u32, false, PointerForm::Slot, 4));
+
+    let mut opt_entry_d = TypeDescriptor {
+        id: t_opt_entry,
+        name: Some(s_opt_entry),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 9,
+                local_hash: 6,
+            },
+            args: vec![t_entry],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Enum {
+                variants: IndexVec::from(vec![
+                    VariantDescriptor {
+                        name: s_none,
+                        logical_discr: 0,
+                        fields: IndexVec::new(),
+                    },
+                    VariantDescriptor {
+                        name: s_some,
+                        logical_discr: 1,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: t_entry,
+                            offset: 0,
+                        }]),
+                    },
+                ]),
+                tag_layout: mires_object::jir::types::EnumTagLayout::Direct(IntWidth::W8),
+                result_ok_variant: None,
+                tag_key: None,
+                meta: EnumMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(32, std::num::NonZeroU64::new(8).unwrap()),
+        js: base_facts(t_opt_entry),
+    };
+    opt_entry_d.js.is_indirect = false;
+    opt_entry_d.js.needs_clone = true;
+    opt_entry_d.js.shape =
+        JsShape::Enum(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+    interns.types.insert(opt_entry_d);
+    interns.types.set_specialized_enum_repr(
+        t_opt_entry,
+        SpecializedEnumRepr::NullNiche {
+            none_variant: VariantIdx(0),
+            some_variant: VariantIdx(1),
+        },
+    );
+
+    let build_fn = |add_raw_jsref_view: bool| -> Func {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 100,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_opt_quad, t_opt_quad],
+                result: t_vec,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let q0 = b.param(t_opt_quad, OriginId(0));
+        let q1 = b.param(t_opt_quad, OriginId(0));
+        let v_init = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 9,
+                            local_hash: 10,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_new,
+                },
+                args: Vec::new(),
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecNew),
+            },
+            t_vec,
+            OriginId(0),
+        );
+        let cell = b.cell(t_vec, false, OriginId(0));
+        b.effect(e, OpKind::CellAlloc(cell), OriginId(0));
+        b.effect(e, OpKind::CellStore { cell, v: v_init }, OriginId(0));
+
+        // Push 5 elements (forcing grow 0 -> 4 -> 8), including high-bit u32 `0xFFFF_FFFF`!
+        type MixedElemSpec = (Option<ValueId>, u32, f64, f64, Option<u32>);
+        let specs: [MixedElemSpec; 5] = [
+            (Some(q0), 10, 1.5, 2.5, Some(7)),
+            (None, 20, 3.5, 4.5, None),
+            (Some(q1), 30, 5.5, 6.5, Some(9)),
+            (Some(q0), 40, 7.5, 8.5, Some(11)),
+            (Some(q1), u32::MAX, 9.5, 10.5, Some(13)),
+        ];
+        for (q_opt, id_val, x0_val, y0_val, next_opt) in specs {
+            let qv = match q_opt {
+                Some(q) => q,
+                None => b.op(
+                    e,
+                    OpKind::Aggregate {
+                        ty: t_opt_quad,
+                        variant: 0,
+                        active_field: None,
+                        fields: Vec::new(),
+                    },
+                    t_opt_quad,
+                    OriginId(0),
+                ),
+            };
+            let id_v = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: u128::from(id_val),
+                    width: IntWidth::W32,
+                }),
+                t_u32,
+                OriginId(0),
+            );
+            let x0_v = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: u128::from(x0_val.to_bits()),
+                    width: IntWidth::W64,
+                }),
+                t_f64,
+                OriginId(0),
+            );
+            let y0_v = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: u128::from(y0_val.to_bits()),
+                    width: IntWidth::W64,
+                }),
+                t_f64,
+                OriginId(0),
+            );
+            let next_v = match next_opt {
+                Some(n) => {
+                    let nv = b.op(
+                        e,
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: u128::from(n),
+                            width: IntWidth::W32,
+                        }),
+                        t_u32,
+                        OriginId(0),
+                    );
+                    b.op(
+                        e,
+                        OpKind::Aggregate {
+                            ty: t_opt_nz,
+                            variant: 1,
+                            active_field: None,
+                            fields: vec![nv],
+                        },
+                        t_opt_nz,
+                        OriginId(0),
+                    )
+                }
+                None => b.op(
+                    e,
+                    OpKind::Aggregate {
+                        ty: t_opt_nz,
+                        variant: 0,
+                        active_field: None,
+                        fields: Vec::new(),
+                    },
+                    t_opt_nz,
+                    OriginId(0),
+                ),
+            };
+            let elem = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: t_entry,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![qv, id_v, x0_v, y0_v, next_v],
+                },
+                t_entry,
+                OriginId(0),
+            );
+            let vr = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                t_mut_vec,
+                OriginId(0),
+            );
+            b.effect(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 9,
+                                local_hash: 11,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_push,
+                    },
+                    args: vec![vr, elem],
+                    track_caller: crate::jir::origin::CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeVecPush),
+                },
+                OriginId(0),
+            );
+        }
+
+        // Adjacent inlined BorrowView + Deref on `v[4].id` (safe for U32 -> SmiU32 promotion!).
+        let vr_ro = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Cell(cell),
+                path: Vec::new(),
+                mutable: false,
+            },
+            t_ref_vec,
+            OriginId(0),
+        );
+        let sl = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 9,
+                            local_hash: 12,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_as_slice,
+                },
+                args: vec![vr_ro],
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecAsSlice),
+            },
+            t_ref_slice,
+            OriginId(0),
+        );
+        let idx4 = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 4,
+                width: IntWidth::W32,
+            }),
+            t_u32,
+            OriginId(0),
+        );
+        let id_ref = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(sl),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Index(idx4),
+                    Proj::Field {
+                        field: 1,
+                        ty: t_u32,
+                    },
+                ],
+                mutable: false,
+            },
+            t_ref_u32,
+            OriginId(0),
+        );
+        let _id_val = b.op(e, OpKind::Deref(id_ref), t_u32, OriginId(0));
+
+        if add_raw_jsref_view {
+            let _raw_q = b.op(
+                e,
+                OpKind::RawView {
+                    root: Root::Value(sl),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Index(idx4),
+                        Proj::Field {
+                            field: 0,
+                            ty: t_opt_quad,
+                        },
+                    ],
+                    mutable: false,
+                },
+                t_raw_opt_quad,
+                OriginId(0),
+            );
+        }
+
+        // Also build a zeroed vec of len 3 to exercise `NativeVecFromElemZeroed` on `null_zeroed`.
+        let c3 = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 3,
+                width: IntWidth::W32,
+            }),
+            t_u32,
+            OriginId(0),
+        );
+        let _z = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 9,
+                            local_hash: 13,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_zeroed,
+                },
+                args: vec![c3],
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecFromElemZeroed),
+            },
+            t_vec,
+            OriginId(0),
+        );
+
+        let v_out = b.op(e, OpKind::CellLoad(cell), t_vec, OriginId(0));
+        b.terminate(e, RTerm::Return(Some(v_out)));
+        b.finish()
+    };
+
+    // Second helper function: `pop_one(&mut Vec<StackEntry>) -> Option<StackEntry>`
+    let pop_fn = {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 101,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_mut_vec],
+                result: t_opt_entry,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let vp = b.param(t_mut_vec, OriginId(0));
+        let popped = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 9,
+                            local_hash: 14,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_pop,
+                },
+                args: vec![vp],
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecPop),
+            },
+            t_opt_entry,
+            OriginId(0),
+        );
+        b.terminate(e, RTerm::Return(Some(popped)));
+        b.finish()
+    };
+
+    let opts = speed_opts();
+    let heap = enabled_heap(None);
+
+    // Negative: `RawView` on a `JsRef` column MUST fail closed and disqualify `StackEntry`.
+    {
+        let bad_fn = build_fn(true);
+        let mut table = BTreeMap::new();
+        let mut funcs = BTreeMap::new();
+        let mut live = BTreeSet::new();
+        let nm = JsName::new("bad_raw_jsref".to_owned());
+        table.insert(
+            nm.clone(),
+            make_link_item("bad_raw_jsref", interns.clone(), false),
+        );
+        funcs.insert(nm.clone(), Ok(bad_fn));
+        live.insert(nm);
+        let bad_plan = plan(
+            &table,
+            &funcs,
+            &BTreeMap::<JsName, ()>::new(),
+            &live,
+            &opts,
+            &heap,
+        );
+        assert!(
+            !bad_plan.layouts.contains_key(&t_entry),
+            "RawView landing on a JsRef column must disqualify StackEntry fail-closed"
+        );
+    }
+
+    // Positive: clean mixed-column layout with `JsRef` at f0 & f4, native `U32` (`Uint32Array`) at f1, `F64` at f2/f3.
+    let main_fn = build_fn(false);
+    let mut table = BTreeMap::new();
+    let mut funcs = BTreeMap::new();
+    let mut live = BTreeSet::new();
+    for (nm, f) in [
+        ("build_mixed", main_fn.clone()),
+        ("pop_one", pop_fn.clone()),
+    ] {
+        let jn = JsName::new(nm.to_owned());
+        table.insert(jn.clone(), make_link_item(nm, interns.clone(), false));
+        funcs.insert(jn.clone(), Ok(f));
+        live.insert(jn);
+    }
+    let soa = plan(
+        &table,
+        &funcs,
+        &BTreeMap::<JsName, ()>::new(),
+        &live,
+        &opts,
+        &heap,
+    );
+    let layout = soa
+        .layouts
+        .get(&t_entry)
+        .expect("mixed JsRef + U32 + F64 StackEntry must commit to SoA");
+    let scalars: Vec<SoaScalar> = layout.fields.iter().map(|f| f.scalar).collect();
+    assert_eq!(
+        scalars,
+        vec![
+            SoaScalar::JsRef,
+            SoaScalar::U32,
+            SoaScalar::F64,
+            SoaScalar::F64,
+            SoaScalar::JsRef,
+        ]
+    );
+    assert_eq!(layout.cap_col_name(), "f1");
+    assert!(!layout.fields[SoaColIdx(1)].is_heap_smi_u32);
+    assert!(layout.fields[SoaColIdx(0)].null_zeroed);
+    assert!(layout.fields[SoaColIdx(4)].null_zeroed);
+
+    let js_build = lower_soa_test_fn("build_mixed", &main_fn, &interns, &opts, &heap, &soa);
+    let js_pop = lower_soa_test_fn("pop_one", &pop_fn, &interns, &opts, &heap, &soa);
+    assert!(
+        !js_pop.contains("] >>> 0"),
+        "native Uint32Array SoA pop must not emit redundant `>>> 0` on column reads:\n{js_pop}"
+    );
+    let refs: BTreeSet<JsName> = soa.all_helper_names().into_iter().collect();
+    let helpers = crate::lower::js::soa::needed_helper_items(&soa, &refs, &BTreeSet::new());
+
+    let mut program = String::from("const __rt = { js_abort(m) { throw new Error(m); } };\n");
+    for h in &helpers {
+        assert!(
+            !h.js.contains("new Array("),
+            "SoA helper must NEVER use new Array(n) (HOLEY_ELEMENTS):\n{}",
+            h.js
+        );
+        program.push_str(&h.js);
+    }
+    assert!(
+        !js_build.contains("new Array(") && !js_pop.contains("new Array("),
+        "lowered mixed SoA functions must NEVER use new Array(n):\n{js_build}\n{js_pop}"
+    );
+    program.push_str(&js_build);
+    program.push('\n');
+    program.push_str(&js_pop);
+    let buf_key = mires_jsast::ptr::BUF;
+    let off_key = mires_jsast::ptr::OFF;
+    program.push_str(&format!(
+        "\nconst qA = {{ qv: 101 }}, qB = {{ qv: 202 }};\n\
+         const v = build_mixed(qA, qB);\n\
+         if (v.len !== 5) throw new Error('len=' + v.len);\n\
+         if (!(v.buf.f1 instanceof Uint32Array)) throw new Error('f1 not Uint32Array');\n\
+         if (!(v.buf.f2 instanceof Float64Array)) throw new Error('f2 not Float64Array');\n\
+         if (v.buf.f1.length !== 8) throw new Error('cap=' + v.buf.f1.length);\n\
+         if (v.buf.f0.length !== 5 || v.buf.f4.length !== 5) throw new Error('jsref len mismatch');\n\
+         if (!%HasFastPackedElements(v.buf.f0) || !%HasFastPackedElements(v.buf.f4)) throw new Error('HOLEY after grow');\n\
+         const popped = pop_one(v);\n\
+         if (popped.quad !== qB || popped.id !== 4294967295 || popped.x0 !== 9.5 || popped.y0 !== 10.5 || popped.next !== 13) {{\n\
+           throw new Error('bad pop: ' + JSON.stringify(popped));\n\
+         }}\n\
+         if (v.len !== 4 || v.buf.f0.length !== 4 || v.buf.f4.length !== 4) throw new Error('GC slot not cleared on pop');\n\
+         if (!%HasFastPackedElements(v.buf.f0) || !%HasFastPackedElements(v.buf.f4)) throw new Error('HOLEY after pop');\n\
+         const z = {zeroed}(6);\n\
+         if (z.len !== 6 || z.buf.f0.length !== 6 || z.buf.f4.length !== 6) throw new Error('bad zeroed len');\n\
+         if (z.buf.f0[5] !== null || z.buf.f4[5] !== null) throw new Error('zeroed not null');\n\
+         if (!%HasFastPackedElements(z.buf.f0) || !%HasFastPackedElements(z.buf.f4)) throw new Error('HOLEY after zeroed');\n\
+         {copy}({{ {buf_key}: v.buf, {off_key}: 1 }}, {{ {buf_key}: v.buf, {off_key}: 0 }}, 3);\n\
+         if (v.buf.f0[1] !== qA || v.buf.f0[2] !== null || v.buf.f0[3] !== qB) throw new Error('bad right-shift copy');\n\
+         if (!%HasFastPackedElements(v.buf.f0) || !%HasFastPackedElements(v.buf.f4)) throw new Error('HOLEY after copy');\n\
+         console.log('MIXED_SOA_OK');\n",
+        zeroed = layout.zeroed_name,
+        copy = layout.copy_name,
+    ));
+
+    let output = std::process::Command::new("node")
+        .arg("--allow-natives-syntax")
+        .arg("-e")
+        .arg(&program)
+        .output()
+        .expect("run node");
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("MIXED_SOA_OK"),
+        "mixed-column SoA Node test failed:\nstdout: {}\nstderr: {}\nprogram:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+        program
+    );
+}
+
+#[test]
+fn soa_vec_clear_truncate_swap_remove_execute_and_gc_clear_in_node() {
+    use mires_object::jir::types::SpecializedEnumRepr;
+
+    let mut interns = Interns::new();
+    let s_item = interns.intern_str("Item");
+    let s_payload = interns.intern_str("payload");
+    let s_val = interns.intern_str("val");
+    let s_opt = interns.intern_str("OptionNz");
+    let s_none = interns.intern_str("None");
+    let s_some = interns.intern_str("Some");
+    let s_f0 = interns.intern_str("_0");
+    let s_vec = interns.intern_str("Vec");
+    let s_buf = interns.intern_str("buf");
+    let s_len = interns.intern_str("len");
+    let s_new = interns.intern_str("vec_new");
+    let s_push = interns.intern_str("vec_push");
+    let s_clear = interns.intern_str("vec_clear_std");
+    let s_trunc = interns.intern_str("vec_trunc_std");
+    let s_swap = interns.intern_str("vec_swap_remove_std");
+
+    let t_unit = TypeId(1);
+    let t_u32 = TypeId(2);
+    let t_f64 = TypeId(3);
+    let t_opt_nz = TypeId(4);
+    let t_item = TypeId(5);
+    let t_vec = TypeId(6);
+    let t_mut_vec = TypeId(7);
+
+    interns.types.insert(TypeDescriptor {
+        id: t_unit,
+        name: None,
+        kind: TypeKind::Tuple(Vec::new()),
+        layout: LayoutFacts::zst(),
+        js: base_facts(t_unit),
+    });
+    let mut u32_d = TypeDescriptor {
+        id: t_u32,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: base_facts(t_u32),
+    };
+    u32_d.js.shape = JsShape::Int(IntFacts {
+        signed: false,
+        width: IntWidth::W32,
+    });
+    interns.types.insert(u32_d);
+    interns.types.insert(TypeDescriptor {
+        id: t_f64,
+        name: None,
+        kind: TypeKind::Float(mires_object::jir::types::FloatWidth::F64),
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(8).unwrap()),
+        js: base_facts(t_f64),
+    });
+    let mut opt_d = TypeDescriptor {
+        id: t_opt_nz,
+        name: Some(s_opt),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 10,
+                local_hash: 1,
+            },
+            args: vec![t_u32],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Enum {
+                variants: IndexVec::from(vec![
+                    VariantDescriptor {
+                        name: s_none,
+                        logical_discr: 0,
+                        fields: IndexVec::new(),
+                    },
+                    VariantDescriptor {
+                        name: s_some,
+                        logical_discr: 1,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: t_u32,
+                            offset: 0,
+                        }]),
+                    },
+                ]),
+                tag_layout: mires_object::jir::types::EnumTagLayout::Direct(IntWidth::W8),
+                result_ok_variant: None,
+                tag_key: None,
+                meta: EnumMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: base_facts(t_opt_nz),
+    };
+    opt_d.js.is_indirect = false;
+    opt_d.js.needs_clone = false;
+    opt_d.js.shape =
+        JsShape::Enum(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+    interns.types.insert(opt_d);
+    interns.types.set_specialized_enum_repr(
+        t_opt_nz,
+        SpecializedEnumRepr::NullNiche {
+            none_variant: VariantIdx(0),
+            some_variant: VariantIdx(1),
+        },
+    );
+
+    let mut item_d = TypeDescriptor {
+        id: t_item,
+        name: Some(s_item),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 10,
+                local_hash: 2,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_item,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_payload),
+                        ty: t_opt_nz,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_val),
+                        ty: t_f64,
+                        offset: 8,
+                    },
+                ]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(16, std::num::NonZeroU64::new(8).unwrap()),
+        js: base_facts(t_item),
+    };
+    item_d.js.is_indirect = true;
+    item_d.js.needs_clone = true;
+    interns.types.insert(item_d);
+
+    let mut vec_d = TypeDescriptor {
+        id: t_vec,
+        name: Some(s_vec),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 10,
+                local_hash: 3,
+            },
+            args: vec![t_item],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_vec,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_buf),
+                        ty: t_u32,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_len),
+                        ty: t_u32,
+                        offset: 4,
+                    },
+                ]),
+                meta: StructMeta {
+                    candidate: StructCandidate::Vec(HeapAllocator::Global),
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
+        js: base_facts(t_vec),
+    };
+    vec_d.js.is_indirect = true;
+    vec_d.js.needs_clone = true;
+    interns.types.insert(vec_d);
+    let mut mut_vec_d = TypeDescriptor {
+        id: t_mut_vec,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: t_vec,
+            mutable: true,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: base_facts(t_mut_vec),
+    };
+    mut_vec_d.js.shape = JsShape::Pointer(PointerForm::Thin);
+    interns.types.insert(mut_vec_d);
+
+    // Dead intercepted stdlib `Vec::clear` body that touches `vec.buf` (field 0): must be pruned!
+    let clear_id = ItemId {
+        definition: DefinitionId {
+            crate_id: 10,
+            local_hash: 50,
+        },
+        instantiation: 0,
+    };
+    let std_clear_fn = {
+        let mut b = FuncBuilder::new(
+            clear_id,
+            Signature {
+                arguments: vec![t_mut_vec],
+                result: t_unit,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let vp = b.param(t_mut_vec, OriginId(0));
+        let vd = b.op(e, OpKind::Deref(vp), t_vec, OriginId(0));
+        let _raw_buf = b.op(
+            e,
+            OpKind::Field {
+                base: vd,
+                variant: None,
+                field: 0,
+            },
+            t_u32,
+            OriginId(0),
+        );
+        b.terminate(e, RTerm::Return(None));
+        b.finish()
+    };
+
+    let mk_vec_fn = {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 10,
+                    local_hash: 60,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: Vec::new(),
+                result: t_vec,
+                abi: AbiSignature::default(),
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let v = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 10,
+                            local_hash: 51,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_new,
+                },
+                args: Vec::new(),
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecNew),
+            },
+            t_vec,
+            OriginId(0),
+        );
+        b.terminate(e, RTerm::Return(Some(v)));
+        b.finish()
+    };
+
+    let push_fn = {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 10,
+                    local_hash: 61,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_mut_vec, t_opt_nz, t_f64],
+                result: t_unit,
+                abi: AbiSignature {
+                    parameters: 3,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let vp = b.param(t_mut_vec, OriginId(0));
+        let p = b.param(t_opt_nz, OriginId(0));
+        let val = b.param(t_f64, OriginId(0));
+        let elem = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: t_item,
+                variant: 0,
+                active_field: None,
+                fields: vec![p, val],
+            },
+            t_item,
+            OriginId(0),
+        );
+        b.effect(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 10,
+                            local_hash: 52,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_push,
+                },
+                args: vec![vp, elem],
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecPush),
+            },
+            OriginId(0),
+        );
+        b.terminate(e, RTerm::Return(None));
+        b.finish()
+    };
+
+    let swap_fn = {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 10,
+                    local_hash: 62,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_mut_vec, t_u32],
+                result: t_item,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let vp = b.param(t_mut_vec, OriginId(0));
+        let idx = b.param(t_u32, OriginId(0));
+        let removed = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 10,
+                            local_hash: 53,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_swap,
+                },
+                args: vec![vp, idx],
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::VecSwapRemove),
+            },
+            t_item,
+            OriginId(0),
+        );
+        b.terminate(e, RTerm::Return(Some(removed)));
+        b.finish()
+    };
+
+    let trunc_fn = {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 10,
+                    local_hash: 63,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_mut_vec, t_u32],
+                result: t_unit,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let vp = b.param(t_mut_vec, OriginId(0));
+        let n = b.param(t_u32, OriginId(0));
+        b.effect(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 10,
+                            local_hash: 54,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_trunc,
+                },
+                args: vec![vp, n],
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::VecTruncate),
+            },
+            OriginId(0),
+        );
+        b.terminate(e, RTerm::Return(None));
+        b.finish()
+    };
+
+    let clear_fn = {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 10,
+                    local_hash: 64,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_mut_vec],
+                result: t_unit,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let vp = b.param(t_mut_vec, OriginId(0));
+        b.effect(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: clear_id,
+                    link_name: s_clear,
+                },
+                args: vec![vp],
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::VecClear),
+            },
+            OriginId(0),
+        );
+        b.terminate(e, RTerm::Return(None));
+        b.finish()
+    };
+
+    let mut table = BTreeMap::new();
+    let mut funcs = BTreeMap::new();
+    let mut live = BTreeSet::new();
+    for (nm, f, sem) in [
+        ("mk_vec", mk_vec_fn.clone(), None),
+        ("push_item", push_fn.clone(), None),
+        ("do_swap_remove", swap_fn.clone(), None),
+        ("do_truncate", trunc_fn.clone(), None),
+        ("do_clear", clear_fn.clone(), None),
+        (
+            "vec_clear_std",
+            std_clear_fn,
+            Some(BodySemantic::Standard(StandardOperation::VecClear)),
+        ),
+    ] {
+        let jn = JsName::new(nm.to_owned());
+        let mut item = make_link_item(nm, interns.clone(), false);
+        if let Some(s) = sem {
+            let body = Body::Function(mires_object::jir::semantic::FnBody {
+                item: f.item,
+                semantic: s,
+                signature: f.sig.clone(),
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+            });
+            let summary = ItemSummary::synthetic_available(JsName::from(nm), Some(f.item));
+            item.jir = crate::item::LinkJir::from_decoded(
+                summary,
+                body,
+                crate::jir::origin::OriginTable::empty(StrId(0)),
+                std::sync::Arc::new(interns.clone()),
+            );
+        }
+        table.insert(jn.clone(), item);
+        funcs.insert(jn.clone(), Ok(f));
+        live.insert(jn);
+    }
+
+    let opts = speed_opts();
+    let heap = enabled_heap(None);
+    let soa = plan(
+        &table,
+        &funcs,
+        &BTreeMap::<JsName, ()>::new(),
+        &live,
+        &opts,
+        &heap,
+    );
+    let layout = soa.layouts.get(&t_item).expect(
+        "Item with VecClear/VecTruncate/VecSwapRemove and dead stdlib clear must select SoA",
+    );
+    assert_eq!(layout.cap_col_name(), "f1");
+
+    // Fail-closed negative: taking a fn pointer to `vec_clear_std` MUST disqualify `Item`.
+    {
+        let mut fn_ptr_b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 10,
+                    local_hash: 65,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: Vec::new(),
+                result: t_unit,
+                abi: AbiSignature::default(),
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let _fp = fn_ptr_b.op(
+            e,
+            OpKind::Const(ConstTree::Global {
+                target: crate::jir::semantic::GlobalReference::Function(
+                    mires_object::jir::semantic::DirectItemRef {
+                        item: clear_id,
+                        link_name: s_clear,
+                    },
+                ),
+                offset: 0,
+            }),
+            t_u32,
+            OriginId(0),
+        );
+        fn_ptr_b.terminate(e, RTerm::Return(None));
+        let mut t2 = table.clone();
+        let mut f2 = funcs.clone();
+        let mut l2 = live.clone();
+        let fp_name = JsName::new("take_clear_ptr".to_owned());
+        t2.insert(
+            fp_name.clone(),
+            make_link_item("take_clear_ptr", interns.clone(), false),
+        );
+        f2.insert(fp_name.clone(), Ok(fn_ptr_b.finish()));
+        l2.insert(fp_name);
+        let p2 = plan(&t2, &f2, &BTreeMap::<JsName, ()>::new(), &l2, &opts, &heap);
+        assert!(
+            !p2.layouts.contains_key(&t_item),
+            "fn-ptr escape to intercepted Vec::clear must disqualify Item fail-closed"
+        );
+    }
+
+    let refs: BTreeSet<JsName> = soa.all_helper_names().into_iter().collect();
+    let helpers = crate::lower::js::soa::needed_helper_items(&soa, &refs, &BTreeSet::new());
+    let mut program = String::from(
+        "const __rt = { js_abort(m) { throw new Error('ABORT:' + m); }, js_panic_error(m) { throw new Error('PANIC:' + m); } };\n",
+    );
+    for h in &helpers {
+        program.push_str(&h.js);
+    }
+    program.push_str(&lower_soa_test_fn(
+        "mk_vec", &mk_vec_fn, &interns, &opts, &heap, &soa,
+    ));
+    program.push('\n');
+    program.push_str(&lower_soa_test_fn(
+        "push_item",
+        &push_fn,
+        &interns,
+        &opts,
+        &heap,
+        &soa,
+    ));
+    program.push('\n');
+    program.push_str(&lower_soa_test_fn(
+        "do_swap_remove",
+        &swap_fn,
+        &interns,
+        &opts,
+        &heap,
+        &soa,
+    ));
+    program.push('\n');
+    program.push_str(&lower_soa_test_fn(
+        "do_truncate",
+        &trunc_fn,
+        &interns,
+        &opts,
+        &heap,
+        &soa,
+    ));
+    program.push('\n');
+    program.push_str(&lower_soa_test_fn(
+        "do_clear", &clear_fn, &interns, &opts, &heap, &soa,
+    ));
+    program.push_str(
+        "\nconst v = mk_vec();\n\
+         for (let i = 0; i < 5; i++) push_item(v, i === 2 ? null : (i + 10), i * 10.5);\n\
+         if (v.len !== 5 || v.buf.f0.length !== 5) throw new Error('init len');\n\
+         const r1 = do_swap_remove(v, 1);\n\
+         if (r1.payload !== 11 || r1.val !== 10.5) throw new Error('bad r1: ' + JSON.stringify(r1));\n\
+         if (v.len !== 4 || v.buf.f0.length !== 4 || v.buf.f0[1] !== 14 || v.buf.f1[1] !== 42) throw new Error('bad swap1');\n\
+         if (!%HasFastPackedElements(v.buf.f0)) throw new Error('HOLEY after swap1');\n\
+         const rLast = do_swap_remove(v, 3);\n\
+         if (rLast.payload !== 13 || rLast.val !== 31.5 || v.len !== 3 || v.buf.f0.length !== 3) throw new Error('bad swapLast');\n\
+         let oobMsg = '';\n\
+         try { do_swap_remove(v, 3); } catch (e) { oobMsg = e.message; }\n\
+         if (oobMsg !== 'PANIC:swap_remove index (is 3) should be < len (is 3)') throw new Error('bad oob: ' + oobMsg);\n\
+         do_truncate(v, 99);\n\
+         if (v.len !== 3 || v.buf.f0.length !== 3) throw new Error('truncate no-op failed');\n\
+         do_truncate(v, 1);\n\
+         if (v.len !== 1 || v.buf.f0.length !== 1 || v.buf.f0[0] !== 10) throw new Error('truncate(1) failed');\n\
+         if (!%HasFastPackedElements(v.buf.f0)) throw new Error('HOLEY after truncate');\n\
+         do_clear(v);\n\
+         if (v.len !== 0 || v.buf.f0.length !== 0) throw new Error('clear failed');\n\
+         if (!%HasFastPackedElements(v.buf.f0)) throw new Error('HOLEY after clear');\n\
+         push_item(v, 77, 3.25);\n\
+         if (v.len !== 1 || v.buf.f0.length !== 1 || v.buf.f0[0] !== 77 || v.buf.f1[0] !== 3.25) throw new Error('re-push failed');\n\
+         if (!%HasFastPackedElements(v.buf.f0)) throw new Error('HOLEY after re-push');\n\
+         console.log('METHODS_SOA_OK');\n",
+    );
+
+    let output = std::process::Command::new("node")
+        .arg("--allow-natives-syntax")
+        .arg("-e")
+        .arg(&program)
+        .output()
+        .expect("run node");
+    assert!(
+        output.status.success()
+            && String::from_utf8_lossy(&output.stdout).contains("METHODS_SOA_OK"),
+        "SoA methods Node test failed:\nstdout: {}\nstderr: {}\nprogram:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+        program
+    );
+}
+
+#[test]
+fn soa_20_field_coinductive_rcfree_and_opaque_repr_bodies_with_fail_closed_negatives() {
+    use crate::plan::native_types::NativeBody;
+    use mires_jsast::jsast;
+
+    enum Variant {
+        Clean20,
+        TooMany25,
+        OwnDrop,
+        RcCounted,
+        ReprBareElem,
+        ReprTouchesBuf,
+    }
+
+    let run_variant = |variant: Variant| -> Option<usize> {
+        let mut interns = Interns::new();
+        let s_big = interns.intern_str("BigRecord");
+        let s_rc = interns.intern_str("RcStr");
+        let s_str = interns.intern_str("String");
+        let s_vec = interns.intern_str("Vec");
+        let s_map = interns.intern_str("BTreeMap");
+        let s_buf = interns.intern_str("buf");
+        let s_len = interns.intern_str("len");
+        let s_new = interns.intern_str("vec_new");
+        let s_map_get = interns.intern_str("map_get_vec");
+
+        let t_unit = TypeId(1);
+        let t_u32 = TypeId(2);
+        let t_bool = TypeId(3);
+        let t_f64 = TypeId(4);
+        let t_str = TypeId(5);
+        let t_rc_str = TypeId(6);
+        let t_mut_rc = TypeId(7);
+        let t_big = TypeId(8);
+        let t_vec = TypeId(9);
+        let t_map = TypeId(10);
+        let t_ref_map = TypeId(11);
+        let t_ref_vec = TypeId(12);
+        let t_mut_big = TypeId(13);
+
+        interns.types.insert(TypeDescriptor {
+            id: t_unit,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: base_facts(t_unit),
+        });
+        let mut u32_d = TypeDescriptor {
+            id: t_u32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: base_facts(t_u32),
+        };
+        u32_d.js.shape = JsShape::Int(IntFacts {
+            signed: false,
+            width: IntWidth::W32,
+        });
+        interns.types.insert(u32_d);
+        interns.types.insert(TypeDescriptor {
+            id: t_bool,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+            js: base_facts(t_bool),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_f64,
+            name: None,
+            kind: TypeKind::Float(mires_object::jir::types::FloatWidth::F64),
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(8).unwrap()),
+            js: base_facts(t_f64),
+        });
+
+        let str_layout = LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap())
+            .with_drop(mires_object::jir::types::DropKind::Structural);
+        let mut str_d = TypeDescriptor {
+            id: t_str,
+            name: Some(s_str),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 11,
+                    local_hash: 1,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_str,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_buf),
+                        ty: t_u32,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta {
+                        candidate: StructCandidate::String,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: str_layout,
+            js: base_facts(t_str),
+        };
+        str_d.js.is_indirect = true;
+        str_d.js.needs_clone = true;
+        interns.types.insert(str_d);
+
+        let rc_layout = LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap())
+            .with_drop(mires_object::jir::types::DropKind::Own);
+        let mut rc_d = TypeDescriptor {
+            id: t_rc_str,
+            name: Some(s_rc),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 11,
+                    local_hash: 2,
+                },
+                args: vec![t_str],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_rc,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_buf),
+                        ty: t_u32,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Rc(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: rc_layout,
+            js: base_facts(t_rc_str),
+        };
+        rc_d.js.is_indirect = false;
+        rc_d.js.needs_clone = false;
+        interns.types.insert(rc_d);
+
+        let mk_ref = |id: TypeId, pointee: TypeId, mutable: bool| {
+            let mut d = TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Reference { pointee, mutable },
+                layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+                js: base_facts(id),
+            };
+            d.js.shape = JsShape::Pointer(PointerForm::Thin);
+            d
+        };
+        interns.types.insert(mk_ref(t_mut_rc, t_rc_str, true));
+        interns.types.insert(mk_ref(t_mut_big, t_big, true));
+
+        let n_fields = if matches!(variant, Variant::TooMany25) {
+            25
+        } else {
+            20
+        };
+        let mut fields = Vec::with_capacity(n_fields);
+        for i in 0..n_fields {
+            let fname = interns.intern_str(&format!("field_{i}"));
+            let fty = match i {
+                0 => t_rc_str,
+                1 => t_str,
+                2..=5 => t_f64,
+                6..=9 => t_bool,
+                _ => t_u32,
+            };
+            fields.push(FieldDescriptor {
+                key: FieldKey::Name(fname),
+                ty: fty,
+                offset: (i as u64) * 8,
+            });
+        }
+        let big_drop = if matches!(variant, Variant::OwnDrop) {
+            mires_object::jir::types::DropKind::Own
+        } else {
+            mires_object::jir::types::DropKind::Structural
+        };
+        let big_layout =
+            LayoutFacts::sized((n_fields as u64) * 8, std::num::NonZeroU64::new(8).unwrap())
+                .with_drop(big_drop);
+        let mut big_d = TypeDescriptor {
+            id: t_big,
+            name: Some(s_big),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 11,
+                    local_hash: 3,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_big,
+                    fields: IndexVec::from(fields),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: big_layout,
+            js: base_facts(t_big),
+        };
+        big_d.js.is_indirect = true;
+        big_d.js.needs_clone = true;
+        interns.types.insert(big_d);
+
+        let vec_layout = LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap())
+            .with_drop(mires_object::jir::types::DropKind::Structural);
+        let mut vec_d = TypeDescriptor {
+            id: t_vec,
+            name: Some(s_vec),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 11,
+                    local_hash: 4,
+                },
+                args: vec![t_big],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_vec,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_buf),
+                            ty: t_u32,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_len),
+                            ty: t_u32,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: vec_layout,
+            js: base_facts(t_vec),
+        };
+        vec_d.js.is_indirect = true;
+        vec_d.js.needs_clone = true;
+        interns.types.insert(vec_d);
+
+        let map_val_ty = if matches!(variant, Variant::ReprBareElem) {
+            t_big
+        } else {
+            t_vec
+        };
+        let mut map_d = TypeDescriptor {
+            id: t_map,
+            name: Some(s_map),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 11,
+                    local_hash: 5,
+                },
+                args: vec![t_u32, map_val_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_map,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_buf),
+                        ty: t_u32,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta {
+                        candidate: StructCandidate::BTreeMap(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: base_facts(t_map),
+        };
+        map_d.js.is_indirect = true;
+        map_d.js.needs_clone = true;
+        interns.types.insert(map_d);
+        interns.types.insert(mk_ref(t_ref_map, t_map, false));
+        interns.types.insert(mk_ref(t_ref_vec, map_val_ty, false));
+
+        // Main fn creates `Vec<BigRecord>` and calls `map_get_vec(&BTreeMap<u32, Vec<BigRecord>>)`.
+        let main_fn = {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 11,
+                        local_hash: 10,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: vec![t_ref_map],
+                    result: t_vec,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let m = b.param(t_ref_map, OriginId(0));
+            let _got = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 11,
+                                local_hash: 11,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_map_get,
+                    },
+                    args: vec![m],
+                    track_caller: crate::jir::origin::CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::BTreeMapGet),
+                },
+                t_ref_vec,
+                OriginId(0),
+            );
+            let v = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 11,
+                                local_hash: 12,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_new,
+                    },
+                    args: Vec::new(),
+                    track_caller: crate::jir::origin::CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeVecNew),
+                },
+                t_vec,
+                OriginId(0),
+            );
+            b.terminate(e, RTerm::Return(Some(v)));
+            b.finish()
+        };
+
+        let mut table = BTreeMap::new();
+        let mut funcs = BTreeMap::new();
+        let mut repr_bodies: BTreeMap<JsName, NativeBody> = BTreeMap::new();
+        let mut live = BTreeSet::new();
+
+        let main_name = JsName::new("use_big".to_owned());
+        table.insert(
+            main_name.clone(),
+            make_link_item("use_big", interns.clone(), false),
+        );
+        funcs.insert(main_name.clone(), Ok(main_fn));
+        live.insert(main_name);
+
+        let attach_fn_body = |item: &mut LinkItem,
+                              name: &str,
+                              f_item: ItemId,
+                              semantic: BodySemantic,
+                              sig: Signature| {
+            let body = Body::Function(mires_object::jir::semantic::FnBody {
+                item: f_item,
+                semantic,
+                signature: sig,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+            });
+            let summary = ItemSummary::synthetic_available(JsName::from(name), Some(f_item));
+            item.jir = crate::item::LinkJir::from_decoded(
+                summary,
+                body,
+                crate::jir::origin::OriginTable::empty(StrId(0)),
+                std::sync::Arc::new(interns.clone()),
+            );
+        };
+
+        // `RcStr::drop` in `repr_bodies`: `[return;]` for rcfree, vs `$rc`-decrementing for rc_counted!
+        let rc_drop_name = JsName::new("rc_str_drop".to_owned());
+        let mut rc_drop_item = make_link_item("rc_str_drop", interns.clone(), false);
+        attach_fn_body(
+            &mut rc_drop_item,
+            "rc_str_drop",
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 11,
+                    local_hash: 20,
+                },
+                instantiation: 0,
+            },
+            BodySemantic::Standard(StandardOperation::RcDrop),
+            Signature {
+                arguments: vec![t_mut_rc],
+                result: t_unit,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        table.insert(rc_drop_name.clone(), rc_drop_item);
+        let rc_drop_stmts = if matches!(variant, Variant::RcCounted) {
+            vec![jsast::expr_stmt(jsast::compound_assign(
+                jsast::CompoundOp::Sub,
+                jsast::AssignTarget::member(jsast::id("p0"), "$rc"),
+                jsast::num(1),
+            ))]
+        } else {
+            vec![jsast::ret_void()]
+        };
+        repr_bodies.insert(
+            rc_drop_name.clone(),
+            NativeBody {
+                parameters: vec!["p0".to_owned()],
+                statements: rc_drop_stmts,
+            },
+        );
+        live.insert(rc_drop_name);
+
+        // Inert `[return;]` DropGlue stub on `BigRecord` in `repr_bodies` (must NOT taint `BigRecord`!).
+        let dg_name = JsName::new("drop_glue_big".to_owned());
+        let mut dg_item = make_link_item("drop_glue_big", interns.clone(), false);
+        attach_fn_body(
+            &mut dg_item,
+            "drop_glue_big",
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 11,
+                    local_hash: 21,
+                },
+                instantiation: 0,
+            },
+            BodySemantic::DropGlue {
+                ty: t_big,
+                loop_bound: mires_object::jir::semantic::DropGlueLoop::General,
+            },
+            Signature {
+                arguments: vec![t_mut_big],
+                result: t_unit,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        table.insert(dg_name.clone(), dg_item);
+        repr_bodies.insert(
+            dg_name.clone(),
+            NativeBody {
+                parameters: vec!["p0".to_owned()],
+                statements: vec![jsast::ret_void()],
+            },
+        );
+        live.insert(dg_name);
+
+        // Active `BTreeMap<u32, Vec<BigRecord>>::get` `NativeBody` in `repr_bodies`.
+        let map_get_name = JsName::new("map_get_vec".to_owned());
+        let mut map_get_item = make_link_item("map_get_vec", interns.clone(), false);
+        attach_fn_body(
+            &mut map_get_item,
+            "map_get_vec",
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 11,
+                    local_hash: 11,
+                },
+                instantiation: 0,
+            },
+            BodySemantic::Standard(StandardOperation::BTreeMapGet),
+            Signature {
+                arguments: vec![t_ref_map],
+                result: t_ref_vec,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        table.insert(map_get_name.clone(), map_get_item);
+        let map_get_stmts = if matches!(variant, Variant::ReprTouchesBuf) {
+            vec![jsast::ret(jsast::member(jsast::id("p0"), "buf"))]
+        } else {
+            vec![jsast::ret(jsast::method_call(
+                jsast::id("p0"),
+                "get",
+                vec![jsast::num(0)],
+            ))]
+        };
+        repr_bodies.insert(
+            map_get_name.clone(),
+            NativeBody {
+                parameters: vec!["p0".to_owned()],
+                statements: map_get_stmts,
+            },
+        );
+        live.insert(map_get_name);
+
+        let opts = speed_opts();
+        let heap = enabled_heap(None).with_native_string(true);
+        let p = plan(&table, &funcs, &repr_bodies, &live, &opts, &heap);
+        p.layouts.get(&t_big).map(|l| l.fields.len())
+    };
+
+    assert_eq!(
+        run_variant(Variant::Clean20),
+        Some(20),
+        "20-field coinductively drop-free struct (rcfree Rc + native String + opaque BTreeMap<u32, Vec<T>> + [return;] drop stub) must commit to SoA"
+    );
+    assert_eq!(
+        run_variant(Variant::TooMany25),
+        None,
+        "25-field struct (> MAX_SOA_FIELDS = 24) must be rejected"
+    );
+    assert_eq!(
+        run_variant(Variant::OwnDrop),
+        None,
+        "struct with custom impl Drop (has_own_drop) must fail closed"
+    );
+    assert_eq!(
+        run_variant(Variant::RcCounted),
+        None,
+        "struct with refcounted (non-rcfree) Rc field must fail closed"
+    );
+    assert_eq!(
+        run_variant(Variant::ReprBareElem),
+        None,
+        "active repr_body holding bare T (BTreeMap<u32, T>) must fail closed"
+    );
+    assert_eq!(
+        run_variant(Variant::ReprTouchesBuf),
+        None,
+        "active repr_body accessing `.buf` must fail closed"
+    );
+}
+
+#[test]
+fn profitability_rejects_empty_new_loop_stack_churn_and_retains_persistent_buffers() {
+    use crate::jir::repr::{BlockTarget, SwitchCase};
+    use crate::jir::semantic::BinaryOp;
+
+    let opts = speed_opts();
+    let heap = enabled_heap(None);
+
+    let run_multi = |entries: Vec<(&str, Func, Interns, bool)>| -> SoaPlan {
+        let mut table = BTreeMap::new();
+        let mut funcs = BTreeMap::new();
+        let mut live = BTreeSet::new();
+        for (name, func, interns, exported) in entries {
+            let js = JsName::new(name.to_owned());
+            table.insert(js.clone(), make_link_item(name, interns, exported));
+            funcs.insert(js.clone(), Ok(func));
+            live.insert(js);
+        }
+        plan(
+            &table,
+            &funcs,
+            &BTreeMap::<JsName, ()>::new(),
+            &live,
+            &opts,
+            &heap,
+        )
+    };
+
+    let build_loop_driver = |local_hash: u64,
+                             f: &Fixture,
+                             body_fn: &dyn Fn(&mut FuncBuilder, RBlockId, ValueId)|
+     -> Func {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 21,
+                    local_hash,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![f.t_u32],
+                result: f.t_unit,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let n_in = b.param(f.t_u32, OriginId(0));
+        let header = b.block();
+        let body = b.block();
+        let exit = b.block();
+        let c0 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            f.t_u32,
+            OriginId(0),
+        );
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Goto(BlockTarget::new(header, vec![c0])),
+        );
+        let i = b.block_param(header, f.t_u32, OriginId(0));
+        let cond = b.op(
+            header,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: i,
+                r: n_in,
+                ty: f.t_u32,
+            },
+            f.t_bool,
+            OriginId(0),
+        );
+        b.terminate(
+            header,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: f.t_bool,
+                cases: vec![SwitchCase {
+                    value: 1,
+                    target: BlockTarget::bare(body),
+                }],
+                default: BlockTarget::bare(exit),
+            },
+        );
+        body_fn(&mut b, body, n_in);
+        let c1 = b.op(
+            body,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            f.t_u32,
+            OriginId(0),
+        );
+        let next_i = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: i,
+                r: c1,
+                ty: f.t_u32,
+            },
+            f.t_u32,
+            OriginId(0),
+        );
+        b.terminate(body, RTerm::Goto(BlockTarget::new(header, vec![next_i])));
+        b.terminate(exit, RTerm::Return(None));
+        b.finish()
+    };
+
+    let emit_push_pop = |b: &mut FuncBuilder,
+                         blk: RBlockId,
+                         f: &Fixture,
+                         s_push: StrId,
+                         s_pop: StrId,
+                         v_init: ValueId,
+                         do_pop: bool| {
+        let cell = b.cell(f.t_vec, false, OriginId(0));
+        b.effect(blk, OpKind::CellAlloc(cell), OriginId(0));
+        b.effect(blk, OpKind::CellStore { cell, v: v_init }, OriginId(0));
+        let x = b.op(
+            blk,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1.0f64.to_bits() as u128,
+                width: IntWidth::W64,
+            }),
+            f.t_f64,
+            OriginId(0),
+        );
+        let prev = b.op(
+            blk,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            f.t_u32,
+            OriginId(0),
+        );
+        let z = b.op(
+            blk,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 2,
+                width: IntWidth::W32,
+            }),
+            f.t_i32,
+            OriginId(0),
+        );
+        let st = b.op(
+            blk,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W8,
+            }),
+            f.t_bool,
+            OriginId(0),
+        );
+        let elem = b.op(
+            blk,
+            OpKind::Aggregate {
+                ty: f.t_node,
+                variant: 0,
+                active_field: None,
+                fields: vec![x, prev, z, st],
+            },
+            f.t_node,
+            OriginId(0),
+        );
+        let vr = b.op(
+            blk,
+            OpKind::BorrowView {
+                root: Root::Cell(cell),
+                path: Vec::new(),
+                mutable: true,
+            },
+            f.t_mut_vec,
+            OriginId(0),
+        );
+        b.effect(
+            blk,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 21,
+                            local_hash: 201,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_push,
+                },
+                args: vec![vr, elem],
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecPush),
+            },
+            OriginId(0),
+        );
+        if do_pop {
+            let vr2 = b.op(
+                blk,
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                f.t_mut_vec,
+                OriginId(0),
+            );
+            b.op(
+                blk,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 21,
+                                local_hash: 202,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_pop,
+                    },
+                    args: vec![vr2],
+                    track_caller: crate::jir::origin::CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeVecPop),
+                },
+                f.t_unit,
+                OriginId(0),
+            );
+        }
+    };
+
+    // 1. Short-lived loop-local `Vec::new()` + `push` + `pop` DFS stack (`bulk_total == 0`) -> REJECTED!
+    {
+        let mut f = build_node_fixture();
+        let s_new = f.interns.intern_str("mires_vec_new");
+        let s_push = f.interns.intern_str("mires_vec_push");
+        let s_pop = f.interns.intern_str("mires_vec_pop");
+        let func = build_loop_driver(1, &f, &|b, body, _| {
+            let v = b.op(
+                body,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 21,
+                                local_hash: 200,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_new,
+                    },
+                    args: Vec::new(),
+                    track_caller: crate::jir::origin::CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeVecNew),
+                },
+                f.t_vec,
+                OriginId(0),
+            );
+            emit_push_pop(b, body, &f, s_push, s_pop, v, true);
+        });
+        assert!(
+            run_plan(func, f.interns, &opts, &heap, true).is_empty(),
+            "loop-local Vec::new() + push + pop DFS stack must be rejected by profitability"
+        );
+    }
+
+    // 2. Inter-procedural loop-callee `visit()` creating `Vec::new()` (via `OpKind::Const` or
+    //    `NativeVecNew`) + `push` + `pop` called from outer loop (`Frame<'_>` shape) -> REJECTED!
+    for use_const_empty in [false, true] {
+        let mut f = build_node_fixture();
+        let s_new = f.interns.intern_str("mires_vec_new");
+        let s_push = f.interns.intern_str("mires_vec_push");
+        let s_pop = f.interns.intern_str("mires_vec_pop");
+        let s_visit = f.interns.intern_str("visit_tree");
+
+        let mut bv = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 21,
+                    local_hash: 2,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: Vec::new(),
+                result: f.t_unit,
+                abi: AbiSignature::default(),
+            },
+        );
+        let v = if use_const_empty {
+            bv.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Aggregate(Vec::new())),
+                f.t_vec,
+                OriginId(0),
+            )
+        } else {
+            bv.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 21,
+                                local_hash: 200,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_new,
+                    },
+                    args: Vec::new(),
+                    track_caller: crate::jir::origin::CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeVecNew),
+                },
+                f.t_vec,
+                OriginId(0),
+            )
+        };
+        emit_push_pop(&mut bv, FuncBuilder::ENTRY, &f, s_push, s_pop, v, true);
+        bv.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        let visit_fn = bv.finish();
+
+        let driver_fn = build_loop_driver(3, &f, &|b, body, _| {
+            b.effect(
+                body,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 21,
+                                local_hash: 2,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_visit,
+                    },
+                    args: Vec::new(),
+                    track_caller: crate::jir::origin::CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                OriginId(0),
+            );
+        });
+        let soa = run_multi(vec![
+            ("driver", driver_fn, f.interns.clone(), true),
+            ("visit_tree", visit_fn, f.interns, false),
+        ]);
+        assert!(
+            soa.is_empty(),
+            "loop-callee DFS stack (const_empty={use_const_empty}) must be rejected"
+        );
+    }
+
+    // 3. Persistent `Vec::new()` + `push` + `pop` constructed OUTSIDE loops (eff_depth == 0) -> RETAINED!
+    {
+        let mut f = build_node_fixture();
+        let s_new = f.interns.intern_str("mires_vec_new");
+        let s_push = f.interns.intern_str("mires_vec_push");
+        let s_pop = f.interns.intern_str("mires_vec_pop");
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 21,
+                    local_hash: 4,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: Vec::new(),
+                result: f.t_unit,
+                abi: AbiSignature::default(),
+            },
+        );
+        let v = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 21,
+                            local_hash: 200,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_new,
+                },
+                args: Vec::new(),
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecNew),
+            },
+            f.t_vec,
+            OriginId(0),
+        );
+        emit_push_pop(&mut b, FuncBuilder::ENTRY, &f, s_push, s_pop, v, true);
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        assert!(
+            run_plan(b.finish(), f.interns, &opts, &heap, true)
+                .layouts
+                .contains_key(&f.t_node),
+            "non-loop persistent Vec::new() + push + pop must retain SoA"
+        );
+    }
+
+    // 4. Bulk `Vec::with_capacity(dynamic_n)` + `pop` inside a loop -> RETAINED!
+    {
+        let mut f = build_node_fixture();
+        let s_wcap = f.interns.intern_str("mires_vec_with_capacity");
+        let s_push = f.interns.intern_str("mires_vec_push");
+        let s_pop = f.interns.intern_str("mires_vec_pop");
+        let func = build_loop_driver(5, &f, &|b, body, n_in| {
+            let v = b.op(
+                body,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 21,
+                                local_hash: 203,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_wcap,
+                    },
+                    args: vec![n_in],
+                    track_caller: crate::jir::origin::CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeVecWithCapacity),
+                },
+                f.t_vec,
+                OriginId(0),
+            );
+            emit_push_pop(b, body, &f, s_push, s_pop, v, true);
+        });
+        assert!(
+            run_plan(func, f.interns, &opts, &heap, true)
+                .layouts
+                .contains_key(&f.t_node),
+            "bulk Vec::with_capacity(dynamic) + pop must retain SoA"
+        );
+    }
+
+    // 5. Pure-TypedArray `Vec::new()` + `push` without `pop` (e.g. `Node` / `Particle` inside an
+    //    outer driver loop) -> RETAINED!
+    {
+        let mut f = build_node_fixture();
+        let s_new = f.interns.intern_str("mires_vec_new");
+        let s_push = f.interns.intern_str("mires_vec_push");
+        let s_pop = f.interns.intern_str("mires_vec_pop");
+        let func = build_loop_driver(6, &f, &|b, body, _| {
+            let v = b.op(
+                body,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 21,
+                                local_hash: 200,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_new,
+                    },
+                    args: Vec::new(),
+                    track_caller: crate::jir::origin::CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeVecNew),
+                },
+                f.t_vec,
+                OriginId(0),
+            );
+            emit_push_pop(b, body, &f, s_push, s_pop, v, false);
+        });
+        assert!(
+            run_plan(func, f.interns, &opts, &heap, true)
+                .layouts
+                .contains_key(&f.t_node),
+            "pure-TypedArray Vec::new() without pop must retain SoA"
+        );
+    }
+
+    // 6. `JsRef`-bearing struct with `Vec::new()` directly inside a local loop (`bulk_total == 0`,
+    //    no non-loop `EmptyNew`, even with `pop_count == 0`) -> REJECTED!
+    //    Same `JsRef`-bearing struct constructed via `Vec::new()` at function entry and populated
+    //    in an inner loop (even under an outer benchmark driver loop) -> RETAINED!
+    {
+        let build_jsref_interns =
+            || -> (Interns, TypeId, TypeId, TypeId, TypeId, TypeId, TypeId) {
+                let mut interns = Interns::new();
+                let s_str = interns.intern_str("String");
+                let s_rec = interns.intern_str("JsRefRec");
+                let s_vec = interns.intern_str("Vec");
+                let s_buf = interns.intern_str("buf");
+                let s_len = interns.intern_str("len");
+                let s_label = interns.intern_str("label");
+                let s_val = interns.intern_str("val");
+                let t_unit = TypeId(1);
+                let t_u32 = TypeId(2);
+                let t_bool = TypeId(3);
+                let t_f64 = TypeId(4);
+                let t_str = TypeId(5);
+                let t_rec = TypeId(6);
+                let t_vec = TypeId(7);
+                let t_mut_vec = TypeId(8);
+                interns.types.insert(TypeDescriptor {
+                    id: t_unit,
+                    name: None,
+                    kind: TypeKind::Tuple(Vec::new()),
+                    layout: LayoutFacts::zst(),
+                    js: base_facts(t_unit),
+                });
+                let mut u32_d = TypeDescriptor {
+                    id: t_u32,
+                    name: None,
+                    kind: TypeKind::Integer {
+                        signed: false,
+                        width: IntWidth::W32,
+                    },
+                    layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+                    js: base_facts(t_u32),
+                };
+                u32_d.js.shape = JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                });
+                interns.types.insert(u32_d);
+                interns.types.insert(TypeDescriptor {
+                    id: t_bool,
+                    name: None,
+                    kind: TypeKind::Bool,
+                    layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+                    js: base_facts(t_bool),
+                });
+                interns.types.insert(TypeDescriptor {
+                    id: t_f64,
+                    name: None,
+                    kind: TypeKind::Float(mires_object::jir::types::FloatWidth::F64),
+                    layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(8).unwrap()),
+                    js: base_facts(t_f64),
+                });
+                let mut str_d = TypeDescriptor {
+                    id: t_str,
+                    name: Some(s_str),
+                    kind: TypeKind::Adt {
+                        def: DefinitionId {
+                            crate_id: 22,
+                            local_hash: 1,
+                        },
+                        args: Vec::new(),
+                        abi: NominalAbi::Rust,
+                        boundary: PinnedBoundary::None,
+                        kind: AdtKind::Struct {
+                            name: s_str,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(s_buf),
+                                ty: t_u32,
+                                offset: 0,
+                            }]),
+                            meta: StructMeta {
+                                candidate: StructCandidate::String,
+                                boundary_kind: mires_object::jir::types::StructBoundaryKind::String,
+                                ..StructMeta::default()
+                            },
+                        },
+                    },
+                    layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap())
+                        .with_drop(mires_object::jir::types::DropKind::Structural),
+                    js: base_facts(t_str),
+                };
+                str_d.js.is_indirect = true;
+                str_d.js.needs_clone = true;
+                interns.types.insert(str_d);
+                let mut rec_d = TypeDescriptor {
+                    id: t_rec,
+                    name: Some(s_rec),
+                    kind: TypeKind::Adt {
+                        def: DefinitionId {
+                            crate_id: 22,
+                            local_hash: 2,
+                        },
+                        args: Vec::new(),
+                        abi: NominalAbi::Rust,
+                        boundary: PinnedBoundary::None,
+                        kind: AdtKind::Struct {
+                            name: s_rec,
+                            fields: IndexVec::from(vec![
+                                FieldDescriptor {
+                                    key: FieldKey::Name(s_label),
+                                    ty: t_str,
+                                    offset: 0,
+                                },
+                                FieldDescriptor {
+                                    key: FieldKey::Name(s_val),
+                                    ty: t_f64,
+                                    offset: 12,
+                                },
+                            ]),
+                            meta: StructMeta::default(),
+                        },
+                    },
+                    layout: LayoutFacts::sized(24, std::num::NonZeroU64::new(8).unwrap())
+                        .with_drop(mires_object::jir::types::DropKind::Structural),
+                    js: base_facts(t_rec),
+                };
+                rec_d.js.is_indirect = true;
+                rec_d.js.needs_clone = true;
+                interns.types.insert(rec_d);
+                let mut vec_d = TypeDescriptor {
+                    id: t_vec,
+                    name: Some(s_vec),
+                    kind: TypeKind::Adt {
+                        def: DefinitionId {
+                            crate_id: 22,
+                            local_hash: 3,
+                        },
+                        args: vec![t_rec],
+                        abi: NominalAbi::Rust,
+                        boundary: PinnedBoundary::None,
+                        kind: AdtKind::Struct {
+                            name: s_vec,
+                            fields: IndexVec::from(vec![
+                                FieldDescriptor {
+                                    key: FieldKey::Name(s_buf),
+                                    ty: t_u32,
+                                    offset: 0,
+                                },
+                                FieldDescriptor {
+                                    key: FieldKey::Name(s_len),
+                                    ty: t_u32,
+                                    offset: 4,
+                                },
+                            ]),
+                            meta: StructMeta {
+                                candidate: StructCandidate::Vec(HeapAllocator::Global),
+                                boundary_kind: mires_object::jir::types::StructBoundaryKind::Vec(
+                                    HeapAllocator::Global,
+                                ),
+                                ..StructMeta::default()
+                            },
+                        },
+                    },
+                    layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap())
+                        .with_drop(mires_object::jir::types::DropKind::Structural),
+                    js: base_facts(t_vec),
+                };
+                vec_d.js.is_indirect = true;
+                vec_d.js.needs_clone = true;
+                interns.types.insert(vec_d);
+                let mut mv_d = TypeDescriptor {
+                    id: t_mut_vec,
+                    name: None,
+                    kind: TypeKind::Reference {
+                        pointee: t_vec,
+                        mutable: true,
+                    },
+                    layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+                    js: base_facts(t_mut_vec),
+                };
+                mv_d.js.shape = JsShape::Pointer(PointerForm::Thin);
+                interns.types.insert(mv_d);
+                (interns, t_unit, t_u32, t_bool, t_rec, t_vec, t_mut_vec)
+            };
+
+        let heap_str = enabled_heap(None).with_native_string(true);
+
+        // 6a: `Vec::new()` directly inside a local loop for `JsRef` struct -> REJECTED!
+        let (mut interns, t_unit, t_u32, t_bool, _t_rec, t_vec, _t_mut_vec) = build_jsref_interns();
+        let s_new = interns.intern_str("mires_vec_new");
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 22,
+                    local_hash: 10,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_u32],
+                result: t_unit,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let n_in = b.param(t_u32, OriginId(0));
+        let header = b.block();
+        let body = b.block();
+        let exit = b.block();
+        let c0 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            t_u32,
+            OriginId(0),
+        );
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Goto(BlockTarget::new(header, vec![c0])),
+        );
+        let i = b.block_param(header, t_u32, OriginId(0));
+        let cond = b.op(
+            header,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: i,
+                r: n_in,
+                ty: t_u32,
+            },
+            t_bool,
+            OriginId(0),
+        );
+        b.terminate(
+            header,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: t_bool,
+                cases: vec![SwitchCase {
+                    value: 1,
+                    target: BlockTarget::bare(body),
+                }],
+                default: BlockTarget::bare(exit),
+            },
+        );
+        let _v = b.op(
+            body,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 22,
+                            local_hash: 11,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_new,
+                },
+                args: Vec::new(),
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecNew),
+            },
+            t_vec,
+            OriginId(0),
+        );
+        let c1 = b.op(
+            body,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            t_u32,
+            OriginId(0),
+        );
+        let next_i = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: i,
+                r: c1,
+                ty: t_u32,
+            },
+            t_u32,
+            OriginId(0),
+        );
+        b.terminate(body, RTerm::Goto(BlockTarget::new(header, vec![next_i])));
+        b.terminate(exit, RTerm::Return(None));
+        assert!(
+            run_plan(b.finish(), interns, &opts, &heap_str, true).is_empty(),
+            "loop-local Vec::new() for JsRef-bearing struct must be rejected by profitability"
+        );
+
+        // 6b: `run_once()` creates `Vec::new()` at entry (`local_d == 0`) and pushes in an inner
+        //     loop (`growth_max_eff_depth == 2 > empty_new_max_eff_depth == 1`), called from outer
+        //     driver loop -> RETAINED!
+        let (mut interns, t_unit, t_u32, t_bool, t_rec, t_vec, t_mut_vec) = build_jsref_interns();
+        let s_new = interns.intern_str("mires_vec_new");
+        let s_push = interns.intern_str("mires_vec_push");
+        let s_run = interns.intern_str("run_once");
+        let mut br = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 22,
+                    local_hash: 20,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_u32, t_rec],
+                result: t_unit,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let n_in = br.param(t_u32, OriginId(0));
+        let rec_in = br.param(t_rec, OriginId(0));
+        let v0 = br.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 22,
+                            local_hash: 21,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_new,
+                },
+                args: Vec::new(),
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecNew),
+            },
+            t_vec,
+            OriginId(0),
+        );
+        let cell = br.cell(t_vec, false, OriginId(0));
+        br.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(cell), OriginId(0));
+        br.effect(
+            FuncBuilder::ENTRY,
+            OpKind::CellStore { cell, v: v0 },
+            OriginId(0),
+        );
+        let header = br.block();
+        let body = br.block();
+        let exit = br.block();
+        let c0 = br.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            t_u32,
+            OriginId(0),
+        );
+        br.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Goto(BlockTarget::new(header, vec![c0])),
+        );
+        let i = br.block_param(header, t_u32, OriginId(0));
+        let cond = br.op(
+            header,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: i,
+                r: n_in,
+                ty: t_u32,
+            },
+            t_bool,
+            OriginId(0),
+        );
+        br.terminate(
+            header,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: t_bool,
+                cases: vec![SwitchCase {
+                    value: 1,
+                    target: BlockTarget::bare(body),
+                }],
+                default: BlockTarget::bare(exit),
+            },
+        );
+        let vr = br.op(
+            body,
+            OpKind::BorrowView {
+                root: Root::Cell(cell),
+                path: Vec::new(),
+                mutable: true,
+            },
+            t_mut_vec,
+            OriginId(0),
+        );
+        br.effect(
+            body,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 22,
+                            local_hash: 22,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_push,
+                },
+                args: vec![vr, rec_in],
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecPush),
+            },
+            OriginId(0),
+        );
+        let c1 = br.op(
+            body,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            t_u32,
+            OriginId(0),
+        );
+        let next_i = br.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: i,
+                r: c1,
+                ty: t_u32,
+            },
+            t_u32,
+            OriginId(0),
+        );
+        br.terminate(body, RTerm::Goto(BlockTarget::new(header, vec![next_i])));
+        br.terminate(exit, RTerm::Return(None));
+        let run_once_fn = br.finish();
+
+        let mut bd = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 22,
+                    local_hash: 23,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_u32, t_rec],
+                result: t_unit,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let dn = bd.param(t_u32, OriginId(0));
+        let drec = bd.param(t_rec, OriginId(0));
+        let dh = bd.block();
+        let db = bd.block();
+        let de = bd.block();
+        let dc0 = bd.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            t_u32,
+            OriginId(0),
+        );
+        bd.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Goto(BlockTarget::new(dh, vec![dc0])),
+        );
+        let di = bd.block_param(dh, t_u32, OriginId(0));
+        let dcond = bd.op(
+            dh,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: di,
+                r: dn,
+                ty: t_u32,
+            },
+            t_bool,
+            OriginId(0),
+        );
+        bd.terminate(
+            dh,
+            RTerm::Switch {
+                scrut: dcond,
+                scrut_ty: t_bool,
+                cases: vec![SwitchCase {
+                    value: 1,
+                    target: BlockTarget::bare(db),
+                }],
+                default: BlockTarget::bare(de),
+            },
+        );
+        bd.effect(
+            db,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 22,
+                            local_hash: 20,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_run,
+                },
+                args: vec![dn, drec],
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            OriginId(0),
+        );
+        let dc1 = bd.op(
+            db,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            t_u32,
+            OriginId(0),
+        );
+        let dnext = bd.op(
+            db,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: di,
+                r: dc1,
+                ty: t_u32,
+            },
+            t_u32,
+            OriginId(0),
+        );
+        bd.terminate(db, RTerm::Goto(BlockTarget::new(dh, vec![dnext])));
+        bd.terminate(de, RTerm::Return(None));
+        let driver_fn = bd.finish();
+
+        let mut table = BTreeMap::new();
+        let mut funcs = BTreeMap::new();
+        let mut live = BTreeSet::new();
+        for (nm, f_ir, exp) in [
+            ("driver", driver_fn, false),
+            ("run_once", run_once_fn, false),
+        ] {
+            let jn = JsName::new(nm.to_owned());
+            table.insert(jn.clone(), make_link_item(nm, interns.clone(), exp));
+            funcs.insert(jn.clone(), Ok(f_ir));
+            live.insert(jn);
+        }
+        let soa = plan(
+            &table,
+            &funcs,
+            &BTreeMap::<JsName, ()>::new(),
+            &live,
+            &opts,
+            &heap_str,
+        );
+        assert!(
+            soa.layouts.contains_key(&t_rec),
+            "persistent JsRef buffer built at function entry and grown in inner loop must retain SoA"
+        );
+    }
+}
+
+#[test]
+fn boundary_kind_accepts_pure_rust_stdlib_fields_and_rejects_js_host_and_pinned_boundary() {
+    use crate::plan::native_types::NativeBody;
+    use mires_jsast::jsast;
+    use mires_object::jir::types::{EnumBoundaryKind, StructBoundaryKind};
+
+    enum Case {
+        AllPureStdlib,
+        JsObjectField,
+        HostAnyField,
+        OpaqueEnumField,
+        PinnedHostField,
+        RcCountedOptionField,
+    }
+
+    let run_case = |case: Case| -> Option<Vec<SoaScalar>> {
+        let mut interns = Interns::new();
+        let s_none = interns.intern_str("None");
+        let s_some = interns.intern_str("Some");
+        let s_ok = interns.intern_str("Ok");
+        let s_err = interns.intern_str("Err");
+        let s_f0 = interns.intern_str("_0");
+        let s_buf = interns.intern_str("buf");
+        let s_len = interns.intern_str("len");
+        let s_str = interns.intern_str("String");
+        let s_vec = interns.intern_str("Vec");
+        let s_box = interns.intern_str("Box");
+        let s_rc = interns.intern_str("Rc");
+        let s_opt_f64 = interns.intern_str("OptionF64");
+        let s_opt_rc = interns.intern_str("OptionRc");
+        let s_res = interns.intern_str("ResultU32");
+        let s_bad = interns.intern_str("BadHost");
+        let s_elem = interns.intern_str("Elem");
+        let s_new = interns.intern_str("vec_new");
+
+        let t_unit = TypeId(1);
+        let t_u32 = TypeId(2);
+        let t_f64 = TypeId(3);
+        let t_str = TypeId(4);
+        let t_vec_u32 = TypeId(5);
+        let t_box_u32 = TypeId(6);
+        let t_rc_str = TypeId(7);
+        let t_mut_rc = TypeId(8);
+        let t_opt_f64 = TypeId(9);
+        let t_opt_rc = TypeId(10);
+        let t_res_u32 = TypeId(11);
+        let t_extra = TypeId(12);
+        let t_elem = TypeId(13);
+        let t_vec_elem = TypeId(14);
+
+        interns.types.insert(TypeDescriptor {
+            id: t_unit,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: base_facts(t_unit),
+        });
+        let mut u32_d = TypeDescriptor {
+            id: t_u32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: base_facts(t_u32),
+        };
+        u32_d.js.shape = JsShape::Int(IntFacts {
+            signed: false,
+            width: IntWidth::W32,
+        });
+        interns.types.insert(u32_d);
+        interns.types.insert(TypeDescriptor {
+            id: t_f64,
+            name: None,
+            kind: TypeKind::Float(mires_object::jir::types::FloatWidth::F64),
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(8).unwrap()),
+            js: base_facts(t_f64),
+        });
+
+        let mut str_d = TypeDescriptor {
+            id: t_str,
+            name: Some(s_str),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 23,
+                    local_hash: 1,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_str,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_buf),
+                        ty: t_u32,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta {
+                        candidate: StructCandidate::String,
+                        boundary_kind: StructBoundaryKind::String,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap())
+                .with_drop(mires_object::jir::types::DropKind::Structural),
+            js: base_facts(t_str),
+        };
+        str_d.js.is_indirect = true;
+        str_d.js.needs_clone = true;
+        interns.types.insert(str_d);
+
+        let mut vu32_d = TypeDescriptor {
+            id: t_vec_u32,
+            name: Some(s_vec),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 23,
+                    local_hash: 2,
+                },
+                args: vec![t_u32],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_vec,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_buf),
+                            ty: t_u32,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_len),
+                            ty: t_u32,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        boundary_kind: StructBoundaryKind::Vec(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap())
+                .with_drop(mires_object::jir::types::DropKind::Own),
+            js: base_facts(t_vec_u32),
+        };
+        vu32_d.js.is_indirect = true;
+        vu32_d.js.needs_clone = true;
+        interns.types.insert(vu32_d);
+
+        let mut bu32_d = TypeDescriptor {
+            id: t_box_u32,
+            name: Some(s_box),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 23,
+                    local_hash: 3,
+                },
+                args: vec![t_u32],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_box,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_buf),
+                        ty: t_u32,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Box(HeapAllocator::Global),
+                        boundary_kind: StructBoundaryKind::Box(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap())
+                .with_drop(mires_object::jir::types::DropKind::Own),
+            js: base_facts(t_box_u32),
+        };
+        bu32_d.js.is_indirect = true;
+        bu32_d.js.needs_clone = true;
+        interns.types.insert(bu32_d);
+
+        let mut rc_d = TypeDescriptor {
+            id: t_rc_str,
+            name: Some(s_rc),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 23,
+                    local_hash: 4,
+                },
+                args: vec![t_str],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_rc,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_buf),
+                        ty: t_u32,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Rc(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap())
+                .with_drop(mires_object::jir::types::DropKind::Own),
+            js: base_facts(t_rc_str),
+        };
+        rc_d.js.is_indirect = false;
+        rc_d.js.needs_clone = false;
+        interns.types.insert(rc_d);
+
+        let mut mut_rc_d = TypeDescriptor {
+            id: t_mut_rc,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: t_rc_str,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: base_facts(t_mut_rc),
+        };
+        mut_rc_d.js.shape = JsShape::Pointer(PointerForm::Thin);
+        interns.types.insert(mut_rc_d);
+
+        let mut opt_f64_d = TypeDescriptor {
+            id: t_opt_f64,
+            name: Some(s_opt_f64),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 23,
+                    local_hash: 5,
+                },
+                args: vec![t_f64],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            logical_discr: 0,
+                            fields: IndexVec::new(),
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            logical_discr: 1,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(s_f0),
+                                ty: t_f64,
+                                offset: 0,
+                            }]),
+                        },
+                    ]),
+                    tag_layout: mires_object::jir::types::EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta {
+                        structural_eq: false,
+                        boundary_kind: EnumBoundaryKind::Option,
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(16, std::num::NonZeroU64::new(8).unwrap()),
+            js: base_facts(t_opt_f64),
+        };
+        opt_f64_d.js.is_indirect = true;
+        opt_f64_d.js.needs_clone = true;
+        opt_f64_d.js.shape =
+            JsShape::Enum(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+        interns.types.insert(opt_f64_d);
+
+        let mut opt_rc_d = TypeDescriptor {
+            id: t_opt_rc,
+            name: Some(s_opt_rc),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 23,
+                    local_hash: 6,
+                },
+                args: vec![t_rc_str],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            logical_discr: 0,
+                            fields: IndexVec::new(),
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            logical_discr: 1,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(s_f0),
+                                ty: t_rc_str,
+                                offset: 0,
+                            }]),
+                        },
+                    ]),
+                    tag_layout: mires_object::jir::types::EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta {
+                        structural_eq: false,
+                        boundary_kind: EnumBoundaryKind::Option,
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap())
+                .with_drop(mires_object::jir::types::DropKind::Structural),
+            js: base_facts(t_opt_rc),
+        };
+        opt_rc_d.js.is_indirect = true;
+        opt_rc_d.js.needs_clone = true;
+        opt_rc_d.js.shape =
+            JsShape::Enum(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+        interns.types.insert(opt_rc_d);
+
+        let mut res_d = TypeDescriptor {
+            id: t_res_u32,
+            name: Some(s_res),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 23,
+                    local_hash: 7,
+                },
+                args: vec![t_u32, t_u32],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_ok,
+                            logical_discr: 0,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(s_f0),
+                                ty: t_u32,
+                                offset: 0,
+                            }]),
+                        },
+                        VariantDescriptor {
+                            name: s_err,
+                            logical_discr: 1,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(s_f0),
+                                ty: t_u32,
+                                offset: 0,
+                            }]),
+                        },
+                    ]),
+                    tag_layout: mires_object::jir::types::EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: Some(VariantIdx(0)),
+                    tag_key: None,
+                    meta: EnumMeta {
+                        structural_eq: false,
+                        boundary_kind: EnumBoundaryKind::Result,
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: base_facts(t_res_u32),
+        };
+        res_d.js.is_indirect = true;
+        res_d.js.needs_clone = true;
+        res_d.js.shape =
+            JsShape::Enum(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+        interns.types.insert(res_d);
+
+        let extra_desc = match case {
+            Case::AllPureStdlib | Case::RcCountedOptionField => None,
+            Case::JsObjectField => Some(TypeDescriptor {
+                id: t_extra,
+                name: Some(s_bad),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 23,
+                        local_hash: 8,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_bad,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: t_u32,
+                            offset: 0,
+                        }]),
+                        meta: StructMeta {
+                            boundary_kind: StructBoundaryKind::JsObject,
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+                js: base_facts(t_extra),
+            }),
+            Case::HostAnyField => Some(TypeDescriptor {
+                id: t_extra,
+                name: Some(s_bad),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 23,
+                        local_hash: 8,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_bad,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: t_u32,
+                            offset: 0,
+                        }]),
+                        meta: StructMeta {
+                            boundary_kind: StructBoundaryKind::HostAny,
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+                js: base_facts(t_extra),
+            }),
+            Case::OpaqueEnumField => Some(TypeDescriptor {
+                id: t_extra,
+                name: Some(s_bad),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 23,
+                        local_hash: 8,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Enum {
+                        variants: IndexVec::from(vec![VariantDescriptor {
+                            name: s_none,
+                            logical_discr: 0,
+                            fields: IndexVec::new(),
+                        }]),
+                        tag_layout: mires_object::jir::types::EnumTagLayout::None,
+                        result_ok_variant: None,
+                        tag_key: None,
+                        meta: EnumMeta {
+                            structural_eq: false,
+                            boundary_kind: EnumBoundaryKind::Opaque,
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+                js: base_facts(t_extra),
+            }),
+            Case::PinnedHostField => Some(TypeDescriptor {
+                id: t_extra,
+                name: Some(s_bad),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 23,
+                        local_hash: 8,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::Host,
+                    kind: AdtKind::Struct {
+                        name: s_bad,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: t_u32,
+                            offset: 0,
+                        }]),
+                        meta: StructMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+                js: base_facts(t_extra),
+            }),
+        };
+        let mut elem_fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Name(interns.intern_str("x")),
+                ty: t_f64,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(interns.intern_str("opt_f64")),
+                ty: t_opt_f64,
+                offset: 8,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(interns.intern_str("opt_rc")),
+                ty: t_opt_rc,
+                offset: 24,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(interns.intern_str("name")),
+                ty: t_str,
+                offset: 32,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(interns.intern_str("nums")),
+                ty: t_vec_u32,
+                offset: 44,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(interns.intern_str("boxed")),
+                ty: t_box_u32,
+                offset: 56,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(interns.intern_str("res")),
+                ty: t_res_u32,
+                offset: 64,
+            },
+        ];
+        if let Some(ed) = extra_desc {
+            interns.types.insert(ed);
+            elem_fields.push(FieldDescriptor {
+                key: FieldKey::Name(interns.intern_str("bad")),
+                ty: t_extra,
+                offset: 72,
+            });
+        }
+        let mut elem_d = TypeDescriptor {
+            id: t_elem,
+            name: Some(s_elem),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 23,
+                    local_hash: 9,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_elem,
+                    fields: IndexVec::from(elem_fields),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(80, std::num::NonZeroU64::new(8).unwrap())
+                .with_drop(mires_object::jir::types::DropKind::Structural),
+            js: base_facts(t_elem),
+        };
+        elem_d.js.is_indirect = true;
+        elem_d.js.needs_clone = true;
+        interns.types.insert(elem_d);
+
+        let mut vec_elem_d = TypeDescriptor {
+            id: t_vec_elem,
+            name: Some(s_vec),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 23,
+                    local_hash: 10,
+                },
+                args: vec![t_elem],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_vec,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_buf),
+                            ty: t_u32,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_len),
+                            ty: t_u32,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        boundary_kind: StructBoundaryKind::Vec(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap())
+                .with_drop(mires_object::jir::types::DropKind::Structural),
+            js: base_facts(t_vec_elem),
+        };
+        vec_elem_d.js.is_indirect = true;
+        vec_elem_d.js.needs_clone = true;
+        interns.types.insert(vec_elem_d);
+
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 23,
+                    local_hash: 100,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: Vec::new(),
+                result: t_vec_elem,
+                abi: AbiSignature::default(),
+            },
+        );
+        let v = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 23,
+                            local_hash: 101,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_new,
+                },
+                args: Vec::new(),
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecNew),
+            },
+            t_vec_elem,
+            OriginId(0),
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(v)));
+        let main_fn = b.finish();
+
+        let mut table = BTreeMap::new();
+        let mut funcs = BTreeMap::new();
+        let mut repr_bodies = BTreeMap::new();
+        let mut live = BTreeSet::new();
+
+        let main_name = JsName::new("make_elem_vec".to_owned());
+        table.insert(
+            main_name.clone(),
+            make_link_item("make_elem_vec", interns.clone(), false),
+        );
+        funcs.insert(main_name.clone(), Ok(main_fn));
+        live.insert(main_name);
+
+        let rc_drop_name = JsName::new("rc_drop_str".to_owned());
+        let rc_drop_sig = Signature {
+            arguments: vec![t_mut_rc],
+            result: t_unit,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        };
+        let mut rc_drop_item = make_link_item("rc_drop_str", interns.clone(), false);
+        let rc_drop_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 23,
+                local_hash: 102,
+            },
+            instantiation: 0,
+        };
+        rc_drop_item.jir = crate::item::LinkJir::from_decoded(
+            ItemSummary::synthetic_available(rc_drop_name.clone(), Some(rc_drop_id)),
+            Body::Function(mires_object::jir::semantic::FnBody {
+                item: rc_drop_id,
+                semantic: BodySemantic::Standard(StandardOperation::RcDrop),
+                signature: rc_drop_sig,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+            }),
+            crate::jir::origin::OriginTable::empty(StrId(0)),
+            std::sync::Arc::new(interns),
+        );
+        table.insert(rc_drop_name.clone(), rc_drop_item);
+        let drop_stmts = if matches!(case, Case::RcCountedOptionField) {
+            vec![jsast::assign_stmt(
+                jsast::AssignTarget::member(jsast::id("p0"), "$rc"),
+                jsast::num(0),
+            )]
+        } else {
+            vec![jsast::ret_void()]
+        };
+        repr_bodies.insert(
+            rc_drop_name.clone(),
+            NativeBody {
+                parameters: vec!["p0".to_owned()],
+                statements: drop_stmts,
+            },
+        );
+        live.insert(rc_drop_name);
+
+        let opts = speed_opts();
+        let heap = enabled_heap(None)
+            .with_native_string(true)
+            .with_raw_alloc_reach(crate::analysis::heap::RawAllocReach::None);
+        let soa = plan(&table, &funcs, &repr_bodies, &live, &opts, &heap);
+        soa.layouts
+            .get(&t_elem)
+            .map(|l| l.fields.iter().map(|f| f.scalar).collect())
+    };
+
+    assert_eq!(
+        run_case(Case::AllPureStdlib),
+        Some(vec![
+            SoaScalar::F64,
+            SoaScalar::JsRef,
+            SoaScalar::JsRef,
+            SoaScalar::JsRef,
+            SoaScalar::JsRef,
+            SoaScalar::JsRef,
+            SoaScalar::JsRef,
+        ]),
+        "pure-Rust stdlib BoundaryKind fields (Option, Option<rcfree Rc>, String, Vec, Box, Result) must commit to SoA"
+    );
+    assert_eq!(
+        run_case(Case::JsObjectField),
+        None,
+        "BoundaryKind::JsObject field must fail closed"
+    );
+    assert_eq!(
+        run_case(Case::HostAnyField),
+        None,
+        "BoundaryKind::HostAny field must fail closed"
+    );
+    assert_eq!(
+        run_case(Case::OpaqueEnumField),
+        None,
+        "EnumBoundaryKind::Opaque field must fail closed"
+    );
+    assert_eq!(
+        run_case(Case::PinnedHostField),
+        None,
+        "PinnedBoundary::Host field must fail closed"
+    );
+    assert_eq!(
+        run_case(Case::RcCountedOptionField),
+        None,
+        "Option<Rc<T>> wrapping refcounted (non-rcfree) Rc must fail closed"
+    );
+}
+
+#[test]
+fn phantom_data_and_non_soa_array_ref_unsize_do_not_falsely_disqualify() {
+    use mires_object::jir::interns::BytesId;
+    use mires_object::jir::semantic::{CastKind, HostPayload};
+
+    enum Mode {
+        PhantomHandleHost,
+        PhantomHandleVecHost,
+        RawPointerPhantomHost,
+        UnsizeOptRefArray,
+        UnsizeRefArray,
+        UnsizeRawOptRefArray,
+        UnsizeRawSoaElemArray,
+    }
+
+    let run_mode = |mode: Mode| -> bool {
+        let mut f = build_node_fixture();
+        let s_pd = f.interns.intern_str("PhantomData");
+        let s_handle = f.interns.intern_str("Handle");
+        let s_type = f.interns.intern_str("Type");
+        let s_raw_holder = f.interns.intern_str("RawHolder");
+        let s_vec = f.interns.intern_str("Vec");
+        let s_opt_ref = f.interns.intern_str("OptionRefNode");
+        let s_none = f.interns.intern_str("None");
+        let s_some = f.interns.intern_str("Some");
+        let s_f0 = f.interns.intern_str("_0");
+        let s_f1 = f.interns.intern_str("_1");
+        let s_buf = f.interns.intern_str("buf");
+        let s_len = f.interns.intern_str("len");
+
+        let t_type = TypeId(200);
+        let t_pd_type = TypeId(201);
+        let t_handle = TypeId(202);
+        let t_vec_handle = TypeId(203);
+        let t_raw_u8 = TypeId(204);
+        let t_raw_holder = TypeId(205);
+        let t_opt_ref = TypeId(206);
+        let t_arr4_opt_ref = TypeId(207);
+        let t_sl_opt_ref = TypeId(208);
+        let t_ref_arr4_opt_ref = TypeId(209);
+        let t_ref_sl_opt_ref = TypeId(210);
+        let t_arr4_ref = TypeId(211);
+        let t_sl_ref = TypeId(212);
+        let t_ref_arr4_ref = TypeId(213);
+        let t_ref_sl_ref = TypeId(214);
+        let t_raw_arr4_opt_ref = TypeId(215);
+        let t_raw_sl_opt_ref = TypeId(216);
+        let t_raw_arr2_node = TypeId(217);
+        let t_raw_sl_node = TypeId(218);
+        let t_u8 = TypeId(219);
+
+        f.interns.types.insert(TypeDescriptor {
+            id: t_u8,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+            js: base_facts(t_u8),
+        });
+        let mut raw_u8_d = TypeDescriptor {
+            id: t_raw_u8,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: t_u8,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: base_facts(t_raw_u8),
+        };
+        raw_u8_d.js.shape = JsShape::Pointer(PointerForm::Slot);
+        f.interns.types.insert(raw_u8_d);
+
+        // `struct Type { markers: Vec<Node> }`
+        let mut type_d = TypeDescriptor {
+            id: t_type,
+            name: Some(s_type),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 24,
+                    local_hash: 1,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_type,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_f0),
+                        ty: f.t_vec,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
+            js: base_facts(t_type),
+        };
+        type_d.js.is_indirect = true;
+        f.interns.types.insert(type_d);
+
+        // `PhantomData<Type>` (ZST with `args: [Type]`)
+        f.interns.types.insert(TypeDescriptor {
+            id: t_pd_type,
+            name: Some(s_pd),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 24,
+                    local_hash: 2,
+                },
+                args: vec![t_type],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_pd,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::zst(),
+            js: base_facts(t_pd_type),
+        });
+
+        // `Handle<Type>(u32, PhantomData<Type>)`
+        let mut handle_d = TypeDescriptor {
+            id: t_handle,
+            name: Some(s_handle),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 24,
+                    local_hash: 3,
+                },
+                args: vec![t_type],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_handle,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: f.t_u32,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_f1),
+                            ty: t_pd_type,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: base_facts(t_handle),
+        };
+        handle_d.js.is_indirect = true;
+        f.interns.types.insert(handle_d);
+
+        // `Vec<Handle<Type>, Global>`
+        let mut vh_d = TypeDescriptor {
+            id: t_vec_handle,
+            name: Some(s_vec),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 24,
+                    local_hash: 4,
+                },
+                args: vec![t_handle],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_vec,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_buf),
+                            ty: f.t_u32,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_len),
+                            ty: f.t_u32,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
+            js: base_facts(t_vec_handle),
+        };
+        vh_d.js.is_indirect = true;
+        f.interns.types.insert(vh_d);
+
+        // `RawHolder<Type>(*const u8, PhantomData<Type>)` — type-erased raw pointer container!
+        let mut rh_d = TypeDescriptor {
+            id: t_raw_holder,
+            name: Some(s_raw_holder),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 24,
+                    local_hash: 5,
+                },
+                args: vec![t_type],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_raw_holder,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: t_raw_u8,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_f1),
+                            ty: t_pd_type,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: base_facts(t_raw_holder),
+        };
+        rh_d.js.is_indirect = true;
+        f.interns.types.insert(rh_d);
+
+        // `Option<&Node>` + `[Option<&Node>; 4]` + `[Option<&Node>]` + `[&Node; 4]` + `[&Node]`
+        let mut opt_ref_d = TypeDescriptor {
+            id: t_opt_ref,
+            name: Some(s_opt_ref),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 24,
+                    local_hash: 6,
+                },
+                args: vec![f.t_ref_node],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            logical_discr: 0,
+                            fields: IndexVec::new(),
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            logical_discr: 1,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(s_f0),
+                                ty: f.t_ref_node,
+                                offset: 0,
+                            }]),
+                        },
+                    ]),
+                    tag_layout: mires_object::jir::types::EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta {
+                        structural_eq: false,
+                        boundary_kind: mires_object::jir::types::EnumBoundaryKind::Option,
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: base_facts(t_opt_ref),
+        };
+        opt_ref_d.js.is_indirect = false;
+        f.interns.types.insert(opt_ref_d);
+
+        let add_arr = |interns: &mut Interns, id: TypeId, element: TypeId, length: u64| {
+            let mut d = TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Array { element, length },
+                layout: LayoutFacts::sized(length * 4, std::num::NonZeroU64::new(4).unwrap()),
+                js: base_facts(id),
+            };
+            d.js.is_indirect = true;
+            interns.types.insert(d);
+        };
+        let add_slice = |interns: &mut Interns, id: TypeId, element: TypeId| {
+            interns.types.insert(TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Slice(element),
+                layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(4).unwrap()),
+                js: base_facts(id),
+            });
+        };
+        let add_ptr =
+            |interns: &mut Interns, id: TypeId, pointee: TypeId, raw: bool, form: PointerForm| {
+                let mut d = TypeDescriptor {
+                    id,
+                    name: None,
+                    kind: if raw {
+                        TypeKind::RawPointer {
+                            pointee,
+                            mutable: false,
+                        }
+                    } else {
+                        TypeKind::Reference {
+                            pointee,
+                            mutable: false,
+                        }
+                    },
+                    layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+                    js: base_facts(id),
+                };
+                d.js.shape = JsShape::Pointer(form);
+                interns.types.insert(d);
+            };
+
+        add_arr(&mut f.interns, t_arr4_opt_ref, t_opt_ref, 4);
+        add_slice(&mut f.interns, t_sl_opt_ref, t_opt_ref);
+        add_ptr(
+            &mut f.interns,
+            t_ref_arr4_opt_ref,
+            t_arr4_opt_ref,
+            false,
+            PointerForm::Thin,
+        );
+        add_ptr(
+            &mut f.interns,
+            t_ref_sl_opt_ref,
+            t_sl_opt_ref,
+            false,
+            PointerForm::FatSlice,
+        );
+        add_arr(&mut f.interns, t_arr4_ref, f.t_ref_node, 4);
+        add_slice(&mut f.interns, t_sl_ref, f.t_ref_node);
+        add_ptr(
+            &mut f.interns,
+            t_ref_arr4_ref,
+            t_arr4_ref,
+            false,
+            PointerForm::Thin,
+        );
+        add_ptr(
+            &mut f.interns,
+            t_ref_sl_ref,
+            t_sl_ref,
+            false,
+            PointerForm::FatSlice,
+        );
+        add_ptr(
+            &mut f.interns,
+            t_raw_arr4_opt_ref,
+            t_arr4_opt_ref,
+            true,
+            PointerForm::Slot,
+        );
+        add_ptr(
+            &mut f.interns,
+            t_raw_sl_opt_ref,
+            t_sl_opt_ref,
+            true,
+            PointerForm::FatSlice,
+        );
+        add_ptr(
+            &mut f.interns,
+            t_raw_arr2_node,
+            f.t_arr2_node,
+            true,
+            PointerForm::Slot,
+        );
+        add_ptr(
+            &mut f.interns,
+            t_raw_sl_node,
+            f.t_slice,
+            true,
+            PointerForm::FatSlice,
+        );
+
+        let mut func = build_clean_func(&mut f);
+        let push_val = |func: &mut Func, ty: TypeId| -> ValueId {
+            let v = ValueId(func.values.len() as u32);
+            func.values.push(crate::jir::repr::ValueDef {
+                ty,
+                carrier: Carrier::Baseline,
+                origin: OriginId(0),
+            });
+            v
+        };
+        match mode {
+            Mode::PhantomHandleHost => {
+                let h = push_val(&mut func, t_handle);
+                func.blocks[RBlockId(0)].plain_ops.push(Op {
+                    result: None,
+                    kind: OpKind::Host {
+                        payload: HostPayload::Extern(BytesId(0)),
+                        args: vec![h],
+                    },
+                    origin: OriginId(0),
+                });
+            }
+            Mode::PhantomHandleVecHost => {
+                let vh = push_val(&mut func, t_vec_handle);
+                func.blocks[RBlockId(0)].plain_ops.push(Op {
+                    result: None,
+                    kind: OpKind::Host {
+                        payload: HostPayload::Extern(BytesId(0)),
+                        args: vec![vh],
+                    },
+                    origin: OriginId(0),
+                });
+            }
+            Mode::RawPointerPhantomHost => {
+                let rh = push_val(&mut func, t_raw_holder);
+                func.blocks[RBlockId(0)].plain_ops.push(Op {
+                    result: None,
+                    kind: OpKind::Host {
+                        payload: HostPayload::Extern(BytesId(0)),
+                        args: vec![rh],
+                    },
+                    origin: OriginId(0),
+                });
+            }
+            Mode::UnsizeOptRefArray => {
+                let src = push_val(&mut func, t_ref_arr4_opt_ref);
+                let dst = push_val(&mut func, t_ref_sl_opt_ref);
+                func.blocks[RBlockId(0)].plain_ops.push(Op {
+                    result: Some(dst),
+                    kind: OpKind::Cast {
+                        kind: CastKind::PointerCoercion,
+                        v: src,
+                        from: t_ref_arr4_opt_ref,
+                        to: t_ref_sl_opt_ref,
+                    },
+                    origin: OriginId(0),
+                });
+            }
+            Mode::UnsizeRefArray => {
+                let src = push_val(&mut func, t_ref_arr4_ref);
+                let dst = push_val(&mut func, t_ref_sl_ref);
+                func.blocks[RBlockId(0)].plain_ops.push(Op {
+                    result: Some(dst),
+                    kind: OpKind::Cast {
+                        kind: CastKind::PointerCoercion,
+                        v: src,
+                        from: t_ref_arr4_ref,
+                        to: t_ref_sl_ref,
+                    },
+                    origin: OriginId(0),
+                });
+            }
+            Mode::UnsizeRawOptRefArray => {
+                let src = push_val(&mut func, t_raw_arr4_opt_ref);
+                let dst = push_val(&mut func, t_raw_sl_opt_ref);
+                func.blocks[RBlockId(0)].plain_ops.push(Op {
+                    result: Some(dst),
+                    kind: OpKind::Cast {
+                        kind: CastKind::PointerCoercion,
+                        v: src,
+                        from: t_raw_arr4_opt_ref,
+                        to: t_raw_sl_opt_ref,
+                    },
+                    origin: OriginId(0),
+                });
+            }
+            Mode::UnsizeRawSoaElemArray => {
+                let src = push_val(&mut func, t_raw_arr2_node);
+                let dst = push_val(&mut func, t_raw_sl_node);
+                func.blocks[RBlockId(0)].plain_ops.push(Op {
+                    result: Some(dst),
+                    kind: OpKind::Cast {
+                        kind: CastKind::PointerCoercion,
+                        v: src,
+                        from: t_raw_arr2_node,
+                        to: t_raw_sl_node,
+                    },
+                    origin: OriginId(0),
+                });
+            }
+        }
+
+        let heap = enabled_heap(None);
+        run_plan(func, f.interns, &speed_opts(), &heap, true)
+            .layouts
+            .contains_key(&f.t_node)
+    };
+
+    assert!(
+        run_mode(Mode::PhantomHandleHost),
+        "OpKind::Host on Handle<Type>(u32, PhantomData<Type>) must NOT taint SoA candidate"
+    );
+    assert!(
+        run_mode(Mode::PhantomHandleVecHost),
+        "OpKind::Host on Vec<Handle<Type>> must NOT taint SoA candidate through PhantomData"
+    );
+    assert!(
+        !run_mode(Mode::RawPointerPhantomHost),
+        "type-erased RawHolder<Type>(*const u8, PhantomData<Type>) must still fail closed"
+    );
+    assert!(
+        run_mode(Mode::UnsizeOptRefArray),
+        "&[Option<&T>; 4] -> &[Option<&T>] array-to-slice coercion must NOT disqualify T"
+    );
+    assert!(
+        run_mode(Mode::UnsizeRefArray),
+        "&[&T; 4] -> &[&T] array-to-slice coercion must NOT disqualify T"
+    );
+    assert!(
+        run_mode(Mode::UnsizeRawOptRefArray),
+        "*const [Option<&T>; 4] -> *const [Option<&T>] coercion must NOT disqualify T"
+    );
+    assert!(
+        !run_mode(Mode::UnsizeRawSoaElemArray),
+        "*const [T; 2] -> *const [T] raw-pointer coercion on SoA element array must fail closed"
+    );
+}
+
+#[test]
+fn zero_niche_u32_packs_link_into_single_array_buffer_and_executes_in_node() {
+    use mires_object::jir::types::{
+        EnumBoundaryKind, EnumTagLayout, Niche, SpecializedEnumRepr, StructBoundaryKind,
+        TransparentField,
+    };
+
+    let mut interns = Interns::new();
+    let s_nz = interns.intern_str("NonZeroU32");
+    let s_id = interns.intern_str("LinkId");
+    let s_opt_id = interns.intern_str("OptionLinkId");
+    let s_opt_u32 = interns.intern_str("OptionU32");
+    let s_opt_link = interns.intern_str("OptionLink");
+    let s_link = interns.intern_str("Link");
+    let s_pair = interns.intern_str("OptPair");
+    let s_vec = interns.intern_str("Vec");
+    let s_none = interns.intern_str("None");
+    let s_some = interns.intern_str("Some");
+    let s_f0 = interns.intern_str("_0");
+    let s_buf = interns.intern_str("buf");
+    let s_len = interns.intern_str("len");
+    let s_version = interns.intern_str("version");
+    let s_dep = interns.intern_str("dep");
+    let s_sub = interns.intern_str("sub");
+    let s_prev_sub = interns.intern_str("prev_sub");
+    let s_next_sub = interns.intern_str("next_sub");
+    let s_prev_dep = interns.intern_str("prev_dep");
+    let s_next_dep = interns.intern_str("next_dep");
+    let s_new = interns.intern_str("vec_new");
+    let s_push = interns.intern_str("vec_push");
+    let s_pop = interns.intern_str("vec_pop");
+    let s_as_slice = interns.intern_str("vec_as_slice");
+    let s_as_mut_slice = interns.intern_str("vec_as_mut_slice");
+    let s_zeroed = interns.intern_str("vec_zeroed");
+    let s_escape_opt = interns.intern_str("escape_opt");
+
+    let t_unit = TypeId(1);
+    let t_u32 = TypeId(2);
+    let t_pat_nz = TypeId(3);
+    let t_nz = TypeId(4);
+    let t_link_id = TypeId(5);
+    let t_opt_id = TypeId(6);
+    let t_link = TypeId(7);
+    let t_vec = TypeId(8);
+    let t_ref_vec = TypeId(9);
+    let t_mut_vec = TypeId(10);
+    let t_slice = TypeId(11);
+    let t_ref_slice = TypeId(12);
+    let t_mut_slice = TypeId(13);
+    let t_ref_opt_id = TypeId(14);
+    let t_mut_opt_id = TypeId(15);
+    let t_raw_opt_id = TypeId(16);
+    let t_ref_link_id = TypeId(17);
+    let t_opt_link = TypeId(18);
+    let t_ref_link = TypeId(19);
+    let t_opt_u32 = TypeId(20);
+    let t_pair = TypeId(21);
+    let t_vec_pair = TypeId(22);
+    let t_ref_pair_slice = TypeId(23);
+    let t_pair_slice = TypeId(24);
+    let t_ref_vec_pair = TypeId(25);
+
+    interns.types.insert(TypeDescriptor {
+        id: t_unit,
+        name: None,
+        kind: TypeKind::Tuple(Vec::new()),
+        layout: LayoutFacts::zst(),
+        js: base_facts(t_unit),
+    });
+    let mut u32_d = TypeDescriptor {
+        id: t_u32,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: base_facts(t_u32),
+    };
+    u32_d.js.shape = JsShape::Int(IntFacts {
+        signed: false,
+        width: IntWidth::W32,
+    });
+    interns.types.insert(u32_d);
+
+    let mut pat_d = TypeDescriptor {
+        id: t_pat_nz,
+        name: None,
+        kind: TypeKind::Pattern(t_u32),
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: base_facts(t_u32),
+    };
+    pat_d.js.shape = JsShape::Int(IntFacts {
+        signed: false,
+        width: IntWidth::W32,
+    });
+    interns.types.insert(pat_d);
+
+    let mut nz_d = TypeDescriptor {
+        id: t_nz,
+        name: Some(s_nz),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 25,
+                local_hash: 1,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_nz,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Transparent,
+                    ty: t_pat_nz,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: base_facts(t_u32),
+    };
+    nz_d.js.transparent = Some(TransparentField {
+        field: FieldIdx(0),
+        ty: t_pat_nz,
+    });
+    nz_d.js.shape = JsShape::Int(IntFacts {
+        signed: false,
+        width: IntWidth::W32,
+    });
+    interns.types.insert(nz_d);
+
+    let mut id_d = TypeDescriptor {
+        id: t_link_id,
+        name: Some(s_id),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 25,
+                local_hash: 2,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_id,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Transparent,
+                    ty: t_nz,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: base_facts(t_u32),
+    };
+    id_d.js.transparent = Some(TransparentField {
+        field: FieldIdx(0),
+        ty: t_nz,
+    });
+    id_d.js.shape = JsShape::Int(IntFacts {
+        signed: false,
+        width: IntWidth::W32,
+    });
+    interns.types.insert(id_d);
+
+    // Real rustc shape for `Option<LinkId>`: `BoundaryKind::Option`, `EnumTagLayout::Niche` with
+    // `niche_start == 0` and `valid_range == (1, u32::MAX)`, plus `SpecializedEnumRepr::NullNiche`.
+    let mut opt_id_d = TypeDescriptor {
+        id: t_opt_id,
+        name: Some(s_opt_id),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 25,
+                local_hash: 3,
+            },
+            args: vec![t_link_id],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Enum {
+                variants: IndexVec::from(vec![
+                    VariantDescriptor {
+                        name: s_none,
+                        logical_discr: 0,
+                        fields: IndexVec::new(),
+                    },
+                    VariantDescriptor {
+                        name: s_some,
+                        logical_discr: 1,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: t_link_id,
+                            offset: 0,
+                        }]),
+                    },
+                ]),
+                tag_layout: EnumTagLayout::Niche(Niche {
+                    untagged_variant: VariantIdx(1),
+                    niche_field: vec![FieldIdx(0)],
+                    niche_start: 0,
+                    valid_range: (1, u128::from(u32::MAX)),
+                }),
+                result_ok_variant: None,
+                tag_key: None,
+                meta: EnumMeta {
+                    structural_eq: false,
+                    boundary_kind: EnumBoundaryKind::Option,
+                },
+            },
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: base_facts(t_opt_id),
+    };
+    opt_id_d.js.is_indirect = false;
+    opt_id_d.js.needs_clone = false;
+    opt_id_d.js.shape =
+        JsShape::Enum(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+    interns.types.insert(opt_id_d);
+    interns.types.set_specialized_enum_repr(
+        t_opt_id,
+        SpecializedEnumRepr::NullNiche {
+            none_variant: VariantIdx(0),
+            some_variant: VariantIdx(1),
+        },
+    );
+
+    // Negative control: `Option<u32>` with `Direct` tag layout (0 IS a valid `Some(0)` value!).
+    let mut opt_u32_d = TypeDescriptor {
+        id: t_opt_u32,
+        name: Some(s_opt_u32),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 25,
+                local_hash: 4,
+            },
+            args: vec![t_u32],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Enum {
+                variants: IndexVec::from(vec![
+                    VariantDescriptor {
+                        name: s_none,
+                        logical_discr: 0,
+                        fields: IndexVec::new(),
+                    },
+                    VariantDescriptor {
+                        name: s_some,
+                        logical_discr: 1,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: t_u32,
+                            offset: 0,
+                        }]),
+                    },
+                ]),
+                tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                result_ok_variant: None,
+                tag_key: None,
+                meta: EnumMeta {
+                    structural_eq: false,
+                    boundary_kind: EnumBoundaryKind::Option,
+                },
+            },
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: base_facts(t_opt_u32),
+    };
+    opt_u32_d.js.is_indirect = false;
+    opt_u32_d.js.needs_clone = false;
+    opt_u32_d.js.shape =
+        JsShape::Enum(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+    interns.types.insert(opt_u32_d);
+    interns.types.set_specialized_enum_repr(
+        t_opt_u32,
+        SpecializedEnumRepr::NullNiche {
+            none_variant: VariantIdx(0),
+            some_variant: VariantIdx(1),
+        },
+    );
+
+    // `Link { version: u32, dep: LinkId, sub: LinkId, prev_sub, next_sub, prev_dep, next_dep }`
+    let mut link_d = TypeDescriptor {
+        id: t_link,
+        name: Some(s_link),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 25,
+                local_hash: 5,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_link,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_version),
+                        ty: t_u32,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_dep),
+                        ty: t_link_id,
+                        offset: 4,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_sub),
+                        ty: t_link_id,
+                        offset: 8,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_prev_sub),
+                        ty: t_opt_id,
+                        offset: 12,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_next_sub),
+                        ty: t_opt_id,
+                        offset: 16,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_prev_dep),
+                        ty: t_opt_id,
+                        offset: 20,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_next_dep),
+                        ty: t_opt_id,
+                        offset: 24,
+                    },
+                ]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(28, std::num::NonZeroU64::new(4).unwrap()),
+        js: base_facts(t_link),
+    };
+    link_d.js.is_indirect = true;
+    link_d.js.needs_clone = true;
+    interns.types.insert(link_d);
+
+    let mut vec_d = TypeDescriptor {
+        id: t_vec,
+        name: Some(s_vec),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 25,
+                local_hash: 6,
+            },
+            args: vec![t_link],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_vec,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_buf),
+                        ty: t_u32,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_len),
+                        ty: t_u32,
+                        offset: 4,
+                    },
+                ]),
+                meta: StructMeta {
+                    candidate: StructCandidate::Vec(HeapAllocator::Global),
+                    boundary_kind: StructBoundaryKind::Vec(HeapAllocator::Global),
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
+        js: base_facts(t_vec),
+    };
+    vec_d.js.is_indirect = true;
+    vec_d.js.needs_clone = true;
+    interns.types.insert(vec_d);
+
+    let mut opt_link_d = TypeDescriptor {
+        id: t_opt_link,
+        name: Some(s_opt_link),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 25,
+                local_hash: 7,
+            },
+            args: vec![t_link],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Enum {
+                variants: IndexVec::from(vec![
+                    VariantDescriptor {
+                        name: s_none,
+                        logical_discr: 0,
+                        fields: IndexVec::new(),
+                    },
+                    VariantDescriptor {
+                        name: s_some,
+                        logical_discr: 1,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: t_link,
+                            offset: 0,
+                        }]),
+                    },
+                ]),
+                tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                result_ok_variant: None,
+                tag_key: None,
+                meta: EnumMeta {
+                    structural_eq: false,
+                    boundary_kind: EnumBoundaryKind::Option,
+                },
+            },
+        },
+        layout: LayoutFacts::sized(32, std::num::NonZeroU64::new(4).unwrap()),
+        js: base_facts(t_opt_link),
+    };
+    opt_link_d.js.is_indirect = false;
+    opt_link_d.js.needs_clone = true;
+    opt_link_d.js.shape =
+        JsShape::Enum(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+    interns.types.insert(opt_link_d);
+    interns.types.set_specialized_enum_repr(
+        t_opt_link,
+        SpecializedEnumRepr::NullNiche {
+            none_variant: VariantIdx(0),
+            some_variant: VariantIdx(1),
+        },
+    );
+
+    interns.types.insert(TypeDescriptor {
+        id: t_slice,
+        name: None,
+        kind: TypeKind::Slice(t_link),
+        layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(4).unwrap()),
+        js: base_facts(t_slice),
+    });
+    let add_ptr = |interns: &mut Interns,
+                   id: TypeId,
+                   pointee: TypeId,
+                   mutable: bool,
+                   raw: bool,
+                   form: PointerForm| {
+        let mut d = TypeDescriptor {
+            id,
+            name: None,
+            kind: if raw {
+                TypeKind::RawPointer { pointee, mutable }
+            } else {
+                TypeKind::Reference { pointee, mutable }
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: base_facts(id),
+        };
+        d.js.shape = JsShape::Pointer(form);
+        interns.types.insert(d);
+    };
+    add_ptr(
+        &mut interns,
+        t_ref_vec,
+        t_vec,
+        false,
+        false,
+        PointerForm::Thin,
+    );
+    add_ptr(
+        &mut interns,
+        t_mut_vec,
+        t_vec,
+        true,
+        false,
+        PointerForm::Thin,
+    );
+    add_ptr(
+        &mut interns,
+        t_ref_slice,
+        t_slice,
+        false,
+        false,
+        PointerForm::FatSlice,
+    );
+    add_ptr(
+        &mut interns,
+        t_mut_slice,
+        t_slice,
+        true,
+        false,
+        PointerForm::FatSlice,
+    );
+    add_ptr(
+        &mut interns,
+        t_ref_opt_id,
+        t_opt_id,
+        false,
+        false,
+        PointerForm::Slot,
+    );
+    add_ptr(
+        &mut interns,
+        t_mut_opt_id,
+        t_opt_id,
+        true,
+        false,
+        PointerForm::Slot,
+    );
+    add_ptr(
+        &mut interns,
+        t_raw_opt_id,
+        t_opt_id,
+        false,
+        true,
+        PointerForm::Slot,
+    );
+    add_ptr(
+        &mut interns,
+        t_ref_link_id,
+        t_link_id,
+        false,
+        false,
+        PointerForm::Slot,
+    );
+    add_ptr(
+        &mut interns,
+        t_ref_link,
+        t_link,
+        false,
+        false,
+        PointerForm::Thin,
+    );
+
+    // 2-field `OptPair { a: Option<LinkId>, b: Option<LinkId> }` for testing all-escaped fail-closed.
+    let mut pair_d = TypeDescriptor {
+        id: t_pair,
+        name: Some(s_pair),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 25,
+                local_hash: 8,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_pair,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_prev_sub),
+                        ty: t_opt_id,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_next_sub),
+                        ty: t_opt_id,
+                        offset: 4,
+                    },
+                ]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: base_facts(t_pair),
+    };
+    pair_d.js.is_indirect = true;
+    pair_d.js.needs_clone = true;
+    interns.types.insert(pair_d);
+    let mut vec_pair_d = TypeDescriptor {
+        id: t_vec_pair,
+        name: Some(s_vec),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 25,
+                local_hash: 9,
+            },
+            args: vec![t_pair],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_vec,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_buf),
+                        ty: t_u32,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_len),
+                        ty: t_u32,
+                        offset: 4,
+                    },
+                ]),
+                meta: StructMeta {
+                    candidate: StructCandidate::Vec(HeapAllocator::Global),
+                    boundary_kind: StructBoundaryKind::Vec(HeapAllocator::Global),
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
+        js: base_facts(t_vec_pair),
+    };
+    vec_pair_d.js.is_indirect = true;
+    vec_pair_d.js.needs_clone = true;
+    interns.types.insert(vec_pair_d);
+    interns.types.insert(TypeDescriptor {
+        id: t_pair_slice,
+        name: None,
+        kind: TypeKind::Slice(t_pair),
+        layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(4).unwrap()),
+        js: base_facts(t_pair_slice),
+    });
+    add_ptr(
+        &mut interns,
+        t_ref_vec_pair,
+        t_vec_pair,
+        false,
+        false,
+        PointerForm::Thin,
+    );
+    add_ptr(
+        &mut interns,
+        t_ref_pair_slice,
+        t_pair_slice,
+        false,
+        false,
+        PointerForm::FatSlice,
+    );
+
+    // Verify `Option<u32>` (without `Niche` `valid_range >= 1`) is NOT classified as `ZeroNicheU32`.
+    let heap = enabled_heap(None);
+    assert_eq!(
+        discover::classify_raw_scalar(&interns.types, &interns, t_opt_u32, t_link, 3, &heap),
+        None,
+        "Option<u32> where 0 is a valid Some(0) payload must NEVER classify as ZeroNicheU32"
+    );
+    assert_eq!(
+        discover::classify_raw_scalar(&interns.types, &interns, t_opt_id, t_link, 3, &heap),
+        Some(SoaScalar::ZeroNicheU32),
+        "Option<LinkId> with Niche(niche_start=0, valid_range=1..=u32::MAX) + NullNiche must classify as ZeroNicheU32"
+    );
+
+    let mk_opt_val = |b: &mut FuncBuilder, blk: RBlockId, val: Option<u32>| -> ValueId {
+        match val {
+            Some(n) => {
+                let c = b.op(
+                    blk,
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: u128::from(n),
+                        width: IntWidth::W32,
+                    }),
+                    t_link_id,
+                    OriginId(0),
+                );
+                b.op(
+                    blk,
+                    OpKind::Aggregate {
+                        ty: t_opt_id,
+                        variant: 1,
+                        active_field: None,
+                        fields: vec![c],
+                    },
+                    t_opt_id,
+                    OriginId(0),
+                )
+            }
+            None => b.op(
+                blk,
+                OpKind::Aggregate {
+                    ty: t_opt_id,
+                    variant: 0,
+                    active_field: None,
+                    fields: Vec::new(),
+                },
+                t_opt_id,
+                OriginId(0),
+            ),
+        }
+    };
+
+    // Main builder function: pushes 5 `Link`s (covering None, 1, 0x7FFF_FFFF, 0x8000_0000, u32::MAX),
+    // exercises zeroed(6), and returns the Vec.
+    let build_links_fn = {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 25,
+                    local_hash: 50,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: Vec::new(),
+                result: t_vec,
+                abi: AbiSignature::default(),
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let v0 = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 25,
+                            local_hash: 10,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_new,
+                },
+                args: Vec::new(),
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecNew),
+            },
+            t_vec,
+            OriginId(0),
+        );
+        let cell = b.cell(t_vec, false, OriginId(0));
+        b.effect(e, OpKind::CellAlloc(cell), OriginId(0));
+        b.effect(e, OpKind::CellStore { cell, v: v0 }, OriginId(0));
+
+        type LinkRow = (
+            u32,
+            u32,
+            u32,
+            Option<u32>,
+            Option<u32>,
+            Option<u32>,
+            Option<u32>,
+        );
+        let rows: [LinkRow; 5] = [
+            (1, 10, 20, None, Some(2), None, Some(1)),
+            (
+                2,
+                11,
+                21,
+                Some(1),
+                Some(0x7FFF_FFFF),
+                Some(0x8000_0000),
+                None,
+            ),
+            (3, 12, 22, Some(0x8000_0000), None, Some(u32::MAX), Some(3)),
+            (4, 13, 23, Some(u32::MAX), Some(5), None, None),
+            (
+                u32::MAX,
+                0x8000_0000,
+                u32::MAX,
+                Some(4),
+                None,
+                Some(0x8000_0000),
+                Some(u32::MAX),
+            ),
+        ];
+        for (ver, dep, sub, ps, ns, pd, nd) in rows {
+            let v_ver = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: u128::from(ver),
+                    width: IntWidth::W32,
+                }),
+                t_u32,
+                OriginId(0),
+            );
+            let v_dep = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: u128::from(dep),
+                    width: IntWidth::W32,
+                }),
+                t_link_id,
+                OriginId(0),
+            );
+            let v_sub = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: u128::from(sub),
+                    width: IntWidth::W32,
+                }),
+                t_link_id,
+                OriginId(0),
+            );
+            let v_ps = mk_opt_val(&mut b, e, ps);
+            let v_ns = mk_opt_val(&mut b, e, ns);
+            let v_pd = mk_opt_val(&mut b, e, pd);
+            let v_nd = mk_opt_val(&mut b, e, nd);
+            let elem = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: t_link,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![v_ver, v_dep, v_sub, v_ps, v_ns, v_pd, v_nd],
+                },
+                t_link,
+                OriginId(0),
+            );
+            let vr = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                t_mut_vec,
+                OriginId(0),
+            );
+            b.effect(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 25,
+                                local_hash: 11,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_push,
+                    },
+                    args: vec![vr, elem],
+                    track_caller: crate::jir::origin::CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeVecPush),
+                },
+                OriginId(0),
+            );
+        }
+        let c6 = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 6,
+                width: IntWidth::W32,
+            }),
+            t_u32,
+            OriginId(0),
+        );
+        let _z = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 25,
+                            local_hash: 12,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_zeroed,
+                },
+                args: vec![c6],
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecFromElemZeroed),
+            },
+            t_vec,
+            OriginId(0),
+        );
+        let v_out = b.op(e, OpKind::CellLoad(cell), t_vec, OriginId(0));
+        b.terminate(e, RTerm::Return(Some(v_out)));
+        b.finish()
+    };
+
+    // Helper 1: `swap_prev_sub(&mut Vec<Link>, idx: u32, new_val: Option<LinkId>) -> Option<LinkId>`
+    // Exercises non-inline multi-use `BorrowView(&mut v[idx].prev_sub)` -> `Deref` + `StoreThrough`!
+    let swap_prev_sub_fn = {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 25,
+                    local_hash: 51,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_mut_vec, t_u32, t_opt_id],
+                result: t_opt_id,
+                abi: AbiSignature {
+                    parameters: 3,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let vp = b.param(t_mut_vec, OriginId(0));
+        let idx = b.param(t_u32, OriginId(0));
+        let new_val = b.param(t_opt_id, OriginId(0));
+        let sl = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 25,
+                            local_hash: 13,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_as_mut_slice,
+                },
+                args: vec![vp],
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecAsMutSlice),
+            },
+            t_mut_slice,
+            OriginId(0),
+        );
+        let r = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(sl),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Index(idx),
+                    Proj::Field {
+                        field: 3,
+                        ty: t_opt_id,
+                    },
+                ],
+                mutable: true,
+            },
+            t_mut_opt_id,
+            OriginId(0),
+        );
+        let old = b.op(e, OpKind::Deref(r), t_opt_id, OriginId(0));
+        b.effect(e, OpKind::StoreThrough { ptr: r, v: new_val }, OriginId(0));
+        b.terminate(e, RTerm::Return(Some(old)));
+        b.finish()
+    };
+
+    // Helper 2: `read_unwrapped_prev_dep(&Vec<Link>, idx: u32) -> LinkId`
+    // Exercises `BorrowView([Deref, Index(idx), Field(prev_dep), Downcast(1), Field(0)])` + `Deref`!
+    let read_unwrapped_fn = {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 25,
+                    local_hash: 52,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_ref_vec, t_u32],
+                result: t_link_id,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let vp = b.param(t_ref_vec, OriginId(0));
+        let idx = b.param(t_u32, OriginId(0));
+        let sl = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 25,
+                            local_hash: 14,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_as_slice,
+                },
+                args: vec![vp],
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecAsSlice),
+            },
+            t_ref_slice,
+            OriginId(0),
+        );
+        let p = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(sl),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Index(idx),
+                    Proj::Field {
+                        field: 5,
+                        ty: t_opt_id,
+                    },
+                    Proj::Downcast { variant: 1 },
+                    Proj::Field {
+                        field: 0,
+                        ty: t_link_id,
+                    },
+                ],
+                mutable: false,
+            },
+            t_ref_link_id,
+            OriginId(0),
+        );
+        let id_val = b.op(e, OpKind::Deref(p), t_link_id, OriginId(0));
+        b.terminate(e, RTerm::Return(Some(id_val)));
+        b.finish()
+    };
+
+    // Helper 3: `read_next_sub_proj(&Vec<Link>, idx: u32) -> Option<LinkId>`
+    // Exercises inlined `Deref(&v[idx])` + `Field(next_sub)` (`try_emit_soa_field_proj`)!
+    let read_proj_fn = {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 25,
+                    local_hash: 53,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_ref_vec, t_u32],
+                result: t_opt_id,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let vp = b.param(t_ref_vec, OriginId(0));
+        let idx = b.param(t_u32, OriginId(0));
+        let sl = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 25,
+                            local_hash: 14,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_as_slice,
+                },
+                args: vec![vp],
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecAsSlice),
+            },
+            t_ref_slice,
+            OriginId(0),
+        );
+        let elem_ref = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(sl),
+                path: vec![Proj::Deref, Proj::Index(idx)],
+                mutable: false,
+            },
+            t_ref_link,
+            OriginId(0),
+        );
+        let elem_val = b.op(e, OpKind::Deref(elem_ref), t_link, OriginId(0));
+        let ns = b.op(
+            e,
+            OpKind::Field {
+                base: elem_val,
+                variant: None,
+                field: 4,
+            },
+            t_opt_id,
+            OriginId(0),
+        );
+        b.terminate(e, RTerm::Return(Some(ns)));
+        b.finish()
+    };
+
+    // Helper 4: `pop_link(&mut Vec<Link>) -> Option<Link>`
+    let pop_link_fn = {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 25,
+                    local_hash: 54,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_mut_vec],
+                result: t_opt_link,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let vp = b.param(t_mut_vec, OriginId(0));
+        let popped = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 25,
+                            local_hash: 15,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_pop,
+                },
+                args: vec![vp],
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecPop),
+            },
+            t_opt_link,
+            OriginId(0),
+        );
+        b.terminate(e, RTerm::Return(Some(popped)));
+        b.finish()
+    };
+
+    let opts = speed_opts();
+    let mut table = BTreeMap::new();
+    let mut funcs = BTreeMap::new();
+    let mut live = BTreeSet::new();
+    for (nm, f_ir) in [
+        ("build_links", build_links_fn.clone()),
+        ("swap_prev_sub", swap_prev_sub_fn.clone()),
+        ("read_unwrapped_prev_dep", read_unwrapped_fn.clone()),
+        ("read_next_sub_proj", read_proj_fn.clone()),
+        ("pop_link", pop_link_fn.clone()),
+    ] {
+        let jn = JsName::new(nm.to_owned());
+        table.insert(jn.clone(), make_link_item(nm, interns.clone(), false));
+        funcs.insert(jn.clone(), Ok(f_ir));
+        live.insert(jn);
+    }
+
+    let soa = plan(
+        &table,
+        &funcs,
+        &BTreeMap::<JsName, ()>::new(),
+        &live,
+        &opts,
+        &heap,
+    );
+    let layout = soa
+        .layouts
+        .get(&t_link)
+        .expect("7-field Link with 3 u32/NonZeroU32 + 4 Option<LinkId> must commit to SoA");
+    let scalars: Vec<SoaScalar> = layout.fields.iter().map(|f| f.scalar).collect();
+    assert_eq!(
+        scalars,
+        vec![
+            SoaScalar::U32,
+            SoaScalar::U32,
+            SoaScalar::U32,
+            SoaScalar::ZeroNicheU32,
+            SoaScalar::ZeroNicheU32,
+            SoaScalar::ZeroNicheU32,
+            SoaScalar::ZeroNicheU32,
+        ],
+        "ALL 7 fields of Link must pack into Uint32Array columns (3 U32 + 4 ZeroNicheU32, ZERO JsRef and ZERO >>> 0!)"
+    );
+    assert!(
+        !layout.has_js_ref_cols(),
+        "Link must have ZERO JsRef columns"
+    );
+
+    // Execute lowered JS in Node.js to verify exact semantics + single ArrayBuffer packing!
+    let refs: BTreeSet<JsName> = soa.all_helper_names().into_iter().collect();
+    let helpers = crate::lower::js::soa::needed_helper_items(&soa, &refs, &BTreeSet::new());
+    let mut program = String::from("const __rt = { js_abort(m) { throw new Error(m); } };\n");
+    for h in &helpers {
+        program.push_str(&h.js);
+    }
+    let read_proj_js = lower_soa_test_fn(
+        "read_next_sub_proj",
+        &read_proj_fn,
+        &interns,
+        &opts,
+        &heap,
+        &soa,
+    );
+    assert!(
+        !read_proj_js.contains(">>> 0"),
+        "ZeroNicheU32 Uint32Array projection read must emit `col[off] || null` without `>>> 0`:\n{read_proj_js}"
+    );
+    for (nm, f_ir) in [
+        ("build_links", &build_links_fn),
+        ("swap_prev_sub", &swap_prev_sub_fn),
+        ("read_unwrapped_prev_dep", &read_unwrapped_fn),
+        ("pop_link", &pop_link_fn),
+    ] {
+        let js = lower_soa_test_fn(nm, f_ir, &interns, &opts, &heap, &soa);
+        if nm == "pop_link" {
+            assert!(
+                !js.contains("] >>> 0"),
+                "pop_link on Uint32Array U32/NonZeroU32 columns must emit ZERO `] >>> 0`:\n{js}"
+            );
+        }
+        program.push_str(&js);
+        program.push('\n');
+    }
+    program.push_str(&read_proj_js);
+    program.push('\n');
+    program.push_str(&format!(
+        "\nconst v = build_links();\n\
+         if (v.len !== 5) throw new Error('len=' + v.len);\n\
+         for (let k = 0; k < 7; k++) {{\n\
+           const col = v.buf['f' + k];\n\
+           if (!(col instanceof Uint32Array)) throw new Error('f' + k + ' not Uint32Array');\n\
+           if (col.buffer !== v.buf.f0.buffer) throw new Error('f' + k + ' not sharing single ArrayBuffer');\n\
+         }}\n\
+         if (v.buf.f0.buffer.byteLength !== 8 * 28) throw new Error('byteLength=' + v.buf.f0.buffer.byteLength);\n\
+         if (read_next_sub_proj(v, 0) !== 2) throw new Error('proj0');\n\
+         if (read_next_sub_proj(v, 1) !== 2147483647) throw new Error('proj1');\n\
+         if (read_next_sub_proj(v, 2) !== null) throw new Error('proj2');\n\
+         if (read_unwrapped_prev_dep(v, 1) !== 2147483648) throw new Error('unwrap1=' + read_unwrapped_prev_dep(v, 1));\n\
+         if (read_unwrapped_prev_dep(v, 2) !== 4294967295) throw new Error('unwrap2=' + read_unwrapped_prev_dep(v, 2));\n\
+         const old0 = swap_prev_sub(v, 0, 4294967295);\n\
+         if (old0 !== null) throw new Error('old0=' + old0);\n\
+         const old0b = swap_prev_sub(v, 0, null);\n\
+         if (old0b !== 4294967295) throw new Error('old0b=' + old0b);\n\
+         const old2 = swap_prev_sub(v, 2, 77);\n\
+         if (old2 !== 2147483648) throw new Error('old2=' + old2);\n\
+         if (v.buf.f3[0] !== 0 || v.buf.f3[2] !== 77) throw new Error('raw uint32 mismatch');\n\
+         const popped = pop_link(v);\n\
+         if (popped.version !== 4294967295 || popped.dep !== 2147483648 || popped.sub !== 4294967295\n\
+             || popped.prev_sub !== 4 || popped.next_sub !== null\n\
+             || popped.prev_dep !== 2147483648 || popped.next_dep !== 4294967295) {{\n\
+           throw new Error('bad pop: ' + JSON.stringify(popped));\n\
+         }}\n\
+         const z = {zeroed}(6);\n\
+         if (z.len !== 6 || !(z.buf.f3 instanceof Uint32Array) || z.buf.f3[5] !== 0) throw new Error('bad zeroed');\n\
+         if (read_next_sub_proj(z, 5) !== null) throw new Error('zeroed proj not null');\n\
+         console.log('ZERO_NICHE_U32_OK');\n",
+        zeroed = layout.zeroed_name,
+    ));
+    let output = std::process::Command::new("node")
+        .arg("-e")
+        .arg(&program)
+        .output()
+        .expect("run node");
+    assert!(
+        output.status.success()
+            && String::from_utf8_lossy(&output.stdout).contains("ZERO_NICHE_U32_OK"),
+        "ZeroNicheU32 Node test failed:\nstdout: {}\nstderr: {}\nprogram:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+        program
+    );
+
+    // Escaping `&Option<LinkId>` borrow (passed to a callee) cleanly demotes ONLY that column
+    // (`prev_sub` = f3) to `JsRef` while keeping the other 6 columns as `Int32Array`!
+    {
+        let mut be = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 25,
+                    local_hash: 60,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_ref_opt_id],
+                result: t_unit,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let _p = be.param(t_ref_opt_id, OriginId(0));
+        be.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        let escape_callee = be.finish();
+
+        let mut bc = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 25,
+                    local_hash: 61,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_ref_vec, t_u32],
+                result: t_unit,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let vp = bc.param(t_ref_vec, OriginId(0));
+        let idx = bc.param(t_u32, OriginId(0));
+        let sl = bc.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 25,
+                            local_hash: 14,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_as_slice,
+                },
+                args: vec![vp],
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecAsSlice),
+            },
+            t_ref_slice,
+            OriginId(0),
+        );
+        let r = bc.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(sl),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Index(idx),
+                    Proj::Field {
+                        field: 3,
+                        ty: t_opt_id,
+                    },
+                ],
+                mutable: false,
+            },
+            t_ref_opt_id,
+            OriginId(0),
+        );
+        bc.effect(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 25,
+                            local_hash: 60,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_escape_opt,
+                },
+                args: vec![r],
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            OriginId(0),
+        );
+        bc.terminate(e, RTerm::Return(None));
+
+        let mut t2 = table.clone();
+        let mut f2 = funcs.clone();
+        let mut l2 = live.clone();
+        for (nm, fn_ir) in [
+            ("escape_opt", escape_callee),
+            ("pass_prev_sub_ref", bc.finish()),
+        ] {
+            let jn = JsName::new(nm.to_owned());
+            t2.insert(jn.clone(), make_link_item(nm, interns.clone(), false));
+            f2.insert(jn.clone(), Ok(fn_ir));
+            l2.insert(jn);
+        }
+        let p2 = plan(&t2, &f2, &BTreeMap::<JsName, ()>::new(), &l2, &opts, &heap);
+        let l_demoted = p2
+            .layouts
+            .get(&t_link)
+            .expect("Link with escaping prev_sub ref should demote only prev_sub to JsRef");
+        assert_eq!(l_demoted.fields[SoaColIdx(3)].scalar, SoaScalar::JsRef);
+        assert!(l_demoted.fields[SoaColIdx(3)].null_zeroed);
+        assert_eq!(
+            l_demoted.fields[SoaColIdx(4)].scalar,
+            SoaScalar::ZeroNicheU32
+        );
+    }
+
+    // Fail-closed negative 1: `RawView` on a `ZeroNicheU32` column MUST disqualify `Link`.
+    {
+        let mut br = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 25,
+                    local_hash: 62,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_ref_vec, t_u32],
+                result: t_unit,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let vp = br.param(t_ref_vec, OriginId(0));
+        let idx = br.param(t_u32, OriginId(0));
+        let sl = br.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 25,
+                            local_hash: 14,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_as_slice,
+                },
+                args: vec![vp],
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecAsSlice),
+            },
+            t_ref_slice,
+            OriginId(0),
+        );
+        let _raw = br.op(
+            e,
+            OpKind::RawView {
+                root: Root::Value(sl),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Index(idx),
+                    Proj::Field {
+                        field: 3,
+                        ty: t_opt_id,
+                    },
+                ],
+                mutable: false,
+            },
+            t_raw_opt_id,
+            OriginId(0),
+        );
+        br.terminate(e, RTerm::Return(None));
+
+        let mut t2 = table.clone();
+        let mut f2 = funcs.clone();
+        let mut l2 = live.clone();
+        let jn = JsName::new("raw_prev_sub".to_owned());
+        t2.insert(
+            jn.clone(),
+            make_link_item("raw_prev_sub", interns.clone(), false),
+        );
+        f2.insert(jn.clone(), Ok(br.finish()));
+        l2.insert(jn);
+        let p2 = plan(&t2, &f2, &BTreeMap::<JsName, ()>::new(), &l2, &opts, &heap);
+        assert!(
+            !p2.layouts.contains_key(&t_link),
+            "RawView on ZeroNicheU32 column must disqualify Link fail-closed"
+        );
+    }
+
+    // Fail-closed negative 2: 2-field `OptPair` (only 2 `ZeroNicheU32` columns) where BOTH escape
+    // has zero remaining TypedArray columns and MUST disqualify fail-closed.
+    {
+        let mut be = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 25,
+                    local_hash: 70,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_ref_opt_id],
+                result: t_unit,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let _p = be.param(t_ref_opt_id, OriginId(0));
+        be.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+
+        let mut bp = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 25,
+                    local_hash: 71,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_ref_vec_pair, t_u32],
+                result: t_unit,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let vp = bp.param(t_ref_vec_pair, OriginId(0));
+        let idx = bp.param(t_u32, OriginId(0));
+        let sl = bp.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 25,
+                            local_hash: 14,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_as_slice,
+                },
+                args: vec![vp],
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecAsSlice),
+            },
+            t_ref_pair_slice,
+            OriginId(0),
+        );
+        for fi in [0u32, 1u32] {
+            let r = bp.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(sl),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Index(idx),
+                        Proj::Field {
+                            field: fi,
+                            ty: t_opt_id,
+                        },
+                    ],
+                    mutable: false,
+                },
+                t_ref_opt_id,
+                OriginId(0),
+            );
+            bp.effect(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 25,
+                                local_hash: 70,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_escape_opt,
+                    },
+                    args: vec![r],
+                    track_caller: crate::jir::origin::CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                OriginId(0),
+            );
+        }
+        bp.terminate(e, RTerm::Return(None));
+
+        let mut t3 = BTreeMap::new();
+        let mut f3 = BTreeMap::new();
+        let mut l3 = BTreeSet::new();
+        for (nm, fn_ir) in [("escape_opt", be.finish()), ("escape_both", bp.finish())] {
+            let jn = JsName::new(nm.to_owned());
+            t3.insert(jn.clone(), make_link_item(nm, interns.clone(), false));
+            f3.insert(jn.clone(), Ok(fn_ir));
+            l3.insert(jn);
+        }
+        let p3 = plan(&t3, &f3, &BTreeMap::<JsName, ()>::new(), &l3, &opts, &heap);
+        assert!(
+            !p3.layouts.contains_key(&t_pair),
+            "OptPair with all ZeroNicheU32 columns escaping must disqualify fail-closed"
+        );
+    }
+}
+
+#[test]
+fn zero_niche_u32_accepts_real_rustc_valid_range_zero_and_rejects_non_zero_niche() {
+    use crate::jir::types::{EnumBoundaryKind, EnumTagLayout, Niche, SpecializedEnumRepr};
+    let mut interns = Interns::new();
+    let s_none = interns.intern_str("None");
+    let s_some = interns.intern_str("Some");
+    let s_nz = interns.intern_str("NonZeroU32");
+    let s_id = interns.intern_str("LinkId");
+    let s_opt_id = interns.intern_str("Option<LinkId>");
+    let s_opt_nonmax = interns.intern_str("Option<NonMaxU32>");
+    let s_opt_char = interns.intern_str("Option<char>");
+    let s_dummy = interns.intern_str("Dummy");
+    let s_a = interns.intern_str("a");
+
+    let t_u32 = TypeId(1);
+    let t_pat = TypeId(2);
+    let t_nz = TypeId(3);
+    let t_link_id = TypeId(4);
+    let t_opt_id = TypeId(5);
+    let t_opt_nonmax = TypeId(6);
+    let t_char = TypeId(7);
+    let t_opt_char = TypeId(8);
+    let t_dummy = TypeId(9);
+
+    let mut u32_d = TypeDescriptor {
+        id: t_u32,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: base_facts(t_u32),
+    };
+    u32_d.js.shape = JsShape::Int(IntFacts {
+        signed: false,
+        width: IntWidth::W32,
+    });
+    interns.types.insert(u32_d);
+
+    // `Pattern(u32)` -> `NonZeroU32` -> `LinkId` transparent newtype stack.
+    let mut pat_d = TypeDescriptor {
+        id: t_pat,
+        name: None,
+        kind: TypeKind::Pattern(t_u32),
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: base_facts(t_u32),
+    };
+    pat_d.js.shape = JsShape::Int(IntFacts {
+        signed: false,
+        width: IntWidth::W32,
+    });
+    interns.types.insert(pat_d);
+
+    let mut nz_d = TypeDescriptor {
+        id: t_nz,
+        name: Some(s_nz),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 26,
+                local_hash: 1,
+            },
+            args: vec![t_u32],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_nz,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Transparent,
+                    ty: t_pat,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: base_facts(t_u32),
+    };
+    nz_d.js.transparent = Some(TransparentField {
+        field: FieldIdx(0),
+        ty: t_pat,
+    });
+    nz_d.js.shape = JsShape::Int(IntFacts {
+        signed: false,
+        width: IntWidth::W32,
+    });
+    interns.types.insert(nz_d);
+
+    let mut id_d = TypeDescriptor {
+        id: t_link_id,
+        name: Some(s_id),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 26,
+                local_hash: 2,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_id,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Transparent,
+                    ty: t_nz,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: base_facts(t_u32),
+    };
+    id_d.js.transparent = Some(TransparentField {
+        field: FieldIdx(0),
+        ty: t_nz,
+    });
+    id_d.js.shape = JsShape::Int(IntFacts {
+        signed: false,
+        width: IntWidth::W32,
+    });
+    interns.types.insert(id_d);
+
+    interns.types.insert(TypeDescriptor {
+        id: t_char,
+        name: None,
+        kind: TypeKind::Char,
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: base_facts(t_char),
+    });
+
+    // Real rustc `Option<LinkId>`: `niche_start == 0`, `valid_range == (0, u32::MAX)` (includes 0!),
+    // multi-hop `niche_field == [0, 0, 0]`, `NullNiche`.
+    let mk_niche_opt = |id: TypeId,
+                        name: StrId,
+                        hash: u64,
+                        payload_ty: TypeId,
+                        niche_start: u128,
+                        valid_range: (u128, u128),
+                        niche_field: Vec<FieldIdx>| {
+        let mut d = TypeDescriptor {
+            id,
+            name: Some(name),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 26,
+                    local_hash: hash,
+                },
+                args: vec![payload_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            logical_discr: 0,
+                            fields: IndexVec::new(),
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            logical_discr: 1,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: payload_ty,
+                                offset: 0,
+                            }]),
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::Niche(Niche {
+                        untagged_variant: VariantIdx(1),
+                        niche_field,
+                        niche_start,
+                        valid_range,
+                    }),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta {
+                        structural_eq: false,
+                        boundary_kind: EnumBoundaryKind::Option,
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: base_facts(id),
+        };
+        d.js.shape =
+            JsShape::Enum(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+        d
+    };
+
+    interns.types.insert(mk_niche_opt(
+        t_opt_id,
+        s_opt_id,
+        3,
+        t_link_id,
+        0,
+        (0, u128::from(u32::MAX)),
+        vec![FieldIdx(0), FieldIdx(0), FieldIdx(0)],
+    ));
+    interns.types.set_specialized_enum_repr(
+        t_opt_id,
+        SpecializedEnumRepr::NullNiche {
+            none_variant: VariantIdx(0),
+            some_variant: VariantIdx(1),
+        },
+    );
+
+    // Negative 1: `Option<NonMaxU32>` (`niche_start == u32::MAX`, so `0` is `Some(0)`, NOT `None`).
+    interns.types.insert(mk_niche_opt(
+        t_opt_nonmax,
+        s_opt_nonmax,
+        4,
+        t_link_id,
+        u128::from(u32::MAX),
+        (0, u128::from(u32::MAX)),
+        vec![FieldIdx(0)],
+    ));
+    interns.types.set_specialized_enum_repr(
+        t_opt_nonmax,
+        SpecializedEnumRepr::NullNiche {
+            none_variant: VariantIdx(0),
+            some_variant: VariantIdx(1),
+        },
+    );
+
+    // Negative 2: `Option<char>` (even if niche_start were 0, payload is `char`, not plain `u32`).
+    interns.types.insert(mk_niche_opt(
+        t_opt_char,
+        s_opt_char,
+        5,
+        t_char,
+        0,
+        (0, 0x11_0000),
+        vec![FieldIdx(0)],
+    ));
+    interns.types.set_specialized_enum_repr(
+        t_opt_char,
+        SpecializedEnumRepr::NullNiche {
+            none_variant: VariantIdx(0),
+            some_variant: VariantIdx(1),
+        },
+    );
+
+    interns.types.insert(TypeDescriptor {
+        id: t_dummy,
+        name: Some(s_dummy),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 26,
+                local_hash: 6,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_dummy,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(s_a),
+                    ty: t_u32,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            is_indirect: true,
+            ..base_facts(t_dummy)
+        },
+    });
+    let heap = enabled_heap(None);
+
+    assert_eq!(
+        discover::classify_raw_scalar(&interns.types, &interns, t_opt_id, t_dummy, 0, &heap),
+        Some(SoaScalar::ZeroNicheU32),
+        "Option<LinkId(NonZeroU32)> with real rustc valid_range (0, u32::MAX) must classify as ZeroNicheU32"
+    );
+    assert_eq!(
+        discover::classify_raw_scalar(&interns.types, &interns, t_opt_nonmax, t_dummy, 0, &heap),
+        None,
+        "Option<NonMaxU32> with niche_start != 0 must NOT classify as ZeroNicheU32"
+    );
+    assert_eq!(
+        discover::classify_raw_scalar(&interns.types, &interns, t_opt_char, t_dummy, 0, &heap),
+        None,
+        "Option<char> must NOT classify as ZeroNicheU32"
+    );
+}
+
+#[test]
+fn soa_unlocks_struct_with_closed_world_noop_dyn_box_and_fails_closed_on_active_vtable_drop() {
+    use crate::jir::types::{DropKind, EnumTagLayout, StructBoundaryKind};
+    let mut interns = Interns::new();
+    let s_node = interns.intern_str("Node");
+    let s_kind = interns.intern_str("Kind");
+    let s_vec = interns.intern_str("Vec");
+    let s_box = interns.intern_str("Box");
+    let s_empty = interns.intern_str("Empty");
+    let s_cb = interns.intern_str("Callback");
+    let s_closure = interns.intern_str("Closure");
+    let s_vec_new = interns.intern_str("vec_new");
+    let s_vec_push = interns.intern_str("vec_push");
+    let s_drop_closure = interns.intern_str("drop_closure");
+    let s_a = interns.intern_str("a");
+    let s_buf = interns.intern_str("buf");
+    let s_len = interns.intern_str("len");
+
+    let t_unit = TypeId(1);
+    let t_u8 = TypeId(2);
+    let t_u32 = TypeId(3);
+    let t_dyn_fn = TypeId(4);
+    let t_box_dyn = TypeId(5);
+    let t_kind = TypeId(6);
+    let t_node = TypeId(7);
+    let t_vec_node = TypeId(8);
+    let t_ref_mut_vec_node = TypeId(9);
+    let t_closure = TypeId(10);
+
+    let fn_mut_def = DefinitionId {
+        crate_id: 27,
+        local_hash: 500,
+    };
+
+    interns.types.insert(TypeDescriptor {
+        id: t_unit,
+        name: None,
+        kind: TypeKind::Tuple(Vec::new()),
+        layout: LayoutFacts::zst(),
+        js: base_facts(t_unit),
+    });
+    let mut u8_d = TypeDescriptor {
+        id: t_u8,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W8,
+        },
+        layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+        js: base_facts(t_u8),
+    };
+    u8_d.js.shape = JsShape::Int(IntFacts {
+        signed: false,
+        width: IntWidth::W8,
+    });
+    interns.types.insert(u8_d);
+    let mut u32_d = TypeDescriptor {
+        id: t_u32,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: base_facts(t_u32),
+    };
+    u32_d.js.shape = JsShape::Int(IntFacts {
+        signed: false,
+        width: IntWidth::W32,
+    });
+    interns.types.insert(u32_d);
+    interns.types.insert(TypeDescriptor {
+        id: t_closure,
+        name: Some(s_closure),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 27,
+                local_hash: 9,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_closure,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(s_a),
+                    ty: t_u32,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            is_indirect: true,
+            ..base_facts(t_closure)
+        },
+    });
+
+    interns.types.insert(TypeDescriptor {
+        id: t_dyn_fn,
+        name: None,
+        kind: TypeKind::Dynamic {
+            principal: Some(fn_mut_def),
+            auto: Vec::new(),
+        },
+        layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::MIN),
+        js: JsFacts {
+            is_indirect: true,
+            ..base_facts(t_dyn_fn)
+        },
+    });
+    let mut box_layout = LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap());
+    box_layout.drop = DropKind::Own;
+    interns.types.insert(TypeDescriptor {
+        id: t_box_dyn,
+        name: Some(s_box),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 77,
+            },
+            args: vec![t_dyn_fn],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_box,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    candidate: StructCandidate::Box(HeapAllocator::Global),
+                    boundary_kind: StructBoundaryKind::Box(HeapAllocator::Global),
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: box_layout,
+        js: JsFacts {
+            is_indirect: true,
+            ..base_facts(t_box_dyn)
+        },
+    });
+    let mut kind_layout = LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap());
+    kind_layout.drop = DropKind::Structural;
+    let mut kind_d = TypeDescriptor {
+        id: t_kind,
+        name: Some(s_kind),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 27,
+                local_hash: 1,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Enum {
+                variants: IndexVec::from(vec![
+                    VariantDescriptor {
+                        name: s_empty,
+                        logical_discr: 0,
+                        fields: IndexVec::new(),
+                    },
+                    VariantDescriptor {
+                        name: s_cb,
+                        logical_discr: 1,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: t_box_dyn,
+                            offset: 4,
+                        }]),
+                    },
+                ]),
+                tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                result_ok_variant: None,
+                tag_key: None,
+                meta: EnumMeta::default(),
+            },
+        },
+        layout: kind_layout,
+        js: JsFacts {
+            is_indirect: true,
+            ..base_facts(t_kind)
+        },
+    };
+    kind_d.js.shape =
+        JsShape::Enum(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+    interns.types.insert(kind_d);
+
+    let mut node_layout = LayoutFacts::sized(20, std::num::NonZeroU64::new(4).unwrap());
+    node_layout.drop = DropKind::Structural;
+    let s_flags = interns.intern_str("flags");
+    let s_kind_f = interns.intern_str("kind");
+    let s_gen = interns.intern_str("generation");
+    interns.types.insert(TypeDescriptor {
+        id: t_node,
+        name: Some(s_node),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 27,
+                local_hash: 2,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_node,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_flags),
+                        ty: t_u8,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_kind_f),
+                        ty: t_kind,
+                        offset: 4,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_gen),
+                        ty: t_u32,
+                        offset: 16,
+                    },
+                ]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: node_layout,
+        js: JsFacts {
+            is_indirect: true,
+            ..base_facts(t_node)
+        },
+    });
+    let mut vec_layout = LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap());
+    vec_layout.drop = DropKind::Own;
+    interns.types.insert(TypeDescriptor {
+        id: t_vec_node,
+        name: Some(s_vec),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 20,
+            },
+            args: vec![t_node],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_vec,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_buf),
+                        ty: t_u32,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_len),
+                        ty: t_u32,
+                        offset: 8,
+                    },
+                ]),
+                meta: StructMeta {
+                    candidate: StructCandidate::Vec(HeapAllocator::Global),
+                    boundary_kind: StructBoundaryKind::Vec(HeapAllocator::Global),
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: vec_layout,
+        js: JsFacts {
+            is_indirect: true,
+            ..base_facts(t_vec_node)
+        },
+    });
+    let mut ref_mut_vec_d = TypeDescriptor {
+        id: t_ref_mut_vec_node,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: t_vec_node,
+            mutable: true,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: base_facts(t_ref_mut_vec_node),
+    };
+    ref_mut_vec_d.js.shape = JsShape::Pointer(PointerForm::Thin);
+    interns.types.insert(ref_mut_vec_d);
+
+    let mut b = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 27,
+                local_hash: 10,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            arguments: vec![t_node],
+            result: t_unit,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+    );
+    let e = FuncBuilder::ENTRY;
+    let node_arg = b.param(t_node, OriginId(0));
+    let vcell = b.cell(t_vec_node, false, OriginId(0));
+    b.effect(e, OpKind::CellAlloc(vcell), OriginId(0));
+    let v0 = b.op(
+        e,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 27,
+                        local_hash: 11,
+                    },
+                    instantiation: 0,
+                },
+                link_name: s_vec_new,
+            },
+            args: vec![],
+            track_caller: crate::jir::origin::CallerLocation::None,
+            semantic: CallSemantic::Standard(StandardOperation::NativeVecNew),
+        },
+        t_vec_node,
+        OriginId(0),
+    );
+    b.effect(e, OpKind::CellStore { cell: vcell, v: v0 }, OriginId(0));
+    let vref = b.op(
+        e,
+        OpKind::BorrowView {
+            root: Root::Cell(vcell),
+            path: vec![],
+            mutable: true,
+        },
+        t_ref_mut_vec_node,
+        OriginId(0),
+    );
+    b.effect(
+        e,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 27,
+                        local_hash: 12,
+                    },
+                    instantiation: 0,
+                },
+                link_name: s_vec_push,
+            },
+            args: vec![vref, node_arg],
+            track_caller: crate::jir::origin::CallerLocation::None,
+            semantic: CallSemantic::Standard(StandardOperation::NativeVecPush),
+        },
+        OriginId(0),
+    );
+    b.terminate(e, RTerm::Return(None));
+    let f_use = b.finish();
+
+    let heap = enabled_heap(None).with_raw_alloc_reach(crate::analysis::heap::RawAllocReach::None);
+    let opts = speed_opts();
+
+    let run_with_vtable_drop =
+        |drop_in_place: Option<mires_object::jir::semantic::DirectItemRef>| {
+            let mut table = BTreeMap::new();
+            let mut funcs = BTreeMap::new();
+            let mut live = BTreeSet::new();
+
+            let fn_name = JsName::new("use_nodes".to_owned());
+            let mut fn_item = make_link_item("use_nodes", interns.clone(), false);
+            let vt_name = JsName::new("vt_closure".to_owned());
+            fn_item.refs.insert(vt_name.clone());
+            table.insert(fn_name.clone(), fn_item);
+            funcs.insert(fn_name.clone(), Ok(f_use.clone()));
+            live.insert(fn_name);
+
+            let vt_body = Body::Vtable(mires_object::jir::semantic::VtableBody {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 27,
+                        local_hash: 20,
+                    },
+                    instantiation: 0,
+                },
+                concrete: t_closure,
+                trait_ref: Some(fn_mut_def),
+                drop_in_place,
+                size: 4,
+                align: std::num::NonZeroU64::new(4).unwrap(),
+                methods: Vec::new(),
+            });
+            let vt_item = LinkItem {
+                js: String::new(),
+                name: vt_name.clone(),
+                kind: ItemKind::Vtable,
+                refs: BTreeSet::new(),
+                zombies: Vec::new(),
+                linkage: Linkage::internal(),
+                debug_path: "vt_closure".to_owned(),
+                crate_name: "test".to_owned(),
+                synthesized: None,
+                map: ItemMap::default(),
+                dts: None,
+                optimization: Default::default(),
+                allocator_provider: Default::default(),
+                jir: crate::item::LinkJir::from_decoded(
+                    ItemSummary::synthetic_available(vt_name.clone(), None),
+                    vt_body,
+                    crate::jir::origin::OriginTable::empty(s_closure),
+                    std::sync::Arc::new(interns.clone()),
+                ),
+            };
+            table.insert(vt_name.clone(), vt_item);
+            live.insert(vt_name);
+
+            plan(
+                &table,
+                &funcs,
+                &BTreeMap::<JsName, ()>::new(),
+                &live,
+                &opts,
+                &heap,
+            )
+        };
+
+    // Positive: all live vtables for `FnMut` have `drop_in_place: None` -> `Node` commits to SoA!
+    let p_ok = run_with_vtable_drop(None);
+    let layout = p_ok
+        .layouts
+        .get(&t_node)
+        .expect("Node with closed-world no-op Box<dyn FnMut> must commit to SoA");
+    assert_eq!(layout.fields.len(), 3);
+    assert_eq!(layout.fields[SoaColIdx(0)].scalar, SoaScalar::U8);
+    assert_eq!(layout.fields[SoaColIdx(1)].scalar, SoaScalar::JsRef);
+    assert_eq!(layout.fields[SoaColIdx(2)].scalar, SoaScalar::U32);
+
+    // Fail-closed negative: one live vtable for `FnMut` has an active `drop_in_place` -> rejected!
+    let p_active_drop = run_with_vtable_drop(Some(mires_object::jir::semantic::DirectItemRef {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 27,
+                local_hash: 99,
+            },
+            instantiation: 0,
+        },
+        link_name: s_drop_closure,
+    }));
+    assert!(
+        !p_active_drop.layouts.contains_key(&t_node),
+        "Node must NOT commit to SoA when any live vtable for its dyn trait has an active drop_in_place"
+    );
+}
+
+#[test]
+fn zero_niche_u32_stack_array_and_repeat_use_uint32_array() {
+    use mires_object::jir::types::{
+        DropKind, EnumBoundaryKind, EnumTagLayout, Niche, SpecializedEnumRepr, StructBoundaryKind,
+    };
+
+    let mut interns = Interns::new();
+    let s_u32 = interns.intern_str("u32");
+    let s_nz = interns.intern_str("NonZeroU32");
+    let s_opt = interns.intern_str("Option");
+    let s_none = interns.intern_str("None");
+    let s_some = interns.intern_str("Some");
+    let s_f0 = interns.intern_str("_0");
+    let s_pair = interns.intern_str("OptLink");
+    let s_a = interns.intern_str("next");
+    let s_b = interns.intern_str("prev");
+    let s_push = interns.intern_str("vec_push");
+    let s_new = interns.intern_str("vec_new");
+    let align4 = std::num::NonZeroU64::new(4).unwrap();
+
+    let t_u32 = TypeId(1);
+    let t_nz = TypeId(2);
+    let t_opt = TypeId(3);
+    let t_pair = TypeId(4);
+    let t_arr2 = TypeId(5);
+    let t_vec = TypeId(6);
+    let t_mut_vec = TypeId(7);
+    let t_mut_nz = TypeId(8);
+    let t_ref_opt = TypeId(9);
+    let t_unit = TypeId(10);
+
+    interns.intern_type(TypeDescriptor {
+        id: t_u32,
+        name: Some(s_u32),
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, align4),
+        js: JsFacts {
+            shape: JsShape::Int(IntFacts {
+                signed: false,
+                width: IntWidth::W32,
+            }),
+            ..JsFacts::plain(t_u32)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_nz,
+        name: Some(s_nz),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 28,
+                local_hash: 1,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_nz,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Transparent,
+                    ty: t_u32,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(4, align4),
+        js: JsFacts {
+            peeled: t_u32,
+            transparent: Some(mires_object::jir::types::TransparentField {
+                field: FieldIdx(0),
+                ty: t_u32,
+            }),
+            shape: JsShape::Int(IntFacts {
+                signed: false,
+                width: IntWidth::W32,
+            }),
+            ..JsFacts::plain(t_nz)
+        },
+    });
+    let mut opt_js = JsFacts::plain(t_opt);
+    opt_js.shape = JsShape::Enum(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+    interns.intern_type(TypeDescriptor {
+        id: t_opt,
+        name: Some(s_opt),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 28,
+                local_hash: 2,
+            },
+            args: vec![t_nz],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Enum {
+                variants: IndexVec::from(vec![
+                    VariantDescriptor {
+                        name: s_none,
+                        logical_discr: 0,
+                        fields: IndexVec::new(),
+                    },
+                    VariantDescriptor {
+                        name: s_some,
+                        logical_discr: 1,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: t_nz,
+                            offset: 0,
+                        }]),
+                    },
+                ]),
+                tag_layout: EnumTagLayout::Niche(Niche {
+                    untagged_variant: VariantIdx(1),
+                    niche_field: vec![FieldIdx(0)],
+                    niche_start: 0,
+                    valid_range: (1, u128::from(u32::MAX)),
+                }),
+                result_ok_variant: None,
+                tag_key: None,
+                meta: EnumMeta {
+                    boundary_kind: EnumBoundaryKind::Option,
+                    ..EnumMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(4, align4),
+        js: opt_js,
+    });
+    interns.types.set_specialized_enum_repr(
+        t_opt,
+        SpecializedEnumRepr::NullNiche {
+            none_variant: VariantIdx(0),
+            some_variant: VariantIdx(1),
+        },
+    );
+    interns.intern_type(TypeDescriptor {
+        id: t_pair,
+        name: Some(s_pair),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 28,
+                local_hash: 3,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_pair,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_a),
+                        ty: t_opt,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_b),
+                        ty: t_opt,
+                        offset: 4,
+                    },
+                ]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(8, align4),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(t_pair)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_arr2,
+        name: None,
+        kind: TypeKind::Array {
+            element: t_pair,
+            length: 2,
+        },
+        layout: LayoutFacts::sized(16, align4),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(t_arr2)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: t_vec,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 28,
+                local_hash: 4,
+            },
+            args: vec![t_pair],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: StrId(0),
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    candidate: StructCandidate::Vec(HeapAllocator::Global),
+                    boundary_kind: StructBoundaryKind::Vec(HeapAllocator::Global),
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(12, align4).with_drop(DropKind::Own),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(t_vec)
+        },
+    });
+    for (id, pointee, mutable, form) in [
+        (t_mut_vec, t_vec, true, PointerForm::Thin),
+        (t_mut_nz, t_nz, true, PointerForm::Slot),
+        (t_ref_opt, t_opt, false, PointerForm::Slot),
+    ] {
+        let mut js = JsFacts::plain(id);
+        js.shape = JsShape::Pointer(form);
+        interns.intern_type(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Reference { pointee, mutable },
+            layout: LayoutFacts::sized(4, align4),
+            js,
+        });
+    }
+    interns.intern_type(TypeDescriptor {
+        id: t_unit,
+        name: None,
+        kind: TypeKind::Tuple(Vec::new()),
+        layout: LayoutFacts::zst(),
+        js: JsFacts::plain(t_unit),
+    });
+
+    // Function 1: `seed_vec` pushes into `Vec<OptLink>` so `OptLink` commits to SoA.
+    let seed_fn = {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 28,
+                    local_hash: 10,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_opt, t_opt],
+                result: t_vec,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let a = b.param(t_opt, OriginId(0));
+        let b_p = b.param(t_opt, OriginId(0));
+        let v = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 28,
+                            local_hash: 11,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_new,
+                },
+                args: Vec::new(),
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecNew),
+            },
+            t_vec,
+            OriginId(0),
+        );
+        let vc = b.cell(t_vec, false, OriginId(0));
+        b.effect(e, OpKind::CellStore { cell: vc, v }, OriginId(0));
+        let vr = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Cell(vc),
+                path: Vec::new(),
+                mutable: true,
+            },
+            t_mut_vec,
+            OriginId(0),
+        );
+        let elem = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: t_pair,
+                variant: 0,
+                active_field: None,
+                fields: vec![a, b_p],
+            },
+            t_pair,
+            OriginId(0),
+        );
+        b.effect(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 28,
+                            local_hash: 12,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_push,
+                },
+                args: vec![vr, elem],
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecPush),
+            },
+            OriginId(0),
+        );
+        let out = b.op(e, OpKind::CellLoad(vc), t_vec, OriginId(0));
+        b.terminate(e, RTerm::Return(Some(out)));
+        b.finish()
+    };
+
+    // Function 2: constructs stack `[OptLink; 2]` via `Aggregate` AND `Repeat`, writes a high-bit
+    // `u32::MAX` through `UnwrappedPayload` (`word32_of` = signed `-1`), and reads back `Option<NonZeroU32>`!
+    let stack_agg_fn = {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 28,
+                    local_hash: 20,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_nz],
+                result: t_opt,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let new_val = b.param(t_nz, OriginId(0));
+        let none_v = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: t_opt,
+                variant: 0,
+                active_field: None,
+                fields: Vec::new(),
+            },
+            t_opt,
+            OriginId(0),
+        );
+        let one_nz = b.op(
+            e,
+            OpKind::Const(mires_object::jir::semantic::ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            t_nz,
+            OriginId(0),
+        );
+        let some1 = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: t_opt,
+                variant: 1,
+                active_field: None,
+                fields: vec![one_nz],
+            },
+            t_opt,
+            OriginId(0),
+        );
+        let e0 = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: t_pair,
+                variant: 0,
+                active_field: None,
+                fields: vec![some1, none_v],
+            },
+            t_pair,
+            OriginId(0),
+        );
+        let e1 = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: t_pair,
+                variant: 0,
+                active_field: None,
+                fields: vec![none_v, some1],
+            },
+            t_pair,
+            OriginId(0),
+        );
+        let arr = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: t_arr2,
+                variant: 0,
+                active_field: None,
+                fields: vec![e0, e1],
+            },
+            t_arr2,
+            OriginId(0),
+        );
+        let cell = b.cell(t_arr2, false, OriginId(0));
+        b.effect(e, OpKind::CellStore { cell, v: arr }, OriginId(0));
+        let p_unwrap = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Cell(cell),
+                path: vec![
+                    Proj::ConstantIndex {
+                        offset: 0,
+                        min_length: 2,
+                        from_end: false,
+                    },
+                    Proj::Field {
+                        field: 0,
+                        ty: t_opt,
+                    },
+                    Proj::Downcast { variant: 1 },
+                    Proj::Field { field: 0, ty: t_nz },
+                ],
+                mutable: true,
+            },
+            t_mut_nz,
+            OriginId(0),
+        );
+        b.effect(
+            e,
+            OpKind::StoreThrough {
+                ptr: p_unwrap,
+                v: new_val,
+            },
+            OriginId(0),
+        );
+        let p_opt = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Cell(cell),
+                path: vec![
+                    Proj::ConstantIndex {
+                        offset: 0,
+                        min_length: 2,
+                        from_end: false,
+                    },
+                    Proj::Field {
+                        field: 0,
+                        ty: t_opt,
+                    },
+                ],
+                mutable: false,
+            },
+            t_ref_opt,
+            OriginId(0),
+        );
+        let out = b.op(e, OpKind::Deref(p_opt), t_opt, OriginId(0));
+        b.terminate(e, RTerm::Return(Some(out)));
+        b.finish()
+    };
+
+    let stack_repeat_fn = {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 28,
+                    local_hash: 21,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_nz],
+                result: t_opt,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let new_val = b.param(t_nz, OriginId(0));
+        let some_v = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: t_opt,
+                variant: 1,
+                active_field: None,
+                fields: vec![new_val],
+            },
+            t_opt,
+            OriginId(0),
+        );
+        let none_v = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: t_opt,
+                variant: 0,
+                active_field: None,
+                fields: Vec::new(),
+            },
+            t_opt,
+            OriginId(0),
+        );
+        let elem = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: t_pair,
+                variant: 0,
+                active_field: None,
+                fields: vec![some_v, none_v],
+            },
+            t_pair,
+            OriginId(0),
+        );
+        let arr = b.op(e, OpKind::Repeat { v: elem, count: 2 }, t_arr2, OriginId(0));
+        let cell = b.cell(t_arr2, false, OriginId(0));
+        b.effect(e, OpKind::CellStore { cell, v: arr }, OriginId(0));
+        let p_opt = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Cell(cell),
+                path: vec![
+                    Proj::ConstantIndex {
+                        offset: 1,
+                        min_length: 2,
+                        from_end: false,
+                    },
+                    Proj::Field {
+                        field: 0,
+                        ty: t_opt,
+                    },
+                ],
+                mutable: false,
+            },
+            t_ref_opt,
+            OriginId(0),
+        );
+        let out = b.op(e, OpKind::Deref(p_opt), t_opt, OriginId(0));
+        b.terminate(e, RTerm::Return(Some(out)));
+        b.finish()
+    };
+
+    let mut table = BTreeMap::new();
+    let mut funcs = BTreeMap::new();
+    let mut live = BTreeSet::new();
+    for (nm, f) in [
+        ("seed_vec", seed_fn),
+        ("stack_agg", stack_agg_fn.clone()),
+        ("stack_repeat", stack_repeat_fn.clone()),
+    ] {
+        let jn = JsName::new(nm.to_owned());
+        table.insert(jn.clone(), make_link_item(nm, interns.clone(), false));
+        funcs.insert(jn.clone(), Ok(f));
+        live.insert(jn);
+    }
+    let heap = enabled_heap(None);
+    let opts = speed_opts();
+    let soa = plan(
+        &table,
+        &funcs,
+        &BTreeMap::<JsName, ()>::new(),
+        &live,
+        &opts,
+        &heap,
+    );
+    assert!(
+        soa.layouts.contains_key(&t_pair),
+        "OptLink must commit to SoA"
+    );
+
+    let agg_js = lower_soa_test_fn("stack_agg", &stack_agg_fn, &interns, &opts, &heap, &soa);
+    let rep_js = lower_soa_test_fn(
+        "stack_repeat",
+        &stack_repeat_fn,
+        &interns,
+        &opts,
+        &heap,
+        &soa,
+    );
+    assert!(
+        agg_js.contains("Uint32Array") && rep_js.contains("Uint32Array"),
+        "stack [OptLink; 2] ZeroNicheU32 columns must allocate Uint32Array so signed word32_of writes wrap cleanly:\nagg:\n{agg_js}\nrep:\n{rep_js}"
+    );
+
+    let script = format!(
+        "'use strict';\n\
+         const assert = require('node:assert/strict');\n\
+         {agg_js}\n{rep_js}\n\
+         assert.strictEqual(stack_agg(0xFFFFFFFF), 4294967295);\n\
+         assert.strictEqual(stack_agg(0x80000000), 2147483648);\n\
+         assert.strictEqual(stack_agg(7), 7);\n\
+         assert.strictEqual(stack_repeat(0xFFFFFFFF), 4294967295);\n\
+         assert.strictEqual(stack_repeat(0x80000000), 2147483648);\n"
+    );
+    let out = std::process::Command::new("node")
+        .arg("-e")
+        .arg(&script)
+        .output()
+        .expect("node must execute");
+    assert!(
+        out.status.success(),
+        "ZeroNicheU32 stack array Uint32Array Node test failed:\n{}\nagg:\n{agg_js}\nrep:\n{rep_js}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn soa_vec_specialized_zero_niche_u32_direct_u32_column_zero_or_null() {
+    use mires_object::jir::types::{
+        EnumBoundaryKind, EnumTagLayout, IntFacts, SpecializedEnumRepr, StructBoundaryKind,
+        TransparentField, WireEnumRepr,
+    };
+    let mut interns = Interns::new();
+    let t_unit = TypeId(0);
+    let t_u32 = TypeId(1);
+    let t_nz = TypeId(2);
+    let t_node_id = TypeId(3);
+    let t_opt_id = TypeId(4);
+    let t_link = TypeId(5);
+    let t_vec = TypeId(6);
+    let t_mut_vec = TypeId(7);
+    let t_ref_vec = TypeId(8);
+    let t_mut_link = TypeId(9);
+    let t_ref_link = TypeId(10);
+    let t_slice = TypeId(11);
+    let t_ref_slice = TypeId(12);
+    let t_mut_slice = TypeId(13);
+    let t_opt_link = TypeId(14);
+    let t_ref_opt = TypeId(15);
+    let t_mut_opt = TypeId(16);
+
+    let s_nz = interns.intern_str("NonZeroU32");
+    let s_node_id = interns.intern_str("NodeId");
+    let s_opt = interns.intern_str("Option");
+    let s_none = interns.intern_str("None");
+    let s_some = interns.intern_str("Some");
+    let s_link = interns.intern_str("LinkNode");
+    let s_prev = interns.intern_str("prev");
+    let s_next = interns.intern_str("next");
+    let s_vec = interns.intern_str("Vec");
+    let s_buf = interns.intern_str("buf");
+    let s_len = interns.intern_str("len");
+    let s_new = interns.intern_str("vec_new");
+    let s_push = interns.intern_str("vec_push");
+    let s_pop = interns.intern_str("vec_pop");
+    let s_as_slice = interns.intern_str("vec_as_slice");
+    let s_as_mut_slice = interns.intern_str("vec_as_mut_slice");
+    let s_f0 = interns.intern_str("_0");
+
+    interns.types.insert(TypeDescriptor {
+        id: t_unit,
+        name: None,
+        kind: TypeKind::Tuple(Vec::new()),
+        layout: LayoutFacts::zst(),
+        js: base_facts(t_unit),
+    });
+    let mut u32_js = base_facts(t_u32);
+    u32_js.shape = JsShape::Int(IntFacts {
+        signed: false,
+        width: IntWidth::W32,
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_u32,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: u32_js,
+    });
+
+    // Transparent NonZeroU32 -> u32 and NodeId -> NonZeroU32.
+    let mut nz_js = base_facts(t_nz);
+    nz_js.transparent = Some(TransparentField {
+        field: FieldIdx(0),
+        ty: t_u32,
+    });
+    nz_js.peeled = t_u32;
+    interns.types.insert(TypeDescriptor {
+        id: t_nz,
+        name: Some(s_nz),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 29,
+                local_hash: 1,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_nz,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: t_u32,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: nz_js,
+    });
+    let mut node_js = base_facts(t_node_id);
+    node_js.transparent = Some(TransparentField {
+        field: FieldIdx(0),
+        ty: t_nz,
+    });
+    node_js.peeled = t_u32;
+    interns.types.insert(TypeDescriptor {
+        id: t_node_id,
+        name: Some(s_node_id),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 29,
+                local_hash: 2,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_node_id,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: t_nz,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: node_js,
+    });
+
+    // Option<NodeId> specialized with raw-0 `SpecializedEnumRepr::ZeroNicheU32`.
+    let mut opt_js = base_facts(t_opt_id);
+    opt_js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+    interns.types.insert(TypeDescriptor {
+        id: t_opt_id,
+        name: Some(s_opt),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 29,
+                local_hash: 3,
+            },
+            args: vec![t_node_id],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Enum {
+                variants: IndexVec::from(vec![
+                    VariantDescriptor {
+                        name: s_none,
+                        fields: IndexVec::new(),
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: s_some,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: t_node_id,
+                            offset: 0,
+                        }]),
+                        logical_discr: 1,
+                    },
+                ]),
+                tag_layout: EnumTagLayout::Niche(mires_object::jir::types::Niche {
+                    untagged_variant: VariantIdx(1),
+                    niche_field: vec![FieldIdx(0)],
+                    niche_start: 0,
+                    valid_range: (0, u128::from(u32::MAX)),
+                }),
+                result_ok_variant: None,
+                tag_key: None,
+                meta: EnumMeta {
+                    structural_eq: false,
+                    boundary_kind: EnumBoundaryKind::Option,
+                },
+            },
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: opt_js,
+    });
+    interns.types.set_specialized_enum_repr(
+        t_opt_id,
+        SpecializedEnumRepr::ZeroNicheU32 {
+            none_variant: VariantIdx(0),
+            some_variant: VariantIdx(1),
+            some_field: FieldIdx(0),
+        },
+    );
+
+    let mut link_js = base_facts(t_link);
+    link_js.is_indirect = true;
+    link_js.needs_clone = true;
+    interns.types.insert(TypeDescriptor {
+        id: t_link,
+        name: Some(s_link),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 29,
+                local_hash: 4,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_link,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_prev),
+                        ty: t_opt_id,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_next),
+                        ty: t_opt_id,
+                        offset: 4,
+                    },
+                ]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: link_js,
+    });
+
+    let mut vec_js = base_facts(t_vec);
+    vec_js.is_indirect = true;
+    vec_js.needs_clone = true;
+    interns.types.insert(TypeDescriptor {
+        id: t_vec,
+        name: Some(s_vec),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 29,
+                local_hash: 5,
+            },
+            args: vec![t_link],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_vec,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_buf),
+                        ty: t_u32,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_len),
+                        ty: t_u32,
+                        offset: 4,
+                    },
+                ]),
+                meta: StructMeta {
+                    candidate: StructCandidate::Vec(HeapAllocator::Global),
+                    boundary_kind: StructBoundaryKind::Vec(HeapAllocator::Global),
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
+        js: vec_js,
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_slice,
+        name: None,
+        kind: TypeKind::Slice(t_link),
+        layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(4).unwrap()),
+        js: base_facts(t_slice),
+    });
+    let mut opt_link_js = base_facts(t_opt_link);
+    opt_link_js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+    interns.types.insert(TypeDescriptor {
+        id: t_opt_link,
+        name: Some(s_opt),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 29,
+                local_hash: 6,
+            },
+            args: vec![t_link],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Enum {
+                variants: IndexVec::from(vec![
+                    VariantDescriptor {
+                        name: s_none,
+                        fields: IndexVec::new(),
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: s_some,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: t_link,
+                            offset: 0,
+                        }]),
+                        logical_discr: 1,
+                    },
+                ]),
+                tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                result_ok_variant: None,
+                tag_key: None,
+                meta: EnumMeta {
+                    structural_eq: false,
+                    boundary_kind: EnumBoundaryKind::Option,
+                },
+            },
+        },
+        layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
+        js: opt_link_js,
+    });
+    interns.types.set_specialized_enum_repr(
+        t_opt_link,
+        SpecializedEnumRepr::NullNiche {
+            none_variant: VariantIdx(0),
+            some_variant: VariantIdx(1),
+        },
+    );
+
+    let add_ptr = |interns: &mut Interns,
+                   id: TypeId,
+                   pointee: TypeId,
+                   mutable: bool,
+                   raw: bool,
+                   form: PointerForm| {
+        let mut d = TypeDescriptor {
+            id,
+            name: None,
+            kind: if raw {
+                TypeKind::RawPointer { pointee, mutable }
+            } else {
+                TypeKind::Reference { pointee, mutable }
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: base_facts(id),
+        };
+        d.js.shape = JsShape::Pointer(form);
+        interns.types.insert(d);
+    };
+    add_ptr(
+        &mut interns,
+        t_mut_vec,
+        t_vec,
+        true,
+        false,
+        PointerForm::Thin,
+    );
+    add_ptr(
+        &mut interns,
+        t_ref_vec,
+        t_vec,
+        false,
+        false,
+        PointerForm::Thin,
+    );
+    add_ptr(
+        &mut interns,
+        t_mut_link,
+        t_link,
+        true,
+        false,
+        PointerForm::Thin,
+    );
+    add_ptr(
+        &mut interns,
+        t_ref_link,
+        t_link,
+        false,
+        false,
+        PointerForm::Thin,
+    );
+    add_ptr(
+        &mut interns,
+        t_ref_slice,
+        t_slice,
+        false,
+        false,
+        PointerForm::FatSlice,
+    );
+    add_ptr(
+        &mut interns,
+        t_mut_slice,
+        t_slice,
+        true,
+        false,
+        PointerForm::FatSlice,
+    );
+    add_ptr(
+        &mut interns,
+        t_ref_opt,
+        t_opt_id,
+        false,
+        false,
+        PointerForm::Thin,
+    );
+    add_ptr(
+        &mut interns,
+        t_mut_opt,
+        t_opt_id,
+        true,
+        false,
+        PointerForm::Thin,
+    );
+
+    let heap = enabled_heap(None);
+    assert_eq!(
+        discover::classify_raw_scalar(&interns.types, &interns, t_opt_id, t_link, 0, &heap),
+        Some(SoaScalar::U32),
+        "SpecializedEnumRepr::ZeroNicheU32 must classify directly as raw SoaScalar::U32 (zero null conversion)"
+    );
+
+    let mk_opt = |b: &mut FuncBuilder, blk: RBlockId, val: Option<u32>| -> ValueId {
+        match val {
+            Some(n) => {
+                let c = b.op(
+                    blk,
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: u128::from(n),
+                        width: IntWidth::W32,
+                    }),
+                    t_node_id,
+                    OriginId(0),
+                );
+                b.op(
+                    blk,
+                    OpKind::Aggregate {
+                        ty: t_opt_id,
+                        variant: 1,
+                        active_field: None,
+                        fields: vec![c],
+                    },
+                    t_opt_id,
+                    OriginId(0),
+                )
+            }
+            None => b.op(
+                blk,
+                OpKind::Aggregate {
+                    ty: t_opt_id,
+                    variant: 0,
+                    active_field: None,
+                    fields: Vec::new(),
+                },
+                t_opt_id,
+                OriginId(0),
+            ),
+        }
+    };
+
+    let build_fn = {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 29,
+                    local_hash: 20,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: Vec::new(),
+                result: t_vec,
+                abi: AbiSignature::default(),
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let v0 = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 29,
+                            local_hash: 10,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_new,
+                },
+                args: Vec::new(),
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecNew),
+            },
+            t_vec,
+            OriginId(0),
+        );
+        let cell = b.cell(t_vec, false, OriginId(0));
+        b.effect(e, OpKind::CellStore { cell, v: v0 }, OriginId(0));
+        for (p, n) in [
+            (None, Some(1)),
+            (Some(0x8000_0000), Some(u32::MAX)),
+            (Some(u32::MAX), None),
+        ] {
+            let vp = mk_opt(&mut b, e, p);
+            let vn = mk_opt(&mut b, e, n);
+            let elem = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: t_link,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![vp, vn],
+                },
+                t_link,
+                OriginId(0),
+            );
+            let vr = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                t_mut_vec,
+                OriginId(0),
+            );
+            b.effect(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 29,
+                                local_hash: 11,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_push,
+                    },
+                    args: vec![vr, elem],
+                    track_caller: crate::jir::origin::CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeVecPush),
+                },
+                OriginId(0),
+            );
+        }
+        let out = b.op(e, OpKind::CellLoad(cell), t_vec, OriginId(0));
+        b.terminate(e, RTerm::Return(Some(out)));
+        b.finish()
+    };
+
+    let read_next_fn = {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 29,
+                    local_hash: 21,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_ref_vec, t_u32],
+                result: t_opt_id,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let vp = b.param(t_ref_vec, OriginId(0));
+        let idx = b.param(t_u32, OriginId(0));
+        let sl = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 29,
+                            local_hash: 12,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_as_slice,
+                },
+                args: vec![vp],
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecAsSlice),
+            },
+            t_ref_slice,
+            OriginId(0),
+        );
+        let fp = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(sl),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Index(idx),
+                    Proj::Field {
+                        field: 1,
+                        ty: t_opt_id,
+                    },
+                ],
+                mutable: false,
+            },
+            t_ref_opt,
+            OriginId(0),
+        );
+        let out = b.op(e, OpKind::Deref(fp), t_opt_id, OriginId(0));
+        b.terminate(e, RTerm::Return(Some(out)));
+        b.finish()
+    };
+
+    let write_prev_fn = {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 29,
+                    local_hash: 22,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_mut_vec, t_u32, t_opt_id],
+                result: t_opt_id,
+                abi: AbiSignature {
+                    parameters: 3,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let vp = b.param(t_mut_vec, OriginId(0));
+        let idx = b.param(t_u32, OriginId(0));
+        let new_val = b.param(t_opt_id, OriginId(0));
+        let sl = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 29,
+                            local_hash: 13,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_as_mut_slice,
+                },
+                args: vec![vp],
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecAsMutSlice),
+            },
+            t_mut_slice,
+            OriginId(0),
+        );
+        let fp = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(sl),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Index(idx),
+                    Proj::Field {
+                        field: 0,
+                        ty: t_opt_id,
+                    },
+                ],
+                mutable: true,
+            },
+            t_mut_opt,
+            OriginId(0),
+        );
+        let old = b.op(e, OpKind::Deref(fp), t_opt_id, OriginId(0));
+        b.effect(
+            e,
+            OpKind::StoreThrough {
+                ptr: fp,
+                v: new_val,
+            },
+            OriginId(0),
+        );
+        b.terminate(e, RTerm::Return(Some(old)));
+        b.finish()
+    };
+
+    let pop_fn = {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 29,
+                    local_hash: 23,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_mut_vec],
+                result: t_opt_link,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let vp = b.param(t_mut_vec, OriginId(0));
+        let popped = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 29,
+                            local_hash: 14,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_pop,
+                },
+                args: vec![vp],
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecPop),
+            },
+            t_opt_link,
+            OriginId(0),
+        );
+        b.terminate(e, RTerm::Return(Some(popped)));
+        b.finish()
+    };
+
+    let mut table = BTreeMap::new();
+    let mut funcs = BTreeMap::new();
+    let mut live = BTreeSet::new();
+    for (nm, f) in [
+        ("build_nodes", build_fn.clone()),
+        ("read_next", read_next_fn.clone()),
+        ("write_prev", write_prev_fn.clone()),
+        ("pop_node", pop_fn.clone()),
+    ] {
+        let jn = JsName::new(nm.to_owned());
+        table.insert(jn.clone(), make_link_item(nm, interns.clone(), false));
+        funcs.insert(jn.clone(), Ok(f));
+        live.insert(jn);
+    }
+    let opts = speed_opts();
+    let soa = plan(
+        &table,
+        &funcs,
+        &BTreeMap::<JsName, ()>::new(),
+        &live,
+        &opts,
+        &heap,
+    );
+    let layout = soa
+        .layouts
+        .get(&t_link)
+        .expect("LinkNode with ZeroNicheU32 fields must commit to SoA");
+    assert_eq!(
+        layout.fields.iter().map(|f| f.scalar).collect::<Vec<_>>(),
+        vec![SoaScalar::U32, SoaScalar::U32],
+        "SpecializedEnumRepr::ZeroNicheU32 columns must use direct SoaScalar::U32"
+    );
+
+    let refs: BTreeSet<JsName> = soa.all_helper_names().into_iter().collect();
+    let helpers = crate::lower::js::soa::needed_helper_items(&soa, &refs, &BTreeSet::new());
+    let mut program = String::from("const __rt = { js_abort(m) { throw new Error(m); } };\n");
+    for h in &helpers {
+        assert!(
+            !h.js.contains("|| null"),
+            "SoA helper for raw-0 ZeroNicheU32 must emit ZERO `|| null`:\n{}",
+            h.js
+        );
+        program.push_str(&h.js);
+    }
+    let read_js = lower_soa_test_fn("read_next", &read_next_fn, &interns, &opts, &heap, &soa);
+    let write_js = lower_soa_test_fn("write_prev", &write_prev_fn, &interns, &opts, &heap, &soa);
+    let build_js = lower_soa_test_fn("build_nodes", &build_fn, &interns, &opts, &heap, &soa);
+    let pop_js = lower_soa_test_fn("pop_node", &pop_fn, &interns, &opts, &heap, &soa);
+    for (label, js) in [
+        ("read_next", &read_js),
+        ("write_prev", &write_js),
+        ("build_nodes", &build_js),
+        ("pop_node", &pop_js),
+    ] {
+        assert!(
+            !js.contains("|| null"),
+            "{label} must emit ZERO `|| null` for raw-0 ZeroNicheU32:\n{js}"
+        );
+        assert!(
+            !js.contains("| 0"),
+            "{label} must emit ZERO `| 0` on direct Uint32Array ZeroNicheU32 access:\n{js}"
+        );
+    }
+    program.push_str(&build_js);
+    program.push('\n');
+    program.push_str(&read_js);
+    program.push('\n');
+    program.push_str(&write_js);
+    program.push('\n');
+    program.push_str(&pop_js);
+    program.push('\n');
+    program.push_str(&format!(
+        "const assert = require('node:assert/strict');\n\
+         const v = build_nodes();\n\
+         assert.ok(v.buf.f0 instanceof Uint32Array);\n\
+         assert.ok(v.buf.f1 instanceof Uint32Array);\n\
+         assert.strictEqual(read_next(v, 0), 1);\n\
+         assert.strictEqual(read_next(v, 1), 4294967295);\n\
+         assert.strictEqual(read_next(v, 2), 0);\n\
+         assert.strictEqual(write_prev(v, 0, 2147483648), 0);\n\
+         assert.strictEqual(write_prev(v, 0, 0), 2147483648);\n\
+         assert.strictEqual(write_prev(v, 1, 4294967295), 2147483648);\n\
+         assert.strictEqual(v.buf.f0[0], 0);\n\
+         assert.strictEqual(v.buf.f0[1], 4294967295);\n\
+         const popped = pop_node(v);\n\
+         assert.strictEqual(popped.prev, 4294967295);\n\
+         assert.strictEqual(popped.next, 0);\n\
+         const z = {zeroed}(4);\n\
+         assert.strictEqual(read_next(z, 3), 0);\n",
+        zeroed = layout.zeroed_name,
+    ));
+    let out = std::process::Command::new("node")
+        .arg("-e")
+        .arg(&program)
+        .output()
+        .expect("node must execute");
+    assert!(
+        out.status.success(),
+        "raw-0 ZeroNicheU32 SoA Node test failed:\n{}\nprogram:\n{program}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn soa_all_native_typed_array_columns_and_u32_newtypes_execute_without_ushr_in_node() {
+    use crate::jir::types::{
+        EnumBoundaryKind, EnumTagLayout, FloatWidth, SpecializedEnumRepr, StructBoundaryKind,
+        WireEnumRepr,
+    };
+
+    let mut interns = Interns::new();
+    let s_nz = interns.intern_str("core::num::nonzero::NonZero<u32>");
+    let s_nid = interns.intern_str("demo::NodeId");
+    let s_cwrap = interns.intern_str("demo::CWrap");
+    let s_row = interns.intern_str("demo::AllScalars");
+    let s_vec = interns.intern_str("alloc::vec::Vec<demo::AllScalars>");
+    let s_opt = interns.intern_str("core::option::Option<demo::AllScalars>");
+    let s_none = interns.intern_str("None");
+    let s_some = interns.intern_str("Some");
+    let s_f0 = interns.intern_str("0");
+    let s_buf = interns.intern_str("buf");
+    let s_len = interns.intern_str("len");
+    let s_new = interns.intern_str("vec_new");
+    let s_push = interns.intern_str("vec_push");
+    let s_as_slice = interns.intern_str("vec_as_slice");
+    let s_pop = interns.intern_str("vec_pop");
+
+    let t_u8 = TypeId(1);
+    let t_i8 = TypeId(2);
+    let t_u16 = TypeId(3);
+    let t_i16 = TypeId(4);
+    let t_u32 = TypeId(5);
+    let t_i32 = TypeId(6);
+    let t_f32 = TypeId(7);
+    let t_f64 = TypeId(8);
+    let t_nz = TypeId(9);
+    let t_nid = TypeId(10);
+    let t_cwrap = TypeId(11);
+    let t_row = TypeId(12);
+    let t_vec = TypeId(13);
+    let t_slice = TypeId(14);
+    let t_opt_row = TypeId(15);
+    let t_mut_vec = TypeId(16);
+    let t_ref_vec = TypeId(17);
+    let t_ref_slice = TypeId(18);
+    let t_ref_row = TypeId(19);
+    let t_ref_u32 = TypeId(20);
+    let t_ref_nz = TypeId(21);
+    let t_ref_nid = TypeId(22);
+    let t_ref_cwrap = TypeId(23);
+
+    for (id, signed, width, size) in [
+        (t_u8, false, IntWidth::W8, 1u64),
+        (t_i8, true, IntWidth::W8, 1),
+        (t_u16, false, IntWidth::W16, 2),
+        (t_i16, true, IntWidth::W16, 2),
+        (t_u32, false, IntWidth::W32, 4),
+        (t_i32, true, IntWidth::W32, 4),
+    ] {
+        let mut js = base_facts(id);
+        js.shape = JsShape::Int(IntFacts { signed, width });
+        interns.types.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Integer { signed, width },
+            layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size).unwrap()),
+            js,
+        });
+    }
+    for (id, fw, size) in [
+        (t_f32, FloatWidth::F32, 4u64),
+        (t_f64, FloatWidth::F64, 8u64),
+    ] {
+        interns.types.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Float(fw),
+            layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size).unwrap()),
+            js: base_facts(id),
+        });
+    }
+
+    // Transparent `NonZero<u32>` wrapper over `u32`.
+    let mut nz_js = base_facts(t_nz);
+    nz_js.peeled = t_u32;
+    nz_js.transparent = Some(TransparentField {
+        field: FieldIdx(0),
+        ty: t_u32,
+    });
+    nz_js.shape = JsShape::Int(IntFacts {
+        signed: false,
+        width: IntWidth::W32,
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_nz,
+        name: Some(s_nz),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 30,
+                local_hash: 1,
+            },
+            args: vec![t_u32],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_nz,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(s_f0),
+                    ty: t_u32,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: nz_js,
+    });
+
+    // Transparent newtype `NodeId(NonZero<u32>)`.
+    let mut nid_js = base_facts(t_nid);
+    nid_js.peeled = t_u32;
+    nid_js.transparent = Some(TransparentField {
+        field: FieldIdx(0),
+        ty: t_nz,
+    });
+    nid_js.shape = JsShape::Int(IntFacts {
+        signed: false,
+        width: IntWidth::W32,
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_nid,
+        name: Some(s_nid),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 30,
+                local_hash: 2,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_nid,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(s_f0),
+                    ty: t_nz,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: nid_js,
+    });
+
+    // Non-transparent `#[repr(C)]` single-field struct `CWrap(u32)` (flattened via nested SoA).
+    let mut cwrap_js = base_facts(t_cwrap);
+    cwrap_js.is_indirect = true;
+    cwrap_js.needs_clone = true;
+    interns.types.insert(TypeDescriptor {
+        id: t_cwrap,
+        name: Some(s_cwrap),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 30,
+                local_hash: 3,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::C,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_cwrap,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(s_f0),
+                    ty: t_u32,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: cwrap_js,
+    });
+
+    let field_names: Vec<(StrId, TypeId, u64)> = [
+        ("a_u8", t_u8, 0),
+        ("a_i8", t_i8, 1),
+        ("a_u16", t_u16, 2),
+        ("a_i16", t_i16, 4),
+        ("a_u32", t_u32, 8),
+        ("a_i32", t_i32, 12),
+        ("a_f32", t_f32, 16),
+        ("a_f64", t_f64, 24),
+        ("nz", t_nz, 32),
+        ("nid", t_nid, 36),
+        ("cwrap", t_cwrap, 40),
+    ]
+    .into_iter()
+    .map(|(nm, ty, off)| (interns.intern_str(nm), ty, off))
+    .collect();
+
+    let mut row_js = base_facts(t_row);
+    row_js.is_indirect = true;
+    row_js.needs_clone = true;
+    interns.types.insert(TypeDescriptor {
+        id: t_row,
+        name: Some(s_row),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 30,
+                local_hash: 4,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_row,
+                fields: IndexVec::from(
+                    field_names
+                        .iter()
+                        .map(|&(name, ty, offset)| FieldDescriptor {
+                            key: FieldKey::Name(name),
+                            ty,
+                            offset,
+                        })
+                        .collect::<Vec<_>>(),
+                ),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(48, std::num::NonZeroU64::new(8).unwrap()),
+        js: row_js,
+    });
+
+    let mut vec_js = base_facts(t_vec);
+    vec_js.is_indirect = true;
+    vec_js.needs_clone = true;
+    interns.types.insert(TypeDescriptor {
+        id: t_vec,
+        name: Some(s_vec),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 30,
+                local_hash: 5,
+            },
+            args: vec![t_row],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_vec,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_buf),
+                        ty: t_u32,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_len),
+                        ty: t_u32,
+                        offset: 4,
+                    },
+                ]),
+                meta: StructMeta {
+                    candidate: StructCandidate::Vec(HeapAllocator::Global),
+                    boundary_kind: StructBoundaryKind::Vec(HeapAllocator::Global),
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
+        js: vec_js,
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_slice,
+        name: None,
+        kind: TypeKind::Slice(t_row),
+        layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(8).unwrap()),
+        js: base_facts(t_slice),
+    });
+    let mut opt_js = base_facts(t_opt_row);
+    opt_js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+    interns.types.insert(TypeDescriptor {
+        id: t_opt_row,
+        name: Some(s_opt),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 30,
+                local_hash: 6,
+            },
+            args: vec![t_row],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Enum {
+                variants: IndexVec::from(vec![
+                    VariantDescriptor {
+                        name: s_none,
+                        fields: IndexVec::new(),
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: s_some,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: t_row,
+                            offset: 0,
+                        }]),
+                        logical_discr: 1,
+                    },
+                ]),
+                tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                result_ok_variant: None,
+                tag_key: None,
+                meta: EnumMeta {
+                    structural_eq: false,
+                    boundary_kind: EnumBoundaryKind::Option,
+                },
+            },
+        },
+        layout: LayoutFacts::sized(56, std::num::NonZeroU64::new(8).unwrap()),
+        js: opt_js,
+    });
+    interns.types.set_specialized_enum_repr(
+        t_opt_row,
+        SpecializedEnumRepr::NullNiche {
+            none_variant: VariantIdx(0),
+            some_variant: VariantIdx(1),
+        },
+    );
+
+    let add_ref =
+        |interns: &mut Interns, id: TypeId, pointee: TypeId, mutable: bool, form: PointerForm| {
+            let mut d = TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Reference { pointee, mutable },
+                layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+                js: base_facts(id),
+            };
+            d.js.shape = JsShape::Pointer(form);
+            interns.types.insert(d);
+        };
+    add_ref(&mut interns, t_mut_vec, t_vec, true, PointerForm::Thin);
+    add_ref(&mut interns, t_ref_vec, t_vec, false, PointerForm::Thin);
+    add_ref(
+        &mut interns,
+        t_ref_slice,
+        t_slice,
+        false,
+        PointerForm::FatSlice,
+    );
+    add_ref(&mut interns, t_ref_row, t_row, false, PointerForm::Thin);
+    add_ref(&mut interns, t_ref_u32, t_u32, false, PointerForm::Thin);
+    add_ref(&mut interns, t_ref_nz, t_nz, false, PointerForm::Thin);
+    add_ref(&mut interns, t_ref_nid, t_nid, false, PointerForm::Thin);
+    add_ref(&mut interns, t_ref_cwrap, t_cwrap, false, PointerForm::Thin);
+
+    let build_fn = {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 30,
+                    local_hash: 20,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: Vec::new(),
+                result: t_vec,
+                abi: AbiSignature::default(),
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let v0 = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 30,
+                            local_hash: 10,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_new,
+                },
+                args: Vec::new(),
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecNew),
+            },
+            t_vec,
+            OriginId(0),
+        );
+        let cell = b.cell(t_vec, false, OriginId(0));
+        b.effect(e, OpKind::CellStore { cell, v: v0 }, OriginId(0));
+
+        let c_u8 = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 255,
+                width: IntWidth::W8,
+            }),
+            t_u8,
+            OriginId(0),
+        );
+        let c_i8 = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: u128::from((-128i8) as u8),
+                width: IntWidth::W8,
+            }),
+            t_i8,
+            OriginId(0),
+        );
+        let c_u16 = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 65535,
+                width: IntWidth::W16,
+            }),
+            t_u16,
+            OriginId(0),
+        );
+        let c_i16 = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: u128::from((-32768i16) as u16),
+                width: IntWidth::W16,
+            }),
+            t_i16,
+            OriginId(0),
+        );
+        let c_u32 = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: u128::from(u32::MAX),
+                width: IntWidth::W32,
+            }),
+            t_u32,
+            OriginId(0),
+        );
+        let c_i32 = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: u128::from(i32::MIN as u32),
+                width: IntWidth::W32,
+            }),
+            t_i32,
+            OriginId(0),
+        );
+        let c_f32 = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: u128::from(1.5f32.to_bits()),
+                width: IntWidth::W32,
+            }),
+            t_f32,
+            OriginId(0),
+        );
+        let c_f64 = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: u128::from((-3.25f64).to_bits()),
+                width: IntWidth::W64,
+            }),
+            t_f64,
+            OriginId(0),
+        );
+        let c_nz_raw = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: u128::from(0x8000_0001u32),
+                width: IntWidth::W32,
+            }),
+            t_nz,
+            OriginId(0),
+        );
+        let c_nid_raw = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: u128::from(u32::MAX),
+                width: IntWidth::W32,
+            }),
+            t_nid,
+            OriginId(0),
+        );
+        let c_cwrap_inner = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: u128::from(0xFFFF_FFFEu32),
+                width: IntWidth::W32,
+            }),
+            t_u32,
+            OriginId(0),
+        );
+        let c_cwrap = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: t_cwrap,
+                variant: 0,
+                active_field: None,
+                fields: vec![c_cwrap_inner],
+            },
+            t_cwrap,
+            OriginId(0),
+        );
+        let elem = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: t_row,
+                variant: 0,
+                active_field: None,
+                fields: vec![
+                    c_u8, c_i8, c_u16, c_i16, c_u32, c_i32, c_f32, c_f64, c_nz_raw, c_nid_raw,
+                    c_cwrap,
+                ],
+            },
+            t_row,
+            OriginId(0),
+        );
+        let vr = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Cell(cell),
+                path: Vec::new(),
+                mutable: true,
+            },
+            t_mut_vec,
+            OriginId(0),
+        );
+        b.effect(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 30,
+                            local_hash: 11,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_push,
+                },
+                args: vec![vr, elem],
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecPush),
+            },
+            OriginId(0),
+        );
+        let out = b.op(e, OpKind::CellLoad(cell), t_vec, OriginId(0));
+        b.terminate(e, RTerm::Return(Some(out)));
+        b.finish()
+    };
+
+    let read_nid_fn = {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 30,
+                    local_hash: 21,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_ref_vec, t_u32],
+                result: t_nid,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let vp = b.param(t_ref_vec, OriginId(0));
+        let idx = b.param(t_u32, OriginId(0));
+        let sl = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 30,
+                            local_hash: 12,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_as_slice,
+                },
+                args: vec![vp],
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecAsSlice),
+            },
+            t_ref_slice,
+            OriginId(0),
+        );
+        let nid_ref = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(sl),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Index(idx),
+                    Proj::Field {
+                        field: 9,
+                        ty: t_nid,
+                    },
+                ],
+                mutable: false,
+            },
+            t_ref_nid,
+            OriginId(0),
+        );
+        let val = b.op(e, OpKind::Deref(nid_ref), t_nid, OriginId(0));
+        b.terminate(e, RTerm::Return(Some(val)));
+        b.finish()
+    };
+
+    let read_cwrap_fn = {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 30,
+                    local_hash: 22,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_ref_vec, t_u32],
+                result: t_u32,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let vp = b.param(t_ref_vec, OriginId(0));
+        let idx = b.param(t_u32, OriginId(0));
+        let sl = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 30,
+                            local_hash: 12,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_as_slice,
+                },
+                args: vec![vp],
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecAsSlice),
+            },
+            t_ref_slice,
+            OriginId(0),
+        );
+        let cw_ref = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(sl),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Index(idx),
+                    Proj::Field {
+                        field: 10,
+                        ty: t_cwrap,
+                    },
+                    Proj::Field {
+                        field: 0,
+                        ty: t_u32,
+                    },
+                ],
+                mutable: false,
+            },
+            t_ref_u32,
+            OriginId(0),
+        );
+        let val = b.op(e, OpKind::Deref(cw_ref), t_u32, OriginId(0));
+        b.terminate(e, RTerm::Return(Some(val)));
+        b.finish()
+    };
+
+    let pop_fn = {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 30,
+                    local_hash: 23,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_mut_vec],
+                result: t_opt_row,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let vp = b.param(t_mut_vec, OriginId(0));
+        let popped = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 30,
+                            local_hash: 13,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_pop,
+                },
+                args: vec![vp],
+                track_caller: crate::jir::origin::CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecPop),
+            },
+            t_opt_row,
+            OriginId(0),
+        );
+        b.terminate(e, RTerm::Return(Some(popped)));
+        b.finish()
+    };
+
+    let mut table = BTreeMap::new();
+    let mut funcs = BTreeMap::new();
+    let mut live = BTreeSet::new();
+    for (nm, f) in [
+        ("build_all", build_fn.clone()),
+        ("read_nid", read_nid_fn.clone()),
+        ("read_cwrap", read_cwrap_fn.clone()),
+        ("pop_all", pop_fn.clone()),
+    ] {
+        let jn = JsName::new(nm.to_owned());
+        table.insert(jn.clone(), make_link_item(nm, interns.clone(), false));
+        funcs.insert(jn.clone(), Ok(f));
+        live.insert(jn);
+    }
+
+    let opts = speed_opts();
+    let heap = enabled_heap(None);
+    let soa = plan(
+        &table,
+        &funcs,
+        &BTreeMap::<JsName, ()>::new(),
+        &live,
+        &opts,
+        &heap,
+    );
+    let layout = soa
+        .layouts
+        .get(&t_row)
+        .expect("AllScalars with all primitive + u32 newtype columns must commit to SoA");
+    assert_eq!(
+        layout.fields.iter().map(|f| f.scalar).collect::<Vec<_>>(),
+        vec![
+            SoaScalar::U8,
+            SoaScalar::I8,
+            SoaScalar::U16,
+            SoaScalar::I16,
+            SoaScalar::U32,
+            SoaScalar::I32,
+            SoaScalar::F32,
+            SoaScalar::F64,
+            SoaScalar::U32,
+            SoaScalar::U32,
+            SoaScalar::U32,
+        ],
+        "every primitive integer/float and plain u32/NonZeroU32/newtype column must map to its exact native TypedArray scalar"
+    );
+
+    let refs: BTreeSet<JsName> = soa.all_helper_names().into_iter().collect();
+    let helpers = crate::lower::js::soa::needed_helper_items(&soa, &refs, &BTreeSet::new());
+    let mut program = String::from("const __rt = { js_abort(m) { throw new Error(m); } };\n");
+    for h in &helpers {
+        assert!(
+            !h.js.contains(">>> 0"),
+            "SoA helpers for native TypedArray columns must emit ZERO `>>> 0`:\n{}",
+            h.js
+        );
+        program.push_str(&h.js);
+    }
+    let build_js = lower_soa_test_fn("build_all", &build_fn, &interns, &opts, &heap, &soa);
+    let read_nid_js = lower_soa_test_fn("read_nid", &read_nid_fn, &interns, &opts, &heap, &soa);
+    let read_cwrap_js =
+        lower_soa_test_fn("read_cwrap", &read_cwrap_fn, &interns, &opts, &heap, &soa);
+    let pop_js = lower_soa_test_fn("pop_all", &pop_fn, &interns, &opts, &heap, &soa);
+    for (label, js) in [
+        ("read_nid", &read_nid_js),
+        ("read_cwrap", &read_cwrap_js),
+        ("pop_all", &pop_js),
+    ] {
+        assert!(
+            !js.contains("] >>> 0"),
+            "{label} must emit ZERO `] >>> 0` on native Uint32Array columns:\n{js}"
+        );
+    }
+    program.push_str(&build_js);
+    program.push('\n');
+    program.push_str(&read_nid_js);
+    program.push('\n');
+    program.push_str(&read_cwrap_js);
+    program.push('\n');
+    program.push_str(&pop_js);
+    program.push('\n');
+    program.push_str(
+        "const assert = require('node:assert/strict');\n\
+         const v = build_all();\n\
+         assert.ok(v.buf.f0 instanceof Uint8Array);\n\
+         assert.ok(v.buf.f1 instanceof Int8Array);\n\
+         assert.ok(v.buf.f2 instanceof Uint16Array);\n\
+         assert.ok(v.buf.f3 instanceof Int16Array);\n\
+         assert.ok(v.buf.f4 instanceof Uint32Array);\n\
+         assert.ok(v.buf.f5 instanceof Int32Array);\n\
+         assert.ok(v.buf.f6 instanceof Float32Array);\n\
+         assert.ok(v.buf.f7 instanceof Float64Array);\n\
+         assert.ok(v.buf.f8 instanceof Uint32Array);\n\
+         assert.ok(v.buf.f9 instanceof Uint32Array);\n\
+         assert.ok(v.buf.f10 instanceof Uint32Array);\n\
+         assert.strictEqual(read_nid(v, 0), 4294967295);\n\
+         assert.strictEqual(read_cwrap(v, 0), 4294967294);\n\
+         const row = pop_all(v);\n\
+         assert.strictEqual(row.a_u8, 255);\n\
+         assert.strictEqual(row.a_i8, -128);\n\
+         assert.strictEqual(row.a_u16, 65535);\n\
+         assert.strictEqual(row.a_i16, -32768);\n\
+         assert.strictEqual(row.a_u32, 4294967295);\n\
+         assert.strictEqual(row.a_i32, -2147483648);\n\
+         assert.strictEqual(row.a_f32, 1.5);\n\
+         assert.strictEqual(row.a_f64, -3.25);\n\
+         assert.strictEqual(row.nz, 2147483649);\n\
+         assert.strictEqual(row.nid, 4294967295);\n\
+         assert.strictEqual(row.cwrap.f0 ?? row.cwrap[0] ?? row.cwrap['0'], 4294967294);\n",
+    );
+    let out = std::process::Command::new("node")
+        .arg("-e")
+        .arg(&program)
+        .output()
+        .expect("node must execute");
+    assert!(
+        out.status.success(),
+        "AllScalars native TypedArray SoA Node test failed:\n{}\nprogram:\n{program}",
+        String::from_utf8_lossy(&out.stderr)
     );
 }

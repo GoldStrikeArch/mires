@@ -210,6 +210,7 @@ pub(in super::super) struct U32ReprInputs<'a> {
     pub i128_limb_values: &'a IndexVec<ValueId, bool>,
     pub fused_be_bytes: &'a BTreeMap<ValueId, FusedBeBytesRole>,
     pub native_vec_enabled: bool,
+    pub smi_arr_vec_types: Option<&'a BTreeSet<TypeId>>,
     pub optimized: bool,
 }
 
@@ -1099,6 +1100,7 @@ fn collect_modular_ta_write_bits(
     table: &TypeTable,
     interns: &Interns,
     native_vec_enabled: bool,
+    smi_arr_vec_types: Option<&BTreeSet<TypeId>>,
 ) -> IndexVec<ValueId, u8> {
     use mires_object::item::StandardOperation;
     use mires_object::jir::semantic::CallSemantic;
@@ -1175,6 +1177,7 @@ fn collect_modular_ta_write_bits(
             // Seed 2: `NativeVecAsMutSlice` / `NativeVecAsMutPtr` on modular-integer TypedArrays.
             if native_vec_enabled {
                 if let OpKind::Call {
+                    args,
                     semantic:
                         CallSemantic::Standard(
                             sem @ (StandardOperation::NativeVecAsMutSlice
@@ -1183,23 +1186,32 @@ fn collect_modular_ta_write_bits(
                     ..
                 } = &op.kind
                 {
-                    if let Some(pointee) = table.pointee(res_ty) {
-                        let elem = match table.get(table.peeled(pointee)).map(|d| &d.kind) {
-                            Some(TypeKind::Slice(e)) => *e,
-                            _ => pointee,
-                        };
-                        if let Some(raw_kind) =
-                            crate::analysis::heap::native_vec_ta_kind(table, interns, elem)
-                        {
-                            let mb = modular_ta_bits_from_raw_kind(raw_kind);
-                            if mb != 0 {
-                                slice_bits[res] = mb;
-                                if *sem == StandardOperation::NativeVecAsMutPtr
-                                    && pointee_scalar_modular_bits(table, res_ty) == mb
-                                {
-                                    ptr_bits[res] = mb;
+                    let is_smi_arr_vec = smi_arr_vec_types.is_some_and(|set| {
+                        !set.is_empty()
+                            && args
+                                .first()
+                                .and_then(|&a0| table.pointee(func.values[a0].ty))
+                                .is_none_or(|vty| set.contains(&table.peeled(vty)))
+                    });
+                    if !is_smi_arr_vec {
+                        if let Some(pointee) = table.pointee(res_ty) {
+                            let elem = match table.get(table.peeled(pointee)).map(|d| &d.kind) {
+                                Some(TypeKind::Slice(e)) => *e,
+                                _ => pointee,
+                            };
+                            if let Some(raw_kind) =
+                                crate::analysis::heap::native_vec_ta_kind(table, interns, elem)
+                            {
+                                let mb = modular_ta_bits_from_raw_kind(raw_kind);
+                                if mb != 0 {
+                                    slice_bits[res] = mb;
+                                    if *sem == StandardOperation::NativeVecAsMutPtr
+                                        && pointee_scalar_modular_bits(table, res_ty) == mb
+                                    {
+                                        ptr_bits[res] = mb;
+                                    }
+                                    any_seed = true;
                                 }
-                                any_seed = true;
                             }
                         }
                     }
@@ -1576,6 +1588,7 @@ fn collect_native_vec_u32_write_ptrs(
     func: &Func,
     table: &TypeTable,
     interns: &Interns,
+    smi_arr_vec_types: Option<&BTreeSet<TypeId>>,
     ta_write_ptrs: &mut IndexVec<ValueId, bool>,
 ) {
     use mires_object::item::StandardOperation;
@@ -1588,6 +1601,7 @@ fn collect_native_vec_u32_write_ptrs(
         for op in block.all_ops() {
             let Some(res) = op.result else { continue };
             let OpKind::Call {
+                args,
                 semantic:
                     CallSemantic::Standard(
                         StandardOperation::NativeVecAsMutSlice
@@ -1598,6 +1612,15 @@ fn collect_native_vec_u32_write_ptrs(
             else {
                 continue;
             };
+            if smi_arr_vec_types.is_some_and(|set| {
+                !set.is_empty()
+                    && args
+                        .first()
+                        .and_then(|&a0| table.pointee(func.values[a0].ty))
+                        .is_none_or(|vty| set.contains(&table.peeled(vty)))
+            }) {
+                continue;
+            }
             let Some(pointee) = table.pointee(func.values[res].ty) else {
                 continue;
             };
@@ -2038,11 +2061,22 @@ pub(in super::super) fn compute_u32_reprs(inputs: &U32ReprInputs<'_>) -> U32Repr
         LocalU32TypedArrays::default()
     };
     if inputs.optimized && inputs.native_vec_enabled {
-        collect_native_vec_u32_write_ptrs(func, table, interns, &mut local_ta.ta_write_ptrs);
+        collect_native_vec_u32_write_ptrs(
+            func,
+            table,
+            interns,
+            inputs.smi_arr_vec_types,
+            &mut local_ta.ta_write_ptrs,
+        );
     }
     if inputs.optimized {
-        let mut ta_write_bits =
-            collect_modular_ta_write_bits(func, table, interns, inputs.native_vec_enabled);
+        let mut ta_write_bits = collect_modular_ta_write_bits(
+            func,
+            table,
+            interns,
+            inputs.native_vec_enabled,
+            inputs.smi_arr_vec_types,
+        );
         for (v, &is_u32_ta) in local_ta.ta_write_ptrs.iter_enumerated() {
             if is_u32_ta && ta_write_bits[v] == 0 {
                 ta_write_bits[v] = 32;
@@ -2510,6 +2544,7 @@ pub(in super::super) fn int32_only_values(
         i128_limb_values: &empty_i128,
         fused_be_bytes: &empty_fused,
         native_vec_enabled: false,
+        smi_arr_vec_types: None,
         optimized,
     });
     analysis.reprs.iter().map(|r| r.uses_i32_wrap()).collect()

@@ -4,15 +4,19 @@
 use std::collections::BTreeSet;
 
 use mires_jir_ssa::repr::{CellId, Func, Op, OpKind, Proj, RCallee, Root, ValueId};
+use mires_marker_abi::host::{HostIntrinsic, MapIntrinsic};
 use mires_object::jir::interns::{Interns, StrId};
-use mires_object::jir::semantic::{BinaryOp, CallSemantic, CastKind, DropGlue, UnaryOp};
+use mires_object::jir::semantic::{
+    BinaryOp, CallSemantic, CastKind, DropGlue, HostPayload, UnaryOp,
+};
 use mires_object::jir::types::{TypeId, TypeKind, TypeTable};
 
 use crate::item::JsName;
 use crate::lower::js::value;
 
 use super::std_op::{
-    is_ever_intercepted_std_op, std_op_addr_free_arg_mode, std_op_deep_param0_addr_mode,
+    host_intrinsic_addr_free_arg_mode, is_ever_intercepted_std_op, std_op_addr_free_arg_mode,
+    std_op_deep_param0_addr_mode,
 };
 use super::types::{
     aggregate_track_state, collect_wrapper_peel_uses, is_addr_free_intrinsic,
@@ -949,7 +953,39 @@ impl<'a> AddrFreeDepCollector<'a> {
                     };
                     direct_arg_indices.push(slot);
                 }
-                CallSemantic::GlobalAllocator | CallSemantic::RawParts | CallSemantic::Host(_) => {
+                CallSemantic::Host(payload) => {
+                    let intrinsic = match (input_state, payload) {
+                        (AddrTrackState::DirectRef, HostPayload::Marker { section, .. }) => self
+                            .env
+                            .interns
+                            .str(*section)
+                            .and_then(HostIntrinsic::from_section),
+                        (AddrTrackState::DirectRef, HostPayload::Map { marker }) => self
+                            .env
+                            .interns
+                            .str(*marker)
+                            .and_then(MapIntrinsic::from_marker)
+                            .map(HostIntrinsic::Map),
+                        (
+                            AddrTrackState::DirectRef,
+                            HostPayload::Block(_) | HostPayload::Extern(_),
+                        )
+                        | (AddrTrackState::WrappedInAgg | AddrTrackState::RefToWrappedAgg, _) => {
+                            None
+                        }
+                    };
+                    let mode = intrinsic.map_or(StdOpArgAddrMode::MayObserveOrEscape, |h| {
+                        host_intrinsic_addr_free_arg_mode(h, arg_idx)
+                    });
+                    match mode {
+                        StdOpArgAddrMode::NoAddrNoRet => {}
+                        StdOpArgAddrMode::NoAddrMayRet => {
+                            std_may_ret = true;
+                        }
+                        StdOpArgAddrMode::MayObserveOrEscape => return false,
+                    }
+                }
+                CallSemantic::GlobalAllocator | CallSemantic::RawParts => {
                     return false;
                 }
             }

@@ -112,6 +112,8 @@ pub struct WholeProgramPlans<'a> {
     pub items: &'a js::host::ItemIndex,
     /// Host markers taking ownership of closures or futures must be able to drop them.
     pub drop_glue: &'a js::host::DropGlueIndex,
+    /// Cold `assert_failed(index, len[, $loc]) -> !` helpers for intercepted `Vec` OOB checks.
+    pub vec_oob_asserts: &'a js::host::VecOobAssertIndex,
     /// Unsizing needs the vtable for the concrete type and principal trait.
     pub vtables: &'a js::unsize::VtableIndex,
     /// Guarded 1..=4 target polymorphic inline caches by `dyn` principal trait (`ReleaseSpeed`).
@@ -126,6 +128,9 @@ pub struct WholeProgramPlans<'a> {
     pub pod_flat: Option<&'a crate::plan::pod_flat::PodFlatPlan>,
     /// Whole-program flat interleaved `Int32Array(2 * N)` layout plan for `[u64; N]`/`[i64; N]`.
     pub flat_i64_array: Option<&'a crate::plan::flat_i64_array::FlatI64ArrayPlan>,
+    /// Whole-program small fixed-array (`[T; 2..=4]`) scalarization and embedded struct field
+    /// flattening plan (`FlatFieldsPlan`).
+    pub flat_fields: Option<&'a crate::plan::flat_fields::FlatFieldsPlan>,
     /// Committed native map, `Rc`/`Arc`, and `RefCell` lowering plans.
     pub repr: CommittedReprBundle<'a>,
     /// Per-function bitmask (bits `0..64`) of `&[[E; N]]` / `&mut [[E; N]]` chunk-slice
@@ -150,6 +155,7 @@ pub struct WholeProgramPlans<'a> {
 pub static DEFAULT_WHOLE_PROGRAM_PLANS: WholeProgramPlans<'static> = WholeProgramPlans {
     items: js::host::EMPTY_ITEMS,
     drop_glue: js::host::EMPTY_DROP_GLUE,
+    vec_oob_asserts: js::host::EMPTY_VEC_OOB_ASSERTS,
     vtables: &js::unsize::EMPTY_VTABLES,
     vtable_pics: &js::unsize::EMPTY_VTABLE_PICS,
     byte_views: crate::analysis::byte_views::ByteViewPlan::DirectInline,
@@ -157,6 +163,7 @@ pub static DEFAULT_WHOLE_PROGRAM_PLANS: WholeProgramPlans<'static> = WholeProgra
     soa: None,
     pod_flat: None,
     flat_i64_array: None,
+    flat_fields: None,
     repr: CommittedReprBundle::EMPTY,
     windowed_chunk_slice_params: None,
     has_int_to_ptr: true,

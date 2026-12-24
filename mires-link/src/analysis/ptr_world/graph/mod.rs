@@ -31,13 +31,19 @@ mod types;
 mod uf;
 
 use builder::LocalUfBuilder;
-use types::{collect_struct_defs_in_ty, leaf_unsized_tail_ty, static_name_hash};
+use types::{collect_struct_defs_in_ty, leaf_unsized_tail_ty};
 use uf::{LocalNodeId, LocalUf};
 
+pub(crate) use types::{
+    const_slot_static_hash, encode_w2_static_bytes, field_node_for_type, is_byte_scalar_ty,
+    static_name_hash, static_path_w2_byte_offset, w2_byte_array_shape,
+};
+
 pub(super) use types::{
-    const_tree_is_pure_scalar, field_node_for_type, is_direct_ptr_or_ref, single_ptr_field_tuple,
-    ty_is_linear_storable_pointee, ty_is_numeric_raw_u8_pointee, ty_is_thin_raw_ptr,
-    ty_may_carry_ptr,
+    const_tree_is_pure_scalar, deref_view_is_numeric_raw_u8_safe, is_direct_ptr_or_ref,
+    is_w2_direct_scalar_ref, is_w2_metadata_or_addr_only_byte_slice_ref, single_ptr_field_enum,
+    single_ptr_field_tuple, ty_is_linear_storable_pointee, ty_is_numeric_raw_u8_pointee,
+    ty_is_thin_raw_ptr, ty_is_w2_byte_slice_raw_ptr, ty_may_carry_ptr,
 };
 
 /// Context describing which Tier-A / native hooks are intercepted (and therefore represent pure
@@ -240,7 +246,10 @@ fn classify_vec_std_op(op: StandardOperation) -> Option<VecOpSource> {
         | S::VecPop
         | S::VecIsEmpty
         | S::VecRemove
+        | S::VecInsert
+        | S::VecSplitOff
         | S::VecSwapRemove
+        | S::VecAppend
         | S::VecExtendFromSlice
         | S::VecExtendFromVec
         | S::VecClone
@@ -280,6 +289,8 @@ fn classify_vec_std_op(op: StandardOperation) -> Option<VecOpSource> {
         | S::StringAsStr
         | S::StringDrop
         | S::SliceSwap
+        | S::CellSwap
+        | S::SliceCopyFromSlice
         | S::StringFmtWriteStr
         | S::StringFmtWriteChar
         | S::StringFmtWriteFmt
@@ -291,6 +302,10 @@ fn classify_vec_std_op(op: StandardOperation) -> Option<VecOpSource> {
         | S::FormatArgsNew
         | S::FormatArgsToString
         | S::BoxDrop
+        | S::RcStrongCount
+        | S::RcGetMut
+        | S::RcMakeMut
+        | S::RcTryUnwrap
         | S::StrLen
         | S::StrIsCharBoundary
         | S::StrStartsWith
@@ -462,6 +477,7 @@ fn classify_vec_std_op(op: StandardOperation) -> Option<VecOpSource> {
         | S::RcFromStr
         | S::RcFromString
         | S::RcSameAlloc
+        | S::RcPtrEq
         | S::NativeStrPop
         | S::SliceReverse
         | S::SliceStartsWithU16
@@ -642,14 +658,28 @@ fn extract_static_into(name: &JsName, item: &LinkItem, summary: &mut PtrWorldPar
     let snode = PtrNode::Static {
         name_hash: static_name_hash(name.as_str()),
     };
-    summary.add_flags(
-        snode,
-        ComponentFlags::from_bits(ComponentFlags::HAS_W1_SOURCE),
-    );
     let (Some(Body::Static(sb)), Some(interns)) = (item.jir.body(), item.jir.interns()) else {
+        summary.add_flags(
+            snode,
+            ComponentFlags::from_bits(ComponentFlags::HAS_W1_SOURCE),
+        );
         return;
     };
     let table = &interns.types;
+    let w2_eligible = !sb.mutable
+        && table.is_indirect(sb.ty)
+        && encode_w2_static_bytes(table, &sb.init, sb.ty).is_some();
+    if w2_eligible {
+        summary.add_flags(
+            snode,
+            ComponentFlags::from_bits(ComponentFlags::W2_ELIGIBLE_STATIC),
+        );
+    } else {
+        summary.add_flags(
+            snode,
+            ComponentFlags::from_bits(ComponentFlags::HAS_W1_SOURCE),
+        );
+    }
     let mut sdefs = BTreeSet::new();
     collect_struct_defs_in_ty(table, sb.ty, &mut sdefs);
     for d in sdefs {
@@ -716,6 +746,7 @@ fn extract_fn_into<F: Borrow<Func>>(
     let out = LocalUfBuilder::build(item_id, func, interns, items, skip, &mut memo, true);
     let mut uf = out.uf;
     let stored_ptr_deps = out.stored_ptr_deps;
+    let w2_const_slot_statics = out.w2_const_slot_statics;
 
     // Exported / root functions expose pointer-typed params and return to the host.
     let is_export_or_root = roots.contains(name)
@@ -733,7 +764,14 @@ fn extract_fn_into<F: Borrow<Func>>(
         taint_export_or_root_fn(item_id, func, table, &mut memo, &mut uf);
     }
 
-    emit_local_uf_summary(item_id, param_count, &mut uf, &stored_ptr_deps, summary);
+    emit_local_uf_summary(
+        item_id,
+        param_count,
+        &mut uf,
+        &stored_ptr_deps,
+        &w2_const_slot_statics,
+        summary,
+    );
 }
 
 fn taint_export_or_root_fn(
@@ -769,6 +807,7 @@ fn emit_local_uf_summary(
     param_count: u16,
     uf: &mut LocalUf,
     stored_ptr_deps: &[(LocalNodeId, LocalNodeId)],
+    w2_const_slot_statics: &BTreeSet<PtrNode>,
     summary: &mut PtrWorldPartitionSummary,
 ) {
     let mut dep_roots: BTreeSet<LocalNodeId> = BTreeSet::new();
@@ -816,6 +855,12 @@ fn emit_local_uf_summary(
         {
             summary.add_stored_ptr_dep(outer_rep, inner_rep);
         }
+    }
+    for &snode in w2_const_slot_statics {
+        summary.add_flags(
+            snode,
+            ComponentFlags::from_bits(ComponentFlags::W2_ELIGIBLE_STATIC),
+        );
     }
 }
 

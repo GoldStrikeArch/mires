@@ -17,7 +17,7 @@ use crate::analysis::callgraph::Callgraph;
 use crate::item::JsName;
 use crate::jir::decline::Decline;
 use crate::jir::interns::Interns;
-use crate::jir::repr::{Func, PreAbi, RBlock, RBlockId, VerifiedFunc};
+use crate::jir::repr::{Func, OpKind, PreAbi, RBlock, RBlockId, VerifiedFunc};
 use crate::jir::semantic::TypeId;
 use crate::jir::types::{AdtKind, TypeKind, TypeTable};
 use crate::lower::js::host::ItemIndex;
@@ -57,7 +57,10 @@ pub(super) const BUDGET_FLOOR: u64 = 384;
 /// TurboFan (inline small hot helpers without creating giant functions that bail out of JIT).
 pub(super) const SPEED_SHARED_CALLEE_FOOTPRINT: u64 = 320;
 pub(super) const SPEED_TRACK_CALLER_SHARED_FOOTPRINT: u64 = 384;
-pub(super) const SPEED_LOOP_CALLEE_FOOTPRINT: u64 = 1_024;
+pub(super) const SPEED_LOOP_CALLEE_FOOTPRINT: u64 = 1_280;
+/// Wider hot-loop footprint for acyclic loop-nested helpers (sole-caller, intra-SCC, or
+/// closure-taking helpers such as `OnceCell::get_or_init`) under `ReleaseSpeed`.
+pub(super) const SPEED_LOOP_ACYCLIC_HELPER_FOOTPRINT: u64 = 1_536;
 /// Wider hot-loop footprint for leaf callees whose return type flattens across `$r1..` spill
 /// registers (`&[T]`, `i64`, small structs/tuples, 2-variant enums), avoiding loop spill reads.
 pub(super) const SPEED_MULTI_RET_LOOP_FOOTPRINT: u64 = 1_536;
@@ -76,10 +79,62 @@ pub(super) const SIZE_CALLER_CAP: u64 = 20_480;
 pub(super) const SPEED_CALLER_CAP: u64 = 16_384;
 /// Modest extra ceiling reserved for hot-loop leaves and tiny leaves before hitting the hard wall.
 pub(super) const SPEED_HOT_LOOP_CALLER_CAP: u64 = 18_432;
-/// Caller size ceiling above which `ReleaseSpeed` refuses to inline unconditionally-diverging
-/// callees (zero `RTerm::Return`) or sites in cold diverging caller blocks, preventing panic
-/// formatting bloat from hurting V8 warmup and Bun FTL tier-up.
-pub(super) const SPEED_COLD_DIVERGING_CALLER_CAP: u64 = 4_096;
+/// Hard caller size ceiling under `ReleaseSpeed` for recursive callers (self-recursive or
+/// mutual-recursion SCC members) when inlining non-tiny callees outside loops, keeping recursive
+/// dispatchers lean for V8 TurboFan register allocation and stack-frame pressure.
+pub(super) const SPEED_RECURSIVE_CALLER_CAP: u64 = 4_096;
+/// Caller size ceiling under `ReleaseSpeed` for loop-nested small acyclic callees
+/// (`<= SPEED_LOOP_ACYCLIC_HELPER_FOOTPRINT`) inside a recursive or mutual-recursion SCC caller,
+/// so hot iterative loops in SCC members avoid per-iteration call overhead without bloating giant
+/// recursive dispatchers.
+pub(super) const SPEED_RECURSIVE_LOOP_CALLER_CAP: u64 = 8_192;
+/// Maximum JIR op count for a tiny acyclic helper/wrapper exempt from `SPEED_RECURSIVE_CALLER_CAP`
+/// and `SPEED_RECURSIVE_CALLEE_CAP`.
+pub(super) const SPEED_RECURSIVE_TINY_OPS: usize = 25;
+/// Maximum basic-block count for a tiny acyclic helper/wrapper exempt from recursive caller caps.
+pub(super) const SPEED_RECURSIVE_TINY_BLOCKS: usize = 3;
+/// Maximum footprint for a non-tiny non-`#[inline]` callee inlined outside loops into a recursive
+/// caller, preventing recursive dispatchers from absorbing large multi-block variant handlers.
+pub(super) const SPEED_RECURSIVE_CALLEE_CAP: u64 = 1_024;
+/// Maximum footprint for a non-tiny `#[inline]` / `#[inline(always)]` callee inlined outside loops
+/// into a recursive caller while staying under `SPEED_RECURSIVE_CALLER_CAP`.
+pub(super) const SPEED_RECURSIVE_HINT_CALLEE_CAP: u64 = 1_536;
+/// Maximum footprint for small acyclic intra-SCC helper unfolding along a strict DAG order.
+pub(super) const SPEED_INTRA_SCC_SMALL_FOOTPRINT: u64 = 1_280;
+/// Maximum JIR op count for non-loop small acyclic intra-SCC helper unfolding.
+pub(super) const SPEED_INTRA_SCC_SMALL_MAX_OPS: usize = 96;
+/// Maximum JIR op count for loop-nested small acyclic intra-SCC helper unfolding along strict DAG
+/// rank order (bounded alongside `SPEED_INTRA_SCC_SMALL_FOOTPRINT`, accommodating bounds-checked
+/// container/indexing ops in compact helpers).
+pub(super) const SPEED_INTRA_SCC_LOOP_MAX_OPS: usize = 128;
+/// Maximum footprint for external (non-SCC) unfolding of a non-self-recursive SCC wrapper called
+/// inside a hot loop.
+pub(super) const SPEED_LOOP_SCC_WRAPPER_FOOTPRINT: u64 = 1_024;
+/// Maximum footprint for external (non-SCC) unfolding of a non-self-recursive SCC entry function
+/// with a call-free fast path (e.g. cached lookup) called inside a hot loop.
+pub(super) const SPEED_FAST_PATH_SCC_LOOP_FOOTPRINT: u64 = 2_048;
+/// Maximum footprint for an acyclic fast-path accessor (call-free path from entry to `Return`) or
+/// small acyclic closure qualified for `ReleaseSpeed` inlining at shared non-loop sites.
+pub(super) const SPEED_FAST_PATH_ACCESSOR_FOOTPRINT: u64 = 768;
+/// Maximum footprint for a compact acyclic leaf (`<= 25` ops, `<= 6` blocks) at shared sites under
+/// `ReleaseSpeed`.
+pub(super) const SPEED_COMPACT_LEAF_FOOTPRINT: u64 = 512;
+/// Maximum footprint for an acyclic call-free `&mut SmallFlatStruct` mutator leaf whose inlining
+/// eliminates escaping `&mut parent.field` borrows and unlocks `FlatFieldsPlan`.
+pub(super) const SPEED_FLAT_MUTATOR_FOOTPRINT: u64 = 640;
+/// Maximum JIR op count for an acyclic call-free `&mut SmallFlatStruct` mutator leaf.
+pub(super) const SPEED_FLAT_MUTATOR_MAX_OPS: usize = 48;
+/// Maximum basic-block count for an acyclic call-free `&mut SmallFlatStruct` mutator leaf.
+pub(super) const SPEED_FLAT_MUTATOR_MAX_BLOCKS: usize = 16;
+/// Maximum footprint for a hot-loop closure (`Fn`/`FnMut` visitor body) under `ReleaseSpeed`.
+pub(super) const SPEED_HOT_LOOP_CLOSURE_FOOTPRINT: u64 = 6_144;
+/// Caller size ceiling for hot-loop closure inlining under `ReleaseSpeed` (strictly below
+/// `SPEED_CALLER_CAP` to keep hot loops bounded for V8 TurboFan).
+pub(super) const SPEED_HOT_LOOP_CLOSURE_CALLER_CAP: u64 = 12_288;
+/// Maximum caller size for a tiny sole-caller forwarding trampoline (e.g. sort comparator or
+/// `FnMut` adapter) allowed to collapse into its sole callee past `SPEED_NON_LOOP_GROWTH_CAP`
+/// when total program bytes shrink (`net <= 0`) and `after <= SPEED_CALLER_CAP`.
+pub(super) const SPEED_SOLE_WRAPPER_CALLER_CAP: u64 = 512;
 /// Hard caller ceiling above which `ReleaseSpeed` small sole-caller helpers (`<= 512` B) no
 /// longer bypass `SPEED_HOT_LOOP_CALLER_CAP`, preventing megafunctions from absorbing dozens of
 /// cold helpers one probe at a time.
@@ -363,6 +418,11 @@ pub(super) fn is_pre_repr_protected_map_callee(
                 | StandardOperation::RcFromStr
                 | StandardOperation::RcFromString
                 | StandardOperation::RcSameAlloc
+                | StandardOperation::RcPtrEq
+                | StandardOperation::RcStrongCount
+                | StandardOperation::RcGetMut
+                | StandardOperation::RcMakeMut
+                | StandardOperation::RcTryUnwrap
                 | StandardOperation::RefCellNew
                 | StandardOperation::RefCellBorrow
                 | StandardOperation::RefCellBorrowMut
@@ -454,12 +514,33 @@ pub(super) fn is_pre_repr_protected_map_callee(
     };
 
     if callee.as_str().starts_with("core$ptr$drop_glue$") {
-        return callee_func
-            .sig
-            .arguments
-            .first()
-            .and_then(|&arg_ty| is_candidate_desc(arg_ty))
-            .is_some();
+        let Some(&arg0) = callee_func.sig.arguments.first() else {
+            return false;
+        };
+        if is_candidate_desc(arg0).is_some() {
+            return true;
+        }
+        return table
+            .pointee(arg0)
+            .and_then(|pt| table.get(table.peeled(pt)))
+            .is_some_and(|desc| match &desc.kind {
+                TypeKind::Adt {
+                    args,
+                    kind: AdtKind::Struct { name, .. },
+                    ..
+                } => match callee_interns.str(*name) {
+                    Some("OccupiedEntry" | "VacantEntry" | "IntoKeys" | "IntoValues") => true,
+                    Some("IntoIter") => args.get(1).is_some_and(|&a1| {
+                        table
+                            .get(table.peeled(a1))
+                            .and_then(|d| d.name)
+                            .and_then(|n| callee_interns.str(n))
+                            != Some("Global")
+                    }),
+                    _ => false,
+                },
+                _ => false,
+            });
     }
 
     let callee_crate = callee_func.item.definition.crate_id;
@@ -498,18 +579,104 @@ pub(super) fn is_pre_repr_protected_map_callee(
         }
     }
     // Also protect auxiliary collection Entry/iterator methods during pre-repr Phase O so
-    // `OccupiedEntry`/`VacantEntry`/`Iter` bodies stay intact for `plan/native_types.rs`.
+    // `OccupiedEntry`/`VacantEntry`/`Iter`/`IntoIter` bodies stay intact for `plan/native_types.rs`
+    // (including `impl` methods whose mangled names omit the struct name, such as
+    // `mires::collections::map::VacantEntry::insert`).
     let name = callee.as_str();
-    (name.contains("$hash_map$")
+    let in_collection_module = name.contains("$hash_map$")
         || name.contains("$hash_set$")
         || name.contains("$btree$map$")
-        || name.contains("$collections$map$"))
-        && (name.contains("Entry")
-            || name.contains("Iter")
-            || name.contains("Keys")
-            || name.contains("Values")
-            || name.contains("_next$")
-            || name.contains("_size_hint$"))
+        || name.contains("$collections$map$");
+    if !in_collection_module {
+        return false;
+    }
+    if name.contains("Entry")
+        || name.contains("Iter")
+        || name.contains("Keys")
+        || name.contains("Values")
+        || name.contains("_next$")
+        || name.contains("_size_hint$")
+    {
+        return true;
+    }
+    let is_collection_aux_ty = |ty: TypeId| -> bool {
+        let mut target = ty;
+        if let Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) =
+            table.get(table.peeled(ty)).map(|d| &d.kind)
+        {
+            target = *pointee;
+        }
+        let Some(desc) = table
+            .get(target)
+            .or_else(|| table.get(table.peeled(target)))
+        else {
+            return false;
+        };
+        matches!(
+            &desc.kind,
+            TypeKind::Adt {
+                def,
+                kind: AdtKind::Struct { name: adt_name, .. },
+                ..
+            } if def.crate_id == callee_crate
+                && matches!(
+                    callee_interns.str(*adt_name),
+                    Some(
+                        "OccupiedEntry"
+                            | "VacantEntry"
+                            | "Iter"
+                            | "IterMut"
+                            | "Keys"
+                            | "Values"
+                            | "ValuesMut"
+                            | "IntoIter"
+                            | "IntoKeys"
+                            | "IntoValues"
+                    )
+                )
+        )
+    };
+    callee_func
+        .sig
+        .arguments
+        .first()
+        .is_some_and(|&arg_ty| is_collection_aux_ty(arg_ty))
+        || is_collection_aux_ty(callee_func.sig.result)
+}
+
+/// Whether `callee_func` is a compact acyclic `OpKind::NativeMap` leaf wrapper (`<= 4` blocks,
+/// `<= 16` ops, `<= 512` B) performing `Get` / `Insert` / `Remove` / `Len` / `IsEmpty` so
+/// `HashMap`/`HashSet` wrappers remain tiny-exempt and inline cleanly under `ReleaseSpeed`.
+fn is_tiny_native_map_leaf(callee_func: &Func, callee_bytes: u64) -> bool {
+    use mires_jir_ssa::repr::NativeMapAction as A;
+    if callee_bytes > 512 || callee_func.blocks.len() > 4 || !callee_is_inline_leaf(callee_func) {
+        return false;
+    }
+    let total_ops: usize = callee_func.blocks.iter().map(|b| b.op_count()).sum();
+    if total_ops > 16 || eligibility::callee_has_loop(callee_func) {
+        return false;
+    }
+    callee_func.blocks.iter().any(|b| {
+        b.all_ops().any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::NativeMap(m)
+                    if matches!(
+                        m.action,
+                        A::Len { .. }
+                            | A::IsEmpty { .. }
+                            | A::Has { .. }
+                            | A::Probe { .. }
+                            | A::SlotReadVal { .. }
+                            | A::SlotReadRef { .. }
+                            | A::SlotWriteVal { .. }
+                            | A::Insert { .. }
+                            | A::SetInsert { .. }
+                            | A::Remove { .. }
+                    )
+            )
+        })
+    })
 }
 
 /// Whether a callee qualifies for the `ReleaseSpeed` cap- and budget-exempt tiny-leaf fast path.
@@ -519,6 +686,7 @@ pub(super) fn is_speed_tiny_exempt(
     trivial_leaf: bool,
 ) -> bool {
     trivial_leaf
+        || is_tiny_native_map_leaf(callee_func, callee_bytes)
         || (callee_is_inline_leaf(callee_func)
             && (callee_bytes <= 120
                 || (callee_func.blocks.len() <= 2
@@ -542,6 +710,13 @@ pub(super) fn is_scalar_leaf_ty(table: &TypeTable, ty: TypeId) -> bool {
         && !desc.layout.is_zst()
         && !desc.js.is_indirect
         && (table.is_primitive_enum(peeled)
+            || matches!(
+                table.enum_repr(peeled),
+                Some(mires_object::jir::types::EnumRepr::Specialized(
+                    mires_object::jir::types::SpecializedEnumRepr::ZeroNicheU32 { .. }
+                        | mires_object::jir::types::SpecializedEnumRepr::TaggedInt(_)
+                ))
+            )
             || matches!(
                 desc.kind,
                 TypeKind::Integer { .. }

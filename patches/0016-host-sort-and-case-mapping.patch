@@ -14,6 +14,35 @@ rustc_codegen_js: host-delegated slice::sort, str case mapping, and charCodeAt s
    `mires_str_byte_at` (`s.charCodeAt(i)` under `js-str=bytes`) and slicing via
    `mires_str_slice_unchecked` (`s.slice(start, end)` under `js-str=bytes`).
 
+--- a/library/alloc/src/slice.rs
++++ b/library/alloc/src/slice.rs
+@@ -13,7 +13,7 @@ use core::borrow::{Borrow, BorrowMut};
+ #[cfg(not(no_global_oom_handling))]
+ use core::clone::TrivialClone;
+ #[cfg(not(no_global_oom_handling))]
+-use core::cmp::Ordering::{self, Less};
++use core::cmp::Ordering;
+ #[cfg(not(no_global_oom_handling))]
+ use core::mem::MaybeUninit;
+ #[cfg(not(no_global_oom_handling))]
+@@ -193,7 +193,7 @@ impl<T> [T] {
+     where
+         F: FnMut(&T, &T) -> Ordering,
+     {
+-        stable_sort(self, |a, b| compare(a, b) == Less);
++        sort::stable::sort_ord::<T, F, Vec<T>>(self, &mut compare);
+     }
+ 
+     /// Sorts the slice in ascending order with a key extraction function, preserving initial order
+@@ -249,7 +249,7 @@ impl<T> [T] {
+         F: FnMut(&T) -> K,
+         K: Ord,
+     {
+-        stable_sort(self, |a, b| f(a).lt(&f(b)));
++        sort::stable::sort_ord::<T, _, Vec<T>>(self, &mut |a, b| f(a).cmp(&f(b)));
+     }
+ 
+     /// Sorts the slice in ascending order with a key extraction function, preserving initial order
 --- a/library/alloc/src/str.rs
 +++ b/library/alloc/src/str.rs
 @@ -220,6 +220,7 @@ where
@@ -104,9 +133,29 @@ rustc_codegen_js: host-delegated slice::sort, str case mapping, and charCodeAt s
      }
  
      /// Returns the case-folded equivalent of this string slice, as a new [`String`].
+--- a/library/core/src/slice/mod.rs
++++ b/library/core/src/slice/mod.rs
+@@ -3220,7 +3220,7 @@ impl<T> [T] {
+     where
+         F: FnMut(&T, &T) -> Ordering,
+     {
+-        sort::unstable::sort(self, &mut |a, b| compare(a, b) == Ordering::Less);
++        sort::unstable::sort_ord(self, &mut compare);
+     }
+ 
+     /// Sorts the slice in ascending order with a key extraction function, **without** preserving
+@@ -3273,7 +3273,7 @@ impl<T> [T] {
+         F: FnMut(&T) -> K,
+         K: Ord,
+     {
+-        sort::unstable::sort(self, &mut |a, b| f(a).lt(&f(b)));
++        sort::unstable::sort_ord(self, &mut |a, b| f(a).cmp(&f(b)));
+     }
+ 
+     /// Partially sorts the slice in ascending order **without** preserving the initial order of equal elements.
 --- a/library/core/src/slice/sort/shared/mod.rs
 +++ b/library/core/src/slice/sort/shared/mod.rs
-@@ -45,3 +45,16 @@ pub(crate) fn find_existing_run<T, F: FnMut(&T, &T) -> bool>(
+@@ -45,3 +45,29 @@ pub(crate) fn find_existing_run<T, F: FnMut(&T, &T) -> bool>(
          (run_len, strictly_descending)
      }
  }
@@ -123,6 +172,19 @@ rustc_codegen_js: host-delegated slice::sort, str case mapping, and charCodeAt s
 +) -> bool {
 +    is_less(a, b)
 +}
++
++/// Monomorphic 3-way `Ordering` comparator trampoline referenced by `stable::sort_ord`
++/// and `unstable::sort_ord` so JIR lowering can delegate full-array sorts to spec-stable
++/// `Array.prototype.sort(cmp3way)` under ES2020+ + `panic=abort`.
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_slice_sort_cmp_ord"]
++pub(crate) fn mires_sort_cmp_ord<T, F: FnMut(&T, &T) -> crate::cmp::Ordering>(
++    compare: &mut F,
++    a: &T,
++    b: &T,
++) -> crate::cmp::Ordering {
++    compare(a, b)
++}
 --- a/library/core/src/slice/sort/stable/mod.rs
 +++ b/library/core/src/slice/sort/stable/mod.rs
 @@ -1,3 +1,4 @@
@@ -130,7 +192,7 @@ rustc_codegen_js: host-delegated slice::sort, str case mapping, and charCodeAt s
  //! This module contains the entry points for `slice::sort`.
  
  #[cfg(not(any(feature = "optimize_for_size", target_pointer_width = "16")))]
-@@ -25,63 +26,29 @@ pub(crate) mod tiny;
+@@ -25,63 +26,58 @@ pub(crate) mod tiny;
  ///
  /// Upholds all safety properties outlined here:
  /// <https://github.com/Voultapher/sort-research-rs/blob/main/writeup/sort_safety/text.md>
@@ -210,6 +272,35 @@ rustc_codegen_js: host-delegated slice::sort, str case mapping, and charCodeAt s
 +            j -= 1;
          }
 +        i += 1;
++    }
++}
++
++/// 3-way `Ordering` stable sort entry point so `slice::sort_by` / `slice::sort_by_key`
++/// preserve the comparator's `Ordering` result for Tier-1 native `Array.prototype.sort`.
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_slice_stable_sort_ord"]
++pub fn sort_ord<T, F: FnMut(&T, &T) -> crate::cmp::Ordering, BufT: BufGuard<T>>(
++    v: &mut [T],
++    compare: &mut F,
++) {
++    if T::IS_ZST || v.len() < 2 {
++        return;
++    }
++    let mut i = 1;
++    while i < v.len() {
++        let mut j = i;
++        while j > 0
++            && crate::slice::sort::shared::mires_sort_cmp_ord(
++                compare,
++                // SAFETY: `0 < j < v.len()`.
++                unsafe { v.get_unchecked(j) },
++                unsafe { v.get_unchecked(j - 1) },
++            ) == crate::cmp::Ordering::Less
++        {
++            v.swap(j, j - 1);
++            j -= 1;
++        }
++        i += 1;
      }
  }
  
@@ -220,7 +311,7 @@ rustc_codegen_js: host-delegated slice::sort, str case mapping, and charCodeAt s
  //! This module contains the entry points for `slice::sort_unstable`.
  
  use crate::mem::SizedTypeProperties;
-@@ -18,42 +19,32 @@ pub(crate) mod quicksort;
+@@ -18,42 +19,61 @@ pub(crate) mod quicksort;
  ///
  /// Upholds all safety properties outlined here:
  /// <https://github.com/Voultapher/sort-research-rs/blob/main/writeup/sort_safety/text.md>
@@ -278,6 +369,35 @@ rustc_codegen_js: host-delegated slice::sort, str case mapping, and charCodeAt s
 +            v.swap(j, j - 1);
 +            j -= 1;
          }
++        i += 1;
++    }
++}
++
++/// 3-way `Ordering` unstable sort entry point so `slice::sort_unstable_by` /
++/// `slice::sort_unstable_by_key` preserve the comparator's `Ordering` result.
++#[inline(never)]
++#[rustc_diagnostic_item = "mires_slice_unstable_sort_ord"]
++pub fn sort_ord<T, F>(v: &mut [T], compare: &mut F)
++where
++    F: FnMut(&T, &T) -> crate::cmp::Ordering,
++{
++    if T::IS_ZST || v.len() < 2 {
++        return;
++    }
++    let mut i = 1;
++    while i < v.len() {
++        let mut j = i;
++        while j > 0
++            && crate::slice::sort::shared::mires_sort_cmp_ord(
++                compare,
++                // SAFETY: `0 < j < v.len()`.
++                unsafe { v.get_unchecked(j) },
++                unsafe { v.get_unchecked(j - 1) },
++            ) == crate::cmp::Ordering::Less
++        {
++            v.swap(j, j - 1);
++            j -= 1;
++        }
 +        i += 1;
      }
  }

@@ -3668,7 +3668,7 @@ fn strips_dead_write_only_cell_arrays_and_fails_closed_on_reads_or_escapes() {
         "dead cell store must drop H while preserving side-effecting RHS:\n{printed_eff}"
     );
 
-    // Negative 1: live read `H[0]` MUST preserve `H`.
+    // Negative 1: live read `H[0]` MUST NOT drop the store/value (it may unbox to a scalar local).
     let mut live_read = Stmt::FunctionDecl {
         name: "live_cell".to_owned(),
         params: vec!["n".to_owned()],
@@ -3684,8 +3684,9 @@ fn strips_dead_write_only_cell_arrays_and_fails_closed_on_reads_or_escapes() {
     run_speed_post_opts(&mut live_read);
     let printed_live = jsast::stmt_to_string(&live_read);
     assert!(
-        printed_live.contains("H[0] = n;"),
-        "cell array with live read must NOT be stripped:\n{printed_live}"
+        (printed_live.contains("H[0] = n;") || printed_live.contains("H = n;"))
+            && (printed_live.contains("return H[0];") || printed_live.contains("return H;")),
+        "cell array with live read must preserve store and return value:\n{printed_live}"
     );
 
     // Negative 2: escaping `sink(H)` MUST preserve `H`.
@@ -4047,5 +4048,849 @@ fn folds_duplicate_strict_eq_with_dead_temp_and_preserves_live_temp() {
     assert!(
         printed_imp.contains("if ("),
         "impure call in temp-copy === MUST NOT fold:\n{printed_imp}"
+    );
+}
+
+#[test]
+fn unwraps_multi_write_string_wrapper_across_branches_and_fails_closed() {
+    // 1. Positive A: Multi-write `{ s: ... }` across `if/else` join unboxes completely.
+    let mut join_ok = Stmt::FunctionDecl {
+        name: "str_join".to_owned(),
+        params: vec!["cond".to_owned(), "x".to_owned()],
+        body: vec![
+            jsast::lets(vec![("e".to_owned(), None)]),
+            Stmt::If(
+                jsast::id("cond"),
+                vec![jsast::assign_stmt(
+                    jsast::AssignTarget::ident("e"),
+                    jsast::object_of(vec![(
+                        "s",
+                        jsast::call(jsast::id("to_low"), vec![jsast::id("x")]),
+                    )]),
+                )],
+                Some(vec![jsast::assign_stmt(
+                    jsast::AssignTarget::ident("e"),
+                    jsast::object_of(vec![("s", jsast::string(""))]),
+                )]),
+            ),
+            Stmt::Return(Some(jsast::member(jsast::id("e"), "s"))),
+        ],
+    };
+    run_speed_post_opts(&mut join_ok);
+    let p_ok = jsast::stmt_to_string(&join_ok);
+    assert!(
+        !p_ok.contains("{ s:") && !p_ok.contains("e.s"),
+        "multi-write {{ s: ... }} across if/else must unbox:\n{p_ok}"
+    );
+
+    // 2. Positive B: Labeled block with `{ s: ... }` and cold copy `f = { s: "" }; write(f); e = f;`
+    //    followed immediately by `return e.s;` (no intervening call/heap-write).
+    let mut copy_ok = Stmt::FunctionDecl {
+        name: "str_copy_join".to_owned(),
+        params: vec!["cond".to_owned(), "x".to_owned()],
+        body: vec![
+            jsast::lets(vec![("e".to_owned(), None), ("f".to_owned(), None)]),
+            Stmt::Labeled(
+                "blk".to_owned(),
+                Box::new(Stmt::Block(vec![
+                    Stmt::If(
+                        jsast::id("cond"),
+                        vec![
+                            jsast::assign_stmt(
+                                jsast::AssignTarget::ident("e"),
+                                jsast::object_of(vec![("s", jsast::id("x"))]),
+                            ),
+                            Stmt::Break(Some("blk".to_owned())),
+                        ],
+                        None,
+                    ),
+                    jsast::assign_stmt(
+                        jsast::AssignTarget::ident("f"),
+                        jsast::object_of(vec![("s", jsast::string(""))]),
+                    ),
+                    Stmt::ExprStmt(jsast::call(jsast::id("fmt_write"), vec![jsast::id("f")])),
+                    jsast::assign_stmt(jsast::AssignTarget::ident("e"), jsast::id("f")),
+                ])),
+            ),
+            Stmt::Return(Some(jsast::member(jsast::id("e"), "s"))),
+        ],
+    };
+    run_speed_post_opts(&mut copy_ok);
+    let p_copy = jsast::stmt_to_string(&copy_ok);
+    assert!(
+        p_copy.contains("e = f.s;") && !p_copy.contains("return e.s;"),
+        "multi-write with safe trailing copy must unwrap to e = f.s and return e:\n{p_copy}"
+    );
+
+    // 3. Negative A: Intervening call between `e = f;` (where `f` escaped) and `return e.s;` MUST
+    //    fail closed!
+    let mut copy_bad = Stmt::FunctionDecl {
+        name: "str_copy_dirty".to_owned(),
+        params: vec!["cond".to_owned(), "x".to_owned()],
+        body: vec![
+            jsast::lets(vec![("e".to_owned(), None), ("f".to_owned(), None)]),
+            Stmt::If(
+                jsast::id("cond"),
+                vec![jsast::assign_stmt(
+                    jsast::AssignTarget::ident("e"),
+                    jsast::object_of(vec![("s", jsast::id("x"))]),
+                )],
+                Some(vec![
+                    jsast::assign_stmt(
+                        jsast::AssignTarget::ident("f"),
+                        jsast::object_of(vec![("s", jsast::string(""))]),
+                    ),
+                    Stmt::ExprStmt(jsast::call(jsast::id("stash_f"), vec![jsast::id("f")])),
+                    jsast::assign_stmt(jsast::AssignTarget::ident("e"), jsast::id("f")),
+                ]),
+            ),
+            Stmt::ExprStmt(jsast::call(jsast::id("mutate_stashed_f"), Vec::new())),
+            Stmt::Return(Some(jsast::member(jsast::id("e"), "s"))),
+        ],
+    };
+    run_speed_post_opts(&mut copy_bad);
+    let p_bad = jsast::stmt_to_string(&copy_bad);
+    assert!(
+        p_bad.contains("return e.s;"),
+        "intervening call after escaped copy must fail closed:\n{p_bad}"
+    );
+
+    // 4. Negative B: Unassigned path (`if (cond) { e = { s: "a" }; }` without `else`) MUST fail
+    //    closed (reading `undefined.s` throws TypeError)!
+    let mut undef_bad = Stmt::FunctionDecl {
+        name: "str_maybe_undef".to_owned(),
+        params: vec!["c1".to_owned(), "c2".to_owned()],
+        body: vec![
+            jsast::lets(vec![("e".to_owned(), None)]),
+            Stmt::If(
+                jsast::id("c1"),
+                vec![jsast::assign_stmt(
+                    jsast::AssignTarget::ident("e"),
+                    jsast::object_of(vec![("s", jsast::string("a"))]),
+                )],
+                Some(vec![Stmt::If(
+                    jsast::id("c2"),
+                    vec![jsast::assign_stmt(
+                        jsast::AssignTarget::ident("e"),
+                        jsast::object_of(vec![("s", jsast::string("b"))]),
+                    )],
+                    None,
+                )]),
+            ),
+            Stmt::Return(Some(jsast::member(jsast::id("e"), "s"))),
+        ],
+    };
+    run_speed_post_opts(&mut undef_bad);
+    let p_undef = jsast::stmt_to_string(&undef_bad);
+    assert!(
+        p_undef.contains("return e.s;"),
+        "possibly-unassigned multi-write object must fail closed:\n{p_undef}"
+    );
+}
+
+#[test]
+fn coalesces_consecutive_string_appends_and_preserves_numeric_and_alias_semantics() {
+    use mires_jsast::jsast::{AssignTarget, CompoundOp};
+
+    // 1. Positive A (`dagre` edge key pattern): `c = h; c += "\x01"; c += b; c += "\x01";`
+    //    -> `c = h + "\x01" + b + "\x01";`
+    let mut dagre_key = Stmt::FunctionDecl {
+        name: "edge_key".to_owned(),
+        params: vec!["h".to_owned(), "b".to_owned()],
+        body: vec![
+            jsast::lets(vec![("c".to_owned(), None)]),
+            jsast::assign_stmt(AssignTarget::ident("c"), jsast::id("h")),
+            Stmt::ExprStmt(jsast::compound_assign(
+                CompoundOp::Add,
+                AssignTarget::ident("c"),
+                jsast::string("\x01"),
+            )),
+            Stmt::ExprStmt(jsast::compound_assign(
+                CompoundOp::Add,
+                AssignTarget::ident("c"),
+                jsast::id("b"),
+            )),
+            Stmt::ExprStmt(jsast::compound_assign(
+                CompoundOp::Add,
+                AssignTarget::ident("c"),
+                jsast::string("\x01"),
+            )),
+            Stmt::Return(Some(jsast::id("c"))),
+        ],
+    };
+    run_speed_post_opts(&mut dagre_key);
+    let p_dagre = jsast::stmt_to_string(&dagre_key);
+    assert!(
+        !p_dagre.contains("+=") && p_dagre.contains("h + \"\\x01\" + b + \"\\x01\""),
+        "dagre edge key appends must coalesce into single concat:\n{p_dagre}"
+    );
+
+    // 2. Positive B: Standalone `c += "\x01"; c += b; c += "\x01";` (when `c` is a local from
+    //    before an `if`) coalesces to `c += "\x01" + b + "\x01";`.
+    let mut standalone = Stmt::FunctionDecl {
+        name: "append_chain".to_owned(),
+        params: vec!["cond".to_owned(), "b".to_owned()],
+        body: vec![
+            jsast::lets(vec![("c".to_owned(), None)]),
+            Stmt::If(
+                jsast::id("cond"),
+                vec![jsast::assign_stmt(
+                    AssignTarget::ident("c"),
+                    jsast::string("p"),
+                )],
+                Some(vec![jsast::assign_stmt(
+                    AssignTarget::ident("c"),
+                    jsast::string("q"),
+                )]),
+            ),
+            Stmt::ExprStmt(jsast::compound_assign(
+                CompoundOp::Add,
+                AssignTarget::ident("c"),
+                jsast::string(":"),
+            )),
+            Stmt::ExprStmt(jsast::compound_assign(
+                CompoundOp::Add,
+                AssignTarget::ident("c"),
+                jsast::id("b"),
+            )),
+            Stmt::ExprStmt(jsast::compound_assign(
+                CompoundOp::Add,
+                AssignTarget::ident("c"),
+                jsast::string("!"),
+            )),
+            Stmt::Return(Some(jsast::id("c"))),
+        ],
+    };
+    run_speed_post_opts(&mut standalone);
+    let p_st = jsast::stmt_to_string(&standalone);
+    assert_eq!(
+        p_st.matches("+=").count(),
+        1,
+        "three consecutive string appends must merge into one +=:\n{p_st}"
+    );
+
+    // 3. Positive C: Member string literal appends `x.s += "a"; x.s += "b";` fold to `x.s += "ab";`.
+    let mut mem_str = Stmt::FunctionDecl {
+        name: "mem_append".to_owned(),
+        params: vec!["obj".to_owned()],
+        body: vec![
+            jsast::lets(vec![("x".to_owned(), Some(jsast::id("obj")))]),
+            Stmt::ExprStmt(jsast::compound_assign(
+                CompoundOp::Add,
+                AssignTarget::member(jsast::id("x"), "s"),
+                jsast::string("foo"),
+            )),
+            Stmt::ExprStmt(jsast::compound_assign(
+                CompoundOp::Add,
+                AssignTarget::member(jsast::id("x"), "s"),
+                jsast::string("bar"),
+            )),
+            Stmt::Return(Some(jsast::id("x"))),
+        ],
+    };
+    run_speed_post_opts(&mut mem_str);
+    let p_mem = jsast::stmt_to_string(&mem_str);
+    assert!(
+        p_mem.contains("+= \"foobar\""),
+        "consecutive member string literal appends must fold to += \"foobar\":\n{p_mem}"
+    );
+
+    // 4. Negative A: Numeric + string `c = 1; c += 2; c += "x";` MUST preserve `"3x"` (NOT `"12x"`!).
+    let mut num_then_str = Stmt::FunctionDecl {
+        name: "num_str".to_owned(),
+        params: vec!["n".to_owned()],
+        body: vec![
+            jsast::lets(vec![("c".to_owned(), None)]),
+            jsast::assign_stmt(AssignTarget::ident("c"), jsast::id("n")),
+            Stmt::ExprStmt(jsast::compound_assign(
+                CompoundOp::Add,
+                AssignTarget::ident("c"),
+                jsast::num(2.0),
+            )),
+            Stmt::ExprStmt(jsast::compound_assign(
+                CompoundOp::Add,
+                AssignTarget::ident("c"),
+                jsast::string("x"),
+            )),
+            Stmt::Return(Some(jsast::id("c"))),
+        ],
+    };
+    run_speed_post_opts(&mut num_then_str);
+    let p_ns = jsast::stmt_to_string(&num_then_str);
+    assert!(
+        !p_ns.contains("2 + \"x\""),
+        "numeric += followed by string += must NOT reassociate into 2 + \"x\":\n{p_ns}"
+    );
+
+    // 5. Negative B: String + two numbers `c += "x"; c += a; c += b;` MUST NOT merge `a + b`!
+    let mut str_then_two_unk = Stmt::FunctionDecl {
+        name: "str_nums".to_owned(),
+        params: vec!["init".to_owned(), "a".to_owned(), "b".to_owned()],
+        body: vec![
+            jsast::lets(vec![("c".to_owned(), Some(jsast::id("init")))]),
+            Stmt::ExprStmt(jsast::compound_assign(
+                CompoundOp::Add,
+                AssignTarget::ident("c"),
+                jsast::id("a"),
+            )),
+            Stmt::ExprStmt(jsast::compound_assign(
+                CompoundOp::Add,
+                AssignTarget::ident("c"),
+                jsast::id("b"),
+            )),
+            Stmt::Return(Some(jsast::id("c"))),
+        ],
+    };
+    run_speed_post_opts(&mut str_then_two_unk);
+    let p_su = jsast::stmt_to_string(&str_then_two_unk);
+    assert!(
+        !p_su.contains("a + b"),
+        "non-proven-string += a; += b must NOT reassociate into a + b:\n{p_su}"
+    );
+
+    // 6. Negative C: Aliased member append `x.s += "a"; x.s += y.s;` MUST NOT coalesce (`y === x`)!
+    let mut alias_mem = Stmt::FunctionDecl {
+        name: "alias_mem".to_owned(),
+        params: vec!["x_in".to_owned(), "y".to_owned()],
+        body: vec![
+            jsast::lets(vec![("x".to_owned(), Some(jsast::id("x_in")))]),
+            Stmt::ExprStmt(jsast::compound_assign(
+                CompoundOp::Add,
+                AssignTarget::member(jsast::id("x"), "s"),
+                jsast::string("a"),
+            )),
+            Stmt::ExprStmt(jsast::compound_assign(
+                CompoundOp::Add,
+                AssignTarget::member(jsast::id("x"), "s"),
+                jsast::member(jsast::id("y"), "s"),
+            )),
+            Stmt::Return(Some(jsast::id("x"))),
+        ],
+    };
+    run_speed_post_opts(&mut alias_mem);
+    let p_am = jsast::stmt_to_string(&alias_mem);
+    assert_eq!(
+        p_am.matches("+=").count(),
+        2,
+        "member append reading potentially-aliased y.s must NOT coalesce:\n{p_am}"
+    );
+}
+
+#[test]
+fn unboxes_non_escaping_single_slot_cell_arrays_and_fails_closed() {
+    // 1. Positive A (`react-flow` `$bU` `Handle` pattern):
+    //    `k = []; if (a === 0) { k[0] = "source"; } else { k[0] = "target"; } return "x-" + k[0];`
+    let mut handle_cell = Stmt::FunctionDecl {
+        name: "handle_cell".to_owned(),
+        params: vec!["a".to_owned()],
+        body: vec![
+            jsast::lets(vec![("k".to_owned(), None)]),
+            jsast::assign_stmt(jsast::AssignTarget::ident("k"), jsast::array(Vec::new())),
+            Stmt::If(
+                jsast::binary(BinOp::StrictEq, jsast::id("a"), jsast::num(0.0)),
+                vec![jsast::assign_stmt(
+                    jsast::AssignTarget::index(jsast::id("k"), jsast::num(0.0)),
+                    jsast::string("source"),
+                )],
+                Some(vec![jsast::assign_stmt(
+                    jsast::AssignTarget::index(jsast::id("k"), jsast::num(0.0)),
+                    jsast::string("target"),
+                )]),
+            ),
+            Stmt::Return(Some(jsast::binary(
+                BinOp::Add,
+                jsast::string("x-"),
+                jsast::index(jsast::id("k"), jsast::num(0.0)),
+            ))),
+        ],
+    };
+    run_speed_post_opts(&mut handle_cell);
+    let p_ok = jsast::stmt_to_string(&handle_cell);
+    assert!(
+        !p_ok.contains("[]") && !p_ok.contains("k[0]"),
+        "non-escaping single-slot cell array must unbox to scalar local:\n{p_ok}"
+    );
+
+    // 2. Negative A: Calling `k[0]()` observes `this === k` -> MUST fail closed!
+    let mut method_call_cell = Stmt::FunctionDecl {
+        name: "method_call_cell".to_owned(),
+        params: vec!["fn_val".to_owned()],
+        body: vec![
+            jsast::lets(vec![("k".to_owned(), None)]),
+            jsast::assign_stmt(
+                jsast::AssignTarget::ident("k"),
+                jsast::array(vec![jsast::id("fn_val")]),
+            ),
+            Stmt::Return(Some(jsast::call(
+                jsast::index(jsast::id("k"), jsast::num(0.0)),
+                Vec::new(),
+            ))),
+        ],
+    };
+    run_speed_post_opts(&mut method_call_cell);
+    let p_mc = jsast::stmt_to_string(&method_call_cell);
+    assert!(
+        p_mc.contains("[fn_val]") && p_mc.contains("k[0]()"),
+        "k[0]() call observes Array `this` binding and must fail closed:\n{p_mc}"
+    );
+
+    // 3. Negative B: Escaping `k` passed to a call MUST fail closed!
+    let mut escaping_cell = Stmt::FunctionDecl {
+        name: "escaping_cell".to_owned(),
+        params: vec!["v".to_owned()],
+        body: vec![
+            jsast::lets(vec![("k".to_owned(), None)]),
+            jsast::assign_stmt(jsast::AssignTarget::ident("k"), jsast::array(Vec::new())),
+            jsast::assign_stmt(
+                jsast::AssignTarget::index(jsast::id("k"), jsast::num(0.0)),
+                jsast::id("v"),
+            ),
+            Stmt::ExprStmt(jsast::call(jsast::id("escape"), vec![jsast::id("k")])),
+            Stmt::Return(Some(jsast::index(jsast::id("k"), jsast::num(0.0)))),
+        ],
+    };
+    run_speed_post_opts(&mut escaping_cell);
+    let p_esc = jsast::stmt_to_string(&escaping_cell);
+    assert!(
+        p_esc.contains("k = []") && p_esc.contains("k[0]"),
+        "escaping cell array must fail closed:\n{p_esc}"
+    );
+
+    // 4. Negative C: Non-zero index `k[1]` MUST fail closed!
+    let mut multi_idx_cell = Stmt::FunctionDecl {
+        name: "multi_idx_cell".to_owned(),
+        params: vec!["v".to_owned()],
+        body: vec![
+            jsast::lets(vec![("k".to_owned(), None)]),
+            jsast::assign_stmt(jsast::AssignTarget::ident("k"), jsast::array(Vec::new())),
+            jsast::assign_stmt(
+                jsast::AssignTarget::index(jsast::id("k"), jsast::num(0.0)),
+                jsast::id("v"),
+            ),
+            jsast::assign_stmt(
+                jsast::AssignTarget::index(jsast::id("k"), jsast::num(1.0)),
+                jsast::num(2.0),
+            ),
+            Stmt::Return(Some(jsast::index(jsast::id("k"), jsast::num(0.0)))),
+        ],
+    };
+    run_speed_post_opts(&mut multi_idx_cell);
+    let p_mi = jsast::stmt_to_string(&multi_idx_cell);
+    assert!(
+        p_mi.contains("k = []") && p_mi.contains("k[0]"),
+        "cell array accessing index 1 must fail closed:\n{p_mi}"
+    );
+}
+
+#[test]
+fn folds_flow_zero_add_bool_ternary_and_arrow_iifes_and_fails_closed() {
+    use mires_jsast::jsast::AssignTarget;
+
+    // 1. Positive A: flow-sensitive `0 + x` / `x + 0` on loop-assigned uninit local `A` and
+    //    `if`/`else`-merged int local `m`.
+    let mut flow_zero = Stmt::FunctionDecl {
+        name: "flow_zero".to_owned(),
+        params: vec!["l".to_owned(), "cond".to_owned()],
+        body: vec![
+            jsast::lets(vec![
+                ("A".to_owned(), None),
+                ("m".to_owned(), None),
+                ("out".to_owned(), Some(jsast::num(0.0))),
+            ]),
+            Stmt::LoopForever(vec![
+                jsast::assign_stmt(
+                    AssignTarget::ident("A"),
+                    jsast::binary(
+                        BinOp::UShr,
+                        jsast::binary(
+                            BinOp::Sub,
+                            jsast::binary(BinOp::UShr, jsast::id("l"), jsast::num(0.0)),
+                            jsast::num(1.0),
+                        ),
+                        jsast::num(0.0),
+                    ),
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::ident("out"),
+                    jsast::binary(BinOp::Add, jsast::num(0.0), jsast::id("A")),
+                ),
+                Stmt::Break(None),
+            ]),
+            Stmt::If(
+                jsast::id("cond"),
+                vec![jsast::assign_stmt(
+                    AssignTarget::ident("m"),
+                    jsast::binary(BinOp::BitOr, jsast::id("l"), jsast::num(0.0)),
+                )],
+                Some(vec![jsast::assign_stmt(
+                    AssignTarget::ident("m"),
+                    jsast::num(7.0),
+                )]),
+            ),
+            Stmt::Return(Some(jsast::binary(
+                BinOp::Add,
+                jsast::binary(BinOp::Add, jsast::id("out"), jsast::num(0.0)),
+                jsast::binary(BinOp::Add, jsast::num(0.0), jsast::id("m")),
+            ))),
+        ],
+    };
+    let flow_zero_orig = jsast::stmt_to_string(&flow_zero);
+    run_speed_post_opts(&mut flow_zero);
+    let flow_zero_opt = jsast::stmt_to_string(&flow_zero);
+    assert!(
+        !flow_zero_opt.contains("0 +") && !flow_zero_opt.contains("+ 0"),
+        "loop-assigned and if/else-merged int locals must drop dead `0 + x` / `x + 0`:\n{flow_zero_opt}"
+    );
+
+    // 2. Negative A: unknown param, string-assigned branch, `-0.0`, loop-break string write,
+    //    and embedded `(x = "s", 0 + x)` MUST NOT drop `0 +`.
+    let mut zero_neg = Stmt::FunctionDecl {
+        name: "zero_neg".to_owned(),
+        params: vec!["u".to_owned(), "flag".to_owned()],
+        body: vec![
+            jsast::lets(vec![
+                ("x".to_owned(), Some(jsast::num(1.0))),
+                ("y".to_owned(), None),
+                ("z".to_owned(), Some(jsast::num(2.0))),
+                ("w".to_owned(), Some(jsast::num(3.0))),
+            ]),
+            Stmt::If(
+                jsast::id("flag"),
+                vec![jsast::assign_stmt(
+                    AssignTarget::ident("y"),
+                    jsast::num(1.0),
+                )],
+                Some(vec![jsast::assign_stmt(
+                    AssignTarget::ident("y"),
+                    jsast::string("a"),
+                )]),
+            ),
+            Stmt::LoopForever(vec![
+                Stmt::If(
+                    jsast::id("flag"),
+                    vec![
+                        jsast::assign_stmt(AssignTarget::ident("w"), jsast::string("brk")),
+                        Stmt::Break(None),
+                    ],
+                    None,
+                ),
+                jsast::assign_stmt(AssignTarget::ident("w"), jsast::num(4.0)),
+                Stmt::Break(None),
+            ]),
+            Stmt::Return(Some(jsast::array(vec![
+                jsast::binary(BinOp::Add, jsast::num(0.0), jsast::id("u")),
+                jsast::binary(BinOp::Add, jsast::num(0.0), jsast::id("y")),
+                jsast::binary(BinOp::Add, jsast::num(0.0), jsast::num(-0.0)),
+                jsast::seq(vec![
+                    jsast::assign(AssignTarget::ident("z"), jsast::string("s")),
+                    jsast::binary(BinOp::Add, jsast::num(0.0), jsast::id("z")),
+                ]),
+                jsast::binary(BinOp::Add, jsast::num(0.0), jsast::id("w")),
+                jsast::binary(BinOp::Add, jsast::num(0.0), jsast::id("x")),
+            ]))),
+        ],
+    };
+    let zero_neg_orig = jsast::stmt_to_string(&zero_neg);
+    run_speed_post_opts(&mut zero_neg);
+    let zero_neg_opt = jsast::stmt_to_string(&zero_neg);
+    assert!(
+        zero_neg_opt.contains("0 + u")
+            && zero_neg_opt.contains("0 + y")
+            && zero_neg_opt.contains("0 + z")
+            && zero_neg_opt.contains("0 + w"),
+        "unknown/string/loop-break/embedded-assigned operands must preserve `0 +`:\n{zero_neg_opt}"
+    );
+
+    // 3. Positive B & Negative B: boolean-to-int ternary comparisons & `!(a === b)` folding.
+    let mut bool_tern = Stmt::FunctionDecl {
+        name: "bool_tern".to_owned(),
+        params: vec![
+            "a".to_owned(),
+            "g".to_owned(),
+            "m".to_owned(),
+            "side".to_owned(),
+        ],
+        body: vec![Stmt::Return(Some(jsast::array(vec![
+            // `(a === 0 ? 0 : 1) === 1` -> `a !== 0`
+            jsast::binary(
+                BinOp::StrictEq,
+                jsast::cond(
+                    jsast::binary(BinOp::StrictEq, jsast::id("a"), jsast::num(0.0)),
+                    jsast::num(0.0),
+                    jsast::num(1.0),
+                ),
+                jsast::num(1.0),
+            ),
+            // `!((g === null ? 0 : 1) === 1)` -> `g === null`
+            jsast::unary(
+                UnOp::Not,
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::cond(
+                        jsast::binary(BinOp::StrictEq, jsast::id("g"), Expr::Null),
+                        jsast::num(0.0),
+                        jsast::num(1.0),
+                    ),
+                    jsast::num(1.0),
+                ),
+            ),
+            // `(m === null ? 0 : 1) === 1` -> `m !== null`
+            jsast::binary(
+                BinOp::StrictEq,
+                jsast::cond(
+                    jsast::binary(BinOp::StrictEq, jsast::id("m"), Expr::Null),
+                    jsast::num(0.0),
+                    jsast::num(1.0),
+                ),
+                jsast::num(1.0),
+            ),
+            // Negative: `(side() ? 1 : 1) === 1` must NOT drop `side()`!
+            jsast::binary(
+                BinOp::StrictEq,
+                jsast::cond(
+                    jsast::call(jsast::id("side"), Vec::new()),
+                    jsast::num(1.0),
+                    jsast::num(1.0),
+                ),
+                jsast::num(1.0),
+            ),
+        ])))],
+    };
+    let bool_tern_orig = jsast::stmt_to_string(&bool_tern);
+    run_speed_post_opts(&mut bool_tern);
+    let bool_tern_opt = jsast::stmt_to_string(&bool_tern);
+    assert!(
+        bool_tern_opt.contains("a !== 0")
+            && bool_tern_opt.contains("g === null")
+            && bool_tern_opt.contains("m !== null")
+            && bool_tern_opt.contains("side()"),
+        "boolean-to-int ternary comparisons must fold cleanly while preserving side effects:\n{bool_tern_opt}"
+    );
+    assert!(
+        !bool_tern_opt.contains("? 0 : 1"),
+        "redundant `? 0 : 1` ternaries must be eliminated:\n{bool_tern_opt}"
+    );
+
+    // 4. Positive C & Negative C: single-argument arrow IIFEs (`(e => e === 0 ? 0 : e)(w + 1 | 0)`
+    //    and single-use pure beta-reduction), failing closed on `-0.0` / unknown arg.
+    let mut arrow_iife = Stmt::FunctionDecl {
+        name: "arrow_iife".to_owned(),
+        params: vec!["w".to_owned(), "unk".to_owned()],
+        body: vec![Stmt::Return(Some(jsast::array(vec![
+            // Positive: `(e => e === 0 ? 0 : e)(w + 1 | 0)` -> `w + 1 | 0`
+            jsast::call(
+                jsast::arrow(
+                    vec!["e".to_owned()],
+                    jsast::cond(
+                        jsast::binary(BinOp::StrictEq, jsast::id("e"), jsast::num(0.0)),
+                        jsast::num(0.0),
+                        jsast::id("e"),
+                    ),
+                ),
+                vec![jsast::binary(
+                    BinOp::BitOr,
+                    jsast::binary(BinOp::Add, jsast::id("w"), jsast::num(1.0)),
+                    jsast::num(0.0),
+                )],
+            ),
+            // Positive: single-use pure arrow IIFE `(e => e + 2)(w | 0)` -> `(w | 0) + 2`
+            jsast::call(
+                jsast::arrow(
+                    vec!["e".to_owned()],
+                    jsast::binary(BinOp::Add, jsast::id("e"), jsast::num(2.0)),
+                ),
+                vec![jsast::binary(BinOp::BitOr, jsast::id("w"), jsast::num(0.0))],
+            ),
+            // Negative: unknown arg could be `-0.0` (`-0 === 0 ? 0 : -0` is `+0`, NOT `-0`)!
+            jsast::call(
+                jsast::arrow(
+                    vec!["e".to_owned()],
+                    jsast::cond(
+                        jsast::binary(BinOp::StrictEq, jsast::id("e"), jsast::num(0.0)),
+                        jsast::num(0.0),
+                        jsast::id("e"),
+                    ),
+                ),
+                vec![jsast::id("unk")],
+            ),
+        ])))],
+    };
+    let arrow_iife_orig = jsast::stmt_to_string(&arrow_iife);
+    run_speed_post_opts(&mut arrow_iife);
+    let arrow_iife_opt = jsast::stmt_to_string(&arrow_iife);
+    assert_eq!(
+        arrow_iife_opt.matches("=>").count(),
+        1,
+        "only the negative unknown-arg `-0.0`-sensitive IIFE should remain:\n{arrow_iife_opt}"
+    );
+
+    // Execute original vs optimized versions in Node to verify exact JS equivalence (incl. Object.is)!
+    let script = format!(
+        "const assert = require('node:assert/strict');\n\
+         const orig = (() => {{ {flow_zero_orig}\n{zero_neg_orig}\n{bool_tern_orig}\n{arrow_iife_orig}\nreturn {{ flow_zero, zero_neg, bool_tern, arrow_iife }}; }})();\n\
+         const opt = (() => {{ {flow_zero_opt}\n{zero_neg_opt}\n{bool_tern_opt}\n{arrow_iife_opt}\nreturn {{ flow_zero, zero_neg, bool_tern, arrow_iife }}; }})();\n\
+         for (const [l, c] of [[5, true], [0, false], [4294967295, true]]) {{\n\
+           assert.strictEqual(opt.flow_zero(l, c), orig.flow_zero(l, c));\n\
+         }}\n\
+         for (const [u, f] of [['foo', false], [-0, true], [3, true]]) {{\n\
+           const a = orig.zero_neg(u, f), b = opt.zero_neg(u, f);\n\
+           assert.strictEqual(a.length, b.length);\n\
+           for (let i = 0; i < a.length; i++) assert.ok(Object.is(a[i], b[i]), `zero_neg[${{i}}]: ${{a[i]}} vs ${{b[i]}}`);\n\
+         }}\n\
+         let c1 = 0, c2 = 0;\n\
+         for (const [a, g, m] of [[0, null, null], [1, null, 2], [0, 3, null], [7, 8, 9]]) {{\n\
+           assert.deepStrictEqual(opt.bool_tern(a, g, m, () => (++c2, false)), orig.bool_tern(a, g, m, () => (++c1, false)));\n\
+         }}\n\
+         assert.strictEqual(c1, c2);\n\
+         for (const [w, unk] of [[0, -0], [-1, 0], [41, 99]]) {{\n\
+           const a = orig.arrow_iife(w, unk), b = opt.arrow_iife(w, unk);\n\
+           assert.strictEqual(a.length, b.length);\n\
+           for (let i = 0; i < a.length; i++) assert.ok(Object.is(a[i], b[i]), `arrow_iife[${{i}}]: ${{a[i]}} vs ${{b[i]}}`);\n\
+         }}\n"
+    );
+    let out = std::process::Command::new("node")
+        .arg("-e")
+        .arg(&script)
+        .output()
+        .expect("node must execute");
+    assert!(
+        out.status.success(),
+        "post_opt fold Node equivalence failed:\n{}\nscript:\n{script}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn collapses_post_coalesce_ephemeral_rt_box_and_fails_closed() {
+    use mires_jsast::jsast::AssignTarget;
+
+    let mk_rt_box = |arg: Expr| jsast::call(jsast::member(jsast::id("__rt"), "box"), vec![arg]);
+    let mk_box_deref = |var: &str, arg: Expr| {
+        jsast::seq(vec![
+            jsast::assign(AssignTarget::ident(var), mk_rt_box(arg)),
+            jsast::index(
+                jsast::member(jsast::id(var), "$b"),
+                jsast::member(jsast::id(var), "$o"),
+            ),
+        ])
+    };
+
+    // 1. Positive A: directly coalesced `d = { $p: (d = __rt.box(d), d.$b[d.$o]), $m: m };`
+    let mut direct_pos = Stmt::FunctionDecl {
+        name: "direct_pos".to_owned(),
+        params: vec!["d".to_owned(), "m".to_owned()],
+        body: vec![
+            jsast::assign_stmt(
+                AssignTarget::ident("d"),
+                jsast::object_of(vec![
+                    ("$p", mk_box_deref("d", jsast::id("d"))),
+                    ("$m", jsast::id("m")),
+                ]),
+            ),
+            Stmt::Return(Some(jsast::id("d"))),
+        ],
+    };
+    let direct_orig = jsast::stmt_to_string(&direct_pos);
+    run_speed_post_opts(&mut direct_pos);
+    let direct_opt = jsast::stmt_to_string(&direct_pos);
+    assert!(
+        !direct_opt.contains("__rt.box") && direct_opt.contains("$p: d"),
+        "overwritten ephemeral __rt.box deref must collapse directly to inner value:\n{direct_opt}"
+    );
+
+    // 2. Positive B: exposed AFTER local coalescing merges dead temp `t` into `d`!
+    let mut post_coal = Stmt::FunctionDecl {
+        name: "post_coal".to_owned(),
+        params: vec!["d_in".to_owned(), "m".to_owned()],
+        body: vec![
+            jsast::lets(vec![("d".to_owned(), None), ("t".to_owned(), None)]),
+            jsast::assign_stmt(AssignTarget::ident("d"), jsast::id("d_in")),
+            jsast::assign_stmt(
+                AssignTarget::ident("d"),
+                jsast::object_of(vec![
+                    ("$p", mk_box_deref("t", jsast::id("d"))),
+                    ("$m", jsast::id("m")),
+                ]),
+            ),
+            Stmt::Return(Some(jsast::id("d"))),
+        ],
+    };
+    coalesce_disjoint_locals_decl(&mut post_coal, CoalescePolicy::Size);
+    let post_coal_opt = jsast::stmt_to_string(&post_coal);
+    assert!(
+        !post_coal_opt.contains("__rt.box") && post_coal_opt.contains("$p: d"),
+        "ephemeral __rt.box exposed by local coalescing must collapse:\n{post_coal_opt}"
+    );
+
+    // 3. Negative A: `d` is read AFTER the box assignment in the SAME RHS -> MUST NOT collapse!
+    let mut later_read = Stmt::FunctionDecl {
+        name: "later_read".to_owned(),
+        params: vec!["d".to_owned()],
+        body: vec![
+            jsast::assign_stmt(
+                AssignTarget::ident("d"),
+                jsast::object_of(vec![
+                    ("$p", mk_box_deref("d", jsast::id("d"))),
+                    ("$m", jsast::id("d")),
+                ]),
+            ),
+            Stmt::Return(Some(jsast::id("d"))),
+        ],
+    };
+    let later_orig = jsast::stmt_to_string(&later_read);
+    run_speed_post_opts(&mut later_read);
+    let later_opt = jsast::stmt_to_string(&later_read);
+    assert!(
+        later_opt.contains("__rt.box"),
+        "later read of `d` in the same RHS observes the box object and must fail closed:\n{later_opt}"
+    );
+
+    // 4. Negative B: inside `try` where a later property expression may throw and `catch` reads `d`!
+    let mut in_try = Stmt::FunctionDecl {
+        name: "in_try".to_owned(),
+        params: vec!["d".to_owned(), "boom".to_owned()],
+        body: vec![
+            Stmt::TryCatch {
+                body: vec![jsast::assign_stmt(
+                    AssignTarget::ident("d"),
+                    jsast::object_of(vec![
+                        ("$p", mk_box_deref("d", jsast::id("d"))),
+                        ("$m", jsast::call(jsast::id("boom"), Vec::new())),
+                    ]),
+                )],
+                binding: "e".to_owned(),
+                handler: vec![Stmt::Return(Some(jsast::id("d")))],
+            },
+            Stmt::Return(Some(jsast::id("d"))),
+        ],
+    };
+    let try_orig = jsast::stmt_to_string(&in_try);
+    run_speed_post_opts(&mut in_try);
+    let try_opt = jsast::stmt_to_string(&in_try);
+    assert!(
+        try_opt.contains("__rt.box"),
+        "assignment inside `try` body can observe intermediate `d` on throw and must fail closed:\n{try_opt}"
+    );
+
+    // Execute all cases in Node verifying exact behavior!
+    let script = format!(
+        "const assert = require('node:assert/strict');\n\
+         const __rt = {{ box(v) {{ return {{ $b: [v], $o: 0 }}; }} }};\n\
+         const orig = (() => {{ {direct_orig}\n{later_orig}\n{try_orig}\nreturn {{ direct_pos, later_read, in_try }}; }})();\n\
+         const opt = (() => {{ {direct_opt}\n{post_coal_opt}\n{later_opt}\n{try_opt}\nreturn {{ direct_pos, post_coal, later_read, in_try }}; }})();\n\
+         assert.deepStrictEqual(opt.direct_pos(42, 'meta'), orig.direct_pos(42, 'meta'));\n\
+         assert.deepStrictEqual(opt.post_coal(42, 'meta'), orig.direct_pos(42, 'meta'));\n\
+         assert.deepStrictEqual(opt.later_read(42), orig.later_read(42));\n\
+         assert.deepStrictEqual(opt.in_try(42, () => {{ throw new Error('x'); }}), orig.in_try(42, () => {{ throw new Error('x'); }}));\n"
+    );
+    let out = std::process::Command::new("node")
+        .arg("-e")
+        .arg(&script)
+        .output()
+        .expect("node must execute");
+    assert!(
+        out.status.success(),
+        "ephemeral __rt.box collapse Node equivalence failed:\n{}\nscript:\n{script}",
+        String::from_utf8_lossy(&out.stderr)
     );
 }

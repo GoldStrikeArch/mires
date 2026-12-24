@@ -31,7 +31,8 @@ use self::apply::{apply_newtype_erasures_to_global, rewrite_shared_interns};
 use self::scan::{
     apply_global_descriptor_pins, collect_table_enum_key_shapes, collect_table_map_entry_options,
     exclude_boundary_host_hashmap_entry_options_from_facts, propagate_closure_seeds,
-    scan_items_chunk, RawScanOutput, ScanSharedCtx,
+    resolve_tagged_int_payload_ref_disqualifications, scan_items_chunk, RawScanOutput,
+    ScanSharedCtx,
 };
 
 pub(crate) use self::apply::reapply_newtype_const_trees;
@@ -46,9 +47,14 @@ pub struct EnumReprPlan {
     /// Internal single-non-ZST-field newtype structs (e.g. `Rc<T>`, `Arc<T>`, user newtypes)
     /// promoted to transparent wrappers over their offset-0 sole non-ZST field.
     pub newtype_erasures: BTreeMap<TypeId, TransparentField>,
-    /// Internal `>=2`-variant `IntTag { fieldless: false }` enums proven deeply immutable across
-    /// the whole program (`needs_clone = false`, enabling shared fieldless singletons in JS).
+    /// Internal `>=2`-variant `IntTag { fieldless: false }` / `ErrBox` enums proven deeply
+    /// immutable across the whole program (`needs_clone = false`, enabling shared fieldless
+    /// singletons in JS).
     pub immutable_int_tag_enums: BTreeSet<TypeId>,
+    /// Internal non-boundary, non-ZST, non-`Drop` structs and tuples proven deeply immutable
+    /// across the whole program (`needs_clone = false`, enabling reference sharing instead of
+    /// shallow object cloning in JS).
+    pub immutable_structs: BTreeSet<TypeId>,
     /// Collision-free module-scope sentinel binding (`const $sn = {};`) allocated when
     /// `opts.chunks.is_empty()` and at least one [`EnumRepr::SentinelNiche`] enum is selected.
     pub sentinel_none: Option<JsName>,
@@ -71,6 +77,7 @@ impl EnumReprPlan {
         self.decisions.is_empty()
             && self.newtype_erasures.is_empty()
             && self.immutable_int_tag_enums.is_empty()
+            && self.immutable_structs.is_empty()
             && self.sentinel_none.is_none()
             && self.err_box_ctor.is_none()
             && self.smi_u32_fields.is_empty()
@@ -90,6 +97,30 @@ impl EnumReprPlan {
         self.decisions
             .values()
             .filter(|r| matches!(r, SpecializedEnumRepr::ErrBox { .. }))
+            .count()
+    }
+
+    /// Number of enums specialized to [`SpecializedEnumRepr::TypeofUnion`].
+    pub fn typeof_union_count(&self) -> usize {
+        self.decisions
+            .values()
+            .filter(|r| matches!(r, SpecializedEnumRepr::TypeofUnion(_)))
+            .count()
+    }
+
+    /// Number of enums specialized to [`SpecializedEnumRepr::ZeroNicheU32`].
+    pub fn zero_niche_u32_count(&self) -> usize {
+        self.decisions
+            .values()
+            .filter(|r| matches!(r, SpecializedEnumRepr::ZeroNicheU32 { .. }))
+            .count()
+    }
+
+    /// Number of enums specialized to [`SpecializedEnumRepr::TaggedInt`].
+    pub fn tagged_int_count(&self) -> usize {
+        self.decisions
+            .values()
+            .filter(|r| matches!(r, SpecializedEnumRepr::TaggedInt(_)))
             .count()
     }
 
@@ -194,6 +225,12 @@ pub fn specialize_table(
             &map_entry_options,
             &mut audit,
         );
+        resolve_tagged_int_payload_ref_disqualifications(
+            &global_types,
+            &merged.ref_field_edges,
+            &merged.tagged_int_payload_refs,
+            &mut audit,
+        );
         let smi_u32_fields = merged.smi.select(&global_types, &audit);
         let split_i64_fields = if crate::opt::pass_config::PassConfig::from_opts(opts)
             .group_enabled(crate::opt::pass_config::PassGroup::I64Pair)
@@ -223,6 +260,7 @@ pub fn specialize_table(
     if !plan.decisions.is_empty()
         || !plan.newtype_erasures.is_empty()
         || !plan.immutable_int_tag_enums.is_empty()
+        || !plan.immutable_structs.is_empty()
         || plan.has_synthesized_items()
     {
         rewrite_shared_interns(table, reachable, &plan);

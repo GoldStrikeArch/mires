@@ -590,6 +590,8 @@ fn wire_round_trip_and_fail_closed_corruption() {
         referenced_non_adt_keys: vec![non_adt_tuple],
         referenced_zst_keys: vec![ZstKey::Unit, ZstKey::Adt(def_a)],
         referenced_arr_vec_types: vec![TypeId(10)],
+        referenced_smi_vec_types: vec![TypeId(12)],
+        referenced_unboxed_box_types: vec![TypeId(13)],
         ptr_world_items: BTreeMap::new(),
         vec_int_types: BTreeMap::new(),
         rc_retype_types: BTreeMap::new(),
@@ -605,6 +607,21 @@ fn wire_round_trip_and_fail_closed_corruption() {
             }],
         )]),
         std_crate_ids: vec![1, 2],
+        smi_arr_adt_contained: BTreeMap::from([(0, vec![TypeId(12)])]),
+        smi_arr_cloned: BTreeMap::from([(0, vec![TypeId(12)])]),
+        smi_arr_disqualified: BTreeMap::new(),
+        unboxed_box_candidates: BTreeMap::from([(
+            0,
+            vec![(
+                TypeId(13),
+                UnboxedBoxMeta {
+                    pointee_def: def_a,
+                    inner_boxes: vec![TypeId(13)],
+                },
+            )],
+        )]),
+        unboxed_box_disqualified: BTreeMap::new(),
+        bare_arr_disqualified: BTreeMap::from([(0, vec![TypeId(10)])]),
     };
 
     let bytes1 = facts.to_wire_bytes();
@@ -2682,6 +2699,8 @@ fn addr_free_ref_params_slice_hash_tracks_relevant_and_ignores_unrelated() {
         referenced_non_adt_keys: Vec::new(),
         referenced_zst_keys: Vec::new(),
         referenced_arr_vec_types: Vec::new(),
+        referenced_smi_vec_types: Vec::new(),
+        referenced_unboxed_box_types: Vec::new(),
         ptr_world_items: BTreeMap::new(),
         vec_int_types: BTreeMap::new(),
         rc_retype_types: BTreeMap::new(),
@@ -2690,6 +2709,12 @@ fn addr_free_ref_params_slice_hash_tracks_relevant_and_ignores_unrelated() {
         item_rc_slice_tys: BTreeMap::new(),
         offset0_only_params: BTreeMap::new(),
         std_crate_ids: Vec::new(),
+        smi_arr_adt_contained: BTreeMap::new(),
+        smi_arr_cloned: BTreeMap::new(),
+        smi_arr_disqualified: BTreeMap::new(),
+        unboxed_box_candidates: BTreeMap::new(),
+        unboxed_box_disqualified: BTreeMap::new(),
+        bare_arr_disqualified: BTreeMap::new(),
     };
 
     let hash_of = |heap: &HeapPlan| {
@@ -3143,4 +3168,563 @@ fn parity_raw_byte_initialized_cross_partition_wire_round_trip_and_fail_closed()
     assert_eq!(mono_neg, ByteViewPlan::RawByteDerefs);
     assert_eq!(solved_neg.byte_views, ByteViewPlan::RawByteDerefs);
     let _ = (t_unit, t_u8_slice_mut);
+}
+
+#[test]
+fn weak_getrandom_stub_preserves_typed_heap_and_parity() {
+    let mut interns = Interns::new();
+    let t_unit = TypeId(1);
+    let s_getrandom = interns.intern_str("__getrandom_v03_custom");
+    interns
+        .types
+        .insert(mk_desc(1, TypeKind::Tuple(Vec::new()), 0, false));
+    let interns = Arc::new(interns);
+
+    let entry_func = mk_func(
+        1,
+        vec![],
+        vec![],
+        t_unit,
+        vec![Op {
+            result: None,
+            kind: OpKind::Call {
+                callee: RCallee::Foreign {
+                    definition: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 77,
+                    },
+                    symbol: s_getrandom,
+                },
+                args: vec![],
+                semantic: CallSemantic::Ordinary,
+                track_caller: CallerLocation::None,
+            },
+            origin: NO_ORIGIN,
+        }],
+        vec![],
+        RTerm::Return(None),
+    );
+
+    let entry_item = mk_fn_item(FnItemSpec {
+        name: "app$entry",
+        crate_name: "app",
+        debug_path: "app::entry",
+        root: true,
+        provider: AllocatorProvider::Default,
+        interns,
+        semantic: BodySemantic::Ordinary,
+        refs: &["__getrandom_v03_custom"],
+        crate_id: 10,
+        local_hash: 1,
+    });
+    let weak_stub = LinkItem {
+        name: JsName::from("__getrandom_v03_custom"),
+        kind: ItemKind::Fn,
+        crate_name: "generated".to_owned(),
+        debug_path: "mires weak fallback for `__getrandom_v03_custom`".to_owned(),
+        js: "function __getrandom_v03_custom(a,b){const c=__rt.js_getrandom_bytes(a,b);return c===0?{TAG:\"Ok\",_0:void 0}:{TAG:\"Err\",_0:{_0:c}}}\n".to_owned(),
+        refs: BTreeSet::from([JsName::from(crate::link::SHIM_NAMESPACE)]),
+        zombies: Vec::new(),
+        linkage: Linkage::internal(),
+        synthesized: None,
+        map: Default::default(),
+        dts: None,
+        optimization: Default::default(),
+        allocator_provider: AllocatorProvider::Default,
+        jir: LinkJir::Synthesized,
+    };
+
+    let mut table = BTreeMap::new();
+    table.insert(entry_item.name.clone(), entry_item);
+    table.insert(weak_stub.name.clone(), weak_stub);
+    let mut funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
+    funcs.insert(JsName::from("app$entry"), Ok(entry_func));
+    let partitions = vec![
+        vec![JsName::from("app$entry")],
+        vec![JsName::from("__getrandom_v03_custom")],
+    ];
+    let opts = speed_opts();
+
+    // 1. Weak getrandom stub must NOT set `HAS_FALLBACK_FN`: both monolithic and ThinLTO keep
+    //    `TypedHeap`, `RcAllocSlice`, and `string_capacity_observed == false`, and match 1:1
+    //    across wire round-trip.
+    let solved = assert_full_parity(&table, &funcs, &partitions, &opts, ParityConfig::default());
+    assert!(
+        solved.analysis.plan.typed_heap_enabled(),
+        "weak getrandom stub must not disable TypedHeap"
+    );
+    assert!(
+        solved.analysis.plan.rc_alloc_slice_enabled(),
+        "weak getrandom stub must not poison rc_alloc_slice_enabled via HAS_FALLBACK_FN"
+    );
+    assert!(
+        !solved.analysis.plan.rc_retype_reachable(),
+        "weak getrandom stub must not set rc_retype_reachable"
+    );
+    assert!(
+        !solved.analysis.plan.string_capacity_observed(),
+        "weak getrandom stub must not set string_capacity_observed via HAS_FALLBACK_FN"
+    );
+    let std_crate_ids = collect_std_crate_ids(&table);
+    let raw_parts = scan_partitions_isolated(&table, &funcs, &partitions, &std_crate_ids, None);
+    let rt_parts: Vec<PartitionHeapFacts> = raw_parts
+        .iter()
+        .map(|pf| PartitionHeapFacts::from_wire_bytes(&pf.to_wire_bytes()).expect("wire"))
+        .collect();
+    assert_eq!(
+        rt_parts, raw_parts,
+        "wire round-trip must preserve weak getrandom flag"
+    );
+
+    // 2. Negative control: a non-weak bodyless `ItemKind::Fn` (e.g. declined user override) MUST
+    //    still set `HAS_FALLBACK_FN` and fail closed in BOTH whole-program and ThinLTO.
+    let user_fallback = LinkItem {
+        name: JsName::from("__getrandom_v03_custom"),
+        kind: ItemKind::Fn,
+        crate_name: "user_crate".to_owned(),
+        debug_path: "user_crate::__getrandom_v03_custom".to_owned(),
+        js: "function __getrandom_v03_custom(a,b){return {TAG:\"Ok\",_0:void 0};}\n".to_owned(),
+        refs: BTreeSet::new(),
+        zombies: Vec::new(),
+        linkage: Linkage::internal(),
+        synthesized: None,
+        map: Default::default(),
+        dts: None,
+        optimization: Default::default(),
+        allocator_provider: AllocatorProvider::Default,
+        jir: LinkJir::Synthesized,
+    };
+    table.insert(user_fallback.name.clone(), user_fallback);
+    let solved_neg =
+        assert_full_parity(&table, &funcs, &partitions, &opts, ParityConfig::default());
+    assert!(
+        !solved_neg.analysis.plan.rc_alloc_slice_enabled(),
+        "non-weak fallback fn must still set HAS_FALLBACK_FN and disable rc_alloc_slice_enabled"
+    );
+    assert!(
+        solved_neg.analysis.plan.rc_retype_reachable(),
+        "non-weak fallback fn must still set rc_retype_reachable via HAS_FALLBACK_FN"
+    );
+    assert!(
+        solved_neg.analysis.plan.string_capacity_observed(),
+        "non-weak fallback fn must still set string_capacity_observed via HAS_FALLBACK_FN"
+    );
+}
+
+#[test]
+fn partition_facts_parity_for_smi_arr_vecs_and_slice_hash() {
+    let mut interns = Interns::new();
+    let sym_clone = interns.intern_str("alloc$vec$Vec$clone");
+    let i32_ty = TypeId(1);
+    let vec_i32 = TypeId(2);
+    let ref_vec_i32 = TypeId(3);
+    let rc_vec_ty = TypeId(4);
+
+    let i32_desc = mk_desc(
+        1,
+        TypeKind::Integer {
+            signed: true,
+            width: IntWidth::W32,
+        },
+        4,
+        false,
+    );
+    interns.types.insert(i32_desc);
+    let mut vec_desc = mk_desc(
+        2,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 901,
+            },
+            args: vec![i32_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: mires_object::jir::StrId(0),
+                fields: IndexVec::new(),
+                meta: mires_object::jir::types::StructMeta {
+                    candidate: mires_object::jir::types::StructCandidate::Vec(
+                        mires_object::jir::types::HeapAllocator::Global,
+                    ),
+                    ..Default::default()
+                },
+            },
+        },
+        24,
+        true,
+    );
+    vec_desc.js.is_indirect = true;
+    interns.types.insert(vec_desc);
+    let mut ref_desc = mk_desc(
+        3,
+        TypeKind::Reference {
+            pointee: vec_i32,
+            mutable: false,
+        },
+        8,
+        false,
+    );
+    ref_desc.js.shape = JsShape::Pointer(PointerForm::Thin);
+    interns.types.insert(ref_desc);
+    interns.types.insert(mk_desc(
+        4,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 902,
+            },
+            args: vec![vec_i32],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: mires_object::jir::StrId(0),
+                fields: IndexVec::new(),
+                meta: mires_object::jir::types::StructMeta {
+                    candidate: mires_object::jir::types::StructCandidate::Rc(
+                        mires_object::jir::types::HeapAllocator::Global,
+                    ),
+                    ..Default::default()
+                },
+            },
+        },
+        8,
+        false,
+    ));
+    let unit_ty = TypeId(5);
+    interns
+        .types
+        .insert(mk_desc(5, TypeKind::Tuple(Vec::new()), 0, false));
+    let _ = rc_vec_ty;
+    let interns = Arc::new(interns);
+
+    let entry_func = mk_func(
+        1,
+        Vec::new(),
+        Vec::new(),
+        unit_ty,
+        vec![Op {
+            result: Some(ValueId(1)),
+            origin: OriginId(0),
+            kind: OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 2,
+                            local_hash: 903,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: sym_clone,
+                },
+                args: vec![ValueId(0)],
+                semantic: CallSemantic::Standard(StandardOperation::VecClone),
+                track_caller: mires_object::jir::CallerLocation::None,
+            },
+        }],
+        vec![
+            ValueDef {
+                ty: ref_vec_i32,
+                origin: OriginId(0),
+                carrier: Carrier::Baseline,
+            },
+            ValueDef {
+                ty: vec_i32,
+                origin: OriginId(0),
+                carrier: Carrier::Baseline,
+            },
+        ],
+        RTerm::Return(None),
+    );
+    let mut table = BTreeMap::new();
+    table.insert(
+        JsName::from("app$entry"),
+        mk_fn_item(FnItemSpec {
+            name: "app$entry",
+            crate_name: "app",
+            debug_path: "app::entry",
+            root: true,
+            provider: AllocatorProvider::Default,
+            interns: interns.clone(),
+            semantic: BodySemantic::Ordinary,
+            refs: &[],
+            crate_id: 10,
+            local_hash: 1,
+        }),
+    );
+    let mut funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
+    funcs.insert(JsName::from("app$entry"), Ok(entry_func));
+    let partitions = vec![vec![JsName::from("app$entry")]];
+    let opts = speed_opts();
+
+    let solved = assert_full_parity(&table, &funcs, &partitions, &opts, ParityConfig::default());
+    assert!(
+        solved.analysis.plan.is_smi_arr_vec(&interns.types, vec_i32),
+        "partition_facts must match monolithic smi_arr_vec_types selection"
+    );
+
+    // Wire round-trip + Section 12 partition slice hash sensitivity.
+    let std_crate_ids = collect_std_crate_ids(&table);
+    let raw_parts = scan_partitions_isolated(&table, &funcs, &partitions, &std_crate_ids, None);
+    let rt_part = PartitionHeapFacts::from_wire_bytes(&raw_parts[0].to_wire_bytes())
+        .expect("wire round-trip");
+    assert_eq!(rt_part, raw_parts[0]);
+    assert!(rt_part.referenced_smi_vec_types.contains(&vec_i32));
+
+    let hash_of = |heap: &HeapPlan| {
+        let mut h = Hasher128::new();
+        hash_partition_heap_slice(
+            &mut h,
+            &rt_part,
+            heap,
+            ByteViewPlan::proxy_free_elide_scalar(),
+            false,
+            false,
+        );
+        h.finish()
+    };
+    let h_with = hash_of(&solved.analysis.plan);
+    let without = solved.analysis.plan.with_smi_arr_vec_types(BTreeSet::new());
+    let h_without = hash_of(&without);
+    assert_ne!(
+        h_with, h_without,
+        "changing partition-referenced smi_arr_vec_types must invalidate partition heap slice hash"
+    );
+}
+
+#[test]
+fn partition_facts_parity_for_packed_arr_vec_intercepted_methods() {
+    let mut interns = Interns::new();
+    let x_key = interns.intern_str("x");
+    let sym_remove = interns.intern_str("vec_remove_fallback");
+    let sym_hook = interns.intern_str("alloc$vec$mires_vec_hook$h1");
+
+    let unit_ty = TypeId(1);
+    let u32_ty = TypeId(2);
+    let usize_ty = TypeId(3);
+    let obj_ty = TypeId(4);
+    let vec_ty = TypeId(5);
+    let ref_vec_ty = TypeId(6);
+
+    interns
+        .types
+        .insert(mk_desc(1, TypeKind::Tuple(Vec::new()), 0, false));
+    interns.types.insert(mk_desc(
+        2,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(mk_desc(
+        3,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(mk_struct_desc(
+        4,
+        DefinitionId {
+            crate_id: 9,
+            local_hash: 401,
+        },
+        x_key,
+        vec![FieldDescriptor {
+            key: FieldKey::Name(x_key),
+            ty: u32_ty,
+            offset: 0,
+        }],
+        8,
+        StructMeta::default(),
+    ));
+    let mut vec_desc = mk_desc(
+        5,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 402,
+            },
+            args: vec![obj_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: x_key,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    candidate: StructCandidate::Vec(HeapAllocator::Global),
+                    ..Default::default()
+                },
+            },
+        },
+        24,
+        true,
+    );
+    vec_desc.js.is_indirect = true;
+    interns.types.insert(vec_desc);
+    interns
+        .types
+        .insert(mk_ptr_desc(6, vec_ty, false, true, PointerForm::Thin));
+    let interns = Arc::new(interns);
+
+    let entry_func = mk_func(
+        1,
+        Vec::new(),
+        Vec::new(),
+        unit_ty,
+        vec![
+            Op {
+                result: Some(ValueId(0)),
+                origin: OriginId(0),
+                kind: OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 2,
+                                local_hash: 410,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: sym_hook,
+                    },
+                    args: Vec::new(),
+                    semantic: CallSemantic::Standard(StandardOperation::NativeVecNew),
+                    track_caller: mires_object::jir::CallerLocation::None,
+                },
+            },
+            Op {
+                result: Some(ValueId(3)),
+                origin: OriginId(0),
+                kind: OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 2,
+                                local_hash: 411,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: sym_remove,
+                    },
+                    args: vec![ValueId(1), ValueId(2)],
+                    semantic: CallSemantic::Standard(StandardOperation::VecRemove),
+                    track_caller: mires_object::jir::CallerLocation::None,
+                },
+            },
+        ],
+        vec![
+            ValueDef {
+                ty: vec_ty,
+                origin: OriginId(0),
+                carrier: Carrier::Baseline,
+            },
+            ValueDef {
+                ty: ref_vec_ty,
+                origin: OriginId(0),
+                carrier: Carrier::Baseline,
+            },
+            ValueDef {
+                ty: usize_ty,
+                origin: OriginId(0),
+                carrier: Carrier::Baseline,
+            },
+            ValueDef {
+                ty: obj_ty,
+                origin: OriginId(0),
+                carrier: Carrier::Baseline,
+            },
+        ],
+        RTerm::Return(None),
+    );
+    let fallback_func = mk_func(
+        2,
+        vec![ValueId(0)],
+        vec![ref_vec_ty],
+        unit_ty,
+        vec![Op {
+            result: Some(ValueId(1)),
+            origin: OriginId(0),
+            kind: OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 2,
+                            local_hash: 412,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: sym_hook,
+                },
+                args: vec![ValueId(0)],
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecAsMutPtr),
+                track_caller: mires_object::jir::CallerLocation::None,
+            },
+        }],
+        vec![
+            ValueDef {
+                ty: ref_vec_ty,
+                origin: OriginId(0),
+                carrier: Carrier::Baseline,
+            },
+            ValueDef {
+                ty: usize_ty,
+                origin: OriginId(0),
+                carrier: Carrier::Baseline,
+            },
+        ],
+        RTerm::Return(None),
+    );
+
+    let mut table = BTreeMap::new();
+    table.insert(
+        JsName::from("app$entry"),
+        mk_fn_item(FnItemSpec {
+            name: "app$entry",
+            crate_name: "app",
+            debug_path: "app::entry",
+            root: true,
+            provider: AllocatorProvider::Default,
+            interns: interns.clone(),
+            semantic: BodySemantic::Ordinary,
+            refs: &["vec_remove_fallback"],
+            crate_id: 10,
+            local_hash: 1,
+        }),
+    );
+    table.insert(
+        JsName::from("vec_remove_fallback"),
+        mk_fn_item(FnItemSpec {
+            name: "vec_remove_fallback",
+            crate_name: "alloc",
+            debug_path: "alloc::vec::Vec::remove",
+            root: false,
+            provider: AllocatorProvider::Default,
+            interns: interns.clone(),
+            semantic: BodySemantic::Ordinary,
+            refs: &[],
+            crate_id: 2,
+            local_hash: 2,
+        }),
+    );
+    let mut funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
+    funcs.insert(JsName::from("app$entry"), Ok(entry_func));
+    funcs.insert(JsName::from("vec_remove_fallback"), Ok(fallback_func));
+    let partitions = vec![
+        vec![JsName::from("app$entry")],
+        vec![JsName::from("vec_remove_fallback")],
+    ];
+    let opts = speed_opts();
+
+    let solved = assert_full_parity(&table, &funcs, &partitions, &opts, ParityConfig::default());
+    assert!(
+        solved
+            .analysis
+            .plan
+            .is_packed_arr_vec(&interns.types, vec_ty),
+        "partition_facts must skip intercepted VecRemove fallback and retain packed_arr_vec_types"
+    );
 }

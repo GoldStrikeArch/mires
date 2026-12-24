@@ -53,6 +53,9 @@ impl ParamHostMask {
 pub(super) struct HostPurityFacts<'a> {
     pub(super) returns_fresh_host_obj: Option<&'a BTreeSet<JsName>>,
     pub(super) host_param_mutators: Option<&'a BTreeMap<JsName, ParamHostMask>>,
+    pub(super) heap: Option<&'a crate::analysis::heap::HeapPlan>,
+    pub(super) committed_rcfree: Option<&'a BTreeSet<TypeId>>,
+    pub(super) table: Option<&'a BTreeMap<JsName, LinkItem>>,
 }
 
 pub(super) struct LocalPurityInfo {
@@ -647,6 +650,8 @@ impl HostProvenance {
                                 | HostIntrinsic::Read
                                 | HostIntrinsic::RawToJs
                                 | HostIntrinsic::RawFromJs
+                                | HostIntrinsic::OpaqueToJs
+                                | HostIntrinsic::OpaqueFromJs
                         )
                     ) =>
             {
@@ -788,6 +793,8 @@ fn slice_fresh_return_sources(
                                         | HostIntrinsic::Read
                                         | HostIntrinsic::RawToJs
                                         | HostIntrinsic::RawFromJs
+                                        | HostIntrinsic::OpaqueToJs
+                                        | HostIntrinsic::OpaqueFromJs
                                 )
                             ) =>
                     {
@@ -901,6 +908,8 @@ fn forward_close_tracked_host_aliases(
                                         | HostIntrinsic::Read
                                         | HostIntrinsic::RawToJs
                                         | HostIntrinsic::RawFromJs
+                                        | HostIntrinsic::OpaqueToJs
+                                        | HostIntrinsic::OpaqueFromJs
                                 )
                             ) =>
                     {
@@ -989,6 +998,8 @@ fn tracked_host_op_does_not_escape(
                     | HostIntrinsic::Read
                     | HostIntrinsic::RawToJs
                     | HostIntrinsic::RawFromJs
+                    | HostIntrinsic::OpaqueToJs
+                    | HostIntrinsic::OpaqueFromJs
                     | HostIntrinsic::PropGet
                     | HostIntrinsic::SlotGet
                     | HostIntrinsic::IsUndefined
@@ -1231,7 +1242,11 @@ impl LocalProvenance {
         };
         for &p in func.params() {
             let p_ty = func.values[p].ty;
-            if contains_mut_ref_or_mut_ptr(types, p_ty, 3) {
+            let has_mut_access = match mode {
+                ProvenanceMode::Render => contains_mut_or_interior_mut_ref(interns, p_ty, 3),
+                ProvenanceMode::Clone => contains_mut_ref_or_mut_ptr(types, p_ty, 3),
+            };
+            if has_mut_access {
                 prov.is_mut_param_ptr[p] = true;
             } else if !is_any_ref_or_ptr(types, p_ty) && !is_host_handle_like(types, p_ty) {
                 prov.is_owned_param[p] = true;
@@ -1345,14 +1360,20 @@ impl LocalProvenance {
             },
             OpKind::Aggregate { fields, .. } => {
                 Self::set_val(&mut self.is_local_obj, res, changed);
-                if fields.iter().any(|&f| self.is_mut_param_ptr[f]) {
-                    Self::set_val(&mut self.is_mut_param_ptr, res, changed);
-                }
                 if fields.iter().any(|&f| self.is_static_ptr[f]) {
                     Self::set_val(&mut self.is_static_ptr, res, changed);
                 }
-                if fields.iter().any(|&f| self.is_local_ptr[f]) {
-                    Self::set_val(&mut self.is_local_ptr, res, changed);
+                let all_mut_fields_allowed = fields.iter().all(|&f| {
+                    !contains_mut_or_interior_mut_ref(interns, func.values[f].ty, 2)
+                        || self.is_allowed_write_dst(f)
+                });
+                if all_mut_fields_allowed {
+                    if fields.iter().any(|&f| self.is_mut_param_ptr[f]) {
+                        Self::set_val(&mut self.is_mut_param_ptr, res, changed);
+                    }
+                    if fields.iter().any(|&f| self.is_local_ptr[f]) {
+                        Self::set_val(&mut self.is_local_ptr, res, changed);
+                    }
                 }
             }
             OpKind::Repeat { .. } => {
@@ -1437,11 +1458,17 @@ impl LocalProvenance {
                         if let Some(&s) = args.first() {
                             self.copy_ptr_flags(s, res, changed);
                         }
+                    } else if intr == Some(IntrinsicId::ReadViaCopy)
+                        && args.first().is_some_and(|&s| self.is_allowed_write_dst(s))
+                        && !is_any_ref_or_ptr(types, func.values[res].ty)
+                        && !is_host_handle_like(types, func.values[res].ty)
+                    {
+                        Self::set_val(&mut self.is_local_obj, res, changed);
                     }
                 }
             }
             OpKind::Field { .. } | OpKind::Deref(_) => {
-                self.propagate_field_or_deref(func, types, mode, op, res, changed);
+                self.propagate_field_or_deref(func, interns, mode, op, res, changed);
             }
             OpKind::Call { .. } => {
                 self.propagate_call(func, interns, mode, op, res, changed);
@@ -1468,12 +1495,13 @@ impl LocalProvenance {
     fn propagate_field_or_deref(
         &mut self,
         func: &Func,
-        types: &TypeTable,
+        interns: &Interns,
         mode: ProvenanceMode,
         op: &Op,
         res: ValueId,
         changed: &mut bool,
     ) {
+        let types = &interns.types;
         let res_ty = func.values[res].ty;
         let (base, is_deref, plain_field) = match &op.kind {
             OpKind::Field {
@@ -1525,7 +1553,7 @@ impl LocalProvenance {
                 } else {
                     !is_any_ref_or_ptr(types, res_ty)
                         && !is_host_handle_like(types, res_ty)
-                        && ((is_deref && self.is_local_ptr[base])
+                        && ((is_deref && self.is_allowed_write_dst(base))
                             || (!is_deref
                                 && (self.is_local_obj[base] || self.is_owned_param[base])
                                 && !is_any_ref_or_ptr(types, func.values[base].ty)))
@@ -1547,8 +1575,8 @@ impl LocalProvenance {
         if self.is_static_ptr[base] && is_any_ref_or_ptr(types, res_ty) {
             Self::set_val(&mut self.is_static_ptr, res, changed);
         }
-        let res_has_ptr =
-            contains_mut_ref_or_mut_ptr(types, res_ty, 2) || is_any_ref_or_ptr(types, res_ty);
+        let res_has_ptr = contains_mut_or_interior_mut_ref(interns, res_ty, 2)
+            || is_any_ref_or_ptr(types, res_ty);
         if self.is_mut_param_ptr[base] && res_has_ptr {
             Self::set_val(&mut self.is_mut_param_ptr, res, changed);
         }
@@ -1657,9 +1685,9 @@ impl LocalProvenance {
         }
     }
 
-    fn audit_mut_args(&self, func: &Func, types: &TypeTable, args: &[ValueId]) -> bool {
+    fn audit_mut_args(&self, func: &Func, interns: &Interns, args: &[ValueId]) -> bool {
         args.iter().all(|&arg| {
-            !contains_mut_ref_or_mut_ptr(types, func.values[arg].ty, 3)
+            !contains_mut_or_interior_mut_ref(interns, func.values[arg].ty, 3)
                 || self.is_allowed_write_dst(arg)
         })
     }
@@ -1778,7 +1806,7 @@ struct RenderAuditCtx<'a> {
 /// Whether `std_op` is a strictly O(1), allocation-free property read returning a primitive
 /// (`number` or JS `string`) that does not justify wrapping a tiny forwarding helper in a
 /// memoization cache scope on its own.
-fn is_trivial_std_accessor(op: StandardOperation) -> bool {
+pub(super) fn is_trivial_std_accessor(op: StandardOperation) -> bool {
     matches!(
         op,
         StandardOperation::VecLen
@@ -1808,7 +1836,6 @@ impl RenderAuditCtx<'_> {
     }
 
     fn audit_host_intrinsic(&mut self, intrinsic: HostIntrinsic, args: &[ValueId]) -> bool {
-        let types = &self.interns.types;
         match intrinsic {
             // Fail closed on async/task drivers, dynamic imports, HostBox mutations,
             // throws/aborts, dynamic JS invocation/construction, unaudited closure
@@ -1825,7 +1852,6 @@ impl RenderAuditCtx<'_> {
             | HostIntrinsic::Abort
             | HostIntrinsic::Invoke
             | HostIntrinsic::Construct
-            | HostIntrinsic::Try
             | HostIntrinsic::CallbackScoped
             | HostIntrinsic::CallbackScopedMut
             | HostIntrinsic::CallbackScopedOnce
@@ -1866,11 +1892,31 @@ impl RenderAuditCtx<'_> {
                 let Some(&clos_arg) = args.get(1) else {
                     return false;
                 };
-                if contains_mut_ref_or_mut_ptr(types, self.func.values[clos_arg].ty, 3)
+                if contains_mut_or_interior_mut_ref(self.interns, self.func.values[clos_arg].ty, 3)
                     && (self.prov.is_static_ptr[clos_arg]
                         || (!self.prov.is_local_ptr[clos_arg]
                             && !self.prov.is_mut_param_ptr[clos_arg]
                             && !self.prov.is_local_obj[clos_arg]))
+                {
+                    return false;
+                }
+                let Some(clos_fn) = resolve_closure_fn_name(
+                    self.func.values[clos_arg].ty,
+                    self.interns,
+                    self.items,
+                ) else {
+                    return false;
+                };
+                self.direct_callees.push(clos_fn);
+            }
+            HostIntrinsic::Try => {
+                self.nontrivial = true;
+                let Some(&clos_arg) = args.first() else {
+                    return false;
+                };
+                if !self
+                    .prov
+                    .audit_mut_args(self.func, self.interns, &[clos_arg])
                 {
                     return false;
                 }
@@ -1915,6 +1961,8 @@ impl RenderAuditCtx<'_> {
             | HostIntrinsic::BoxAlive
             | HostIntrinsic::RawToJs
             | HostIntrinsic::RawFromJs
+            | HostIntrinsic::OpaqueToJs
+            | HostIntrinsic::OpaqueFromJs
             | HostIntrinsic::Init
             | HostIntrinsic::Once
             | HostIntrinsic::Map(MapIntrinsic::Len | MapIntrinsic::Has | MapIntrinsic::TryGet) => {}
@@ -1981,7 +2029,7 @@ impl RenderAuditCtx<'_> {
         }
         // Verify every `&mut`/`*mut` argument passed to any Rust or stdlib call is strictly
         // frame-local or derived from our own `&mut` parameter (never a static or unknown pointer).
-        if !self.prov.audit_mut_args(self.func, types, args) {
+        if !self.prov.audit_mut_args(self.func, self.interns, args) {
             return false;
         }
         if let CallSemantic::Standard(std_op) = semantic {
@@ -1991,13 +2039,17 @@ impl RenderAuditCtx<'_> {
             // All `StandardOperation`s operate purely on their arguments / allocator (never
             // mutating statics or external JS state), except arbitrary formatting
             // (`FormatArgsToString`/`StringFmtWriteFmt`) which may invoke user `Display` impls.
-            // When every `FormatArgumentNew*` in this function formats only primitives / `&str` /
-            // `String`, no user `Display` impl can run.
+            // When every `FormatArgumentNew*` / MIR-inlined `Placeholder` in this function formats
+            // only stdlib primitives / `&str` / `String`, no user `Display` impl can run.
             if !matches!(
                 std_op,
                 StandardOperation::FormatArgsToString | StandardOperation::StringFmtWriteFmt
-            ) || func_only_formats_primitive_display(self.func, types)
-            {
+            ) || func_only_formats_primitive_display(
+                self.func,
+                self.interns,
+                self.host_facts.table,
+                self.items,
+            ) {
                 return true;
             }
             if let RCallee::Direct { link_name, .. } = callee {
@@ -2016,6 +2068,17 @@ impl RenderAuditCtx<'_> {
                 let Some(cname) = self.interns.str(*link_name) else {
                     return false;
                 };
+                if is_inlined_format_inner_call(op, self.func, self.interns, self.host_facts.table)
+                    && func_only_formats_primitive_display(
+                        self.func,
+                        self.interns,
+                        self.host_facts.table,
+                        self.items,
+                    )
+                {
+                    self.nontrivial = true;
+                    return true;
+                }
                 if let Some(&mask) = self
                     .host_facts
                     .host_param_mutators
@@ -2077,7 +2140,7 @@ fn check_local_render_pure_with(
     let takes_mut_input = func
         .params()
         .iter()
-        .any(|&p| contains_mut_ref_or_mut_ptr(&interns.types, func.values[p].ty, 3));
+        .any(|&p| contains_mut_or_interior_mut_ref(interns, func.values[p].ty, 3));
     let prov = LocalProvenance::compute(
         func,
         interns,
@@ -2154,7 +2217,18 @@ fn check_local_render_pure_with(
                     DropGlue::None => {}
                     DropGlue::Dynamic => return None,
                     DropGlue::Direct(target) => {
-                        if !is_noop_drop_glue(glue, funcs, interns) {
+                        let empty_rcfree = BTreeSet::new();
+                        let rcfree = host_facts.committed_rcfree.unwrap_or(&empty_rcfree);
+                        if !super::read_only::is_effectively_noop_drop_with_rcfree(
+                            func,
+                            interns,
+                            funcs,
+                            host_facts.heap,
+                            rcfree,
+                            *root,
+                            path,
+                            glue,
+                        ) {
                             if !prov.drop_target_is_local(root, path) {
                                 return None;
                             }
@@ -2204,6 +2278,114 @@ fn check_local_render_pure_with(
 /// [`check_local_render_pure`], React hooks (`useState`, `useRef`, `c(N)`, etc.) and components
 /// are permitted here so calling a pure child component or custom hook does not falsely taint its
 /// host-handle arguments as mutated.
+fn check_host_intrinsic_args_readonly(
+    intr: HostIntrinsic,
+    args: &[ValueId],
+    func: &Func,
+    interns: &Interns,
+    items: &ItemIndex,
+    host: &HostProvenance,
+    callees: &mut Vec<JsName>,
+) -> bool {
+    match intr {
+        HostIntrinsic::PropSet | HostIntrinsic::SlotSet => {
+            args.first().is_some_and(|&a| host.is_local_host_obj[a])
+        }
+        HostIntrinsic::BoxNew => args.len() == 1,
+        HostIntrinsic::BoxRef => {
+            let Some(&clos_arg) = args.get(1) else {
+                return false;
+            };
+            let Some(cfn) = resolve_closure_fn_name(func.values[clos_arg].ty, interns, items)
+            else {
+                return false;
+            };
+            callees.push(cfn);
+            true
+        }
+        HostIntrinsic::Try => {
+            let Some(&clos_arg) = args.first() else {
+                return false;
+            };
+            let Some(cfn) = resolve_closure_fn_name(func.values[clos_arg].ty, interns, items)
+            else {
+                return false;
+            };
+            callees.push(cfn);
+            true
+        }
+        HostIntrinsic::Undefined
+        | HostIntrinsic::Null
+        | HostIntrinsic::IsUndefined
+        | HostIntrinsic::IsNull
+        | HostIntrinsic::Truthy
+        | HostIntrinsic::StrictEq
+        | HostIntrinsic::Add
+        | HostIntrinsic::IsBoolean
+        | HostIntrinsic::IsNumber
+        | HostIntrinsic::IsBigInt
+        | HostIntrinsic::IsString
+        | HostIntrinsic::IsFunction
+        | HostIntrinsic::IsObject
+        | HostIntrinsic::IsError
+        | HostIntrinsic::IsInteger
+        | HostIntrinsic::BigIntRange
+        | HostIntrinsic::Erase
+        | HostIntrinsic::Read
+        | HostIntrinsic::BadRead
+        | HostIntrinsic::Uint8ArrayFromBytes
+        | HostIntrinsic::Uint8ArrayLength
+        | HostIntrinsic::ObjLit
+        | HostIntrinsic::ArrLit
+        | HostIntrinsic::SlotGet
+        | HostIntrinsic::PropGet
+        | HostIntrinsic::VecArr
+        | HostIntrinsic::BoxVal
+        | HostIntrinsic::BoxAlive
+        | HostIntrinsic::RawToJs
+        | HostIntrinsic::RawFromJs
+        | HostIntrinsic::OpaqueToJs
+        | HostIntrinsic::OpaqueFromJs
+        | HostIntrinsic::Init
+        | HostIntrinsic::Once
+        | HostIntrinsic::Callback0
+        | HostIntrinsic::Callback1
+        | HostIntrinsic::Callback2
+        | HostIntrinsic::Callback3
+        | HostIntrinsic::Callback4
+        | HostIntrinsic::CallbackMut
+        | HostIntrinsic::CallbackOnce
+        | HostIntrinsic::CallbackDisposable
+        | HostIntrinsic::Map(
+            MapIntrinsic::New
+            | MapIntrinsic::Len
+            | MapIntrinsic::Has
+            | MapIntrinsic::TryGet
+            | MapIntrinsic::Keys
+            | MapIntrinsic::Values,
+        ) => true,
+        HostIntrinsic::Spawn
+        | HostIntrinsic::FuturePromise
+        | HostIntrinsic::Settled
+        | HostIntrinsic::Task
+        | HostIntrinsic::ImportChunk
+        | HostIntrinsic::BoxMut
+        | HostIntrinsic::BoxTake
+        | HostIntrinsic::BoxDrop
+        | HostIntrinsic::Throw
+        | HostIntrinsic::Abort
+        | HostIntrinsic::Invoke
+        | HostIntrinsic::Construct
+        | HostIntrinsic::CallbackScoped
+        | HostIntrinsic::CallbackScopedMut
+        | HostIntrinsic::CallbackScopedOnce
+        | HostIntrinsic::Uint8ArrayIntoBytes
+        | HostIntrinsic::Map(
+            MapIntrinsic::Clear | MapIntrinsic::Set | MapIntrinsic::Del | MapIntrinsic::TryGetMut,
+        ) => false,
+    }
+}
+
 pub(super) fn check_local_host_args_readonly(
     func: &Func,
     interns: &Interns,
@@ -2235,11 +2417,22 @@ pub(super) fn check_local_host_args_readonly(
         for op in block.all_ops() {
             match &op.kind {
                 OpKind::Host { .. } => return None,
-                OpKind::Drop { glue, .. } => match glue {
+                OpKind::Drop { root, path, glue } => match glue {
                     DropGlue::None => {}
                     DropGlue::Dynamic => return None,
                     DropGlue::Direct(target) => {
-                        if !is_noop_drop_glue(glue, funcs, interns) {
+                        let empty_rcfree = BTreeSet::new();
+                        let rcfree = host_facts.committed_rcfree.unwrap_or(&empty_rcfree);
+                        if !super::read_only::is_effectively_noop_drop_with_rcfree(
+                            func,
+                            interns,
+                            funcs,
+                            host_facts.heap,
+                            rcfree,
+                            *root,
+                            path,
+                            glue,
+                        ) {
                             let cname = interns.str(target.link_name)?;
                             if funcs.contains_key(cname) {
                                 callees.push(JsName::new(cname.to_owned()));
@@ -2254,97 +2447,16 @@ pub(super) fn check_local_host_args_readonly(
                     ..
                 } => {
                     if let Some(intr) = call_host_intrinsic(op, interns) {
-                        match intr {
-                            HostIntrinsic::PropSet | HostIntrinsic::SlotSet => {
-                                if !args.first().is_some_and(|&a| host.is_local_host_obj[a]) {
-                                    return None;
-                                }
-                            }
-                            HostIntrinsic::BoxNew => {
-                                if args.len() != 1 {
-                                    return None;
-                                }
-                            }
-                            HostIntrinsic::BoxRef => {
-                                let &clos_arg = args.get(1)?;
-                                let cfn = resolve_closure_fn_name(
-                                    func.values[clos_arg].ty,
-                                    interns,
-                                    items,
-                                )?;
-                                callees.push(cfn);
-                            }
-                            HostIntrinsic::Undefined
-                            | HostIntrinsic::Null
-                            | HostIntrinsic::IsUndefined
-                            | HostIntrinsic::IsNull
-                            | HostIntrinsic::Truthy
-                            | HostIntrinsic::StrictEq
-                            | HostIntrinsic::Add
-                            | HostIntrinsic::IsBoolean
-                            | HostIntrinsic::IsNumber
-                            | HostIntrinsic::IsBigInt
-                            | HostIntrinsic::IsString
-                            | HostIntrinsic::IsFunction
-                            | HostIntrinsic::IsObject
-                            | HostIntrinsic::IsError
-                            | HostIntrinsic::IsInteger
-                            | HostIntrinsic::BigIntRange
-                            | HostIntrinsic::Erase
-                            | HostIntrinsic::Read
-                            | HostIntrinsic::BadRead
-                            | HostIntrinsic::Uint8ArrayFromBytes
-                            | HostIntrinsic::Uint8ArrayLength
-                            | HostIntrinsic::ObjLit
-                            | HostIntrinsic::ArrLit
-                            | HostIntrinsic::SlotGet
-                            | HostIntrinsic::PropGet
-                            | HostIntrinsic::VecArr
-                            | HostIntrinsic::BoxVal
-                            | HostIntrinsic::BoxAlive
-                            | HostIntrinsic::RawToJs
-                            | HostIntrinsic::RawFromJs
-                            | HostIntrinsic::Init
-                            | HostIntrinsic::Once
-                            | HostIntrinsic::Callback0
-                            | HostIntrinsic::Callback1
-                            | HostIntrinsic::Callback2
-                            | HostIntrinsic::Callback3
-                            | HostIntrinsic::Callback4
-                            | HostIntrinsic::CallbackMut
-                            | HostIntrinsic::CallbackOnce
-                            | HostIntrinsic::CallbackDisposable
-                            | HostIntrinsic::Map(
-                                MapIntrinsic::New
-                                | MapIntrinsic::Len
-                                | MapIntrinsic::Has
-                                | MapIntrinsic::TryGet
-                                | MapIntrinsic::Keys
-                                | MapIntrinsic::Values,
-                            ) => {}
-                            HostIntrinsic::Spawn
-                            | HostIntrinsic::FuturePromise
-                            | HostIntrinsic::Settled
-                            | HostIntrinsic::Task
-                            | HostIntrinsic::ImportChunk
-                            | HostIntrinsic::BoxMut
-                            | HostIntrinsic::BoxTake
-                            | HostIntrinsic::BoxDrop
-                            | HostIntrinsic::Throw
-                            | HostIntrinsic::Abort
-                            | HostIntrinsic::Invoke
-                            | HostIntrinsic::Construct
-                            | HostIntrinsic::Try
-                            | HostIntrinsic::CallbackScoped
-                            | HostIntrinsic::CallbackScopedMut
-                            | HostIntrinsic::CallbackScopedOnce
-                            | HostIntrinsic::Uint8ArrayIntoBytes
-                            | HostIntrinsic::Map(
-                                MapIntrinsic::Clear
-                                | MapIntrinsic::Set
-                                | MapIntrinsic::Del
-                                | MapIntrinsic::TryGetMut,
-                            ) => return None,
+                        if !check_host_intrinsic_args_readonly(
+                            intr,
+                            args,
+                            func,
+                            interns,
+                            items,
+                            &host,
+                            &mut callees,
+                        ) {
+                            return None;
                         }
                         continue;
                     }
@@ -2458,32 +2570,609 @@ pub(super) fn check_local_host_args_readonly(
 
 /// Returns `true` if every `FormatArgumentNew*` op in `func` formats only built-in primitive /
 /// `&str` / `String` types (never an arbitrary user `Display` impl that could have side effects).
-fn func_only_formats_primitive_display(func: &Func, types: &TypeTable) -> bool {
+/// Recognizes a direct `std::fmt::format` / `alloc::fmt::format` / MIR-inlined
+/// `alloc::fmt::format::format_inner(args) -> String` call before `fmt_kernel` runs.
+pub(super) fn is_inlined_format_inner_call(
+    op: &Op,
+    func: &Func,
+    interns: &Interns,
+    table: Option<&BTreeMap<JsName, LinkItem>>,
+) -> bool {
+    let Some(table) = table else {
+        return false;
+    };
+    let OpKind::Call {
+        callee: RCallee::Direct { link_name, .. },
+        args,
+        semantic: CallSemantic::Ordinary,
+        ..
+    } = &op.kind
+    else {
+        return false;
+    };
+    let (Some(res), [arg]) = (op.result, args.as_slice()) else {
+        return false;
+    };
+    let Some(sym) = interns.str(*link_name) else {
+        return false;
+    };
+    let Some(link_item) = table.get(sym) else {
+        return false;
+    };
+    let is_format_fn = matches!(
+        link_item.debug_path.as_str(),
+        "alloc::fmt::format" | "std::fmt::format" | "alloc::fmt::format::format_inner"
+    ) || (link_item.debug_path == "fmt::format::format_inner"
+        && sym.starts_with("alloc$fmt$format$format_inner$h"))
+        || (link_item.debug_path == "fmt::format"
+            && (sym.starts_with("alloc$fmt$format$h") || sym.starts_with("std$fmt$format$h")));
+    if !is_format_fn {
+        return false;
+    }
+    let Some(res_desc) = interns.types.get(interns.types.peeled(func.values[res].ty)) else {
+        return false;
+    };
+    if res_desc.candidate() != RepresentationCandidate::String {
+        return false;
+    }
+    let Some(arg_desc) = interns
+        .types
+        .get(interns.types.peeled(func.values[*arg].ty))
+    else {
+        return false;
+    };
+    matches!(
+        &arg_desc.kind,
+        TypeKind::Adt {
+            kind: AdtKind::Struct { name, .. },
+            ..
+        } if interns.str(*name) == Some("Arguments")
+    )
+}
+
+/// Returns `true` iff every formatting argument constructed in `func` (both uninlined
+/// `FormatArgumentNew{Display,LowerHex,UpperHex}` calls and MIR-inlined
+/// `core::fmt::rt::ArgumentType::Placeholder` aggregates) formats strictly builtin stdlib
+/// primitive/`str`/`String` types via verified stdlib `Display`/`LowerHex`/`UpperHex` formatters,
+/// and `func` takes no external `fmt::Arguments`/`Argument` parameter.
+pub(super) fn func_only_formats_primitive_display(
+    func: &Func,
+    interns: &Interns,
+    table: Option<&BTreeMap<JsName, LinkItem>>,
+    items: &ItemIndex,
+) -> bool {
+    let types = &interns.types;
+    // Fail closed if any entry parameter supplies external `fmt::Arguments` / `fmt::rt::Argument`.
+    for &p in func.params() {
+        if is_fmt_arguments_or_arg_ty(interns, func.values[p].ty) {
+            return false;
+        }
+    }
+    let du = build_defs_and_uses(func);
     let mut saw_fmt_arg = false;
     for block in &func.blocks {
         for op in block.all_ops() {
-            if let OpKind::Call {
-                args,
-                semantic:
-                    CallSemantic::Standard(
-                        StandardOperation::FormatArgumentNewDisplay
-                        | StandardOperation::FormatArgumentNewLowerHex
-                        | StandardOperation::FormatArgumentNewUpperHex,
-                    ),
-                ..
-            } = &op.kind
-            {
-                saw_fmt_arg = true;
-                let Some(&arg0) = args.first() else {
-                    return false;
-                };
-                if !is_builtin_display_ref(types, func.values[arg0].ty) {
-                    return false;
+            match &op.kind {
+                OpKind::Call {
+                    args,
+                    semantic:
+                        CallSemantic::Standard(
+                            StandardOperation::FormatArgumentNewDisplay
+                            | StandardOperation::FormatArgumentNewLowerHex
+                            | StandardOperation::FormatArgumentNewUpperHex,
+                        ),
+                    ..
+                } => {
+                    saw_fmt_arg = true;
+                    let Some(&arg0) = args.first() else {
+                        return false;
+                    };
+                    if !is_builtin_display_ref(types, func.values[arg0].ty) {
+                        return false;
+                    }
                 }
+                OpKind::Call {
+                    semantic:
+                        CallSemantic::Standard(
+                            StandardOperation::FormatArgsNew
+                            | StandardOperation::FormatArgsToString
+                            | StandardOperation::StringFmtWriteFmt,
+                        ),
+                    ..
+                } => {}
+                OpKind::Call { .. } => {
+                    // Fail closed if an uninlined non-display `Argument::new_*` call constructs
+                    // a `core::fmt::rt::Argument` / `ArgumentType` (e.g. `Debug` / `Pointer`).
+                    if op
+                        .result
+                        .is_some_and(|r| is_fmt_arg_only_ty(interns, func.values[r].ty))
+                    {
+                        return false;
+                    }
+                }
+                OpKind::Aggregate {
+                    ty,
+                    variant,
+                    active_field: None,
+                    fields,
+                } => {
+                    if let Some((val_op, fmt_op)) =
+                        match_placeholder_aggregate(interns, *ty, *variant, fields)
+                    {
+                        let Some(table) = table else {
+                            return false;
+                        };
+                        let Some(ref_val) =
+                            peel_placeholder_value_ref(func, types, &du.defs, val_op)
+                        else {
+                            return false;
+                        };
+                        if !is_builtin_display_ref(types, func.values[ref_val].ty) {
+                            return false;
+                        }
+                        if !is_verified_stdlib_display_formatter(
+                            func, interns, &du.defs, fmt_op, table, items,
+                        ) {
+                            return false;
+                        }
+                        saw_fmt_arg = true;
+                    } else if is_placeholder_variant_aggregate(interns, *ty, *variant) {
+                        // Fail closed on malformed/unrecognized `Placeholder` variants.
+                        return false;
+                    }
+                }
+                OpKind::Const(_)
+                | OpKind::Copy(_)
+                | OpKind::Move(_)
+                | OpKind::Aggregate {
+                    active_field: Some(_),
+                    ..
+                }
+                | OpKind::Repeat { .. }
+                | OpKind::Field { .. }
+                | OpKind::SetField { .. }
+                | OpKind::Discriminant(_)
+                | OpKind::SetDiscriminant { .. }
+                | OpKind::CellAlloc(_)
+                | OpKind::CellLoad(_)
+                | OpKind::CellStore { .. }
+                | OpKind::BorrowView { .. }
+                | OpKind::RawView { .. }
+                | OpKind::SliceView { .. }
+                | OpKind::Deref(_)
+                | OpKind::StoreThrough { .. }
+                | OpKind::Binary { .. }
+                | OpKind::Unary { .. }
+                | OpKind::Cast { .. }
+                | OpKind::Intrinsic { .. }
+                | OpKind::Host { .. }
+                | OpKind::Drop { .. }
+                | OpKind::Assert { .. }
+                | OpKind::SpillRead(_)
+                | OpKind::SpillWrite { .. }
+                | OpKind::NativeMap(_)
+                | OpKind::VtableEq { .. } => {}
             }
         }
     }
     saw_fmt_arg
+}
+
+fn is_fmt_argument_type_enum(
+    interns: &Interns,
+    desc: &mires_object::jir::types::TypeDescriptor,
+    variants: &mires_object::index_vec::IndexVec<
+        mires_object::jir::types::VariantIdx,
+        mires_object::jir::types::VariantDescriptor,
+    >,
+) -> bool {
+    if desc
+        .name
+        .and_then(|s| interns.str(s))
+        .is_some_and(|n| n.starts_with("core::fmt::rt::ArgumentType") || n == "ArgumentType")
+    {
+        return true;
+    }
+    variants.iter().any(|v| {
+        interns.str(v.name) == Some("Placeholder") && v.fields.iter().any(|f| {
+            matches!(
+                f.key,
+                mires_object::jir::types::FieldKey::Name(id) if interns.str(id) == Some("formatter")
+            )
+        })
+    })
+}
+
+fn is_placeholder_variant_aggregate(interns: &Interns, ty: TypeId, variant: u32) -> bool {
+    let types = &interns.types;
+    let Some(desc) = types.get(types.peeled(ty)) else {
+        return false;
+    };
+    let TypeKind::Adt {
+        kind: AdtKind::Enum { variants, .. },
+        ..
+    } = &desc.kind
+    else {
+        return false;
+    };
+    if !is_fmt_argument_type_enum(interns, desc, variants) {
+        return false;
+    }
+    variants
+        .get(mires_object::jir::types::VariantIdx(variant))
+        .is_some_and(|v| interns.str(v.name) == Some("Placeholder"))
+}
+
+fn is_fmt_arguments_or_arg_ty(interns: &Interns, mut ty: TypeId) -> bool {
+    let types = &interns.types;
+    for _ in 0..4 {
+        let peeled = types.peeled(ty);
+        let Some(desc) = types.get(peeled) else {
+            return false;
+        };
+        match &desc.kind {
+            TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
+                ty = *pointee;
+            }
+            TypeKind::Adt {
+                kind: AdtKind::Struct { name, .. },
+                ..
+            } => {
+                return matches!(interns.str(*name), Some("Arguments" | "Argument"));
+            }
+            TypeKind::Adt {
+                kind: AdtKind::Enum { variants, .. },
+                ..
+            } => {
+                return is_fmt_argument_type_enum(interns, desc, variants);
+            }
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Never
+            | TypeKind::Str
+            | TypeKind::Tuple(_)
+            | TypeKind::Array { .. }
+            | TypeKind::Slice(_)
+            | TypeKind::Adt {
+                kind: AdtKind::Union { .. } | AdtKind::Opaque,
+                ..
+            }
+            | TypeKind::Pattern(_)
+            | TypeKind::Opaque
+            | TypeKind::FnDef { .. }
+            | TypeKind::FnPtr { .. }
+            | TypeKind::Dynamic { .. }
+            | TypeKind::Closure { .. }
+            | TypeKind::Coroutine(_)
+            | TypeKind::CoroutineClosure { .. }
+            | TypeKind::Foreign(_) => return false,
+        }
+    }
+    false
+}
+
+fn is_fmt_arg_only_ty(interns: &Interns, ty: TypeId) -> bool {
+    let types = &interns.types;
+    let Some(desc) = types.get(types.peeled(ty)) else {
+        return false;
+    };
+    match &desc.kind {
+        TypeKind::Adt {
+            kind: AdtKind::Struct { name, .. },
+            ..
+        } => matches!(interns.str(*name), Some("Argument")),
+        TypeKind::Adt {
+            kind: AdtKind::Enum { variants, .. },
+            ..
+        } => is_fmt_argument_type_enum(interns, desc, variants),
+        TypeKind::Bool
+        | TypeKind::Char
+        | TypeKind::Integer { .. }
+        | TypeKind::Float(_)
+        | TypeKind::Never
+        | TypeKind::Str
+        | TypeKind::Tuple(_)
+        | TypeKind::Array { .. }
+        | TypeKind::Slice(_)
+        | TypeKind::Reference { .. }
+        | TypeKind::RawPointer { .. }
+        | TypeKind::Adt {
+            kind: AdtKind::Union { .. } | AdtKind::Opaque,
+            ..
+        }
+        | TypeKind::Pattern(_)
+        | TypeKind::Opaque
+        | TypeKind::FnDef { .. }
+        | TypeKind::FnPtr { .. }
+        | TypeKind::Dynamic { .. }
+        | TypeKind::Closure { .. }
+        | TypeKind::Coroutine(_)
+        | TypeKind::CoroutineClosure { .. }
+        | TypeKind::Foreign(_) => false,
+    }
+}
+
+fn match_placeholder_aggregate(
+    interns: &Interns,
+    ty: TypeId,
+    variant: u32,
+    fields: &[ValueId],
+) -> Option<(ValueId, ValueId)> {
+    let types = &interns.types;
+    let TypeKind::Adt {
+        kind: AdtKind::Enum { variants, .. },
+        ..
+    } = &types.get(types.peeled(ty))?.kind
+    else {
+        return None;
+    };
+    let vdesc = variants.get(mires_object::jir::types::VariantIdx(variant))?;
+    if interns.str(vdesc.name) != Some("Placeholder") || fields.len() != vdesc.fields.len() {
+        return None;
+    }
+    let mut val_idx = None;
+    let mut fmt_idx = None;
+    for (idx, field) in vdesc.fields.iter().enumerate() {
+        let fname = match field.key {
+            mires_object::jir::types::FieldKey::Name(id) => interns.str(id),
+            mires_object::jir::types::FieldKey::Index(_)
+            | mires_object::jir::types::FieldKey::Transparent => None,
+        };
+        match fname {
+            Some("value") => val_idx = Some(idx),
+            Some("formatter") => fmt_idx = Some(idx),
+            _ => {
+                if !types.is_zst(field.ty) {
+                    return None;
+                }
+            }
+        }
+    }
+    Some((fields[val_idx?], fields[fmt_idx?]))
+}
+
+fn peel_placeholder_value_ref(
+    func: &Func,
+    types: &TypeTable,
+    defs: &IndexVec<ValueId, Option<(RBlockId, usize)>>,
+    v: ValueId,
+) -> Option<ValueId> {
+    let mut at = v;
+    for _ in 0..16 {
+        if matches!(
+            types.get(func.values[at].ty).map(|d| &d.kind),
+            Some(TypeKind::Reference { mutable: false, .. })
+        ) {
+            return Some(at);
+        }
+        let (bi, oi) = defs[at]?;
+        let op = func.blocks[bi].op(oi)?;
+        match &op.kind {
+            OpKind::Copy(inner) | OpKind::Move(inner) => at = *inner,
+            OpKind::Cast {
+                kind:
+                    CastKind::Transmute
+                    | CastKind::PtrToPtr
+                    | CastKind::PointerCoercion
+                    | CastKind::Subtype,
+                v: inner,
+                ..
+            } => at = *inner,
+            OpKind::Aggregate {
+                ty,
+                variant: 0,
+                active_field: None,
+                fields,
+            } if fields.len() == 1 && single_non_zst_field(types, *ty).is_some() => {
+                at = fields[0];
+            }
+            OpKind::RawView {
+                root: Root::Value(inner),
+                path,
+                mutable: false,
+            } if matches!(path.as_slice(), [Proj::Deref]) => {
+                at = *inner;
+            }
+            OpKind::RawView { mutable: false, .. } => return Some(at),
+            OpKind::Const(_)
+            | OpKind::Aggregate { .. }
+            | OpKind::Repeat { .. }
+            | OpKind::Field { .. }
+            | OpKind::SetField { .. }
+            | OpKind::Discriminant(_)
+            | OpKind::SetDiscriminant { .. }
+            | OpKind::CellAlloc(_)
+            | OpKind::CellLoad(_)
+            | OpKind::CellStore { .. }
+            | OpKind::BorrowView { .. }
+            | OpKind::RawView { mutable: true, .. }
+            | OpKind::SliceView { .. }
+            | OpKind::Deref(_)
+            | OpKind::StoreThrough { .. }
+            | OpKind::Binary { .. }
+            | OpKind::Unary { .. }
+            | OpKind::Cast { .. }
+            | OpKind::Call { .. }
+            | OpKind::Intrinsic { .. }
+            | OpKind::Host { .. }
+            | OpKind::Drop { .. }
+            | OpKind::Assert { .. }
+            | OpKind::SpillRead(_)
+            | OpKind::SpillWrite { .. }
+            | OpKind::NativeMap(_)
+            | OpKind::VtableEq { .. } => return None,
+        }
+    }
+    None
+}
+
+fn is_verified_stdlib_display_formatter(
+    func: &Func,
+    interns: &Interns,
+    defs: &IndexVec<ValueId, Option<(RBlockId, usize)>>,
+    v: ValueId,
+    table: &BTreeMap<JsName, LinkItem>,
+    items: &ItemIndex,
+) -> bool {
+    let types = &interns.types;
+    let mut at = v;
+    for _ in 0..16 {
+        let peeled = types.peeled(func.values[at].ty);
+        if let Some(TypeKind::FnDef {
+            instance: Some(instance),
+            ..
+        }) = types.get(peeled).map(|d| &d.kind)
+        {
+            let Some(link_name) = interns.str(instance.link_name) else {
+                return false;
+            };
+            let Some(link_item) = table.get(link_name) else {
+                return false;
+            };
+            let is_core = items.get(&instance.item).is_none_or(|entry| entry.is_core);
+            let is_alloc = link_name.starts_with("alloc$");
+            return is_stdlib_primitive_display_path(&link_item.debug_path, is_core, is_alloc);
+        }
+        let Some((bi, oi)) = defs[at] else {
+            return false;
+        };
+        let Some(op) = func.blocks[bi].op(oi) else {
+            return false;
+        };
+        match &op.kind {
+            OpKind::Copy(inner) | OpKind::Move(inner) => at = *inner,
+            OpKind::Cast {
+                kind:
+                    CastKind::Transmute
+                    | CastKind::PointerCoercion
+                    | CastKind::FnPtrToPtr
+                    | CastKind::PtrToPtr
+                    | CastKind::Subtype,
+                v: inner,
+                ..
+            } => at = *inner,
+            OpKind::Const(_)
+            | OpKind::Aggregate { .. }
+            | OpKind::Repeat { .. }
+            | OpKind::Field { .. }
+            | OpKind::SetField { .. }
+            | OpKind::Discriminant(_)
+            | OpKind::SetDiscriminant { .. }
+            | OpKind::CellAlloc(_)
+            | OpKind::CellLoad(_)
+            | OpKind::CellStore { .. }
+            | OpKind::BorrowView { .. }
+            | OpKind::RawView { .. }
+            | OpKind::SliceView { .. }
+            | OpKind::Deref(_)
+            | OpKind::StoreThrough { .. }
+            | OpKind::Binary { .. }
+            | OpKind::Unary { .. }
+            | OpKind::Cast { .. }
+            | OpKind::Call { .. }
+            | OpKind::Intrinsic { .. }
+            | OpKind::Host { .. }
+            | OpKind::Drop { .. }
+            | OpKind::Assert { .. }
+            | OpKind::SpillRead(_)
+            | OpKind::SpillWrite { .. }
+            | OpKind::NativeMap(_)
+            | OpKind::VtableEq { .. } => return false,
+        }
+    }
+    false
+}
+
+fn is_stdlib_primitive_display_path(debug_path: &str, is_core: bool, is_alloc: bool) -> bool {
+    let trimmed = if is_core {
+        [
+            "core::fmt::num::imp::",
+            "std::fmt::num::imp::",
+            "fmt::num::imp::",
+            "core::fmt::num::",
+            "std::fmt::num::",
+            "fmt::num::",
+            "core::fmt::float::",
+            "std::fmt::float::",
+            "fmt::float::",
+            "core::fmt::",
+            "std::fmt::",
+            "fmt::",
+        ]
+        .iter()
+        .find_map(|prefix| debug_path.strip_prefix(prefix))
+        .unwrap_or(debug_path)
+    } else {
+        debug_path
+    };
+    let Some(body) = trimmed
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix(">::fmt"))
+    else {
+        return false;
+    };
+    let Some((raw_self, raw_trait)) = (if let Some(rest) = body.strip_prefix("impl ") {
+        rest.split_once(" for ").map(|(tr, ty)| (ty, tr.trim()))
+    } else {
+        body.split_once(" as ").map(|(ty, tr)| (ty, tr.trim()))
+    }) else {
+        return false;
+    };
+    let valid_trait = matches!(
+        raw_trait,
+        "core::fmt::Display"
+            | "std::fmt::Display"
+            | "core::fmt::LowerHex"
+            | "std::fmt::LowerHex"
+            | "core::fmt::UpperHex"
+            | "std::fmt::UpperHex"
+    ) || (is_core
+        && matches!(
+            raw_trait,
+            "fmt::Display" | "fmt::LowerHex" | "fmt::UpperHex"
+        ));
+    if !valid_trait {
+        return false;
+    }
+    let mut self_ty = raw_self.trim();
+    let mut had_ref = false;
+    while let Some(rest) = self_ty.strip_prefix('&') {
+        had_ref = true;
+        let rest = rest.trim_start();
+        let rest = if rest.starts_with('\'') {
+            rest.split_once(' ')
+                .map_or(rest, |(_, tail)| tail)
+                .trim_start()
+        } else {
+            rest
+        };
+        self_ty = rest.strip_prefix("mut ").unwrap_or(rest).trim_start();
+    }
+    matches!(
+        self_ty,
+        "str"
+            | "bool"
+            | "char"
+            | "f32"
+            | "f64"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+            | "alloc::string::String"
+            | "std::string::String"
+    ) || (is_alloc && self_ty == "string::String")
+        || (had_ref && is_core && self_ty == "T")
 }
 
 fn is_builtin_display_ref(types: &TypeTable, mut ty: TypeId) -> bool {
@@ -2501,14 +3190,22 @@ fn is_builtin_display_ref(types: &TypeTable, mut ty: TypeId) -> bool {
             | TypeKind::Integer { .. }
             | TypeKind::Float(_)
             | TypeKind::Str => return true,
-            TypeKind::Reference { pointee, .. } => {
+            TypeKind::Reference {
+                pointee,
+                mutable: false,
+            }
+            | TypeKind::RawPointer {
+                pointee,
+                mutable: false,
+            } => {
                 ty = *pointee;
             }
-            TypeKind::Never
+            TypeKind::Reference { mutable: true, .. }
+            | TypeKind::RawPointer { mutable: true, .. }
+            | TypeKind::Never
             | TypeKind::Tuple(_)
             | TypeKind::Array { .. }
             | TypeKind::Slice(_)
-            | TypeKind::RawPointer { .. }
             | TypeKind::Adt { .. }
             | TypeKind::Pattern(_)
             | TypeKind::Opaque
@@ -2659,7 +3356,7 @@ fn audit_clone_call(
     if matches!(semantic, CallSemantic::GlobalAllocator) {
         return true;
     }
-    if !prov.audit_mut_args(func, &interns.types, args) {
+    if !prov.audit_mut_args(func, interns, args) {
         return false;
     }
     if let CallSemantic::Standard(std_op) = semantic {

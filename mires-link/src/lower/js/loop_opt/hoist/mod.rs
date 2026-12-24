@@ -1,6 +1,7 @@
 //! Loop-invariant property hoisting (LICM across cold diverging calls).
 
 mod alias;
+mod guarded;
 mod iv_norm;
 mod props;
 mod slice_sink;
@@ -21,7 +22,11 @@ use crate::lower::js::loop_opt::util::{
     collect_any_prop_name_writes_stmts, stmts_have_loop, stmts_have_mutating_nested_fn,
 };
 
-use alias::{collect_escaped_idents_stmts, collect_prop_writes_expr, count_all_ident_reads_in_fn};
+use alias::{
+    collect_escaped_idents_stmts, collect_prop_writes_expr, count_all_ident_reads_in_fn,
+    is_fresh_unaliased_rhs, is_fresh_vec_with_fresh_buf_rhs, prune_escaped_fresh_assign_target,
+    prune_escaped_fresh_expr, prune_escaped_fresh_stmts,
+};
 use props::{hoist_loop_props, is_guaranteed_non_null_rhs_in, UncondPropVisitor};
 use slice_sink::sink_speculative_loop_stmts;
 use window::{expr_has_mutating_call, stmts_have_mutating_call};
@@ -31,6 +36,11 @@ pub(super) struct LicmState {
     pub(super) non_null: HashSet<String>,
     pub(super) non_null_props: HashSet<(String, String)>,
     pub(super) prop_aliases: HashMap<String, (String, String)>,
+    /// Pre-loop locals freshly allocated via object/array/NativeVec constructors that have never
+    /// escaped as whole objects since their latest definition.
+    pub(super) fresh_unaliased_objs: HashSet<String>,
+    /// Subset of `fresh_unaliased_objs` whose `.buf` backing storage also has never escaped.
+    pub(super) fresh_unaliased_bufs: HashSet<String>,
 }
 
 impl LicmState {
@@ -39,6 +49,8 @@ impl LicmState {
         self.prop_aliases.remove(w);
         self.prop_aliases.retain(|_, (base, _)| base != w);
         self.non_null_props.retain(|(base, _)| base != w);
+        self.fresh_unaliased_objs.remove(w);
+        self.fresh_unaliased_bufs.remove(w);
     }
 
     fn invalidate_prop_name(&mut self, prop: &str) {
@@ -94,6 +106,11 @@ impl LicmState {
         for (_, p) in prop_w {
             self.invalidate_prop_name(&p);
         }
+        prune_escaped_fresh_expr(
+            expr,
+            &mut self.fresh_unaliased_objs,
+            &mut self.fresh_unaliased_bufs,
+        );
     }
 
     fn record_unconditional_assign_target(
@@ -132,6 +149,11 @@ impl LicmState {
                 check_sub(key, self);
             }
         }
+        prune_escaped_fresh_assign_target(
+            lhs,
+            &mut self.fresh_unaliased_objs,
+            &mut self.fresh_unaliased_bufs,
+        );
     }
 }
 
@@ -161,14 +183,19 @@ pub(super) struct HoistPropsCx<'a> {
 }
 
 pub(super) struct LoopHoistAnalysis {
-    assigned_in_loop: HashSet<String>,
-    props_written_in_loop: HashSet<(String, String)>,
-    any_prop_name_written: HashSet<String>,
+    pub(super) assigned_in_loop: HashSet<String>,
+    pub(super) props_written_in_loop: HashSet<(String, String)>,
+    pub(super) any_prop_name_written: HashSet<String>,
+    /// Objects passed directly to (or receivers of) any non-read-only call in the loop
+    /// other than `arg0` of `is_nv_buf_realloc_helper` (which already marks `(v, "buf")` written).
+    pub(super) call_mutated_objs: HashSet<String>,
     field_prop_reads: HashMap<(String, String), usize>,
     unwindow_field_reads: HashSet<(String, String)>,
     has_non_panic: bool,
     pub(super) has_mutating_call: bool,
     pub(super) loop_non_null: HashSet<String>,
+    pub(super) loop_fresh_objs: HashSet<String>,
+    pub(super) loop_fresh_bufs: HashSet<String>,
 }
 
 #[cfg(test)]
@@ -305,9 +332,17 @@ fn record_binding_init(
             _ => None,
         });
         let guaranteed_nn = is_guaranteed_non_null_rhs_in(rhs, state);
+        let is_fresh_obj = is_fresh_unaliased_rhs(rhs);
+        let is_fresh_buf = is_fresh_vec_with_fresh_buf_rhs(rhs);
         state.invalidate_ident(name);
         if guaranteed_nn {
             state.non_null.insert(name.to_owned());
+        }
+        if is_fresh_obj {
+            state.fresh_unaliased_objs.insert(name.to_owned());
+        }
+        if is_fresh_buf {
+            state.fresh_unaliased_bufs.insert(name.to_owned());
         }
         if let Some((b, p)) = alias {
             if b != name {
@@ -340,9 +375,17 @@ fn step_expr_licm_state(
                     _ => None,
                 });
                 let guaranteed_nn = is_guaranteed_non_null_rhs_in(rhs, state);
+                let is_fresh_obj = is_fresh_unaliased_rhs(rhs);
+                let is_fresh_buf = is_fresh_vec_with_fresh_buf_rhs(rhs);
                 state.invalidate_ident(&dst_clone);
                 if guaranteed_nn {
                     state.non_null.insert(dst_clone.clone());
+                }
+                if is_fresh_obj {
+                    state.fresh_unaliased_objs.insert(dst_clone.clone());
+                }
+                if is_fresh_buf {
+                    state.fresh_unaliased_bufs.insert(dst_clone.clone());
                 }
                 if let Some((b, p)) = alias {
                     if b != dst_clone {
@@ -399,10 +442,22 @@ fn join_licm_states(a: &LicmState, b: &LicmState) -> LicmState {
         .filter(|(k, v)| b.prop_aliases.get(*k) == Some(*v))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
+    let fresh_unaliased_objs = a
+        .fresh_unaliased_objs
+        .intersection(&b.fresh_unaliased_objs)
+        .cloned()
+        .collect();
+    let fresh_unaliased_bufs = a
+        .fresh_unaliased_bufs
+        .intersection(&b.fresh_unaliased_bufs)
+        .cloned()
+        .collect();
     LicmState {
         non_null,
         non_null_props,
         prop_aliases,
+        fresh_unaliased_objs,
+        fresh_unaliased_bufs,
     }
 }
 
@@ -465,6 +520,11 @@ fn update_licm_state_stmts(
                     false,
                 );
                 state.invalidate_effects(written, prop_w, has_call);
+                prune_escaped_fresh_stmts(
+                    std::slice::from_ref(other),
+                    &mut state.fresh_unaliased_objs,
+                    &mut state.fresh_unaliased_bufs,
+                );
             }
         }
     }
@@ -549,6 +609,13 @@ fn hoist_props_switch(
         has_call |= stmts_have_mutating_call(c.body(), cx.local_names, cx.readonly_callees, false);
     }
     state.invalidate_effects(written, prop_w, has_call);
+    for c in cases.iter() {
+        prune_escaped_fresh_stmts(
+            c.body(),
+            &mut state.fresh_unaliased_objs,
+            &mut state.fresh_unaliased_bufs,
+        );
+    }
 }
 
 fn hoist_props_in_stmt(stmt: &mut Stmt, cx: &mut HoistPropsCx<'_>, state: &mut LicmState) {
@@ -564,6 +631,11 @@ fn hoist_props_in_stmt(stmt: &mut Stmt, cx: &mut HoistPropsCx<'_>, state: &mut L
             let mut written = HashSet::new();
             collect_written_idents_stmts_with(body, &mut written, WriteScanMode::ALL);
             state.invalidate_effects(written, std::iter::empty(), true);
+            prune_escaped_fresh_stmts(
+                body,
+                &mut state.fresh_unaliased_objs,
+                &mut state.fresh_unaliased_bufs,
+            );
             if stmts_have_loop(handler) {
                 let mut h_st = state.clone();
                 hoist_props_in_block(handler, cx, &mut h_st);
@@ -571,6 +643,11 @@ fn hoist_props_in_stmt(stmt: &mut Stmt, cx: &mut HoistPropsCx<'_>, state: &mut L
             let mut h_written = HashSet::new();
             collect_written_idents_stmts_with(handler, &mut h_written, WriteScanMode::ALL);
             state.invalidate_effects(h_written, std::iter::empty(), true);
+            prune_escaped_fresh_stmts(
+                handler,
+                &mut state.fresh_unaliased_objs,
+                &mut state.fresh_unaliased_bufs,
+            );
         }
         Stmt::Labeled(_, inner) => match inner.as_mut() {
             Stmt::Block(b) => {
@@ -585,6 +662,11 @@ fn hoist_props_in_stmt(stmt: &mut Stmt, cx: &mut HoistPropsCx<'_>, state: &mut L
                     hoist_props_in_block(b, cx, &mut b_st);
                 }
                 state.invalidate_effects(written, prop_w, has_call);
+                prune_escaped_fresh_stmts(
+                    b,
+                    &mut state.fresh_unaliased_objs,
+                    &mut state.fresh_unaliased_bufs,
+                );
             }
             Stmt::Switch(disc, cases) => hoist_props_switch(disc, cases, cx, state),
             Stmt::If(cond, a, b) => hoist_props_if(cond, a, b, cx, state),
@@ -596,6 +678,11 @@ fn hoist_props_in_stmt(stmt: &mut Stmt, cx: &mut HoistPropsCx<'_>, state: &mut L
                     WriteScanMode::NON_DIVERGING,
                 );
                 state.invalidate_effects(written, std::iter::empty(), true);
+                prune_escaped_fresh_stmts(
+                    std::slice::from_ref(inner.as_ref()),
+                    &mut state.fresh_unaliased_objs,
+                    &mut state.fresh_unaliased_bufs,
+                );
             }
         },
         Stmt::ExprStmt(e) | Stmt::Throw(e) | Stmt::Return(Some(e)) => {

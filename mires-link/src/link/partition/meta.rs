@@ -467,13 +467,12 @@ pub(crate) fn body_needs_box_sym_non_enum(
     ) {
         return true;
     }
-    let types = interns.map(|i| &i.types);
     body.as_fn().is_some_and(|fn_body| {
         fn_body.blocks.iter().any(|block| {
             matches!(
                 &block.terminator,
                 Terminator::Call(call)
-                    if crate::link::emit::host_call_may_expose_box_sym(types, call)
+                    if crate::link::emit::host_call_may_expose_box_sym(interns, call)
             )
         })
     })

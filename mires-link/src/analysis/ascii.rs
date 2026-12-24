@@ -12,9 +12,12 @@ use crate::analysis::std_index::StdCrateIndex;
 use crate::item::{JsName, LinkItem};
 use crate::jir::repr::{Carrier, CellId, Func, Op, OpKind, Proj, RCallee, RTerm, Root, ValueId};
 use crate::jir::semantic::{
-    BinaryOp, CallSemantic, CastKind, ConstTree, ItemId, StandardOperation, TypeId,
+    BinaryOp, Body, CallSemantic, CastKind, ConstTree, GlobalReference, ItemId, StandardOperation,
+    StaticStep, TypeId,
 };
-use crate::jir::types::{RepresentationCandidate, TypeKind, TypeTable, VariantDescriptor};
+use crate::jir::types::{
+    IntWidth, RepresentationCandidate, TypeKind, TypeTable, VariantDescriptor,
+};
 use crate::jir::{Interns, StrId};
 use crate::plan::abi_flat::AbiPlan;
 use crate::plan::native_types::ReprOutcome;
@@ -85,7 +88,10 @@ impl<'a> FuncAsciiFacts<'a> {
     }
 }
 
-/// String payload kind carried by one variant of a tracked 2-variant enum.
+/// Maximum number of enum variants tracked by [`EnumStrSpec`].
+const MAX_TRACKED_ENUM_VARIANTS: usize = 64;
+
+/// String payload kind carried by a tracked enum variant field.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum EnumStrKind {
     SharedStr,
@@ -108,56 +114,66 @@ struct EnumStrField {
     kind: EnumStrKind,
 }
 
-/// Non-empty specification of which variants of a 2-variant enum carry a tracked string field.
-///
-/// Makes the illegal `(None, None)` state unrepresentable.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum EnumStrSpec {
-    V0Only(EnumStrField),
-    V1Only(EnumStrField),
-    Both { v0: EnumStrField, v1: EnumStrField },
+/// Non-empty specification of which variants of an N-variant enum (`1..=64`) carry one or more
+/// tracked string fields (`&str` or `String`), alongside any non-string fields.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct EnumStrSpec {
+    variants: Vec<Vec<EnumStrField>>,
 }
 
 impl EnumStrSpec {
-    fn new(v0: Option<EnumStrField>, v1: Option<EnumStrField>) -> Option<Self> {
-        match (v0, v1) {
-            (Some(v0), Some(v1)) => Some(Self::Both { v0, v1 }),
-            (Some(v0), None) => Some(Self::V0Only(v0)),
-            (None, Some(v1)) => Some(Self::V1Only(v1)),
-            (None, None) => None,
+    fn new(variants: Vec<Vec<EnumStrField>>) -> Option<Self> {
+        if variants.is_empty()
+            || variants.len() > MAX_TRACKED_ENUM_VARIANTS
+            || !variants.iter().any(|fields| !fields.is_empty())
+        {
+            return None;
         }
+        Some(Self { variants })
     }
 
-    /// Returns `Some(field_opt)` for valid variants `0 | 1`, or `None` for out-of-range variants.
-    fn variant(self, variant: u32) -> Option<Option<EnumStrField>> {
-        match (self, variant) {
-            (Self::V0Only(f), 0) | (Self::V1Only(f), 1) => Some(Some(f)),
-            (Self::V0Only(_), 1) | (Self::V1Only(_), 0) => Some(None),
-            (Self::Both { v0, .. }, 0) => Some(Some(v0)),
-            (Self::Both { v1, .. }, 1) => Some(Some(v1)),
-            _ => None,
-        }
+    /// Returns `Some(fields)` for a valid variant index, or `None` if out of range.
+    fn variant_fields(&self, variant: u32) -> Option<&[EnumStrField]> {
+        self.variants.get(variant as usize).map(Vec::as_slice)
+    }
+
+    fn field_kind(&self, variant: u32, field: u32) -> Option<EnumStrKind> {
+        self.variant_fields(variant)?
+            .iter()
+            .find(|f| f.field == field)
+            .map(|f| f.kind)
     }
 }
 
 /// What ASCII-trackable value shape an SSA value has in JIR.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 enum AsciiType {
     /// Shared string slice `&str` (peeling transparent wrappers).
     SharedStr,
-    /// Owned `String` lowered as `Carrier::FmtKernel` (byte string holding UTF-8 code units).
+    /// `Carrier::FmtKernel` value (format argument / `fmt::Arguments` / `format!` result).
     HostString,
     /// Owned `String` with `Carrier::Baseline` (`RepresentationCandidate::String`, including
     /// universal native `{ s, cap }` `String`). Tracked internally to propagate ASCII across
-    /// `NativeStr*` / `String*` / `Option<String>` / `Result<String, E>`, never published into
-    /// `AsciiFacts.funcs`.
+    /// `NativeStr*` / `String*` / enums / `Rc<str>`, never published directly.
     OwnedString,
-    /// 2-variant enum (e.g. `Option<&str>`, `Option<String>`, `Result<String, E>`,
-    /// `Result<String, &str>`) where each variant carries at most one live field and at least one
-    /// variant carries a `SharedStr` or `OwnedString` field. Never published directly.
+    /// Immutable `[&str; N]`, `&[&str; N]`, or `&[&str]` slice/array of shared string slices
+    /// (never `&mut`). Tracked internally to propagate ASCII from static/const tables.
+    StrSlice,
+    /// Immutable `Rc<str>` / `Arc<str>` container (`RepresentationCandidate::Rc | Arc` with
+    /// pointee `TypeKind::Str`). Tracked internally, never published directly.
+    RcStr,
+    /// N-variant enum (`1..=64` variants, e.g. `Option<&str>`, `Option<String>`,
+    /// `Result<String, E>`, multi-variant AST/message enums) where at least one variant carries a
+    /// `SharedStr` or `OwnedString` field. Never published directly.
     EnumStr(EnumStrSpec),
     /// Any other type/carrier (`MaybeNonAscii` always).
     Other,
+}
+
+impl AsciiType {
+    fn is_published(&self) -> bool {
+        matches!(self, Self::SharedStr | Self::HostString)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -368,6 +384,7 @@ struct AsciiFuncCx<'a> {
     caller_name: &'a JsName,
     func: &'a Func,
     interns: &'a Interns,
+    table: &'a BTreeMap<JsName, LinkItem>,
     defs: IndexVec<ValueId, Option<&'a Op>>,
     val_types: IndexVec<ValueId, AsciiType>,
     owned_strings: OwnedStringAnalysis,
@@ -407,6 +424,7 @@ impl<'a> AsciiFuncCx<'a> {
             caller_name,
             func,
             interns,
+            table: input.table,
             defs,
             val_types,
             owned_strings,
@@ -460,10 +478,10 @@ impl<'a> AsciiFuncCx<'a> {
                 if incoming.is_empty() {
                     continue;
                 }
-                let src_ty = self.val_types[val];
-                if incoming.iter().all(|&src| self.val_types[src] == src_ty) {
+                let src_ty = &self.val_types[val];
+                if incoming.iter().all(|&src| &self.val_types[src] == src_ty) {
                     let mut rule = Rule::BlockParam(incoming);
-                    if src_ty == AsciiType::OwnedString {
+                    if *src_ty == AsciiType::OwnedString {
                         if let Some(mut_deps) = self.owned_strings.val_mut_deps.get(&val) {
                             if !mut_deps.is_empty() {
                                 rule = match rule {
@@ -522,70 +540,58 @@ impl<'a> AsciiFuncCx<'a> {
                 }
 
                 let Some(result) = op.result else { continue };
-                let r_ty = self.val_types[result];
-                if self.disqualified.contains(&result) || r_ty == AsciiType::Other {
+                let r_ty = &self.val_types[result];
+                if self.disqualified.contains(&result) || *r_ty == AsciiType::Other {
                     continue;
                 }
                 let mut rule = match &op.kind {
                     OpKind::Const(tree) => {
-                        if is_ascii_const(type_table, self.interns, tree, r_ty) {
+                        if is_ascii_const(type_table, self.interns, self.table, tree, r_ty) {
                             Rule::Root
                         } else {
                             Rule::Never
                         }
                     }
                     OpKind::Move(src) | OpKind::Copy(src) => {
-                        if self.val_types[*src] == r_ty {
+                        if &self.val_types[*src] == r_ty {
                             Rule::Single(*src)
                         } else {
                             Rule::Never
                         }
                     }
-                    OpKind::CellLoad(cell) if r_ty == AsciiType::OwnedString => self
+                    OpKind::CellLoad(cell) if *r_ty == AsciiType::OwnedString => self
                         .owned_strings
                         .cell_deps
                         .get(cell)
                         .map(|deps| Rule::All(deps.clone()))
                         .unwrap_or(Rule::Never),
+                    OpKind::Repeat { v, .. }
+                        if *r_ty == AsciiType::StrSlice
+                            && self.val_types[*v] == AsciiType::SharedStr =>
+                    {
+                        Rule::Single(*v)
+                    }
+                    OpKind::Cast {
+                        kind: CastKind::PointerCoercion | CastKind::Subtype,
+                        v,
+                        ..
+                    } if *r_ty == AsciiType::StrSlice
+                        && self.val_types[*v] == AsciiType::StrSlice =>
+                    {
+                        Rule::Single(*v)
+                    }
                     OpKind::BorrowView {
                         root: Root::Value(src),
                         path,
                         mutable: false,
-                    } if r_ty == AsciiType::SharedStr
-                        && self.val_types[*src] == AsciiType::SharedStr
-                        && matches!(path.as_slice(), [Proj::Deref]) =>
-                    {
-                        Rule::Single(*src)
-                    }
+                    } => self.classify_borrow_view(r_ty, *src, path),
+                    OpKind::Deref(ptr) => self.classify_deref(r_ty, *ptr),
                     OpKind::Aggregate {
                         variant,
                         active_field: None,
                         fields,
                         ..
-                    } => match r_ty {
-                        AsciiType::EnumStr(spec) => {
-                            let Some(field_spec) = spec.variant(*variant) else {
-                                rules[result] = Rule::Never;
-                                continue;
-                            };
-                            match field_spec {
-                                None => Rule::Root,
-                                Some(EnumStrField { field, kind }) => {
-                                    let expected_ty = kind.ascii_type();
-                                    if let Some(&fv) = fields.get(field as usize) {
-                                        if self.val_types[fv] == expected_ty {
-                                            Rule::Single(fv)
-                                        } else {
-                                            Rule::Never
-                                        }
-                                    } else {
-                                        Rule::Never
-                                    }
-                                }
-                            }
-                        }
-                        _ => Rule::Never,
-                    },
+                    } => self.classify_aggregate(r_ty, *variant, fields),
                     OpKind::Field {
                         base,
                         variant: Some(variant),
@@ -593,13 +599,9 @@ impl<'a> AsciiFuncCx<'a> {
                     } if matches!(r_ty, AsciiType::SharedStr | AsciiType::OwnedString)
                         && !self.disqualified.contains(base) =>
                     {
-                        match self.val_types[*base] {
-                            AsciiType::EnumStr(spec) => match spec.variant(*variant).flatten() {
-                                Some(EnumStrField { field: fidx, kind })
-                                    if *field == fidx && r_ty == kind.ascii_type() =>
-                                {
-                                    Rule::Single(*base)
-                                }
+                        match &self.val_types[*base] {
+                            AsciiType::EnumStr(spec) => match spec.field_kind(*variant, *field) {
+                                Some(kind) if *r_ty == kind.ascii_type() => Rule::Single(*base),
                                 _ => Rule::Never,
                             },
                             _ => Rule::Never,
@@ -615,7 +617,7 @@ impl<'a> AsciiFuncCx<'a> {
                     }
                     _ => Rule::Never,
                 };
-                if r_ty == AsciiType::OwnedString {
+                if *r_ty == AsciiType::OwnedString {
                     if let Some(mut_deps) = self.owned_strings.val_mut_deps.get(&result) {
                         if !mut_deps.is_empty() {
                             rule = match rule {
@@ -656,9 +658,406 @@ impl<'a> AsciiFuncCx<'a> {
         }
     }
 
+    fn classify_borrow_view(&self, r_ty: &AsciiType, src: ValueId, path: &[Proj]) -> Rule {
+        if self.disqualified.contains(&src) {
+            return Rule::Never;
+        }
+        match (r_ty, &self.val_types[src]) {
+            (AsciiType::SharedStr, AsciiType::SharedStr) if matches!(path, [Proj::Deref]) => {
+                Rule::Single(src)
+            }
+            (AsciiType::StrSlice, AsciiType::StrSlice)
+                if matches!(
+                    path,
+                    [] | [Proj::Deref]
+                        | [Proj::Subslice { .. }]
+                        | [Proj::Deref, Proj::Subslice { .. }]
+                ) =>
+            {
+                Rule::Single(src)
+            }
+            (AsciiType::SharedStr, AsciiType::StrSlice)
+                if matches!(
+                    path,
+                    [Proj::Index(_) | Proj::ConstantIndex { .. }]
+                        | [Proj::Deref, Proj::Index(_) | Proj::ConstantIndex { .. }]
+                ) =>
+            {
+                Rule::Single(src)
+            }
+            _ => Rule::Never,
+        }
+    }
+
+    fn classify_deref(&self, r_ty: &AsciiType, ptr: ValueId) -> Rule {
+        let ptr_root = chase_copies(self.defs.as_slice(), ptr);
+        let Some(def) = self.defs[ptr_root] else {
+            return Rule::Never;
+        };
+        match (&def.kind, r_ty) {
+            (
+                OpKind::BorrowView {
+                    root: Root::Value(src),
+                    path,
+                    mutable: false,
+                },
+                AsciiType::SharedStr,
+            ) if !self.disqualified.contains(src)
+                && self.val_types[*src] == AsciiType::StrSlice
+                && matches!(
+                    path.as_slice(),
+                    [Proj::Index(_) | Proj::ConstantIndex { .. }]
+                        | [Proj::Deref, Proj::Index(_) | Proj::ConstantIndex { .. }]
+                ) =>
+            {
+                Rule::Single(*src)
+            }
+            (OpKind::Const(ConstTree::ConstSlot { index, elements }), AsciiType::SharedStr) => {
+                if elements
+                    .get(*index as usize)
+                    .is_some_and(|e| is_ascii_str_const(self.interns, e))
+                {
+                    Rule::Root
+                } else {
+                    Rule::Never
+                }
+            }
+            (
+                OpKind::Const(ConstTree::Global {
+                    target: GlobalReference::Static(sref),
+                    offset: 0,
+                }),
+                AsciiType::StrSlice,
+            ) => {
+                if is_immutable_ascii_static_str_slice(self.interns, self.table, sref.link_name) {
+                    Rule::Root
+                } else {
+                    Rule::Never
+                }
+            }
+            (OpKind::Const(ConstTree::StaticField { target, path }), AsciiType::SharedStr) => {
+                if is_immutable_ascii_static_str_field(
+                    self.interns,
+                    self.table,
+                    target.link_name,
+                    path.iter(),
+                ) {
+                    Rule::Root
+                } else {
+                    Rule::Never
+                }
+            }
+            _ => Rule::Never,
+        }
+    }
+
+    fn classify_aggregate(&self, r_ty: &AsciiType, variant: u32, fields: &[ValueId]) -> Rule {
+        match r_ty {
+            AsciiType::EnumStr(spec) => {
+                let Some(field_specs) = spec.variant_fields(variant) else {
+                    return Rule::Never;
+                };
+                if field_specs.is_empty() {
+                    return Rule::Root;
+                }
+                let mut deps = Vec::with_capacity(field_specs.len());
+                for f in field_specs {
+                    let expected_ty = f.kind.ascii_type();
+                    let Some(&fv) = fields.get(f.field as usize) else {
+                        return Rule::Never;
+                    };
+                    if self.val_types[fv] != expected_ty {
+                        return Rule::Never;
+                    }
+                    deps.push(fv);
+                }
+                match deps.as_slice() {
+                    [] => Rule::Root,
+                    [one] => Rule::Single(*one),
+                    _ => Rule::All(deps),
+                }
+            }
+            AsciiType::StrSlice if variant == 0 => {
+                if fields.is_empty() {
+                    return Rule::Root;
+                }
+                if fields
+                    .iter()
+                    .all(|&fv| self.val_types[fv] == AsciiType::SharedStr)
+                {
+                    if fields.len() == 1 {
+                        Rule::Single(fields[0])
+                    } else {
+                        Rule::All(fields.to_vec())
+                    }
+                } else {
+                    Rule::Never
+                }
+            }
+            _ => Rule::Never,
+        }
+    }
+
+    fn classify_format_argument_call(&self, args: &[ValueId]) -> Rule {
+        let Some(&arg_ref) = args.first() else {
+            return Rule::Never;
+        };
+        let table = &self.interns.types;
+        // Peel `&T` / `*const T` (including `&'a &'b str` or `&String`) to inspect the formatted type.
+        let mut cur_ty = table.peeled(self.func.values[arg_ref].ty);
+        for _ in 0..4 {
+            match table.get(cur_ty).map(|d| &d.kind) {
+                Some(TypeKind::Reference {
+                    mutable: false,
+                    pointee,
+                })
+                | Some(TypeKind::RawPointer {
+                    mutable: false,
+                    pointee,
+                }) => cur_ty = table.peeled(*pointee),
+                _ => break,
+            }
+        }
+        match table.get(cur_ty).map(|d| &d.kind) {
+            Some(TypeKind::Integer { .. } | TypeKind::Bool | TypeKind::Float(_)) => Rule::Root,
+            Some(TypeKind::Char) => {
+                let peeled = chase_copies(self.defs.as_slice(), arg_ref);
+                if let Some(Op {
+                    kind:
+                        OpKind::BorrowView {
+                            root: Root::Value(ch_val),
+                            path,
+                            mutable: false,
+                        },
+                    ..
+                }) = self.defs[peeled]
+                {
+                    if path.is_empty()
+                        && !self.disqualified.contains(ch_val)
+                        && is_proven_ascii_char(self.func, self.defs.as_slice(), table, *ch_val)
+                    {
+                        return Rule::Root;
+                    }
+                }
+                Rule::Never
+            }
+            Some(TypeKind::Str) => {
+                if self.val_types[arg_ref] == AsciiType::SharedStr {
+                    return Rule::Single(arg_ref);
+                }
+                let peeled = chase_copies(self.defs.as_slice(), arg_ref);
+                if let Some(Op {
+                    kind:
+                        OpKind::BorrowView {
+                            root: Root::Value(v),
+                            path,
+                            mutable: false,
+                        },
+                    ..
+                }) = self.defs[peeled]
+                {
+                    if (path.is_empty() || path.as_slice() == [Proj::Deref])
+                        && !self.disqualified.contains(v)
+                        && self.val_types[*v] == AsciiType::SharedStr
+                    {
+                        return Rule::Single(*v);
+                    }
+                }
+                Rule::Never
+            }
+            _ if is_owned_string_ty(table, cur_ty) => {
+                match peel_shared_string_borrow(
+                    self.defs.as_slice(),
+                    self.val_types.as_slice(),
+                    &self.disqualified,
+                    &self.owned_strings.cell_deps,
+                    arg_ref,
+                ) {
+                    Some(StringBorrowSource::Value(v)) => Rule::Single(v),
+                    Some(StringBorrowSource::Cell(deps)) => Rule::All(deps.to_vec()),
+                    None => Rule::Never,
+                }
+            }
+            _ => Rule::Never,
+        }
+    }
+
+    fn classify_format_args_new_call(&self, callee: &RCallee, args: &[ValueId]) -> Rule {
+        let Some(&tpl_val) = args.first() else {
+            return Rule::Never;
+        };
+        if matches!(callee, RCallee::Nop) {
+            // 1. Single-arg `from_str`: `args = [const_arguments]`
+            if args.len() == 1 {
+                if self.is_ascii_const_from_str_arguments(tpl_val) {
+                    return Rule::Root;
+                }
+                return Rule::Never;
+            }
+            // 2. Two-arg `from_str_pair`: `args = [template, odd_len]` (2nd arg is NOT FmtKernel)
+            if args.len() == 2 && self.val_types[args[1]] != AsciiType::HostString {
+                if self.is_ascii_from_str_pair(tpl_val, args[1]) {
+                    return Rule::Root;
+                }
+                return Rule::Never;
+            }
+            // 3. Committed fmt_kernel call: `args = [template, arg0, arg1, ...]`
+            if !self.is_ascii_fmt_template_value(tpl_val) {
+                return Rule::Never;
+            }
+            let dyn_args = &args[1..];
+            if dyn_args.is_empty() {
+                return Rule::Root;
+            }
+            let mut deps = Vec::with_capacity(dyn_args.len());
+            for &a in dyn_args {
+                let peeled = chase_copies(self.defs.as_slice(), a);
+                if self.val_types[peeled] != AsciiType::HostString {
+                    return Rule::Never;
+                }
+                deps.push(peeled);
+            }
+            return match deps.as_slice() {
+                [one] => Rule::Single(*one),
+                _ => Rule::All(deps),
+            };
+        }
+
+        // Uncommitted / direct `FormatArgsNew(template, args_slice)` with `Carrier::FmtKernel`.
+        if args.len() == 2 && self.is_ascii_fmt_template_value(tpl_val) {
+            if let Some(elems) = self.collect_fmt_arg_array_elems(args[1]) {
+                if elems.is_empty() {
+                    return Rule::Root;
+                }
+                if elems
+                    .iter()
+                    .all(|&e| self.val_types[e] == AsciiType::HostString)
+                {
+                    return if elems.len() == 1 {
+                        Rule::Single(elems[0])
+                    } else {
+                        Rule::All(elems)
+                    };
+                }
+            }
+        }
+        Rule::Never
+    }
+
+    fn const_tree_of(&self, mut v: ValueId) -> Option<&'a ConstTree> {
+        for _ in 0..16 {
+            let def = self.defs[v]?;
+            match &def.kind {
+                OpKind::Const(tree) => return Some(tree),
+                OpKind::Copy(inner) | OpKind::Move(inner) => v = *inner,
+                OpKind::BorrowView {
+                    root: Root::Value(inner),
+                    path,
+                    mutable: false,
+                } if path.is_empty() || path.as_slice() == [Proj::Deref] => v = *inner,
+                OpKind::RawView {
+                    root: Root::Value(inner),
+                    path,
+                    ..
+                } if path.is_empty() || path.as_slice() == [Proj::Deref] => v = *inner,
+                OpKind::Cast {
+                    kind:
+                        CastKind::Transmute
+                        | CastKind::PtrToPtr
+                        | CastKind::PointerCoercion
+                        | CastKind::Subtype,
+                    v: inner,
+                    ..
+                } => v = *inner,
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn is_ascii_fmt_template_value(&self, tpl_val: ValueId) -> bool {
+        let Some(tree) = self.const_tree_of(tpl_val) else {
+            return false;
+        };
+        let Some(bytes) = tree_bytes_local(tree, self.interns) else {
+            return false;
+        };
+        decode_fmt_template_is_ascii(&bytes)
+    }
+
+    fn is_ascii_const_from_str_arguments(&self, v: ValueId) -> bool {
+        let Some(ConstTree::Aggregate(fields)) = self.const_tree_of(v) else {
+            return false;
+        };
+        let [tpl_tree, args_tree] = fields.as_slice() else {
+            return false;
+        };
+        if let Some(len) = decode_odd_from_str_len_local(args_tree) {
+            return decode_from_str_template_is_ascii(tpl_tree, len, self.interns);
+        }
+        decode_single_lit_template_is_ascii(tpl_tree, self.interns)
+    }
+
+    fn is_ascii_from_str_pair(&self, tpl_val: ValueId, len_val: ValueId) -> bool {
+        let (Some(tpl_tree), Some(len_tree)) =
+            (self.const_tree_of(tpl_val), self.const_tree_of(len_val))
+        else {
+            return false;
+        };
+        let Some(len) = decode_odd_from_str_len_local(len_tree) else {
+            return false;
+        };
+        decode_from_str_template_is_ascii(tpl_tree, len, self.interns)
+    }
+
+    fn collect_fmt_arg_array_elems(&self, mut v: ValueId) -> Option<Vec<ValueId>> {
+        for _ in 0..16 {
+            let def = self.defs[v]?;
+            match &def.kind {
+                OpKind::Copy(inner) | OpKind::Move(inner) => v = *inner,
+                OpKind::BorrowView {
+                    root: Root::Value(inner),
+                    path,
+                    mutable: false,
+                } if path.is_empty() || path.as_slice() == [Proj::Deref] => v = *inner,
+                OpKind::Cast {
+                    kind: CastKind::PointerCoercion | CastKind::PtrToPtr | CastKind::Subtype,
+                    v: inner,
+                    ..
+                } => v = *inner,
+                OpKind::Aggregate {
+                    variant: 0,
+                    active_field: None,
+                    fields,
+                    ..
+                } => {
+                    return Some(
+                        fields
+                            .iter()
+                            .map(|&f| chase_copies(self.defs.as_slice(), f))
+                            .collect(),
+                    );
+                }
+                OpKind::Const(ConstTree::Reference(inner))
+                    if matches!(
+                        inner.as_ref(),
+                        ConstTree::Aggregate(e) | ConstTree::Slice(e) if e.is_empty()
+                    ) =>
+                {
+                    return Some(Vec::new());
+                }
+                OpKind::Const(ConstTree::SliceAddress { length: 0, .. }) => {
+                    return Some(Vec::new());
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
     fn classify_call_result(
         &self,
-        r_ty: AsciiType,
+        r_ty: &AsciiType,
         semantic: &CallSemantic,
         callee: &RCallee,
         args: &[ValueId],
@@ -705,12 +1104,25 @@ impl<'a> AsciiFuncCx<'a> {
                     }
                     return Rule::Never;
                 }
+                StandardOperation::StrReplace | StandardOperation::StrReplacen if is_owned_ret => {
+                    if let (Some(&recv), Some(&to)) = (args.first(), args.get(2)) {
+                        if self.val_types[recv] == AsciiType::SharedStr
+                            && self.val_types[to] == AsciiType::SharedStr
+                        {
+                            return Rule::All(vec![recv, to]);
+                        }
+                    }
+                    return Rule::Never;
+                }
                 StandardOperation::StrIndex
                 | StandardOperation::StrTrim
                 | StandardOperation::StrTrimStart
                 | StandardOperation::StrTrimEnd
+                | StandardOperation::StrTrimAscii
+                | StandardOperation::StrTrimAsciiStart
+                | StandardOperation::StrTrimAsciiEnd
                 | StandardOperation::StrSliceUnchecked
-                    if r_ty == AsciiType::SharedStr =>
+                    if *r_ty == AsciiType::SharedStr =>
                 {
                     if let Some(&recv) = args.first() {
                         if self.val_types[recv] == AsciiType::SharedStr {
@@ -731,10 +1143,77 @@ impl<'a> AsciiFuncCx<'a> {
                     }
                     return Rule::Never;
                 }
+                // `Rc<str>` / `Arc<str>` immutable constructors, clones, and deref.
+                StandardOperation::RcFromStr if *r_ty == AsciiType::RcStr => {
+                    if let Some(&src) = args.first() {
+                        if self.val_types[src] == AsciiType::SharedStr {
+                            return Rule::Single(src);
+                        }
+                    }
+                    return Rule::Never;
+                }
+                StandardOperation::RcFromString if *r_ty == AsciiType::RcStr => {
+                    if let Some(&src) = args.first() {
+                        if matches!(
+                            self.val_types[src],
+                            AsciiType::OwnedString | AsciiType::HostString
+                        ) {
+                            return Rule::Single(src);
+                        }
+                    }
+                    return Rule::Never;
+                }
+                StandardOperation::RcClone if *r_ty == AsciiType::RcStr => {
+                    if let Some(&recv) = args.first() {
+                        if let Some(rc) = peel_shared_rc_str_borrow(
+                            self.defs.as_slice(),
+                            self.val_types.as_slice(),
+                            &self.disqualified,
+                            recv,
+                        ) {
+                            return Rule::Single(rc);
+                        }
+                    }
+                    return Rule::Never;
+                }
+                StandardOperation::RcDeref if *r_ty == AsciiType::SharedStr => {
+                    if let Some(&recv) = args.first() {
+                        if let Some(rc) = peel_shared_rc_str_borrow(
+                            self.defs.as_slice(),
+                            self.val_types.as_slice(),
+                            &self.disqualified,
+                            recv,
+                        ) {
+                            return Rule::Single(rc);
+                        }
+                    }
+                    return Rule::Never;
+                }
+                // Committed `Carrier::FmtKernel` formatting pipeline: propagate ASCII through
+                // `FormatArgumentNew*` -> `FormatArgsNew` -> `FormatArgsToString`.
+                StandardOperation::FormatArgumentNewDisplay
+                | StandardOperation::FormatArgumentNewLowerHex
+                | StandardOperation::FormatArgumentNewUpperHex
+                    if *r_ty == AsciiType::HostString =>
+                {
+                    return self.classify_format_argument_call(args);
+                }
+                StandardOperation::FormatArgsNew if *r_ty == AsciiType::HostString => {
+                    return self.classify_format_args_new_call(callee, args);
+                }
+                StandardOperation::FormatArgsToString if is_owned_ret => {
+                    if let Some(&fmt_args) = args.first() {
+                        let peeled = chase_copies(self.defs.as_slice(), fmt_args);
+                        if self.val_types[peeled] == AsciiType::HostString {
+                            return Rule::Single(peeled);
+                        }
+                    }
+                    return Rule::Never;
+                }
                 // Immutable whole-value borrow of an SSA `HostString` or tracked `OwnedString`
                 // value/cell preserves ASCII across `String::as_str` / `mires_str_as_str`.
                 StandardOperation::StringAsStr | StandardOperation::NativeStrAsStr
-                    if r_ty == AsciiType::SharedStr =>
+                    if *r_ty == AsciiType::SharedStr =>
                 {
                     if let Some(&recv) = args.first() {
                         match peel_shared_string_borrow(
@@ -753,7 +1232,7 @@ impl<'a> AsciiFuncCx<'a> {
                     }
                     return Rule::Never;
                 }
-                // Explicit safeguard: arbitrary `String::as_str`, `char::to_string`, `format!` remain unproven.
+                // Explicit safeguard: arbitrary `String::as_str`, `char::to_string`, non-kernel `format!` remain unproven.
                 StandardOperation::StringAsStr
                 | StandardOperation::NativeStrAsStr
                 | StandardOperation::CharToString
@@ -804,8 +1283,8 @@ fn wire_entry_params(
             if states[idx].disqualified.contains(&val) {
                 continue;
             }
-            let val_ty = states[idx].val_types[val];
-            if val_ty == AsciiType::Other {
+            let val_ty = &states[idx].val_types[val];
+            if *val_ty == AsciiType::Other {
                 continue;
             }
             let callers = std::mem::take(incoming_slot);
@@ -813,8 +1292,8 @@ fn wire_entry_params(
                 continue;
             }
             if callers.iter().all(|&(c_idx, arg)| {
-                let actual = states[c_idx].val_types[arg];
-                actual != AsciiType::Other && actual == val_ty
+                let actual = &states[c_idx].val_types[arg];
+                *actual != AsciiType::Other && actual == val_ty
             }) {
                 states[idx].rules[val] = Rule::FuncParam(callers);
             }
@@ -1015,8 +1494,8 @@ fn solve_ascii_fixpoints(
     let mut out = BTreeMap::new();
     for (f_idx, state) in states.iter_enumerated() {
         let mut known = BTreeSet::new();
-        for (val, &ty) in state.val_types.iter_enumerated() {
-            if matches!(ty, AsciiType::SharedStr | AsciiType::HostString)
+        for (val, ty) in state.val_types.iter_enumerated() {
+            if ty.is_published()
                 && val_nodes[f_idx][val].is_some_and(|u| !non_ascii[u] && grounded[u])
             {
                 known.insert(val);
@@ -1059,7 +1538,7 @@ fn peel_shared_string_borrow<'a>(
             } if path.is_empty()
                 && !disqualified.contains(value)
                 && matches!(
-                    val_types.get(value.0 as usize).copied(),
+                    val_types.get(value.0 as usize),
                     Some(AsciiType::HostString | AsciiType::OwnedString)
                 ) =>
             {
@@ -1147,7 +1626,7 @@ fn collect_owned_string_ops(func: &Func, val_types: &[AsciiType], state: &mut Ow
         for op in block.all_ops() {
             match &op.kind {
                 OpKind::CellStore { cell, v } if state.owned_cells.contains(cell) => {
-                    if val_types.get(v.0 as usize).copied() == Some(AsciiType::OwnedString) {
+                    if val_types.get(v.0 as usize) == Some(&AsciiType::OwnedString) {
                         state.cell_stores.entry(*cell).or_default().push(*v);
                     } else {
                         state.bad.insert(StringTarget::Cell(*cell));
@@ -1174,7 +1653,7 @@ fn collect_owned_string_ops(func: &Func, val_types: &[AsciiType], state: &mut Ow
                     root: Root::Value(v),
                     path,
                     mutable: true,
-                } if val_types.get(v.0 as usize).copied() == Some(AsciiType::OwnedString) => {
+                } if val_types.get(v.0 as usize) == Some(&AsciiType::OwnedString) => {
                     let target = StringTarget::Value(*v);
                     state.has_mut_borrow.insert(target);
                     if path.is_empty() {
@@ -1196,11 +1675,11 @@ fn collect_owned_string_ops(func: &Func, val_types: &[AsciiType], state: &mut Ow
                 OpKind::RawView {
                     root: Root::Value(v),
                     ..
-                } if val_types.get(v.0 as usize).copied() == Some(AsciiType::OwnedString) => {
+                } if val_types.get(v.0 as usize) == Some(&AsciiType::OwnedString) => {
                     state.bad.insert(StringTarget::Value(*v));
                 }
                 OpKind::SetField { base, .. } | OpKind::SetDiscriminant { base, .. }
-                    if val_types.get(base.0 as usize).copied() == Some(AsciiType::OwnedString) =>
+                    if val_types.get(base.0 as usize) == Some(&AsciiType::OwnedString) =>
                 {
                     state.bad.insert(StringTarget::Value(*base));
                 }
@@ -1353,16 +1832,28 @@ fn audit_mut_string_std_call(
         | StandardOperation::StringPushStr
         | StandardOperation::StringFmtWriteStr => {
             if args.len() == 2
-                && cx.val_types.get(args[1].0 as usize).copied() == Some(AsciiType::SharedStr)
+                && cx.val_types.get(args[1].0 as usize) == Some(&AsciiType::SharedStr)
             {
                 state.mut_deps.entry(target).or_default().push(args[1]);
             } else {
                 state.bad.insert(target);
             }
         }
+        StandardOperation::StringFmtWriteFmt => {
+            if args.len() == 2 {
+                let fmt_src = chase_copies(cx.defs, args[1]);
+                if cx.val_types.get(fmt_src.0 as usize) == Some(&AsciiType::HostString) {
+                    state.mut_deps.entry(target).or_default().push(fmt_src);
+                } else {
+                    state.bad.insert(target);
+                }
+            } else {
+                state.bad.insert(target);
+            }
+        }
         StandardOperation::NativeStrReplaceSlice => {
             if args.len() == 4
-                && cx.val_types.get(args[3].0 as usize).copied() == Some(AsciiType::SharedStr)
+                && cx.val_types.get(args[3].0 as usize) == Some(&AsciiType::SharedStr)
             {
                 state.mut_deps.entry(target).or_default().push(args[3]);
             } else {
@@ -1446,7 +1937,7 @@ fn peel_owned_ssa_ref(
                 mutable: false,
             } if path.is_empty()
                 && matches!(
-                    val_types.get(v.0 as usize).copied(),
+                    val_types.get(v.0 as usize),
                     Some(AsciiType::HostString | AsciiType::OwnedString)
                 ) =>
             {
@@ -1894,6 +2385,343 @@ where
     }
 }
 
+fn chase_copies(defs: &[Option<&Op>], mut v: ValueId) -> ValueId {
+    for _ in 0..16 {
+        match defs
+            .get(v.0 as usize)
+            .and_then(|d| d.as_ref())
+            .map(|o| &o.kind)
+        {
+            Some(OpKind::Copy(inner) | OpKind::Move(inner)) => v = *inner,
+            _ => break,
+        }
+    }
+    v
+}
+
+fn peel_shared_rc_str_borrow(
+    defs: &[Option<&Op>],
+    val_types: &[AsciiType],
+    disqualified: &BTreeSet<ValueId>,
+    mut reference: ValueId,
+) -> Option<ValueId> {
+    for _ in 0..defs.len() {
+        let def = (*defs.get(reference.0 as usize)?)?;
+        match &def.kind {
+            OpKind::Move(v) | OpKind::Copy(v) => reference = *v,
+            OpKind::BorrowView {
+                root: Root::Value(v),
+                path,
+                mutable: false,
+            } if path.as_slice() == [Proj::Deref] && !disqualified.contains(v) => reference = *v,
+            OpKind::BorrowView {
+                root: Root::Value(v),
+                path,
+                mutable: false,
+            } if path.is_empty()
+                && !disqualified.contains(v)
+                && val_types.get(v.0 as usize) == Some(&AsciiType::RcStr) =>
+            {
+                return Some(*v);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn tree_bytes_local(tree: &ConstTree, interns: &Interns) -> Option<Vec<u8>> {
+    match tree {
+        ConstTree::Reference(inner) => tree_bytes_local(inner, interns),
+        ConstTree::Scalar {
+            bits,
+            width: IntWidth::W8,
+        } => Some(vec![u8::try_from(*bits).ok()?]),
+        ConstTree::Str(id) => Some(interns.str(*id)?.as_bytes().to_vec()),
+        ConstTree::Aggregate(elements) | ConstTree::Slice(elements) => {
+            let mut bytes = Vec::with_capacity(elements.len());
+            for element in elements {
+                bytes.extend(tree_bytes_local(element, interns)?);
+            }
+            Some(bytes)
+        }
+        ConstTree::Unit => Some(Vec::new()),
+        _ => None,
+    }
+}
+
+/// Validates a Rust `format_args!` template byte sequence and verifies every literal run is
+/// strictly ASCII (failing closed on any non-ASCII literal or custom non-ASCII fill character).
+fn decode_fmt_template_is_ascii(bytes: &[u8]) -> bool {
+    const FILL_MASK: u32 = 0x1f_ffff;
+    const DEFAULT_FILL: u32 = ' ' as u32;
+    const ALIGN_BITS: u32 = 0b11 << 29;
+    const ALIGN_UNKNOWN: u32 = 3 << 29;
+    const DEFAULT_FLAGS: u32 = DEFAULT_FILL | ALIGN_UNKNOWN;
+    const UNSUPPORTED_FLAGS_MASK: u32 = (1 << 31) | (1 << 22) | (1 << 25) | (1 << 26);
+
+    let mut cursor = 0usize;
+    loop {
+        let Some(&header) = bytes.get(cursor) else {
+            return false;
+        };
+        cursor += 1;
+        match header {
+            0 => return cursor == bytes.len(),
+            1..=0x7f => {
+                let Some(end) = cursor
+                    .checked_add(usize::from(header))
+                    .filter(|e| *e <= bytes.len())
+                else {
+                    return false;
+                };
+                if !bytes[cursor..end].iter().all(|b| *b < 128) {
+                    return false;
+                }
+                cursor = end;
+            }
+            0x80 => {
+                let Some(raw) = bytes.get(cursor..cursor + 2) else {
+                    return false;
+                };
+                let len = u16::from_le_bytes([raw[0], raw[1]]) as usize;
+                cursor += 2;
+                let Some(end) = cursor.checked_add(len).filter(|e| *e <= bytes.len()) else {
+                    return false;
+                };
+                if !bytes[cursor..end].iter().all(|b| *b < 128) {
+                    return false;
+                }
+                cursor = end;
+            }
+            0xc0 => {}
+            0xc1..=0xff => {
+                if header & 0x38 != 0 {
+                    return false;
+                }
+                let flags = if header & 1 != 0 {
+                    let Some(raw) = bytes.get(cursor..cursor + 4) else {
+                        return false;
+                    };
+                    cursor += 4;
+                    u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])
+                } else {
+                    DEFAULT_FLAGS
+                };
+                if header & 2 != 0 {
+                    if (flags & (1 << 27)) == 0 || bytes.get(cursor..cursor + 2).is_none() {
+                        return false;
+                    }
+                    cursor += 2;
+                }
+                if header & 4 != 0 {
+                    if (flags & (1 << 28)) == 0 || bytes.get(cursor..cursor + 2).is_none() {
+                        return false;
+                    }
+                    cursor += 2;
+                }
+                if (flags & FILL_MASK) != DEFAULT_FILL
+                    || (flags & ALIGN_BITS) != ALIGN_UNKNOWN
+                    || (flags & UNSUPPORTED_FLAGS_MASK) != 0
+                {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+fn peel_single_const_wrapper_local(mut tree: &ConstTree) -> &ConstTree {
+    for _ in 0..8 {
+        match tree {
+            ConstTree::Aggregate(elems) if elems.len() == 1 => tree = &elems[0],
+            _ => break,
+        }
+    }
+    tree
+}
+
+fn decode_odd_from_str_len_local(tree: &ConstTree) -> Option<usize> {
+    let bits = match peel_single_const_wrapper_local(tree) {
+        ConstTree::Address(a) => u128::from(*a),
+        ConstTree::Scalar { bits, .. } => *bits,
+        _ => return None,
+    };
+    if (bits & 1) != 1 {
+        return None;
+    }
+    usize::try_from(bits >> 1).ok()
+}
+
+fn decode_from_str_template_is_ascii(tree: &ConstTree, len: usize, interns: &Interns) -> bool {
+    let mut cur = tree;
+    for _ in 0..8 {
+        match cur {
+            ConstTree::Reference(inner) => cur = inner,
+            ConstTree::Aggregate(elems) if elems.len() == 1 => cur = &elems[0],
+            _ => break,
+        }
+    }
+    if len == 0 {
+        return true;
+    }
+    match cur {
+        ConstTree::ConstSlot { index, elements } => {
+            let start = *index as usize;
+            let Some(end) = start.checked_add(len) else {
+                return false;
+            };
+            let Some(slice) = elements.get(start..end) else {
+                return false;
+            };
+            let mut bytes = Vec::with_capacity(len);
+            for elem in slice {
+                let Some(b) = tree_bytes_local(elem, interns) else {
+                    return false;
+                };
+                bytes.extend(b);
+            }
+            bytes.len() == len && bytes.iter().all(|b| *b < 128)
+        }
+        ConstTree::Scalar {
+            bits,
+            width: IntWidth::W8,
+        } if len == 1 => u8::try_from(*bits).is_ok_and(|b| b < 128),
+        ConstTree::Str(id) => interns
+            .str(*id)
+            .is_some_and(|s| s.len() == len && s.is_ascii()),
+        ConstTree::Slice(elems) | ConstTree::Aggregate(elems) => {
+            let mut bytes = Vec::with_capacity(len);
+            for elem in elems {
+                let Some(b) = tree_bytes_local(elem, interns) else {
+                    return false;
+                };
+                bytes.extend(b);
+            }
+            bytes.len() == len && bytes.iter().all(|b| *b < 128)
+        }
+        _ => false,
+    }
+}
+
+fn decode_single_lit_template_is_ascii(tree: &ConstTree, interns: &Interns) -> bool {
+    let mut cur = tree;
+    for _ in 0..8 {
+        match cur {
+            ConstTree::Reference(inner) => cur = inner,
+            ConstTree::Aggregate(elems) if elems.len() == 1 => cur = &elems[0],
+            _ => break,
+        }
+    }
+    let bytes = match cur {
+        ConstTree::ConstSlot { index, elements } => {
+            let Some(tail) = elements.get(*index as usize..) else {
+                return false;
+            };
+            let mut out = Vec::with_capacity(tail.len());
+            for elem in tail {
+                let Some(b) = tree_bytes_local(elem, interns) else {
+                    return false;
+                };
+                out.extend(b);
+            }
+            out
+        }
+        other => match tree_bytes_local(other, interns) {
+            Some(b) => b,
+            None => return false,
+        },
+    };
+    let Some(&header) = bytes.first() else {
+        return false;
+    };
+    let (start, len) = match header {
+        1..=0x7f => (1usize, usize::from(header)),
+        0x80 => {
+            let Some(raw) = bytes.get(1..3) else {
+                return false;
+            };
+            (3usize, usize::from(u16::from_le_bytes([raw[0], raw[1]])))
+        }
+        _ => return false,
+    };
+    if len == 0 {
+        return false;
+    }
+    let Some(end) = start.checked_add(len) else {
+        return false;
+    };
+    bytes.get(end) == Some(&0) && bytes[start..end].iter().all(|b| *b < 128)
+}
+
+fn is_str_slice_or_array_ty(table: &TypeTable, ty: TypeId) -> bool {
+    match table.get(table.peeled(ty)).map(|d| &d.kind) {
+        Some(TypeKind::Array { element, .. }) => is_shared_str_ref(table, *element),
+        Some(TypeKind::Reference {
+            mutable: false,
+            pointee,
+        }) => match table.get(table.peeled(*pointee)).map(|d| &d.kind) {
+            Some(TypeKind::Slice(element) | TypeKind::Array { element, .. }) => {
+                is_shared_str_ref(table, *element)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn is_rc_str_ty(table: &TypeTable, ty: TypeId) -> bool {
+    let Some(desc) = table.get(table.peeled(ty)) else {
+        return false;
+    };
+    if !matches!(
+        desc.candidate(),
+        RepresentationCandidate::Rc | RepresentationCandidate::Arc
+    ) {
+        return false;
+    }
+    matches!(
+        &desc.kind,
+        crate::jir::types::TypeKind::Adt { args, .. }
+            if args.first().is_some_and(|&arg| matches!(
+                table.get(table.peeled(arg)).map(|d| &d.kind),
+                Some(TypeKind::Str)
+            ))
+    )
+}
+
+fn classify_enum_str_spec(
+    table: &TypeTable,
+    variants: &[VariantDescriptor],
+) -> Option<EnumStrSpec> {
+    if variants.is_empty() || variants.len() > MAX_TRACKED_ENUM_VARIANTS {
+        return None;
+    }
+    let mut per_variant = Vec::with_capacity(variants.len());
+    for v in variants {
+        let mut str_fields = Vec::new();
+        for (fidx, field) in v.fields.iter().enumerate() {
+            if table.is_zst(field.ty) {
+                continue;
+            }
+            if is_shared_str_ref(table, field.ty) {
+                str_fields.push(EnumStrField {
+                    field: fidx as u32,
+                    kind: EnumStrKind::SharedStr,
+                });
+            } else if is_owned_string_ty(table, field.ty) {
+                str_fields.push(EnumStrField {
+                    field: fidx as u32,
+                    kind: EnumStrKind::OwnedString,
+                });
+            }
+        }
+        per_variant.push(str_fields);
+    }
+    EnumStrSpec::new(per_variant)
+}
+
 fn classify_value_type(
     table: &TypeTable,
     _interns: &Interns,
@@ -1912,43 +2740,16 @@ fn classify_value_type(
     if is_owned_string_ty(table, ty) {
         return AsciiType::OwnedString;
     }
+    if is_str_slice_or_array_ty(table, ty) {
+        return AsciiType::StrSlice;
+    }
+    if is_rc_str_ty(table, ty) {
+        return AsciiType::RcStr;
+    }
     let peeled = table.peeled(ty);
     let variants = table.variants(peeled);
-    if variants.len() == 2 {
-        let variant_str_field = |v: &VariantDescriptor| -> Option<Option<EnumStrField>> {
-            let mut live = v
-                .fields
-                .iter()
-                .enumerate()
-                .filter(|(_, f)| !table.is_zst(f.ty));
-            let Some((fidx, field)) = live.next() else {
-                return Some(None);
-            };
-            if live.next().is_some() {
-                return None;
-            }
-            if is_shared_str_ref(table, field.ty) {
-                Some(Some(EnumStrField {
-                    field: fidx as u32,
-                    kind: EnumStrKind::SharedStr,
-                }))
-            } else if is_owned_string_ty(table, field.ty) {
-                Some(Some(EnumStrField {
-                    field: fidx as u32,
-                    kind: EnumStrKind::OwnedString,
-                }))
-            } else {
-                Some(None)
-            }
-        };
-        if let (Some(v0), Some(v1)) = (
-            variant_str_field(&variants[0]),
-            variant_str_field(&variants[1]),
-        ) {
-            if let Some(spec) = EnumStrSpec::new(v0, v1) {
-                return AsciiType::EnumStr(spec);
-            }
-        }
+    if let Some(spec) = classify_enum_str_spec(table, variants) {
+        return AsciiType::EnumStr(spec);
     }
     AsciiType::Other
 }
@@ -1964,32 +2765,156 @@ fn is_ascii_str_const(interns: &Interns, tree: &ConstTree) -> bool {
     }
 }
 
+fn lookup_immutable_static<'a>(
+    interns: &Interns,
+    table: &'a BTreeMap<JsName, LinkItem>,
+    link_name: StrId,
+) -> Option<(&'a ConstTree, &'a Interns)> {
+    let name = interns.str(link_name)?;
+    let item = table.get(name)?;
+    let (Some(Body::Static(sb)), Some(s_interns)) = (item.jir.body(), item.jir.interns()) else {
+        return None;
+    };
+    if sb.mutable {
+        return None;
+    }
+    Some((&sb.init, s_interns))
+}
+
+fn is_ascii_str_slice_tree(interns: &Interns, tree: &ConstTree) -> bool {
+    match tree {
+        ConstTree::Slice(elems) | ConstTree::Aggregate(elems) => {
+            elems.iter().all(|e| is_ascii_str_const(interns, e))
+        }
+        ConstTree::Reference(inner) => is_ascii_str_slice_tree(interns, inner),
+        ConstTree::SliceAddress { length: 0, .. } => true,
+        _ => false,
+    }
+}
+
+fn is_immutable_ascii_static_str_slice(
+    interns: &Interns,
+    table: &BTreeMap<JsName, LinkItem>,
+    link_name: StrId,
+) -> bool {
+    let Some((init, s_interns)) = lookup_immutable_static(interns, table, link_name) else {
+        return false;
+    };
+    is_ascii_str_slice_tree(s_interns, init)
+}
+
+fn is_immutable_ascii_static_str_field<'a>(
+    interns: &Interns,
+    table: &BTreeMap<JsName, LinkItem>,
+    link_name: StrId,
+    path: impl IntoIterator<Item = &'a StaticStep>,
+) -> bool {
+    let Some((mut cur, s_interns)) = lookup_immutable_static(interns, table, link_name) else {
+        return false;
+    };
+    for step in path {
+        match (cur, step) {
+            (ConstTree::Reference(inner), _) => {
+                cur = inner;
+                match (cur, step) {
+                    (
+                        ConstTree::Slice(elems) | ConstTree::Aggregate(elems),
+                        StaticStep::Index(i),
+                    ) => {
+                        let Some(next) = elems.get(*i as usize) else {
+                            return false;
+                        };
+                        cur = next;
+                    }
+                    _ => return false,
+                }
+            }
+            (ConstTree::Slice(elems) | ConstTree::Aggregate(elems), StaticStep::Index(i)) => {
+                let Some(next) = elems.get(*i as usize) else {
+                    return false;
+                };
+                cur = next;
+            }
+            _ => return false,
+        }
+    }
+    is_ascii_str_const(s_interns, cur)
+}
+
+fn is_ascii_str_slice_const(
+    interns: &Interns,
+    table: &BTreeMap<JsName, LinkItem>,
+    tree: &ConstTree,
+) -> bool {
+    match tree {
+        ConstTree::Slice(_)
+        | ConstTree::Aggregate(_)
+        | ConstTree::SliceAddress { length: 0, .. } => is_ascii_str_slice_tree(interns, tree),
+        ConstTree::Reference(inner) => is_ascii_str_slice_const(interns, table, inner),
+        ConstTree::Global {
+            target: GlobalReference::Static(sref),
+            offset: 0,
+        } => is_immutable_ascii_static_str_slice(interns, table, sref.link_name),
+        ConstTree::StaticSlice {
+            target,
+            path,
+            start,
+            length,
+        } if path.is_empty() => {
+            let Some((init, s_interns)) = lookup_immutable_static(interns, table, target.link_name)
+            else {
+                return false;
+            };
+            let elems = match init {
+                ConstTree::Slice(e) | ConstTree::Aggregate(e) => e,
+                ConstTree::Reference(inner) => match inner.as_ref() {
+                    ConstTree::Slice(e) | ConstTree::Aggregate(e) => e,
+                    _ => return false,
+                },
+                _ => return false,
+            };
+            let start_i = *start as usize;
+            let Some(len_i) = usize::try_from(*length).ok() else {
+                return false;
+            };
+            let Some(end_i) = start_i.checked_add(len_i) else {
+                return false;
+            };
+            elems
+                .get(start_i..end_i)
+                .is_some_and(|slice| slice.iter().all(|e| is_ascii_str_const(s_interns, e)))
+        }
+        _ => false,
+    }
+}
+
 fn is_ascii_const(
     _table: &TypeTable,
     interns: &Interns,
+    item_table: &BTreeMap<JsName, LinkItem>,
     tree: &ConstTree,
-    expected: AsciiType,
+    expected: &AsciiType,
 ) -> bool {
     match expected {
         AsciiType::SharedStr => is_ascii_str_const(interns, tree),
+        AsciiType::StrSlice => is_ascii_str_slice_const(interns, item_table, tree),
         AsciiType::EnumStr(spec) => match tree {
-            ConstTree::Variant { variant, fields } => match spec.variant(variant.as_u32()) {
-                None => false,
-                Some(None) => true,
-                Some(Some(EnumStrField {
-                    field,
-                    kind: EnumStrKind::SharedStr,
-                })) => fields
-                    .get(field as usize)
-                    .is_some_and(|f| is_ascii_str_const(interns, f)),
-                Some(Some(EnumStrField {
-                    kind: EnumStrKind::OwnedString,
-                    ..
-                })) => false,
-            },
+            ConstTree::Variant { variant, fields } => {
+                let Some(field_specs) = spec.variant_fields(variant.as_u32()) else {
+                    return false;
+                };
+                field_specs.iter().all(|f| match f.kind {
+                    EnumStrKind::SharedStr => fields
+                        .get(f.field as usize)
+                        .is_some_and(|fv| is_ascii_str_const(interns, fv)),
+                    EnumStrKind::OwnedString => false,
+                })
+            }
             _ => false,
         },
-        AsciiType::HostString | AsciiType::OwnedString | AsciiType::Other => false,
+        AsciiType::HostString | AsciiType::OwnedString | AsciiType::RcStr | AsciiType::Other => {
+            false
+        }
     }
 }
 
@@ -3677,5 +4602,477 @@ mod tests {
         assert!(!facts
             .for_item(&JsName::new("caller".to_owned()))
             .is_known_ascii(called));
+    }
+
+    struct FmtContainerFixture {
+        interns: Interns,
+        ascii_id: StrId,
+        non_ascii_id: StrId,
+        helper_link: StrId,
+        u32_ty: TypeId,
+        ref_u32_ty: TypeId,
+        tpl_ty: TypeId,
+        fmt_arg_ty: TypeId,
+        fmt_args_ty: TypeId,
+        native_str_ty: TypeId,
+        ref_native_str_ty: TypeId,
+        multi_enum_ty: TypeId,
+        str_arr_ty: TypeId,
+        rc_str_ty: TypeId,
+        ref_rc_str_ty: TypeId,
+    }
+
+    fn fmt_and_container_test_fixture() -> FmtContainerFixture {
+        let (mut interns, ascii_id, non_ascii_id, _, helper_link) = test_interns();
+        let (u32_ty, ref_u32_ty, ref_str_ref_ty, tpl_ty, fmt_arg_ty, fmt_args_ty) = (
+            TypeId(40),
+            TypeId(41),
+            TypeId(42),
+            TypeId(43),
+            TypeId(44),
+            TypeId(45),
+        );
+        let (native_str_ty, ref_native_str_ty, multi_enum_ty, str_arr_ty, rc_str_ty, ref_rc_str_ty) = (
+            TypeId(46),
+            TypeId(47),
+            TypeId(48),
+            TypeId(49),
+            TypeId(50),
+            TypeId(51),
+        );
+        let v0 = interns.intern_str("Empty");
+        let v1 = interns.intern_str("One");
+        let v2 = interns.intern_str("Pair");
+        let s_string_name = interns.intern_str("String");
+        let s_rc_name = interns.intern_str("Rc");
+
+        interns.types.insert(desc(
+            u32_ty,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+        ));
+        interns.types.insert(desc(
+            ref_u32_ty,
+            TypeKind::Reference {
+                pointee: u32_ty,
+                mutable: false,
+            },
+        ));
+        interns.types.insert(desc(
+            ref_str_ref_ty,
+            TypeKind::Reference {
+                pointee: STR_REF,
+                mutable: false,
+            },
+        ));
+        interns.types.insert(desc(tpl_ty, TypeKind::Opaque));
+        interns.types.insert(desc(fmt_arg_ty, TypeKind::Opaque));
+        interns.types.insert(desc(fmt_args_ty, TypeKind::Opaque));
+        interns.types.insert(desc(
+            native_str_ty,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 46,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_string_name,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::String,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+        ));
+        interns.types.insert(desc(
+            ref_native_str_ty,
+            TypeKind::Reference {
+                pointee: native_str_ty,
+                mutable: false,
+            },
+        ));
+        interns.types.insert(desc(
+            multi_enum_ty,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 48,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: v0,
+                            fields: IndexVec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: v1,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: STR_REF,
+                                offset: 0,
+                            }]),
+                            logical_discr: 1,
+                        },
+                        VariantDescriptor {
+                            name: v2,
+                            fields: IndexVec::from(vec![
+                                FieldDescriptor {
+                                    key: FieldKey::Index(0),
+                                    ty: u32_ty,
+                                    offset: 0,
+                                },
+                                FieldDescriptor {
+                                    key: FieldKey::Index(1),
+                                    ty: STR_REF,
+                                    offset: 4,
+                                },
+                                FieldDescriptor {
+                                    key: FieldKey::Index(2),
+                                    ty: STR_REF,
+                                    offset: 12,
+                                },
+                            ]),
+                            logical_discr: 2,
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+        ));
+        interns.types.insert(desc(
+            str_arr_ty,
+            TypeKind::Array {
+                element: STR_REF,
+                length: 2,
+            },
+        ));
+        interns.types.insert(desc(
+            rc_str_ty,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 50,
+                },
+                args: vec![STR_PRIM],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_rc_name,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Rc(
+                            mires_object::jir::types::HeapAllocator::Global,
+                        ),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+        ));
+        interns.types.insert(desc(
+            ref_rc_str_ty,
+            TypeKind::Reference {
+                pointee: rc_str_ty,
+                mutable: false,
+            },
+        ));
+        FmtContainerFixture {
+            interns,
+            ascii_id,
+            non_ascii_id,
+            helper_link,
+            u32_ty,
+            ref_u32_ty,
+            tpl_ty,
+            fmt_arg_ty,
+            fmt_args_ty,
+            native_str_ty,
+            ref_native_str_ty,
+            multi_enum_ty,
+            str_arr_ty,
+            rc_str_ty,
+            ref_rc_str_ty,
+        }
+    }
+
+    #[test]
+    fn fmt_kernel_propagates_ascii_and_fails_closed_on_utf8_template() {
+        let fx = fmt_and_container_test_fixture();
+        let o = OriginId(0);
+        let bytes_const = |raw: &[u8]| {
+            ConstTree::Slice(
+                raw.iter()
+                    .map(|&byte| ConstTree::Scalar {
+                        bits: u128::from(byte),
+                        width: IntWidth::W8,
+                    })
+                    .collect(),
+            )
+        };
+        let mut b = FuncBuilder::new(item_id(90), sig(vec![fx.u32_ty], STR_REF, false));
+        let p_num = b.param(fx.u32_ty, o);
+        let e = FuncBuilder::ENTRY;
+        let num_ref = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(p_num),
+                path: Vec::new(),
+                mutable: false,
+            },
+            fx.ref_u32_ty,
+            o,
+        );
+        let fmt_arg_num = b.op_with_carrier(
+            e,
+            OpKind::Call {
+                callee: RCallee::Nop,
+                args: vec![num_ref],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::FormatArgumentNewDisplay),
+            },
+            fx.fmt_arg_ty,
+            Carrier::FmtKernel,
+            o,
+        );
+        let mut emit_fmt = |tpl: ConstTree, id_to_s: u64, id_as_s: u64| {
+            let tpl_v = b.op(e, OpKind::Const(tpl), fx.tpl_ty, o);
+            let args_v = b.op_with_carrier(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Nop,
+                    args: vec![tpl_v, fmt_arg_num],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::FormatArgsNew),
+                },
+                fx.fmt_args_ty,
+                Carrier::FmtKernel,
+                o,
+            );
+            let str_v = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_id(id_to_s),
+                        link_name: fx.helper_link,
+                    },
+                    args: vec![args_v],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::FormatArgsToString),
+                },
+                fx.native_str_ty,
+                o,
+            );
+            let ref_v = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(str_v),
+                    path: Vec::new(),
+                    mutable: false,
+                },
+                fx.ref_native_str_ty,
+                o,
+            );
+            let as_str = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item_id(id_as_s),
+                        link_name: fx.helper_link,
+                    },
+                    args: vec![ref_v],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeStrAsStr),
+                },
+                STR_REF,
+                o,
+            );
+            (args_v, as_str)
+        };
+        let (fmt_args_good, fmt_good_as_str) =
+            emit_fmt(bytes_const(b"\x03id-\xC0\x02px\x00"), 901, 902);
+        let (fmt_args_bad, fmt_bad_as_str) =
+            emit_fmt(bytes_const(&[0x03, 0xC3, 0xA9, b'a', 0xC0, 0x00]), 903, 904);
+        b.terminate(e, RTerm::Return(Some(fmt_good_as_str)));
+
+        let mut funcs = BTreeMap::new();
+        funcs.insert(JsName::new("test_fn".to_owned()), b.finish());
+        let mut table = BTreeMap::new();
+        table.insert(
+            JsName::new("test_fn".to_owned()),
+            link_item("test_fn", Linkage::exported("test_fn".into()), ""),
+        );
+        let roots = BTreeSet::from([JsName::new("test_fn".to_owned())]);
+        let facts = run(&funcs, &table, &fx.interns, &roots);
+        let ff = facts.for_item(&JsName::new("test_fn".to_owned()));
+        assert!(ff.is_known_ascii(fmt_args_good));
+        assert!(ff.is_known_ascii(fmt_good_as_str));
+        assert!(!ff.is_known_ascii(fmt_args_bad));
+        assert!(!ff.is_known_ascii(fmt_bad_as_str));
+    }
+
+    #[test]
+    fn multi_variant_enum_str_slice_and_rc_str_propagate_and_fail_closed() {
+        let fx = fmt_and_container_test_fixture();
+        let o = OriginId(0);
+        let mut b = FuncBuilder::new(item_id(91), sig(vec![fx.u32_ty], STR_REF, false));
+        let p_num = b.param(fx.u32_ty, o);
+        let e = FuncBuilder::ENTRY;
+        let s_ok = b.op(e, OpKind::Const(ConstTree::Str(fx.ascii_id)), STR_REF, o);
+        let s_bad = b.op(
+            e,
+            OpKind::Const(ConstTree::Str(fx.non_ascii_id)),
+            STR_REF,
+            o,
+        );
+
+        let enum_ok = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: fx.multi_enum_ty,
+                variant: 2,
+                active_field: None,
+                fields: vec![p_num, s_ok, s_ok],
+            },
+            fx.multi_enum_ty,
+            o,
+        );
+        let enum_ok_field = b.op(
+            e,
+            OpKind::Field {
+                base: enum_ok,
+                variant: Some(2),
+                field: 2,
+            },
+            STR_REF,
+            o,
+        );
+        let enum_bad = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: fx.multi_enum_ty,
+                variant: 2,
+                active_field: None,
+                fields: vec![p_num, s_ok, s_bad],
+            },
+            fx.multi_enum_ty,
+            o,
+        );
+        let enum_bad_field = b.op(
+            e,
+            OpKind::Field {
+                base: enum_bad,
+                variant: Some(2),
+                field: 1,
+            },
+            STR_REF,
+            o,
+        );
+
+        let arr_ok = b.op(
+            e,
+            OpKind::Const(ConstTree::Aggregate(vec![
+                ConstTree::Str(fx.ascii_id),
+                ConstTree::Str(fx.ascii_id),
+            ])),
+            fx.str_arr_ty,
+            o,
+        );
+        let arr_ok_elem = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(arr_ok),
+                path: vec![Proj::Index(p_num)],
+                mutable: false,
+            },
+            STR_REF,
+            o,
+        );
+        let arr_bad = b.op(
+            e,
+            OpKind::Const(ConstTree::Aggregate(vec![
+                ConstTree::Str(fx.ascii_id),
+                ConstTree::Str(fx.non_ascii_id),
+            ])),
+            fx.str_arr_ty,
+            o,
+        );
+        let arr_bad_elem = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(arr_bad),
+                path: vec![Proj::Index(p_num)],
+                mutable: false,
+            },
+            STR_REF,
+            o,
+        );
+
+        let rc_ok = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item_id(905),
+                    link_name: fx.helper_link,
+                },
+                args: vec![s_ok],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::RcFromStr),
+            },
+            fx.rc_str_ty,
+            o,
+        );
+        let rc_ok_ref = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(rc_ok),
+                path: Vec::new(),
+                mutable: false,
+            },
+            fx.ref_rc_str_ty,
+            o,
+        );
+        let rc_ok_str = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item_id(906),
+                    link_name: fx.helper_link,
+                },
+                args: vec![rc_ok_ref],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::RcDeref),
+            },
+            STR_REF,
+            o,
+        );
+
+        b.terminate(e, RTerm::Return(Some(enum_ok_field)));
+        let mut funcs = BTreeMap::new();
+        funcs.insert(JsName::new("test_fn".to_owned()), b.finish());
+        let mut table = BTreeMap::new();
+        table.insert(
+            JsName::new("test_fn".to_owned()),
+            link_item("test_fn", Linkage::exported("test_fn".into()), ""),
+        );
+        let roots = BTreeSet::from([JsName::new("test_fn".to_owned())]);
+        let facts = run(&funcs, &table, &fx.interns, &roots);
+        let ff = facts.for_item(&JsName::new("test_fn".to_owned()));
+        assert!(ff.is_known_ascii(enum_ok_field));
+        assert!(!ff.is_known_ascii(enum_bad_field));
+        assert!(ff.is_known_ascii(arr_ok_elem));
+        assert!(!ff.is_known_ascii(arr_bad_elem));
+        assert!(ff.is_known_ascii(rc_ok_str));
     }
 }

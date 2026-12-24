@@ -8,9 +8,7 @@ use mires_object::index_vec::IndexVec;
 use mires_object::jir::StrId;
 
 use crate::analysis::callgraph;
-use crate::analysis::heap::{
-    is_direct_global_vec_ty, is_vec_len_field, ty_effectively_needs_drop, HeapPlan,
-};
+use crate::analysis::heap::{is_direct_global_vec_ty, is_vec_len_field, HeapPlan};
 use crate::item::{ItemKind, JsName, LinkItem, Linkage};
 use crate::jir::decline::Decline;
 use crate::jir::interns::Interns;
@@ -28,6 +26,7 @@ use crate::lower::js::host::ItemIndex;
 use crate::opt::memo_slots::{call_host_intrinsic, is_memo_cache_alloc};
 use crate::opt::tx::{try_rewrite_func_with_interns, Evidence, TxOutcome};
 
+use super::analysis::ty_needs_effective_drop;
 use super::callbacks::*;
 use super::common::*;
 use super::purity::*;
@@ -1833,14 +1832,23 @@ fn is_pure_box_val_op(
         }
     }
     // No Rust body in `funcs`: allow ONLY when `lower_box_val` intercepts directly without
-    // running a user `Clone::clone` impl (`!needs_clone` or `NativeString`).
-    if !types.needs_clone(expected_ty) {
+    // running a non-trivial `Clone::clone` impl (never non-`rcfree` `Rc`/`Arc`/`Box` or any
+    // drop-bearing ADT; allows `HostHandle`, `NativeString`, unit `()`, and `!needs_clone`
+    // `!needs_drop` scalars/Copy structs).
+    let Some(desc) = types.get(expected_ty) else {
+        return false;
+    };
+    if env.heap.native_string_enabled() && desc.candidate() == RepresentationCandidate::String {
         return true;
     }
-    env.heap.native_string_enabled()
-        && types
-            .get(expected_ty)
-            .is_some_and(|d| d.candidate() == RepresentationCandidate::String)
+    if matches!(
+        desc.candidate(),
+        RepresentationCandidate::Rc | RepresentationCandidate::Arc | RepresentationCandidate::Box
+    ) || desc.layout.needs_drop()
+    {
+        return false;
+    }
+    is_host_handle_like(types, expected_ty) || !types.needs_clone(expected_ty)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -1870,6 +1878,7 @@ pub(super) struct ElisionProgramFacts<'a> {
     pub(super) reachable_live: BTreeSet<JsName>,
     pub(super) items: &'a ItemIndex,
     pub(super) heap: &'a HeapPlan,
+    pub(super) committed_rcfree: &'a BTreeSet<TypeId>,
     pub(super) render_pure: BTreeSet<JsName>,
     pub(super) identity_clone_fns: BTreeSet<JsName>,
     pub(super) address_taken: BTreeSet<JsName>,
@@ -3068,6 +3077,7 @@ impl<'a> ElisionProgramFacts<'a> {
             items: self.items,
             render_pure: &self.render_pure,
             heap: Some(self.heap),
+            committed_rcfree: self.committed_rcfree,
         }
     }
 
@@ -3077,6 +3087,7 @@ impl<'a> ElisionProgramFacts<'a> {
         live: &'a BTreeSet<JsName>,
         items: &'a ItemIndex,
         heap: &'a HeapPlan,
+        committed_rcfree: &'a BTreeSet<TypeId>,
     ) -> Self {
         let interns_map: BTreeMap<JsName, &Interns> = live
             .iter()
@@ -3113,6 +3124,7 @@ impl<'a> ElisionProgramFacts<'a> {
             reachable_live: reach.reachable_live,
             items,
             heap,
+            committed_rcfree,
             render_pure,
             identity_clone_fns,
             address_taken: reach.address_taken,
@@ -4422,6 +4434,8 @@ pub(super) fn func_never_mutates_host_objects(
                             | HostIntrinsic::Read
                             | HostIntrinsic::RawToJs
                             | HostIntrinsic::RawFromJs
+                            | HostIntrinsic::OpaqueToJs
+                            | HostIntrinsic::OpaqueFromJs
                             | HostIntrinsic::ObjLit
                             | HostIntrinsic::ArrLit
                             | HostIntrinsic::VecArr
@@ -4573,13 +4587,10 @@ fn prepare_slot_elision_candidate(
     }
 
     let pty = payload_ty?;
-    let needs_drop = ty_effectively_needs_drop(
-        types,
-        pty,
-        facts.heap.native_string_enabled(),
-        facts.heap.native_vec_enabled() && !facts.heap.non_rc_raw_alloc_reachable(),
-    );
-    if needs_drop || !is_deeply_freeze_for_memo_elision(types, pty, 6) {
+    let needs_drop = ty_needs_effective_drop(types, facts.heap, facts.committed_rcfree, pty);
+    if needs_drop
+        || !is_deeply_freeze_with_rcfree(interns, facts.heap, pty, facts.committed_rcfree, 6)
+    {
         return None;
     }
 
@@ -5683,9 +5694,22 @@ pub(super) fn elide_memo_host_box_clones_with_count(
     items: &ItemIndex,
     heap: &HeapPlan,
 ) -> (BTreeSet<JsName>, u32) {
+    let empty = BTreeSet::new();
+    elide_memo_host_box_clones_with_count_and_rcfree(table, funcs, live, items, heap, &empty)
+}
+
+pub(super) fn elide_memo_host_box_clones_with_count_and_rcfree(
+    table: &mut BTreeMap<JsName, LinkItem>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    live: &BTreeSet<JsName>,
+    items: &ItemIndex,
+    heap: &HeapPlan,
+    committed_rcfree: &BTreeSet<TypeId>,
+) -> (BTreeSet<JsName>, u32) {
     let mut planned: BTreeMap<JsName, ZeroCopyFnEdits> = BTreeMap::new();
     {
-        let mut facts = ElisionProgramFacts::build(table, funcs, live, items, heap);
+        let mut facts =
+            ElisionProgramFacts::build(table, funcs, live, items, heap, committed_rcfree);
         plan_standalone_helper_candidates(&mut facts, &mut planned);
         plan_inlined_slot_candidates(&mut facts, &mut planned);
     }

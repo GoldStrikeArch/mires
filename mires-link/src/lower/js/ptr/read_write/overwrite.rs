@@ -54,6 +54,9 @@ impl<'a> JsCx<'a> {
         if self.opts.is_optimized()
             || self.flat_i64_array_info(pointee).is_some()
             || self.soa_array_layout(pointee).is_some()
+            || self
+                .flat_fields_plan()
+                .is_some_and(|p| p.get(table, pointee).is_some())
         {
             match self.try_inline_overwrite(pointee, target, value) {
                 Ok(stmts) => Ok(stmts),
@@ -173,24 +176,33 @@ impl<'a> JsCx<'a> {
         if table.crosses_transparent_union(pointee) || self.pod_flat_layout(peeled).is_some() {
             return Err(Box::new((base, key, value)));
         }
-        let Some(desc) = table.get(peeled) else {
-            return Err(Box::new((base, key, value)));
-        };
-        let TypeKind::Adt {
-            kind: AdtKind::Struct { fields, .. },
-            ..
-        } = &desc.kind
-        else {
-            return Err(Box::new((base, key, value)));
-        };
-        if desc.candidate().is_special_repr() {
-            return Err(Box::new((base, key, value)));
-        }
-        if fields.is_empty() || fields.len() > 12 {
-            return Err(Box::new((base, key, value)));
-        }
-        let Some(keys) = self.collect_struct_prop_keys(peeled, fields.as_slice()) else {
-            return Err(Box::new((base, key, value)));
+        let keys = if let Some(entry) = self.flat_fields_plan().and_then(|p| p.get(table, pointee))
+        {
+            let Some(keys) = flat_fields_entry_prop_keys(entry) else {
+                return Err(Box::new((base, key, value)));
+            };
+            keys
+        } else {
+            let Some(desc) = table.get(peeled) else {
+                return Err(Box::new((base, key, value)));
+            };
+            let TypeKind::Adt {
+                kind: AdtKind::Struct { fields, .. },
+                ..
+            } = &desc.kind
+            else {
+                return Err(Box::new((base, key, value)));
+            };
+            if desc.candidate().is_special_repr() {
+                return Err(Box::new((base, key, value)));
+            }
+            if fields.is_empty() || fields.len() > 12 {
+                return Err(Box::new((base, key, value)));
+            }
+            let Some(keys) = self.collect_struct_prop_keys(peeled, fields.as_slice()) else {
+                return Err(Box::new((base, key, value)));
+            };
+            keys
         };
         let Expr::Object(ref entries) = value else {
             return Err(Box::new((base, key, value)));
@@ -291,6 +303,14 @@ impl<'a> JsCx<'a> {
         if let Some((layout, length)) = self.soa_array_layout(peeled) {
             return Ok(self.soa_overwrite_cols_stmts(layout, length, target, value));
         }
+        if let Some(entry) = self.flat_fields_plan().and_then(|p| p.get(table, pointee)) {
+            let Some(keys) = flat_fields_entry_prop_keys(entry) else {
+                return Err((target, value));
+            };
+            let mut stmts = Vec::new();
+            self.emit_overwrite_struct_keys(target, value, keys, &mut stmts);
+            return Ok(stmts);
+        }
         if let Some((element, length)) = self.flat_array_shape(peeled) {
             let max_len = if self.pod_flat_layout(peeled).is_some() {
                 65_536
@@ -368,10 +388,14 @@ impl<'a> JsCx<'a> {
         let flat_keys: Option<Vec<jsast::PropName>> = if self.heap().native_string_enabled()
             && desc.candidate() == RepresentationCandidate::String
         {
-            Some(vec![
-                jsast::PropName::from_static("s"),
-                jsast::PropName::from_static("cap"),
-            ])
+            if self.heap().string_capacity_observed() {
+                Some(vec![
+                    jsast::PropName::from_static("s"),
+                    jsast::PropName::from_static("cap"),
+                ])
+            } else {
+                Some(vec![jsast::PropName::from_static("s")])
+            }
         } else if self.heap().is_native_vec_ty(self.table, peeled)
             && crate::analysis::heap::is_direct_global_vec_ty(self.table, peeled)
         {
@@ -432,8 +456,8 @@ impl<'a> JsCx<'a> {
     ) -> Result<Vec<Stmt>, (Expr, Expr)> {
         let table = self.table;
         let mut stmts = Vec::new();
-        let (keys, is_uniform_int_tag) =
-            if let Some(payload_keys) = value::uniform_int_tag_keys(table, self.interns, peeled) {
+        let (keys, is_uniform_int_tag) = match value::int_tag_shape(table, self.interns, peeled) {
+            Some(value::IntTagShape::Uniform(payload_keys)) => {
                 let mut keys = Vec::with_capacity(1 + payload_keys.len());
                 keys.push(jsast::PropName::from_static(value::TAG));
                 for pk in payload_keys {
@@ -443,7 +467,14 @@ impl<'a> JsCx<'a> {
                     keys.push(prop);
                 }
                 (keys, true)
-            } else {
+            }
+            Some(value::IntTagShape::CompactPerVariant {
+                variants: compact_variants,
+                ..
+            }) if compact_variants.len() <= value::COMPACT_ENUM_MAX_INLINE_OVERWRITE_VARIANTS => {
+                return self.try_inline_overwrite_compact_enum(&compact_variants, target, value);
+            }
+            _ => {
                 if matches!(
                     table.enum_repr(peeled),
                     Some(EnumRepr::Specialized(SpecializedEnumRepr::IntTag {
@@ -471,7 +502,8 @@ impl<'a> JsCx<'a> {
                     return Err((target, value));
                 }
                 (keys, false)
-            };
+            }
+        };
         if let Expr::Object(ref entries) = value {
             let mut unique = std::collections::HashSet::with_capacity(entries.len());
             let all_known = entries.iter().all(|(k, v)| {
@@ -522,6 +554,215 @@ impl<'a> JsCx<'a> {
                 jsast::member(v.clone(), k.into_string()),
             ));
         }
+        Ok(stmts)
+    }
+
+    /// Lowers `*target = value` on an [`value::IntTagShape::CompactPerVariant`] enum without
+    /// calling `__rt.overwrite`:
+    /// - Same-variant writes update only that variant's own keys, preserving the compact per-variant
+    ///   hidden class with zero extra keys.
+    /// - Cross-variant writes clear only GC-holding stale keys of the *previous* variant to typed
+    ///   placeholders (`null` / `""` / `undefined`), keeping V8 fast properties (no `delete`
+    ///   dictionary-mode transition) and NEVER touching or deleting non-Rust metadata properties
+    ///   such as intrusive `$rc`.
+    fn try_inline_overwrite_compact_enum(
+        &mut self,
+        compact_variants: &[value::CompactVariantLayout],
+        target: Expr,
+        value: Expr,
+    ) -> Result<Vec<Stmt>, (Expr, Expr)> {
+        let table = self.table;
+        let mut variant_props: Vec<Vec<(jsast::PropName, TypeId)>> =
+            Vec::with_capacity(compact_variants.len());
+        for layout in compact_variants {
+            let mut props = Vec::with_capacity(layout.keys.len());
+            for (k, fty) in &layout.keys {
+                let Some(prop) = jsast::PropName::try_new(k.clone()) else {
+                    return Err((target, value));
+                };
+                props.push((prop, *fty));
+            }
+            variant_props.push(props);
+        }
+
+        let mut stmts = Vec::new();
+        if let Expr::Object(ref entries) = value {
+            let known_variant = entries.first().and_then(|(k, v)| {
+                if k != value::TAG {
+                    return None;
+                }
+                let Expr::Num(n) = *v else { return None };
+                if !n.is_finite() || n < 0.0 || n.fract() != 0.0 {
+                    return None;
+                }
+                let idx = n as usize;
+                (idx < variant_props.len()).then_some(idx)
+            });
+            if let Some(new_v) = known_variant {
+                let new_props = &variant_props[new_v];
+                let mut unique = std::collections::HashSet::with_capacity(entries.len());
+                let all_known = entries[1..].iter().all(|(k, v)| {
+                    (k.as_plain()
+                        .is_some_and(|p| new_props.iter().any(|(np, _)| np == p))
+                        || matches!(v, Expr::Undefined))
+                        && unique.insert(k.as_str())
+                });
+                if all_known {
+                    let Expr::Object(entries) = value else {
+                        unreachable!()
+                    };
+                    let t = self.bind_temp_if_needed(target, &mut stmts);
+                    let any_effect = entries[1..]
+                        .iter()
+                        .any(|(_, v)| super::super::super::ast_util::expr_has_side_effect(v));
+                    let mut by_key = std::collections::HashMap::with_capacity(entries.len());
+                    for (k, v) in entries.into_iter().skip(1) {
+                        let Some(prop) = k.as_plain() else {
+                            continue;
+                        };
+                        if !new_props.iter().any(|(np, _)| np == prop) {
+                            continue;
+                        }
+                        let val = self.bind_overwrite_field(v, any_effect, &mut stmts);
+                        by_key.insert(prop.clone(), val);
+                    }
+                    let mut clear_arms: Vec<(usize, Vec<Stmt>)> = Vec::new();
+                    for (old_v, old_props) in variant_props.iter().enumerate() {
+                        if old_v == new_v {
+                            continue;
+                        }
+                        let mut clear_body = Vec::new();
+                        for (prop, fty) in old_props {
+                            if new_props.iter().any(|(np, _)| np == prop) {
+                                continue;
+                            }
+                            if value::placeholder_may_hold_gc_ref(table, *fty) {
+                                clear_body.push(jsast::assign_stmt(
+                                    jsast::AssignTarget::member_prop(t.clone(), prop.clone()),
+                                    value::typed_placeholder_expr(table, *fty),
+                                ));
+                            }
+                        }
+                        if !clear_body.is_empty() {
+                            clear_arms.push((old_v, clear_body));
+                        }
+                    }
+                    let new_tag_expr = jsast::num(new_v as f64);
+                    let set_tag = jsast::assign_stmt(
+                        jsast::AssignTarget::member_prop(
+                            t.clone(),
+                            jsast::PropName::from_static(value::TAG),
+                        ),
+                        new_tag_expr.clone(),
+                    );
+                    if clear_arms.is_empty() {
+                        stmts.push(set_tag);
+                    } else {
+                        let mut changed_body = Vec::with_capacity(2);
+                        if clear_arms.len() == 1 {
+                            let (old_v, body) = clear_arms.pop().expect("len == 1");
+                            changed_body.push(jsast::if_(
+                                jsast::binary(
+                                    BinOp::StrictEq,
+                                    jsast::member(t.clone(), value::TAG),
+                                    jsast::num(old_v as f64),
+                                ),
+                                body,
+                            ));
+                        } else {
+                            let cases = clear_arms
+                                .into_iter()
+                                .map(|(old_v, mut body)| {
+                                    body.push(Stmt::Break(None));
+                                    jsast::case(jsast::num(old_v as f64), body)
+                                })
+                                .collect();
+                            changed_body
+                                .push(jsast::switch(jsast::member(t.clone(), value::TAG), cases));
+                        }
+                        changed_body.push(set_tag);
+                        stmts.push(jsast::if_(
+                            jsast::binary(
+                                BinOp::StrictNe,
+                                jsast::member(t.clone(), value::TAG),
+                                new_tag_expr,
+                            ),
+                            changed_body,
+                        ));
+                    }
+                    for (prop, fty) in new_props {
+                        let rhs = by_key
+                            .remove(prop)
+                            .unwrap_or_else(|| value::typed_placeholder_expr(table, *fty));
+                        stmts.push(jsast::assign_stmt(
+                            jsast::AssignTarget::member_prop(t.clone(), prop.clone()),
+                            rhs,
+                        ));
+                    }
+                    return Ok(stmts);
+                }
+            }
+        }
+
+        let t = self.bind_temp_if_needed(target, &mut stmts);
+        let v = self.bind_temp_if_needed(value, &mut stmts);
+        let mut body = Vec::new();
+        let (decl_ot, ot_name) = self.temp_var(jsast::member(t.clone(), value::TAG));
+        let (decl_nt, nt_name) = self.temp_var(jsast::member(v.clone(), value::TAG));
+        let ot = jsast::id(ot_name);
+        let nt = jsast::id(nt_name);
+        body.push(decl_ot);
+        body.push(decl_nt);
+
+        let mut clear_cases = Vec::new();
+        for (old_v, old_props) in variant_props.iter().enumerate() {
+            let mut clear_body = Vec::new();
+            for (prop, fty) in old_props {
+                if value::placeholder_may_hold_gc_ref(table, *fty) {
+                    clear_body.push(jsast::assign_stmt(
+                        jsast::AssignTarget::member_prop(t.clone(), prop.clone()),
+                        value::typed_placeholder_expr(table, *fty),
+                    ));
+                }
+            }
+            if !clear_body.is_empty() {
+                clear_body.push(Stmt::Break(None));
+                clear_cases.push(jsast::case(jsast::num(old_v as f64), clear_body));
+            }
+        }
+        let set_tag = jsast::assign_stmt(
+            jsast::AssignTarget::member_prop(t.clone(), jsast::PropName::from_static(value::TAG)),
+            nt.clone(),
+        );
+        let mut tag_change_body = Vec::with_capacity(2);
+        if !clear_cases.is_empty() {
+            tag_change_body.push(jsast::switch(ot.clone(), clear_cases));
+        }
+        tag_change_body.push(set_tag);
+        body.push(jsast::if_(
+            jsast::binary(BinOp::StrictNe, ot, nt.clone()),
+            tag_change_body,
+        ));
+
+        let mut copy_cases = Vec::new();
+        for (new_v, new_props) in variant_props.iter().enumerate() {
+            if new_props.is_empty() {
+                continue;
+            }
+            let mut copy_body = Vec::with_capacity(new_props.len() + 1);
+            for (prop, _) in new_props {
+                copy_body.push(jsast::assign_stmt(
+                    jsast::AssignTarget::member_prop(t.clone(), prop.clone()),
+                    jsast::member(v.clone(), prop.as_str()),
+                ));
+            }
+            copy_body.push(Stmt::Break(None));
+            copy_cases.push(jsast::case(jsast::num(new_v as f64), copy_body));
+        }
+        if !copy_cases.is_empty() {
+            body.push(jsast::switch(nt, copy_cases));
+        }
+        stmts.push(jsast::if_(jsast::binary(BinOp::StrictNe, t, v), body));
         Ok(stmts)
     }
 
@@ -796,6 +1037,23 @@ impl<'a> JsCx<'a> {
     }
 }
 
+/// Collects the ordered JS property keys for a committed [`crate::plan::flat_fields::FlatFieldsEntry`]
+/// (standalone `[T; 2..=4]` or flattened struct).
+fn flat_fields_entry_prop_keys(
+    entry: &crate::plan::flat_fields::FlatFieldsEntry,
+) -> Option<Vec<jsast::PropName>> {
+    let raw_keys: Vec<String> = match entry {
+        crate::plan::flat_fields::FlatFieldsEntry::StandaloneArray(arr) => arr.keys.clone(),
+        crate::plan::flat_fields::FlatFieldsEntry::FlattenedStruct(st) => {
+            st.all_leaf_keys().into_iter().map(|(k, _)| k).collect()
+        }
+    };
+    if raw_keys.is_empty() || raw_keys.len() > crate::plan::flat_fields::MAX_FLAT_STRUCT_KEYS {
+        return None;
+    }
+    raw_keys.into_iter().map(jsast::PropName::try_new).collect()
+}
+
 /// True iff `entries` has the exact set of unique keys listed in `keys`.
 fn object_matches_exact_keys(entries: &[(jsast::PropKey, Expr)], keys: &[jsast::PropName]) -> bool {
     if entries.len() != keys.len() {
@@ -843,5 +1101,573 @@ fn is_pure_local_scalar_expr(expr: &Expr) -> bool {
             rhs,
         ) => is_pure_local_scalar_expr(lhs) && is_pure_local_scalar_expr(rhs),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mires_jir_ssa::repr::{FuncBuilder, OpKind, RTerm};
+    use mires_jsast::jsast;
+    use mires_object::index_vec::IndexVec;
+    use mires_object::item::JsName;
+    use mires_object::jir::interns::{Interns, StrId};
+    use mires_object::jir::origin::{OriginId, OriginTable};
+    use mires_object::jir::semantic::{
+        AbiSignature, Body, BodySemantic, DefinitionId, FnBody, ItemId, Signature,
+    };
+    use mires_object::jir::summary::ItemSummary;
+    use mires_object::jir::types::{
+        AdtKind, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts,
+        NominalAbi, PinnedBoundary, PointerForm, StructBoundaryKind, StructCandidate, StructMeta,
+        TypeDescriptor, TypeId, TypeKind,
+    };
+
+    const O: OriginId = OriginId(0);
+
+    #[test]
+    fn native_string_overwrite_omits_cap_when_capacity_unobserved() {
+        let lower_store = |cap_observed: bool| -> String {
+            let mut interns = Interns::new();
+            let s_string = interns.intern_str("String");
+            let s_vec = interns.intern_str("vec");
+
+            let t_unit = TypeId(1);
+            let t_u32 = TypeId(2);
+            let t_string = TypeId(3);
+            let t_mut_string = TypeId(4);
+
+            interns.intern_type(TypeDescriptor {
+                id: t_unit,
+                name: None,
+                kind: TypeKind::Tuple(Vec::new()),
+                layout: LayoutFacts::zst(),
+                js: JsFacts::plain(t_unit),
+            });
+            let mut u32_js = JsFacts::plain(t_u32);
+            u32_js.shape = JsShape::Int(IntFacts {
+                signed: false,
+                width: IntWidth::W32,
+            });
+            interns.intern_type(TypeDescriptor {
+                id: t_u32,
+                name: None,
+                kind: TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W32,
+                },
+                layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+                js: u32_js,
+            });
+            let mut str_js = JsFacts::plain(t_string);
+            str_js.is_indirect = true;
+            interns.intern_type(TypeDescriptor {
+                id: t_string,
+                name: Some(s_string),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 801,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_string,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_vec),
+                            ty: t_u32,
+                            offset: 0,
+                        }]),
+                        meta: StructMeta {
+                            candidate: StructCandidate::String,
+                            boundary_kind: StructBoundaryKind::String,
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
+                js: str_js,
+            });
+            let mut mut_js = JsFacts::plain(t_mut_string);
+            mut_js.shape = JsShape::Pointer(PointerForm::Thin);
+            interns.intern_type(TypeDescriptor {
+                id: t_mut_string,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: t_string,
+                    mutable: true,
+                },
+                layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+                js: mut_js,
+            });
+
+            let item_id = ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 802,
+                },
+                instantiation: 0,
+            };
+            let sig = Signature {
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![t_mut_string, t_string],
+                result: t_unit,
+            };
+            let mut b = FuncBuilder::new(item_id, sig.clone());
+            let dst = b.param(t_mut_string, O);
+            let val = b.param(t_string, O);
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::StoreThrough { ptr: dst, v: val },
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            let func = b.finish();
+
+            let js_name = JsName::new("overwrite_str".to_owned());
+            let summary = ItemSummary::synthetic_available(js_name.clone(), Some(item_id));
+            let dummy_body = Body::Function(FnBody {
+                item: item_id,
+                signature: sig,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+            });
+            let origins = OriginTable::empty(StrId(0));
+            let opts = crate::opts::Opts::for_profile(mires_object::opts::Profile::ReleaseSpeed);
+            let heap = crate::analysis::heap::HeapPlan::default()
+                .with_native_string(true)
+                .with_string_capacity_observed(cap_observed);
+            let items = crate::lower::js::host::ItemIndex::default();
+            let vtables = crate::lower::js::unsize::VtableIndex::default();
+            let plans = crate::lower::WholeProgramPlans {
+                items: &items,
+                drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
+                vtables: &vtables,
+                byte_views: crate::analysis::byte_views::ByteViewPlan::ProxyFreeElideScalar,
+                heap: &heap,
+                track_panic_unwind: false,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            let input = crate::lower::LowerInput {
+                name: &js_name,
+                body: crate::item::BodyRef::Decoded(&dummy_body),
+                origins: Some(&origins),
+                interns: &interns,
+                table: &interns.types,
+                summary: &summary,
+                opts: &opts,
+                str_repr: crate::lower::StrWireRepr::HostUtf16,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                origin_object: None,
+                plans: &plans,
+                ascii: None,
+            };
+            let verified = func
+                .into_verified::<mires_jir_ssa::repr::PreAbi>(&interns.types)
+                .expect("func verifies")
+                .into_abi_rewritten_unchanged();
+            let lowered = crate::lower::lower_func_probe(&input, &verified).expect("lowers");
+            jsast::stmt_to_string(&lowered.decl)
+        };
+
+        let no_cap = lower_store(false);
+        assert!(
+            no_cap.contains(".s =") && !no_cap.contains(".cap"),
+            "overwrite with !string_capacity_observed must only assign .s:\n{no_cap}"
+        );
+        let with_cap = lower_store(true);
+        assert!(
+            with_cap.contains(".s =") && with_cap.contains(".cap ="),
+            "overwrite with string_capacity_observed must assign .s and .cap:\n{with_cap}"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end compact per-variant enum overwrite + $rc preservation + Node execution test"
+    )]
+    fn compact_per_variant_enum_overwrite_preserves_rc_clears_gc_refs_and_executes_in_node() {
+        use mires_object::jir::types::{
+            EnumMeta, EnumTagLayout, SpecializedEnumRepr, VariantDescriptor, WireEnumRepr,
+        };
+
+        let mut interns = Interns::new();
+        let t_unit = TypeId(1);
+        let t_u32 = TypeId(2);
+        let t_obj = TypeId(3);
+        let t_enum = TypeId(4);
+        let t_mut_enum = TypeId(5);
+
+        interns.intern_type(TypeDescriptor {
+            id: t_unit,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: JsFacts::plain(t_unit),
+        });
+        let mut u32_js = JsFacts::plain(t_u32);
+        u32_js.shape = JsShape::Int(IntFacts {
+            signed: false,
+            width: IntWidth::W32,
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_u32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: u32_js,
+        });
+        let mut obj_js = JsFacts::plain(t_obj);
+        obj_js.is_indirect = true;
+        interns.intern_type(TypeDescriptor {
+            id: t_obj,
+            name: None,
+            kind: TypeKind::Array {
+                element: t_u32,
+                length: 2,
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: obj_js,
+        });
+
+        let mk_field =
+            |interns: &mut Interns, name: &str, ty: TypeId, offset: u64| FieldDescriptor {
+                key: FieldKey::Name(interns.intern_str(name)),
+                ty,
+                offset,
+            };
+        let v0 = VariantDescriptor {
+            name: interns.intern_str("Empty"),
+            fields: IndexVec::new(),
+            logical_discr: 0,
+        };
+        let v1 = VariantDescriptor {
+            name: interns.intern_str("Value"),
+            fields: IndexVec::from(vec![
+                mk_field(&mut interns, "key_hash", t_u32, 4),
+                mk_field(&mut interns, "entry", t_obj, 8),
+            ]),
+            logical_discr: 1,
+        };
+        let v2 = VariantDescriptor {
+            name: interns.intern_str("Collision"),
+            fields: IndexVec::from(vec![
+                mk_field(&mut interns, "key_hash", t_u32, 4),
+                mk_field(&mut interns, "entries", t_obj, 8),
+            ]),
+            logical_discr: 2,
+        };
+        let v3 = VariantDescriptor {
+            name: interns.intern_str("Bitmap"),
+            fields: IndexVec::from(vec![
+                mk_field(&mut interns, "bitmap", t_u32, 4),
+                mk_field(&mut interns, "nodes", t_obj, 8),
+            ]),
+            logical_discr: 3,
+        };
+        let v4 = VariantDescriptor {
+            name: interns.intern_str("Array"),
+            fields: IndexVec::from(vec![
+                mk_field(&mut interns, "count", t_u32, 4),
+                mk_field(&mut interns, "nodes", t_obj, 8),
+            ]),
+            logical_discr: 4,
+        };
+        let mut enum_js = JsFacts::plain(t_enum);
+        enum_js.is_indirect = true;
+        enum_js.needs_clone = true;
+        enum_js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+        interns.intern_type(TypeDescriptor {
+            id: t_enum,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 850,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![v0, v1, v2, v3, v4]),
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(16, std::num::NonZeroU64::new(4).unwrap()),
+            js: enum_js,
+        });
+        interns
+            .types
+            .set_specialized_enum_repr(t_enum, SpecializedEnumRepr::IntTag { fieldless: false });
+
+        let mut mut_js = JsFacts::plain(t_mut_enum);
+        mut_js.shape = JsShape::Pointer(PointerForm::Thin);
+        interns.intern_type(TypeDescriptor {
+            id: t_mut_enum,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: t_enum,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: mut_js,
+        });
+
+        let lower_fn = |name: &str, hash: u64, func: mires_jir_ssa::repr::Func| -> String {
+            let item_id = func.item;
+            let sig = func.sig.clone();
+            let js_name = JsName::new(name.to_owned());
+            let summary = ItemSummary::synthetic_available(js_name.clone(), Some(item_id));
+            let dummy_body = Body::Function(FnBody {
+                item: item_id,
+                signature: sig,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+            });
+            let origins = OriginTable::empty(StrId(0));
+            let opts = crate::opts::Opts::for_profile(mires_object::opts::Profile::ReleaseSpeed);
+            let heap = crate::analysis::heap::HeapPlan::default();
+            let items = crate::lower::js::host::ItemIndex::default();
+            let vtables = crate::lower::js::unsize::VtableIndex::default();
+            let plans = crate::lower::WholeProgramPlans {
+                items: &items,
+                drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
+                vtables: &vtables,
+                byte_views: crate::analysis::byte_views::ByteViewPlan::ProxyFreeElideScalar,
+                heap: &heap,
+                track_panic_unwind: false,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            let input = crate::lower::LowerInput {
+                name: &js_name,
+                body: crate::item::BodyRef::Decoded(&dummy_body),
+                origins: Some(&origins),
+                interns: &interns,
+                table: &interns.types,
+                summary: &summary,
+                opts: &opts,
+                str_repr: crate::lower::StrWireRepr::HostUtf16,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                origin_object: None,
+                plans: &plans,
+                ascii: None,
+            };
+            let verified = func
+                .into_verified::<mires_jir_ssa::repr::PreAbi>(&interns.types)
+                .expect("func verifies")
+                .into_abi_rewritten_unchanged();
+            let lowered = crate::lower::lower_func_probe(&input, &verified).expect("lowers");
+            let _ = hash;
+            jsast::stmt_to_string(&lowered.decl)
+        };
+
+        // 1. Dynamic overwrite: `fn set_dyn(dst: &mut MapNode, val: MapNode)`
+        let dyn_item = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 851,
+            },
+            instantiation: 0,
+        };
+        let mut b = FuncBuilder::new(
+            dyn_item,
+            Signature {
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![t_mut_enum, t_enum],
+                result: t_unit,
+            },
+        );
+        let dst = b.param(t_mut_enum, O);
+        let val = b.param(t_enum, O);
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::StoreThrough { ptr: dst, v: val },
+            O,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        let dyn_js = lower_fn("set_dyn", 851, b.finish());
+
+        // 2. Literal Value overwrite: `fn set_val(dst: &mut MapNode, h: u32, e: [u32; 2])`
+        let lit_val_item = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 852,
+            },
+            instantiation: 0,
+        };
+        let mut b = FuncBuilder::new(
+            lit_val_item,
+            Signature {
+                abi: AbiSignature {
+                    parameters: 3,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![t_mut_enum, t_u32, t_obj],
+                result: t_unit,
+            },
+        );
+        let dst = b.param(t_mut_enum, O);
+        let h = b.param(t_u32, O);
+        let e = b.param(t_obj, O);
+        let agg = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Aggregate {
+                ty: t_enum,
+                variant: 1,
+                active_field: None,
+                fields: vec![h, e],
+            },
+            t_enum,
+            O,
+        );
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::StoreThrough { ptr: dst, v: agg },
+            O,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        let lit_val_js = lower_fn("set_val", 852, b.finish());
+
+        // 3. Literal Empty overwrite: `fn set_empty(dst: &mut MapNode)`
+        let lit_empty_item = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 853,
+            },
+            instantiation: 0,
+        };
+        let mut b = FuncBuilder::new(
+            lit_empty_item,
+            Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![t_mut_enum],
+                result: t_unit,
+            },
+        );
+        let dst = b.param(t_mut_enum, O);
+        let agg = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Aggregate {
+                ty: t_enum,
+                variant: 0,
+                active_field: None,
+                fields: Vec::new(),
+            },
+            t_enum,
+            O,
+        );
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::StoreThrough { ptr: dst, v: agg },
+            O,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        let lit_empty_js = lower_fn("set_empty", 853, b.finish());
+
+        for (label, js) in [
+            ("dyn", &dyn_js),
+            ("lit_val", &lit_val_js),
+            ("lit_empty", &lit_empty_js),
+        ] {
+            assert!(
+                !js.contains("__rt.overwrite"),
+                "{label} compact enum overwrite must inline without __rt.overwrite:\n{js}"
+            );
+            assert!(
+                !js.contains("delete "),
+                "{label} compact enum overwrite must avoid V8 dictionary-mode delete:\n{js}"
+            );
+            assert!(
+                !js.contains("$rc"),
+                "{label} compact enum overwrite must never touch $rc:\n{js}"
+            );
+        }
+
+        let script = format!(
+            r#"
+            const assert = require('assert');
+            {dyn_js}
+            {lit_val_js}
+            {lit_empty_js}
+
+            // 1. Same-variant literal overwrite keeps compact keys + $rc intact.
+            const a = {{ TAG: 1, key_hash: 10, entry: [1, 2], $rc: 3 }};
+            set_val(a, 20, [3, 4]);
+            assert.strictEqual(a.TAG, 1);
+            assert.strictEqual(a.key_hash, 20);
+            assert.deepStrictEqual(a.entry, [3, 4]);
+            assert.strictEqual(a.$rc, 3);
+            assert.deepStrictEqual(Object.keys(a), ['TAG', 'key_hash', 'entry', '$rc']);
+
+            // 2. Variant-changing literal overwrite clears stale GC ref (`entries`) & preserves `$rc`.
+            const stale = [9, 9];
+            const b = {{ TAG: 2, key_hash: 7, entries: stale, $rc: 5 }};
+            set_val(b, 42, [5, 6]);
+            assert.strictEqual(b.TAG, 1);
+            assert.strictEqual(b.key_hash, 42);
+            assert.deepStrictEqual(b.entry, [5, 6]);
+            assert.strictEqual(b.entries, null);
+            assert.strictEqual(b.$rc, 5);
+
+            // 3. Variant-changing literal overwrite to fieldless Empty clears stale GC ref & preserves `$rc`.
+            const c = {{ TAG: 3, bitmap: 15, nodes: [100], $rc: 9 }};
+            set_empty(c);
+            assert.strictEqual(c.TAG, 0);
+            assert.strictEqual(c.nodes, null);
+            assert.strictEqual(c.$rc, 9);
+
+            // 4. Dynamic overwrite: cross-variant, same-variant, to-Empty, and self-overwrite.
+            const d = {{ TAG: 4, count: 8, nodes: [77], $rc: 2 }};
+            set_dyn(d, {{ TAG: 1, key_hash: 55, entry: [8, 9] }});
+            assert.strictEqual(d.TAG, 1);
+            assert.strictEqual(d.key_hash, 55);
+            assert.deepStrictEqual(d.entry, [8, 9]);
+            assert.strictEqual(d.nodes, null);
+            assert.strictEqual(d.$rc, 2);
+
+            // Self-overwrite must be a no-op (must NOT null out active fields or touch $rc).
+            const entryRef = d.entry;
+            set_dyn(d, d);
+            assert.strictEqual(d.TAG, 1);
+            assert.strictEqual(d.entry, entryRef);
+            assert.strictEqual(d.$rc, 2);
+
+            // Dynamic overwrite to Empty clears `entry` and keeps `$rc`.
+            set_dyn(d, {{ TAG: 0 }});
+            assert.strictEqual(d.TAG, 0);
+            assert.strictEqual(d.entry, null);
+            assert.strictEqual(d.$rc, 2);
+
+            console.log('OK');
+            "#
+        );
+        let out = std::process::Command::new("node")
+            .args(["-e", &script])
+            .output()
+            .expect("run node");
+        assert!(
+            out.status.success(),
+            "node failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
     }
 }

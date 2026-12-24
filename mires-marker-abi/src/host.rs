@@ -275,10 +275,18 @@ define_host_intrinsics! {
         BoxDrop => "boxdrop",
         /// `mires.host.boxalive`: test whether a `HostBox<T>` cell still holds a live value.
         BoxAlive => "boxalive",
-        /// `mires.host.rawtojs`: zero-overhead opaque Rust-value-to-`JsValue` identity carrier.
+        /// `mires.host.rawtojs`: zero-overhead raw Rust-value-to-`JsValue` identity carrier
+        /// (non-opaque: pins representation for JS inspection).
         RawToJs => "rawtojs",
-        /// `mires.host.rawfromjs`: zero-overhead `JsValue`-to-`ManuallyDrop<T>` opaque carrier.
+        /// `mires.host.rawfromjs`: zero-overhead `JsValue`-to-`ManuallyDrop<T>` raw carrier
+        /// (non-opaque: pins representation for JS inspection).
         RawFromJs => "rawfromjs",
+        /// `mires.host.opaquetojs`: zero-overhead representation-opaque Rust-to-Rust carrier
+        /// through a `JsValue` (JS must never inspect its internal representation).
+        OpaqueToJs => "opaquetojs",
+        /// `mires.host.opaquefromjs`: zero-overhead representation-opaque `JsValue`-to-`ManuallyDrop<T>`
+        /// recovery paired with [`OpaqueToJs`](Self::OpaqueToJs).
+        OpaqueFromJs => "opaquefromjs",
 
         // Module-level initialization and dynamic chunk loading
         /// `mires.host.init`: hoist a zero-capture initializer to an eager module-level `const`.
@@ -322,6 +330,8 @@ impl HostIntrinsic {
                 | Self::BoxAlive
                 | Self::RawToJs
                 | Self::RawFromJs
+                | Self::OpaqueToJs
+                | Self::OpaqueFromJs
         )
     }
 
@@ -477,6 +487,8 @@ mod tests {
                 HostIntrinsic::BoxAlive,
                 HostIntrinsic::RawToJs,
                 HostIntrinsic::RawFromJs,
+                HostIntrinsic::OpaqueToJs,
+                HostIntrinsic::OpaqueFromJs,
             ]
         );
 

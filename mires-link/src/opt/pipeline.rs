@@ -6,6 +6,7 @@
 
 use crate::analysis::arena::ProgramBoundsFacts;
 use crate::analysis::effects::Summaries as EffectsSummaries;
+use crate::analysis::field_effects::FieldEffects;
 use crate::jir::decline::{Decline, LowerDecline, OpClass, ProofDecline};
 use crate::jir::repr::{CarrierPolicy, Func, FuncMut, FuncStage, VerifiedFunc};
 use crate::jir::TypeTable;
@@ -110,6 +111,7 @@ struct PipelineCx<'a> {
     opts: &'a Opts,
     facts: Option<&'a ProgramBoundsFacts>,
     effects: Option<&'a EffectsSummaries>,
+    field_effects: Option<&'a FieldEffects>,
     mode: PipelineMode,
 }
 
@@ -410,11 +412,12 @@ fn run_licm_and_gvn<T: PipelineTarget>(
     let emit_dw = cx.mode.dynamic_witness();
     let (next, licm_changed, _) = target.run_step(cx, PipelineStep::Licm, state, |func| {
         crate::profile::time("opt.licm", || {
-            super::licm::run_tracked_with_dynamic_witness(
+            super::licm::run_tracked_with_field_effects(
                 func,
                 cx.table,
                 Some(cx.interns),
                 cx.effects,
+                cx.field_effects,
                 emit_dw,
             )
         })
@@ -428,11 +431,12 @@ fn run_licm_and_gvn<T: PipelineTarget>(
         stats,
         |func, witnesses| {
             crate::profile::time("opt.gvn", || {
-                super::gvn::run_tracked_with_dynamic_witness(
+                super::gvn::run_tracked_with_field_effects(
                     func,
                     cx.table,
                     Some(cx.interns),
                     cx.effects,
+                    cx.field_effects,
                     &mut witnesses.closed,
                     emit_dw,
                 )
@@ -501,6 +505,7 @@ pub fn optimize_with_facts_and_effects(
         opts,
         facts,
         effects,
+        field_effects: None,
         mode: PipelineMode::Full {
             inject_fault: true,
             dynamic_witness: super::dynamic_witness::enabled(),
@@ -523,12 +528,32 @@ pub fn optimize_verified_with_facts_and_effects<S: FuncStage>(
     effects: Option<&EffectsSummaries>,
     stats: &mut OptStats,
 ) -> Result<VerifiedFunc<S>, Decline> {
+    optimize_verified_with_all_facts(func, table, interns, opts, facts, effects, None, stats)
+}
+
+/// Runs the full per-function optimizer over a [`VerifiedFunc<S>`] with optional whole-program
+/// [`ProgramBoundsFacts`], [`EffectsSummaries`], and [`FieldEffects`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "verified pipeline entry point threading immutable whole-program fact tables"
+)]
+pub fn optimize_verified_with_all_facts<S: FuncStage>(
+    func: VerifiedFunc<S>,
+    table: &TypeTable,
+    interns: &crate::jir::interns::Interns,
+    opts: &Opts,
+    facts: Option<&ProgramBoundsFacts>,
+    effects: Option<&EffectsSummaries>,
+    field_effects: Option<&FieldEffects>,
+    stats: &mut OptStats,
+) -> Result<VerifiedFunc<S>, Decline> {
     let cx = PipelineCx {
         table,
         interns,
         opts,
         facts,
         effects,
+        field_effects,
         mode: PipelineMode::Full {
             inject_fault: true,
             dynamic_witness: super::dynamic_witness::enabled(),
@@ -536,6 +561,104 @@ pub fn optimize_verified_with_facts_and_effects<S: FuncStage>(
         },
     };
     let (target, _) = run(VerifiedTarget(func), &cx, stats)?;
+    Ok(target.into_verified())
+}
+
+/// Runs ONLY the [`FieldEffects`]-backed LICM, GVN, and Range passes (plus cleanup DCE) over a
+/// [`VerifiedFunc<S>`] before Phase C streaming lowering, without running PEA/SliceIter/SinkPure
+/// or injecting `MIRES_WITNESS_FAULT`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "prepass entry point threading immutable whole-program fact tables and stats"
+)]
+pub fn optimize_verified_field_effects_prepass<S: FuncStage>(
+    func: VerifiedFunc<S>,
+    table: &TypeTable,
+    interns: &crate::jir::interns::Interns,
+    opts: &Opts,
+    facts: Option<&ProgramBoundsFacts>,
+    effects: Option<&EffectsSummaries>,
+    field_effects: &FieldEffects,
+    stats: &mut OptStats,
+) -> Result<VerifiedFunc<S>, Decline> {
+    let passes = PassConfig::from_opts(opts);
+    if !passes.ssa_gvn() && !passes.ssa_range() {
+        return Ok(func);
+    }
+    let cx = PipelineCx {
+        table,
+        interns,
+        opts,
+        facts,
+        effects,
+        field_effects: Some(field_effects),
+        mode: PipelineMode::Full {
+            inject_fault: false,
+            dynamic_witness: super::dynamic_witness::enabled(),
+            max_pea_rounds: 0,
+        },
+    };
+    let dce_options =
+        dce::Options::with_policy(passes.ssa_constprop(), passes.jir_pass(JirPass::Dce), None);
+    let runs_dce = passes.ast_dce();
+    let mut state = PipelineState::default();
+    let mut target = VerifiedTarget(func);
+
+    if passes.ssa_gvn() {
+        let (next, _) = run_licm_and_gvn(target, &cx, &dce_options, stats, &mut state)?;
+        target = next;
+    }
+    if passes.ssa_range() {
+        let mut bce_shadows = Vec::new();
+        let emit_bce_shadows = cx.mode.dynamic_witness();
+        let (next, range, _) = run_witnessed_step(
+            target,
+            &cx,
+            PipelineStep::Range,
+            &mut state,
+            stats,
+            |func, witnesses| {
+                crate::profile::time("opt.range", || {
+                    range::run_tracked_with_all_facts(
+                        func,
+                        table,
+                        interns,
+                        cx.facts,
+                        cx.effects,
+                        cx.field_effects,
+                        witnesses,
+                        emit_bce_shadows.then_some(&mut bce_shadows),
+                    )
+                })
+            },
+        )?;
+        target = next;
+        if !bce_shadows.is_empty() {
+            let (next, _, _) =
+                target.run_step(&cx, PipelineStep::DynamicWitness, &mut state, |func| {
+                    crate::profile::time("opt.dynamic_witness.bce", || {
+                        super::dynamic_witness::materialize_bce_checks(
+                            func.raw_mut(),
+                            table,
+                            Some(interns),
+                            &bce_shadows,
+                        )
+                    })
+                })?;
+            target = next;
+        }
+        if range.changed() {
+            stats.asserts_removed += range.asserts_removed;
+            stats.range_comparisons_folded += range.comparisons_folded;
+            if runs_dce {
+                let (next, changed) = run_dce_step(target, &cx, &dce_options, stats, &mut state)?;
+                target = next;
+                if changed {
+                    stats.ast_dce_changed = true;
+                }
+            }
+        }
+    }
     Ok(target.into_verified())
 }
 
@@ -554,6 +677,7 @@ pub fn optimize_for_probe(
         opts,
         facts: None,
         effects: None,
+        field_effects: None,
         mode: PipelineMode::Full {
             inject_fault: false,
             dynamic_witness: false,
@@ -578,6 +702,7 @@ pub fn optimize_for_inline_probe(
         opts,
         facts: None,
         effects: None,
+        field_effects: None,
         mode: PipelineMode::LightProbe,
     };
     let target = RawTarget::new(func);
@@ -732,11 +857,14 @@ fn run<T: PipelineTarget>(
                             super::partial_escape::SinkPureMode::Disabled,
                         )
                     });
-                    let mut changed = pea.changed()
-                        || (!func.cells.is_empty()
-                            && crate::profile::time("opt.unbox_cells", || {
-                                super::partial_escape::unbox_cells_tracked(func, table)
-                            }));
+                    let mut changed = pea.changed();
+                    if !func.cells.is_empty()
+                        && crate::profile::time("opt.unbox_cells", || {
+                            super::partial_escape::unbox_cells_tracked(func, table)
+                        })
+                    {
+                        changed = true;
+                    }
                     if super::native_map_fold::fold_native_map_slot_refs_tracked(func, table) {
                         changed = true;
                     }
@@ -813,12 +941,13 @@ fn run<T: PipelineTarget>(
             stats,
             |func, witnesses| {
                 crate::profile::time("opt.range", || {
-                    range::run_tracked_with_dynamic_witnesses(
+                    range::run_tracked_with_all_facts(
                         func,
                         table,
                         interns,
                         cx.facts,
                         cx.effects,
+                        cx.field_effects,
                         witnesses,
                         emit_bce_shadows.then_some(&mut bce_shadows),
                     )
@@ -2305,6 +2434,7 @@ mod tests {
             opts: &opts,
             facts: None,
             effects: None,
+            field_effects: None,
             mode: PipelineMode::Full {
                 inject_fault: false,
                 dynamic_witness: false,

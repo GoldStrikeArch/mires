@@ -20,6 +20,7 @@ mod stage6_synth;
 mod tests;
 mod thin_lto_adapter;
 
+pub(crate) use super::emit::is_weak_getrandom_fallback;
 pub(crate) use crate::opt::post_dce::fold_unused_custom_panic_hook_in_funcs_for;
 pub(crate) use commit::refs_of;
 #[cfg(test)]

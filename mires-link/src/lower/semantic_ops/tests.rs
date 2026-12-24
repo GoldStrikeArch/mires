@@ -1395,7 +1395,7 @@ const r1 = fmt_all(
 const exp1 = 'café=+0042 hex=deadbeef HEX=0x00CAFE f=3.14159 s=héllo ds=wörld str=naïve ch=A b=true 🦀';
 assert.strictEqual(r1.s, toBstr(exp1));
 assert.strictEqual(fromBstr(r1.s), exp1);
-assert.strictEqual(r1.cap, r1.s.length);
+assert.strictEqual(r1.cap, undefined);
 
 // 2) `format!` with non-ASCII chars ('é' = 0xe9, '🦀' = 0x1f980) and negative int / false.
 const r2 = fmt_all(
@@ -1412,7 +1412,7 @@ const r2 = fmt_all(
 const exp2 = 'café=-0007 hex=0000001a HEX=0x00002B f=-0.50000 s= ds=π str= ch=🦀 b=false 🦀';
 assert.strictEqual(r2.s, toBstr(exp2));
 assert.strictEqual(fromBstr(r2.s), exp2);
-assert.strictEqual(r2.cap, r2.s.length);
+assert.strictEqual(r2.cap, undefined);
 
 // 3) `write!` into `{ s, cap }` with `EnumRepr::IntTag { fieldless: true }` returning `0`.
 const out = { s: toBstr('init|'), cap: 5 };

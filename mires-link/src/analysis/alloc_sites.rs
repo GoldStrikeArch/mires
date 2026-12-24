@@ -56,7 +56,7 @@ use mires_object::index_vec::IndexVec;
 use crate::analysis::graph;
 use crate::jir::repr::{Carrier, Dominators, Func, Op, OpKind, RBlockId, ValueId};
 use crate::jir::semantic::{BinaryOp, CallSemantic};
-use crate::jir::types::{EnumRepr, PointerForm, TypeKind};
+use crate::jir::types::{PointerForm, TypeKind};
 use crate::jir::{Interns, TypeId, TypeTable};
 use mires_object::ident::push_json_string as push_string;
 
@@ -206,9 +206,9 @@ pub(crate) fn classify(
             if table.is_zst(ty)
                 || table.transparent_field(ty).is_some()
                 || table.is_primitive_enum(ty)
-                || table
-                    .enum_repr(ty)
-                    .is_some_and(EnumRepr::is_null_or_sentinel_niche)
+                || table.enum_repr(ty).is_some_and(|repr| {
+                    repr.is_null_or_sentinel_niche() || repr.tagged_int().is_some()
+                })
             {
                 return None;
             }

@@ -86,9 +86,15 @@ fn flattening_ssr_context_and_no_memo_expand_cleanly() {
             }
         }"#,
     );
-    let fn_end = flattened
-        .find("fn __mires_ssr_StatCard")
-        .expect("support tokens follow fn");
+    let fn_end = if cfg!(feature = "ssr") {
+        flattened
+            .find("fn __mires_ssr_StatCard")
+            .expect("support tokens follow fn")
+    } else {
+        flattened
+            .find("struct __MiresMissing_StatCard")
+            .expect("support tokens follow fn")
+    };
     assert!(
         !flattened[..fn_end].contains("MemoCache :: new"),
         "{flattened}"
@@ -103,13 +109,24 @@ fn flattening_ssr_context_and_no_memo_expand_cleanly() {
     );
     assert!(!flattened.contains("ActiveKeyedList"), "{flattened}");
     assert!(flattened.contains("set_fresh_element_key"), "{flattened}");
-    assert!(flattened.contains("__mires_ssr_StatCard"), "{flattened}");
-    assert!(flattened.contains("ssr_html_from_str"), "{flattened}");
-    assert!(flattened.contains("SsrHtml"), "{flattened}");
-    assert!(
-        !flattened.contains("ssr_html_element"),
-        "direct-tail SSR companion should return SsrHtml directly without Element wrapper:\n{flattened}"
-    );
+    if cfg!(feature = "ssr") {
+        assert!(flattened.contains("__mires_ssr_StatCard"), "{flattened}");
+        assert!(flattened.contains("ssr_html_from_str"), "{flattened}");
+        assert!(flattened.contains("SsrHtml"), "{flattened}");
+        assert!(
+            !flattened.contains("ssr_html_element"),
+            "direct-tail SSR companion should return SsrHtml directly without Element wrapper:\n{flattened}"
+        );
+    } else {
+        assert!(!flattened.contains("__mires_ssr_StatCard"), "{flattened}");
+        assert!(!flattened.contains("__mires_ssr_render"), "{flattened}");
+        assert!(!flattened.contains("SsrHtml"), "{flattened}");
+        assert!(
+            !flattened.contains("register_component_with_ssr"),
+            "{flattened}"
+        );
+        assert!(flattened.contains("register_component :: <"), "{flattened}");
+    }
 
     // Exported prop components emit RawExportProps + c(0) anchor for linker SSA memoization.
     let exported_memo = expand_ok(
@@ -153,8 +170,21 @@ fn flattening_ssr_context_and_no_memo_expand_cleanly() {
         }"#,
     );
     assert!(ctx_out.contains("MemoCache :: new (0_u32)"), "{ctx_out}");
-    assert!(ctx_out.contains("ssr_with_context"), "{ctx_out}");
-    assert!(ctx_out.contains("register_component_with_ssr"), "{ctx_out}");
+    if cfg!(feature = "ssr") {
+        assert!(ctx_out.contains("ssr_with_context"), "{ctx_out}");
+        assert!(ctx_out.contains("register_component_with_ssr"), "{ctx_out}");
+    } else {
+        assert!(!ctx_out.contains("ssr_with_context"), "{ctx_out}");
+        assert!(
+            !ctx_out.contains("register_component_with_ssr"),
+            "{ctx_out}"
+        );
+        assert!(!ctx_out.contains("__mires_ssr_"), "{ctx_out}");
+        assert!(
+            ctx_out.contains("register_component :: < () >"),
+            "{ctx_out}"
+        );
+    }
 
     // `no_memo` opts out of flattening, SSA `c(0)`, and Direct-DOM islands.
     let opted_out = expand_ok(
@@ -336,9 +366,15 @@ fn prop_doc_comments_into_default_spread_ssr_and_hook_sig_expand_cleanly() {
         "{out}"
     );
     // SSR fixes: `readOnly` -> `readonly=""`, static adjacent text -> `<!-- -->`, dynamic text -> `ssr_join_child`.
-    assert!(out.contains("readonly=\\\"\\\""), "{out}");
-    assert!(out.contains("Hello <!-- -->World"), "{out}");
-    assert!(out.contains("ssr_join_child"), "{out}");
+    if cfg!(feature = "ssr") {
+        assert!(out.contains("readonly=\\\"\\\""), "{out}");
+        assert!(out.contains("Hello <!-- -->World"), "{out}");
+        assert!(out.contains("ssr_join_child"), "{out}");
+    } else {
+        assert!(!out.contains("__mires_ssr_"), "{out}");
+        assert!(!out.contains("ssr_join_child"), "{out}");
+        assert!(!out.contains("register_component_with_ssr"), "{out}");
+    }
     // Hook signature registered for both internal & exported Fast Refresh.
     assert!(out.contains("register_component_sig"), "{out}");
     assert!(out.contains("mark_hook_sig"), "{out}");
@@ -787,9 +823,15 @@ fn linker_driven_ssa_memo_and_dom_island_dispatch() {
             rsx! { <li>{label}</li> }
         }"#,
     );
-    let fn_end = flat_row
-        .find("fn __mires_ssr_Row")
-        .expect("support tokens follow fn Row");
+    let fn_end = if cfg!(feature = "ssr") {
+        flat_row
+            .find("fn __mires_ssr_Row")
+            .expect("support tokens follow fn Row")
+    } else {
+        flat_row
+            .find("struct __MiresMissing_Row")
+            .expect("support tokens follow fn Row")
+    };
     assert!(
         !flat_row[..fn_end].contains("MemoCache :: new"),
         "flattened stateless component fn must not emit c(0):\n{flat_row}"
@@ -810,9 +852,15 @@ fn linker_driven_ssa_memo_and_dom_island_dispatch() {
             rsx! { <span>{n.get()}</span> }
         }"#,
     );
-    let counter_end = stateful_internal
-        .find("fn __mires_ssr_Counter")
-        .expect("support tokens follow fn Counter");
+    let counter_end = if cfg!(feature = "ssr") {
+        stateful_internal
+            .find("fn __mires_ssr_Counter")
+            .expect("support tokens follow fn Counter")
+    } else {
+        stateful_internal
+            .find("struct __MiresBuilder_Counter")
+            .expect("support tokens follow fn Counter")
+    };
     assert!(
         stateful_internal[..counter_end].contains("MemoCache :: new (0_u32)"),
         "stateful internal component fn must emit c(0):\n{stateful_internal}"

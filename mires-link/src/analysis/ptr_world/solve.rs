@@ -59,10 +59,12 @@ pub(super) fn classify_flags(
 
     let has_byte_deref = flags.has(ComponentFlags::HAS_BYTE_DEREF);
     let has_w1_source = flags.has(ComponentFlags::HAS_W1_SOURCE);
+    let has_w2_demand = flags.has(ComponentFlags::HAS_W2_DEMAND)
+        || (has_byte_deref && flags.has(ComponentFlags::HAS_BYTE_TO_WIDE_CAST));
     let can_w2_linear = config.default_allocator()
         && config.optimized()
         && may_be_raw_alloc
-        && (flags.has(ComponentFlags::HAS_W2_DEMAND) || config.world2_mode.is_all_raw())
+        && (has_w2_demand || config.world2_mode.is_all_raw())
         && !has_w1_source
         && !flags.has(ComponentFlags::HAS_NON_LINEAR_POINTEE)
         && !flags.has(ComponentFlags::HAS_UNSUPPORTED_W2_OP)
@@ -313,6 +315,16 @@ pub fn solve_ptr_world(
         node_to_component.insert(node, cid);
         if let Some(&fl) = summary.node_flags.get(&node) {
             comp_flags[cid].join_in_place(fl);
+        }
+        // Fail closed: any `PtrNode::Static` that was NOT verified as an immutable pure-scalar
+        // W2 static (e.g. extern/unverified static) forces `HAS_W1_SOURCE` on its component.
+        if matches!(node, PtrNode::Static { .. })
+            && !summary
+                .node_flags
+                .get(&node)
+                .is_some_and(|fl| fl.has(ComponentFlags::W2_ELIGIBLE_STATIC))
+        {
+            comp_flags[cid].set(ComponentFlags::HAS_W1_SOURCE);
         }
     }
 

@@ -152,13 +152,17 @@ impl BoxedSet {
 }
 
 /// Peels pointer/wrapper layers (`&T`, `&mut T`, `*const T`, `*mut T`, `Box<T>`, `Unique<T>`,
-/// `NonNull<T>`, `Pin<P>`) down to the underlying concrete pointee type `T`.
-fn peel_unsize_pointee(table: &TypeTable, mut ty: TypeId) -> Option<TypeId> {
+/// `NonNull<T>`, `Pin<P>`) down to `(pointee, is_raw)` where `is_raw` is `false` only when the
+/// underlying pointer layer is a safe Rust reference (`&T` / `&mut T`).
+fn peel_unsize_pointee(table: &TypeTable, mut ty: TypeId) -> Option<(TypeId, bool)> {
     for _ in 0..8 {
         let peeled = table.peeled(ty);
         match table.get(peeled).map(|d| &d.kind)? {
-            TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
-                return Some(table.peeled(*pointee));
+            TypeKind::Reference { pointee, .. } => {
+                return Some((table.peeled(*pointee), false));
+            }
+            TypeKind::RawPointer { pointee, .. } => {
+                return Some((table.peeled(*pointee), true));
             }
             TypeKind::Adt { kind, .. } => {
                 let fields = match kind {
@@ -171,15 +175,15 @@ fn peel_unsize_pointee(table: &TypeTable, mut ty: TypeId) -> Option<TypeId> {
                                 .fields
                                 .as_slice()
                         } else {
-                            return Some(peeled);
+                            return Some((peeled, true));
                         }
                     }
-                    AdtKind::Opaque => return Some(peeled),
+                    AdtKind::Opaque => return Some((peeled, true)),
                 };
                 let mut non_zst = fields.iter().filter(|f| !table.is_zst(f.ty));
                 let first = non_zst.next()?;
                 if non_zst.next().is_some() {
-                    return Some(peeled);
+                    return Some((peeled, true));
                 }
                 ty = first.ty;
             }
@@ -200,14 +204,14 @@ fn peel_unsize_pointee(table: &TypeTable, mut ty: TypeId) -> Option<TypeId> {
             | TypeKind::Closure { .. }
             | TypeKind::Coroutine(_)
             | TypeKind::CoroutineClosure { .. }
-            | TypeKind::Foreign(_) => return Some(peeled),
+            | TypeKind::Foreign(_) => return Some((peeled, true)),
         }
     }
     None
 }
 
 pub(crate) fn target_is_dynamic(table: &TypeTable, ty: TypeId) -> bool {
-    let Some(pointee) = peel_unsize_pointee(table, ty) else {
+    let Some((pointee, _)) = peel_unsize_pointee(table, ty) else {
         return false;
     };
     if matches!(
@@ -421,6 +425,8 @@ impl BoxScanAcc {
             self.boxed.merge(self.tail_adts);
         }
         if self.any_dyn_unref {
+            self.needs_weakmap_box
+                .extend(self.dyn_unsized.boxed_defs.iter().copied());
             self.boxed.merge(self.dyn_unsized);
         }
         // Close observed ZST pointer types backward along `*const Z1 -> *const Z2` casts.
@@ -518,9 +524,12 @@ impl BoxScanAcc {
         self.needs_weakmap_box
             .extend(self.raw_field_projected.boxed_defs.iter().copied());
 
-        let can_prune_identity_free_boxes = typed_heap_enabled
+        // Per-ADT identity-free plain-struct pruning is sound under Tier A (`!eff_non_rc_raw_alloc`),
+        // including `RawAllocReach::RcOnly`: unsized-tail `RcInner`/`ArcInner` ADTs are already in
+        // `needs_weakmap_box` and retained in `boxed_defs`, while `plain_box_only` (which rewrites
+        // global `__rt.box` to skip `_boxes` entirely) still requires `!raw_alloc_reachable`.
+        let can_prune_identity_free_defs = typed_heap_enabled
             && !eff_non_rc_raw_alloc
-            && !raw_alloc_reachable
             && byte_views.elide_scale_scalar()
             && !has_fallback_fn
             && !self.any_dyn_unref
@@ -529,11 +538,11 @@ impl BoxScanAcc {
             && !self.boxed.all_non_adt_boxed
             && self.boxed.boxed_non_adt_keys.is_empty();
         let mut plain_box_only = false;
-        if can_prune_identity_free_boxes {
+        if can_prune_identity_free_defs {
             self.boxed
                 .boxed_defs
                 .retain(|def| self.needs_weakmap_box.contains(def));
-            if self.boxed.boxed_defs.is_empty() {
+            if !raw_alloc_reachable && self.boxed.boxed_defs.is_empty() {
                 plain_box_only = true;
             }
         }

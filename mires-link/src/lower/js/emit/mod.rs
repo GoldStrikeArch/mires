@@ -2,6 +2,7 @@
 //! site, so the inlining plan must account for intervening effects.
 
 mod byte_view;
+mod direct_rc;
 mod i128;
 mod i64;
 pub(super) mod native_map;
@@ -248,8 +249,11 @@ pub fn emit(
     for (v, expr) in null_niche_pre_exprs {
         cx.cache_expr(v, expr);
     }
+    let vt_borrows = cx.extend_virtual_tagged_carriers();
+    let direct_rc = direct_rc::DirectRcPlan::build(cx, vt_borrows);
     let mut emitter = Emitter {
         cx,
+        direct_rc,
         tmps: Vec::new(),
         sels: Vec::new(),
         next_switch_label: 0,
@@ -295,6 +299,7 @@ pub fn emit(
 
 struct Emitter<'a, 'b> {
     cx: &'a mut JsCx<'b>,
+    direct_rc: direct_rc::DirectRcPlan,
     /// Every bound scrutinee temporary the tree names (dense by `TmpId`), with the scrutinee
     /// representation tests read back.
     tmps: Vec<Option<ScrutRepr>>,
@@ -354,7 +359,7 @@ impl Emitter<'_, '_> {
                     }
                 }
             }
-            Region::Block(payload) => self.cx.payload_into(&payload, out)?,
+            Region::Block(payload) => self.cx.payload_into(&payload, &self.direct_rc, out)?,
             Region::Labeled { label, body } => {
                 let body = self.region(*body)?;
                 out.push(jsast::labeled(label_name(label), Stmt::Block(body)));
@@ -517,7 +522,12 @@ fn as_while(body: &mut Vec<Stmt>) -> Option<(Expr, Vec<Stmt>)> {
 impl<'a> JsCx<'a> {
     /// Appends the statements of one block payload directly into `out`, avoiding per-op and
     /// per-block temporary `Vec<Stmt>` heap allocations.
-    pub(super) fn payload_into(&mut self, payload: &BlockPayload, out: &mut Vec<Stmt>) -> Res<()> {
+    fn payload_into(
+        &mut self,
+        payload: &BlockPayload,
+        direct_rc: &direct_rc::DirectRcPlan,
+        out: &mut Vec<Stmt>,
+    ) -> Res<()> {
         self.state.mul128_u16_halves.clear();
         let start_len = out.len();
         let emit_locs = self.emit_locs();
@@ -573,9 +583,15 @@ impl<'a> JsCx<'a> {
                             if has_fresh_allocs
                                 && self.plan.fresh_allocs.contains(&(id, index)) =>
                         {
-                            body.extend(self.fresh_container(cell)?);
+                            if !direct_rc.try_emit_op(self, op, (id, index as usize), &mut body)? {
+                                body.extend(self.fresh_container(cell)?);
+                            }
                         }
-                        _ => self.op_stmts_into(op, &mut body)?,
+                        _ => {
+                            if !direct_rc.try_emit_op(self, op, (id, index as usize), &mut body)? {
+                                self.op_stmts_into(op, &mut body)?;
+                            }
+                        }
                     }
                     let (success, exception, binding) = self
                         .plan
@@ -616,25 +632,28 @@ impl<'a> JsCx<'a> {
                     continue;
                 }
                 let before = out.len();
-                match op.kind {
-                    OpKind::CellAlloc(cell)
-                        if has_fresh_allocs && self.plan.fresh_allocs.contains(&(id, index)) =>
-                    {
-                        out.extend(self.fresh_container(cell)?);
+                if !direct_rc.try_emit_op(self, op, (id, index as usize), out)? {
+                    match op.kind {
+                        OpKind::CellAlloc(cell)
+                            if has_fresh_allocs
+                                && self.plan.fresh_allocs.contains(&(id, index)) =>
+                        {
+                            out.extend(self.fresh_container(cell)?);
+                        }
+                        OpKind::CellStore { cell, v }
+                            if has_fold_store_cells
+                                && self.state.boxed_cell_inits.fold_store.get(&(id, index))
+                                    == Some(&cell) =>
+                        {
+                            let value = self.expr_of(v)?;
+                            let cell_name = self.cell_name(cell)?;
+                            out.push(jsast::assign_stmt(
+                                jsast::AssignTarget::ident(cell_name),
+                                jsast::array(vec![value]),
+                            ));
+                        }
+                        _ => self.op_stmts_into(op, out)?,
                     }
-                    OpKind::CellStore { cell, v }
-                        if has_fold_store_cells
-                            && self.state.boxed_cell_inits.fold_store.get(&(id, index))
-                                == Some(&cell) =>
-                    {
-                        let value = self.expr_of(v)?;
-                        let cell_name = self.cell_name(cell)?;
-                        out.push(jsast::assign_stmt(
-                            jsast::AssignTarget::ident(cell_name),
-                            jsast::array(vec![value]),
-                        ));
-                    }
-                    _ => self.op_stmts_into(op, out)?,
                 }
                 if emit_locs && out.len() > before {
                     if let Some(loc) = self.op_loc(op) {
@@ -1027,6 +1046,53 @@ impl<'a> JsCx<'a> {
                             return Err(decline(
                                 OpClass::Terminator,
                                 "virtual niche product edge copy target has no slot",
+                            ));
+                        };
+                        let src_primary = jsast::id(self.copy_operand_name(copy.src)?);
+                        out.push(jsast::assign_stmt(
+                            jsast::AssignTarget::ident(lane_vars[0].clone()),
+                            src_primary,
+                        ));
+                        for (lane_idx, dst_var) in lane_vars.iter().enumerate().skip(1) {
+                            let src_var = self.copy_temp_lane_var(tmp_idx, lane_idx);
+                            out.push(jsast::assign_stmt(
+                                jsast::AssignTarget::ident(dst_var.clone()),
+                                jsast::id(src_var),
+                            ));
+                        }
+                        return Ok(true);
+                    }
+                    (CopyOperand::Temp(_), CopyOperand::Temp(_)) => {}
+                }
+            }
+            Some(super::SpecialValueRepr::VirtualTagged(vt)) => {
+                let vt = vt.clone();
+                match (copy.dst, copy.src) {
+                    (CopyOperand::Value(_), CopyOperand::Value(src_v)) => {
+                        let super::VirtualTaggedRep::Slot { lane_vars } = vt.rep else {
+                            return Err(decline(
+                                OpClass::Terminator,
+                                "virtual tagged edge copy target has no slot",
+                            ));
+                        };
+                        out.extend(self.emit_assign_virtual_tagged(&lane_vars, src_v)?);
+                        return Ok(true);
+                    }
+                    (CopyOperand::Temp(tmp_idx), CopyOperand::Value(src_v)) => {
+                        let lane_count = 1 + vt.shape.payload_lanes as usize;
+                        let mut dst_lanes = Vec::with_capacity(lane_count);
+                        dst_lanes.push(self.copy_operand_name(copy.dst)?);
+                        for lane_idx in 1..lane_count {
+                            dst_lanes.push(self.copy_temp_lane_var(tmp_idx, lane_idx));
+                        }
+                        out.extend(self.emit_assign_virtual_tagged(&dst_lanes, src_v)?);
+                        return Ok(true);
+                    }
+                    (CopyOperand::Value(_), CopyOperand::Temp(tmp_idx)) => {
+                        let super::VirtualTaggedRep::Slot { lane_vars } = vt.rep else {
+                            return Err(decline(
+                                OpClass::Terminator,
+                                "virtual tagged edge copy target has no slot",
                             ));
                         };
                         let src_primary = jsast::id(self.copy_operand_name(copy.src)?);

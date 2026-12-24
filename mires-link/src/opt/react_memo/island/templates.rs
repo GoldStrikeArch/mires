@@ -972,7 +972,9 @@ impl<'a> TemplateFuncCtx<'a> {
                             HostIntrinsic::StrictEq
                             | HostIntrinsic::IsUndefined
                             | HostIntrinsic::IsNull => UseStep::Accept,
-                            HostIntrinsic::RawToJs if args.len() == 1 => {
+                            HostIntrinsic::RawToJs | HostIntrinsic::OpaqueToJs
+                                if args.len() == 1 =>
+                            {
                                 if op.result.is_some_and(|r| {
                                     is_used_only_in_memo_cache_stores(
                                         self.tctx.func,

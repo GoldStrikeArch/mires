@@ -558,6 +558,8 @@ define_runtime_registry! {
         HstrTrimStart => ("hstr_trim_start", READ_ALLOC, true, arity!(1)),
         HstrTrimEnd => ("hstr_trim_end", READ_ALLOC, true, arity!(1)),
         HstrCmp => ("hstr_cmp", READ, false, arity!(2)),
+        Utf8ByteLen => ("utf8_byte_len", PURE, true, arity!(1)),
+        Utf8CmpUtf16 => ("utf8_cmp_utf16", PURE, true, arity!(2)),
         HstrFromUtf16 => ("hstr_from_utf16", READ_ALLOC, true, arity!(3)),
         BstrFromUtf16 => ("bstr_from_utf16", READ_ALLOC, true, arity!(3)),
         HstrFromUtf16Lossy => ("hstr_from_utf16_lossy", READ_ALLOC, true, arity!(3)),
@@ -616,6 +618,8 @@ define_runtime_registry! {
         BstrToUppercase => ("bstr_to_uppercase", READ_ALLOC, true, arity!(1)),
         HostStrToLowercase => ("host_str_to_lowercase", ALLOC, false, arity!(1)),
         HostStrToUppercase => ("host_str_to_uppercase", ALLOC, false, arity!(1)),
+        F64DisplayStr => ("f64_display_str", ALLOC, true, arity!(1)),
+        F32DisplayStr => ("f32_display_str", ALLOC, true, arity!(1)),
         NativeF64ToString => ("native_f64_to_string", ALLOC, true, arity!(1)),
         NativeF32ToString => ("native_f32_to_string", ALLOC, true, arity!(1)),
         FmtFloatFixed => ("fmt_float_fixed", ALLOC, true, arity!(2..=3)),
@@ -782,6 +786,7 @@ define_runtime_registry! {
         RcStrToRaw => ("rc_str_to_raw", READ_ALLOC_DIVERGE, true, arity!(1)),
         W2Alloc => ("w2_alloc", WRITE_ALLOC_DIVERGE, true, arity!(2)),
         W2AllocZeroed => ("w2_alloc_zeroed", WRITE_ALLOC_DIVERGE, true, arity!(2)),
+        W2Static => ("w2_static", READ_WRITE_ALLOC_DIVERGE, true, arity!(2)),
         W2Realloc => ("w2_realloc", READ_WRITE_ALLOC_DIVERGE, true, arity!(4)),
         W2Dealloc => ("w2_dealloc", READ_WRITE_DIVERGE, true, arity!(3)),
         W2CheckLive => ("w2_check_live", READ_DIVERGE, true, arity!(1)),
@@ -1395,7 +1400,13 @@ mod tests {
         assert!(!ShimHelper::Sfp.effects().is_pure());
         assert!(!ShimHelper::Sfp.effects().may_throw());
 
-        for pure in ["f2i", "f2i_big", "i2f32_big"] {
+        for pure in [
+            "f2i",
+            "f2i_big",
+            "i2f32_big",
+            "utf8_byte_len",
+            "utf8_cmp_utf16",
+        ] {
             assert!(is_pure_runtime_member(pure), "`{pure}` should be PURE");
         }
 

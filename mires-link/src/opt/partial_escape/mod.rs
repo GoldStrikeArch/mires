@@ -53,7 +53,7 @@ use crate::jir::interns::Interns;
 use crate::jir::origin::OriginId;
 use crate::jir::repr::{
     BlockTarget, Carrier, CarrierPolicy, CellId, Func, FuncBuilder, FuncMut, InvokeOp, Op, OpKind,
-    Proj, RBlockId, RTerm, Root, SwitchCase, ValueId,
+    Proj, RBlockId, RCallee, RTerm, Root, SwitchCase, ValueId,
 };
 use crate::jir::semantic::{BinaryOp, CastKind, ConstTree, DropGlue, TypeId};
 use crate::jir::types::{
@@ -159,10 +159,57 @@ fn pea_allows_multi_enum_repr(desc: &TypeDescriptor, repr: Option<EnumRepr>) -> 
     }
 }
 
+/// Field types for a transparent 1-non-ZST-upvar `TypeKind::Closure` (such as `OnceCell::get_or_init`'s
+/// outer closure wrapping an inner closure).
+///
+/// Transparent closures have no wrapper object in JS (`rvalue/aggregate.rs` lowers `Aggregate`
+/// directly to the single non-ZST upvar), so scalarizing them in PEA exposes inner captured
+/// closures and cell borrows without changing JS layout or introducing allocations.
+fn pea_transparent_closure_fields(table: &TypeTable, desc: &TypeDescriptor) -> Option<Vec<TypeId>> {
+    let inner = desc.js.transparent?;
+    let layout = desc.layout;
+    if !layout.is_sized()
+        || layout.is_zst()
+        || desc.abi() == NominalAbi::C
+        || desc.boundary() != PinnedBoundary::None
+        || desc.candidate().is_special_repr()
+        || desc.boundary_kind() != BoundaryKind::None
+        || desc.js.unsized_tail().is_some()
+        || desc.js.crosses_transparent_union
+    {
+        return None;
+    }
+    let TypeKind::Closure { upvars, .. } = &desc.kind else {
+        return None;
+    };
+    if upvars.is_empty()
+        || upvars.len() > MAX_PEA_FIELDS
+        || inner.field.as_usize() >= upvars.len()
+        || upvars[inner.field.as_usize()] != inner.ty
+        || upvars
+            .iter()
+            .enumerate()
+            .any(|(idx, &u)| idx != inner.field.as_usize() && !table.is_zst(u))
+    {
+        return None;
+    }
+    Some(upvars.clone())
+}
+
+/// PEA-local scalar shape that additionally admits transparent 1-non-ZST-upvar closures for
+/// block-parameter discovery without exposing transparent types to ABI-reshaping `opt::candidates`.
+fn pea_scalar_shape_allow_drop(table: &TypeTable, ty: TypeId) -> Option<Vec<TypeId>> {
+    if let Some(shape) = candidates::scalar_shape_allow_drop(table, ty) {
+        return Some(shape.fields);
+    }
+    let desc = table.get(ty)?;
+    pea_transparent_closure_fields(table, desc)
+}
+
 /// PEA-local variant shape that additionally admits strictly non-escaping internal
 /// `BoundaryKind::Result` enums (including `LockResult<Guard>` and `ErrBox`/`NullNiche`/
-/// `SentinelNiche` specialized results) without exposing `BoundaryKind::Result` to ABI-reshaping
-/// consumers of `opt::candidates`.
+/// `SentinelNiche` specialized results) and transparent 1-non-ZST-upvar closures without exposing
+/// them to ABI-reshaping consumers of `opt::candidates`.
 fn pea_variant_shape_allow_drop(
     table: &TypeTable,
     ty: TypeId,
@@ -172,6 +219,11 @@ fn pea_variant_shape_allow_drop(
         return Some(fields);
     }
     let desc = table.get(ty)?;
+    if variant == 0 {
+        if let Some(fields) = pea_transparent_closure_fields(table, desc) {
+            return Some(fields);
+        }
+    }
     if desc.boundary_kind() != BoundaryKind::Result {
         return None;
     }
@@ -269,9 +321,11 @@ fn pea_enum_shape(table: &TypeTable, ty: TypeId) -> Option<candidates::EnumShape
 
 #[inline]
 fn could_be_pea_desc(table: &TypeTable, ty: TypeId, desc: &TypeDescriptor) -> bool {
+    if desc.js.transparent.is_some() {
+        return pea_transparent_closure_fields(table, desc).is_some();
+    }
     let layout = desc.layout;
-    if desc.js.transparent.is_some()
-        || desc.js.unsized_tail().is_some()
+    if desc.js.unsized_tail().is_some()
         || !layout.is_sized()
         || layout.is_zst()
         || desc.abi() == NominalAbi::C
@@ -438,6 +492,7 @@ impl PeaPresence {
     pub(super) const PTR_TY_CAST: u16 = 1 << 10;
     pub(super) const PEA_COPY_SEED: u16 = 1 << 11;
     pub(super) const HAS_CALL: u16 = 1 << 12;
+    pub(super) const UNBOXED_CELL: u16 = 1 << 13;
 
     #[inline]
     pub(super) const fn has(self, flag: u16) -> bool {
@@ -491,6 +546,7 @@ impl PeaPresence {
         self.needs_pre_slice_views()
             || self.needs_copy_elide()
             || self.needs_analysis()
+            || self.has(Self::UNBOXED_CELL)
             || (self.has(Self::FIELD) && self.has(Self::AGGREGATE))
     }
 
@@ -579,6 +635,11 @@ impl PeaPresence {
                     }
                     OpKind::Field { .. } => {
                         bits |= Self::FIELD;
+                    }
+                    OpKind::CellLoad(cell) if (bits & Self::UNBOXED_CELL) == 0 => {
+                        if func.cells.get(*cell).is_some_and(|c| !c.boxed) {
+                            bits |= Self::UNBOXED_CELL;
+                        }
                     }
                     OpKind::StoreThrough { ptr, v } if (bits & Self::STORE_THROUGH) == 0 => {
                         let v_def = func.values[*v];
@@ -911,7 +972,12 @@ pub(crate) fn run_with_options_tracked(
                 Some((built, params_added)) => {
                     *func.raw_mut() = built;
                     stats.params_added = params_added;
-                    unbox_cells_tracked(func, table);
+                    if !func.cells.is_empty() {
+                        if promote_cell_borrows_tracked(func, table) {
+                            sweep_dead_cell_views(func, table);
+                        }
+                        unbox_cells_tracked(func, table);
+                    }
                     reach_cache = None;
                     rebuilt_cfg = Some(Cfg::of(func));
                 }
@@ -985,8 +1051,17 @@ pub(crate) fn run_with_options_tracked(
         }
     };
     aux_changed |= post_copy_changed;
-    let pre_slice_clean =
-        rebuilt_cfg.is_none() && !pre_slice_changed && !pre_copy_changed && !post_copy_changed;
+    let forwarded_cells = if !func.cells.is_empty() {
+        forward_unboxed_cell_loads(func, table, final_cfg)
+    } else {
+        false
+    };
+    aux_changed |= forwarded_cells;
+    let pre_slice_clean = rebuilt_cfg.is_none()
+        && !pre_slice_changed
+        && !pre_copy_changed
+        && !post_copy_changed
+        && !forwarded_cells;
     // Skip the second `forward_slice_views` pass when nothing changed since the first call
     // returned false and `fold_immutable_aggregate_fields` cannot match (missing `Field` or
     // `Aggregate`).
@@ -1018,11 +1093,11 @@ pub(crate) fn run_with_options_tracked(
     stats
 }
 
-type CellProjStep = (Option<u32>, u32, TypeId);
+pub(super) type CellProjStep = (Option<u32>, u32, TypeId);
 
 /// Extends a cell projection chain (`(downcast_variant, field_index, field_ty)`) with pure
 /// `Downcast`/`Field` steps over direct, non-cloned values.
-fn extend_cell_proj(
+pub(super) fn extend_cell_proj(
     table: &TypeTable,
     start_ty: TypeId,
     start_steps: &[CellProjStep],
@@ -1303,6 +1378,35 @@ fn audit_cell_borrow_root(
                         return None;
                     }
                 }
+                OpKind::RawView {
+                    root: Root::Value(src),
+                    path,
+                    mutable: false,
+                } if *src == ptr => {
+                    let [Proj::Deref, rest @ ..] = path.as_slice() else {
+                        return None;
+                    };
+                    let next = if rest.is_empty() {
+                        (ptr_steps.clone(), ptr_ty)
+                    } else {
+                        extend_cell_proj(table, ptr_ty, &ptr_steps, rest)?
+                    };
+                    if !record_cell_alias(
+                        func,
+                        table,
+                        use_op.result,
+                        next,
+                        &mut aliases,
+                        &mut queue,
+                    ) {
+                        return None;
+                    }
+                }
+                OpKind::Drop {
+                    root: Root::Value(v),
+                    glue: DropGlue::None,
+                    ..
+                } if *v == ptr => {}
                 OpKind::Deref(p) if *p == ptr => {
                     if let Some(res) = use_op.result {
                         let res_def = func.values[res];
@@ -1333,7 +1437,7 @@ fn audit_cell_borrow_root(
     // 2. Verify EVERY incoming edge to every visited `BlockParam` carries an alias of this
     //    exact `(cell, steps, ty)` (rejecting joins with other cells/values).
     // 3. Verify no `CellAlloc(cell)` can execute on any path between `root_op` and any
-    //    promoted `Deref` (which would re-allocate the cell while an older borrow is live).
+    //    promoted `Deref` site (which would re-allocate the cell while an older borrow is live).
     if !visited_block_params.is_empty() {
         if !stores.is_empty() {
             return None;
@@ -1362,7 +1466,9 @@ fn audit_cell_borrow_root(
                 }
                 p
             });
-            if cell_realloc_between(func, preds, cell, root_block, root_op_idx, &derefs) {
+            let read_sites: Vec<(RBlockId, usize)> =
+                derefs.iter().map(|&(b, o, _)| (b, o)).collect();
+            if cell_realloc_between(func, preds, cell, root_block, root_op_idx, &read_sites) {
                 return None;
             }
         }
@@ -1385,7 +1491,7 @@ pub(crate) fn promote_cell_borrows_tracked(func: &mut FuncMut<'_>, table: &TypeT
         return false;
     }
     let has_cell_borrow = func.blocks.iter().any(|block| {
-        block.all_ops().any(|op| {
+        block.plain_ops.iter().any(|op| {
             matches!(
                 op.kind,
                 OpKind::BorrowView {
@@ -1412,13 +1518,14 @@ pub(crate) fn promote_cell_borrows_tracked(func: &mut FuncMut<'_>, table: &TypeT
             else {
                 continue;
             };
+            let cell = *cell;
             let Some(root_val) = op.result else {
                 continue;
             };
-            if !eligible.contains(*cell) {
+            if !eligible.contains(cell) {
                 continue;
             }
-            let cell_ty = func.cells[*cell].ty;
+            let cell_ty = func.cells[cell].ty;
             let Some((root_steps, root_ty)) = (if path.is_empty() {
                 Some((Vec::new(), cell_ty))
             } else {
@@ -1436,7 +1543,7 @@ pub(crate) fn promote_cell_borrows_tracked(func: &mut FuncMut<'_>, table: &TypeT
                 table,
                 &index,
                 &mut preds_cache,
-                *cell,
+                cell,
                 (root_block, root_op_idx, root_val, root_steps, root_ty),
             ) else {
                 continue;
@@ -1444,9 +1551,9 @@ pub(crate) fn promote_cell_borrows_tracked(func: &mut FuncMut<'_>, table: &TypeT
             for (b_id, o_idx, steps) in audit.derefs {
                 let mut iter = steps.into_iter();
                 let rw = match iter.next() {
-                    None => CellRewrite::Load(*cell),
+                    None => CellRewrite::Load(cell),
                     Some(first) => CellRewrite::ProjectedLoad {
-                        cell: *cell,
+                        cell,
                         cell_ty,
                         steps: NonEmptyProj {
                             first,
@@ -1457,7 +1564,7 @@ pub(crate) fn promote_cell_borrows_tracked(func: &mut FuncMut<'_>, table: &TypeT
                 rewrites.insert((b_id, o_idx), rw);
             }
             for (b_id, o_idx, v) in audit.stores {
-                rewrites.insert((b_id, o_idx), CellRewrite::Store { cell: *cell, v });
+                rewrites.insert((b_id, o_idx), CellRewrite::Store { cell, v });
             }
         }
     }
@@ -1472,7 +1579,7 @@ pub(crate) fn promote_cell_borrows_tracked(func: &mut FuncMut<'_>, table: &TypeT
 }
 
 /// Returns `true` if any CFG path from `(root_block, root_op_idx)` to any `(b_id, o_idx)` in
-/// `derefs` passes through `OpKind::CellAlloc(cell)` without passing through `(root_block,
+/// `read_sites` passes through `OpKind::CellAlloc(cell)` without passing through `(root_block,
 /// root_op_idx)` again first.
 fn cell_realloc_between(
     func: &Func,
@@ -1480,11 +1587,11 @@ fn cell_realloc_between(
     cell: CellId,
     root_block: RBlockId,
     root_op_idx: usize,
-    derefs: &[(RBlockId, usize, Vec<CellProjStep>)],
+    read_sites: &[(RBlockId, usize)],
 ) -> bool {
     let mut visited_from_end: BitSet<RBlockId> = BitSet::with_capacity(func.blocks.len());
     let mut work: Vec<RBlockId> = Vec::new();
-    for &(b_id, o_idx, _) in derefs {
+    for &(b_id, o_idx) in read_sites {
         let mut hit_root = false;
         let ops = &func.blocks[b_id].plain_ops;
         let start = o_idx.min(ops.len());
@@ -1592,6 +1699,337 @@ fn apply_cell_borrow_rewrites(func: &mut Func, rewrites: BTreeMap<(RBlockId, usi
         }
         func.blocks[b_id].plain_ops = new_ops;
     }
+}
+
+/// Removes dead pure pointer/view alias ops (via `dce::run`, which also compacts `func.values`
+/// to preserve `Func::verify`) so `unbox_cells_tracked` can unbox freshly promoted cells in the
+/// same PEA round without waiting for a separate pipeline DCE pass.
+fn sweep_dead_cell_views(func: &mut FuncMut<'_>, table: &TypeTable) {
+    let mut witnesses = Vec::new();
+    let _swept = crate::opt::dce::run_with(
+        func.raw_mut(),
+        table,
+        &crate::opt::dce::Options::default(),
+        &mut witnesses,
+    );
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CellDataflowVal {
+    Top,
+    Val(ValueId),
+    Bot,
+}
+
+impl CellDataflowVal {
+    #[inline]
+    fn meet(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Top, x) | (x, Self::Top) => x,
+            (Self::Val(a), Self::Val(b)) if a == b => Self::Val(a),
+            _ => Self::Bot,
+        }
+    }
+}
+
+/// Forward reaching-store dataflow for unboxed, unborrowed, direct non-cloning cells:
+/// replaces any `CellLoad(c)` dominated by a unique reaching `CellStore { cell: c, v }` (whether
+/// intra-block, across branches, or inside a loop body that overwrites `c` before reading it)
+/// with `v`, and deletes `CellStore`/`CellAlloc`/no-op `Drop` ops for cells with zero remaining
+/// `CellLoad`s.
+fn forward_unboxed_cell_loads(func: &mut FuncMut<'_>, table: &TypeTable, cfg: &Cfg) -> bool {
+    let n_cells = func.cells.len();
+    if n_cells == 0 || cfg.doms.rpo.is_empty() {
+        return false;
+    }
+
+    let mut cell_rooted: BitSet<CellId> = BitSet::with_capacity(n_cells);
+    let mut has_load: BitSet<CellId> = BitSet::with_capacity(n_cells);
+    let mut has_store_or_alloc: BitSet<CellId> = BitSet::with_capacity(n_cells);
+    let mut moved: BitSet<ValueId> = BitSet::with_capacity(func.values.len());
+
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            if let Some(m) = op.kind.moved() {
+                if func.values.get(m).is_some() {
+                    moved.insert(m);
+                }
+            }
+            match &op.kind {
+                OpKind::BorrowView {
+                    root: Root::Cell(c),
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Cell(c),
+                    ..
+                } => {
+                    if func.cells.get(*c).is_some() {
+                        cell_rooted.insert(*c);
+                    }
+                }
+                OpKind::Drop {
+                    root: Root::Cell(c),
+                    glue,
+                    ..
+                } if !matches!(glue, DropGlue::None) => {
+                    if func.cells.get(*c).is_some() {
+                        cell_rooted.insert(*c);
+                    }
+                }
+                OpKind::CellLoad(c) if func.cells.get(*c).is_some() => {
+                    has_load.insert(*c);
+                }
+                OpKind::CellStore { cell: c, .. } | OpKind::CellAlloc(c)
+                    if func.cells.get(*c).is_some() =>
+                {
+                    has_store_or_alloc.insert(*c);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut cell_ord: IndexVec<CellId, Option<usize>> = IndexVec::from_elem(None, n_cells);
+    let mut eligible_cells: Vec<CellId> = Vec::new();
+    let mut dead_only_cells: BitSet<CellId> = BitSet::with_capacity(n_cells);
+    for (ci, c) in func.cells.iter_enumerated() {
+        if c.boxed || cell_rooted.contains(ci) || !is_direct_non_cloning_cell(table, c.ty) {
+            continue;
+        }
+        if has_load.contains(ci) && has_store_or_alloc.contains(ci) {
+            cell_ord[ci] = Some(eligible_cells.len());
+            eligible_cells.push(ci);
+        } else if !has_load.contains(ci) && has_store_or_alloc.contains(ci) {
+            dead_only_cells.insert(ci);
+        }
+    }
+    if eligible_cells.is_empty() && dead_only_cells.is_empty() {
+        return false;
+    }
+
+    let mut replacements: Vec<(ValueId, ValueId)> = Vec::new();
+    let mut remove_loads: BTreeMap<RBlockId, Vec<(usize, ValueId)>> = BTreeMap::new();
+
+    if !eligible_cells.is_empty() {
+        let k = eligible_cells.len();
+        // Record `(def_bb, def_pos)` for dominance checks: block params use `0`, plain ops use
+        // `op_idx + 1`, invoke results use `usize::MAX`.
+        let mut def_loc: IndexVec<ValueId, Option<(RBlockId, usize)>> =
+            IndexVec::from_elem(None, func.values.len());
+        for (bb, block) in func.blocks.iter_enumerated() {
+            for &param in &block.params {
+                def_loc[param] = Some((bb, 0));
+            }
+            for (oi, op) in block.plain_ops.iter().enumerate() {
+                if let Some(res) = op.result {
+                    def_loc[res] = Some((bb, oi + 1));
+                }
+            }
+            if let Some(inv) = block.invoke_op() {
+                if let Some(res) = inv.result {
+                    def_loc[res] = Some((bb, usize::MAX));
+                }
+            }
+        }
+
+        let mut out_state: IndexVec<RBlockId, Vec<CellDataflowVal>> =
+            IndexVec::from_elem(vec![CellDataflowVal::Top; k], func.blocks.len());
+
+        let compute_in = |bb: RBlockId,
+                          out_state: &IndexVec<RBlockId, Vec<CellDataflowVal>>,
+                          state: &mut Vec<CellDataflowVal>| {
+            if bb == FuncBuilder::ENTRY {
+                state.fill(CellDataflowVal::Bot);
+                return;
+            }
+            state.fill(CellDataflowVal::Top);
+            let mut any_pred = false;
+            for pred in cfg.reachable_preds(bb) {
+                any_pred = true;
+                let pred_out = &out_state[pred];
+                for (slot, &pv) in state.iter_mut().zip(pred_out.iter()) {
+                    *slot = slot.meet(pv);
+                }
+            }
+            if !any_pred {
+                state.fill(CellDataflowVal::Bot);
+            }
+        };
+
+        let mut state = vec![CellDataflowVal::Top; k];
+        loop {
+            let mut changed = false;
+            for &bb in &cfg.doms.rpo {
+                compute_in(bb, &out_state, &mut state);
+                for op in &func.blocks[bb].plain_ops {
+                    match op.kind {
+                        OpKind::CellAlloc(cell) => {
+                            if let Some(ord) = cell_ord[cell] {
+                                state[ord] = CellDataflowVal::Bot;
+                            }
+                        }
+                        OpKind::CellStore { cell, v } => {
+                            if let Some(ord) = cell_ord[cell] {
+                                let v_ok = func.values.get(v).is_some_and(|d| {
+                                    d.carrier == Carrier::Baseline
+                                        && d.ty == func.cells[cell].ty
+                                        && !moved.contains(v)
+                                });
+                                state[ord] = if v_ok {
+                                    CellDataflowVal::Val(v)
+                                } else {
+                                    CellDataflowVal::Bot
+                                };
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if state != out_state[bb] {
+                    out_state[bb].clone_from(&state);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        for &bb in &cfg.doms.rpo {
+            compute_in(bb, &out_state, &mut state);
+            for (oi, op) in func.blocks[bb].plain_ops.iter().enumerate() {
+                match op.kind {
+                    OpKind::CellAlloc(cell) => {
+                        if let Some(ord) = cell_ord[cell] {
+                            state[ord] = CellDataflowVal::Bot;
+                        }
+                    }
+                    OpKind::CellStore { cell, v } => {
+                        if let Some(ord) = cell_ord[cell] {
+                            let v_ok = func.values.get(v).is_some_and(|d| {
+                                d.carrier == Carrier::Baseline
+                                    && d.ty == func.cells[cell].ty
+                                    && !moved.contains(v)
+                            });
+                            state[ord] = if v_ok {
+                                CellDataflowVal::Val(v)
+                            } else {
+                                CellDataflowVal::Bot
+                            };
+                        }
+                    }
+                    OpKind::CellLoad(cell) => {
+                        let Some(res) = op.result else {
+                            continue;
+                        };
+                        let Some(ord) = cell_ord[cell] else {
+                            continue;
+                        };
+                        let CellDataflowVal::Val(val) = state[ord] else {
+                            continue;
+                        };
+                        let res_def = func.values[res];
+                        let val_def = func.values[val];
+                        if res_def.carrier != Carrier::Baseline
+                            || val_def.carrier != Carrier::Baseline
+                            || res_def.ty != val_def.ty
+                            || res == val
+                        {
+                            continue;
+                        }
+                        let Some((def_bb, def_pos)) = def_loc[val] else {
+                            continue;
+                        };
+                        let dominates = if def_bb == bb {
+                            def_pos < oi + 1
+                        } else {
+                            cfg.doms.dominates(def_bb, bb)
+                        };
+                        if dominates {
+                            replacements.push((res, val));
+                            remove_loads.entry(bb).or_default().push((oi, val));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    apply_unboxed_cell_forwarding(
+        func,
+        &replacements,
+        remove_loads,
+        dead_only_cells,
+        &eligible_cells,
+    )
+}
+
+fn apply_unboxed_cell_forwarding(
+    func: &mut FuncMut<'_>,
+    replacements: &[(ValueId, ValueId)],
+    remove_loads: BTreeMap<RBlockId, Vec<(usize, ValueId)>>,
+    dead_only_cells: BitSet<CellId>,
+    eligible_cells: &[CellId],
+) -> bool {
+    let n_cells = func.cells.len();
+    let mut changed = false;
+    if !replacements.is_empty() {
+        let raw = func.raw_mut();
+        // Rewrite each forwarded `CellLoad` to a dead `Copy(val)` in place (keeping its `ValueId`
+        // defined so `Func::verify` stays valid until `dce` compacts dead values) and substitute
+        // all downstream uses with `val`.
+        for (bb, ops) in remove_loads {
+            for (idx, val) in ops {
+                raw.blocks[bb].plain_ops[idx].kind = OpKind::Copy(val);
+            }
+        }
+        substitute_dense(raw, replacements);
+        changed = true;
+    }
+
+    // Re-scan remaining `CellLoad`s across ALL blocks (including unreachable ones) and delete
+    // `CellStore`/`CellAlloc`/no-op `Drop` ops for eligible unborrowed cells with zero loads left.
+    let mut still_loaded: BitSet<CellId> = BitSet::with_capacity(n_cells);
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            if let OpKind::CellLoad(c) = op.kind {
+                if func.cells.get(c).is_some() {
+                    still_loaded.insert(c);
+                }
+            }
+        }
+    }
+    let mut dead_cells = dead_only_cells;
+    for &c in eligible_cells {
+        if !still_loaded.contains(c) {
+            dead_cells.insert(c);
+        }
+    }
+    if !dead_cells.is_empty() {
+        let raw = func.raw_mut();
+        for block in &mut raw.blocks {
+            let before = block.plain_ops.len();
+            block.plain_ops.retain(|op| {
+                !matches!(
+                    op.kind,
+                    OpKind::CellAlloc(c)
+                        | OpKind::CellStore { cell: c, .. }
+                        | OpKind::Drop {
+                            root: Root::Cell(c),
+                            glue: DropGlue::None,
+                            ..
+                        } if dead_cells.contains(c)
+                )
+            });
+            if block.plain_ops.len() != before {
+                changed = true;
+            }
+        }
+    }
+
+    changed
 }
 
 /// Computes the set of strictly acyclic diverging cold blocks (panic/throw/unreachable regions):
@@ -1857,18 +2295,42 @@ pub(crate) fn unbox_cells(func: &mut Func, table: &TypeTable) -> bool {
     changed
 }
 
-/// Dirty-tracking [`FuncMut`] entry point for cell unboxing.
-pub(crate) fn unbox_cells_tracked(func: &mut FuncMut<'_>, table: &TypeTable) -> bool {
-    let mut eligible: BitSet<CellId> = BitSet::with_capacity(func.cells.len());
-    for (ci, c) in func.cells.iter_enumerated() {
-        if c.boxed && is_direct_non_cloning_cell(table, c.ty) {
-            eligible.insert(ci);
-        }
-    }
-    if eligible.is_empty() {
+/// Whether a boxed cell with ZERO `Root::Cell` views/drops may be safely unboxed even when its
+/// type is indirect or cloning (e.g., an enum `Result` cell only read via `CellLoad` + `Field` /
+/// `Discriminant`).
+///
+/// Rejects transparent cloning wrappers (such as `MaybeUninit<Pair>`) and types crossing a
+/// transparent union so their union/uninit lowering stays invariant.
+#[inline]
+fn is_unborrowed_unboxable_cell_ty(table: &TypeTable, ty: TypeId) -> bool {
+    let Some(desc) = table.get(ty) else {
+        return true;
+    };
+    if desc.js.crosses_transparent_union {
         return false;
     }
-    let has_eligible_immut_view = func.blocks.len() > 1
+    !(desc.js.transparent.is_some() && desc.js.needs_clone)
+}
+
+/// Dirty-tracking [`FuncMut`] entry point for cell unboxing.
+pub(crate) fn unbox_cells_tracked(func: &mut FuncMut<'_>, table: &TypeTable) -> bool {
+    let mut direct_eligible: BitSet<CellId> = BitSet::with_capacity(func.cells.len());
+    let mut extra_eligible: BitSet<CellId> = BitSet::with_capacity(func.cells.len());
+    for (ci, c) in func.cells.iter_enumerated() {
+        if !c.boxed {
+            continue;
+        }
+        if is_direct_non_cloning_cell(table, c.ty) {
+            direct_eligible.insert(ci);
+        } else if is_unborrowed_unboxable_cell_ty(table, c.ty) {
+            extra_eligible.insert(ci);
+        }
+    }
+    if direct_eligible.is_empty() && extra_eligible.is_empty() {
+        return false;
+    }
+    let has_eligible_immut_view = !direct_eligible.is_empty()
+        && func.blocks.len() > 1
         && func.blocks.iter().any(|block| {
             block.plain_ops.iter().any(|op| {
                 matches!(
@@ -1881,12 +2343,28 @@ pub(crate) fn unbox_cells_tracked(func: &mut FuncMut<'_>, table: &TypeTable) -> 
                         root: Root::Cell(cell),
                         mutable: false,
                         ..
-                    } if eligible.contains(cell)
+                    } if direct_eligible.contains(cell)
                 )
             })
         });
     let sunk = has_eligible_immut_view && sink_cold_cell_borrows(func, table);
+
+    let has_extra = !extra_eligible.is_empty();
     let mut cell_rooted: BitSet<CellId> = BitSet::with_capacity(func.cells.len());
+    let mut extra_store_counts: IndexVec<CellId, usize> = if has_extra {
+        IndexVec::from_elem(0, func.cells.len())
+    } else {
+        IndexVec::new()
+    };
+    let mut load_of_extra: IndexVec<ValueId, Option<CellId>> = if has_extra {
+        IndexVec::from_elem(None, func.values.len())
+    } else {
+        IndexVec::new()
+    };
+    let mut mutated_extra_load: BitSet<CellId> =
+        BitSet::with_capacity(if has_extra { func.cells.len() } else { 0 });
+    let mut set_bases: Vec<ValueId> = Vec::new();
+
     for block in &func.blocks {
         for op in block.all_ops() {
             match &op.kind {
@@ -1909,15 +2387,92 @@ pub(crate) fn unbox_cells_tracked(func: &mut FuncMut<'_>, table: &TypeTable) -> 
                 } if !matches!(glue, DropGlue::None) && func.cells.get(*cell).is_some() => {
                     cell_rooted.insert(*cell);
                 }
+                OpKind::CellStore { cell, .. } if has_extra && extra_eligible.contains(*cell) => {
+                    extra_store_counts[*cell] += 1;
+                }
+                OpKind::CellLoad(cell) if has_extra && extra_eligible.contains(*cell) => {
+                    if let Some(res) = op.result {
+                        if let Some(slot) = load_of_extra.get_mut(res) {
+                            *slot = Some(*cell);
+                        }
+                    }
+                }
+                OpKind::SetField { base, .. } | OpKind::SetDiscriminant { base, .. }
+                    if has_extra =>
+                {
+                    set_bases.push(*base);
+                }
                 _ => {}
             }
         }
     }
+
+    // Refuse unboxing indirect/cloning cells whose loaded value is mutated in place via
+    // `SetField`/`SetDiscriminant` (so `lower/fuse.rs::fresh_cell_allocs` never fires on them).
+    for base in set_bases {
+        if let Some(Some(cell)) = load_of_extra.get(base).copied() {
+            mutated_extra_load.insert(cell);
+        }
+    }
+
+    // Refuse unboxing a multi-store `needs_clone` entry-param cell when `guard_mutated_param_cells`
+    // cannot guard its formal parameter with `Move(param)` (i.e. `param` has more than one use).
+    let mut unguardable_param_cell: BitSet<CellId> =
+        BitSet::with_capacity(if has_extra { func.cells.len() } else { 0 });
+    if has_extra && !func.blocks.is_empty() {
+        let mut touched: BitSet<CellId> = BitSet::with_capacity(func.cells.len());
+        for op in func.blocks[FuncBuilder::ENTRY].all_ops() {
+            match &op.kind {
+                OpKind::CellAlloc(_) => {}
+                OpKind::CellStore { cell, v } if touched.insert(*cell) => {
+                    if extra_eligible.contains(*cell)
+                        && !cell_rooted.contains(*cell)
+                        && extra_store_counts[*cell] > 1
+                        && table.needs_clone(func.cells[*cell].ty)
+                        && func.params().contains(v)
+                        && count_value_uses(func, *v) != 1
+                    {
+                        unguardable_param_cell.insert(*cell);
+                    }
+                }
+                OpKind::CellLoad(cell)
+                | OpKind::CellStore { cell, .. }
+                | OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Cell(cell),
+                    ..
+                }
+                | OpKind::Drop {
+                    root: Root::Cell(cell),
+                    ..
+                } => {
+                    touched.insert(*cell);
+                }
+                _ => {}
+            }
+        }
+    }
+
     let to_unbox: Vec<CellId> = func
         .cells
         .iter_enumerated()
         .filter_map(|(id, cell)| {
-            (cell.boxed && eligible.contains(id) && !cell_rooted.contains(id)).then_some(id)
+            if !cell.boxed || cell_rooted.contains(id) {
+                return None;
+            }
+            if direct_eligible.contains(id) {
+                return Some(id);
+            }
+            if extra_eligible.contains(id)
+                && !mutated_extra_load.contains(id)
+                && !unguardable_param_cell.contains(id)
+            {
+                return Some(id);
+            }
+            None
         })
         .collect();
     let changed = !to_unbox.is_empty();
@@ -2262,13 +2817,16 @@ fn default_const_tree(table: &TypeTable, ty: TypeId) -> Option<ConstTree> {
         } if matches!(
             table.enum_repr(ty),
             Some(EnumRepr::Specialized(
-                SpecializedEnumRepr::NullNiche { .. } | SpecializedEnumRepr::SentinelNiche { .. }
+                SpecializedEnumRepr::NullNiche { .. }
+                    | SpecializedEnumRepr::SentinelNiche { .. }
+                    | SpecializedEnumRepr::ZeroNicheU32 { .. }
             ))
         ) =>
         {
             let Some(EnumRepr::Specialized(
                 SpecializedEnumRepr::NullNiche { none_variant, .. }
-                | SpecializedEnumRepr::SentinelNiche { none_variant, .. },
+                | SpecializedEnumRepr::SentinelNiche { none_variant, .. }
+                | SpecializedEnumRepr::ZeroNicheU32 { none_variant, .. },
             )) = table.enum_repr(ty)
             else {
                 unreachable!()
@@ -2879,9 +3437,10 @@ impl Analysis {
     }
 
     /// Whether `node` is an immutable baseline single-variant aggregate of plain non-cloning
-    /// fields (`Copy` scalar struct/tuple like `{ hi: u32, lo: u32 }`) that can be materialized
-    /// lazily at an escaping `OpKind::Aggregate` or `RTerm::Return` without escaping its defining
-    /// loop. Read-only `BorrowView`s are allowed because they stay virtual and never mutate `node`.
+    /// fields (`Copy` scalar struct/tuple like `{ hi: u32, lo: u32 }`, or a small closure) that
+    /// can be materialized lazily at an escaping `OpKind::Aggregate`, `RTerm::Return`, or
+    /// non-loop-deeper cold `OpKind::Call` without escaping its defining block/loop. Read-only
+    /// `BorrowView`s are allowed because they stay virtual and never mutate `node`.
     fn can_late_materialize(&self, node: NodeId, table: &TypeTable) -> bool {
         if self.mutated_nodes[node] {
             return false;
@@ -2894,14 +3453,49 @@ impl Analysis {
             return false;
         };
         info.shape.carrier == Carrier::Baseline
-            && !table
-                .get(info.shape.ty)
-                .is_some_and(|d| d.layout.needs_drop() || d.boundary_kind() != BoundaryKind::None)
+            && !table.get(info.shape.ty).is_some_and(|d| {
+                d.layout.needs_drop()
+                    || d.boundary_kind() != BoundaryKind::None
+                    || (d.js.transparent.is_some()
+                        && pea_transparent_closure_fields(table, d).is_none())
+            })
             && !fields.is_empty()
             && fields
                 .iter()
                 .all(|f| f.carrier == Carrier::Baseline && !table.needs_clone(f.ty))
             && candidates::field_reads_resolve(table, info.shape.ty, *variant, fields.len())
+    }
+
+    /// Whether `node` is a small (`<= 4`-upvar) immutable baseline closure that may stay virtual
+    /// on hot paths and materialize right before an escaping `OpKind::Call` in `call_bb` (never
+    /// inside a deeper loop than its defining block).
+    fn can_late_materialize_closure_at_call(
+        &self,
+        node: NodeId,
+        call_bb: RBlockId,
+        table: &TypeTable,
+        cfg: &Cfg,
+        loop_headers: &[RBlockId],
+    ) -> bool {
+        if !self.can_late_materialize(node, table) {
+            return false;
+        }
+        let info = &self.nodes[node];
+        if call_bb == info.block || !cfg.doms.dominates(info.block, call_bb) {
+            return false;
+        }
+        let is_small_closure = matches!(
+            table.get(info.shape.ty).map(|d| &d.kind),
+            Some(TypeKind::Closure { upvars, .. }) if !upvars.is_empty() && upvars.len() <= 4
+        );
+        if !is_small_closure {
+            return false;
+        }
+        !loop_headers.iter().any(|&header| {
+            info.block != header
+                && cfg.doms.dominates(info.block, header)
+                && cfg.doms.dominates(header, call_bb)
+        })
     }
 
     /// The node `v` is an alias of, if the fixpoint kept it virtual.
@@ -2958,8 +3552,8 @@ impl Analysis {
                     if !is_pea {
                         continue;
                     }
-                    if let Some(shape) = candidates::scalar_shape_allow_drop(table, ty) {
-                        self.add_node(*param, block_id, ty, 0, shape.fields, NodeOrigin::Direct);
+                    if let Some(fields) = pea_scalar_shape_allow_drop(table, ty) {
+                        self.add_node(*param, block_id, ty, 0, fields, NodeOrigin::Direct);
                         continue;
                     }
                     if let Some(info) = cx.enum_info(ty).cloned() {
@@ -3434,9 +4028,11 @@ impl Analysis {
         self.mutated_nodes = vec![false; n_nodes];
         self.collect_mutated_nodes(func);
         let mut constraints = EscapeConstraints::new(n_nodes, self.has_nested);
-        let invoke_bwd_live = self.seed_op_and_term_escapes(func, table, cfg, &mut constraints);
+        let loop_headers = collect_loop_headers(func, &cfg.doms);
+        let invoke_bwd_live =
+            self.seed_op_and_term_escapes(func, table, cfg, &loop_headers, &mut constraints);
         if self.has_nested {
-            self.unpin_merges_and_loops(func, table, cfg, &mut constraints);
+            self.unpin_merges_and_loops(func, table, cfg, &loop_headers, &mut constraints);
         }
         self.add_param_and_copy_implications(func, table, incoming, &mut constraints);
         let edges = constraints.build_edges(n_nodes);
@@ -3555,6 +4151,7 @@ impl Analysis {
         func: &Func,
         table: &TypeTable,
         cfg: &Cfg,
+        loop_headers: &[RBlockId],
         constraints: &mut EscapeConstraints,
     ) -> Option<NodeBitMatrix> {
         if self.has_views && constraints.track_unpinned {
@@ -3598,8 +4195,9 @@ impl Analysis {
         } else {
             None
         };
-        for block in &func.blocks {
-            for op in block.all_ops() {
+        for (bb, block) in func.blocks.iter_enumerated() {
+            let plain_len = block.plain_ops.len();
+            for (op_idx, op) in block.all_ops().enumerate() {
                 let mut has_tracked_use = false;
                 op.kind.for_each_use(|used| {
                     if self.node_of(used).is_some() || self.view_of(used).is_some() {
@@ -3645,12 +4243,29 @@ impl Analysis {
                         }
                     }
                 }
-                let mut allowed = self.allowed_uses(op, func, table);
+                let mut allowed =
+                    self.allowed_uses(op, (bb, op_idx < plain_len), func, table, cfg, loop_headers);
                 if let OpKind::Aggregate { fields, .. } = &op.kind {
                     if op.result.and_then(|r| self.node_of(r)).is_none() {
                         for v in fields {
                             if let Some(child) = self.node_of(*v) {
                                 if self.can_late_materialize(child, table) {
+                                    constraints.unpin_all(child, self.arity(child));
+                                }
+                            }
+                        }
+                    }
+                } else if op_idx < plain_len {
+                    if let OpKind::Call { args, .. } = &op.kind {
+                        for v in args {
+                            if let Some(child) = self.node_of(*v) {
+                                if self.can_late_materialize_closure_at_call(
+                                    child,
+                                    bb,
+                                    table,
+                                    cfg,
+                                    loop_headers,
+                                ) {
                                     constraints.unpin_all(child, self.arity(child));
                                 }
                             }
@@ -3699,6 +4314,7 @@ impl Analysis {
         func: &Func,
         table: &TypeTable,
         cfg: &Cfg,
+        headers: &[RBlockId],
         constraints: &mut EscapeConstraints,
     ) {
         let doms = &cfg.doms;
@@ -3721,16 +4337,6 @@ impl Analysis {
 
         // A merge cannot carry a nested node, and a loop header merges everything live at it, so
         // a node whose block dominates a header — and so is live there — unpins its fields.
-        let mut is_header: IndexVec<RBlockId, bool> = IndexVec::from_elem(false, func.blocks.len());
-        let mut headers: Vec<RBlockId> = Vec::new();
-        for (block_id, succs) in doms.succs.iter_enumerated() {
-            for &target in succs {
-                if doms.dominates(target, block_id) && !is_header[target] {
-                    is_header[target] = true;
-                    headers.push(target);
-                }
-            }
-        }
         if !headers.is_empty() {
             for (index, node) in self.nodes.iter().enumerate() {
                 if self.mutated_nodes[index]
@@ -4037,7 +4643,15 @@ impl Analysis {
     ///
     /// Anything not listed here escapes, which is the point: a use this pass has never heard of
     /// falls through to the default arm and the object stays an object.
-    fn allowed_uses(&self, op: &Op, func: &Func, table: &TypeTable) -> AllowedUses {
+    fn allowed_uses(
+        &self,
+        op: &Op,
+        (bb, is_plain): (RBlockId, bool),
+        func: &Func,
+        table: &TypeTable,
+        cfg: &Cfg,
+        loop_headers: &[RBlockId],
+    ) -> AllowedUses {
         let shape_of = |v| Shape::of(func, v);
         // A virtual field has one physical shape. Unsupported reads or writes leave the object
         // materialized; they cannot relabel its saved field values or introduce an implicit
@@ -4215,6 +4829,28 @@ impl Analysis {
                             .is_some()
                 }),
             ),
+            OpKind::Call { args, .. } if is_plain => {
+                let mut out = AllowedUses::None;
+                for &v in args {
+                    if self.node_of(v).is_some_and(|child| {
+                        self.can_late_materialize_closure_at_call(
+                            child,
+                            bb,
+                            table,
+                            cfg,
+                            loop_headers,
+                        )
+                    }) {
+                        match &mut out {
+                            AllowedUses::None => out = AllowedUses::One(v),
+                            AllowedUses::One(a) => out = AllowedUses::Two(*a, v),
+                            AllowedUses::Two(a, b) => out = AllowedUses::Many(vec![*a, *b, v]),
+                            AllowedUses::Many(list) => list.push(v),
+                        }
+                    }
+                }
+                out
+            }
             OpKind::Drop {
                 root: Root::Value(v),
                 path,
@@ -4223,6 +4859,20 @@ impl Analysis {
             _ => AllowedUses::None,
         }
     }
+}
+
+fn collect_loop_headers(func: &Func, doms: &crate::jir::repr::Dominators) -> Vec<RBlockId> {
+    let mut is_header: IndexVec<RBlockId, bool> = IndexVec::from_elem(false, func.blocks.len());
+    let mut headers: Vec<RBlockId> = Vec::new();
+    for (block_id, succs) in doms.succs.iter_enumerated() {
+        for &target in succs {
+            if doms.dominates(target, block_id) && !is_header[target] {
+                is_header[target] = true;
+                headers.push(target);
+            }
+        }
+    }
+    headers
 }
 
 /// The target a tracked view's path names: `[]` is the whole object, `[Field]` is one field
@@ -4821,17 +5471,40 @@ impl Rewriter<'_> {
                 continue;
             }
             let mut kind = op.kind.clone();
-            if let OpKind::Aggregate { fields, .. } = &mut kind {
-                for field in fields.iter_mut() {
-                    if let Some(new) = self.value(*field) {
-                        *field = new;
-                    } else {
-                        let child = analysis.live_node(*field)?;
-                        *field = self.materialize_at(id, child, state)?;
+            match &mut kind {
+                OpKind::Aggregate { fields, .. } => {
+                    for field in fields.iter_mut() {
+                        if let Some(new) = self.value(*field) {
+                            *field = new;
+                        } else {
+                            let child = analysis.live_node(*field)?;
+                            *field = self.materialize_at(id, child, state)?;
+                        }
                     }
                 }
-            } else {
-                self.remap(&mut kind)?;
+                OpKind::Call { callee, args, .. } => {
+                    match callee {
+                        RCallee::Indirect { function, .. } => {
+                            *function = self.value(*function)?;
+                        }
+                        RCallee::Direct { .. }
+                        | RCallee::Foreign { .. }
+                        | RCallee::Virtual { .. }
+                        | RCallee::Runtime { .. }
+                        | RCallee::Nop => {}
+                    }
+                    for arg in args.iter_mut() {
+                        if let Some(new) = self.value(*arg) {
+                            *arg = new;
+                        } else {
+                            let child = analysis.live_node(*arg)?;
+                            *arg = self.materialize_at(id, child, state)?;
+                        }
+                    }
+                }
+                _ => {
+                    self.remap(&mut kind)?;
+                }
             }
             match op.result {
                 Some(result) => {

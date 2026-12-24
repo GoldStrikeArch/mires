@@ -705,7 +705,20 @@ test('Bug 1a/1b/1c/1d: struct field offsets, Rc identity-by-route, array strides
     assert.equal(rt.ptr_eq(pAgg, aAgg1), true)
     assert.equal(rt.ptr_eq(pAggU8, aAgg1), true)
     // Round-trip `Rc::from_raw` via `byte_sub(8)` + `unproject_field`.
-    assert.equal(rt.unproject_field(rt.offset(pAggU8, -8, 1), ['value', 8]), rcAggBuf)
+    assert.equal(rt.unproject_field(rt.offset(pAggU8, -8, 1), ['value', 8, 8]), rcAggBuf)
+
+    // Nested same-name/same-offset field (`ArcInner<Chunk>.data` at +16, size 352 vs
+    // `Chunk.data` at +16, size 336): intermediate `byte_sub(16)` cast back to `*const Chunk`
+    // must decline `unproject_field_or` via field-size check and pass the field-back record to
+    // the outer `unproject_field` for `ArcInner<Chunk>`.
+    const arcChunkBuf = rt.alloc(368, 16)
+    const arcChunkInner = { strong: { _0: 1 }, weak: { _0: 1 }, data: { map: 0, data: [] } }
+    rt._put(arcChunkBuf.$b, 0, arcChunkInner, true)
+    const pChunk = rt.field_ptr(arcChunkBuf, 'data', 1, 16)
+    const pChunkSub = rt.offset(rt.scale(pChunk, 352), -16, 1)
+    const afterInnerCast = rt.unproject_field_or(pChunkSub, ['data', 16, 336], (q) => rt.unscale(q, 352))
+    assert.notEqual(afterInnerCast, arcChunkBuf, `inner Chunk cast must not consume ArcInner field-back (bv=${enableBv})`)
+    assert.equal(rt.unproject_field(afterInnerCast, ['data', 16, 352]), arcChunkBuf)
 
     // Primitive scalar `Rc<i32>` and 1-byte `Rc<u8>`:
     const rcPrimBuf = rt.alloc(16, 4)
@@ -715,14 +728,14 @@ test('Bug 1a/1b/1c/1d: struct field offsets, Rc identity-by-route, array strides
     const pPrimU8 = enableBv ? rt.scale_scalar(pPrim, 4, 'i32', false) : rt.scale(pPrim, 4)
     assert.equal(rt.addr(pPrim, 4), rt.addr(pPrimU8, 1), `Rc<i32> direct vs *const u8 (bv=${enableBv})`)
     assert.equal((rt.addr(pPrim, 4) - rt.addr(rcPrimBuf, 16)) >>> 0, 8)
-    assert.equal(rt.unproject_field(rt.offset(pPrimU8, -8, 1), ['value', 8]), rcPrimBuf)
+    assert.equal(rt.unproject_field(rt.offset(pPrimU8, -8, 1), ['value', 8, 4]), rcPrimBuf)
 
     const rcByteBuf = rt.alloc(12, 4)
     const rcByteInner = { strong: { _0: 1 }, weak: { _0: 1 }, value: 7 }
     rt._put(rcByteBuf.$b, 0, rcByteInner, true)
     const pByte = rt.field_ptr(rcByteBuf, 'value', 2, 8)
     assert.equal((rt.addr(pByte, 1) - rt.addr(rcByteBuf, 12)) >>> 0, 8)
-    assert.equal(rt.unproject_field(rt.offset(pByte, -8, 1), ['value', 8]), rcByteBuf)
+    assert.equal(rt.unproject_field(rt.offset(pByte, -8, 1), ['value', 8, 1]), rcByteBuf)
 
     // 1c. Array element stride (`[S; 3]`, `[[u32; 3]; 4]`, `Vec<[u16; 4]>`) via `_track_elem` and `array_ref`.
     const structs = [{ a: 1, b: 2 }, { a: 3, b: 4 }, { a: 5, b: 6 }]

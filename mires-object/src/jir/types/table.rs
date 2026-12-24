@@ -1046,6 +1046,16 @@ impl TypeTable {
                                 return transparent(ty);
                             }
                         }
+                        if let Some(tu) = spec.typeof_union() {
+                            if tu
+                                .variant(index)
+                                .and_then(crate::jir::types::TypeofVariant::field_idx)
+                                == Some(field)
+                            {
+                                let ty = variants.get(index)?.fields.get(field)?.ty;
+                                return transparent(ty);
+                            }
+                        }
                     }
                     variants.get(index)?.fields.get(field).cloned()
                 }

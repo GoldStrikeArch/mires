@@ -12,7 +12,7 @@ use crate::jir::decline::{Decline, LowerDecline, OpClass, ProofDecline};
 use crate::jir::repr::{AbiRewritten, Func, PreAbi, RCallee, VerifiedFunc};
 use crate::jsast;
 use crate::lower::bstr::FatStrOptCtx;
-use crate::lower::js::host::{DropGlueIndex, ItemIndex};
+use crate::lower::js::host::{DropGlueIndex, ItemIndex, VecOobAssertIndex};
 use crate::lower::js::unsize::VtableIndex;
 use crate::lower::{
     lower_func_final_verified, lower_item_verified, ActiveAbi, CommittedReprBundle, FinalPhase,
@@ -23,6 +23,7 @@ use crate::opt::post_dce::{optimize_whole_program_post_dce, PostDceInput};
 use crate::opt::OptStats;
 use crate::opts::Opts;
 use crate::plan::abi_flat::AbiPlan;
+use crate::plan::flat_fields::FlatFieldsPlan;
 use crate::plan::flat_i64_array::FlatI64ArrayPlan;
 use crate::plan::native_types::{NativeBody, ReprOutcome};
 use crate::plan::pod_flat::PodFlatPlan;
@@ -58,6 +59,7 @@ pub(crate) enum PhaseCRow<C = PreparedCommit> {
 pub(super) struct LoweringResult {
     pub(super) rows: Vec<PhaseCRow>,
     pub(super) final_soa_plan: Arc<SoaPlan>,
+    pub(super) pruned_flat_fields: Option<FlatFieldsPlan>,
     pub(super) plan_retries: u32,
     pub(super) recursive_fns: Option<BTreeSet<JsName>>,
 }
@@ -67,6 +69,7 @@ pub(super) struct Ctx<'a> {
     pub(super) opts: &'a Opts,
     pub(super) items: &'a ItemIndex,
     pub(super) drop_glue: &'a DropGlueIndex,
+    pub(super) vec_oob_asserts: &'a VecOobAssertIndex,
     pub(super) vtables: &'a VtableIndex,
     pub(super) byte_views: ByteViewPlan,
     pub(super) heap: &'a HeapPlan,
@@ -419,7 +422,7 @@ fn build_evicted_fn_header(
                 }
             }
         }
-        if crate::link::emit::host_call_may_expose_box_sym(interns.map(|i| &i.types), call) {
+        if crate::link::emit::host_call_may_expose_box_sym(interns, call) {
             has_host_block_or_extern = true;
         }
         if let Some(interns) = interns {
@@ -570,6 +573,7 @@ pub(super) struct LowerAllCx<'a> {
     pub(super) soa: &'a SoaPlan,
     pub(super) pod_flat: &'a PodFlatPlan,
     pub(super) flat_i64_array: &'a FlatI64ArrayPlan,
+    pub(super) flat_fields: &'a FlatFieldsPlan,
     pub(super) str_region: &'a InstalledStrRegion,
     pub(super) effects: Option<&'a EffectsSummaries>,
     pub(super) windowed_chunk_slice_params: &'a BTreeMap<JsName, u64>,
@@ -909,6 +913,7 @@ pub(super) fn lower_one_item(
     let plans = WholeProgramPlans {
         items: lcx.ctx.items,
         drop_glue: lcx.ctx.drop_glue,
+        vec_oob_asserts: lcx.ctx.vec_oob_asserts,
         vtables: lcx.str_region.vtables_for(is_fat, lcx.ctx.vtables),
         vtable_pics: (!is_fat)
             .then_some(lcx.vtable_pics)
@@ -919,6 +924,7 @@ pub(super) fn lower_one_item(
         soa: (!skip_soa).then_some(lcx.soa),
         pod_flat: Some(lcx.pod_flat),
         flat_i64_array: Some(lcx.flat_i64_array),
+        flat_fields: Some(lcx.flat_fields),
         repr: CommittedReprBundle::from_outcome(lcx.repr),
         windowed_chunk_slice_params: Some(
             windowed_override.unwrap_or(lcx.windowed_chunk_slice_params),
@@ -1009,21 +1015,26 @@ pub(super) fn lower_one_item(
     let soa_touched = !skip_soa && !lcx.soa.is_empty() && lcx.soa.item_may_touch_soa(item);
     let pod_flat_touched = !lcx.pod_flat.is_empty();
     let flat_i64_touched = !lcx.flat_i64_array.is_empty();
+    let flat_fields_touched = !lcx.flat_fields.is_empty();
     let str_plan_touched =
         lcx.str_region.is_speculative_region() || input.plans.utf16_str_enabled();
-    let item_retry =
-        (touched || soa_touched || pod_flat_touched || flat_i64_touched || str_plan_touched)
-            && match &result {
-                Err(_) => true,
-                Ok(lowering) => refusal(
-                    item,
-                    lowering,
-                    &refs_of(lowering.decl.as_stmt(), name),
-                    lcx.defined,
-                    lcx.live,
-                )
-                .is_err(),
-            };
+    let item_retry = (touched
+        || soa_touched
+        || pod_flat_touched
+        || flat_i64_touched
+        || flat_fields_touched
+        || str_plan_touched)
+        && match &result {
+            Err(_) => true,
+            Ok(lowering) => refusal(
+                item,
+                lowering,
+                &refs_of(lowering.decl.as_stmt(), name),
+                lcx.defined,
+                lcx.live,
+            )
+            .is_err(),
+        };
     (
         idx,
         LoweredRow {

@@ -18,6 +18,7 @@ use crate::lower::js::host::ItemIndex;
 use crate::opt::memo_slots::{call_host_intrinsic, is_memo_cache_alloc};
 use crate::opt::tx::{try_run_plan_with_interns, Evidence, TxOutcome};
 
+use super::super::analysis::ElementCtorHelper;
 use super::super::common::*;
 use super::audit::{is_strictly_event_only_callback, CallbackAuditCtx};
 use super::helpers::{
@@ -242,6 +243,7 @@ fn plan_fn_callback_edits(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     items: &ItemIndex,
+    element_ctors: &BTreeMap<JsName, ElementCtorHelper>,
     fname: &JsName,
     func: &Func,
     interns: &Interns,
@@ -304,6 +306,7 @@ fn plan_fn_callback_edits(
             owner_cache_aliases: &arr_aliases,
             owner_slot_gets: &slot_gets,
             private_caches: &private_caches,
+            element_ctors,
         };
 
         for (slot, writes) in slot_sets {
@@ -433,6 +436,7 @@ pub(in super::super) fn stabilize_event_only_callbacks_with_counts(
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     live: &BTreeSet<JsName>,
     items: &ItemIndex,
+    element_ctors: &BTreeMap<JsName, ElementCtorHelper>,
 ) -> (BTreeSet<JsName>, BTreeMap<JsName, u32>) {
     let mut planned: BTreeMap<JsName, Vec<CallbackStabilizeEdit>> = BTreeMap::new();
     for fname in live {
@@ -442,7 +446,8 @@ pub(in super::super) fn stabilize_event_only_callbacks_with_counts(
         ) else {
             continue;
         };
-        let fn_edits = plan_fn_callback_edits(table, funcs, items, fname, func, interns);
+        let fn_edits =
+            plan_fn_callback_edits(table, funcs, items, element_ctors, fname, func, interns);
         if !fn_edits.is_empty() {
             planned.insert(fname.clone(), fn_edits);
         }

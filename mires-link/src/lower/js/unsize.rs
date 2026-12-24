@@ -1797,10 +1797,12 @@ impl JsCx<'_> {
                 return Ok(None);
             }
             let addr = jsast::u32_wrap(self.thin_ptr_addr(from, value));
-            let masked = value::mask(b.repr, b.signed, b.bits, bound);
+            let masked = value::mask(b.repr, b.signed, b.bits, bound.clone());
             (addr, self.rebuild(&wrappers, masked))
         } else {
-            let Some(filled_field) = self.try_transmute(from, field.ty, bound, depth + 1)? else {
+            let Some(filled_field) =
+                self.try_transmute(from, field.ty, bound.clone(), depth + 1)?
+            else {
                 return Ok(None);
             };
             (value, filled_field)
@@ -1814,6 +1816,35 @@ impl JsCx<'_> {
         ) else {
             return Ok(None);
         };
+        // When every niche case maps a non-float scalar value directly to itself (e.g.
+        // `ZeroNicheU32`: `$n === 0 ? 0 : $n` for `u32 -> Option<NonZeroU32>`, or
+        // `$n === 0 ? 0 : $n >>> 0` for `i32 -> Option<NonZeroU32>`), elide the IIFE and branch.
+        let is_zero_niche_case = |(cond, empty_value): &(Expr, Expr)| {
+            matches!(
+                (cond, empty_value),
+                (Expr::Binary(BinOp::StrictEq, lhs, rhs), Expr::Num(ev))
+                    if **lhs == bound && matches!(rhs.as_ref(), Expr::Num(n) if *n == 0.0) && *ev == 0.0
+            )
+        };
+        if filled == bound
+            && niche_cases.iter().all(|(cond, empty_value)| {
+                matches!(
+                    cond,
+                    Expr::Binary(BinOp::StrictEq, lhs, rhs)
+                        if **lhs == bound && **rhs == *empty_value
+                )
+            })
+        {
+            return Ok(Some(arg_expr));
+        }
+        if matches!(
+            &filled,
+            Expr::Binary(BinOp::UShr, lhs, rhs)
+                if **lhs == bound && matches!(rhs.as_ref(), Expr::Num(n) if *n == 0.0)
+        ) && niche_cases.iter().all(is_zero_niche_case)
+        {
+            return Ok(Some(jsast::u32_wrap(arg_expr)));
+        }
         let mut decoded = filled;
         for (cond, empty_value) in niche_cases.into_iter().rev() {
             decoded = jsast::cond(cond, empty_value, decoded);
@@ -1864,6 +1895,16 @@ impl JsCx<'_> {
         let Some(repr) = table.enum_repr(peeled) else {
             return Ok(None);
         };
+        if matches!(
+            repr,
+            EnumRepr::Specialized(
+                mires_object::jir::types::SpecializedEnumRepr::ErrBox { .. }
+                    | mires_object::jir::types::SpecializedEnumRepr::TypeofUnion(_)
+                    | mires_object::jir::types::SpecializedEnumRepr::TaggedInt(_)
+            )
+        ) {
+            return Ok(None);
+        }
         let Some(tags) = value::niche_variant_tags(table, variants.as_slice(), niche, bits) else {
             return Ok(None);
         };
@@ -1902,6 +1943,30 @@ impl JsCx<'_> {
         let Some(payload_bits) = self.try_transmute(field.ty, to, payload_input, depth + 1)? else {
             return Ok(None);
         };
+        // Symmetric identity elision for `ZeroNicheU32 -> u32` (`$n === 0 ? 0 : $n` -> `value`)
+        // and `ZeroNicheU32 -> i32` (`$n === 0 ? 0 : $n | 0` -> `value | 0`).
+        let tag_is_bound = value::tag_expr(repr, bound.clone()) == bound;
+        if tag_is_bound
+            && payload_bits == bound
+            && niche_cases
+                .iter()
+                .all(|(tag_lit, niche_lit)| tag_lit == niche_lit)
+        {
+            return Ok(Some(value));
+        }
+        if tag_is_bound
+            && matches!(
+                &payload_bits,
+                Expr::Binary(BinOp::BitOr, lhs, rhs)
+                    if **lhs == bound && matches!(rhs.as_ref(), Expr::Num(n) if *n == 0.0)
+            )
+            && niche_cases.iter().all(|(tag_lit, niche_lit)| {
+                matches!(tag_lit, Expr::Num(a) if *a == 0.0)
+                    && matches!(niche_lit, Expr::Num(b) if *b == 0.0)
+            })
+        {
+            return Ok(Some(jsast::i32_wrap(value)));
+        }
         let mut encoded = payload_bits;
         for (tag_lit, niche_lit) in niche_cases.into_iter().rev() {
             let is_variant = jsast::binary(

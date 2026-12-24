@@ -1,13 +1,16 @@
 use super::field_refs::field_slot_key_of;
 use super::*;
-use mires_jir_ssa::repr::{FuncBuilder, OpKind, RTerm};
+use mires_jir_ssa::repr::{BlockTarget, FuncBuilder, OpKind, Proj, RCallee, RTerm, Root};
 use mires_object::index_vec::IndexVec;
 use mires_object::jir::interns::Interns;
 use mires_object::jir::origin::{CallerLocation, OriginId};
-use mires_object::jir::semantic::{AbiSignature, ItemId, Signature};
+use mires_object::jir::semantic::{
+    AbiSignature, BinaryOp, CallSemantic, CastKind, ConstTree, ItemId, Signature, StandardOperation,
+};
 use mires_object::jir::types::{
-    IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts, NominalAbi, PinnedBoundary, PointerForm,
-    StructMeta, TypeDescriptor,
+    FieldDescriptor, FieldIdx, FieldKey, HeapAllocator, IntFacts, IntWidth, JsFacts, JsShape,
+    LayoutFacts, NominalAbi, PinnedBoundary, PointerForm, StructCandidate, StructMeta,
+    TransparentField, TypeDescriptor,
 };
 
 fn mk_desc(
@@ -171,6 +174,1458 @@ fn ptr_offset_from_intrinsics_record_observed_slot_ptrs_and_boxed_refs() {
         assert!(
             acc.boxed.boxed_defs.contains(&adt_def),
             "`{intr_name}` on `&BoxedPair` must mark `BoxedPair` as boxed"
+        );
+    }
+}
+
+fn mk_struct_desc(
+    id: TypeId,
+    def: DefinitionId,
+    name: mires_object::jir::interns::StrId,
+    fields: Vec<FieldDescriptor>,
+    size: u64,
+    is_indirect: bool,
+    meta: StructMeta,
+) -> TypeDescriptor {
+    let mut fvec = IndexVec::new();
+    for f in fields {
+        fvec.push(f);
+    }
+    mk_desc(
+        id,
+        TypeKind::Adt {
+            def,
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name,
+                fields: fvec,
+                meta,
+            },
+        },
+        size,
+        is_indirect,
+        None,
+    )
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "parameterized test covering six in-place RawView soundness modes"
+)]
+fn raw_view_direct_slot_in_place_access_elides_slot_and_fails_closed_on_intervening_mutation() {
+    #[derive(Clone, Copy)]
+    enum Mode {
+        SameBlockRead,
+        SameBlockWrite,
+        SameBlockAtomic,
+        InterveningStoreThrough,
+        CrossBlockRead,
+        EscapeExposeProvenance,
+    }
+
+    let run = |mode: Mode| -> BoxScanAcc {
+        let mut interns = Interns::new();
+        let o0 = OriginId(0);
+        let u32_ty = TypeId(1);
+        let unit_ty = TypeId(2);
+        let const_u32_ty = TypeId(3);
+        let mut_u32_ty = TypeId(4);
+        let ref_mut_u32_ty = TypeId(5);
+        let container_ty = TypeId(6);
+        let ref_container_ty = TypeId(7);
+        let mut_container_ty = TypeId(8);
+        let container_def = DefinitionId {
+            crate_id: 2,
+            local_hash: 101,
+        };
+        let s_container = interns.intern_str("CellHolder");
+        let s_val = interns.intern_str("val");
+        let s_other = interns.intern_str("other");
+        let s_atomic_load = interns.intern_str("atomic_load_relaxed");
+
+        interns.types.insert(mk_desc(
+            u32_ty,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+            None,
+        ));
+        interns.types.insert(mk_desc(
+            unit_ty,
+            TypeKind::Tuple(Vec::new()),
+            0,
+            false,
+            None,
+        ));
+        interns.types.insert(mk_desc(
+            const_u32_ty,
+            TypeKind::RawPointer {
+                mutable: false,
+                pointee: u32_ty,
+            },
+            4,
+            false,
+            Some(PointerForm::Slot),
+        ));
+        interns.types.insert(mk_desc(
+            mut_u32_ty,
+            TypeKind::RawPointer {
+                mutable: true,
+                pointee: u32_ty,
+            },
+            4,
+            false,
+            Some(PointerForm::Slot),
+        ));
+        interns.types.insert(mk_desc(
+            ref_mut_u32_ty,
+            TypeKind::Reference {
+                mutable: true,
+                pointee: u32_ty,
+            },
+            4,
+            false,
+            Some(PointerForm::Slot),
+        ));
+        interns.types.insert(mk_struct_desc(
+            container_ty,
+            container_def,
+            s_container,
+            vec![
+                FieldDescriptor {
+                    key: FieldKey::Name(s_val),
+                    ty: u32_ty,
+                    offset: 0,
+                },
+                FieldDescriptor {
+                    key: FieldKey::Name(s_other),
+                    ty: u32_ty,
+                    offset: 4,
+                },
+            ],
+            8,
+            true,
+            StructMeta::default(),
+        ));
+        interns.types.insert(mk_desc(
+            ref_container_ty,
+            TypeKind::Reference {
+                mutable: false,
+                pointee: container_ty,
+            },
+            4,
+            false,
+            Some(PointerForm::Thin),
+        ));
+        interns.types.insert(mk_desc(
+            mut_container_ty,
+            TypeKind::RawPointer {
+                mutable: true,
+                pointee: container_ty,
+            },
+            4,
+            false,
+            Some(PointerForm::Slot),
+        ));
+
+        let item = ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: 1,
+            },
+            instantiation: 0,
+        };
+        let args = vec![ref_container_ty, mut_container_ty, container_ty];
+        let sig = Signature {
+            abi: AbiSignature {
+                parameters: args.len() as u16,
+                ..AbiSignature::default()
+            },
+            arguments: args,
+            result: u32_ty,
+        };
+        let mut fb = FuncBuilder::new(item, sig);
+        let p_ref = fb.param(ref_container_ty, o0);
+        let p_mut = fb.param(mut_container_ty, o0);
+        let p_new = fb.param(container_ty, o0);
+        let raw_f = fb.op(
+            FuncBuilder::ENTRY,
+            OpKind::RawView {
+                root: Root::Value(p_ref),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: u32_ty,
+                    },
+                ],
+                mutable: false,
+            },
+            const_u32_ty,
+            o0,
+        );
+        let raw_mut = fb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: raw_f,
+                from: const_u32_ty,
+                to: mut_u32_ty,
+            },
+            mut_u32_ty,
+            o0,
+        );
+        match mode {
+            Mode::SameBlockRead => {
+                let loaded = fb.op(FuncBuilder::ENTRY, OpKind::Deref(raw_mut), u32_ty, o0);
+                fb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(loaded)));
+            }
+            Mode::SameBlockWrite => {
+                let reborrow = fb.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::BorrowView {
+                        root: Root::Value(raw_mut),
+                        path: vec![Proj::Deref],
+                        mutable: true,
+                    },
+                    ref_mut_u32_ty,
+                    o0,
+                );
+                let c7 = fb.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 7,
+                        width: IntWidth::W32,
+                    }),
+                    u32_ty,
+                    o0,
+                );
+                fb.effect(
+                    FuncBuilder::ENTRY,
+                    OpKind::StoreThrough {
+                        ptr: reborrow,
+                        v: c7,
+                    },
+                    o0,
+                );
+                fb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(c7)));
+            }
+            Mode::SameBlockAtomic => {
+                let loaded = fb.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::Intrinsic {
+                        name: s_atomic_load,
+                        types: vec![u32_ty],
+                        args: vec![raw_mut],
+                        fallback: None,
+                        track_caller: CallerLocation::None,
+                    },
+                    u32_ty,
+                    o0,
+                );
+                fb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(loaded)));
+            }
+            Mode::InterveningStoreThrough => {
+                fb.effect(
+                    FuncBuilder::ENTRY,
+                    OpKind::StoreThrough {
+                        ptr: p_mut,
+                        v: p_new,
+                    },
+                    o0,
+                );
+                let loaded = fb.op(FuncBuilder::ENTRY, OpKind::Deref(raw_mut), u32_ty, o0);
+                fb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(loaded)));
+            }
+            Mode::CrossBlockRead => {
+                let bb1 = fb.block();
+                let p_bb1 = fb.block_param(bb1, mut_u32_ty, o0);
+                fb.terminate(
+                    FuncBuilder::ENTRY,
+                    RTerm::Goto(BlockTarget {
+                        block: bb1,
+                        args: vec![raw_mut],
+                    }),
+                );
+                let loaded = fb.op(bb1, OpKind::Deref(p_bb1), u32_ty, o0);
+                fb.terminate(bb1, RTerm::Return(Some(loaded)));
+            }
+            Mode::EscapeExposeProvenance => {
+                let addr = fb.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::Cast {
+                        kind: CastKind::PointerExposeProvenance,
+                        v: raw_mut,
+                        from: mut_u32_ty,
+                        to: u32_ty,
+                    },
+                    u32_ty,
+                    o0,
+                );
+                fb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(addr)));
+            }
+        }
+        let func = fb.finish();
+        let mut acc = BoxScanAcc::default();
+        scan_func_for_boxes(&func, &interns.types, &interns, false, &mut acc);
+        acc
+    };
+
+    let u32_key = FieldSlotKey::Int(IntWidth::W32, false);
+    let container_def = DefinitionId {
+        crate_id: 2,
+        local_hash: 101,
+    };
+
+    for (label, mode) in [
+        ("SameBlockRead", Mode::SameBlockRead),
+        ("SameBlockWrite", Mode::SameBlockWrite),
+        ("SameBlockAtomic", Mode::SameBlockAtomic),
+    ] {
+        let acc = run(mode);
+        assert!(
+            acc.ref_to_raw_slot_ptrs.is_empty(),
+            "{label}: in-place direct field access must not poison ref_to_raw_slot_ptrs"
+        );
+        assert!(
+            acc.field_slot_containers.is_empty(),
+            "{label}: in-place direct field access must not poison field_slot_containers"
+        );
+        assert!(
+            acc.raw_field_projected.boxed_defs.is_empty(),
+            "{label}: same-block mutation-free RawView must not mark raw_field_projected"
+        );
+    }
+
+    for (label, mode) in [
+        ("InterveningStoreThrough", Mode::InterveningStoreThrough),
+        ("CrossBlockRead", Mode::CrossBlockRead),
+    ] {
+        let acc = run(mode);
+        assert!(
+            acc.ref_to_raw_slot_ptrs.is_empty(),
+            "{label}: address-free in-place read still does not observe slot identity"
+        );
+        assert!(
+            acc.raw_field_projected.boxed_defs.contains(&container_def),
+            "{label}: intervening mutation or cross-block use MUST retain raw_field_projected"
+        );
+    }
+
+    let escaped = run(Mode::EscapeExposeProvenance);
+    assert!(
+        escaped.ref_to_raw_slot_ptrs.contains(&u32_key),
+        "PointerExposeProvenance must record ref_to_raw_slot_ptrs"
+    );
+    assert!(
+        escaped
+            .field_slot_containers
+            .get(&u32_key)
+            .is_some_and(|s| s.boxed_defs.contains(&container_def)),
+        "PointerExposeProvenance must record container in field_slot_containers"
+    );
+    assert!(
+        escaped
+            .raw_field_projected
+            .boxed_defs
+            .contains(&container_def),
+        "PointerExposeProvenance must retain raw_field_projected"
+    );
+}
+
+#[test]
+fn single_elem_identity_array_transmute_does_not_box_and_mismatched_elem_fails_closed() {
+    let mut interns = Interns::new();
+    let o0 = OriginId(0);
+    let peer_def = DefinitionId {
+        crate_id: 3,
+        local_hash: 77,
+    };
+    let mu_def = DefinitionId {
+        crate_id: 3,
+        local_hash: 78,
+    };
+    let s_peer = interns.intern_str("Peer");
+    let s_mu = interns.intern_str("MaybeUninit");
+    let s_f0 = interns.intern_str("f0");
+    let u32_ty = TypeId(1);
+    let peer_ty = TypeId(2);
+    let ref_peer_ty = TypeId(3);
+    let raw_peer_ty = TypeId(4);
+    let mu_ref_peer_ty = TypeId(5);
+    let arr_mu_ref_ty = TypeId(6);
+    let arr_raw_peer_ty = TypeId(7);
+
+    interns.types.insert(mk_desc(
+        u32_ty,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        4,
+        false,
+        None,
+    ));
+    interns.types.insert(mk_struct_desc(
+        peer_ty,
+        peer_def,
+        s_peer,
+        vec![FieldDescriptor {
+            key: FieldKey::Name(s_f0),
+            ty: u32_ty,
+            offset: 0,
+        }],
+        4,
+        true,
+        StructMeta::default(),
+    ));
+    interns.types.insert(mk_desc(
+        ref_peer_ty,
+        TypeKind::Reference {
+            mutable: false,
+            pointee: peer_ty,
+        },
+        4,
+        false,
+        Some(PointerForm::Thin),
+    ));
+    interns.types.insert(mk_desc(
+        raw_peer_ty,
+        TypeKind::RawPointer {
+            mutable: false,
+            pointee: peer_ty,
+        },
+        4,
+        false,
+        Some(PointerForm::Slot),
+    ));
+    let mut mu_desc = mk_desc(
+        mu_ref_peer_ty,
+        TypeKind::Adt {
+            def: mu_def,
+            args: vec![ref_peer_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Union {
+                name: s_mu,
+                fields: IndexVec::from_iter([FieldDescriptor {
+                    key: FieldKey::Transparent,
+                    ty: ref_peer_ty,
+                    offset: 0,
+                }]),
+                opaque: false,
+            },
+        },
+        4,
+        false,
+        Some(PointerForm::Thin),
+    );
+    mu_desc.js.transparent = Some(TransparentField {
+        field: FieldIdx(0),
+        ty: ref_peer_ty,
+    });
+    mu_desc.js.peeled = ref_peer_ty;
+    interns.types.insert(mu_desc);
+    interns.types.insert(mk_desc(
+        arr_mu_ref_ty,
+        TypeKind::Array {
+            element: mu_ref_peer_ty,
+            length: 1,
+        },
+        4,
+        true,
+        None,
+    ));
+    interns.types.insert(mk_desc(
+        arr_raw_peer_ty,
+        TypeKind::Array {
+            element: raw_peer_ty,
+            length: 1,
+        },
+        4,
+        true,
+        None,
+    ));
+
+    let run = |to_ty: TypeId| -> BoxScanAcc {
+        let item = ItemId {
+            definition: DefinitionId {
+                crate_id: 3,
+                local_hash: 1,
+            },
+            instantiation: 0,
+        };
+        let sig = Signature {
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+            arguments: vec![ref_peer_ty],
+            result: to_ty,
+        };
+        let mut fb = FuncBuilder::new(item, sig);
+        let p = fb.param(ref_peer_ty, o0);
+        let arr = fb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: p,
+                from: ref_peer_ty,
+                to: to_ty,
+            },
+            to_ty,
+            o0,
+        );
+        fb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(arr)));
+        let func = fb.finish();
+        let mut acc = BoxScanAcc::default();
+        scan_func_for_boxes(&func, &interns.types, &interns, false, &mut acc);
+        acc
+    };
+
+    let clean = run(arr_mu_ref_ty);
+    assert!(
+        clean.boxed.boxed_defs.is_empty() && clean.needs_weakmap_box.is_empty(),
+        "&Peer -> [MaybeUninit<&Peer>; 1] must not mark Peer as boxed"
+    );
+
+    let raw_arr = run(arr_raw_peer_ty);
+    assert!(
+        raw_arr.boxed.boxed_defs.contains(&peer_def),
+        "&Peer -> [*const Peer; 1] must fail closed and mark Peer as boxed"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "parameterized test covering global/custom allocator and non-dealloc dyn raw casts"
+)]
+fn raw_dyn_global_dealloc_does_not_set_dyn_unref_and_custom_alloc_fails_closed() {
+    #[derive(Clone, Copy)]
+    enum DeallocCase {
+        TypedDeallocRaw,
+        ManagedDeallocGlobal,
+        ManagedDeallocCustom,
+        NonDeallocCall,
+    }
+
+    let run = |case: DeallocCase| -> (BoxScanAcc, DefinitionId, DefinitionId) {
+        let mut interns = Interns::new();
+        let o0 = OriginId(0);
+        let u8_ty = TypeId(1);
+        let unit_ty = TypeId(2);
+        let str_def = DefinitionId {
+            crate_id: 4,
+            local_hash: 10,
+        };
+        let boxed_def = DefinitionId {
+            crate_id: 4,
+            local_hash: 11,
+        };
+        let box_def = DefinitionId {
+            crate_id: 4,
+            local_hash: 12,
+        };
+        let global_def = DefinitionId {
+            crate_id: 4,
+            local_hash: 13,
+        };
+        let custom_def = DefinitionId {
+            crate_id: 4,
+            local_hash: 14,
+        };
+        let trait_def = DefinitionId {
+            crate_id: 4,
+            local_hash: 15,
+        };
+        let str_ty = TypeId(3);
+        let boxed_ty = TypeId(4);
+        let ref_mut_str_ty = TypeId(5);
+        let dyn_ty = TypeId(6);
+        let ref_mut_dyn_ty = TypeId(7);
+        let mut_dyn_ty = TypeId(8);
+        let mut_u8_ty = TypeId(9);
+        let global_ty = TypeId(10);
+        let custom_ty = TypeId(11);
+        let ref_global_ty = TypeId(12);
+        let ref_custom_ty = TypeId(13);
+        let box_concrete_ty = TypeId(14);
+        let box_dyn_ty = TypeId(15);
+        let mut_boxed_ty = TypeId(16);
+
+        let s_str = interns.intern_str("MyString");
+        let s_boxed = interns.intern_str("BoxedVal");
+        let s_box = interns.intern_str("Box");
+        let s_global = interns.intern_str("alloc::alloc::Global");
+        let s_custom = interns.intern_str("app::CustomAlloc");
+        let s_f0 = interns.intern_str("f0");
+        let s_dealloc_managed = interns.intern_str("alloc$alloc$impl_9_deallocate_managed$h1");
+        let s_typed_dealloc = interns.intern_str("alloc$alloc$mires_typed_dealloc_raw$h1");
+        let s_evil = interns.intern_str("app$observe_raw_u8");
+
+        interns.types.insert(mk_desc(
+            u8_ty,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            1,
+            false,
+            None,
+        ));
+        interns.types.insert(mk_desc(
+            unit_ty,
+            TypeKind::Tuple(Vec::new()),
+            0,
+            false,
+            None,
+        ));
+        interns.types.insert(mk_struct_desc(
+            str_ty,
+            str_def,
+            s_str,
+            vec![FieldDescriptor {
+                key: FieldKey::Name(s_f0),
+                ty: u8_ty,
+                offset: 0,
+            }],
+            4,
+            true,
+            StructMeta::default(),
+        ));
+        interns.types.insert(mk_struct_desc(
+            boxed_ty,
+            boxed_def,
+            s_boxed,
+            vec![FieldDescriptor {
+                key: FieldKey::Name(s_f0),
+                ty: u8_ty,
+                offset: 0,
+            }],
+            4,
+            true,
+            StructMeta::default(),
+        ));
+        interns.types.insert(mk_desc(
+            ref_mut_str_ty,
+            TypeKind::Reference {
+                mutable: true,
+                pointee: str_ty,
+            },
+            4,
+            false,
+            Some(PointerForm::Thin),
+        ));
+        interns.types.insert(mk_desc(
+            dyn_ty,
+            TypeKind::Dynamic {
+                principal: Some(trait_def),
+                auto: Vec::new(),
+            },
+            0,
+            true,
+            None,
+        ));
+        interns.types.insert(mk_desc(
+            ref_mut_dyn_ty,
+            TypeKind::Reference {
+                mutable: true,
+                pointee: dyn_ty,
+            },
+            8,
+            false,
+            Some(PointerForm::FatDyn),
+        ));
+        interns.types.insert(mk_desc(
+            mut_dyn_ty,
+            TypeKind::RawPointer {
+                mutable: true,
+                pointee: dyn_ty,
+            },
+            8,
+            false,
+            Some(PointerForm::FatDyn),
+        ));
+        interns.types.insert(mk_desc(
+            mut_u8_ty,
+            TypeKind::RawPointer {
+                mutable: true,
+                pointee: u8_ty,
+            },
+            4,
+            false,
+            Some(PointerForm::Slot),
+        ));
+        interns.types.insert(mk_desc(
+            mut_boxed_ty,
+            TypeKind::RawPointer {
+                mutable: true,
+                pointee: boxed_ty,
+            },
+            4,
+            false,
+            Some(PointerForm::Slot),
+        ));
+        let mut g_desc = mk_struct_desc(
+            global_ty,
+            global_def,
+            s_global,
+            Vec::new(),
+            0,
+            false,
+            StructMeta::default(),
+        );
+        g_desc.name = Some(s_global);
+        interns.types.insert(g_desc);
+        let mut c_desc = mk_struct_desc(
+            custom_ty,
+            custom_def,
+            s_custom,
+            Vec::new(),
+            0,
+            false,
+            StructMeta::default(),
+        );
+        c_desc.name = Some(s_custom);
+        interns.types.insert(c_desc);
+        interns.types.insert(mk_desc(
+            ref_global_ty,
+            TypeKind::Reference {
+                mutable: false,
+                pointee: global_ty,
+            },
+            4,
+            false,
+            Some(PointerForm::Thin),
+        ));
+        interns.types.insert(mk_desc(
+            ref_custom_ty,
+            TypeKind::Reference {
+                mutable: false,
+                pointee: custom_ty,
+            },
+            4,
+            false,
+            Some(PointerForm::Thin),
+        ));
+        interns.types.insert(mk_struct_desc(
+            box_concrete_ty,
+            box_def,
+            s_box,
+            vec![FieldDescriptor {
+                key: FieldKey::Name(s_f0),
+                ty: mut_boxed_ty,
+                offset: 0,
+            }],
+            4,
+            false,
+            StructMeta {
+                candidate: StructCandidate::Box(HeapAllocator::Global),
+                ..StructMeta::default()
+            },
+        ));
+        interns.types.insert(mk_struct_desc(
+            box_dyn_ty,
+            box_def,
+            s_box,
+            vec![FieldDescriptor {
+                key: FieldKey::Name(s_f0),
+                ty: mut_dyn_ty,
+                offset: 0,
+            }],
+            8,
+            false,
+            StructMeta {
+                candidate: StructCandidate::Box(HeapAllocator::Global),
+                ..StructMeta::default()
+            },
+        ));
+
+        let item = ItemId {
+            definition: DefinitionId {
+                crate_id: 4,
+                local_hash: 1,
+            },
+            instantiation: 0,
+        };
+        let args = vec![
+            ref_mut_str_ty,
+            box_concrete_ty,
+            mut_dyn_ty,
+            ref_global_ty,
+            ref_custom_ty,
+        ];
+        let sig = Signature {
+            abi: AbiSignature {
+                parameters: args.len() as u16,
+                ..AbiSignature::default()
+            },
+            arguments: args,
+            result: unit_ty,
+        };
+        let mut fb = FuncBuilder::new(item, sig);
+        let p_str = fb.param(ref_mut_str_ty, o0);
+        let p_box = fb.param(box_concrete_ty, o0);
+        let p_dyn = fb.param(mut_dyn_ty, o0);
+        let p_global = fb.param(ref_global_ty, o0);
+        let p_custom = fb.param(ref_custom_ty, o0);
+        // Unsize `&mut MyString -> &mut dyn Trait` (non-raw) and `Box<BoxedVal> -> Box<dyn Trait>` (raw).
+        let _u_str = fb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind: CastKind::PointerCoercion,
+                v: p_str,
+                from: ref_mut_str_ty,
+                to: ref_mut_dyn_ty,
+            },
+            ref_mut_dyn_ty,
+            o0,
+        );
+        let _u_box = fb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind: CastKind::PointerCoercion,
+                v: p_box,
+                from: box_concrete_ty,
+                to: box_dyn_ty,
+            },
+            box_dyn_ty,
+            o0,
+        );
+        let raw_u8 = fb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: p_dyn,
+                from: mut_dyn_ty,
+                to: mut_u8_ty,
+            },
+            mut_u8_ty,
+            o0,
+        );
+        let dummy_callee = ItemId {
+            definition: DefinitionId {
+                crate_id: 4,
+                local_hash: 99,
+            },
+            instantiation: 0,
+        };
+        match case {
+            DeallocCase::TypedDeallocRaw => {
+                fb.effect(
+                    FuncBuilder::ENTRY,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: dummy_callee,
+                            link_name: s_typed_dealloc,
+                        },
+                        args: vec![raw_u8],
+                        semantic: CallSemantic::Standard(StandardOperation::TypedDeallocRaw),
+                        track_caller: CallerLocation::None,
+                    },
+                    o0,
+                );
+            }
+            DeallocCase::ManagedDeallocGlobal => {
+                fb.effect(
+                    FuncBuilder::ENTRY,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: dummy_callee,
+                            link_name: s_dealloc_managed,
+                        },
+                        args: vec![p_global, raw_u8],
+                        semantic: CallSemantic::Ordinary,
+                        track_caller: CallerLocation::None,
+                    },
+                    o0,
+                );
+            }
+            DeallocCase::ManagedDeallocCustom => {
+                fb.effect(
+                    FuncBuilder::ENTRY,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: dummy_callee,
+                            link_name: s_dealloc_managed,
+                        },
+                        args: vec![p_custom, raw_u8],
+                        semantic: CallSemantic::Ordinary,
+                        track_caller: CallerLocation::None,
+                    },
+                    o0,
+                );
+            }
+            DeallocCase::NonDeallocCall => {
+                fb.effect(
+                    FuncBuilder::ENTRY,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: dummy_callee,
+                            link_name: s_evil,
+                        },
+                        args: vec![raw_u8],
+                        semantic: CallSemantic::Ordinary,
+                        track_caller: CallerLocation::None,
+                    },
+                    o0,
+                );
+            }
+        }
+        fb.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        let func = fb.finish();
+        let mut acc = BoxScanAcc::default();
+        scan_func_for_boxes(&func, &interns.types, &interns, false, &mut acc);
+        (acc, str_def, boxed_def)
+    };
+
+    for (label, case) in [
+        ("TypedDeallocRaw", DeallocCase::TypedDeallocRaw),
+        ("ManagedDeallocGlobal", DeallocCase::ManagedDeallocGlobal),
+    ] {
+        let (acc, str_def, boxed_def) = run(case);
+        assert!(
+            !acc.any_dyn_unref,
+            "{label}: dealloc-only `*mut dyn -> *mut u8` must not set any_dyn_unref"
+        );
+        let unreg = acc.clone().finalize(BoxFinalizeCtx {
+            typed_heap_enabled: true,
+            raw_alloc_reach: RawAllocReach::None,
+            byte_views: ByteViewPlan::proxy_free_elide_scalar(),
+            has_fallback_fn: false,
+        });
+        assert!(
+            !unreg.boxed_defs.contains(&str_def) && !unreg.boxed_defs.contains(&boxed_def),
+            "{label}: Unregistered mode must leave both &mut dyn and Box<dyn> unboxed"
+        );
+        // Under BlkRegistered (`typed_heap_enabled = false`), raw `Box<BoxedVal> -> Box<dyn>`
+        // must still retain `BoxedVal` via `copy_one_boxed` for `_blk` recovery on drop, while
+        // non-raw `&mut MyString -> &mut dyn` remains unboxed.
+        let blk = acc.finalize(BoxFinalizeCtx {
+            typed_heap_enabled: false,
+            raw_alloc_reach: RawAllocReach::General,
+            byte_views: ByteViewPlan::proxy_free_elide_scalar(),
+            has_fallback_fn: false,
+        });
+        assert!(
+            blk.boxed_defs.contains(&boxed_def),
+            "{label}: BlkRegistered must keep raw-unsized BoxedVal boxed for _blk recovery"
+        );
+        assert!(
+            !blk.boxed_defs.contains(&str_def),
+            "{label}: BlkRegistered must not box non-raw &mut MyString without real dyn_unref"
+        );
+    }
+
+    for (label, case) in [
+        ("ManagedDeallocCustom", DeallocCase::ManagedDeallocCustom),
+        ("NonDeallocCall", DeallocCase::NonDeallocCall),
+    ] {
+        let (acc, str_def, _) = run(case);
+        assert!(
+            acc.any_dyn_unref,
+            "{label}: custom allocator or non-dealloc call MUST fail closed and set any_dyn_unref"
+        );
+        let fin = acc.finalize(BoxFinalizeCtx {
+            typed_heap_enabled: true,
+            raw_alloc_reach: RawAllocReach::None,
+            byte_views: ByteViewPlan::proxy_free_elide_scalar(),
+            has_fallback_fn: false,
+        });
+        assert!(
+            fin.boxed_defs.contains(&str_def),
+            "{label}: real dyn_unref must box dyn_unsized MyString"
+        );
+    }
+}
+
+#[test]
+fn rc_only_prunes_identity_free_plain_struct_while_keeping_plain_box_only_false() {
+    let plain_vec_def = DefinitionId {
+        crate_id: 5,
+        local_hash: 1,
+    };
+    let weakmap_vec_def = DefinitionId {
+        crate_id: 5,
+        local_hash: 2,
+    };
+    let rc_inner_def = DefinitionId {
+        crate_id: 5,
+        local_hash: 3,
+    };
+
+    let mut acc = BoxScanAcc::default();
+    acc.boxed.boxed_defs.insert(plain_vec_def);
+    acc.boxed.boxed_defs.insert(weakmap_vec_def);
+    acc.needs_weakmap_box.insert(weakmap_vec_def);
+    acc.tail_adts.boxed_defs.insert(rc_inner_def);
+    acc.needs_weakmap_box.insert(rc_inner_def);
+
+    let fin = acc.finalize(BoxFinalizeCtx {
+        typed_heap_enabled: true,
+        raw_alloc_reach: RawAllocReach::RcSyncOnly,
+        byte_views: ByteViewPlan::proxy_free_elide_scalar(),
+        has_fallback_fn: false,
+    });
+    assert!(
+        !fin.boxed_defs.contains(&plain_vec_def),
+        "identity-free plain struct must be pruned under RawAllocReach::RcOnly"
+    );
+    assert!(
+        fin.boxed_defs.contains(&weakmap_vec_def),
+        "WeakMap-observed ADT must stay in boxed_defs under RawAllocReach::RcOnly"
+    );
+    assert!(
+        fin.boxed_defs.contains(&rc_inner_def),
+        "unsized-tail RcInner ADT must stay in boxed_defs under RawAllocReach::RcOnly"
+    );
+    assert!(
+        !fin.plain_box_only,
+        "plain_box_only must remain false whenever raw_alloc_reachable is true"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "parameterized test covering eight slice-decay and pointer-offset soundness cases"
+)]
+fn buffer_derived_slice_decay_and_offset_avoid_weakmap_and_unknown_or_ref_offset_fails_closed() {
+    #[derive(Clone, Copy)]
+    enum Case {
+        SliceDecayAndOffset,
+        NativeVecAsPtrOffset,
+        StdIntoIterBufOffset,
+        UserFakeIntoIterOffset,
+        ParamRawPtrOffset,
+        RefToRawPtrOffset,
+        SliceDecayThenPtrEq,
+        CrossTypePtrCast,
+    }
+
+    let run = |case: Case| -> (BoxScanAcc, DefinitionId) {
+        let mut interns = Interns::new();
+        let o0 = OriginId(0);
+        let alloc_crate = 8081u64;
+        let user_crate = 9999u64;
+        let elem_def = DefinitionId {
+            crate_id: alloc_crate,
+            local_hash: 400,
+        };
+        let other_def = DefinitionId {
+            crate_id: user_crate,
+            local_hash: 401,
+        };
+        let std_into_iter_def = DefinitionId {
+            crate_id: alloc_crate,
+            local_hash: 402,
+        };
+        let fake_into_iter_def = DefinitionId {
+            crate_id: user_crate,
+            local_hash: 403,
+        };
+        let usize_ty = TypeId(1);
+        let elem_ty = TypeId(2);
+        let other_ty = TypeId(3);
+        let ref_elem_ty = TypeId(4);
+        let ptr_elem_ty = TypeId(5);
+        let ptr_other_ty = TypeId(6);
+        let slice_elem_ty = TypeId(7);
+        let ptr_slice_elem_ty = TypeId(8);
+        let std_into_iter_ty = TypeId(9);
+        let fake_into_iter_ty = TypeId(10);
+        let bool_ty = TypeId(11);
+
+        let s_vec = interns.intern_str("Vec");
+        let s_other = interns.intern_str("Other");
+        let s_into_iter = interns.intern_str("IntoIter");
+        let s_buf = interns.intern_str("buf");
+        let s_cap = interns.intern_str("cap");
+        let s_pos = interns.intern_str("pos");
+        let s_end = interns.intern_str("end");
+        let s_as_ptr = interns.intern_str("alloc$vec$as_ptr");
+
+        interns.types.insert(mk_desc(
+            usize_ty,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+            None,
+        ));
+        interns
+            .types
+            .insert(mk_desc(bool_ty, TypeKind::Bool, 1, false, None));
+        // `elem_ty` doubles as both the target ADT and the `Vec<_, Global>` crate anchor.
+        interns.types.insert(mk_struct_desc(
+            elem_ty,
+            elem_def,
+            s_vec,
+            vec![FieldDescriptor {
+                key: FieldKey::Name(s_cap),
+                ty: usize_ty,
+                offset: 0,
+            }],
+            4,
+            true,
+            StructMeta {
+                candidate: StructCandidate::Vec(HeapAllocator::Global),
+                ..StructMeta::default()
+            },
+        ));
+        interns.types.insert(mk_struct_desc(
+            other_ty,
+            other_def,
+            s_other,
+            vec![FieldDescriptor {
+                key: FieldKey::Name(s_cap),
+                ty: usize_ty,
+                offset: 0,
+            }],
+            4,
+            true,
+            StructMeta::default(),
+        ));
+        interns.types.insert(mk_desc(
+            ref_elem_ty,
+            TypeKind::Reference {
+                mutable: false,
+                pointee: elem_ty,
+            },
+            4,
+            false,
+            Some(PointerForm::Thin),
+        ));
+        interns.types.insert(mk_desc(
+            ptr_elem_ty,
+            TypeKind::RawPointer {
+                mutable: false,
+                pointee: elem_ty,
+            },
+            4,
+            false,
+            Some(PointerForm::Slot),
+        ));
+        interns.types.insert(mk_desc(
+            ptr_other_ty,
+            TypeKind::RawPointer {
+                mutable: false,
+                pointee: other_ty,
+            },
+            4,
+            false,
+            Some(PointerForm::Slot),
+        ));
+        interns.types.insert(mk_desc(
+            slice_elem_ty,
+            TypeKind::Slice(elem_ty),
+            0,
+            true,
+            None,
+        ));
+        interns.types.insert(mk_desc(
+            ptr_slice_elem_ty,
+            TypeKind::RawPointer {
+                mutable: false,
+                pointee: slice_elem_ty,
+            },
+            8,
+            false,
+            Some(PointerForm::FatSlice),
+        ));
+        let into_iter_fields = || {
+            vec![
+                FieldDescriptor {
+                    key: FieldKey::Name(s_buf),
+                    ty: ptr_elem_ty,
+                    offset: 0,
+                },
+                FieldDescriptor {
+                    key: FieldKey::Name(s_cap),
+                    ty: usize_ty,
+                    offset: 4,
+                },
+                FieldDescriptor {
+                    key: FieldKey::Name(s_pos),
+                    ty: usize_ty,
+                    offset: 8,
+                },
+                FieldDescriptor {
+                    key: FieldKey::Name(s_end),
+                    ty: usize_ty,
+                    offset: 12,
+                },
+            ]
+        };
+        interns.types.insert(mk_struct_desc(
+            std_into_iter_ty,
+            std_into_iter_def,
+            s_into_iter,
+            into_iter_fields(),
+            16,
+            true,
+            StructMeta::default(),
+        ));
+        interns.types.insert(mk_struct_desc(
+            fake_into_iter_ty,
+            fake_into_iter_def,
+            s_into_iter,
+            into_iter_fields(),
+            16,
+            true,
+            StructMeta::default(),
+        ));
+
+        let item = ItemId {
+            definition: DefinitionId {
+                crate_id: user_crate,
+                local_hash: 1,
+            },
+            instantiation: 0,
+        };
+        let args = vec![
+            ptr_slice_elem_ty,
+            ref_elem_ty,
+            ptr_elem_ty,
+            std_into_iter_ty,
+            fake_into_iter_ty,
+            usize_ty,
+        ];
+        let sig = Signature {
+            abi: AbiSignature {
+                parameters: args.len() as u16,
+                ..AbiSignature::default()
+            },
+            arguments: args,
+            result: usize_ty,
+        };
+        let mut fb = FuncBuilder::new(item, sig);
+        let p_slice = fb.param(ptr_slice_elem_ty, o0);
+        let p_ref = fb.param(ref_elem_ty, o0);
+        let p_raw = fb.param(ptr_elem_ty, o0);
+        let p_std_ii = fb.param(std_into_iter_ty, o0);
+        let p_fake_ii = fb.param(fake_into_iter_ty, o0);
+        let p_idx = fb.param(usize_ty, o0);
+
+        match case {
+            Case::SliceDecayAndOffset => {
+                let ep = fb.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: p_slice,
+                        from: ptr_slice_elem_ty,
+                        to: ptr_elem_ty,
+                    },
+                    ptr_elem_ty,
+                    o0,
+                );
+                let _off = fb.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::Binary {
+                        op: BinaryOp::Offset,
+                        l: ep,
+                        r: p_idx,
+                        ty: ptr_elem_ty,
+                    },
+                    ptr_elem_ty,
+                    o0,
+                );
+            }
+            Case::NativeVecAsPtrOffset => {
+                let dummy = ItemId {
+                    definition: DefinitionId {
+                        crate_id: alloc_crate,
+                        local_hash: 999,
+                    },
+                    instantiation: 0,
+                };
+                let vp = fb.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: dummy,
+                            link_name: s_as_ptr,
+                        },
+                        args: vec![p_ref],
+                        semantic: CallSemantic::Standard(StandardOperation::NativeVecAsPtr),
+                        track_caller: CallerLocation::None,
+                    },
+                    ptr_elem_ty,
+                    o0,
+                );
+                let _off = fb.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::Binary {
+                        op: BinaryOp::Offset,
+                        l: vp,
+                        r: p_idx,
+                        ty: ptr_elem_ty,
+                    },
+                    ptr_elem_ty,
+                    o0,
+                );
+            }
+            Case::StdIntoIterBufOffset => {
+                let bp = fb.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::Field {
+                        base: p_std_ii,
+                        variant: None,
+                        field: 0,
+                    },
+                    ptr_elem_ty,
+                    o0,
+                );
+                let _off = fb.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::Binary {
+                        op: BinaryOp::Offset,
+                        l: bp,
+                        r: p_idx,
+                        ty: ptr_elem_ty,
+                    },
+                    ptr_elem_ty,
+                    o0,
+                );
+            }
+            Case::UserFakeIntoIterOffset => {
+                let bp = fb.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::Field {
+                        base: p_fake_ii,
+                        variant: None,
+                        field: 0,
+                    },
+                    ptr_elem_ty,
+                    o0,
+                );
+                let _off = fb.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::Binary {
+                        op: BinaryOp::Offset,
+                        l: bp,
+                        r: p_idx,
+                        ty: ptr_elem_ty,
+                    },
+                    ptr_elem_ty,
+                    o0,
+                );
+            }
+            Case::ParamRawPtrOffset => {
+                let _off = fb.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::Binary {
+                        op: BinaryOp::Offset,
+                        l: p_raw,
+                        r: p_idx,
+                        ty: ptr_elem_ty,
+                    },
+                    ptr_elem_ty,
+                    o0,
+                );
+            }
+            Case::RefToRawPtrOffset => {
+                let raw = fb.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: p_ref,
+                        from: ref_elem_ty,
+                        to: ptr_elem_ty,
+                    },
+                    ptr_elem_ty,
+                    o0,
+                );
+                let _off = fb.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::Binary {
+                        op: BinaryOp::Offset,
+                        l: raw,
+                        r: p_idx,
+                        ty: ptr_elem_ty,
+                    },
+                    ptr_elem_ty,
+                    o0,
+                );
+            }
+            Case::SliceDecayThenPtrEq => {
+                let ep = fb.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: p_slice,
+                        from: ptr_slice_elem_ty,
+                        to: ptr_elem_ty,
+                    },
+                    ptr_elem_ty,
+                    o0,
+                );
+                let _eq = fb.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::Binary {
+                        op: BinaryOp::Eq,
+                        l: ep,
+                        r: ep,
+                        ty: ptr_elem_ty,
+                    },
+                    bool_ty,
+                    o0,
+                );
+            }
+            Case::CrossTypePtrCast => {
+                let _other = fb.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: p_raw,
+                        from: ptr_elem_ty,
+                        to: ptr_other_ty,
+                    },
+                    ptr_other_ty,
+                    o0,
+                );
+            }
+        }
+        fb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(p_idx)));
+        let func = fb.finish();
+        let mut acc = BoxScanAcc::default();
+        scan_func_for_boxes(&func, &interns.types, &interns, false, &mut acc);
+        (acc, elem_def)
+    };
+
+    for (label, case) in [
+        ("SliceDecayAndOffset", Case::SliceDecayAndOffset),
+        ("NativeVecAsPtrOffset", Case::NativeVecAsPtrOffset),
+        ("StdIntoIterBufOffset", Case::StdIntoIterBufOffset),
+    ] {
+        let (acc, elem_def) = run(case);
+        assert!(
+            !acc.needs_weakmap_box.contains(&elem_def),
+            "{label}: buffer-derived pointer decay/offset must not mark elem in needs_weakmap_box"
+        );
+    }
+
+    for (label, case) in [
+        ("UserFakeIntoIterOffset", Case::UserFakeIntoIterOffset),
+        ("ParamRawPtrOffset", Case::ParamRawPtrOffset),
+        ("RefToRawPtrOffset", Case::RefToRawPtrOffset),
+        ("SliceDecayThenPtrEq", Case::SliceDecayThenPtrEq),
+        ("CrossTypePtrCast", Case::CrossTypePtrCast),
+    ] {
+        let (acc, elem_def) = run(case);
+        assert!(
+            acc.needs_weakmap_box.contains(&elem_def),
+            "{label}: non-buffer offset, ptr equality, or cross-type cast MUST mark needs_weakmap_box"
         );
     }
 }

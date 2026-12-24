@@ -39,7 +39,9 @@ use mires_jsast::jsast::{self, BinOp, Expr};
 use mires_jsast::ptr;
 use mires_marker_abi::host::{HostIntrinsic, MapIntrinsic};
 pub use mires_marker_abi::host::{HOST_PREFIX, MAP_PREFIX};
-use mires_object::jir::semantic::{DefinitionId, HostPayload, ItemId, StandardOperation, TypeId};
+use mires_object::jir::semantic::{
+    CallSemantic, CastKind, ConstTree, DefinitionId, HostPayload, ItemId, StandardOperation, TypeId,
+};
 use mires_object::jir::types::{PointerForm, TypeKind, TypeTable};
 
 use crate::block::{self, Block};
@@ -219,6 +221,183 @@ pub fn lower_call(cx: &mut JsCx<'_>, op: &Op) -> Res<Expr> {
     }
 }
 
+/// Maximum fixed argument count folded directly from `HostIntrinsic::Invoke` with `undefined`
+/// receiver into a direct JS call `callee(a0, ...)`, avoiding `Reflect.apply` + array/slice
+/// allocation.
+const MAX_DIRECT_INVOKE_ARITY: usize = 4;
+
+/// Emits a strict-mode direct call with `this === undefined`, preserving indirect-call semantics
+/// when `callee` is a member/index reference or direct `eval`.
+fn direct_invoke_expr(callee: Expr, args: Vec<Expr>) -> Expr {
+    let needs_detach = matches!(callee, Expr::Member(..) | Expr::Index(..))
+        || matches!(&callee, Expr::Ident(name) if name == "eval");
+    let fn_expr = if needs_detach {
+        jsast::seq(vec![jsast::num(0.0), callee])
+    } else {
+        callee
+    };
+    jsast::call(fn_expr, args)
+}
+
+/// Returns `true` iff `val` (lowered as `expr`) is statically proven to evaluate to JS `undefined`.
+fn is_provably_undefined_host_val(cx: &JsCx<'_>, val: ValueId, expr: &Expr) -> bool {
+    if matches!(expr, Expr::Undefined) {
+        return true;
+    }
+    let mut cur = val;
+    for _ in 0..8 {
+        let Some(def) = cx.def_of(cur) else {
+            return false;
+        };
+        match &def.kind {
+            OpKind::Copy(inner) | OpKind::Move(inner) => cur = *inner,
+            OpKind::Call {
+                semantic: CallSemantic::Host(HostPayload::Marker { section, .. }),
+                args,
+                ..
+            } if args.is_empty() => {
+                return cx
+                    .interns
+                    .str(*section)
+                    .and_then(HostIntrinsic::from_section)
+                    == Some(HostIntrinsic::Undefined);
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Returns `true` iff `val` is a pure, side-effect-free `&[T]` / `*const [T]` expression whose
+/// statically known length is `0` (so skipping its materialization avoids allocating `$_c(_, 0)`).
+fn is_pure_empty_slice_val(cx: &JsCx<'_>, val: ValueId) -> bool {
+    let mut cur = val;
+    for _ in 0..8 {
+        let Some(def) = cx.def_of(cur) else {
+            return false;
+        };
+        match &def.kind {
+            OpKind::Copy(inner) | OpKind::Move(inner) => cur = *inner,
+            OpKind::Const(tree) => {
+                return match tree {
+                    ConstTree::SliceAddress { length: 0, .. }
+                    | ConstTree::StaticSlice { length: 0, .. } => true,
+                    ConstTree::Slice(e) | ConstTree::Aggregate(e) => e.is_empty(),
+                    ConstTree::Reference(inner) => {
+                        matches!(
+                            inner.as_ref(),
+                            ConstTree::Slice(e) | ConstTree::Aggregate(e) if e.is_empty()
+                        ) || matches!(
+                            inner.as_ref(),
+                            ConstTree::SliceAddress { length: 0, .. } | ConstTree::Unit
+                        )
+                    }
+                    _ => false,
+                };
+            }
+            OpKind::Cast {
+                kind: CastKind::PointerCoercion | CastKind::Subtype,
+                v: inner,
+                ..
+            } => {
+                let inner_is_zero_arr_ref = cx.ty_of(*inner).ok().is_some_and(|ty| {
+                    matches!(
+                        cx.table.get(cx.table.peeled(ty)).map(|d| &d.kind),
+                        Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. })
+                            if matches!(
+                                cx.table.get(cx.table.peeled(*pointee)).map(|d| &d.kind),
+                                Some(TypeKind::Array { length: 0, .. })
+                            )
+                    )
+                });
+                if inner_is_zero_arr_ref && is_pure_value_chain(cx, *inner) {
+                    return true;
+                }
+                return false;
+            }
+            OpKind::SliceView { ptr, len } => {
+                let len_zero = cx.def_of(*len).is_some_and(|op| {
+                    matches!(op.kind, OpKind::Const(ConstTree::Scalar { bits: 0, .. }))
+                });
+                return len_zero && is_pure_value_chain(cx, *ptr);
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn is_pure_value_chain(cx: &JsCx<'_>, mut val: ValueId) -> bool {
+    for _ in 0..8 {
+        let Some(def) = cx.def_of(val) else {
+            return cx.func.params().contains(&val);
+        };
+        match &def.kind {
+            OpKind::Const(_) => return true,
+            OpKind::Copy(inner) | OpKind::Move(inner) => val = *inner,
+            OpKind::BorrowView {
+                root: mires_jir_ssa::repr::Root::Value(inner),
+                ..
+            }
+            | OpKind::RawView {
+                root: mires_jir_ssa::repr::Root::Value(inner),
+                ..
+            } => val = *inner,
+            OpKind::BorrowView {
+                root: mires_jir_ssa::repr::Root::Cell(_),
+                ..
+            }
+            | OpKind::RawView {
+                root: mires_jir_ssa::repr::Root::Cell(_),
+                ..
+            } => return true,
+            OpKind::Aggregate { fields, .. } if fields.is_empty() => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Returns the statically known fixed element count `0..=MAX_DIRECT_INVOKE_ARITY` of a `&[JsValue]`
+/// slice SSA value when determinable from its defining cast or `SliceView`.
+fn fixed_slice_len_of(cx: &JsCx<'_>, mut val: ValueId) -> Option<usize> {
+    for _ in 0..8 {
+        let def = cx.def_of(val)?;
+        match &def.kind {
+            OpKind::Copy(inner) | OpKind::Move(inner) => val = *inner,
+            OpKind::Cast {
+                kind: CastKind::PointerCoercion | CastKind::Subtype,
+                v: inner,
+                ..
+            } => {
+                let inner_ty = cx.ty_of(*inner).ok()?;
+                if let Some(
+                    TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. },
+                ) = cx.table.get(cx.table.peeled(inner_ty)).map(|d| &d.kind)
+                {
+                    if let Some(TypeKind::Array { length, .. }) =
+                        cx.table.get(cx.table.peeled(*pointee)).map(|d| &d.kind)
+                    {
+                        let len = usize::try_from(*length).ok()?;
+                        return (len <= MAX_DIRECT_INVOKE_ARITY).then_some(len);
+                    }
+                }
+                return None;
+            }
+            OpKind::SliceView { len, .. } => {
+                let len_op = cx.def_of(*len)?;
+                if let OpKind::Const(ConstTree::Scalar { bits, .. }) = len_op.kind {
+                    let n = usize::try_from(bits).ok()?;
+                    return (n <= MAX_DIRECT_INVOKE_ARITY).then_some(n);
+                }
+                return None;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// Lowers a fixed argument-array call after its private-storage proof.
 pub fn lower_host(cx: &mut JsCx<'_>, op: &Op) -> Res<Expr> {
     let invalid = || decline(OpClass::Host, "unsupported payload-only host operation");
@@ -240,6 +419,68 @@ pub fn lower_host(cx: &mut JsCx<'_>, op: &Op) -> Res<Expr> {
     else {
         return Err(invalid());
     };
+    if intrinsic == HostIntrinsic::Invoke && args.len() == 3 {
+        let callee = cx.expr_of(args[0])?;
+        let receiver = cx.expr_of(args[1])?;
+        if is_provably_undefined_host_val(cx, args[1], &receiver) {
+            if *length == 0 {
+                return Ok(direct_invoke_expr(callee, Vec::new()));
+            }
+            let arr_expr = cx.expr_of(args[2])?;
+            let len = usize::try_from(*length).ok();
+            if let Some(n) = len.filter(|&n| n <= MAX_DIRECT_INVOKE_ARITY) {
+                match arr_expr {
+                    Expr::Array(elems)
+                        if elems.len() == n && elems.iter().all(|e| e.as_value().is_some()) =>
+                    {
+                        let direct_args = elems
+                            .into_iter()
+                            .filter_map(|e| match e {
+                                jsast::ArgOrElem::Value(v) => Some(v),
+                                jsast::ArgOrElem::Spread(_) => None,
+                            })
+                            .collect();
+                        return Ok(direct_invoke_expr(callee, direct_args));
+                    }
+                    Expr::Ident(_) => {
+                        let direct_args = (0..n)
+                            .map(|i| jsast::index(arr_expr.clone(), jsast::num(i as f64)))
+                            .collect();
+                        return Ok(direct_invoke_expr(callee, direct_args));
+                    }
+                    other => {
+                        let call = mires_jsast::host::HostCall::Invoke {
+                            callee,
+                            receiver,
+                            args: mires_jsast::host::HostArgList::Array(other),
+                        };
+                        return Ok(call.lower());
+                    }
+                }
+            }
+            let call = mires_jsast::host::HostCall::Invoke {
+                callee,
+                receiver,
+                args: mires_jsast::host::HostArgList::Array(arr_expr),
+            };
+            return Ok(call.lower());
+        }
+        let arr_expr = if *length == 0 {
+            let empty = Expr::Array(Vec::new());
+            if let Some(result) = op.result {
+                cx.record_allocation_origin(result, &empty);
+            }
+            empty
+        } else {
+            cx.expr_of(args[2])?
+        };
+        let call = mires_jsast::host::HostCall::Invoke {
+            callee,
+            receiver,
+            args: mires_jsast::host::HostArgList::Array(arr_expr),
+        };
+        return Ok(call.lower());
+    }
     let mut arguments = args
         .iter()
         .map(|arg| cx.expr_of(*arg))
@@ -280,6 +521,65 @@ pub fn lower_host(cx: &mut JsCx<'_>, op: &Op) -> Res<Expr> {
 // ---------------------------------------------------------------------------------------------
 // `mires.host.*`
 // ---------------------------------------------------------------------------------------------
+
+/// Lowers `HostIntrinsic::Invoke` marker calls, folding `undefined`-receiver calls with empty or
+/// small fixed-arity (`0..=4`) argument slices directly to `callee(a0, ...)` without `Reflect.apply`.
+fn lower_invoke_marker(cx: &mut JsCx<'_>, args: &[ValueId]) -> Res<Expr> {
+    let callee_raw = cx.expr_of(args[0])?;
+    let callee = host_argument(cx, args[0], callee_raw)?;
+    let receiver_raw = cx.expr_of(args[1])?;
+    let receiver = host_argument(cx, args[1], receiver_raw)?;
+    if is_provably_undefined_host_val(cx, args[1], &receiver) {
+        if is_pure_empty_slice_val(cx, args[2]) {
+            return Ok(direct_invoke_expr(callee, Vec::new()));
+        }
+        let slice_raw = cx.expr_of(args[2])?;
+        let slice_expr = host_argument(cx, args[2], slice_raw)?;
+        if let Some(sl) = super::ptr::parse_slice_literal(&slice_expr) {
+            if super::ast_util::is_zero_num(sl.off) {
+                if let Some(n) = super::ast_util::exact_u32(sl.len)
+                    .map(|v| v as usize)
+                    .filter(|&n| n <= MAX_DIRECT_INVOKE_ARITY)
+                {
+                    if let Expr::Array(elems) = sl.buf {
+                        if elems.len() == n && elems.iter().all(|e| e.as_value().is_some()) {
+                            let direct_args =
+                                elems.iter().filter_map(|e| e.as_value().cloned()).collect();
+                            return Ok(direct_invoke_expr(callee, direct_args));
+                        }
+                    }
+                }
+            }
+        }
+        if matches!(slice_expr, Expr::Ident(_)) {
+            if let Some(n) = fixed_slice_len_of(cx, args[2]) {
+                let direct_args = (0..n)
+                    .map(|i| {
+                        let buf = ptr::prop(slice_expr.clone(), ptr::PtrProp::Buf);
+                        let off = ptr::prop(slice_expr.clone(), ptr::PtrProp::Off);
+                        let idx = if i == 0 {
+                            off
+                        } else {
+                            jsast::binary(BinOp::Add, off, jsast::num(i as f64))
+                        };
+                        jsast::index(buf, idx)
+                    })
+                    .collect();
+                return Ok(direct_invoke_expr(callee, direct_args));
+            }
+        }
+        return mires_jsast::host::HostOperation::Invoke
+            .bind(vec![callee, receiver, slice_expr])
+            .map(mires_jsast::host::HostCall::lower)
+            .map_err(|error| decline(OpClass::Host, error.to_string()));
+    }
+    let slice_raw = cx.expr_of(args[2])?;
+    let slice_expr = host_argument(cx, args[2], slice_raw)?;
+    mires_jsast::host::HostOperation::Invoke
+        .bind(vec![callee, receiver, slice_expr])
+        .map(mires_jsast::host::HostCall::lower)
+        .map_err(|error| decline(OpClass::Host, error.to_string()))
+}
 
 /// Lowers one `mires-js` host marker.
 fn host_marker(
@@ -435,6 +735,10 @@ fn host_marker(
         && is_dominated_host_object(cx, op, args[0])
     {
         return Ok(jsast::boolean(false));
+    }
+
+    if intrinsic == HostIntrinsic::Invoke && args.len() == 3 {
+        return lower_invoke_marker(cx, args);
     }
 
     let values = values(cx)?;
@@ -774,7 +1078,10 @@ fn closure_thunk_parts(
         true => {
             let value = cx.expr_of(closure)?;
             match value {
-                Expr::Ident(_) => (None, Some(value)),
+                Expr::Ident(_) | Expr::Undefined => (None, Some(value)),
+                _ if cx.table.is_zst(ty) && !super::ast_util::expr_has_side_effect(&value) => {
+                    (None, Some(jsast::undefined()))
+                }
                 _ => {
                     let held_name = cx.alloc_temp();
                     let held = jsast::id(held_name.clone());
@@ -820,8 +1127,10 @@ fn closure_thunk_parts(
     raw_arguments.extend(params.iter().cloned().map(jsast::id));
     let call = convert_result(jsast::call(jsast::id(name.clone()), raw_arguments))?;
 
-    let needs_snapshot =
-        environment.is_some() && closure_needs_cycle_snapshot(cx, op, closure, setup.is_some());
+    let needs_snapshot = environment
+        .as_ref()
+        .is_some_and(|env| !matches!(env, Expr::Undefined))
+        && closure_needs_cycle_snapshot(cx, op, closure, setup.is_some());
     let arrow = match environment.clone().filter(|_| needs_snapshot) {
         Some(captured) => {
             let mut arguments = Vec::with_capacity(arity + 1);
@@ -1033,7 +1342,7 @@ fn closure_item(
 }
 
 /// Collects `Rc<T>` / `Arc<T>` types committed to `rcfree` from `cx.rc_cell_ops` + `cx.items`.
-fn committed_rcfree_types(cx: &JsCx<'_>) -> BTreeSet<TypeId> {
+pub(super) fn committed_rcfree_types(cx: &JsCx<'_>) -> BTreeSet<TypeId> {
     let mut out = BTreeSet::new();
     let Some(rc_cell_ops) = cx.plans.repr.rc_cell_ops else {
         return out;
@@ -1042,7 +1351,11 @@ fn committed_rcfree_types(cx: &JsCx<'_>) -> BTreeSet<TypeId> {
         let Some(inline) = rc_cell_ops.get(entry.name.as_str()) else {
             continue;
         };
-        if inline.rc_payload.is_none() {
+        if !inline
+            .rc_payload
+            .as_ref()
+            .is_some_and(crate::plan::rc_cell::RcPayloadKind::is_rcfree)
+        {
             continue;
         }
         let rc_ty = match inline.op {
@@ -1055,7 +1368,8 @@ fn committed_rcfree_types(cx: &JsCx<'_>) -> BTreeSet<TypeId> {
             | StandardOperation::RcFromString => entry.result,
             StandardOperation::RcDeref
             | StandardOperation::RcDrop
-            | StandardOperation::RcSameAlloc => entry
+            | StandardOperation::RcSameAlloc
+            | StandardOperation::RcPtrEq => entry
                 .arguments
                 .first()
                 .and_then(|&arg| value::pointee_of(cx.table, arg)),
@@ -1119,7 +1433,11 @@ pub(super) fn is_known_noop_drop_glue(cx: &JsCx<'_>, glue: &str) -> bool {
     }
     cx.plans.repr.rc_cell_ops.is_some_and(|ops| {
         ops.get(glue).is_some_and(|inline| {
-            inline.rc_payload.is_some() && inline.op == StandardOperation::RcDrop
+            inline
+                .rc_payload
+                .as_ref()
+                .is_some_and(crate::plan::rc_cell::RcPayloadKind::is_rcfree)
+                && inline.op == StandardOperation::RcDrop
         })
     })
 }
@@ -2662,6 +2980,15 @@ pub type DropGlueIndex = BTreeMap<TypeId, String>;
 
 /// The empty drop-glue index a [`JsCx`] built without a driver carries.
 pub static EMPTY_DROP_GLUE: &DropGlueIndex = &BTreeMap::new();
+
+/// Maps intercepted `Vec::{remove, swap_remove, insert, split_off}` `ItemId`s to their nested
+/// cold `#[inline(never)] fn assert_failed(index: usize, len: usize) -> !` helper `ItemId`, so
+/// cold OOB panics route through Rust's real panic formatting, panic hooks, and `#[track_caller]`
+/// location without keeping the whole `Vec` method body alive.
+pub type VecOobAssertIndex = BTreeMap<ItemId, ItemId>;
+
+/// The empty `Vec` OOB assert-helper index for standalone unit tests without stdlib bodies.
+pub static EMPTY_VEC_OOB_ASSERTS: &VecOobAssertIndex = &BTreeMap::new();
 
 #[cfg(test)]
 mod tests {
@@ -5954,6 +6281,285 @@ console.log("FAST_AST_MARKERS_OK");
         assert_eq!(
             jsast::expr_to_string(&lower_call(&mut cx_noop, op).unwrap()),
             "($a0) => cl_cap(cl, $a0)"
+        );
+    }
+
+    struct InvokeTestTypes {
+        interns: Interns,
+        s_invoke: mires_object::jir::interns::StrId,
+        s_undef: mires_object::jir::interns::StrId,
+        s_sym: mires_object::jir::interns::StrId,
+        t_js: TypeId,
+        t_ref_slice_js: TypeId,
+        t_arr0: TypeId,
+        t_arr2: TypeId,
+        t_ref_arr2: TypeId,
+    }
+
+    fn build_invoke_test_types() -> InvokeTestTypes {
+        use std::num::NonZeroU64;
+        let mut interns = Interns::new();
+        let s_invoke = interns.intern_str("mires.host.invoke");
+        let s_undef = interns.intern_str("mires.host.undefined");
+        let s_sym = interns.intern_str("invoke_marker");
+        let (t_js, t_slice_js, t_ref_slice_js, t_arr0, t_arr2, t_ref_arr2) = (
+            TypeId(10),
+            TypeId(11),
+            TypeId(12),
+            TypeId(13),
+            TypeId(14),
+            TypeId(15),
+        );
+        let sized4 = LayoutFacts::sized(4, NonZeroU64::new(4).unwrap());
+        let sized8 = LayoutFacts::sized(8, NonZeroU64::new(4).unwrap());
+        let mut add = |id, kind, layout| {
+            interns.intern_type(TypeDescriptor {
+                id,
+                name: None,
+                kind,
+                layout,
+                js: JsFacts::plain(id),
+            });
+        };
+        add(t_js, TypeKind::Opaque, sized4);
+        add(t_slice_js, TypeKind::Slice(t_js), LayoutFacts::default());
+        add(
+            t_arr0,
+            TypeKind::Array {
+                element: t_js,
+                length: 0,
+            },
+            LayoutFacts::zst(),
+        );
+        add(
+            t_arr2,
+            TypeKind::Array {
+                element: t_js,
+                length: 2,
+            },
+            sized8,
+        );
+        add(
+            t_ref_arr2,
+            TypeKind::Reference {
+                pointee: t_arr2,
+                mutable: false,
+            },
+            sized4,
+        );
+        let mut ref_slice_desc = TypeDescriptor {
+            id: t_ref_slice_js,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: t_slice_js,
+                mutable: false,
+            },
+            layout: sized8,
+            js: JsFacts::plain(t_ref_slice_js),
+        };
+        ref_slice_desc.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::FatSlice);
+        interns.intern_type(ref_slice_desc);
+        InvokeTestTypes {
+            interns,
+            s_invoke,
+            s_undef,
+            s_sym,
+            t_js,
+            t_ref_slice_js,
+            t_arr0,
+            t_arr2,
+            t_ref_arr2,
+        }
+    }
+
+    #[test]
+    fn folds_host_invoke_with_undefined_receiver_and_fixed_arity_to_direct_call() {
+        let InvokeTestTypes {
+            interns,
+            s_invoke,
+            s_undef,
+            s_sym,
+            t_js,
+            t_ref_slice_js,
+            t_arr0,
+            t_arr2,
+            t_ref_arr2,
+        } = build_invoke_test_types();
+
+        let mk_def = |h: u64| DefinitionId {
+            crate_id: 9,
+            local_hash: h,
+        };
+        let mk_item = |h: u64| ItemId {
+            definition: mk_def(h),
+            instantiation: 0,
+        };
+        let mut b = FuncBuilder::new(
+            mk_item(1),
+            Signature {
+                abi: AbiSignature {
+                    parameters: 4,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+                arguments: vec![t_js, t_js, t_js, t_js],
+                result: t_js,
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let f_val = b.param(t_js, NO_ORIGIN);
+        let this_val = b.param(t_js, NO_ORIGIN);
+        let a0 = b.param(t_js, NO_ORIGIN);
+        let a1 = b.param(t_js, NO_ORIGIN);
+
+        let mk_marker = |h: u64, section, args| OpKind::Call {
+            callee: RCallee::Direct {
+                item: mk_item(h),
+                link_name: s_sym,
+            },
+            args,
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Host(HostPayload::Marker {
+                section,
+                def: mk_def(h),
+                helpers: Vec::new(),
+            }),
+        };
+        let mk_host = |h: u64, args| OpKind::Host {
+            payload: HostPayload::Marker {
+                section: s_invoke,
+                def: mk_def(h),
+                helpers: Vec::new(),
+            },
+            args,
+        };
+        let undef = b.op(e, mk_marker(2, s_undef, Vec::new()), t_js, NO_ORIGIN);
+        // 1. Marker call with empty `SliceAddress { length: 0 }` + `undefined` receiver -> `f()`.
+        let empty_slice = b.op(
+            e,
+            OpKind::Const(ConstTree::SliceAddress {
+                address: 4,
+                length: 0,
+            }),
+            t_ref_slice_js,
+            NO_ORIGIN,
+        );
+        let _inv0 = b.op(
+            e,
+            mk_marker(3, s_invoke, vec![f_val, undef, empty_slice]),
+            t_js,
+            NO_ORIGIN,
+        );
+        // 2. Marker call with non-undefined `this` MUST keep `Reflect.apply`.
+        let _inv_this = b.op(
+            e,
+            mk_marker(4, s_invoke, vec![f_val, this_val, empty_slice]),
+            t_js,
+            NO_ORIGIN,
+        );
+        // 3. `OpKind::Host` with 0-len and 2-len fixed array + `undefined` receiver -> `f()` / `f(a0, a1)`.
+        let arr0 = b.op(e, OpKind::Const(ConstTree::Unit), t_arr0, NO_ORIGIN);
+        let _host0 = b.op(e, mk_host(5, vec![f_val, undef, arr0]), t_js, NO_ORIGIN);
+        let arr2 = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: t_arr2,
+                variant: 0,
+                active_field: None,
+                fields: vec![a0, a1],
+            },
+            t_arr2,
+            NO_ORIGIN,
+        );
+        let host2 = b.op(e, mk_host(6, vec![f_val, undef, arr2]), t_js, NO_ORIGIN);
+        // 4. Marker call with 2-elem array coerced to `&[JsValue]` -> direct call without `Reflect.apply`.
+        let ref_arr2 = b.op(
+            e,
+            OpKind::BorrowView {
+                root: mires_jir_ssa::repr::Root::Value(arr2),
+                path: Vec::new(),
+                mutable: false,
+            },
+            t_ref_arr2,
+            NO_ORIGIN,
+        );
+        let slice2 = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PointerCoercion,
+                v: ref_arr2,
+                from: t_ref_arr2,
+                to: t_ref_slice_js,
+            },
+            t_ref_slice_js,
+            NO_ORIGIN,
+        );
+        let _inv2 = b.op(
+            e,
+            mk_marker(7, s_invoke, vec![f_val, undef, slice2]),
+            t_js,
+            NO_ORIGIN,
+        );
+        b.terminate(e, RTerm::Return(Some(host2)));
+        let func = b.finish();
+        let mut plan = Plan::default();
+        plan.names.insert(f_val, "$v0".to_owned());
+        plan.names.insert(this_val, "$v1".to_owned());
+        plan.names.insert(a0, "$v2".to_owned());
+        plan.names.insert(a1, "$v3".to_owned());
+        plan.names.insert(undef, "$u".to_owned());
+        plan.names.insert(empty_slice, "$e".to_owned());
+        plan.names.insert(arr2, "$arr".to_owned());
+        plan.names.insert(slice2, "$sl".to_owned());
+        let opts = Opts::default();
+        let summary = empty_summary();
+        let mut cx = JsCx::for_test(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            crate::lower::js::TestLowerConfig::default(),
+        );
+
+        let js_inv0 =
+            jsast::expr_to_string(&lower_call(&mut cx, &func.blocks[e].plain_ops[2]).unwrap());
+        assert_eq!(js_inv0, "$v0()");
+        let js_inv_this =
+            jsast::expr_to_string(&lower_call(&mut cx, &func.blocks[e].plain_ops[3]).unwrap());
+        assert!(
+            js_inv_this.contains("Reflect.apply"),
+            "non-undefined receiver must preserve Reflect.apply: {js_inv_this}"
+        );
+        let js_host0 =
+            jsast::expr_to_string(&lower_host(&mut cx, &func.blocks[e].plain_ops[5]).unwrap());
+        assert_eq!(js_host0, "$v0()");
+        let js_host2 =
+            jsast::expr_to_string(&lower_host(&mut cx, &func.blocks[e].plain_ops[7]).unwrap());
+        assert!(
+            !js_host2.contains("Reflect.apply") && js_host2.starts_with("$v0("),
+            "2-arg fixed array invoke with undefined receiver must emit direct call: {js_host2}"
+        );
+        let js_inv2 =
+            jsast::expr_to_string(&lower_call(&mut cx, &func.blocks[e].plain_ops[10]).unwrap());
+        assert!(
+            !js_inv2.contains("Reflect.apply") && js_inv2.starts_with("$v0("),
+            "2-arg fixed slice invoke with undefined receiver must emit direct call: {js_inv2}"
+        );
+
+        // Detach check: member/index/eval callee must emit `(0, callee)()`.
+        assert_eq!(
+            jsast::expr_to_string(&direct_invoke_expr(
+                jsast::member(jsast::id("obj"), "fn"),
+                Vec::new()
+            )),
+            "(0, obj.fn)()"
+        );
+        assert_eq!(
+            jsast::expr_to_string(&direct_invoke_expr(jsast::id("eval"), vec![jsast::id("s")])),
+            "(0, eval)(s)"
         );
     }
 }

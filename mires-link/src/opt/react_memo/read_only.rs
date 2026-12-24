@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use mires_marker_abi::descriptor::JsOp;
 use mires_marker_abi::host::HostIntrinsic;
 
-use crate::analysis::heap::{ty_effectively_needs_drop, HeapPlan};
+use crate::analysis::heap::HeapPlan;
 use crate::item::{ItemKind, JsName, LinkItem, Linkage};
 use crate::jir::decline::Decline;
 use crate::jir::interns::Interns;
@@ -20,6 +20,7 @@ use crate::jir::types::{TypeKind, TypeTable};
 use crate::lower::js::host::ItemIndex;
 use crate::opt::memo_slots::call_host_intrinsic;
 
+use super::analysis::ty_needs_effective_drop;
 use super::callbacks::{
     is_direct_react_element_objlit, unique_block_param_arg, unique_cell_store_val,
 };
@@ -34,6 +35,7 @@ pub(super) struct VecArrAuditEnv<'a> {
     pub(super) live: &'a BTreeSet<JsName>,
     pub(super) items: &'a ItemIndex,
     pub(super) heap: Option<&'a HeapPlan>,
+    pub(super) committed_rcfree: &'a BTreeSet<TypeId>,
 }
 
 /// Program-level tables shared by [`are_read_only_gc_values`].
@@ -45,6 +47,7 @@ pub(super) struct ReadOnlyAuditEnv<'a> {
     pub(super) items: &'a ItemIndex,
     pub(super) render_pure: &'a BTreeSet<JsName>,
     pub(super) heap: Option<&'a HeapPlan>,
+    pub(super) committed_rcfree: &'a BTreeSet<TypeId>,
 }
 
 impl<'a> ReadOnlyAuditEnv<'a> {
@@ -55,6 +58,7 @@ impl<'a> ReadOnlyAuditEnv<'a> {
             live: self.live,
             items: self.items,
             heap: self.heap,
+            committed_rcfree: self.committed_rcfree,
         }
     }
 }
@@ -134,6 +138,8 @@ pub(super) fn is_read_only_std_op(op: StandardOperation) -> bool {
             | StandardOperation::F64SpecToString
             | StandardOperation::BoolToString
             | StandardOperation::CharToString
+            | StandardOperation::RcSameAlloc
+            | StandardOperation::RcPtrEq
     )
 }
 
@@ -204,6 +210,24 @@ pub(super) fn is_effectively_noop_drop(
     path: &[Proj],
     glue: &DropGlue,
 ) -> bool {
+    let empty = BTreeSet::new();
+    is_effectively_noop_drop_with_rcfree(func, interns, funcs, heap, &empty, root, path, glue)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared drop-noop helper taking MIR context, heap/rcfree plans, and Drop op fields"
+)]
+pub(super) fn is_effectively_noop_drop_with_rcfree(
+    func: &Func,
+    interns: &Interns,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    heap: Option<&HeapPlan>,
+    committed_rcfree: &BTreeSet<TypeId>,
+    root: Root,
+    path: &[Proj],
+    glue: &DropGlue,
+) -> bool {
     if is_noop_drop_glue(glue, funcs, interns) {
         return true;
     }
@@ -213,12 +237,7 @@ pub(super) fn is_effectively_noop_drop(
     let Some(pty) = place_ty_of(func, &interns.types, root, path) else {
         return false;
     };
-    !ty_effectively_needs_drop(
-        &interns.types,
-        pty,
-        h.native_string_enabled(),
-        h.native_vec_enabled() && !h.non_rc_raw_alloc_reachable(),
-    )
+    !ty_needs_effective_drop(&interns.types, h, committed_rcfree, pty)
 }
 
 pub(super) fn traces_to_fresh_objlit(
@@ -600,11 +619,12 @@ impl<'a> VecArrJsAnalyzer<'a> {
                 root,
                 path: drop_path,
                 glue,
-            } => is_effectively_noop_drop(
+            } => is_effectively_noop_drop_with_rcfree(
                 site.func,
                 site.interns,
                 self.env.funcs,
                 self.env.heap,
+                self.env.committed_rcfree,
                 *root,
                 drop_path,
                 glue,
@@ -678,11 +698,12 @@ impl<'a> VecArrJsAnalyzer<'a> {
                         path: drop_path,
                         glue,
                     } if *c == cell
-                        && !is_effectively_noop_drop(
+                        && !is_effectively_noop_drop_with_rcfree(
                             site.func,
                             site.interns,
                             self.env.funcs,
                             self.env.heap,
+                            self.env.committed_rcfree,
                             Root::Cell(*c),
                             drop_path,
                             glue,
@@ -1536,11 +1557,12 @@ impl<'a> ReadOnlyGcAnalyzer<'a> {
         glue: &DropGlue,
         st: &GcAuditState,
     ) -> bool {
-        if is_effectively_noop_drop(
+        if is_effectively_noop_drop_with_rcfree(
             site.func,
             site.interns,
             self.env.funcs,
             self.env.heap,
+            self.env.committed_rcfree,
             root,
             drop_path,
             glue,
@@ -1957,6 +1979,7 @@ impl<'a> ReadOnlyGcAnalyzer<'a> {
                 | StandardOperation::StringDrop
                 | StandardOperation::BTreeMapDrop
                 | StandardOperation::BoxDrop
+                | StandardOperation::RcDrop
         ) {
             if let RCallee::Direct { link_name, .. } = callee {
                 if site
@@ -1972,12 +1995,7 @@ impl<'a> ReadOnlyGcAnalyzer<'a> {
                 let drop_target_ty = types
                     .pointee(site.func.values[st.val].ty)
                     .unwrap_or(site.func.values[st.val].ty);
-                if !ty_effectively_needs_drop(
-                    types,
-                    drop_target_ty,
-                    h.native_string_enabled(),
-                    h.native_vec_enabled() && !h.non_rc_raw_alloc_reachable(),
-                ) {
+                if !ty_needs_effective_drop(types, h, self.env.committed_rcfree, drop_target_ty) {
                     return true;
                 }
             }

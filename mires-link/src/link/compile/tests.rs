@@ -1464,6 +1464,7 @@ fn o_group_prunes_invoke_after_inlining_noop_wrapper_and_in_post_repr_mode() {
         opts: &opts,
         items: &items,
         drop_glue: &drop_glue,
+        vec_oob_asserts: crate::lower::js::host::EMPTY_VEC_OOB_ASSERTS,
         vtables: &vtables,
         byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
         heap: &heap,

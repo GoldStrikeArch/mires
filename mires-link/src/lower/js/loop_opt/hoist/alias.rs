@@ -331,7 +331,7 @@ pub(super) fn collect_first_eval_prop_bases_expr(
             if !collect_first_eval_prop_bases_expr(obj, local_names, out) {
                 return false;
             }
-            if matches!(idx.as_ref(), Expr::Str(_)) {
+            if matches!(idx.as_ref(), Expr::Str(_) | Expr::Num(_)) {
                 if let Expr::Ident(id) = obj.as_ref() {
                     if local_names.contains(id) {
                         if out.contains(id) {
@@ -504,6 +504,306 @@ pub(super) fn is_fresh_unaliased_rhs(expr: &Expr) -> bool {
             _ => rt_shim_member(callee).is_some_and(is_non_null_rt_helper),
         },
         _ => false,
+    }
+}
+
+/// Returns `true` iff `expr` constructs a fresh `NativeVec`-shaped object whose `.buf` storage
+/// is also freshly allocated (or a frozen empty sentinel replaced on first grow) and therefore
+/// cannot alias any other object's array storage until `.buf` escapes.
+pub(super) fn is_fresh_vec_with_fresh_buf_rhs(expr: &Expr) -> bool {
+    match expr {
+        Expr::Call(callee, _) => rt_shim_member(callee).is_some_and(|h| {
+            matches!(
+                h,
+                ShimHelper::NvWithCapU8
+                    | ShimHelper::NvWithCapI8
+                    | ShimHelper::NvWithCapU16
+                    | ShimHelper::NvWithCapI16
+                    | ShimHelper::NvWithCapU32
+                    | ShimHelper::NvWithCapI32
+                    | ShimHelper::NvWithCapF32
+                    | ShimHelper::NvWithCapF64
+                    | ShimHelper::NvWithCapArr
+                    | ShimHelper::NvZeroedU8
+                    | ShimHelper::NvZeroedI8
+                    | ShimHelper::NvZeroedU16
+                    | ShimHelper::NvZeroedI16
+                    | ShimHelper::NvZeroedU32
+                    | ShimHelper::NvZeroedI32
+                    | ShimHelper::NvZeroedF32
+                    | ShimHelper::NvZeroedF64
+                    | ShimHelper::NvZeroedArr
+                    | ShimHelper::NvZeroedArrP
+                    | ShimHelper::NvZeroedArrFn
+                    | ShimHelper::NvZeroedArrFnP
+            )
+        }),
+        Expr::Object(entries) => entries.iter().any(|(k, v)| {
+            k == "buf"
+                && match v {
+                    Expr::Array(_) | Expr::New(..) => true,
+                    Expr::Call(callee, _) => rt_shim_member(callee).is_some_and(|h| {
+                        matches!(
+                            h,
+                            ShimHelper::NvEa
+                                | ShimHelper::NvEt
+                                | ShimHelper::TAllocArr
+                                | ShimHelper::ArrRepeat
+                        )
+                    }),
+                    _ => false,
+                }
+        }),
+        _ => false,
+    }
+}
+
+/// Removes from `fresh_objs` / `fresh_bufs` any identifier whose object or `.buf` storage escapes
+/// inside `expr` (allowing only non-escaping slice/vec operations: `.buf`/`.len`/`.off`/`$b`/`$o`/`$l`
+/// property accesses, `NvGrow*`/`NvReserve*` on `id`, and `id.buf[idx]` / `id.buf.length` /
+/// `NvBoxTrackSlot(id.buf, ...)`).
+pub(super) fn prune_escaped_fresh_expr(
+    expr: &Expr,
+    fresh_objs: &mut HashSet<String>,
+    fresh_bufs: &mut HashSet<String>,
+) {
+    if fresh_objs.is_empty() && fresh_bufs.is_empty() {
+        return;
+    }
+    struct Pruner<'a> {
+        fresh_objs: &'a mut HashSet<String>,
+        fresh_bufs: &'a mut HashSet<String>,
+    }
+    impl Pruner<'_> {
+        fn escape_obj(&mut self, id: &str) {
+            self.fresh_objs.remove(id);
+            self.fresh_bufs.remove(id);
+        }
+        fn escape_buf(&mut self, id: &str) {
+            self.fresh_bufs.remove(id);
+        }
+    }
+    impl Visit for Pruner<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if !matches!(stmt, Stmt::FunctionDecl { .. }) {
+                jsast::walk_stmt(self, stmt);
+            }
+        }
+        fn visit_assign_target(&mut self, target: &AssignTarget) {
+            match target {
+                AssignTarget::Ident(_) => {}
+                AssignTarget::Member { object, prop } => {
+                    if let Expr::Ident(id) = object.as_ref() {
+                        if is_slice_prop(prop.as_str()) {
+                            if prop.as_str() == "buf" {
+                                self.escape_buf(id);
+                            }
+                            return;
+                        }
+                    }
+                    self.visit_expr(object);
+                }
+                AssignTarget::Index(object, key) => {
+                    if let (Expr::Ident(id), Expr::Str(prop)) = (object.as_ref(), key.as_ref()) {
+                        if is_slice_prop(prop) {
+                            if prop == "buf" {
+                                self.escape_buf(id);
+                            }
+                            return;
+                        }
+                    }
+                    // `id.buf[idx] = val` does not escape `id` or `id.buf`.
+                    if let Some((Expr::Ident(_), "buf")) = static_prop_access(object) {
+                        self.visit_expr(key);
+                        return;
+                    }
+                    self.visit_expr(object);
+                    self.visit_expr(key);
+                }
+            }
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            if self.fresh_objs.is_empty() && self.fresh_bufs.is_empty() {
+                return;
+            }
+            // `id.buf.length` does not escape `id` or `id.buf`.
+            if let Expr::Member(inner, prop) = expr {
+                if prop == "length" {
+                    if let Some((Expr::Ident(_), "buf")) = static_prop_access(inner) {
+                        return;
+                    }
+                }
+            }
+            // `id.buf[idx]` does not escape `id` or `id.buf`.
+            if let Expr::Index(inner, key) = expr {
+                if let Some((Expr::Ident(_), "buf")) = static_prop_access(inner) {
+                    self.visit_expr(key);
+                    return;
+                }
+            }
+            // `id.len` / `id.off` / `id.$o` / `id.$l`: neither `id` nor `id.buf` escapes.
+            // `id.buf` / `id.$b` read in arbitrary context: `id` stays non-escaping, `id.buf` escapes.
+            if let Some((Expr::Ident(id), prop)) = static_prop_access(expr) {
+                if is_slice_prop(prop) {
+                    if prop == "buf" || prop == mires_jsast::ptr::BUF {
+                        self.escape_buf(id);
+                    }
+                    return;
+                }
+            }
+            match expr {
+                Expr::Ident(id) => {
+                    self.escape_obj(id);
+                }
+                Expr::Call(callee, args) => {
+                    if let Some(shim) = rt_shim_member(callee) {
+                        if crate::lower::js::loop_opt::util::is_nv_buf_realloc_helper(shim) {
+                            if let Some(ArgOrElem::Value(Expr::Ident(_))) = args.first() {
+                                for a in args.iter().skip(1) {
+                                    self.visit_expr(a.expr());
+                                }
+                                return;
+                            }
+                        }
+                        if shim == ShimHelper::NvBoxTrackSlot {
+                            if let Some(ArgOrElem::Value(a0)) = args.first() {
+                                if matches!(static_prop_access(a0), Some((Expr::Ident(_), "buf"))) {
+                                    for a in args.iter().skip(1) {
+                                        self.visit_expr(a.expr());
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    self.visit_expr(callee);
+                    for a in args {
+                        self.visit_expr(a.expr());
+                    }
+                }
+                Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) => {
+                    self.visit_assign_target(lhs);
+                    self.visit_expr(rhs);
+                }
+                Expr::Arrow(..) => {
+                    // Conservatively mark any captured fresh ident as escaped inside closures.
+                    jsast::walk_expr(self, expr);
+                }
+                _ => jsast::walk_expr(self, expr),
+            }
+        }
+    }
+    Pruner {
+        fresh_objs,
+        fresh_bufs,
+    }
+    .visit_expr(expr);
+}
+
+/// Removes from `fresh_objs` / `fresh_bufs` any identifier escaped or overwritten in an assignment
+/// target (e.g. `v.buf = shared` escapes `v.buf`; `arr[v] = 1` escapes `v`).
+pub(super) fn prune_escaped_fresh_assign_target(
+    target: &AssignTarget,
+    fresh_objs: &mut HashSet<String>,
+    fresh_bufs: &mut HashSet<String>,
+) {
+    if fresh_objs.is_empty() && fresh_bufs.is_empty() {
+        return;
+    }
+    match target {
+        AssignTarget::Ident(_) => {}
+        AssignTarget::Member { object, prop } => {
+            if let Expr::Ident(id) = object.as_ref() {
+                if is_slice_prop(prop.as_str()) {
+                    if prop.as_str() == "buf" || prop.as_str() == mires_jsast::ptr::BUF {
+                        fresh_bufs.remove(id);
+                    }
+                    return;
+                }
+            }
+            prune_escaped_fresh_expr(object, fresh_objs, fresh_bufs);
+        }
+        AssignTarget::Index(object, key) => {
+            if let (Expr::Ident(id), Expr::Str(prop)) = (object.as_ref(), key.as_ref()) {
+                if is_slice_prop(prop) {
+                    if prop == "buf" || prop == mires_jsast::ptr::BUF {
+                        fresh_bufs.remove(id);
+                    }
+                    return;
+                }
+            }
+            if let Some((Expr::Ident(_), "buf")) = static_prop_access(object) {
+                prune_escaped_fresh_expr(key, fresh_objs, fresh_bufs);
+                return;
+            }
+            prune_escaped_fresh_expr(object, fresh_objs, fresh_bufs);
+            prune_escaped_fresh_expr(key, fresh_objs, fresh_bufs);
+        }
+    }
+}
+
+pub(super) fn prune_escaped_fresh_stmts(
+    stmts: &[Stmt],
+    fresh_objs: &mut HashSet<String>,
+    fresh_bufs: &mut HashSet<String>,
+) {
+    if fresh_objs.is_empty() && fresh_bufs.is_empty() {
+        return;
+    }
+    for stmt in stmts {
+        match stmt {
+            Stmt::FunctionDecl { .. } => {}
+            Stmt::ExprStmt(e) | Stmt::Throw(e) | Stmt::Const(_, e) => {
+                prune_escaped_fresh_expr(e, fresh_objs, fresh_bufs);
+            }
+            Stmt::Let(_, Some(e)) | Stmt::Return(Some(e)) => {
+                prune_escaped_fresh_expr(e, fresh_objs, fresh_bufs);
+            }
+            Stmt::Lets(decls) => {
+                for (_, init) in decls {
+                    if let Some(e) = init {
+                        prune_escaped_fresh_expr(e, fresh_objs, fresh_bufs);
+                    }
+                }
+            }
+            Stmt::If(c, a, b) => {
+                prune_escaped_fresh_expr(c, fresh_objs, fresh_bufs);
+                prune_escaped_fresh_stmts(a, fresh_objs, fresh_bufs);
+                if let Some(eb) = b {
+                    prune_escaped_fresh_stmts(eb, fresh_objs, fresh_bufs);
+                }
+            }
+            Stmt::While(c, b) => {
+                prune_escaped_fresh_expr(c, fresh_objs, fresh_bufs);
+                prune_escaped_fresh_stmts(b, fresh_objs, fresh_bufs);
+            }
+            Stmt::Block(b) | Stmt::LoopForever(b) => {
+                prune_escaped_fresh_stmts(b, fresh_objs, fresh_bufs);
+            }
+            Stmt::Labeled(_, inner) => {
+                prune_escaped_fresh_stmts(std::slice::from_ref(inner), fresh_objs, fresh_bufs);
+            }
+            Stmt::Switch(d, cases) => {
+                prune_escaped_fresh_expr(d, fresh_objs, fresh_bufs);
+                for c in cases {
+                    for t in c.tests() {
+                        prune_escaped_fresh_expr(t, fresh_objs, fresh_bufs);
+                    }
+                    prune_escaped_fresh_stmts(c.body(), fresh_objs, fresh_bufs);
+                }
+            }
+            Stmt::TryCatch { body, handler, .. } => {
+                prune_escaped_fresh_stmts(body, fresh_objs, fresh_bufs);
+                prune_escaped_fresh_stmts(handler, fresh_objs, fresh_bufs);
+            }
+            Stmt::Let(_, None)
+            | Stmt::Return(None)
+            | Stmt::Break(_)
+            | Stmt::Continue(_)
+            | Stmt::Import { .. }
+            | Stmt::Comment(_)
+            | Stmt::Loc(_) => {}
+        }
     }
 }
 

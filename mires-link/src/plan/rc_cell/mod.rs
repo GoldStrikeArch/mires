@@ -17,7 +17,8 @@
 //!    coinductively that `T` has no observable `Drop` side effects and that every reachable use of
 //!    `Rc<T>`/`Arc<T>` stays within `new`, `clone`, `deref`/`as_ref`/`borrow`, and `drop` (never
 //!    observing `strong_count`, `weak_count`, `Weak`, `get_mut`, `make_mut`, `try_unwrap`,
-//!    `into_raw`, `from_raw`, `as_ptr`, `ptr_eq`, unsizing, casts, or host boundaries). Replaces
+//!    `into_raw`, `from_raw`, `as_ptr`, unsizing, casts, or host boundaries; `ptr_eq` is allowed
+//!    only for sized payloads with guaranteed unique per-allocation JS object/slot identity). Replaces
 //!    the refcounted heap header with `{ ptr }` (target object for indirect `T`, `{ $b: [v], $o: 0 }`
 //!    for direct/ZST `T`), eliminating all refcount updates, heap registration, and drop glues.
 //!
@@ -96,8 +97,158 @@ impl LockOkRepr {
     }
 }
 
-/// Payload representation kind for a committed `rcfree` `Rc<T>` / `Arc<T>`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Exact JS encoding of `Option<&mut T>` returned by `Rc::get_mut` / `Arc::get_mut` under
+/// `rc_counted` (`GcBox1`), matching `plan::enum_repr`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum RcOptionRepr {
+    /// `None` is `null`, `Some(r)` is bare `r`.
+    NullNiche,
+    /// `None` is module sentinel `$sn`, `Some(r)` is bare `r`.
+    SentinelNiche { sentinel: String },
+    /// Tagged object with integer discriminants (`none_tag` / `some_tag`).
+    IntTag {
+        none_tag: u32,
+        some_tag: u32,
+        key_is_underscore: bool,
+    },
+    /// Tagged object with string discriminants (`"None"` / `"Some"`).
+    Tag { key_is_underscore: bool },
+}
+
+impl RcOptionRepr {
+    pub(crate) fn wrap_some(&self, val: jsast::Expr) -> jsast::Expr {
+        match self {
+            Self::NullNiche | Self::SentinelNiche { .. } => val,
+            Self::IntTag {
+                some_tag,
+                key_is_underscore,
+                ..
+            } => jsast::object_of(vec![
+                ("TAG", jsast::num(f64::from(*some_tag))),
+                (if *key_is_underscore { "_0" } else { "0" }, val),
+            ]),
+            Self::Tag { key_is_underscore } => jsast::object_of(vec![
+                ("TAG", jsast::string("Some")),
+                (if *key_is_underscore { "_0" } else { "0" }, val),
+            ]),
+        }
+    }
+
+    pub(crate) fn none_expr(&self) -> jsast::Expr {
+        match self {
+            Self::NullNiche => jsast::null(),
+            Self::SentinelNiche { sentinel } => jsast::id(sentinel.clone()),
+            Self::IntTag { none_tag, .. } => {
+                jsast::object_of(vec![("TAG", jsast::num(f64::from(*none_tag)))])
+            }
+            Self::Tag { .. } => jsast::object_of(vec![("TAG", jsast::string("None"))]),
+        }
+    }
+}
+
+/// Exact JS encoding of `Result<T, Rc<T>>` / `Result<T, Arc<T>>` returned by `Rc::try_unwrap` /
+/// `Arc::try_unwrap` under `rc_counted` (`GcBox1`), matching `plan::enum_repr`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum RcResultRepr {
+    /// `Ok(())` (ZST) is `null`, `Err(rc)` is bare `rc`.
+    NullNicheOkNone,
+    /// `Ok(())` (ZST) is module sentinel `$sn`, `Err(rc)` is bare `rc`.
+    SentinelNicheOkNone { sentinel: String },
+    /// `Ok(v)` is bare `v`, `Err(rc)` is `new $er(rc)`.
+    ErrBox { ctor: String },
+    /// Tagged object with integer discriminants `0` (`Ok`) / `1` (`Err`).
+    IntTag {
+        ok_zst: bool,
+        ok_key_is_underscore: bool,
+        err_key_is_underscore: bool,
+    },
+    /// Tagged object with string discriminants `"Ok"` / `"Err"`.
+    Tag {
+        ok_zst: bool,
+        ok_key_is_underscore: bool,
+        err_key_is_underscore: bool,
+    },
+}
+
+impl RcResultRepr {
+    pub(crate) fn wrap_ok(&self, val: jsast::Expr) -> jsast::Expr {
+        match self {
+            Self::NullNicheOkNone => jsast::null(),
+            Self::SentinelNicheOkNone { sentinel } => jsast::id(sentinel.clone()),
+            Self::ErrBox { .. } => val,
+            Self::IntTag { ok_zst: true, .. } => jsast::object_of(vec![("TAG", jsast::num(0))]),
+            Self::IntTag {
+                ok_zst: false,
+                ok_key_is_underscore,
+                ..
+            } => jsast::object_of(vec![
+                ("TAG", jsast::num(0)),
+                (if *ok_key_is_underscore { "_0" } else { "0" }, val),
+            ]),
+            Self::Tag { ok_zst: true, .. } => jsast::object_of(vec![("TAG", jsast::string("Ok"))]),
+            Self::Tag {
+                ok_zst: false,
+                ok_key_is_underscore,
+                ..
+            } => jsast::object_of(vec![
+                ("TAG", jsast::string("Ok")),
+                (if *ok_key_is_underscore { "_0" } else { "0" }, val),
+            ]),
+        }
+    }
+
+    pub(crate) fn wrap_err(&self, rc: jsast::Expr) -> jsast::Expr {
+        match self {
+            Self::NullNicheOkNone | Self::SentinelNicheOkNone { .. } => rc,
+            Self::ErrBox { ctor } => jsast::new(jsast::id(ctor.clone()), vec![rc]),
+            Self::IntTag {
+                err_key_is_underscore,
+                ..
+            } => jsast::object_of(vec![
+                ("TAG", jsast::num(1)),
+                (if *err_key_is_underscore { "_0" } else { "0" }, rc),
+            ]),
+            Self::Tag {
+                err_key_is_underscore,
+                ..
+            } => jsast::object_of(vec![
+                ("TAG", jsast::string("Err")),
+                (if *err_key_is_underscore { "_0" } else { "0" }, rc),
+            ]),
+        }
+    }
+}
+
+/// How `Rc::make_mut` / `Arc::make_mut` clones the payload `T` when `$rc !== 1`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum RcMakeMutClone {
+    /// Unpeeled primitive scalar (`bool`, `char`, integer, float): pure value copy (`c.v`).
+    CopyScalar,
+    /// Direct call to `<T as Clone>::clone(&T) -> T` extracted from `make_mut`'s original body.
+    Call(JsName),
+}
+
+/// Operation-specific lowering metadata for a committed `rc_counted` (`GcBox1`) operation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum RcCountedDetail {
+    /// `New`, `Clone`, `Deref`, `FromBox`, `SameAlloc`, `PtrEq`, `StrongCount`.
+    Basic,
+    /// `Drop` / `DropGlue`: optional payload drop glue when `T` is not drop-free.
+    Drop { elem_drop_glue: Option<JsName> },
+    /// `GetMut`: exact `Option<&mut T>` encoding.
+    GetMut { option_repr: RcOptionRepr },
+    /// `MakeMut`: payload clone strategy plus optional old-payload drop glue (for re-entrant
+    /// `T::clone` dropping all other `Rc` handles during clone).
+    MakeMut {
+        clone_mode: RcMakeMutClone,
+        elem_drop_glue: Option<JsName>,
+    },
+    /// `TryUnwrap`: exact `Result<T, Rc<T>>` encoding.
+    TryUnwrap { result_repr: RcResultRepr },
+}
+
+/// Payload representation kind for a committed `rcfree` or `rc_counted` (`GcBox1`) `Rc<T>` / `Arc<T>`.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum RcPayloadKind {
     Sized {
         indirect: bool,
@@ -112,10 +263,27 @@ pub(crate) enum RcPayloadKind {
         elem_utf16_str: bool,
     },
     Str,
+    /// Single-cell GC-managed refcount for sized `T`: `{ $rc: 1, v: payload }` when
+    /// `!intrusive`, or `{ $rc: 1, ...fields }` directly on eligible indirect `Struct`/`Enum`
+    /// payloads when `intrusive`.
+    Counted {
+        indirect: bool,
+        zst: bool,
+        intrusive: bool,
+        detail: RcCountedDetail,
+    },
 }
 
-/// Direct call-site inline lowering metadata for a committed `rcfree` or `cell_form` item.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+impl RcPayloadKind {
+    /// Returns `true` strictly for zero-refcount `rcfree` carriers (never `rc_counted`).
+    #[inline]
+    pub(crate) const fn is_rcfree(&self) -> bool {
+        matches!(self, Self::Sized { .. } | Self::Slice { .. } | Self::Str)
+    }
+}
+
+/// Direct call-site inline lowering metadata for a committed `rcfree`, `rc_counted`, or `cell_form` item.
+#[derive(Clone, Debug, Eq, PartialEq)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "public inline-lowering metadata struct constructed and read by lower/"
@@ -124,7 +292,7 @@ pub struct RcCellInlineOp {
     pub op: StandardOperation,
     pub payload_indirect: bool,
     pub payload_zst: bool,
-    /// Structured payload kind for `rcfree` `Rc<T>` / `Arc<T>` operations (`None` for cell ops).
+    /// Structured payload kind for `rcfree` / `rc_counted` `Rc<T>` / `Arc<T>` operations (`None` for cell ops).
     pub(crate) rc_payload: Option<RcPayloadKind>,
     /// True when `Rc<T>` / `Arc<T>` itself was newtype-erased to a direct JS carrier by
     /// `enum_repr` (so `&Rc<T>` is a `{ $b, $o }` slot holding the target directly, with zero
@@ -151,6 +319,11 @@ pub(super) enum RcOpKind {
     FromStr,
     FromString,
     SameAlloc,
+    PtrEq,
+    StrongCount,
+    GetMut,
+    MakeMut,
+    TryUnwrap,
 }
 
 impl RcOpKind {
@@ -166,6 +339,11 @@ impl RcOpKind {
             Self::FromStr => Some(StandardOperation::RcFromStr),
             Self::FromString => Some(StandardOperation::RcFromString),
             Self::SameAlloc => Some(StandardOperation::RcSameAlloc),
+            Self::PtrEq => Some(StandardOperation::RcPtrEq),
+            Self::StrongCount => Some(StandardOperation::RcStrongCount),
+            Self::GetMut => Some(StandardOperation::RcGetMut),
+            Self::MakeMut => Some(StandardOperation::RcMakeMut),
+            Self::TryUnwrap => Some(StandardOperation::RcTryUnwrap),
             Self::DropGlue => None,
         }
     }
@@ -208,10 +386,13 @@ pub(super) enum CellOpKind {
     GuardResultDropGlue,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct SupportedRcItem {
     pub(super) rc_ty: TypeId,
     pub(super) op: RcOpKind,
+    pub(super) option_repr: Option<RcOptionRepr>,
+    pub(super) result_repr: Option<RcResultRepr>,
+    pub(super) make_mut_clone: Option<RcMakeMutClone>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -221,6 +402,35 @@ pub(super) struct SupportedCellItem {
     pub(super) std_op: Option<StandardOperation>,
     pub(super) guard_direct: bool,
     pub(super) lock_ok_repr: Option<LockOkRepr>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum RcTier {
+    /// Zero-refcount GC-managed carrier (`rcfree`).
+    Free,
+    /// Single-cell GC-managed refcount (`GcBox1` / `rc_counted`: `{ $rc: 1, v: payload }`).
+    Counted,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum RcPlanState {
+    Active(RcTier),
+    Declined(&'static str),
+}
+
+impl RcPlanState {
+    #[inline]
+    pub(super) const fn is_active(self) -> bool {
+        matches!(self, Self::Active(_))
+    }
+
+    #[inline]
+    pub(super) const fn tier(self) -> Option<RcTier> {
+        match self {
+            Self::Active(tier) => Some(tier),
+            Self::Declined(_) => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -236,13 +446,39 @@ impl PlanState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RcIntrusiveMode {
+    Eligible,
+    Disqualified,
+}
+
+impl RcIntrusiveMode {
+    pub(super) const fn from_bool(eligible: bool) -> Self {
+        if eligible {
+            Self::Eligible
+        } else {
+            Self::Disqualified
+        }
+    }
+
+    pub(super) const fn is_eligible(self) -> bool {
+        matches!(self, Self::Eligible)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct RcCandidate {
     pub(super) is_arc: bool,
     pub(super) rc_direct: bool,
     pub(super) payload_ty: TypeId,
     pub(super) payload_kind: RcPayloadKind,
-    pub(super) state: PlanState,
+    pub(super) payload_needs_drop: bool,
+    pub(super) elem_drop_glue: Option<JsName>,
+    /// Whether this `Rc<T>` / `Arc<T>` may store `$rc` directly on the indirect `Struct`/`Enum`
+    /// payload object when committing to `RcTier::Counted` (cleared by incompatible ops such as
+    /// `TryUnwrap` or `FromBox`).
+    pub(super) intrusive: RcIntrusiveMode,
+    pub(super) state: RcPlanState,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -376,7 +612,7 @@ pub(crate) fn build_rc_slice_copy_stmts(
 }
 
 pub(crate) fn build_rc_same_alloc_expr(
-    payload_kind: RcPayloadKind,
+    payload_kind: &RcPayloadKind,
     ta: jsast::Expr,
     tb: jsast::Expr,
 ) -> jsast::Expr {
@@ -384,6 +620,7 @@ pub(crate) fn build_rc_same_alloc_expr(
     match payload_kind {
         RcPayloadKind::Str
         | RcPayloadKind::Sized { indirect: true, .. }
+        | RcPayloadKind::Counted { .. }
         | RcPayloadKind::Slice {
             elem_utf16_str: true,
             ..
@@ -424,6 +661,353 @@ pub(crate) fn build_rc_same_alloc_expr(
                 jsast::binary(jsast::BinOp::StrictEq, ptr::slot_len(ta), ptr::slot_len(tb)),
             ),
         ),
+    }
+}
+
+pub(crate) fn rc_counted_ref_to_v(
+    indirect: bool,
+    intrusive: bool,
+    cell: jsast::Expr,
+) -> jsast::Expr {
+    if intrusive {
+        cell
+    } else if indirect {
+        jsast::member(cell, "v")
+    } else {
+        ptr::slot(cell, jsast::string("v"))
+    }
+}
+
+pub(crate) fn rc_counted_dec_expr(cell: jsast::Expr) -> jsast::Expr {
+    jsast::assign(
+        jsast::AssignTarget::member(cell.clone(), "$rc"),
+        jsast::binary(
+            jsast::BinOp::BitOr,
+            jsast::binary(jsast::BinOp::Sub, jsast::member(cell, "$rc"), jsast::num(1)),
+            jsast::num(0),
+        ),
+    )
+}
+
+pub(crate) fn rc_counted_inc_expr(cell: jsast::Expr) -> jsast::Expr {
+    jsast::assign(
+        jsast::AssignTarget::member(cell.clone(), "$rc"),
+        jsast::binary(
+            jsast::BinOp::BitOr,
+            jsast::binary(jsast::BinOp::Add, jsast::member(cell, "$rc"), jsast::num(1)),
+            jsast::num(0),
+        ),
+    )
+}
+
+fn unwrap_rc_ref_expr(rc_direct: bool, arg: jsast::Expr) -> jsast::Expr {
+    if rc_direct {
+        jsast::index(ptr::slot_buf(arg.clone()), ptr::slot_off(arg))
+    } else {
+        jsast::member(arg, "ptr")
+    }
+}
+
+fn build_rc_counted_native_body(
+    cand: &RcCandidate,
+    info: &SupportedRcItem,
+    drop_is_noop: bool,
+) -> NativeBody {
+    let RcPayloadKind::Sized { indirect, zst } = cand.payload_kind else {
+        unreachable!("invariant: rc_counted requires sized payload");
+    };
+    let intrusive = cand.intrusive.is_eligible() && indirect && !zst;
+    let p0 = "$native0".to_owned();
+    let arg0 = jsast::id("$native0");
+    let elem_glue = (!drop_is_noop).then(|| {
+        cand.elem_drop_glue
+            .as_ref()
+            .expect("invariant: non-noop rc_counted drop must have elem_drop_glue")
+    });
+    match info.op {
+        RcOpKind::New => {
+            if intrusive {
+                return NativeBody {
+                    parameters: vec![p0],
+                    statements: vec![
+                        jsast::assign_stmt(
+                            jsast::AssignTarget::member(arg0.clone(), "$rc"),
+                            jsast::num(1),
+                        ),
+                        jsast::ret(wrap_rc_target(cand.rc_direct, arg0)),
+                    ],
+                };
+            }
+            let val = if zst { jsast::undefined() } else { arg0 };
+            let cell = jsast::object_of(vec![("$rc", jsast::num(1)), ("v", val)]);
+            NativeBody {
+                parameters: vec![p0],
+                statements: vec![jsast::ret(wrap_rc_target(cand.rc_direct, cell))],
+            }
+        }
+        RcOpKind::FromBox => {
+            debug_assert!(
+                !intrusive,
+                "invariant: FromBox disqualifies intrusive rc_counted"
+            );
+            let val = if zst {
+                jsast::undefined()
+            } else {
+                ptr::slot_element(arg0)
+            };
+            let cell = jsast::object_of(vec![("$rc", jsast::num(1)), ("v", val)]);
+            NativeBody {
+                parameters: vec![p0],
+                statements: vec![jsast::ret(wrap_rc_target(cand.rc_direct, cell))],
+            }
+        }
+        RcOpKind::Clone => {
+            let c_id = jsast::id("$c");
+            NativeBody {
+                parameters: vec![p0],
+                statements: vec![
+                    jsast::const_("$c", unwrap_rc_ref_expr(cand.rc_direct, arg0)),
+                    jsast::expr_stmt(rc_counted_inc_expr(c_id.clone())),
+                    jsast::ret(wrap_rc_target(cand.rc_direct, c_id)),
+                ],
+            }
+        }
+        RcOpKind::Deref => {
+            let c_expr = unwrap_rc_ref_expr(cand.rc_direct, arg0);
+            NativeBody {
+                parameters: vec![p0],
+                statements: vec![jsast::ret(rc_counted_ref_to_v(indirect, intrusive, c_expr))],
+            }
+        }
+        RcOpKind::Drop | RcOpKind::DropGlue => {
+            let c_id = jsast::id("$c");
+            let mut stmts = vec![jsast::const_(
+                "$c",
+                unwrap_rc_ref_expr(cand.rc_direct, arg0),
+            )];
+            if let Some(glue) = elem_glue {
+                stmts.push(jsast::if_(
+                    jsast::binary(
+                        jsast::BinOp::StrictEq,
+                        rc_counted_dec_expr(c_id.clone()),
+                        jsast::num(0),
+                    ),
+                    vec![jsast::expr_stmt(jsast::call(
+                        jsast::id(glue.as_str()),
+                        vec![rc_counted_ref_to_v(indirect, intrusive, c_id)],
+                    ))],
+                ));
+            } else {
+                stmts.push(jsast::expr_stmt(rc_counted_dec_expr(c_id)));
+            }
+            stmts.push(jsast::ret_void());
+            NativeBody {
+                parameters: vec![p0],
+                statements: stmts,
+            }
+        }
+        RcOpKind::SameAlloc | RcOpKind::PtrEq => {
+            let p1 = "$native1".to_owned();
+            let arg1 = jsast::id("$native1");
+            let ca = unwrap_rc_ref_expr(cand.rc_direct, arg0);
+            let cb = unwrap_rc_ref_expr(cand.rc_direct, arg1);
+            NativeBody {
+                parameters: vec![p0, p1],
+                statements: vec![jsast::ret(jsast::binary(jsast::BinOp::StrictEq, ca, cb))],
+            }
+        }
+        RcOpKind::StrongCount => {
+            let c_expr = unwrap_rc_ref_expr(cand.rc_direct, arg0);
+            NativeBody {
+                parameters: vec![p0],
+                statements: vec![jsast::ret(jsast::member(c_expr, "$rc"))],
+            }
+        }
+        RcOpKind::GetMut => {
+            let option_repr = info
+                .option_repr
+                .as_ref()
+                .expect("invariant: rc_counted GetMut must have option_repr");
+            let c_id = jsast::id("$c");
+            NativeBody {
+                parameters: vec![p0],
+                statements: vec![
+                    jsast::const_("$c", unwrap_rc_ref_expr(cand.rc_direct, arg0)),
+                    jsast::ret(jsast::cond(
+                        jsast::binary(
+                            jsast::BinOp::StrictEq,
+                            jsast::member(c_id.clone(), "$rc"),
+                            jsast::num(1),
+                        ),
+                        option_repr.wrap_some(rc_counted_ref_to_v(indirect, intrusive, c_id)),
+                        option_repr.none_expr(),
+                    )),
+                ],
+            }
+        }
+        RcOpKind::MakeMut => build_rc_counted_make_mut_body(
+            cand,
+            info.make_mut_clone
+                .as_ref()
+                .expect("invariant: rc_counted MakeMut must have make_mut_clone"),
+            elem_glue,
+        ),
+        RcOpKind::TryUnwrap => {
+            debug_assert!(
+                !intrusive,
+                "invariant: TryUnwrap disqualifies intrusive rc_counted"
+            );
+            let result_repr = info
+                .result_repr
+                .as_ref()
+                .expect("invariant: rc_counted TryUnwrap must have result_repr");
+            let c_id = jsast::id("$c");
+            let ok_val = if zst {
+                jsast::undefined()
+            } else {
+                jsast::member(c_id.clone(), "v")
+            };
+            let mut stmts = Vec::new();
+            if cand.rc_direct {
+                stmts.push(jsast::if_(
+                    jsast::binary(
+                        jsast::BinOp::StrictEq,
+                        jsast::member(arg0.clone(), "$rc"),
+                        jsast::num(1),
+                    ),
+                    vec![
+                        jsast::assign_stmt(
+                            jsast::AssignTarget::member(arg0.clone(), "$rc"),
+                            jsast::num(0),
+                        ),
+                        jsast::ret(result_repr.wrap_ok(if zst {
+                            jsast::undefined()
+                        } else {
+                            jsast::member(arg0.clone(), "v")
+                        })),
+                    ],
+                ));
+                stmts.push(jsast::ret(result_repr.wrap_err(arg0)));
+            } else {
+                stmts.push(jsast::const_("$c", jsast::member(arg0.clone(), "ptr")));
+                stmts.push(jsast::if_(
+                    jsast::binary(
+                        jsast::BinOp::StrictEq,
+                        jsast::member(c_id.clone(), "$rc"),
+                        jsast::num(1),
+                    ),
+                    vec![
+                        jsast::assign_stmt(jsast::AssignTarget::member(c_id, "$rc"), jsast::num(0)),
+                        jsast::ret(result_repr.wrap_ok(ok_val)),
+                    ],
+                ));
+                stmts.push(jsast::ret(result_repr.wrap_err(arg0)));
+            }
+            NativeBody {
+                parameters: vec![p0],
+                statements: stmts,
+            }
+        }
+        RcOpKind::FromVec | RcOpKind::FromSliceCopy | RcOpKind::FromStr | RcOpKind::FromString => {
+            unreachable!("invariant: unsized Rc op cannot commit as rc_counted")
+        }
+    }
+}
+
+fn build_rc_counted_make_mut_body(
+    cand: &RcCandidate,
+    clone_mode: &RcMakeMutClone,
+    elem_glue: Option<&JsName>,
+) -> NativeBody {
+    let RcPayloadKind::Sized { indirect, zst } = cand.payload_kind else {
+        unreachable!("invariant: rc_counted requires sized payload");
+    };
+    let intrusive = cand.intrusive.is_eligible() && indirect && !zst;
+    let rc_direct = cand.rc_direct;
+    let p0 = "$native0".to_owned();
+    let arg0 = jsast::id("$native0");
+    let c_id = jsast::id("$c");
+    let nc_id = jsast::id("$nc");
+    let mut slow_stmts = Vec::new();
+    // Clone payload FIRST before mutating `$c.$rc` or `*r` so unwinding during `T::clone`
+    // leaves the original `Rc<T>` and its refcount completely intact.
+    let cloned_val = match clone_mode {
+        RcMakeMutClone::CopyScalar => {
+            debug_assert!(
+                !intrusive,
+                "invariant: CopyScalar clone_mode requires non-intrusive scalar payload"
+            );
+            jsast::member(c_id.clone(), "v")
+        }
+        RcMakeMutClone::Call(clone_fn) => {
+            let call = jsast::call(
+                jsast::id(clone_fn.as_str()),
+                vec![rc_counted_ref_to_v(indirect, intrusive, c_id.clone())],
+            );
+            if zst {
+                slow_stmts.push(jsast::expr_stmt(call));
+                jsast::undefined()
+            } else if intrusive {
+                slow_stmts.push(jsast::const_("$nc", call));
+                nc_id.clone()
+            } else {
+                slow_stmts.push(jsast::const_("$cl", call));
+                jsast::id("$cl")
+            }
+        }
+    };
+    if intrusive {
+        slow_stmts.push(jsast::assign_stmt(
+            jsast::AssignTarget::member(nc_id.clone(), "$rc"),
+            jsast::num(1),
+        ));
+    } else {
+        slow_stmts.push(jsast::const_(
+            "$nc",
+            jsast::object_of(vec![("$rc", jsast::num(1)), ("v", cloned_val)]),
+        ));
+    }
+    let write_target = if rc_direct {
+        jsast::AssignTarget::Index(
+            Box::new(ptr::slot_buf(arg0.clone())),
+            Box::new(ptr::slot_off(arg0.clone())),
+        )
+    } else {
+        jsast::AssignTarget::member(arg0.clone(), "ptr")
+    };
+    slow_stmts.push(jsast::assign_stmt(write_target, nc_id.clone()));
+    // Decrement old cell AFTER installing `$nc` into `*r`. If `T::clone` dropped all other
+    // handles to `$c`, `$c.$rc` reaches 0 here and old payload drop glue runs cleanly.
+    if let Some(glue) = elem_glue {
+        slow_stmts.push(jsast::if_(
+            jsast::binary(
+                jsast::BinOp::StrictEq,
+                rc_counted_dec_expr(c_id.clone()),
+                jsast::num(0),
+            ),
+            vec![jsast::expr_stmt(jsast::call(
+                jsast::id(glue.as_str()),
+                vec![rc_counted_ref_to_v(indirect, intrusive, c_id.clone())],
+            ))],
+        ));
+    } else {
+        slow_stmts.push(jsast::expr_stmt(rc_counted_dec_expr(c_id.clone())));
+    }
+    slow_stmts.push(jsast::ret(rc_counted_ref_to_v(indirect, intrusive, nc_id)));
+    NativeBody {
+        parameters: vec![p0],
+        statements: vec![
+            jsast::const_("$c", unwrap_rc_ref_expr(rc_direct, arg0)),
+            jsast::if_(
+                jsast::binary(
+                    jsast::BinOp::StrictNe,
+                    jsast::member(c_id.clone(), "$rc"),
+                    jsast::num(1),
+                ),
+                slow_stmts,
+            ),
+            jsast::ret(rc_counted_ref_to_v(indirect, intrusive, c_id)),
+        ],
     }
 }
 
@@ -531,6 +1115,11 @@ fn build_rc_native_body(cand: &RcCandidate, op: RcOpKind) -> NativeBody {
         RcOpKind::FromBox => {
             let target = match cand.payload_kind {
                 RcPayloadKind::Slice { .. } => arg0,
+                // `plan::rc_cell` runs before `HostStrRegion`, so the standalone `NativeBody`
+                // fails closed to `Bytes` (`__rt.bstr_of`). Direct 1-arg calls in `HostUtf16`
+                // functions lower inline via `__rt.fstr_out` (`lower/js/call/mod.rs`), while
+                // `host_str_region.rs` forces `Bytes` whenever this `NativeBody` is indirectly
+                // reachable (fn ptr, vtable, export/root).
                 RcPayloadKind::Str => call_rt(
                     ShimHelper::BstrOf,
                     vec![
@@ -547,6 +1136,9 @@ fn build_rc_native_body(cand: &RcCandidate, op: RcOpKind) -> NativeBody {
                     indirect: false,
                     zst: false,
                 } => arg0,
+                RcPayloadKind::Counted { .. } => {
+                    unreachable!("invariant: rc_counted must use build_rc_counted_native_body")
+                }
             };
             NativeBody {
                 parameters: vec![p0],
@@ -564,27 +1156,21 @@ fn build_rc_native_body(cand: &RcCandidate, op: RcOpKind) -> NativeBody {
                 jsast::member(arg0, "s"),
             ))],
         },
-        RcOpKind::SameAlloc => {
+        RcOpKind::SameAlloc | RcOpKind::PtrEq => {
             let p1 = "$native1".to_owned();
             let arg1 = jsast::id("$native1");
-            let unwrap = |arg: jsast::Expr| {
-                if cand.rc_direct {
-                    jsast::index(ptr::slot_buf(arg.clone()), ptr::slot_off(arg))
-                } else {
-                    jsast::member(arg, "ptr")
-                }
-            };
-            let ta_expr = unwrap(arg0);
-            let tb_expr = unwrap(arg1);
+            let ta_expr = unwrap_rc_ref_expr(cand.rc_direct, arg0);
+            let tb_expr = unwrap_rc_ref_expr(cand.rc_direct, arg1);
             let stmts = match cand.payload_kind {
                 RcPayloadKind::Str
                 | RcPayloadKind::Sized { indirect: true, .. }
+                | RcPayloadKind::Counted { .. }
                 | RcPayloadKind::Slice {
                     elem_utf16_str: true,
                     ..
                 } => {
                     vec![jsast::ret(build_rc_same_alloc_expr(
-                        cand.payload_kind,
+                        &cand.payload_kind,
                         ta_expr,
                         tb_expr,
                     ))]
@@ -599,7 +1185,7 @@ fn build_rc_native_body(cand: &RcCandidate, op: RcOpKind) -> NativeBody {
                     jsast::const_("$ra", ta_expr),
                     jsast::const_("$rb", tb_expr),
                     jsast::ret(build_rc_same_alloc_expr(
-                        cand.payload_kind,
+                        &cand.payload_kind,
                         jsast::id("$ra"),
                         jsast::id("$rb"),
                     )),
@@ -609,6 +1195,9 @@ fn build_rc_native_body(cand: &RcCandidate, op: RcOpKind) -> NativeBody {
                 parameters: vec![p0, p1],
                 statements: stmts,
             }
+        }
+        RcOpKind::StrongCount | RcOpKind::GetMut | RcOpKind::MakeMut | RcOpKind::TryUnwrap => {
+            unreachable!("invariant: counted-only Rc op must use build_rc_counted_native_body")
         }
     }
 }
@@ -733,17 +1322,18 @@ fn build_cell_native_body(
 fn screen_drop_freeness(
     table: &BTreeMap<JsName, LinkItem>,
     discovery: &mut Discovery,
-    active_rc: &BTreeSet<TypeId>,
+    active_rcfree: &BTreeSet<TypeId>,
     committed_native_types: &BTreeSet<TypeId>,
     default_allocator: bool,
     heap: &crate::analysis::heap::HeapPlan,
-) -> (BTreeSet<TypeId>, bool) {
+) -> (BTreeSet<TypeId>, BTreeSet<TypeId>, bool) {
     let mut demoted = false;
+    let mut rc_counted_drop_is_noop: BTreeSet<TypeId> = BTreeSet::new();
     let mut cell_drop_is_noop: BTreeSet<TypeId> = BTreeSet::new();
     for (&rc_ty, cand) in &mut discovery.rc_candidates {
-        if !cand.state.is_active() {
+        let Some(tier) = cand.state.tier() else {
             continue;
-        }
+        };
         let sample_types = discovery
             .supported_rc_items
             .iter()
@@ -751,21 +1341,45 @@ fn screen_drop_freeness(
             .filter_map(|(n, _)| table.get(n)?.jir.interns())
             .find(|interns| interns.types.get(cand.payload_ty).is_some());
         let Some(interns) = sample_types else {
-            cand.state = PlanState::Declined("legality.missing-jir missing Rc payload type");
+            cand.state = RcPlanState::Declined("legality.missing-jir missing Rc payload type");
             demoted = true;
             continue;
         };
-        if !payload_is_drop_free(
-            &interns.types,
-            cand.payload_ty,
-            active_rc,
-            committed_native_types,
-            default_allocator,
-            heap,
-        ) {
-            cand.state =
-                PlanState::Declined("legality.observable-drop Rc payload has observable Drop");
-            demoted = true;
+        let is_drop_free = !cand.payload_needs_drop
+            || payload_is_drop_free(
+                &interns.types,
+                cand.payload_ty,
+                active_rcfree,
+                committed_native_types,
+                default_allocator,
+                heap,
+            );
+        match tier {
+            RcTier::Free => {
+                if !is_drop_free {
+                    let can_demote_counted = matches!(
+                        cand.payload_kind,
+                        RcPayloadKind::Sized { indirect, zst } if !(indirect && zst)
+                    ) && cand.elem_drop_glue.is_some();
+                    if can_demote_counted {
+                        cand.state = RcPlanState::Active(RcTier::Counted);
+                    } else {
+                        cand.state = RcPlanState::Declined(
+                            "legality.observable-drop Rc payload has observable Drop",
+                        );
+                    }
+                    demoted = true;
+                }
+            }
+            RcTier::Counted => {
+                if is_drop_free {
+                    rc_counted_drop_is_noop.insert(rc_ty);
+                } else if cand.elem_drop_glue.is_none() {
+                    cand.state =
+                        RcPlanState::Declined("legality.drop-glue missing Rc payload drop glue");
+                    demoted = true;
+                }
+            }
         }
     }
     for (&cell_ty, cand) in &mut discovery.cell_candidates {
@@ -786,7 +1400,7 @@ fn screen_drop_freeness(
             if payload_is_drop_free(
                 &interns.types,
                 cand.payload_ty,
-                active_rc,
+                active_rcfree,
                 committed_native_types,
                 default_allocator,
                 heap,
@@ -805,7 +1419,7 @@ fn screen_drop_freeness(
             demoted = true;
         }
     }
-    (cell_drop_is_noop, demoted)
+    (rc_counted_drop_is_noop, cell_drop_is_noop, demoted)
 }
 
 fn audit_reachable_iteration<F: Borrow<Func>>(
@@ -999,15 +1613,16 @@ fn audit_reachable_iteration<F: Borrow<Func>>(
 fn commit_rc_candidates(
     discovery: &Discovery,
     final_reachable: &BTreeSet<JsName>,
+    final_rc_counted_drop_noop: &BTreeSet<TypeId>,
     outcome: &mut ReprOutcome,
 ) {
-    let mut rc_items_by_ty: BTreeMap<TypeId, Vec<(JsName, RcOpKind)>> = BTreeMap::new();
+    let mut rc_items_by_ty: BTreeMap<TypeId, Vec<(JsName, &SupportedRcItem)>> = BTreeMap::new();
     for name in final_reachable {
         if let Some(info) = discovery.supported_rc_items.get(name) {
             rc_items_by_ty
                 .entry(info.rc_ty)
                 .or_default()
-                .push((name.clone(), info.op));
+                .push((name.clone(), info));
         }
     }
     for (&rc_ty, cand) in &discovery.rc_candidates {
@@ -1017,22 +1632,28 @@ fn commit_rc_candidates(
             if cand.is_arc { "Arc" } else { "Rc" },
             rc_ty.0 as u64
         );
-        let alternatives = vec!["baseline".to_owned(), "rcfree".to_owned()];
+        let alternatives = vec![
+            "baseline".to_owned(),
+            "rcfree".to_owned(),
+            "rc_counted".to_owned(),
+        ];
         match cand.state {
-            PlanState::Active => {
+            RcPlanState::Active(RcTier::Free) => {
                 let Some(items_list) = items_for_ty.filter(|v| !v.is_empty()) else {
                     continue;
                 };
                 let mut touched_set = BTreeSet::new();
-                for (name, op) in items_list {
-                    let body = build_rc_native_body(cand, *op);
+                for (name, info) in items_list {
+                    let body = build_rc_native_body(cand, info.op);
                     outcome.bodies.insert(name.clone(), body);
                     outcome.touched.insert(name.clone());
                     touched_set.insert(name.clone());
-                    if let Some(std_op) = op.as_std_op() {
+                    if let Some(std_op) = info.op.as_std_op() {
                         let (payload_indirect, payload_zst) = match cand.payload_kind {
                             RcPayloadKind::Sized { indirect, zst } => (indirect, zst),
-                            RcPayloadKind::Slice { .. } | RcPayloadKind::Str => (false, false),
+                            RcPayloadKind::Slice { .. }
+                            | RcPayloadKind::Str
+                            | RcPayloadKind::Counted { .. } => (false, false),
                         };
                         outcome.rc_cell_ops.insert(
                             name.clone(),
@@ -1040,14 +1661,14 @@ fn commit_rc_candidates(
                                 op: std_op,
                                 payload_indirect,
                                 payload_zst,
-                                rc_payload: Some(cand.payload_kind),
+                                rc_payload: Some(cand.payload_kind.clone()),
                                 rc_direct: cand.rc_direct,
                                 guard_direct: false,
                                 lock_ok_repr: None,
                             },
                         );
                     }
-                    if matches!(op, RcOpKind::Drop | RcOpKind::DropGlue) {
+                    if matches!(info.op, RcOpKind::Drop | RcOpKind::DropGlue) {
                         outcome.noop_drop_glues.insert(name.clone());
                     }
                 }
@@ -1063,7 +1684,101 @@ fn commit_rc_candidates(
                     touched_set,
                 ));
             }
-            PlanState::Declined(reason) => {
+            RcPlanState::Active(RcTier::Counted) => {
+                let Some(items_list) = items_for_ty.filter(|v| !v.is_empty()) else {
+                    continue;
+                };
+                let RcPayloadKind::Sized { indirect, zst } = cand.payload_kind else {
+                    unreachable!("invariant: rc_counted requires sized payload");
+                };
+                let intrusive = cand.intrusive.is_eligible() && indirect && !zst;
+                let drop_is_noop = final_rc_counted_drop_noop.contains(&rc_ty);
+                let elem_drop_glue = (!drop_is_noop).then(|| {
+                    cand.elem_drop_glue
+                        .clone()
+                        .expect("invariant: non-noop rc_counted drop must have elem_drop_glue")
+                });
+                let mut touched_set = BTreeSet::new();
+                for (name, info) in items_list {
+                    let body = build_rc_counted_native_body(cand, info, drop_is_noop);
+                    outcome.bodies.insert(name.clone(), body);
+                    outcome.touched.insert(name.clone());
+                    touched_set.insert(name.clone());
+                    let inline_std_op = info.op.as_std_op().or_else(|| {
+                        (info.op == RcOpKind::DropGlue).then_some(StandardOperation::RcDrop)
+                    });
+                    if let Some(std_op) = inline_std_op {
+                        let detail = match info.op {
+                            RcOpKind::Drop | RcOpKind::DropGlue => RcCountedDetail::Drop {
+                                elem_drop_glue: elem_drop_glue.clone(),
+                            },
+                            RcOpKind::GetMut => RcCountedDetail::GetMut {
+                                option_repr: info
+                                    .option_repr
+                                    .clone()
+                                    .expect("invariant: GetMut has option_repr"),
+                            },
+                            RcOpKind::MakeMut => RcCountedDetail::MakeMut {
+                                clone_mode: info
+                                    .make_mut_clone
+                                    .clone()
+                                    .expect("invariant: MakeMut has make_mut_clone"),
+                                elem_drop_glue: elem_drop_glue.clone(),
+                            },
+                            RcOpKind::TryUnwrap => RcCountedDetail::TryUnwrap {
+                                result_repr: info
+                                    .result_repr
+                                    .clone()
+                                    .expect("invariant: TryUnwrap has result_repr"),
+                            },
+                            RcOpKind::New
+                            | RcOpKind::Clone
+                            | RcOpKind::Deref
+                            | RcOpKind::FromBox
+                            | RcOpKind::SameAlloc
+                            | RcOpKind::PtrEq
+                            | RcOpKind::StrongCount => RcCountedDetail::Basic,
+                            RcOpKind::FromVec
+                            | RcOpKind::FromSliceCopy
+                            | RcOpKind::FromStr
+                            | RcOpKind::FromString => {
+                                unreachable!("invariant: unsized Rc op cannot commit as rc_counted")
+                            }
+                        };
+                        outcome.rc_cell_ops.insert(
+                            name.clone(),
+                            RcCellInlineOp {
+                                op: std_op,
+                                payload_indirect: indirect,
+                                payload_zst: zst,
+                                rc_payload: Some(RcPayloadKind::Counted {
+                                    indirect,
+                                    zst,
+                                    intrusive,
+                                    detail,
+                                }),
+                                rc_direct: cand.rc_direct,
+                                guard_direct: false,
+                                lock_ok_repr: None,
+                            },
+                        );
+                    }
+                }
+                // `rc_counted` types MUST NOT enter `committed_rcfree_types` or `noop_drop_glues`
+                // because refcount decrements and payload destructors remain observable.
+                outcome.committed_native_types.insert(rc_ty);
+                outcome.committed_rc_cell_types.insert(rc_ty);
+                outcome.committed_rc_counted_types.insert(rc_ty);
+                outcome.block.committed += 1;
+                outcome.block.decisions.push(ReprDecision::committed(
+                    subject,
+                    "rc_counted",
+                    "rc_counted",
+                    alternatives,
+                    touched_set,
+                ));
+            }
+            RcPlanState::Declined(reason) => {
                 let items_set: BTreeSet<JsName> = items_for_ty
                     .into_iter()
                     .flatten()
@@ -1183,6 +1898,7 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
 
     let mut discovery = discover_candidates(
         table,
+        funcs,
         live,
         cx,
         default_allocator,
@@ -1193,12 +1909,23 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
         return;
     }
 
-    // Joint monotone fixpoint over `rc_candidates` and `cell_candidates`.
-    let (final_reachable, final_cell_drop_noop) = loop {
-        let active_rc: BTreeSet<TypeId> = discovery
+    // Joint monotone fixpoint over `rc_candidates` (`Free` -> `Counted` -> `Declined`) and
+    // `cell_candidates` (`Active` -> `Declined`).
+    let (final_reachable, final_rc_counted_drop_noop, final_cell_drop_noop) = loop {
+        let active_rcfree: BTreeSet<TypeId> = discovery
             .rc_candidates
             .iter()
-            .filter_map(|(&ty, c)| c.state.is_active().then_some(ty))
+            .filter_map(|(&ty, c)| (c.state.tier() == Some(RcTier::Free)).then_some(ty))
+            .collect();
+        let active_rc_counted: BTreeSet<TypeId> = discovery
+            .rc_candidates
+            .iter()
+            .filter_map(|(&ty, c)| (c.state.tier() == Some(RcTier::Counted)).then_some(ty))
+            .collect();
+        let active_rc: BTreeSet<TypeId> = active_rcfree
+            .iter()
+            .chain(active_rc_counted.iter())
+            .copied()
             .collect();
         let active_cell: BTreeSet<TypeId> = discovery
             .cell_candidates
@@ -1207,14 +1934,14 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
             .collect();
 
         if active_rc.is_empty() && active_cell.is_empty() {
-            break (BTreeSet::new(), BTreeSet::new());
+            break (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
         }
 
         // 1. Coinductive payload drop-free check for active `Rc`/`Arc` and cell drop elision.
-        let (cell_drop_is_noop, mut demoted) = screen_drop_freeness(
+        let (rc_counted_drop_is_noop, cell_drop_is_noop, mut demoted) = screen_drop_freeness(
             table,
             &mut discovery,
-            &active_rc,
+            &active_rcfree,
             &outcome.committed_native_types,
             default_allocator,
             cx.heap,
@@ -1226,6 +1953,7 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
         let view = ActivePlanView {
             discovery: &discovery,
             active_rc: &active_rc,
+            active_rc_counted: &active_rc_counted,
             active_cell: &active_cell,
         };
         let reach_cx = ReachabilityCx {
@@ -1236,6 +1964,7 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
             existing_bodies: &outcome.bodies,
             existing_ssa_bodies: &outcome.ssa_bodies,
             view,
+            rc_counted_drop_is_noop: &rc_counted_drop_is_noop,
             cell_drop_is_noop: &cell_drop_is_noop,
         };
 
@@ -1244,11 +1973,19 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
 
         // 3. Closed-world vtable index + interprocedural call-effect summary (only needed when at
         //    least one cell is active).
+        let has_custom_panic_hook = reach_cx.program_has_custom_panic_hook(&reachable);
+        let has_unwinding_panic = !active_cell.is_empty() && reach_cx.program_has_unwinding_panic();
         let (vtable_idx, effects) = if active_cell.is_empty() {
             (CellVtableIndex::default(), CallEffects::default())
         } else {
             let vtable_idx = reach_cx.build_vtable_index(&reachable);
-            let effects = reach_cx.compute_call_effects(&reachable, default_allocator, &vtable_idx);
+            let effects = reach_cx.compute_call_effects(
+                &reachable,
+                default_allocator,
+                &vtable_idx,
+                has_custom_panic_hook,
+                has_unwinding_panic,
+            );
             (vtable_idx, effects)
         };
 
@@ -1258,7 +1995,10 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
             table,
             reachable: &reachable,
             heap: cx.heap,
+            drop_glue: cx.drop_glue,
+            has_custom_panic_hook,
             view,
+            rc_counted_drop_is_noop: &rc_counted_drop_is_noop,
             effects: &effects,
             vtable_idx: &vtable_idx,
             explain: crate::env::knob_enabled(crate::env::EnvKnob::ExplainRepr),
@@ -1268,7 +2008,7 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
         for ty in disq.rc {
             if let Some(cand) = discovery.rc_candidates.get_mut(&ty) {
                 if cand.state.is_active() {
-                    cand.state = PlanState::Declined(
+                    cand.state = RcPlanState::Declined(
                         "legality.rc-observed Rc/Arc observed by unsupported op, cast, or escape",
                     );
                     demoted = true;
@@ -1287,10 +2027,15 @@ pub(crate) fn plan_and_commit<F: Borrow<Func>>(
         }
 
         if !demoted {
-            break (reachable, cell_drop_is_noop);
+            break (reachable, rc_counted_drop_is_noop, cell_drop_is_noop);
         }
     };
 
-    commit_rc_candidates(&discovery, &final_reachable, outcome);
+    commit_rc_candidates(
+        &discovery,
+        &final_reachable,
+        &final_rc_counted_drop_noop,
+        outcome,
+    );
     commit_cell_candidates(&discovery, &final_reachable, &final_cell_drop_noop, outcome);
 }

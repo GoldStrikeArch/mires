@@ -1,13 +1,14 @@
 //! Cast, transmute, unsized coercion, and fat-pointer construction lowering.
 
 use crate::jir::decline::OpClass;
-use mires_jir_ssa::repr::ValueId;
+use mires_jir_ssa::repr::{OpKind, ValueId};
 use mires_jsast::evaluation::OperandEvaluation;
 use mires_jsast::jsast::{self, BinOp as JsBinOp, Expr, Stmt};
 use mires_jsast::ptr;
-use mires_object::jir::semantic::CastKind;
+use mires_object::jir::semantic::{CallSemantic, CastKind, StandardOperation, UnaryOp};
 use mires_object::jir::types::{
-    AdtKind, FloatWidth, IntRepr, IntWidth, TypeId, TypeKind, TypeTable,
+    AdtKind, EnumRepr, FloatWidth, IntRepr, IntWidth, SpecializedEnumRepr, TypeId, TypeKind,
+    TypeTable,
 };
 use mires_runtime::rt_helper::ShimHelper;
 
@@ -51,7 +52,7 @@ impl<'a> JsCx<'a> {
     ) -> Res<Expr> {
         let table = self.table;
         match kind {
-            CastKind::IntToInt => self.int_to_int(from_ty, to_ty, value, norm),
+            CastKind::IntToInt => self.int_to_int_with_val(from_ty, to_ty, value, src_val, norm),
             CastKind::FloatToInt => self.float_to_int(to_ty, value),
             CastKind::IntToFloat => {
                 if table.int_repr(from_ty) == IntRepr::BigInt
@@ -107,6 +108,13 @@ impl<'a> JsCx<'a> {
                 }
             }
             CastKind::PointerExposeProvenance => {
+                if !self.has_int_to_ptr()
+                    && table.int_repr(to_ty) == IntRepr::Number
+                    && !matches!(norm, U32Norm::Int32Only)
+                    && src_val.is_some_and(|v| self.ptr_to_int().fn_ptr_eq_srcs.contains(&v))
+                {
+                    return Ok(value);
+                }
                 let address = match value::pointee_of(table, from_ty) {
                     Some(pointee) => {
                         let op = super::super::ptr::PtrOperand::with_val(self, value, src_val);
@@ -130,9 +138,26 @@ impl<'a> JsCx<'a> {
                     None => Ok(value),
                 }
             }
-            CastKind::PointerCoercion => self.pointer_coercion(from_ty, to_ty, value),
+            CastKind::PointerCoercion => {
+                if let Some(v_id) = src_val {
+                    if let Some((from_pointee, principal)) =
+                        self.find_elided_box_new_dyn_unsize(v_id)
+                    {
+                        let meta = jsast::id(self.vtable_name(from_pointee, principal)?);
+                        return Ok(ptr::fat_dyn(value, meta));
+                    }
+                }
+                self.pointer_coercion(from_ty, to_ty, value)
+            }
             CastKind::DynUpcast { slot } => self.dyn_upcast(from_ty, to_ty, value, slot),
             CastKind::Transmute => {
+                if !self.has_int_to_ptr()
+                    && table.int_repr(to_ty) == IntRepr::Number
+                    && !matches!(norm, U32Norm::Int32Only)
+                    && src_val.is_some_and(|v| self.ptr_to_int().fn_ptr_eq_srcs.contains(&v))
+                {
+                    return Ok(value);
+                }
                 if let Some(converted) =
                     self.try_transmute_flat_i64_array(from_ty, to_ty, &value)?
                 {
@@ -153,9 +178,9 @@ impl<'a> JsCx<'a> {
     }
 
     /// Handles cross-representation transmutes involving a committed `FlatI64Array`
-    /// (`Int32Array(2 * N)`), converting `[MaybeUninit<u64|i64>; N]` (`BigInt[]`) into
-    /// `new Int32Array(2 * N)` via an ES2018-safe pack and failing closed on any other
-    /// cross-representation transmute.
+    /// (`Int32Array(2 * N)`) or `FlatFieldsPlan` `StandaloneArray` (`{ _0, _1, ... }`),
+    /// converting `[MaybeUninit<T>; N]` into the target representation and failing closed on any
+    /// other cross-representation transmute.
     pub(in super::super) fn try_transmute_flat_i64_array(
         &self,
         from_ty: TypeId,
@@ -165,7 +190,7 @@ impl<'a> JsCx<'a> {
         let from_flat = self.flat_i64_array_info(from_ty);
         let to_flat = self.flat_i64_array_info(to_ty);
         match (from_flat, to_flat) {
-            (None, None) => Ok(None),
+            (None, None) => self.try_transmute_flat_fields_array(from_ty, to_ty, value),
             (Some(f), Some(t)) if f.len == t.len => Ok(Some(value.clone())),
             (None, Some(to_info))
                 if crate::plan::flat_i64_array::is_maybe_uninit_array_of(
@@ -180,6 +205,46 @@ impl<'a> JsCx<'a> {
             _ => Err(decline(
                 OpClass::Cast,
                 "cross-representation transmute involving FlatI64Array requires explicit conversion",
+            )),
+        }
+    }
+
+    /// Handles cross-representation transmutes involving a committed `FlatFieldsPlan`
+    /// `StandaloneArray` (`{ _0, _1, ... }`), converting `[MaybeUninit<T>; N]` (JS array /
+    /// `TypedArray`) into `{ _0: ..., _1: ... }` and failing closed on any other
+    /// cross-representation transmute.
+    pub(in super::super) fn try_transmute_flat_fields_array(
+        &self,
+        from_ty: TypeId,
+        to_ty: TypeId,
+        value: &Expr,
+    ) -> Res<Option<Expr>> {
+        let Some(ff) = self.flat_fields_plan() else {
+            return Ok(None);
+        };
+        if ff.is_empty() {
+            return Ok(None);
+        }
+        let from_arr = ff.standalone_array(self.table, from_ty);
+        let to_arr = ff.standalone_array(self.table, to_ty);
+        match (from_arr, to_arr) {
+            (None, None) => Ok(None),
+            (Some(f), Some(t)) if f.len == t.len && f.elem_ty == t.elem_ty => {
+                Ok(Some(value.clone()))
+            }
+            (None, Some(to_layout))
+                if crate::plan::flat_fields::is_maybe_uninit_array_of(
+                    self.table, from_ty, to_layout,
+                ) =>
+            {
+                Ok(Some(pack_array_expr_to_flat_fields_obj(
+                    value.clone(),
+                    &to_layout.keys,
+                )))
+            }
+            _ => Err(decline(
+                OpClass::Cast,
+                "cross-representation transmute involving FlatFields StandaloneArray requires explicit conversion",
             )),
         }
     }
@@ -830,12 +895,132 @@ impl<'a> JsCx<'a> {
         jsast::id(NAME)
     }
 
-    /// `as` between two integer types (`rvalue.rs::codegen_int_to_int`).
+    /// Returns `true` iff `src_val` (at unsigned 32-bit `from_ty`, lowered as `value`) is
+    /// guaranteed to already hold a canonical unsigned 32-bit JS number in `[0, u32::MAX]` (not
+    /// a `Word32` signed `i32`, not an `smi_u32_field`, and not a potentially `Double`-typed
+    /// generic object field), so `u32 as usize` can elide the redundant inner `>>> 0`.
+    fn is_known_canonical_u32(
+        &self,
+        src_val: Option<ValueId>,
+        from_ty: TypeId,
+        value: &Expr,
+    ) -> bool {
+        // Object field reads (`o.x`) may hold signed `smi_u32_fields` or V8 `Double` fields that
+        // benefit from `>>> 0` narrowing before indexing.
+        if matches!(value, Expr::Member(..)) {
+            return false;
+        }
+        let Some(v) = src_val else {
+            return false;
+        };
+        if self.is_word32_u32(v) {
+            return false;
+        }
+        if self.is_smi_i31_u32(v) {
+            return true;
+        }
+        let mut cur = v;
+        let mut saw_non_zero_u32 = is_nonzero_u32_ty(self.table, from_ty);
+        for _ in 0..8 {
+            if self.is_word32_u32(cur) {
+                return false;
+            }
+            if self.is_smi_i31_u32(cur) {
+                return true;
+            }
+            if let Ok(cty) = self.ty_of(cur) {
+                if is_nonzero_u32_ty(self.table, cty) {
+                    saw_non_zero_u32 = true;
+                }
+            }
+            let Some(def) = self.def_of(cur) else {
+                // Function parameter of `NonZeroU32` (not `Word32`, not object field): canonical
+                // unsigned `1..=u32::MAX`.
+                return saw_non_zero_u32 && self.func.params().contains(&cur);
+            };
+            match &def.kind {
+                OpKind::Copy(inner) | OpKind::Move(inner) => cur = *inner,
+                OpKind::Unary {
+                    op: UnaryOp::PtrMetadata,
+                    ..
+                } => return true,
+                OpKind::Call {
+                    semantic:
+                        CallSemantic::Standard(
+                            StandardOperation::VecLen
+                            | StandardOperation::StringLen
+                            | StandardOperation::NativeStrLen
+                            | StandardOperation::StrLen,
+                        ),
+                    ..
+                } => return true,
+                OpKind::Field {
+                    base,
+                    variant: Some(_),
+                    ..
+                } => {
+                    let base_zero_niche = self.ty_of(*base).ok().is_some_and(|bty| {
+                        matches!(
+                            self.table.enum_repr(self.table.peeled(bty)),
+                            Some(EnumRepr::Specialized(
+                                SpecializedEnumRepr::ZeroNicheU32 { .. }
+                            ))
+                        )
+                    });
+                    if base_zero_niche && !self.is_word32_u32(*base) {
+                        return true;
+                    }
+                    return false;
+                }
+                OpKind::Field {
+                    base,
+                    variant: None,
+                    field: 0,
+                } => {
+                    // Transparent single-field wrapper peel (e.g. `NonZeroU32::get()` /
+                    // `NodeId(NonZeroU32)`): keep chasing only when the wrapper is transparent.
+                    let is_transparent = self.ty_of(*base).ok().is_some_and(|bty| {
+                        self.table.peeled(bty) != bty || is_nonzero_u32_ty(self.table, bty)
+                    });
+                    if is_transparent {
+                        cur = *base;
+                    } else {
+                        return false;
+                    }
+                }
+                OpKind::Cast {
+                    kind: CastKind::IntToInt,
+                    from,
+                    ..
+                } => {
+                    return matches!(
+                        self.table.int_info(*from),
+                        Some((false, bits)) if bits < 32
+                    );
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    #[cfg(test)]
     pub(super) fn int_to_int(
         &self,
         from_ty: TypeId,
         to_ty: TypeId,
         value: Expr,
+        norm: U32Norm,
+    ) -> Res<Expr> {
+        self.int_to_int_with_val(from_ty, to_ty, value, None, norm)
+    }
+
+    fn int_to_int_with_val(
+        &self,
+        from_ty: TypeId,
+        to_ty: TypeId,
+        value: Expr,
+        src_val: Option<ValueId>,
         norm: U32Norm,
     ) -> Res<Expr> {
         let table = self.table;
@@ -864,13 +1049,17 @@ impl<'a> JsCx<'a> {
                 if let Some((from_signed, from_bits)) = table.int_info(from_ty) {
                     // Narrower unsigned types (`u8`, `u16`) and all signed `<= 32`-bit types are
                     // already V8 Smi / Int32 values, so lossless casts need no mask. Keep `>>> 0`
-                    // on non-`int32_wrap` 32-bit unsigned-to-unsigned casts (`u32 as usize`) so
-                    // V8 TurboFan narrows `Double`-represented `u32` object fields (e.g. fields
-                    // storing `u32::MAX`) back to `Word32` before array indexing; `simplify_u32_wrap`
-                    // still drops it when the operand already produces a `Uint32`.
+                    // on non-`int32_wrap` 32-bit unsigned-to-unsigned casts (`u32 as usize`) for
+                    // generic object fields / signed `Word32` carriers, but elide it when the
+                    // source is already a canonical unsigned 32-bit value (`NonZeroU32`,
+                    // `ZeroNicheU32`, `SmiI31`, slice/Vec/String length).
                     let lossless = (!from_signed
                         && !signed
-                        && (from_bits < bits || (from_bits == 32 && int32_wrap)))
+                        && (from_bits < bits
+                            || (from_bits == 32 && int32_wrap)
+                            || (from_bits == 32
+                                && bits == 32
+                                && self.is_known_canonical_u32(src_val, from_ty, &value))))
                         || (from_signed && signed && from_bits <= bits)
                         || (!from_signed && signed && from_bits < bits)
                         || (int32_wrap && from_signed && !signed && from_bits <= 32 && bits == 32);
@@ -1130,6 +1319,42 @@ impl<'a> JsCx<'a> {
     }
 }
 
+/// Returns `true` iff `ty` is a `NonZero<u32>` / `ty::Pat(u32)` or transparent wrapper chain
+/// passing through a `TypeKind::Pattern` around unsigned 32-bit `u32`.
+fn is_nonzero_u32_ty(table: &TypeTable, mut ty: TypeId) -> bool {
+    let mut saw_pattern = false;
+    for _ in 0..8 {
+        let Some(desc) = table.get(ty) else {
+            return false;
+        };
+        match &desc.kind {
+            TypeKind::Pattern(inner) => {
+                saw_pattern = true;
+                ty = *inner;
+            }
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            } => return saw_pattern,
+            TypeKind::Adt {
+                kind: AdtKind::Struct { fields, .. },
+                ..
+            } => {
+                let mut live = fields.iter().filter(|f| !table.is_zst(f.ty));
+                let (Some(sole), None) = (live.next(), live.next()) else {
+                    return false;
+                };
+                if sole.ty == ty {
+                    return false;
+                }
+                ty = sole.ty;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// Scalar view tag for cross-width multi-byte pointer reinterpretation via
 /// `__rt.scale_scalar` / `__rt.unscale_scalar`. Thin pointers on the 32-bit target are
 /// 4-byte unsigned words (`"u32"`), which enables `core::any::TypeId::hash`'s
@@ -1225,6 +1450,43 @@ fn pack_bigint_array_expr_to_interleaved(src: Expr, len: usize) -> Expr {
         Stmt::Return(Some(o_id)),
     ];
     jsast::call(jsast::arrow_block(vec!["$a".to_owned()], body), vec![src])
+}
+
+fn pack_array_expr_to_flat_fields_obj(src: Expr, keys: &[String]) -> Expr {
+    match src {
+        Expr::Ident(_) => jsast::object(
+            keys.iter()
+                .enumerate()
+                .map(|(i, k)| (k.clone(), jsast::index(src.clone(), jsast::num(i as f64))))
+                .collect(),
+        ),
+        Expr::Array(elems)
+            if elems.len() == keys.len()
+                && elems
+                    .iter()
+                    .all(|e| matches!(e, jsast::ArgOrElem::Value(_))) =>
+        {
+            jsast::object(
+                keys.iter()
+                    .zip(elems)
+                    .map(|(k, e)| match e {
+                        jsast::ArgOrElem::Value(expr) => (k.clone(), expr),
+                        jsast::ArgOrElem::Spread(_) => unreachable!("checked all Value above"),
+                    })
+                    .collect(),
+            )
+        }
+        other => {
+            let a_id = jsast::id("$a");
+            let obj = jsast::object(
+                keys.iter()
+                    .enumerate()
+                    .map(|(i, k)| (k.clone(), jsast::index(a_id.clone(), jsast::num(i as f64))))
+                    .collect(),
+            );
+            jsast::call(jsast::arrow(vec!["$a".to_owned()], obj), vec![other])
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1355,5 +1617,518 @@ mod bool_to_int_tests {
             .int_to_int(t_bool, t_u64, jsast::id("flag"), U32Norm::Unsigned)
             .expect("bool -> u64 cast");
         assert_eq!(jsast::expr_to_string(&big_cast), "flag ? 1n : 0n");
+    }
+
+    #[test]
+    fn transmute_maybe_uninit_array_to_flat_fields_standalone_array() {
+        use std::collections::BTreeMap;
+
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::types::{
+            AdtKind, FieldDescriptor, FieldIdx, FieldKey, FloatWidth, JsShape, NominalAbi,
+            PinnedBoundary, TransparentField,
+        };
+
+        use crate::lower::WholeProgramPlans;
+        use crate::plan::flat_fields::{
+            FlatArrayLayout, FlatFieldsEntry, FlatFieldsPlan, FlatLeafKind,
+        };
+
+        let t_unit = TypeId(1);
+        let t_f64 = TypeId(2);
+        let t_mu_f64 = TypeId(3);
+        let t_arr_mu = TypeId(4);
+        let t_arr_f64 = TypeId(5);
+        let t_u8 = TypeId(6);
+        let t_arr_u8 = TypeId(7);
+
+        let mut interns = Interns::new();
+        interns.intern_type(TypeDescriptor {
+            id: t_unit,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: JsFacts::plain(t_unit),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_f64,
+            name: None,
+            kind: TypeKind::Float(FloatWidth::F64),
+            layout: LayoutFacts::sized(8, NonZeroU64::new(8).unwrap()),
+            js: JsFacts::plain(t_f64),
+        });
+        let mut mu_fields = IndexVec::new();
+        mu_fields.push(FieldDescriptor {
+            key: FieldKey::Name(interns.intern_str("uninit")),
+            ty: t_unit,
+            offset: 0,
+        });
+        mu_fields.push(FieldDescriptor {
+            key: FieldKey::Name(interns.intern_str("value")),
+            ty: t_f64,
+            offset: 0,
+        });
+        let mu_name = interns.intern_str("MaybeUninit");
+        interns.intern_type(TypeDescriptor {
+            id: t_mu_f64,
+            name: Some(mu_name),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 1,
+                },
+                args: vec![t_f64],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Union {
+                    name: mu_name,
+                    fields: mu_fields,
+                    opaque: false,
+                },
+            },
+            layout: LayoutFacts::sized(8, NonZeroU64::new(8).unwrap()),
+            js: JsFacts {
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: true,
+                transparent: Some(TransparentField {
+                    field: FieldIdx(1),
+                    ty: t_f64,
+                }),
+                peeled: t_f64,
+                byte_element: false,
+                shape: JsShape::Plain,
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_arr_mu,
+            name: None,
+            kind: TypeKind::Array {
+                element: t_mu_f64,
+                length: 2,
+            },
+            layout: LayoutFacts::sized(16, NonZeroU64::new(8).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(t_arr_mu)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_arr_f64,
+            name: None,
+            kind: TypeKind::Array {
+                element: t_f64,
+                length: 2,
+            },
+            layout: LayoutFacts::sized(16, NonZeroU64::new(8).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(t_arr_f64)
+            },
+        });
+        interns.intern_type(int_desc(t_u8, false, IntWidth::W8, 1));
+        interns.intern_type(TypeDescriptor {
+            id: t_arr_u8,
+            name: None,
+            kind: TypeKind::Array {
+                element: t_u8,
+                length: 16,
+            },
+            layout: LayoutFacts::sized(16, NonZeroU64::new(1).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(t_arr_u8)
+            },
+        });
+
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            t_arr_f64,
+            FlatFieldsEntry::StandaloneArray(FlatArrayLayout {
+                elem_ty: t_f64,
+                len: 2,
+                elem_kind: FlatLeafKind::DirectScalar,
+                keys: vec!["_0".to_owned(), "_1".to_owned()],
+            }),
+        );
+        let ff_plan = FlatFieldsPlan::from_entries(entries);
+        let items = BTreeMap::new();
+        let drop_glue = crate::lower::js::host::DropGlueIndex::default();
+        let vtables = crate::lower::js::unsize::VtableIndex::default();
+        let call_retargets = crate::lower::CallRetargets::default();
+        let plans = WholeProgramPlans {
+            items: &items,
+            drop_glue: &drop_glue,
+            vtables: &vtables,
+            flat_fields: Some(&ff_plan),
+            ..WholeProgramPlans::default()
+        };
+
+        let item_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: 0,
+            },
+            instantiation: 0,
+        };
+        let sig = Signature {
+            abi: AbiSignature::default(),
+            arguments: Vec::new(),
+            result: t_arr_f64,
+        };
+        let mut b = FuncBuilder::new(item_id, sig.clone());
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        let func = b.finish();
+        let plan = Plan::default();
+        let name = JsName::from("f");
+        let summary = ItemSummary::synthetic_available(name.clone(), Some(item_id));
+        let body =
+            mires_object::jir::semantic::Body::Function(mires_object::jir::semantic::FnBody {
+                item: item_id,
+                signature: sig,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: mires_object::jir::semantic::BodySemantic::Ordinary,
+            });
+        let opts = Opts::default().with_optimized();
+        let input = crate::lower::LowerInput {
+            name: &name,
+            summary: &summary,
+            body: crate::item::BodyRef::Decoded(&body),
+            origins: None,
+            origin_object: None,
+            interns: &interns,
+            table: &interns.types,
+            opts: &opts,
+            plans: &plans,
+            call_retargets: &call_retargets,
+            str_repr: crate::lower::StrWireRepr::Bytes,
+            ascii: None,
+        };
+        let cx = JsCx::for_raw_test(
+            &func,
+            &plan,
+            &input,
+            crate::lower::LoweringPhase::Final {
+                abi: None,
+                bigints: None,
+            },
+        );
+
+        let ident_out = cx
+            .try_transmute_flat_i64_array(t_arr_mu, t_arr_f64, &jsast::id("raw"))
+            .expect("ok")
+            .expect("converted");
+        assert_eq!(
+            jsast::expr_to_string(&ident_out),
+            "{ _0: raw[0], _1: raw[1] }"
+        );
+
+        let arr_out = cx
+            .try_transmute_flat_i64_array(
+                t_arr_mu,
+                t_arr_f64,
+                &jsast::array(vec![jsast::id("x"), jsast::id("y")]),
+            )
+            .expect("ok")
+            .expect("converted");
+        assert_eq!(jsast::expr_to_string(&arr_out), "{ _0: x, _1: y }");
+
+        let call_out = cx
+            .try_transmute_flat_i64_array(
+                t_arr_mu,
+                t_arr_f64,
+                &jsast::call(jsast::id("mk"), vec![]),
+            )
+            .expect("ok")
+            .expect("converted");
+        let call_js = jsast::expr_to_string(&call_out);
+        assert!(
+            call_js.contains("_0: $a[0]")
+                && call_js.contains("_1: $a[1]")
+                && call_js.contains("mk()"),
+            "general expr must single-evaluate via IIFE:\n{call_js}"
+        );
+
+        let same_out = cx
+            .try_transmute_flat_i64_array(t_arr_f64, t_arr_f64, &jsast::id("p"))
+            .expect("ok")
+            .expect("passthrough");
+        assert_eq!(jsast::expr_to_string(&same_out), "p");
+
+        assert!(
+            cx.try_transmute_flat_i64_array(t_arr_u8, t_arr_f64, &jsast::id("bytes"))
+                .is_err(),
+            "mismatched [u8; 16] -> StandaloneArray transmute must decline fail-closed"
+        );
+    }
+
+    fn build_nz_test_interns() -> (mires_object::jir::interns::Interns, TypeId, TypeId, TypeId) {
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::interns::Interns;
+        use mires_object::jir::semantic::DefinitionId;
+        use mires_object::jir::types::{
+            AdtKind, EnumMeta, EnumTagLayout, FieldDescriptor, FieldIdx, FieldKey, IntFacts,
+            IntWidth, JsFacts, JsShape, LayoutFacts, NominalAbi, PinnedBoundary,
+            SpecializedEnumRepr, StructMeta, TypeDescriptor, TypeKind, VariantDescriptor,
+            VariantIdx,
+        };
+        use std::num::NonZeroU64;
+
+        let mut interns = Interns::new();
+        let t_u32 = TypeId(1);
+        let t_pat_u32 = TypeId(2);
+        let t_nz_u32 = TypeId(3);
+        let t_opt_nz = TypeId(4);
+        let s_inner = interns.intern_str("0");
+        let s_nz = interns.intern_str("NonZero");
+        let s_none = interns.intern_str("None");
+        let s_some = interns.intern_str("Some");
+        let l4 = LayoutFacts::sized(4, NonZeroU64::new(4).unwrap());
+        let mk = |id, kind, peeled| {
+            let mut js = JsFacts::plain(peeled);
+            if peeled == t_u32 {
+                js.shape = JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                });
+            }
+            TypeDescriptor {
+                id,
+                name: None,
+                kind,
+                layout: l4,
+                js,
+            }
+        };
+        interns.types.insert(mk(
+            t_u32,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            t_u32,
+        ));
+        interns
+            .types
+            .insert(mk(t_pat_u32, TypeKind::Pattern(t_u32), t_u32));
+        interns.types.insert(mk(
+            t_nz_u32,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 3,
+                },
+                args: vec![t_u32],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_nz,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_inner),
+                        ty: t_pat_u32,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            t_u32,
+        ));
+        interns.types.insert(mk(
+            t_opt_nz,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 4,
+                },
+                args: vec![t_nz_u32],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            fields: IndexVec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: t_nz_u32,
+                                offset: 0,
+                            }]),
+                            logical_discr: 1,
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            t_opt_nz,
+        ));
+        interns.types.set_specialized_enum_repr(
+            t_opt_nz,
+            SpecializedEnumRepr::ZeroNicheU32 {
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(1),
+                some_field: FieldIdx(0),
+            },
+        );
+        (interns, t_u32, t_nz_u32, t_opt_nz)
+    }
+
+    #[test]
+    fn elides_redundant_u32_wrap_for_nonzero_u32_and_zero_niche_while_preserving_member_fields() {
+        use mires_jir_ssa::repr::{Carrier, Func, Op, OpKind, RBlock, RTerm, ValueDef};
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::origin::OriginId;
+        use mires_object::jir::semantic::{
+            AbiSignature, Body, CastKind, DefinitionId, ItemId, Signature,
+        };
+        use std::collections::BTreeMap;
+
+        let (interns, t_u32, t_nz_u32, t_opt_nz) = build_nz_test_interns();
+        let o = OriginId(0);
+
+        let mut func = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 99,
+                },
+                instantiation: 0,
+            },
+            sig: Signature {
+                abi: AbiSignature {
+                    parameters: 3,
+                    spread: None,
+                    caller_location: false,
+                    inline: Default::default(),
+                },
+                arguments: vec![t_nz_u32, t_opt_nz, t_u32],
+                result: t_u32,
+            },
+            values: IndexVec::new(),
+            cells: IndexVec::new(),
+            blocks: IndexVec::new(),
+        };
+        let push_v = |f: &mut Func, ty: TypeId| {
+            f.values.push(ValueDef {
+                ty,
+                carrier: Carrier::Baseline,
+                origin: o,
+            })
+        };
+        let p_nz = push_v(&mut func, t_nz_u32);
+        let p_opt = push_v(&mut func, t_opt_nz);
+        let p_raw = push_v(&mut func, t_u32);
+        let v_nz_inner = push_v(&mut func, t_u32);
+        let v_opt_some = push_v(&mut func, t_nz_u32);
+        func.blocks.push(RBlock {
+            params: vec![p_nz, p_opt, p_raw],
+            plain_ops: vec![
+                Op {
+                    result: Some(v_nz_inner),
+                    origin: o,
+                    kind: OpKind::Field {
+                        base: p_nz,
+                        variant: None,
+                        field: 0,
+                    },
+                },
+                Op {
+                    result: Some(v_opt_some),
+                    origin: o,
+                    kind: OpKind::Field {
+                        base: p_opt,
+                        variant: Some(1),
+                        field: 0,
+                    },
+                },
+            ],
+            term: RTerm::Return(Some(p_raw)),
+        });
+
+        let plan = crate::lower::plan::Plan::default();
+        let name = mires_object::item::JsName::new("test_nz".to_owned());
+        let summary = ItemSummary::synthetic_available(name.clone(), Some(func.item));
+        let body = Body::Function(mires_object::jir::semantic::FnBody {
+            item: func.item,
+            signature: func.sig.clone(),
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
+            semantic: mires_object::jir::semantic::BodySemantic::Ordinary,
+        });
+        let plans = crate::lower::WholeProgramPlans::default();
+        let call_retargets = BTreeMap::new();
+        let opts = Opts::default().with_optimized();
+        let input = crate::lower::LowerInput {
+            name: &name,
+            summary: &summary,
+            body: crate::item::BodyRef::Decoded(&body),
+            origins: None,
+            origin_object: None,
+            interns: &interns,
+            table: &interns.types,
+            opts: &opts,
+            plans: &plans,
+            call_retargets: &call_retargets,
+            str_repr: crate::lower::StrWireRepr::Bytes,
+            ascii: None,
+        };
+        let mut cx = JsCx::for_raw_test(
+            &func,
+            &plan,
+            &input,
+            crate::lower::LoweringPhase::Final {
+                abi: None,
+                bigints: None,
+            },
+        );
+
+        // 1. `NonZeroU32::get() as usize` elides redundant `>>> 0`.
+        let nz_cast = cx
+            .cast_with_norm_val(
+                CastKind::IntToInt,
+                t_u32,
+                t_u32,
+                jsast::id("id"),
+                Some(v_nz_inner),
+                U32Norm::Unsigned,
+            )
+            .unwrap();
+        assert_eq!(jsast::expr_to_string(&nz_cast), "id");
+
+        // 2. `Option<NonZeroU32>` (`ZeroNicheU32`) unwrap `as usize` elides redundant `>>> 0`.
+        let opt_cast = cx
+            .cast_with_norm_val(
+                CastKind::IntToInt,
+                t_nz_u32,
+                t_u32,
+                jsast::id("u"),
+                Some(v_opt_some),
+                U32Norm::Unsigned,
+            )
+            .unwrap();
+        assert_eq!(jsast::expr_to_string(&opt_cast), "u");
+
+        // 3. Generic object member field read MUST keep `>>> 0` (V8 narrowing + smi_u32 safety).
+        let member_cast = cx
+            .cast_with_norm_val(
+                CastKind::IntToInt,
+                t_u32,
+                t_u32,
+                jsast::member(jsast::id("node"), "next_z"),
+                Some(v_nz_inner),
+                U32Norm::Unsigned,
+            )
+            .unwrap();
+        assert_eq!(jsast::expr_to_string(&member_cast), "node.next_z >>> 0");
     }
 }

@@ -15,8 +15,8 @@ use super::clone_helpers::{
     struct_needs_clone_helper_size,
 };
 use super::enum_repr::{
-    err_box_ctor_expr, niche_none_expr, tag_literal, uniform_int_tag_keys,
-    uniform_int_tag_pad_expr, variant_tag, TAG,
+    err_box_ctor_expr, int_tag_shape, niche_none_expr, tag_literal, uniform_int_tag_pad_expr,
+    variant_tag, CompactVariantLayout, IntTagShape, TAG,
 };
 use super::FlatPlans;
 
@@ -292,6 +292,35 @@ fn is_fresh_shallow_value_at(
     if plans.soa_array_layout(table, peeled).is_some() {
         return false;
     }
+    if let Some(entry) = plans.flat_fields.and_then(|p| p.get(table, peeled)) {
+        use crate::plan::flat_fields::FlatStructField;
+        let all_shallow = match entry {
+            crate::plan::flat_fields::FlatFieldsEntry::StandaloneArray(arr) => {
+                !table.needs_clone(arr.elem_ty)
+            }
+            crate::plan::flat_fields::FlatFieldsEntry::FlattenedStruct(st) => {
+                st.fields.iter().all(|f| match f {
+                    FlatStructField::Zst | FlatStructField::UnboxedString { .. } => true,
+                    FlatStructField::Direct { ty, .. } => !table.needs_clone(*ty),
+                    FlatStructField::FlatArray { elem_ty, .. } => !table.needs_clone(*elem_ty),
+                    FlatStructField::FlatStruct { leaves, .. } => {
+                        leaves.iter().all(|l| !table.needs_clone(l.ty))
+                    }
+                })
+            }
+        };
+        if !all_shallow {
+            return false;
+        }
+        return match expr {
+            Expr::Object(_) => true,
+            Expr::Cond(_, t, e) => {
+                is_fresh_shallow_value_at(table, interns, ty, t, depth + 1, plans)
+                    && is_fresh_shallow_value_at(table, interns, ty, e, depth + 1, plans)
+            }
+            _ => false,
+        };
+    }
     let Some(descriptor) = table.get(ty) else {
         return false;
     };
@@ -321,6 +350,9 @@ fn is_fresh_shallow_value_at(
             ..
         } => {
             if let Some(repr) = table.enum_repr(ty) {
+                if repr.tagged_int().is_some() {
+                    return true;
+                }
                 if let Some((_, some_variant, some_field)) = repr.niche_variants() {
                     let Some(payload_ty) = variants
                         .get(some_variant)
@@ -388,11 +420,26 @@ fn is_fresh_shallow_value_at(
                             plans,
                         );
                 }
+                if let Some(tu) = repr.typeof_union() {
+                    return is_fresh_typeof_union_value_at(
+                        table,
+                        interns,
+                        ty,
+                        variants.as_slice(),
+                        tu,
+                        expr,
+                        depth,
+                        plans,
+                    );
+                }
             }
             if enum_payload_needs_deep_or_proto_clone(table, interns, variants.as_slice()) {
                 return false;
             }
-            let uniform_len = uniform_int_tag_keys(table, interns, peeled).map(|k| 1 + k.len());
+            let uniform_len = match int_tag_shape(table, interns, peeled) {
+                Some(IntTagShape::Uniform(k)) => Some(1 + k.len()),
+                Some(IntTagShape::CompactPerVariant { .. }) | None => None,
+            };
             match expr {
                 Expr::Object(entries) => uniform_len.is_none_or(|n| entries.len() == n),
                 Expr::Cond(_, t, e) => {
@@ -438,6 +485,45 @@ fn is_fresh_shallow_value_at(
         }
         _ => false,
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal recursive helper sharing is_fresh_shallow_value_at's context"
+)]
+fn is_fresh_typeof_union_value_at(
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+    variants: &[mires_object::jir::types::VariantDescriptor],
+    tu: mires_object::jir::types::TypeofUnionRepr,
+    expr: &Expr,
+    depth: u8,
+    plans: FlatPlans<'_>,
+) -> bool {
+    if let Expr::Cond(_, t, e) = expr {
+        return is_fresh_shallow_value_at(table, interns, ty, t, depth + 1, plans)
+            && is_fresh_shallow_value_at(table, interns, ty, e, depth + 1, plans);
+    }
+    let Some((obj_v, obj_f)) = tu.object_variant() else {
+        return true;
+    };
+    let Some(obj_ty) = variants
+        .get(obj_v.as_u32() as usize)
+        .and_then(|v| v.fields.get(obj_f))
+        .map(|f| f.ty)
+    else {
+        return false;
+    };
+    if !table.needs_clone(obj_ty)
+        || matches!(
+            expr,
+            Expr::Null | Expr::Bool(_) | Expr::Num(_) | Expr::Str(_)
+        )
+    {
+        return true;
+    }
+    is_fresh_shallow_value_at(table, interns, obj_ty, expr, depth + 1, plans)
 }
 
 /// Like [`clone_expr_with_pod_flat`], also recognizing [`crate::plan::flat_i64_array::FlatI64ArrayPlan`]
@@ -486,9 +572,11 @@ pub fn clone_expr_with_pod_flat(
             plans: FlatPlans {
                 pod_flat,
                 flat_i64_array: None,
+                flat_fields: None,
                 split_i64_fields: None,
                 soa: None,
                 native_map_iters: None,
+                string_capacity_observed: None,
             },
         },
         ty,
@@ -533,6 +621,22 @@ fn clone_expr_inner(cx: CloneCx<'_>, ty: TypeId, value: Expr) -> Expr {
     if let Some((layout, _)) = plans.soa_array_layout(table, peeled) {
         return soa_clone_cols_expr(layout, value);
     }
+    if let Some(arr) = plans
+        .flat_fields
+        .and_then(|p| p.standalone_array(table, peeled))
+    {
+        return clone_once(value, "$cf", |src| {
+            let entries = arr
+                .keys
+                .iter()
+                .map(|k| {
+                    let read = jsast::member(src.clone(), k.clone());
+                    (k.clone(), cx.clone_field(arr.elem_ty, read))
+                })
+                .collect();
+            jsast::object(entries)
+        });
+    }
     let Some(descriptor) = table.get(ty) else {
         return shallow_clone(value);
     };
@@ -556,6 +660,9 @@ fn clone_expr_inner(cx: CloneCx<'_>, ty: TypeId, value: Expr) -> Expr {
             ..
         } => {
             if let Some(repr) = table.enum_repr(ty) {
+                if repr.tagged_int().is_some() {
+                    return value;
+                }
                 if let Some((_, some_variant, some_field)) = repr.niche_variants() {
                     if let Some(payload_ty) = variants
                         .get(some_variant)
@@ -601,6 +708,30 @@ fn clone_expr_inner(cx: CloneCx<'_>, ty: TypeId, value: Expr) -> Expr {
                             )
                         });
                     }
+                }
+                if let Some(tu) = repr.typeof_union() {
+                    let Some((obj_v, obj_f)) = tu.object_variant() else {
+                        return value;
+                    };
+                    let Some(obj_ty) = variants
+                        .get(obj_v)
+                        .and_then(|v| v.fields.get(obj_f))
+                        .map(|f| f.ty)
+                    else {
+                        return value;
+                    };
+                    if !table.needs_clone(obj_ty) {
+                        return value;
+                    }
+                    return clone_once(value, "$ct", |v| {
+                        let is_obj = super::enum_repr::typeof_tag_test_with_null(
+                            tu.has_null(),
+                            mires_object::jir::types::TypeofTag::Object,
+                            v.clone(),
+                            false,
+                        );
+                        jsast::cond(is_obj, clone_expr_inner(cx, obj_ty, v.clone()), v)
+                    });
                 }
             }
             clone_enum(cx, peeled, variants.as_slice(), value)
@@ -662,6 +793,63 @@ pub fn clone_expr_with_policy(
     clone_expr_with_pod_flat(table, interns, ty, value, nested_clone, policy, None)
 }
 
+/// Whether a global `Vec<T, Global>` can ever lower as a bare JS `Array` (`bare_arr_vec_types`)
+/// rather than a `{ buf, len }` wrapper.
+///
+/// Mirrors `analysis/heap/containers.rs::bare_eligible_vec_ty` minus `SoaVec`: ZST `Vec`s,
+/// `SoaVec`s, and non-`i32`/`u32` TypedArray `Vec`s (`Vec<u8>`, `Vec<i8>`, `Vec<u16>`, `Vec<i16>`,
+/// `Vec<f32>`, `Vec<f64>`, primitive enums) can never be bare arrays, so shallow moves skip the
+/// runtime `Array.isArray(v)` check.
+fn vec_can_be_bare_arr(
+    table: &TypeTable,
+    interns: &Interns,
+    peeled_ty: TypeId,
+    plans: FlatPlans<'_>,
+) -> bool {
+    let Some(elem) = crate::analysis::heap::global_vec_elem_ty(table, peeled_ty) else {
+        return false;
+    };
+    if plans.soa.is_some_and(|soa| soa.get(table, elem).is_some()) {
+        return false;
+    }
+    let Some(elem_desc) = table.get(elem) else {
+        return true;
+    };
+    if elem_desc.layout.is_zst() {
+        return false;
+    }
+    if crate::analysis::heap::native_vec_ta_kind(table, interns, elem).is_none() {
+        return true;
+    }
+    let Some(vec_desc) = table.get(peeled_ty) else {
+        return true;
+    };
+    if vec_desc.boundary() != mires_object::jir::types::PinnedBoundary::None
+        || !matches!(
+            vec_desc.boundary_kind(),
+            mires_object::jir::types::BoundaryKind::None
+                | mires_object::jir::types::BoundaryKind::Vec
+        )
+        || vec_desc.js.crosses_transparent_union
+    {
+        return false;
+    }
+    let Some((kind, bytes)) = crate::analysis::heap::peeled_typed_array_kind(table, interns, elem)
+    else {
+        return false;
+    };
+    if bytes != 4 || (kind != 4 && kind != 5) {
+        return false;
+    }
+    matches!(
+        table.get(table.peeled(elem)).map(|d| &d.kind),
+        Some(TypeKind::Integer {
+            width: mires_object::jir::types::IntWidth::W32,
+            ..
+        })
+    )
+}
+
 pub(super) fn clone_struct_inline(
     cx: CloneCx<'_>,
     ty: TypeId,
@@ -680,6 +868,43 @@ pub(super) fn clone_struct_inline(
     let omit_zst = !is_union && can_omit_zst_struct_fields(table, interns, ty);
     let clone_field = |field_ty: TypeId, read: Expr| cx.clone_field(field_ty, read);
     let peeled_ty = table.peeled(ty);
+    if !is_union {
+        if let Some(st) = plans
+            .flat_fields
+            .and_then(|p| p.struct_layout(table, peeled_ty))
+        {
+            use crate::plan::flat_fields::FlatStructField;
+            return clone_once(value, "$cf", |src| {
+                let mut entries = Vec::with_capacity(st.total_js_keys);
+                for f in &st.fields {
+                    match f {
+                        FlatStructField::Zst => {}
+                        FlatStructField::Direct { key, ty } => {
+                            let read = jsast::member(src.clone(), key.clone());
+                            entries.push((key.clone(), cx.clone_field(*ty, read)));
+                        }
+                        FlatStructField::UnboxedString { key, .. } => {
+                            entries.push((key.clone(), jsast::member(src.clone(), key.clone())));
+                        }
+                        FlatStructField::FlatArray { keys, elem_ty, .. } => {
+                            for k in keys {
+                                let read = jsast::member(src.clone(), k.clone());
+                                entries.push((k.clone(), cx.clone_field(*elem_ty, read)));
+                            }
+                        }
+                        FlatStructField::FlatStruct { leaves, .. } => {
+                            for leaf in leaves {
+                                let read = jsast::member(src.clone(), leaf.full_key.clone());
+                                entries
+                                    .push((leaf.full_key.clone(), cx.clone_field(leaf.ty, read)));
+                            }
+                        }
+                    }
+                }
+                jsast::object(entries)
+            });
+        }
+    }
     let struct_clone = |src: Expr| {
         let mut entries = Vec::with_capacity(fields.len());
         for (fi, field) in fields.iter().enumerate() {
@@ -721,20 +946,39 @@ pub(super) fn clone_struct_inline(
                 && descriptor.allocator()
                     == mires_object::jir::types::AllocatorIdentity::Global =>
         {
-            clone_once(value, "$cv", |v| {
-                jsast::object_of(vec![
-                    ("buf", jsast::member(v.clone(), "buf")),
-                    ("len", jsast::member(v, "len")),
-                ])
-            })
+            if matches!(value, Expr::Array(_)) {
+                value
+            } else if !vec_can_be_bare_arr(table, interns, peeled_ty, plans) {
+                clone_once(value, "$cv", |v| {
+                    jsast::object_of(vec![
+                        ("buf", jsast::member(v.clone(), "buf")),
+                        ("len", jsast::member(v, "len")),
+                    ])
+                })
+            } else {
+                clone_once(value, "$cv", |v| {
+                    jsast::cond(
+                        jsast::method_call(jsast::id("Array"), "isArray", vec![v.clone()]),
+                        v.clone(),
+                        jsast::object_of(vec![
+                            ("buf", jsast::member(v.clone(), "buf")),
+                            ("len", jsast::member(v, "len")),
+                        ]),
+                    )
+                })
+            }
         }
         RepresentationCandidate::String if nested_clone.native_string => {
-            clone_once(value, "$cs", |v| {
-                jsast::object_of(vec![
-                    ("s", jsast::member(v.clone(), "s")),
-                    ("cap", jsast::member(v, "cap")),
-                ])
-            })
+            if plans.string_capacity_observed.unwrap_or(true) {
+                clone_once(value, "$cs", |v| {
+                    jsast::object_of(vec![
+                        ("s", jsast::member(v.clone(), "s")),
+                        ("cap", jsast::member(v, "cap")),
+                    ])
+                })
+            } else {
+                jsast::object_of(vec![("s", jsast::member(value, "s"))])
+            }
         }
         RepresentationCandidate::BTreeMap if nested_clone.map => clone_once(value, "$cm", |v| {
             jsast::cond(
@@ -908,6 +1152,21 @@ pub(super) fn uniform_variant_clone_object(
     jsast::object(entries)
 }
 
+pub(super) fn compact_variant_clone_object(
+    cx: CloneCx<'_>,
+    src: Expr,
+    tag: Expr,
+    layout: &CompactVariantLayout,
+) -> Expr {
+    let mut entries = Vec::with_capacity(1 + layout.keys.len());
+    entries.push((TAG.to_string(), tag));
+    for (key, field_ty) in &layout.keys {
+        let read = cx.clone_field(*field_ty, jsast::member(src.clone(), key.clone()));
+        entries.push((key.clone(), read));
+    }
+    jsast::object(entries)
+}
+
 /// A copy of an enum value: `TAG === "A" ? { TAG: "A", _0: ... } : ...` (`value.rs:700-758`),
 /// or a call to a deduplicated per-type deep-clone helper when `policy` outlines the enum.
 fn clone_enum(cx: CloneCx<'_>, ty: TypeId, variants: &[VariantDescriptor], value: Expr) -> Expr {
@@ -918,7 +1177,72 @@ fn clone_enum(cx: CloneCx<'_>, ty: TypeId, variants: &[VariantDescriptor], value
         policy,
         ..
     } = cx;
-    let uniform_keys = uniform_int_tag_keys(table, interns, ty);
+    let shape = int_tag_shape(table, interns, ty);
+    if let Some(IntTagShape::CompactPerVariant {
+        variants: compact_variants,
+        ..
+    }) = shape
+    {
+        if enum_needs_clone_helper_with_policy(table, interns, ty, policy) {
+            let helper = clone_helper_name(ty, nested_clone, policy);
+            return jsast::call(jsast::id(helper), vec![value]);
+        }
+        return clone_once(value, "$ce", |v| {
+            let mut payload_indices: Vec<usize> = Vec::new();
+            let mut unit_indices: Vec<usize> = Vec::new();
+            for (index, layout) in compact_variants.iter().enumerate() {
+                if layout.keys.is_empty() {
+                    unit_indices.push(index);
+                } else {
+                    payload_indices.push(index);
+                }
+            }
+            let variant_copy = |index: usize| {
+                let tag = variant_tag(table, interns, ty, index as u32)
+                    .unwrap_or_else(|| jsast::num(index as f64));
+                let rebuilt = compact_variant_clone_object(
+                    cx,
+                    v.clone(),
+                    tag.clone(),
+                    &compact_variants[index],
+                );
+                (tag, rebuilt)
+            };
+            let (tested, mut copy) = match unit_indices.as_slice() {
+                [] => {
+                    let Some((&last_idx, rest)) = payload_indices.split_last() else {
+                        return jsast::object_of(vec![(TAG, jsast::member(v, TAG))]);
+                    };
+                    (rest, variant_copy(last_idx).1)
+                }
+                &[sole_unit] => {
+                    let tag = variant_tag(table, interns, ty, sole_unit as u32)
+                        .unwrap_or_else(|| jsast::num(sole_unit as f64));
+                    (
+                        payload_indices.as_slice(),
+                        jsast::object_of(vec![(TAG, tag)]),
+                    )
+                }
+                _ => (
+                    payload_indices.as_slice(),
+                    jsast::object_of(vec![(TAG, jsast::member(v.clone(), TAG))]),
+                ),
+            };
+            for &index in tested.iter().rev() {
+                let (tag, rebuilt) = variant_copy(index);
+                copy = jsast::cond(
+                    jsast::binary(BinOp::StrictEq, jsast::member(v.clone(), TAG), tag),
+                    rebuilt,
+                    copy,
+                );
+            }
+            copy
+        });
+    }
+    let uniform_keys = match shape {
+        Some(IntTagShape::Uniform(keys)) => Some(keys),
+        _ => None,
+    };
     if !enum_payload_needs_deep_or_proto_clone(table, interns, variants) {
         if let Some(union_keys) = uniform_keys {
             return clone_once(value, "$ce", |v| {

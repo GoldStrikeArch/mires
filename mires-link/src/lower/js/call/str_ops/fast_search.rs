@@ -525,7 +525,7 @@ impl JsCx<'_> {
 
     /// Extracts `(base, off, len)` for a `VarSlice` byte-view while evaluating non-atomic
     /// expressions at most once.
-    pub(super) fn extract_byte_view_var_slice(
+    pub(in super::super) fn extract_byte_view_var_slice(
         &mut self,
         bv: ByteView,
         v: ValueId,

@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use mires_jir_ssa::repr::{Func, Op, OpKind, Proj, RCallee, Root, ValueId};
+use mires_jir_ssa::repr::{Func, Op, OpKind, Proj, RBlock, RCallee, Root, ValueId};
 use mires_object::jir::interns::{Interns, StrId};
 use mires_object::jir::semantic::{
     BinaryOp, CallSemantic, CastKind, ConstTree, GlobalReference, StandardOperation,
@@ -19,11 +19,13 @@ use super::direct_copy::{
     mark_weakmap_adt, DirectRefZstErasure,
 };
 use super::field_refs::{
-    extract_field_ref_deps, field_ref_stays_safe, field_slot_containers_of, field_slot_key_of,
-    insert_field_slot_containers, is_align_mask_or_null_check, is_direct_slot_pointee,
-    mark_raw_view_containers, path_may_yield_field_slot, raw_field_ptr_only_in_place_swap,
-    raw_view_may_box, record_field_slot_containers, ref_val_may_be_field_slot,
-    zst_field_boxed_container, FnRefUses, PendingFieldSlotBorrow, SafeFieldRefParams,
+    classify_raw_field_ptr_uses, extract_field_ref_deps, field_ref_stays_safe,
+    field_slot_containers_of, field_slot_key_of, insert_field_slot_containers,
+    is_align_mask_or_null_check, is_direct_slot_pointee, is_known_buffer_elem_ptr,
+    mark_raw_view_containers, path_may_yield_field_slot, raw_dyn_cast_only_global_dealloc,
+    raw_field_ptr_only_in_place_access, raw_view_may_box, record_field_slot_containers,
+    ref_val_may_be_field_slot, zst_field_boxed_container, FnRefUses, PendingFieldSlotBorrow,
+    RawFieldPtrUseKind, SafeFieldRefParams,
 };
 use super::{peel_unsize_pointee, target_is_dynamic, zst_key_of, BoxScanAcc, BoxedSet};
 use crate::analysis::heap::ZstKey;
@@ -159,8 +161,8 @@ impl<'a> BoxFuncScanner<'a> {
     fn scan(&mut self) {
         self.scan_tail_adts();
         for block in &self.env.func.blocks {
-            for op in block.all_ops() {
-                self.scan_op(op);
+            for (op_idx, op) in block.all_ops().enumerate() {
+                self.scan_op(block, op_idx, op);
             }
         }
     }
@@ -192,15 +194,17 @@ impl<'a> BoxFuncScanner<'a> {
         }
     }
 
-    fn scan_op(&mut self, op: &Op) {
+    fn scan_op(&mut self, block: &RBlock, op_idx: usize, op: &Op) {
         match &op.kind {
             OpKind::StoreThrough { ptr, .. } => self.scan_store_through(*ptr),
             OpKind::Cast { kind, v, from, to } => self.scan_cast(op, kind, *v, *from, *to),
             OpKind::Const(tree) => self.scan_const(op, tree),
             OpKind::BorrowView { root, path, .. } => self.scan_borrow_view(op, root, path),
-            OpKind::RawView { root, path, .. } => self.scan_raw_view(op, root, path),
-            OpKind::SliceView { ptr, .. } => self.scan_slice_view(*ptr),
-            OpKind::Binary { op: bin_op, ty, .. } => self.scan_binary(*bin_op, *ty),
+            OpKind::RawView { root, path, .. } => self.scan_raw_view(block, op_idx, op, root, path),
+            OpKind::SliceView { ptr, .. } => self.scan_slice_view(op, *ptr),
+            OpKind::Binary {
+                op: bin_op, l, ty, ..
+            } => self.scan_binary(*bin_op, *l, *ty),
             OpKind::Intrinsic { name, args, .. } => self.scan_intrinsic(op, *name, args),
             OpKind::Call {
                 callee,
@@ -310,14 +314,39 @@ impl<'a> BoxFuncScanner<'a> {
         }
     }
 
-    fn is_swap_only_same_pointee(&mut self, op: &Op, from_pt: TypeId, to_pt: TypeId) -> bool {
+    fn is_in_place_only_same_pointee(&mut self, op: &Op, from_pt: TypeId, to_pt: TypeId) -> bool {
         let table = self.env.table;
         table.peeled(from_pt) == table.peeled(to_pt)
             && op.result.is_some_and(|r| {
                 let uses = self
                     .ref_uses
                     .get_or_insert_with(|| FnRefUses::build(self.env.func));
-                raw_field_ptr_only_in_place_swap(uses, table, self.env.interns, r)
+                raw_field_ptr_only_in_place_access(uses, table, self.env.interns, r)
+            })
+    }
+
+    fn is_dealloc_only_raw_dyn_cast(
+        &mut self,
+        op: &Op,
+        from_is_ref: bool,
+        to_pt: Option<TypeId>,
+        to_is_ref: bool,
+    ) -> bool {
+        !from_is_ref
+            && !to_is_ref
+            && to_pt.is_some_and(|tp| !self.is_dyn_ty(tp))
+            && op.result.is_some_and(|r| {
+                let uses = self
+                    .ref_uses
+                    .get_or_insert_with(|| FnRefUses::build(self.env.func));
+                raw_dyn_cast_only_global_dealloc(
+                    self.env.func,
+                    uses,
+                    self.env.table,
+                    self.env.interns,
+                    &self.val_defs,
+                    r,
+                )
             })
     }
 
@@ -326,17 +355,26 @@ impl<'a> BoxFuncScanner<'a> {
         let to_is_dyn = target_is_dynamic(table, to);
         if to_is_dyn {
             // Unsizing `&T -> &dyn Trait` does not call `__rt.box` unless some reachable site
-            // invokes `__rt.unref` on a `dyn` fat pointer.
-            if let Some(src_pt) = peel_unsize_pointee(table, from) {
+            // invokes `__rt.unref` on a `dyn` fat pointer. Raw-pointer unsizes (`Box<T> -> Box<dyn
+            // Trait>`) also record into `copy_one_boxed` so `BlkRegistered`/`Off` modes retain
+            // `_boxes` tracking for `_blk` recovery during `Box<dyn Trait>::drop`.
+            if let Some((src_pt, from_is_raw)) = peel_unsize_pointee(table, from) {
                 self.acc
                     .dyn_unsized
                     .record(table, self.env.pod_flat, src_pt);
+                if from_is_raw {
+                    self.acc
+                        .copy_one_boxed
+                        .record(table, self.env.pod_flat, src_pt);
+                }
                 if table.is_zst(src_pt) {
                     self.acc.dyn_unsized_zsts.insert(zst_key_of(table, src_pt));
                 }
             } else {
                 self.acc.dyn_unsized.all_adts_boxed = true;
                 self.acc.dyn_unsized.all_non_adt_boxed = true;
+                self.acc.copy_one_boxed.all_adts_boxed = true;
+                self.acc.copy_one_boxed.all_non_adt_boxed = true;
                 self.acc.dyn_unsized_zsts.mark_all();
             }
         }
@@ -348,6 +386,7 @@ impl<'a> BoxFuncScanner<'a> {
         let to_is_ref = to_pt.is_some() && !value::is_raw(table, to);
         if self.is_dyn_ty(from_pt)
             && (!to_pt.is_some_and(|tp| self.is_dyn_ty(tp)) || (from_is_ref && !to_is_ref))
+            && !self.is_dealloc_only_raw_dyn_cast(op, from_is_ref, to_pt, to_is_ref)
         {
             self.acc.any_dyn_unref = true;
         }
@@ -373,10 +412,10 @@ impl<'a> BoxFuncScanner<'a> {
             if let Some(tp) = to_pt {
                 if is_direct_slot_pointee(table, from_pt) {
                     let fk = field_slot_key_of(table, from_pt);
-                    let swap_only = self.is_swap_only_same_pointee(op, from_pt, tp);
+                    let in_place_only = self.is_in_place_only_same_pointee(op, from_pt, tp);
                     if from_is_ref
                         && !to_is_ref
-                        && !swap_only
+                        && !in_place_only
                         && ref_val_may_be_field_slot(self.env.func, table, &self.val_defs, v)
                     {
                         self.acc.ref_to_raw_slot_ptrs.insert(fk);
@@ -392,7 +431,9 @@ impl<'a> BoxFuncScanner<'a> {
                         }
                     }
                 }
-                if table.peeled(from_pt) != table.peeled(tp) {
+                if table.peeled(from_pt) != table.peeled(tp)
+                    && !is_raw_slice_or_arr_elem_decay(table, from_pt, from_is_ref, tp, to_is_ref)
+                {
                     mark_weakmap_adt(table, from_pt, &mut self.acc.needs_weakmap_box);
                     mark_weakmap_adt(table, tp, &mut self.acc.needs_weakmap_box);
                 }
@@ -425,6 +466,14 @@ impl<'a> BoxFuncScanner<'a> {
         to: TypeId,
     ) {
         let table = self.env.table;
+        // Mirrors `lower/js/unsize.rs::try_transmute` (1-element array wrap/unwrap before wrapper
+        // peeling): transmuting `T <-> [E; 1]` with `peeled(T) == peeled(E)` (e.g.
+        // `&T -> [MaybeUninit<&T>; 1]` in `core::iter::once`) lowers directly to `[v]` / `v[0]`
+        // without calling `__rt.box`, `__rt.unref`, or observing pointer identity.
+        if *kind == CastKind::Transmute && is_single_elem_identity_array_transmute(table, from, to)
+        {
+            return;
+        }
         let Some(from_pt) = value::pointee_of(table, from) else {
             if *kind == CastKind::Transmute {
                 self.scan_transmute_non_ptr(from, to);
@@ -436,6 +485,8 @@ impl<'a> BoxFuncScanner<'a> {
         let to_is_ref = to_pt.is_some() && !value::is_raw(table, to);
         if self.is_dyn_ty(from_pt)
             && (!to_pt.is_some_and(|tp| self.is_dyn_ty(tp)) || (from_is_ref && !to_is_ref))
+            && (*kind == CastKind::PointerExposeProvenance
+                || !self.is_dealloc_only_raw_dyn_cast(op, from_is_ref, to_pt, to_is_ref))
         {
             self.acc.any_dyn_unref = true;
         }
@@ -489,11 +540,11 @@ impl<'a> BoxFuncScanner<'a> {
         let func = self.env.func;
         if is_direct_slot_pointee(table, from_pt) {
             let fk = field_slot_key_of(table, from_pt);
-            let swap_only = *kind == CastKind::PtrToPtr
-                && to_pt.is_some_and(|tp| self.is_swap_only_same_pointee(op, from_pt, tp));
+            let in_place_only = *kind == CastKind::PtrToPtr
+                && to_pt.is_some_and(|tp| self.is_in_place_only_same_pointee(op, from_pt, tp));
             if from_is_ref
                 && !to_is_ref
-                && !swap_only
+                && !in_place_only
                 && ref_val_may_be_field_slot(func, table, &self.val_defs, v)
             {
                 self.acc.ref_to_raw_slot_ptrs.insert(fk);
@@ -527,7 +578,14 @@ impl<'a> BoxFuncScanner<'a> {
         }
         let same_non_zst_pt = to_pt
             .is_some_and(|tp| table.peeled(from_pt) == table.peeled(tp) && !table.is_zst(from_pt));
-        if *kind == CastKind::PointerExposeProvenance || !same_non_zst_pt {
+        let raw_slice_or_arr_elem_decay =
+            matches!(kind, CastKind::PtrToPtr | CastKind::PointerCoercion)
+                && to_pt.is_some_and(|tp| {
+                    is_raw_slice_or_arr_elem_decay(table, from_pt, from_is_ref, tp, to_is_ref)
+                });
+        if *kind == CastKind::PointerExposeProvenance
+            || (!same_non_zst_pt && !raw_slice_or_arr_elem_decay)
+        {
             mark_weakmap_adt(table, from_pt, &mut self.acc.needs_weakmap_box);
             if let Some(tp) = to_pt {
                 mark_weakmap_adt(table, tp, &mut self.acc.needs_weakmap_box);
@@ -690,21 +748,35 @@ impl<'a> BoxFuncScanner<'a> {
         }
     }
 
-    fn scan_raw_view(&mut self, op: &Op, root: &Root, path: &[Proj]) {
+    fn scan_raw_view(
+        &mut self,
+        block: &RBlock,
+        op_idx: usize,
+        op: &Op,
+        root: &Root,
+        path: &[Proj],
+    ) {
         let table = self.env.table;
         let func = self.env.func;
         let pod_flat = self.env.pod_flat;
-        let raw_view_swap_only = op.result.is_some_and(|r| {
-            func.ty(r)
+        let raw_view_use_kind = op.result.map_or(RawFieldPtrUseKind::Escapes, |r| {
+            if func
+                .ty(r)
                 .and_then(|t| value::pointee_of(table, t))
                 .is_some_and(|pt| is_direct_slot_pointee(table, pt))
-                && raw_field_ptr_only_in_place_swap(
+            {
+                classify_raw_field_ptr_uses(
                     self.ref_uses.get_or_insert_with(|| FnRefUses::build(func)),
                     table,
                     self.env.interns,
                     r,
+                    Some((block, op_idx)),
                 )
+            } else {
+                RawFieldPtrUseKind::Escapes
+            }
         });
+        let raw_view_in_place_only = raw_view_use_kind != RawFieldPtrUseKind::Escapes;
         if !self.env.is_drop_glue {
             if let Some((zkey, parent_ty)) = zst_field_boxed_container(func, table, root, path) {
                 self.acc
@@ -724,7 +796,7 @@ impl<'a> BoxFuncScanner<'a> {
                         .ref_to_raw_zst_ptrs
                         .insert(zst_key_of(table, res_pt));
                 } else if is_direct_slot_pointee(table, res_pt)
-                    && !raw_view_swap_only
+                    && !raw_view_in_place_only
                     && path_may_yield_field_slot(func, table, root, path)
                 {
                     self.acc
@@ -743,15 +815,17 @@ impl<'a> BoxFuncScanner<'a> {
             self.acc.any_dyn_unref = true;
         }
         if !self.env.is_drop_glue {
-            mark_raw_view_containers(
-                func,
-                table,
-                pod_flat,
-                root,
-                path,
-                &mut self.acc.raw_field_projected,
-            );
-            if !raw_view_swap_only {
+            if raw_view_use_kind != RawFieldPtrUseKind::SameBlockInPlace {
+                mark_raw_view_containers(
+                    func,
+                    table,
+                    pod_flat,
+                    root,
+                    path,
+                    &mut self.acc.raw_field_projected,
+                );
+            }
+            if !raw_view_in_place_only {
                 if let Some(fkey) = record_field_slot_containers(
                     func,
                     table,
@@ -786,21 +860,60 @@ impl<'a> BoxFuncScanner<'a> {
         }
     }
 
-    fn scan_slice_view(&mut self, ptr: ValueId) {
+    fn scan_slice_view(&mut self, op: &Op, ptr: ValueId) {
         let table = self.env.table;
         // `ptr.rs` calls `ref_to_raw` when `ptr` is a reference to an indirect
         // non-array/slice/str pointee.
         if let Some(dt) = self.env.func.ty(ptr) {
             if let Some(pt) = value::pointee_of(table, dt) {
-                mark_weakmap_adt(table, pt, &mut self.acc.needs_weakmap_box);
-                if matches!(value::kind(table, dt), Some(TypeKind::Reference { .. })) {
+                let res_slice = op.result.and_then(|r| self.env.func.ty(r)).and_then(|rt| {
+                    let (rp, res_mut) = match value::kind(table, table.peeled(rt)) {
+                        Some(
+                            TypeKind::Reference {
+                                pointee, mutable, ..
+                            }
+                            | TypeKind::RawPointer {
+                                pointee, mutable, ..
+                            },
+                        ) => (*pointee, *mutable),
+                        _ => return None,
+                    };
+                    match value::kind(table, table.peeled(rp)) {
+                        Some(TypeKind::Slice(el)) => Some((*el, res_mut)),
+                        _ => None,
+                    }
+                });
+                let is_ref = matches!(value::kind(table, dt), Some(TypeKind::Reference { .. }));
+                let same_elem =
+                    res_slice.is_some_and(|(el, _)| table.peeled(pt) == table.peeled(el));
+                let res_is_immut_same_elem = res_slice
+                    .is_some_and(|(el, res_mut)| !res_mut && table.peeled(pt) == table.peeled(el));
+                let skip_weakmap = res_is_immut_same_elem
+                    || (!is_ref
+                        && same_elem
+                        && is_known_buffer_elem_ptr(
+                            self.env.func,
+                            table,
+                            self.env.interns,
+                            &self.val_defs,
+                            ptr,
+                        ));
+                if !skip_weakmap {
+                    mark_weakmap_adt(table, pt, &mut self.acc.needs_weakmap_box);
+                }
+                if is_ref
+                    && !matches!(
+                        value::kind(table, table.peeled(pt)),
+                        Some(TypeKind::Array { .. } | TypeKind::Slice(_) | TypeKind::Str)
+                    )
+                {
                     self.mark(pt);
                 }
             }
         }
     }
 
-    fn scan_binary(&mut self, bin_op: BinaryOp, ty: TypeId) {
+    fn scan_binary(&mut self, bin_op: BinaryOp, lhs: ValueId, ty: TypeId) {
         if !matches!(
             bin_op,
             BinaryOp::Eq
@@ -815,13 +928,27 @@ impl<'a> BoxFuncScanner<'a> {
         }
         let table = self.env.table;
         if let Some(pt) = value::pointee_of(table, ty) {
-            mark_weakmap_adt(table, pt, &mut self.acc.needs_weakmap_box);
+            let skip_weakmap_for_buffer_offset = bin_op == BinaryOp::Offset
+                && value::is_raw(table, ty)
+                && is_known_buffer_elem_ptr(
+                    self.env.func,
+                    table,
+                    self.env.interns,
+                    &self.val_defs,
+                    lhs,
+                );
+            if !skip_weakmap_for_buffer_offset {
+                mark_weakmap_adt(table, pt, &mut self.acc.needs_weakmap_box);
+            }
             if value::is_raw(table, ty) && table.is_zst(pt) {
                 self.acc.observed_zst_ptrs.insert(zst_key_of(table, pt));
-            } else if matches!(
+            } else if (matches!(
                 bin_op,
                 BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
-            ) && is_direct_slot_pointee(table, pt)
+            ) || (bin_op == BinaryOp::Offset
+                && value::is_raw(table, ty)
+                && !skip_weakmap_for_buffer_offset))
+                && is_direct_slot_pointee(table, pt)
             {
                 self.acc
                     .observed_slot_ptrs
@@ -1013,5 +1140,196 @@ impl<'a> BoxFuncScanner<'a> {
                 }
             }
         }
+    }
+}
+
+/// Raw slice/array-to-element decay (`*const [T] -> *const T`, `*const [T; N] -> *const T`)
+/// extracts `{ $b, $o }` from an existing backing buffer without consulting `_boxes` or retyping.
+fn is_raw_slice_or_arr_elem_decay(
+    table: &TypeTable,
+    from_pt: TypeId,
+    from_is_ref: bool,
+    to_pt: TypeId,
+    to_is_ref: bool,
+) -> bool {
+    !from_is_ref
+        && !to_is_ref
+        && !table.is_zst(to_pt)
+        && matches!(
+            value::kind(table, table.peeled(from_pt)),
+            Some(TypeKind::Slice(elem) | TypeKind::Array { element: elem, .. })
+                if table.peeled(*elem) == table.peeled(to_pt)
+        )
+}
+
+fn is_single_elem_identity_array_transmute(table: &TypeTable, from: TypeId, to: TypeId) -> bool {
+    if table.is_zst(from) || table.is_zst(to) {
+        return false;
+    }
+    if let Some(TypeKind::Array {
+        element: to_element,
+        length: 1,
+    }) = value::kind(table, table.peeled(to))
+    {
+        if table.peeled(from) == table.peeled(*to_element) {
+            return true;
+        }
+    }
+    if let Some(TypeKind::Array {
+        element: from_element,
+        length: 1,
+    }) = value::kind(table, table.peeled(from))
+    {
+        if table.peeled(*from_element) == table.peeled(to) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod scanner_slice_view_tests {
+    use super::*;
+    use mires_jir_ssa::repr::{FuncBuilder, OpKind, RTerm};
+    use mires_object::index_vec::IndexVec;
+    use mires_object::jir::interns::Interns;
+    use mires_object::jir::origin::OriginId;
+    use mires_object::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature};
+    use mires_object::jir::types::{
+        AdtKind, IntWidth, JsFacts, LayoutFacts, NominalAbi, PinnedBoundary, StructBoundaryKind,
+        StructCandidate, StructMeta, TypeDescriptor, TypeId, TypeKind,
+    };
+
+    #[test]
+    fn immutable_string_slice_view_skips_weakmap_box_while_mutable_from_mut_marks_it() {
+        let mut interns = Interns::new();
+        let nz4 = std::num::NonZeroU64::new(4).unwrap();
+        let t_usize = TypeId(1);
+        let t_string = TypeId(2);
+        let t_ref_str = TypeId(3);
+        let t_mut_str = TypeId(4);
+        let t_slice_str = TypeId(5);
+        let t_ref_slice_str = TypeId(6);
+        let t_mut_slice_str = TypeId(7);
+        let str_def = DefinitionId {
+            crate_id: 2,
+            local_hash: 7,
+        };
+        let s_string = interns.intern_str("String");
+
+        interns.types.insert(TypeDescriptor {
+            id: t_usize,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(t_usize),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_string,
+            name: None,
+            kind: TypeKind::Adt {
+                def: str_def,
+                args: vec![],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_string,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::String,
+                        boundary_kind: StructBoundaryKind::String,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(12, nz4),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(t_string)
+            },
+        });
+        for (tid, mutable) in [(t_ref_str, false), (t_mut_str, true)] {
+            interns.types.insert(TypeDescriptor {
+                id: tid,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: t_string,
+                    mutable,
+                },
+                layout: LayoutFacts::sized(4, nz4),
+                js: JsFacts::plain(tid),
+            });
+        }
+        interns.types.insert(TypeDescriptor {
+            id: t_slice_str,
+            name: None,
+            kind: TypeKind::Slice(t_string),
+            layout: LayoutFacts::unsized_layout(0, nz4),
+            js: JsFacts::plain(t_slice_str),
+        });
+        for (tid, mutable) in [(t_ref_slice_str, false), (t_mut_slice_str, true)] {
+            interns.types.insert(TypeDescriptor {
+                id: tid,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: t_slice_str,
+                    mutable,
+                },
+                layout: LayoutFacts::sized(8, nz4),
+                js: JsFacts::plain(tid),
+            });
+        }
+
+        let scan_case = |ptr_ty: TypeId, out_ty: TypeId| {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 1,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: vec![ptr_ty, t_usize],
+                    result: out_ty,
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let p = b.param(ptr_ty, OriginId(0));
+            let len = b.param(t_usize, OriginId(0));
+            let e = FuncBuilder::ENTRY;
+            let sv = b.op(e, OpKind::SliceView { ptr: p, len }, out_ty, OriginId(0));
+            b.terminate(e, RTerm::Return(Some(sv)));
+            let func = b.finish();
+            let mut acc = BoxScanAcc::default();
+            scan_func_for_boxes_with_tails(
+                BoxScanEnv {
+                    func: &func,
+                    table: &interns.types,
+                    interns: &interns,
+                    is_drop_glue: false,
+                    tail_ptrs: None,
+                    pod_flat: None,
+                },
+                None,
+                &mut acc,
+            );
+            acc.needs_weakmap_box.contains(&str_def)
+        };
+
+        assert!(
+            !scan_case(t_ref_str, t_ref_slice_str),
+            "immutable SliceView(&String) -> &[String] must not force String into _boxes WeakMap"
+        );
+        assert!(
+            scan_case(t_mut_str, t_mut_slice_str),
+            "mutable SliceView(&mut String) -> &mut [String] must stay fail-closed in _boxes WeakMap"
+        );
     }
 }

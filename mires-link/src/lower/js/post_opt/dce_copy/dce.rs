@@ -2,10 +2,11 @@
 
 use std::collections::{HashMap, HashSet};
 
-use mires_jsast::jsast::{self, AssignTarget, Expr, Stmt, Visit};
+use mires_jsast::jsast::{self, AssignTarget, BinOp, Expr, Stmt, UnOp, Visit, VisitMut};
+use mires_jsast::ptr;
 
 use super::super::super::ast_util::{
-    any_local_stmt, scan_local_rw_usage, visit_local_writes_stmts,
+    any_local_stmt, scan_local_rw_usage, visit_local_writes_stmts, LocalWrite,
 };
 use super::{apply_active_subst_stmt, visit_ident_reads_stmt};
 
@@ -412,4 +413,1041 @@ pub(in super::super) fn cleanup_dead_local_assigns(
     let dropped = drop_unread_in_loop_assigns(body, local_names);
     let propagated = propagate_in_loop_copies(body, local_names);
     dropped || propagated
+}
+
+// =============================================================================================
+// Dead pure expression statements & redundant entry `x = void 0;` cleanup
+// =============================================================================================
+
+/// True iff `expr` is a pure value expression allowed inside a compiler-emitted Mires slice/slot
+/// descriptor literal `{ $b, $o [, $l] }` (no calls, assigns, `new`, spreads, or global idents).
+fn is_pure_slot_desc_val(expr: &Expr, local_names: &HashSet<String>) -> bool {
+    match expr {
+        Expr::Num(_)
+        | Expr::BigInt(_)
+        | Expr::Str(_)
+        | Expr::Bool(_)
+        | Expr::Null
+        | Expr::Undefined => true,
+        Expr::Ident(id) => local_names.contains(id),
+        Expr::Member(obj, _) => matches!(obj.as_ref(), Expr::Ident(id) if local_names.contains(id)),
+        Expr::Unary(UnOp::Neg | UnOp::BitNot | UnOp::Pos, inner) => {
+            is_pure_slot_desc_val(inner, local_names)
+        }
+        Expr::Binary(
+            BinOp::Add
+            | BinOp::Sub
+            | BinOp::Mul
+            | BinOp::BitOr
+            | BinOp::BitAnd
+            | BinOp::BitXor
+            | BinOp::Shl
+            | BinOp::Shr
+            | BinOp::UShr,
+            l,
+            r,
+        ) => is_pure_slot_desc_val(l, local_names) && is_pure_slot_desc_val(r, local_names),
+        _ => false,
+    }
+}
+
+/// True iff `entries` is a compiler-emitted 2- or 3-field Mires slot/slice descriptor literal
+/// (`{ $b, $o }` or `{ $b, $o, $l }`) with strictly pure, side-effect-free field initializers.
+fn is_pure_slot_or_slice_desc_literal(
+    entries: &[(jsast::PropKey, Expr)],
+    local_names: &HashSet<String>,
+) -> bool {
+    if entries.len() != 2 && entries.len() != 3 {
+        return false;
+    }
+    let mut has_b = false;
+    let mut has_o = false;
+    let mut has_l = false;
+    for (k, v) in entries {
+        if k == ptr::BUF && !has_b {
+            has_b = true;
+        } else if k == ptr::OFF && !has_o {
+            has_o = true;
+        } else if k == ptr::LEN && !has_l {
+            has_l = true;
+        } else {
+            return false;
+        }
+        if !is_pure_slot_desc_val(v, local_names) {
+            return false;
+        }
+    }
+    has_b && has_o && (entries.len() == 2 || has_l)
+}
+
+/// True iff a bare `Stmt::ExprStmt(expr)` is guaranteed side-effect-free and non-throwing.
+fn is_droppable_pure_expr_stmt(
+    expr: &Expr,
+    local_names: &HashSet<String>,
+    non_null_locals: &HashSet<String>,
+) -> bool {
+    match expr {
+        Expr::Num(_)
+        | Expr::BigInt(_)
+        | Expr::Str(_)
+        | Expr::Bool(_)
+        | Expr::Null
+        | Expr::Undefined
+        | Expr::Arrow(..) => true,
+        Expr::Ident(id) => local_names.contains(id),
+        Expr::Unary(UnOp::Not | UnOp::Void | UnOp::TypeOf, inner) => {
+            is_droppable_pure_expr_stmt(inner, local_names, non_null_locals)
+        }
+        Expr::Member(obj, _) => match obj.as_ref() {
+            Expr::Object(_) | Expr::Array(_) | Expr::Str(_) | Expr::Num(_) | Expr::Bool(_) => {
+                is_droppable_pure_expr_stmt(obj, local_names, non_null_locals)
+            }
+            Expr::Ident(id) => non_null_locals.contains(id),
+            _ => false,
+        },
+        Expr::Object(entries) => {
+            is_pure_slot_or_slice_desc_literal(entries, local_names)
+                || entries
+                    .iter()
+                    .all(|(_, v)| is_droppable_pure_expr_stmt(v, local_names, non_null_locals))
+        }
+        Expr::Array(items) => items.iter().all(|it| {
+            it.as_value()
+                .is_some_and(|v| is_droppable_pure_expr_stmt(v, local_names, non_null_locals))
+        }),
+        _ => false,
+    }
+}
+
+/// Records local identifiers unconditionally dereferenced via `id.prop` or `id[k]` on the entry
+/// evaluation spine of `expr` (before any short-circuit / conditional branch), proving `id` is
+/// non-nullish if `expr` completes normally.
+fn collect_uncond_member_derefs(
+    expr: &Expr,
+    local_names: &HashSet<String>,
+    out: &mut HashSet<String>,
+) {
+    match expr {
+        Expr::Member(obj, _) => {
+            if let Expr::Ident(id) = obj.as_ref() {
+                if local_names.contains(id) {
+                    out.insert(id.clone());
+                }
+            } else {
+                collect_uncond_member_derefs(obj, local_names, out);
+            }
+        }
+        Expr::Index(obj, idx) => {
+            if let Expr::Ident(id) = obj.as_ref() {
+                if local_names.contains(id) {
+                    out.insert(id.clone());
+                }
+            } else {
+                collect_uncond_member_derefs(obj, local_names, out);
+            }
+            collect_uncond_member_derefs(idx, local_names, out);
+        }
+        Expr::Assign(AssignTarget::Ident(_), rhs) => {
+            collect_uncond_member_derefs(rhs, local_names, out);
+        }
+        Expr::Assign(AssignTarget::Member { object, .. }, rhs) => {
+            if let Expr::Ident(id) = object.as_ref() {
+                if local_names.contains(id) {
+                    out.insert(id.clone());
+                }
+            } else {
+                collect_uncond_member_derefs(object, local_names, out);
+            }
+            collect_uncond_member_derefs(rhs, local_names, out);
+        }
+        Expr::Assign(AssignTarget::Index(obj, idx), rhs) => {
+            if let Expr::Ident(id) = obj.as_ref() {
+                if local_names.contains(id) {
+                    out.insert(id.clone());
+                }
+            } else {
+                collect_uncond_member_derefs(obj, local_names, out);
+            }
+            collect_uncond_member_derefs(idx, local_names, out);
+            collect_uncond_member_derefs(rhs, local_names, out);
+        }
+        Expr::Unary(_, inner) => collect_uncond_member_derefs(inner, local_names, out),
+        Expr::Binary(op, l, r) => {
+            collect_uncond_member_derefs(l, local_names, out);
+            if !matches!(op, BinOp::And | BinOp::Or) {
+                collect_uncond_member_derefs(r, local_names, out);
+            }
+        }
+        Expr::Call(callee, args) => {
+            collect_uncond_member_derefs(callee, local_names, out);
+            for a in args {
+                collect_uncond_member_derefs(a.expr(), local_names, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn update_non_null_locals_for_stmt(
+    stmt: &Stmt,
+    local_names: &HashSet<String>,
+    non_null: &mut HashSet<String>,
+) {
+    // First record unconditional property reads from top-level expressions before any writes.
+    match stmt {
+        Stmt::ExprStmt(e) => collect_uncond_member_derefs(e, local_names, non_null),
+        Stmt::Let(_, Some(e)) | Stmt::Const(_, e) => {
+            collect_uncond_member_derefs(e, local_names, non_null);
+        }
+        Stmt::Lets(decls) => {
+            for (_, init) in decls {
+                if let Some(e) = init {
+                    collect_uncond_member_derefs(e, local_names, non_null);
+                }
+            }
+        }
+        Stmt::If(cond, _, _) => collect_uncond_member_derefs(cond, local_names, non_null),
+        _ => {}
+    }
+    // Invalidate any local written by `stmt` (then re-mark direct non-null literal assignments).
+    let res = visit_local_writes_stmts(std::slice::from_ref(stmt), |name, kind, ctx| {
+        if !ctx.scope.targets_outer() {
+            return;
+        }
+        non_null.remove(name);
+        if ctx.scope.is_direct() && local_names.contains(name) {
+            if let LocalWrite::Assign(rhs) | LocalWrite::LetInit(rhs) | LocalWrite::ConstInit(rhs) =
+                kind
+            {
+                if matches!(
+                    rhs,
+                    Expr::Object(_)
+                        | Expr::Array(_)
+                        | Expr::New(..)
+                        | Expr::Str(_)
+                        | Expr::Num(_)
+                        | Expr::Bool(_)
+                ) {
+                    non_null.insert(name.to_owned());
+                }
+            }
+        }
+    });
+    if res.has_raw {
+        non_null.clear();
+    }
+}
+
+fn drop_dead_pure_expr_stmts_in_block(
+    stmts: &mut Vec<Stmt>,
+    local_names: &HashSet<String>,
+    incoming_non_null: &HashSet<String>,
+) -> bool {
+    let mut changed = false;
+    let mut non_null = incoming_non_null.clone();
+    let mut write_idx = 0usize;
+    for read_idx in 0..stmts.len() {
+        let mut drop_stmt = false;
+        match &mut stmts[read_idx] {
+            Stmt::FunctionDecl { .. } => {}
+            Stmt::ExprStmt(expr) if is_droppable_pure_expr_stmt(expr, local_names, &non_null) => {
+                drop_stmt = true;
+                changed = true;
+            }
+            Stmt::Block(inner) => {
+                changed |= drop_dead_pure_expr_stmts_in_block(inner, local_names, &non_null);
+            }
+            Stmt::Labeled(_, inner) => {
+                let mut tmp = vec![std::mem::replace(inner.as_mut(), Stmt::Block(Vec::new()))];
+                changed |= drop_dead_pure_expr_stmts_in_block(&mut tmp, local_names, &non_null);
+                **inner = tmp.pop().unwrap_or_else(|| Stmt::Block(Vec::new()));
+            }
+            Stmt::If(_, then_b, else_b) => {
+                changed |= drop_dead_pure_expr_stmts_in_block(then_b, local_names, &non_null);
+                if let Some(eb) = else_b {
+                    changed |= drop_dead_pure_expr_stmts_in_block(eb, local_names, &non_null);
+                }
+            }
+            Stmt::While(_, inner) | Stmt::LoopForever(inner) => {
+                let empty = HashSet::new();
+                changed |= drop_dead_pure_expr_stmts_in_block(inner, local_names, &empty);
+            }
+            Stmt::Switch(_, cases) => {
+                let empty = HashSet::new();
+                for c in cases {
+                    changed |=
+                        drop_dead_pure_expr_stmts_in_block(c.body_mut(), local_names, &empty);
+                }
+            }
+            Stmt::TryCatch { body, handler, .. } => {
+                let empty = HashSet::new();
+                changed |= drop_dead_pure_expr_stmts_in_block(body, local_names, &empty);
+                changed |= drop_dead_pure_expr_stmts_in_block(handler, local_names, &empty);
+            }
+            _ => {}
+        }
+        if !drop_stmt {
+            update_non_null_locals_for_stmt(&stmts[read_idx], local_names, &mut non_null);
+            if write_idx != read_idx {
+                stmts.swap(write_idx, read_idx);
+            }
+            write_idx += 1;
+        }
+    }
+    stmts.truncate(write_idx);
+    changed
+}
+
+/// Drops bare side-effect-free expression statements (`({ $b: q.buf, $o: 0, $l: q.len });`,
+/// dead `i.s;` after proven non-null deref, dead literals/local idents/pure object & array
+/// literals).
+pub(in super::super) fn drop_dead_pure_expr_stmts(
+    body: &mut Vec<Stmt>,
+    local_names: &HashSet<String>,
+) -> bool {
+    let empty = HashSet::new();
+    drop_dead_pure_expr_stmts_in_block(body, local_names, &empty)
+}
+
+fn stmt_contains_loop_or_try(stmt: &Stmt) -> bool {
+    any_local_stmt(std::slice::from_ref(stmt), |s| {
+        matches!(
+            s,
+            Stmt::While(..) | Stmt::LoopForever(..) | Stmt::TryCatch { .. }
+        )
+    })
+}
+
+/// Drops redundant `x = void 0;` assignments in the straight-line entry prefix of a function body
+/// when `x` is a non-captured, non-shadowed uninitialized `let x;` binding that has not yet been
+/// assigned any non-`undefined` value.
+pub(in super::super) fn drop_redundant_entry_undef_assigns(
+    body: &mut Vec<Stmt>,
+    uninit_locals: &HashSet<String>,
+) -> bool {
+    if uninit_locals.is_empty() || body.is_empty() {
+        return false;
+    }
+    // Fast pre-check: require at least one top-level `x = void 0;` in the entry prefix before
+    // running `scan_local_rw_usage`.
+    let mut has_cand = false;
+    for stmt in body.iter() {
+        if stmt_contains_loop_or_try(stmt) {
+            break;
+        }
+        match stmt {
+            Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(x), rhs))
+                if matches!(rhs.as_ref(), Expr::Undefined) && uninit_locals.contains(x) =>
+            {
+                has_cand = true;
+                break;
+            }
+            Stmt::ExprStmt(Expr::Seq(arms))
+                if arms.iter().any(|arm| {
+                    matches!(
+                        arm,
+                        Expr::Assign(AssignTarget::Ident(x), rhs)
+                            if matches!(rhs.as_ref(), Expr::Undefined) && uninit_locals.contains(x)
+                    )
+                }) =>
+            {
+                has_cand = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    if !has_cand {
+        return false;
+    }
+
+    let rw = scan_local_rw_usage(body, Some(uninit_locals));
+    if rw.has_raw {
+        return false;
+    }
+    let mut still_undef: HashSet<String> = uninit_locals
+        .iter()
+        .filter(|name| {
+            rw.usage
+                .get(*name)
+                .is_some_and(|u| !u.in_closure && !u.shadowed)
+        })
+        .cloned()
+        .collect();
+    if still_undef.is_empty() {
+        return false;
+    }
+
+    let mut changed = false;
+    let mut write_idx = 0usize;
+    let mut stopped = false;
+    for read_idx in 0..body.len() {
+        let mut drop_stmt = false;
+        if !stopped && !still_undef.is_empty() {
+            if stmt_contains_loop_or_try(&body[read_idx]) {
+                stopped = true;
+            } else {
+                match &mut body[read_idx] {
+                    Stmt::Let(_, None) | Stmt::Comment(_) | Stmt::Loc(_) => {}
+                    Stmt::Lets(decls) => {
+                        for (name, init) in decls.iter() {
+                            if let Some(rhs) = init {
+                                still_undef.remove(name);
+                                let _ = visit_local_writes_stmts(
+                                    &[Stmt::ExprStmt(rhs.clone())],
+                                    |w, _, _| {
+                                        still_undef.remove(w);
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(name), rhs)) => {
+                        if matches!(rhs.as_ref(), Expr::Undefined) && still_undef.contains(name) {
+                            drop_stmt = true;
+                            changed = true;
+                        } else {
+                            still_undef.remove(name);
+                            let res = visit_local_writes_stmts(
+                                std::slice::from_ref(&body[read_idx]),
+                                |w, _, _| {
+                                    still_undef.remove(w);
+                                },
+                            );
+                            if res.has_raw {
+                                stopped = true;
+                            }
+                        }
+                    }
+                    Stmt::ExprStmt(Expr::Seq(arms)) => {
+                        let mut keep_mask = Vec::with_capacity(arms.len());
+                        let mut removed_any = false;
+                        for arm in arms.iter() {
+                            if let Expr::Assign(AssignTarget::Ident(name), rhs) = arm {
+                                if matches!(rhs.as_ref(), Expr::Undefined)
+                                    && still_undef.contains(name)
+                                {
+                                    keep_mask.push(false);
+                                    removed_any = true;
+                                    continue;
+                                }
+                            }
+                            let res = visit_local_writes_stmts(
+                                &[Stmt::ExprStmt(arm.clone())],
+                                |w, _, _| {
+                                    still_undef.remove(w);
+                                },
+                            );
+                            if res.has_raw {
+                                stopped = true;
+                            }
+                            keep_mask.push(true);
+                        }
+                        if removed_any {
+                            let mut k = 0usize;
+                            arms.retain(|_| {
+                                let keep = keep_mask[k];
+                                k += 1;
+                                keep
+                            });
+                            changed = true;
+                            if arms.is_empty() {
+                                drop_stmt = true;
+                            } else if arms.len() == 1 {
+                                let sole = arms.pop().expect("single arm");
+                                body[read_idx] = Stmt::ExprStmt(sole);
+                            }
+                        }
+                    }
+                    other => {
+                        let res =
+                            visit_local_writes_stmts(std::slice::from_ref(other), |w, _, _| {
+                                still_undef.remove(w);
+                            });
+                        if res.has_raw {
+                            stopped = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !drop_stmt {
+            if write_idx != read_idx {
+                body.swap(write_idx, read_idx);
+            }
+            write_idx += 1;
+        }
+    }
+    body.truncate(write_idx);
+    changed
+}
+
+// =============================================================================================
+// Post-coalescing & post-opt ephemeral `__rt.box` deref collapse
+// =============================================================================================
+
+fn match_rt_box_single_arg(expr: &Expr) -> Option<&Expr> {
+    let Expr::Call(callee, args) = expr else {
+        return None;
+    };
+    let Expr::Member(recv, prop) = callee.as_ref() else {
+        return None;
+    };
+    if !matches!(recv.as_ref(), Expr::Ident(id) if id == "__rt")
+        || prop != mires_runtime::rt_helper::ShimHelper::Box.name()
+    {
+        return None;
+    }
+    match args.as_slice() {
+        [jsast::ArgOrElem::Value(inner)] => Some(inner),
+        _ => None,
+    }
+}
+
+fn match_box_slot_deref_ident(expr: &Expr) -> Option<&str> {
+    let Expr::Index(buf, off) = expr else {
+        return None;
+    };
+    let (Expr::Member(b_obj, b_prop), Expr::Member(o_obj, o_prop)) = (buf.as_ref(), off.as_ref())
+    else {
+        return None;
+    };
+    if b_prop != ptr::BUF || o_prop != ptr::OFF {
+        return None;
+    }
+    match (b_obj.as_ref(), o_obj.as_ref()) {
+        (Expr::Ident(a), Expr::Ident(b)) if a == b => Some(a.as_str()),
+        _ => None,
+    }
+}
+
+fn match_ephemeral_box_seq_tail(expr: &Expr) -> Option<(&str, &Expr)> {
+    let Expr::Seq(items) = expr else {
+        return None;
+    };
+    if items.len() < 2 {
+        return None;
+    }
+    let n = items.len();
+    let Expr::Assign(AssignTarget::Ident(tmp), rhs) = &items[n - 2] else {
+        return None;
+    };
+    let inner = match_rt_box_single_arg(rhs)?;
+    if match_box_slot_deref_ident(&items[n - 1]) != Some(tmp.as_str()) {
+        return None;
+    }
+    Some((tmp.as_str(), inner))
+}
+
+fn try_collapse_ephemeral_box_seq(expr: &mut Expr, expected_tmp: Option<&str>) -> bool {
+    let Some((tmp, _)) = match_ephemeral_box_seq_tail(expr) else {
+        return false;
+    };
+    if expected_tmp.is_some_and(|e| e != tmp) {
+        return false;
+    }
+    let Expr::Seq(items) = expr else {
+        return false;
+    };
+    items.pop();
+    if let Some(Expr::Assign(_, rhs)) = items.pop() {
+        if let Expr::Call(_, mut args) = *rhs {
+            if let Some(jsast::ArgOrElem::Value(arg)) = args.pop() {
+                items.push(arg);
+            }
+        }
+    }
+    if items.len() == 1 {
+        *expr = items.pop().expect("single");
+    }
+    true
+}
+
+fn collapse_overwritten_box_in_expr(
+    expr: &mut Expr,
+    lhs: &str,
+    lhs_read_later: &mut bool,
+    changed: &mut bool,
+) {
+    match expr {
+        Expr::Object(entries) => {
+            for (_, val) in entries.iter_mut().rev() {
+                collapse_overwritten_box_in_expr(val, lhs, lhs_read_later, changed);
+            }
+        }
+        Expr::Array(items) => {
+            for item in items.iter_mut().rev() {
+                match item {
+                    jsast::ArgOrElem::Value(val) => {
+                        collapse_overwritten_box_in_expr(val, lhs, lhs_read_later, changed);
+                    }
+                    jsast::ArgOrElem::Spread(val) => {
+                        if super::super::super::ast_util::expr_mentions_ident(val, lhs) {
+                            *lhs_read_later = true;
+                        }
+                    }
+                }
+            }
+        }
+        Expr::Call(callee, args) | Expr::New(callee, args) => {
+            for arg in args.iter_mut().rev() {
+                match arg {
+                    jsast::ArgOrElem::Value(val) => {
+                        collapse_overwritten_box_in_expr(val, lhs, lhs_read_later, changed);
+                    }
+                    jsast::ArgOrElem::Spread(val) => {
+                        if super::super::super::ast_util::expr_mentions_ident(val, lhs) {
+                            *lhs_read_later = true;
+                        }
+                    }
+                }
+            }
+            if super::super::super::ast_util::expr_mentions_ident(callee, lhs) {
+                *lhs_read_later = true;
+            }
+        }
+        Expr::Seq(_) => {
+            if !*lhs_read_later && try_collapse_ephemeral_box_seq(expr, Some(lhs)) {
+                *changed = true;
+                if super::super::super::ast_util::expr_mentions_ident(expr, lhs) {
+                    *lhs_read_later = true;
+                }
+            } else if let Expr::Seq(items) = expr {
+                for item in items.iter_mut().rev() {
+                    collapse_overwritten_box_in_expr(item, lhs, lhs_read_later, changed);
+                }
+            }
+        }
+        other => {
+            if super::super::super::ast_util::expr_mentions_ident(other, lhs) {
+                *lhs_read_later = true;
+            }
+        }
+    }
+}
+
+fn fold_single_use_ephemeral_boxes(
+    body: &mut [Stmt],
+    all_locals: &HashSet<String>,
+    blocked: &HashSet<String>,
+    ephemeral_sites: &HashMap<String, usize>,
+) -> bool {
+    if ephemeral_sites.is_empty() {
+        return false;
+    }
+    let cands: HashSet<String> = ephemeral_sites
+        .keys()
+        .filter(|name| all_locals.contains(*name) && !blocked.contains(*name))
+        .cloned()
+        .collect();
+    if cands.is_empty() {
+        return false;
+    }
+    let rw = scan_local_rw_usage(body, Some(&cands));
+    if rw.has_raw {
+        return false;
+    }
+    let single_use_tmps: HashSet<String> = cands
+        .into_iter()
+        .filter(|name| {
+            let sites = ephemeral_sites.get(name).copied().unwrap_or(0);
+            sites > 0
+                && rw.usage.get(name).is_some_and(|u| {
+                    !u.in_closure && !u.shadowed && u.reads == sites.saturating_mul(2)
+                })
+        })
+        .collect();
+    if single_use_tmps.is_empty() {
+        return false;
+    }
+
+    struct SingleUseFolder<'a> {
+        tmps: &'a HashSet<String>,
+        changed: bool,
+    }
+    impl SingleUseFolder<'_> {
+        fn try_fold(&mut self, expr: &mut Expr) {
+            let Some((tmp, inner)) = match_ephemeral_box_seq_tail(expr) else {
+                return;
+            };
+            if !self.tmps.contains(tmp)
+                || super::super::super::ast_util::expr_mentions_ident(inner, tmp)
+            {
+                return;
+            }
+            if try_collapse_ephemeral_box_seq(expr, None) {
+                self.changed = true;
+            }
+        }
+    }
+    impl VisitMut for SingleUseFolder<'_> {
+        fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
+            if matches!(stmt, Stmt::FunctionDecl { .. }) {
+                return;
+            }
+            jsast::walk_stmt_mut(self, stmt);
+        }
+        fn visit_expr_mut(&mut self, expr: &mut Expr) {
+            match expr {
+                Expr::Arrow(..) => {}
+                Expr::Call(callee, args) | Expr::New(callee, args) => {
+                    // Preserve detached `this` binding if a direct call callee is an
+                    // ephemeral seq wrapping a member/index expression.
+                    let preserve_callee_seq =
+                        match_ephemeral_box_seq_tail(callee).is_some_and(|(_, inner)| {
+                            matches!(inner, Expr::Member(..) | Expr::Index(..))
+                        });
+                    if preserve_callee_seq {
+                        jsast::walk_expr_mut(self, callee);
+                    } else {
+                        self.visit_expr_mut(callee);
+                    }
+                    for arg in args {
+                        self.visit_expr_mut(arg.expr_mut());
+                    }
+                }
+                _ => {
+                    jsast::walk_expr_mut(self, expr);
+                    self.try_fold(expr);
+                }
+            }
+        }
+    }
+
+    let mut folder = SingleUseFolder {
+        tmps: &single_use_tmps,
+        changed: false,
+    };
+    folder.visit_stmts_mut(body);
+    folder.changed
+}
+
+fn walk_overwritten_box_stmts(
+    stmts: &mut [Stmt],
+    all_locals: &HashSet<String>,
+    blocked: &HashSet<String>,
+    in_try: bool,
+    changed: &mut bool,
+) {
+    for stmt in stmts.iter_mut() {
+        match stmt {
+            Stmt::ExprStmt(Expr::Assign(AssignTarget::Ident(lhs), rhs))
+                if !in_try
+                    && all_locals.contains(lhs.as_str())
+                    && !blocked.contains(lhs.as_str()) =>
+            {
+                let mut lhs_read_later = false;
+                collapse_overwritten_box_in_expr(rhs, lhs.as_str(), &mut lhs_read_later, changed);
+            }
+            Stmt::Block(b) | Stmt::While(_, b) | Stmt::LoopForever(b) => {
+                walk_overwritten_box_stmts(b, all_locals, blocked, in_try, changed);
+            }
+            Stmt::If(_, tb, eb) => {
+                walk_overwritten_box_stmts(tb, all_locals, blocked, in_try, changed);
+                if let Some(eb) = eb {
+                    walk_overwritten_box_stmts(eb, all_locals, blocked, in_try, changed);
+                }
+            }
+            Stmt::Switch(_, cases) => {
+                for case in cases {
+                    walk_overwritten_box_stmts(
+                        case.body_mut(),
+                        all_locals,
+                        blocked,
+                        in_try,
+                        changed,
+                    );
+                }
+            }
+            Stmt::Labeled(_, inner) => match inner.as_mut() {
+                Stmt::Block(b) | Stmt::While(_, b) | Stmt::LoopForever(b) => {
+                    walk_overwritten_box_stmts(b, all_locals, blocked, in_try, changed);
+                }
+                Stmt::Switch(_, cases) => {
+                    for case in cases {
+                        walk_overwritten_box_stmts(
+                            case.body_mut(),
+                            all_locals,
+                            blocked,
+                            in_try,
+                            changed,
+                        );
+                    }
+                }
+                _ => {}
+            },
+            Stmt::TryCatch { body, handler, .. } => {
+                walk_overwritten_box_stmts(body, all_locals, blocked, true, changed);
+                walk_overwritten_box_stmts(handler, all_locals, blocked, in_try, changed);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Collapses immediately-dereferenced ephemeral `__rt.box` patterns exposed by post-opt or local
+/// coalescing:
+/// 1. Any nested single-use `(tmp = __rt.box(expr), tmp.$b[tmp.$o])` -> `expr` (e.g. inside
+///    object literals, array literals, call arguments, or returns) whenever `tmp` is a local with
+///    zero reads outside its own immediate deref(s), outside closures and `Expr::Raw`.
+/// 2. Overwritten-LHS patterns (`d = { $p: (d = __rt.box(d), d.$b[d.$o]), $m: $r }`) whenever the
+///    enclosing assignment unconditionally overwrites `lhs` with no intervening read, outside `try`
+///    bodies and closures, and with zero `Expr::Raw(_)`.
+pub(in super::super) fn collapse_overwritten_ephemeral_rt_box(
+    params: &[String],
+    body: &mut [Stmt],
+) -> bool {
+    let has_box = jsast::any_expr_in_stmts(body, |e| match_rt_box_single_arg(e).is_some());
+    if !has_box {
+        return false;
+    }
+
+    struct Scan {
+        all_locals: HashSet<String>,
+        decls: HashMap<String, usize>,
+        blocked: HashSet<String>,
+        ephemeral_sites: HashMap<String, usize>,
+        in_closure: bool,
+        has_raw: bool,
+    }
+    impl Scan {
+        fn note_decl(&mut self, name: &str) {
+            if self.in_closure {
+                self.blocked.insert(name.to_owned());
+                return;
+            }
+            self.all_locals.insert(name.to_owned());
+            let c = self.decls.entry(name.to_owned()).or_default();
+            *c += 1;
+            if *c > 1 {
+                self.blocked.insert(name.to_owned());
+            }
+        }
+    }
+    impl Visit for Scan {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if self.has_raw {
+                return;
+            }
+            match stmt {
+                Stmt::Let(n, init) => {
+                    self.note_decl(n);
+                    if let Some(e) = init {
+                        self.visit_expr(e);
+                    }
+                }
+                Stmt::Const(n, e) => {
+                    self.note_decl(n);
+                    self.visit_expr(e);
+                }
+                Stmt::Lets(decls) => {
+                    for (n, init) in decls {
+                        self.note_decl(n);
+                        if let Some(e) = init {
+                            self.visit_expr(e);
+                        }
+                    }
+                }
+                Stmt::TryCatch {
+                    body,
+                    binding,
+                    handler,
+                } => {
+                    self.blocked.insert(binding.clone());
+                    self.visit_stmts(body);
+                    self.visit_stmts(handler);
+                }
+                Stmt::FunctionDecl { name, params, body } => {
+                    self.blocked.insert(name.clone());
+                    for p in params {
+                        self.blocked.insert(p.clone());
+                    }
+                    let prev = self.in_closure;
+                    self.in_closure = true;
+                    self.visit_stmts(body);
+                    self.in_closure = prev;
+                }
+                _ => jsast::walk_stmt(self, stmt),
+            }
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            if self.has_raw {
+                return;
+            }
+            if !self.in_closure {
+                if let Some((tmp, inner)) = match_ephemeral_box_seq_tail(expr) {
+                    if !super::super::super::ast_util::expr_mentions_ident(inner, tmp) {
+                        *self.ephemeral_sites.entry(tmp.to_owned()).or_default() += 1;
+                    }
+                }
+            }
+            match expr {
+                Expr::Raw(_) => self.has_raw = true,
+                Expr::Ident(id) if self.in_closure => {
+                    self.blocked.insert(id.clone());
+                }
+                Expr::Assign(AssignTarget::Ident(id), rhs)
+                | Expr::CompoundAssign(_, AssignTarget::Ident(id), rhs)
+                    if self.in_closure =>
+                {
+                    self.blocked.insert(id.clone());
+                    self.visit_expr(rhs);
+                }
+                Expr::Arrow(params, arrow_body) => {
+                    for p in params {
+                        self.blocked.insert(p.clone());
+                    }
+                    let prev = self.in_closure;
+                    self.in_closure = true;
+                    match arrow_body {
+                        jsast::ArrowBody::Expr(e) => self.visit_expr(e),
+                        jsast::ArrowBody::Block(stmts) => self.visit_stmts(stmts),
+                    }
+                    self.in_closure = prev;
+                }
+                _ => jsast::walk_expr(self, expr),
+            }
+        }
+    }
+
+    let mut scan = Scan {
+        all_locals: params.iter().cloned().collect(),
+        decls: params.iter().map(|p| (p.clone(), 1usize)).collect(),
+        blocked: HashSet::new(),
+        ephemeral_sites: HashMap::new(),
+        in_closure: false,
+        has_raw: false,
+    };
+    scan.visit_stmts(body);
+    if scan.has_raw {
+        return false;
+    }
+
+    let mut changed = fold_single_use_ephemeral_boxes(
+        body,
+        &scan.all_locals,
+        &scan.blocked,
+        &scan.ephemeral_sites,
+    );
+    walk_overwritten_box_stmts(body, &scan.all_locals, &scan.blocked, false, &mut changed);
+    changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_box_deref(var: &str, arg: Expr) -> Expr {
+        let rt_box = jsast::call(jsast::member(jsast::id("__rt"), "box"), vec![arg]);
+        jsast::seq(vec![
+            jsast::assign(AssignTarget::ident(var), rt_box),
+            jsast::index(
+                jsast::member(jsast::id(var), "$b"),
+                jsast::member(jsast::id(var), "$o"),
+            ),
+        ])
+    }
+
+    #[test]
+    fn folds_nested_single_use_ephemeral_rt_box_in_object_and_call_args() {
+        // `let tmp; return callee({ $p: (tmp = __rt.box(x), tmp.$b[tmp.$o]), $m: m }, (tmp2 = __rt.box(y), tmp2.$b[tmp2.$o]));`
+        let params = vec!["x".to_owned(), "y".to_owned(), "m".to_owned()];
+        let mut body = vec![
+            jsast::lets(vec![("tmp".to_owned(), None), ("tmp2".to_owned(), None)]),
+            Stmt::Return(Some(jsast::call(
+                jsast::id("callee"),
+                vec![
+                    jsast::object_of(vec![
+                        ("$p", mk_box_deref("tmp", jsast::id("x"))),
+                        ("$m", jsast::id("m")),
+                    ]),
+                    mk_box_deref("tmp2", jsast::id("y")),
+                ],
+            ))),
+        ];
+        assert!(collapse_overwritten_ephemeral_rt_box(&params, &mut body));
+        let rendered = jsast::stmt_to_string(&Stmt::FunctionDecl {
+            name: "f".to_owned(),
+            params,
+            body,
+        });
+        assert!(
+            !rendered.contains("__rt.box")
+                && rendered.contains("$p: x")
+                && rendered.contains("callee({ $p: x, $m: m }, y)"),
+            "expected nested single-use ephemeral boxes in object literal and call args to fold:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn folds_overwritten_lhs_ephemeral_box_inside_call_arg() {
+        // `d = wrap({ $p: (d = __rt.box(d), d.$b[d.$o]), $m: m }); return d;`
+        let params = vec!["d".to_owned(), "m".to_owned()];
+        let mut body = vec![
+            jsast::assign_stmt(
+                AssignTarget::ident("d"),
+                jsast::call(
+                    jsast::id("wrap"),
+                    vec![jsast::object_of(vec![
+                        ("$p", mk_box_deref("d", jsast::id("d"))),
+                        ("$m", jsast::id("m")),
+                    ])],
+                ),
+            ),
+            Stmt::Return(Some(jsast::id("d"))),
+        ];
+        assert!(collapse_overwritten_ephemeral_rt_box(&params, &mut body));
+        let rendered = jsast::stmt_to_string(&Stmt::FunctionDecl {
+            name: "f".to_owned(),
+            params,
+            body,
+        });
+        assert!(
+            !rendered.contains("__rt.box") && rendered.contains("$p: d"),
+            "expected overwritten lhs ephemeral box inside call arg to fold:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn single_use_ephemeral_box_fails_closed_when_tmp_has_other_reads() {
+        // `let tmp; callee((tmp = __rt.box(x), tmp.$b[tmp.$o]), tmp);` -> `tmp` is read again!
+        let params = vec!["x".to_owned()];
+        let mut body = vec![
+            Stmt::Let("tmp".to_owned(), None),
+            Stmt::ExprStmt(jsast::call(
+                jsast::id("callee"),
+                vec![mk_box_deref("tmp", jsast::id("x")), jsast::id("tmp")],
+            )),
+        ];
+        assert!(!collapse_overwritten_ephemeral_rt_box(&params, &mut body));
+
+        // Self-referential `(tmp = __rt.box(tmp), tmp.$b[tmp.$o])` inside a loop without
+        // an enclosing overwrite of `tmp` MUST fail closed!
+        let params_loop = vec!["tmp".to_owned(), "cond".to_owned()];
+        let mut body_loop = vec![Stmt::While(
+            jsast::id("cond"),
+            vec![Stmt::ExprStmt(jsast::call(
+                jsast::id("sink"),
+                vec![mk_box_deref("tmp", jsast::id("tmp"))],
+            ))],
+        )];
+        assert!(!collapse_overwritten_ephemeral_rt_box(
+            &params_loop,
+            &mut body_loop
+        ));
+
+        // Detached method callee `(tmp = __rt.box(obj.m), tmp.$b[tmp.$o])()` must not change `this`.
+        let params_this = vec!["obj".to_owned()];
+        let mut body_this = vec![
+            Stmt::Let("tmp".to_owned(), None),
+            Stmt::Return(Some(jsast::call(
+                mk_box_deref("tmp", jsast::member(jsast::id("obj"), "m")),
+                Vec::new(),
+            ))),
+        ];
+        assert!(!collapse_overwritten_ephemeral_rt_box(
+            &params_this,
+            &mut body_this
+        ));
+    }
 }

@@ -94,9 +94,20 @@ impl<'a> JsCx<'a> {
                 };
                 FatSliceExpr::from_expr(sequenced_vec(pre, slice.into_expr()))
             }
-            Err(tail) if matches!(tail, Expr::Str(_)) => FatSliceExpr::from_expr(sequenced_vec(
-                pre,
-                shim_call(ShimHelper::BstrBytesConst, vec![tail]),
+            Err(Expr::Str(s)) => {
+                let bstr = if self.is_host_utf16() {
+                    jsast::string(crate::lower::bstr::byte_string(&s))
+                } else {
+                    Expr::Str(s)
+                };
+                FatSliceExpr::from_expr(sequenced_vec(
+                    pre,
+                    shim_call(ShimHelper::BstrBytesConst, vec![bstr]),
+                ))
+            }
+            Err(tail) if self.is_host_utf16() => FatSliceExpr::from_expr(shim_call(
+                ShimHelper::BstrUtf8Bytes,
+                vec![sequenced_vec(pre, tail)],
             )),
             Err(tail) => FatSliceExpr::from_expr(shim_call(
                 ShimHelper::BstrBytes,
@@ -120,17 +131,40 @@ impl<'a> JsCx<'a> {
     }
 
     fn str_to_bytes_mut_slice(&self, string: Expr) -> FatSliceExpr {
-        FatSliceExpr::from_expr(shim_call(ShimHelper::BstrBytesMut, vec![string]))
+        let arg = if self.is_host_utf16() {
+            shim_call(ShimHelper::BstrIn, vec![string])
+        } else {
+            string
+        };
+        FatSliceExpr::from_expr(shim_call(ShimHelper::BstrBytesMut, vec![arg]))
     }
 
     /// `str::from_utf8_unchecked(v)` (`ptr.rs::bytes_to_str`).
     pub fn bytes_to_str(&mut self, bytes: Expr) -> Expr {
-        FatSliceExpr::from_expr(bytes).into_str(self)
+        self.fat_slice_to_str(FatSliceExpr::from_expr(bytes))
     }
 
-    /// Byte length of a `ByteStr` (`s.length`, folding constant byte-string literals and
-    /// `__rt.bstr_of(buf, off, len)` directly).
+    fn fat_slice_to_str(&mut self, slice: FatSliceExpr) -> Expr {
+        if self.is_host_utf16() {
+            shim_call(ShimHelper::FstrOut, vec![slice.into_expr()])
+        } else {
+            slice.into_str(self)
+        }
+    }
+
+    /// UTF-8 byte length of a JS-string `&str`:
+    /// - under `Bytes`: `s.length`, folding constant byte-string literals and `__rt.bstr_of(b, o, l)`.
+    /// - under `HostUtf16`: exact UTF-8 byte length (`s.len()` for constant UTF-16 literals,
+    ///   `__rt.utf8_byte_len(s)` dynamically).
     pub fn str_len(&self, string: Expr) -> Expr {
+        if self.is_host_utf16() {
+            Self::host_str_len(string)
+        } else {
+            Self::byte_str_len(string)
+        }
+    }
+
+    fn byte_str_len(string: Expr) -> Expr {
         let (mut pre, tail) = peel_seq(string);
         match tail {
             Expr::Str(s) => sequenced_vec(pre, jsast::num(s.chars().count() as f64)),
@@ -149,9 +183,38 @@ impl<'a> JsCx<'a> {
         }
     }
 
+    fn host_str_len(string: Expr) -> Expr {
+        let (mut pre, tail) = peel_seq(string);
+        match tail {
+            Expr::Str(s) => sequenced_vec(pre, jsast::num(s.len() as f64)),
+            Expr::Call(callee, mut args)
+                if match_shim_member(&callee) == Some(ShimHelper::FstrOut)
+                    && matches!(args.as_slice(), [jsast::ArgOrElem::Value(_)]) =>
+            {
+                let slice = args
+                    .pop()
+                    .and_then(jsast::ArgOrElem::into_value)
+                    .expect("one value argument");
+                ptr::slot_len(sequenced_vec(pre, slice))
+            }
+            other => match bstr_of_args(other) {
+                Ok((buf, off, len)) => {
+                    if !jsast::is_droppable(&buf) {
+                        pre.push(buf);
+                    }
+                    if !jsast::is_droppable(&off) {
+                        pre.push(off);
+                    }
+                    sequenced_vec(pre, len)
+                }
+                Err(tail) => shim_call(ShimHelper::Utf8ByteLen, vec![sequenced_vec(pre, tail)]),
+            },
+        }
+    }
+
     /// The length of a fat slice (`ptr.rs::slice_len`): `slice.$l`, except over a `&str`'s byte
-    /// view, where `__rt.bstr_bytes(s).$l` is `s.length`. `str::len` is
-    /// `self.as_bytes().len()`, and a length needs no bytes.
+    /// view, where `__rt.bstr_bytes(s).$l` is `s.length` and `__rt.bstr_utf8_bytes(s).$l` is
+    /// `__rt.utf8_byte_len(s)`. `str::len` is `self.as_bytes().len()`, and a length needs no bytes.
     pub fn slice_len(&self, slice: Expr) -> Expr {
         let (pre, tail) = peel_seq(slice);
         if !self.plans.byte_views.raw_byte_derefs() {
@@ -180,7 +243,14 @@ impl<'a> JsCx<'a> {
             }
         }
         match bstr_bytes_operand(tail) {
-            Ok(string) => self.str_len(sequenced_vec(pre, string)),
+            Ok((string, is_host_utf16)) => {
+                let full = sequenced_vec(pre, string);
+                if is_host_utf16 {
+                    Self::host_str_len(full)
+                } else {
+                    Self::byte_str_len(full)
+                }
+            }
             Err(Expr::Object(entries)) if jsast::folds_property(&entries, LEN) => {
                 sequenced_vec(pre, ptr::slot_len(Expr::Object(entries)))
             }
@@ -260,7 +330,7 @@ impl<'a> JsCx<'a> {
                     StrPtrRepr::FatConst | StrPtrRepr::FatMut,
                 ) => value,
                 (StrPtrRepr::FatConst | StrPtrRepr::FatMut, StrPtrRepr::RefConst) => {
-                    FatSliceExpr::from_expr(value).into_str(self)
+                    self.fat_slice_to_str(FatSliceExpr::from_expr(value))
                 }
                 (StrPtrRepr::RefConst, StrPtrRepr::FatMut) => {
                     self.str_to_bytes_mut_slice(value).into_expr()
@@ -311,7 +381,7 @@ impl<'a> JsCx<'a> {
                     Ok(if to_repr.is_fat() {
                         detach_if_const_to_mut(slice).into_expr()
                     } else {
-                        slice.into_str(self)
+                        self.fat_slice_to_str(slice)
                     })
                 }
                 _ if has_str_unsized_tail(table, from_pointee) => {
@@ -319,7 +389,7 @@ impl<'a> JsCx<'a> {
                     Ok(if to_repr.is_fat() {
                         fat
                     } else {
-                        FatSliceExpr::from_expr(fat).into_str(self)
+                        self.fat_slice_to_str(FatSliceExpr::from_expr(fat))
                     })
                 }
                 _ => unsupported(self),
@@ -392,21 +462,29 @@ pub(in super::super) fn bstr_of_args(expr: Expr) -> Result<(Expr, Expr, Expr), E
     }
 }
 
-/// The string a `__rt.bstr_bytes(s)` or `__rt.bstr_bytes_const(s)` call views, or the expression
-/// back when it is anything else.
-fn bstr_bytes_operand(expr: Expr) -> Result<Expr, Expr> {
+/// The string a `__rt.bstr_bytes(s)`, `__rt.bstr_bytes_const(s)`, or `__rt.bstr_utf8_bytes(s)`
+/// call views (along with whether the operand is UTF-16 host text), or the expression back when
+/// it is anything else.
+fn bstr_bytes_operand(expr: Expr) -> Result<(Expr, bool), Expr> {
     match expr {
         Expr::Call(callee, mut args)
             if matches!(args.as_slice(), [jsast::ArgOrElem::Value(_)])
                 && matches!(
                     match_shim_member(&callee),
-                    Some(ShimHelper::BstrBytes | ShimHelper::BstrBytesConst)
+                    Some(
+                        ShimHelper::BstrBytes
+                            | ShimHelper::BstrBytesConst
+                            | ShimHelper::BstrUtf8Bytes
+                    )
                 ) =>
         {
-            Ok(args
-                .pop()
-                .and_then(jsast::ArgOrElem::into_value)
-                .expect("one value argument"))
+            let is_host_utf16 = match_shim_member(&callee) == Some(ShimHelper::BstrUtf8Bytes);
+            Ok((
+                args.pop()
+                    .and_then(jsast::ArgOrElem::into_value)
+                    .expect("one value argument"),
+                is_host_utf16,
+            ))
         }
         other => Err(other),
     }
@@ -517,5 +595,97 @@ mod tests {
 
         let dyn_bytes = cx.str_to_bytes(jsast::id("s"));
         assert_eq!(jsast::expr_to_string(&dyn_bytes), "__rt.bstr_bytes(s)");
+    }
+
+    #[test]
+    fn host_utf16_str_len_and_bytes_preserve_exact_utf8_byte_length() {
+        let mut interns = Interns::new();
+        let unit = TypeId(1);
+        interns.intern_type(TypeDescriptor {
+            id: unit,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::sized(0, std::num::NonZeroU64::new(1).unwrap()),
+            js: JsFacts {
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: unit,
+                byte_element: false,
+                shape: mires_object::jir::types::JsShape::Plain,
+            },
+        });
+        let item = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 2,
+            },
+            instantiation: 1,
+        };
+        let sig = Signature {
+            abi: AbiSignature {
+                parameters: 0,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+            arguments: Vec::new(),
+            result: unit,
+        };
+        let func = FuncBuilder::new(item, sig).finish();
+        let plan = Plan::default();
+        let opts = Opts::default();
+        let js_name = JsName::new("f_h16".to_owned());
+        let summary = ItemSummary::synthetic_available(js_name, None);
+        let plans = crate::lower::WholeProgramPlans::default();
+        let mut cx = JsCx::for_test(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            crate::lower::js::TestLowerConfig {
+                plans: &plans,
+                str_repr: crate::lower::StrWireRepr::HostUtf16,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+
+        // Constant UTF-16 literals fold to exact UTF-8 byte lengths.
+        assert_eq!(
+            jsast::expr_to_string(&cx.str_len(jsast::string("abc"))),
+            "3"
+        );
+        assert_eq!(
+            jsast::expr_to_string(&cx.str_len(jsast::string("café"))),
+            "5"
+        );
+        assert_eq!(jsast::expr_to_string(&cx.str_len(jsast::string("€"))), "3");
+        assert_eq!(jsast::expr_to_string(&cx.str_len(jsast::string("😀"))), "4");
+
+        // Dynamic UTF-16 strings route through `__rt.utf8_byte_len(s)`.
+        assert_eq!(
+            jsast::expr_to_string(&cx.str_len(jsast::id("s"))),
+            "__rt.utf8_byte_len(s)"
+        );
+
+        // `bytes_to_str` under HostUtf16 decodes UTF-8 fat slices via `__rt.fstr_out(slice)`,
+        // and `str_len` folds `__rt.fstr_out(slice)` straight to `slice.$l`.
+        let decoded = cx.bytes_to_str(jsast::id("sl"));
+        assert_eq!(jsast::expr_to_string(&decoded), "__rt.fstr_out(sl)");
+        assert_eq!(jsast::expr_to_string(&cx.str_len(decoded)), "sl.$l");
+
+        // `str_to_bytes` encodes UTF-16 literals as Latin-1 UTF-8 bytes and dynamic strings via
+        // `__rt.bstr_utf8_bytes(s)`, and `slice_len` folds both to exact UTF-8 byte lengths.
+        let const_bytes = cx.str_to_bytes(jsast::string("café"));
+        assert_eq!(jsast::expr_to_string(&cx.slice_len(const_bytes)), "5");
+        let dyn_bytes = cx.str_to_bytes(jsast::id("s"));
+        assert_eq!(jsast::expr_to_string(&dyn_bytes), "__rt.bstr_utf8_bytes(s)");
+        assert_eq!(
+            jsast::expr_to_string(&cx.slice_len(dyn_bytes)),
+            "__rt.utf8_byte_len(s)"
+        );
     }
 }

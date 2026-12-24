@@ -37,13 +37,14 @@ use super::{
     DROP_SKIP_NSTR, DROP_SKIP_NVEC, DROP_SKIP_NVEC_NSTR, FLAG_BV_CATCH_UNWIND_CHECKS,
     FLAG_BV_RAW_ALLOC_CANDIDATE, FLAG_BV_RAW_BYTE_DEREFS, FLAG_BV_SCALAR_BYTE_VIEWS, FLAG_FB_BOXES,
     FLAG_FB_BYTE_RETYPE, FLAG_FB_RAW_ALLOC, FLAG_FB_SATURATE_PACKED_ARR,
-    FLAG_HAS_BYTE_RETYPE_CANDIDATE, FLAG_HAS_FUNC_ENTRY, FLAG_HAS_INT_TO_PTR,
-    FLAG_HAS_MIXED_SCALAR_RETYPE, FLAG_HAS_OVER_ALIGNED, FLAG_HAS_PTR_MASK_OR_BITOP,
-    FLAG_HAS_RC_RETYPE, FLAG_IS_DROP_GLUE, FLAG_IS_GLOBAL_ALLOC_IMPL, FLAG_IS_GLOBAL_VEC_DROP_GLUE,
-    FLAG_IS_JIR_FUNC, FLAG_IS_NOOP_VEC_DROP_NSTR_FALSE, FLAG_IS_NOOP_VEC_DROP_NSTR_TRUE,
-    FLAG_IS_RAW_VEC_DROP_GLUE, FLAG_IS_RC_OR_SYNC, FLAG_IS_ROOT, FLAG_IS_STRING_DROP_GLUE,
-    FLAG_NATIVE_STR_CAPACITY, FLAG_NATIVE_STR_FROM_VEC, FLAG_NATIVE_STR_INTO_BYTES,
-    FLAG_NATIVE_VEC_FROM_RAW_PARTS, FLAG_USES_STRING_INTERNALS, FLAG_USES_VEC_INTERNALS,
+    FLAG_FB_SATURATE_UNBOXED_BOX, FLAG_HAS_BYTE_RETYPE_CANDIDATE, FLAG_HAS_FUNC_ENTRY,
+    FLAG_HAS_INT_TO_PTR, FLAG_HAS_MIXED_SCALAR_RETYPE, FLAG_HAS_OVER_ALIGNED,
+    FLAG_HAS_PTR_MASK_OR_BITOP, FLAG_HAS_RC_RETYPE, FLAG_HAS_REACT_MEMO_ANCHOR, FLAG_IS_DROP_GLUE,
+    FLAG_IS_GLOBAL_ALLOC_IMPL, FLAG_IS_GLOBAL_VEC_DROP_GLUE, FLAG_IS_JIR_FUNC,
+    FLAG_IS_NOOP_VEC_DROP_NSTR_FALSE, FLAG_IS_NOOP_VEC_DROP_NSTR_TRUE, FLAG_IS_RAW_VEC_DROP_GLUE,
+    FLAG_IS_RC_OR_SYNC, FLAG_IS_ROOT, FLAG_IS_STRING_DROP_GLUE, FLAG_NATIVE_STR_CAPACITY,
+    FLAG_NATIVE_STR_FROM_VEC, FLAG_NATIVE_STR_INTO_BYTES, FLAG_NATIVE_VEC_FROM_RAW_PARTS,
+    FLAG_USES_STRING_INTERNALS, FLAG_USES_VEC_INTERNALS, FLAG_WEAK_GETRANDOM_FALLBACK,
 };
 use crate::analysis::heap::addr_free::{
     extract_func_addr_free_ref_param_summaries, extract_func_offset0_only_param_summaries,
@@ -54,14 +55,21 @@ use crate::analysis::heap::boxes::{
     BoxScanEnv, FieldRefParamSummary, PendingFieldSlotBorrow,
 };
 use crate::analysis::heap::containers::{
-    arr_global_vec_ty, collect_embedded_arr_vecs, collect_unowned_vec_consumers,
+    arr_global_vec_ty, bare_eligible_vec_ty, collect_adt_contained_smi_vecs,
+    collect_embedded_arr_vecs, collect_embedded_smi_vecs, collect_unowned_vec_consumers,
     collect_vec_internals_uses, drop_targets_native_string, drop_targets_noop_native_vec,
     func_uses_string_internals, is_global_vec_drop_glue, is_noop_global_vec_drop_glue,
     is_raw_vec_drop_glue, is_string_drop_glue, rc_alloc_slice_item_tys,
-    scan_func_for_packed_arr_vecs_cached, vec_item_ty, vec_resize_is_ta, EmbeddedArrVecCache,
+    scan_func_for_bare_arr_vecs_cached, scan_func_for_packed_arr_vecs_cached,
+    scan_func_for_smi_arr_vecs_cached, smi_i32_u32_vec_ty, vec_item_ty, vec_method_intercept,
+    EmbeddedArrVecCache, EmbeddedSmiVecCache, VecMethodIntercept,
 };
 use crate::analysis::heap::isolation::{
     collect_func_rc_retyped_types, func_has_byte_retype_candidate, func_has_unsized_dyn_byte_access,
+};
+use crate::analysis::heap::unboxed_box::{
+    collect_embedded_global_boxes, is_global_box_ty, scan_func_for_unboxed_boxes_cached,
+    EmbeddedGlobalBoxCache, UnboxedBoxMeta, UnboxedBoxScanOut,
 };
 use crate::analysis::heap::{
     dead_inline_intrinsic_fallbacks, is_global_alloc_impl_item, is_rc_or_sync_item, item_std_op,
@@ -78,14 +86,19 @@ struct PartitionFactsScanner<'a, F> {
     allocator_provider: AllocatorProvider,
     has_native_type_candidate: bool,
     tail_ptr_maps: LookupMap<TypeTableKey<'a>, HashMap<TypeId, TypeId>>,
+    smi_adt_by_table: LookupMap<TypeTableKey<'a>, Vec<TypeId>>,
     seen_interns: BTreeSet<InternsKey<'a>>,
     ref_adt_defs: BTreeSet<DefinitionId>,
     ref_adt_types: BTreeSet<TypeId>,
     ref_non_adt_keys: BTreeSet<NonAdtBoxKey>,
     ref_zst_keys: BTreeSet<ZstKey>,
     ref_arr_vec_types: BTreeSet<TypeId>,
+    ref_smi_vec_types: BTreeSet<TypeId>,
+    ref_unboxed_box_types: BTreeSet<TypeId>,
     vtables_set: BTreeSet<(TypeId, Option<DefinitionId>, JsName)>,
     embedded_arr_vec_cache: EmbeddedArrVecCache<'a>,
+    embedded_smi_vec_cache: EmbeddedSmiVecCache<'a>,
+    embedded_box_cache: EmbeddedGlobalBoxCache<'a>,
     str_pool: StrPoolBuilder,
     items: Vec<ItemHeapFact>,
     vec_int_types: BTreeMap<u32, (Vec<TypeId>, bool)>,
@@ -95,6 +108,12 @@ struct PartitionFactsScanner<'a, F> {
     item_rc_slice_tys: BTreeMap<u32, (TypeId, Option<TypeId>)>,
     ptr_world_items: BTreeMap<u32, PtrWorldPartitionSummary>,
     offset0_only_params: BTreeMap<u32, Vec<PartOffset0ParamSummary>>,
+    smi_arr_adt_contained: BTreeMap<u32, Vec<TypeId>>,
+    smi_arr_cloned: BTreeMap<u32, Vec<TypeId>>,
+    smi_arr_disqualified: BTreeMap<u32, Vec<TypeId>>,
+    unboxed_box_candidates: BTreeMap<u32, Vec<(TypeId, UnboxedBoxMeta)>>,
+    unboxed_box_disqualified: BTreeMap<u32, Vec<TypeId>>,
+    bare_arr_disqualified: BTreeMap<u32, Vec<TypeId>>,
 }
 
 impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
@@ -119,14 +138,19 @@ impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
             allocator_provider: AllocatorProvider::Unknown,
             has_native_type_candidate: false,
             tail_ptr_maps: LookupMap::new(),
+            smi_adt_by_table: LookupMap::new(),
             seen_interns: BTreeSet::new(),
             ref_adt_defs: BTreeSet::new(),
             ref_adt_types: BTreeSet::new(),
             ref_non_adt_keys: BTreeSet::new(),
             ref_zst_keys: BTreeSet::new(),
             ref_arr_vec_types: BTreeSet::new(),
+            ref_smi_vec_types: BTreeSet::new(),
+            ref_unboxed_box_types: BTreeSet::new(),
             vtables_set: BTreeSet::new(),
             embedded_arr_vec_cache: EmbeddedArrVecCache::default(),
+            embedded_smi_vec_cache: EmbeddedSmiVecCache::default(),
+            embedded_box_cache: EmbeddedGlobalBoxCache::default(),
             str_pool: StrPoolBuilder::default(),
             items: Vec::with_capacity(sorted_names.len()),
             vec_int_types: BTreeMap::new(),
@@ -136,6 +160,12 @@ impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
             item_rc_slice_tys: BTreeMap::new(),
             ptr_world_items: BTreeMap::new(),
             offset0_only_params: BTreeMap::new(),
+            smi_arr_adt_contained: BTreeMap::new(),
+            smi_arr_cloned: BTreeMap::new(),
+            smi_arr_disqualified: BTreeMap::new(),
+            unboxed_box_candidates: BTreeMap::new(),
+            unboxed_box_disqualified: BTreeMap::new(),
+            bare_arr_disqualified: BTreeMap::new(),
         }
     }
 
@@ -145,12 +175,16 @@ impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
             if self.seen_interns.insert(InternsKey::of(interns)) {
                 collect_partition_referenced_types(
                     interns,
-                    &mut self.ref_adt_defs,
-                    &mut self.ref_adt_types,
-                    &mut self.ref_non_adt_keys,
-                    &mut self.ref_zst_keys,
-                    &mut self.ref_arr_vec_types,
-                    &mut self.has_native_type_candidate,
+                    PartitionRefTypesOut {
+                        adt_defs: &mut self.ref_adt_defs,
+                        adt_types: &mut self.ref_adt_types,
+                        non_adt_keys: &mut self.ref_non_adt_keys,
+                        zst_keys: &mut self.ref_zst_keys,
+                        arr_vec_types: &mut self.ref_arr_vec_types,
+                        smi_vec_types: &mut self.ref_smi_vec_types,
+                        unboxed_box_types: &mut self.ref_unboxed_box_types,
+                        has_native_type_candidate: &mut self.has_native_type_candidate,
+                    },
                 );
             }
             let tkey = TypeTableKey::of(&interns.types);
@@ -165,6 +199,11 @@ impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
                     }
                 }
                 map
+            });
+            self.smi_adt_by_table.entry(tkey).or_insert_with(|| {
+                let mut contained = BTreeSet::new();
+                collect_adt_contained_smi_vecs(&interns.types, interns, &mut contained);
+                contained.into_iter().collect()
             });
         }
         if let Some(vt) = item.jir.body().and_then(Body::as_vtable) {
@@ -181,8 +220,8 @@ impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
         }
     }
 
-    fn base_item_flags(&self, name: &JsName, item: &LinkItem) -> (u32, bool) {
-        let mut flags = 0u32;
+    fn base_item_flags(&self, name: &JsName, item: &LinkItem) -> (u64, bool) {
+        let mut flags = 0u64;
         if item.linkage.is_root() {
             flags |= FLAG_IS_ROOT;
         }
@@ -224,7 +263,7 @@ impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
         interns: &'a Interns,
         name_idx: u32,
         item_refs: Vec<u32>,
-        mut flags: u32,
+        mut flags: u64,
     ) -> ItemHeapFact {
         let is_drop_glue = (flags & FLAG_IS_DROP_GLUE) != 0;
         flags |= FLAG_IS_JIR_FUNC;
@@ -321,6 +360,72 @@ impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
             &mut packed_disq,
             &mut self.embedded_arr_vec_cache,
         );
+        if let Some(adt_contained) = self.smi_adt_by_table.get(&TypeTableKey::of(ty_table)) {
+            if !adt_contained.is_empty() {
+                self.smi_arr_adt_contained
+                    .insert(cur_item_idx, adt_contained.clone());
+            }
+        }
+        let mut smi_cloned = BTreeSet::new();
+        let mut smi_disq = BTreeSet::new();
+        scan_func_for_smi_arr_vecs_cached(
+            item,
+            func,
+            ty_table,
+            interns,
+            &mut smi_cloned,
+            &mut smi_disq,
+            &mut self.embedded_smi_vec_cache,
+        );
+        if !smi_cloned.is_empty() {
+            self.smi_arr_cloned
+                .insert(cur_item_idx, smi_cloned.into_iter().collect());
+        }
+        if !smi_disq.is_empty() {
+            self.smi_arr_disqualified
+                .insert(cur_item_idx, smi_disq.into_iter().collect());
+        }
+        let mut bare_disq = BTreeSet::new();
+        let mut has_react_memo_anchor = false;
+        scan_func_for_bare_arr_vecs_cached(
+            item,
+            func,
+            ty_table,
+            interns,
+            &mut bare_disq,
+            &mut has_react_memo_anchor,
+            &mut self.embedded_arr_vec_cache,
+            &mut self.embedded_smi_vec_cache,
+        );
+        if has_react_memo_anchor {
+            flags |= FLAG_HAS_REACT_MEMO_ANCHOR;
+        }
+        if !bare_disq.is_empty() {
+            self.bare_arr_disqualified
+                .insert(cur_item_idx, bare_disq.into_iter().collect());
+        }
+        let mut box_cands = BTreeMap::new();
+        let mut box_disq = BTreeSet::new();
+        scan_func_for_unboxed_boxes_cached(
+            item,
+            func,
+            ty_table,
+            interns,
+            self.pod_flat,
+            &mut UnboxedBoxScanOut {
+                candidates: &mut box_cands,
+                disqualified: &mut box_disq,
+                cache: &mut self.embedded_box_cache,
+            },
+        );
+        if !box_cands.is_empty() {
+            self.unboxed_box_candidates
+                .insert(cur_item_idx, box_cands.into_iter().collect());
+        }
+        if !box_disq.is_empty() {
+            self.unboxed_box_disqualified
+                .insert(cur_item_idx, box_disq.into_iter().collect());
+        }
 
         let mut acc = BoxScanAcc::default();
         let mut pending_borrows = Vec::new();
@@ -389,22 +494,69 @@ impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
         item: &LinkItem,
         name_idx: u32,
         item_refs: Vec<u32>,
-        mut flags: u32,
+        mut flags: u64,
     ) -> ItemHeapFact {
         flags |= fallback_item_flags(item);
         let mut packed_disq = BTreeSet::new();
-        if item.kind == ItemKind::Static {
-            if let (Some(static_body), Some(interns)) = (
-                item.jir.body().and_then(Body::as_static),
-                item.jir.interns(),
-            ) {
-                collect_embedded_arr_vecs(
-                    &interns.types,
-                    interns,
-                    static_body.ty,
-                    &mut packed_disq,
-                );
+        let mut smi_disq = BTreeSet::new();
+        let mut bare_disq = BTreeSet::new();
+        let mut box_disq = BTreeSet::new();
+        match item.kind {
+            ItemKind::Fn => {
+                if !crate::link::compile::is_weak_getrandom_fallback(item) {
+                    flags |= FLAG_FB_SATURATE_UNBOXED_BOX;
+                }
             }
+            ItemKind::Static => {
+                if let (Some(static_body), Some(interns)) = (
+                    item.jir.body().and_then(Body::as_static),
+                    item.jir.interns(),
+                ) {
+                    collect_embedded_arr_vecs(
+                        &interns.types,
+                        interns,
+                        static_body.ty,
+                        &mut packed_disq,
+                    );
+                    collect_embedded_smi_vecs(
+                        &interns.types,
+                        interns,
+                        static_body.ty,
+                        &mut smi_disq,
+                    );
+                    collect_embedded_global_boxes(&interns.types, static_body.ty, &mut box_disq);
+                } else {
+                    flags |= FLAG_FB_SATURATE_UNBOXED_BOX;
+                }
+            }
+            ItemKind::Vtable => {
+                if let (Some(vt), Some(interns)) = (
+                    item.jir.body().and_then(Body::as_vtable),
+                    item.jir.interns(),
+                ) {
+                    if is_global_box_ty(&interns.types, vt.concrete) {
+                        box_disq.insert(vt.concrete);
+                    }
+                    if let Some(vec_ty) = bare_eligible_vec_ty(&interns.types, interns, vt.concrete)
+                    {
+                        bare_disq.insert(vec_ty);
+                    }
+                }
+            }
+            ItemKind::Alloc | ItemKind::Const | ItemKind::Import => {}
+        }
+        let cur_item_idx = self.items.len() as u32;
+        if !smi_disq.is_empty() {
+            self.smi_arr_disqualified
+                .insert(cur_item_idx, smi_disq.into_iter().collect());
+        }
+        if !box_disq.is_empty() {
+            self.unboxed_box_disqualified
+                .insert(cur_item_idx, box_disq.into_iter().collect());
+        }
+        if !bare_disq.is_empty() {
+            self.bare_arr_disqualified
+                .insert(cur_item_idx, bare_disq.into_iter().collect());
         }
         let vtable_addr_free = if item.kind == ItemKind::Vtable {
             intern_addr_free_params(
@@ -491,6 +643,8 @@ impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
             referenced_non_adt_keys: self.ref_non_adt_keys.into_iter().collect(),
             referenced_zst_keys: self.ref_zst_keys.into_iter().collect(),
             referenced_arr_vec_types: self.ref_arr_vec_types.into_iter().collect(),
+            referenced_smi_vec_types: self.ref_smi_vec_types.into_iter().collect(),
+            referenced_unboxed_box_types: self.ref_unboxed_box_types.into_iter().collect(),
             vec_int_types: self.vec_int_types,
             rc_retype_types: self.rc_retype_types,
             unowned_vec_consumers: self.unowned_vec_consumers,
@@ -499,6 +653,12 @@ impl<'a, F: Borrow<Func>> PartitionFactsScanner<'a, F> {
             ptr_world_items: self.ptr_world_items,
             offset0_only_params: self.offset0_only_params,
             std_crate_ids: self.std_crate_ids.iter().copied().collect(),
+            smi_arr_adt_contained: self.smi_arr_adt_contained,
+            smi_arr_cloned: self.smi_arr_cloned,
+            smi_arr_disqualified: self.smi_arr_disqualified,
+            unboxed_box_candidates: self.unboxed_box_candidates,
+            unboxed_box_disqualified: self.unboxed_box_disqualified,
+            bare_arr_disqualified: self.bare_arr_disqualified,
         }
     }
 }
@@ -570,7 +730,7 @@ struct ExtractedJirEdges {
     bv_direct_refs: Vec<u32>,
     unsize_vtable_queries: Vec<(TypeId, Option<DefinitionId>)>,
     jir_callees: Vec<HeapCalleeEdge>,
-    conv_flags: u32,
+    conv_flags: u64,
 }
 
 fn extract_jir_edges_and_refs(
@@ -587,7 +747,7 @@ fn extract_jir_edges_and_refs(
     let mut always_callees: BTreeSet<&str> = BTreeSet::new();
     let mut has_closure_coercion = false;
     let mut has_host = false;
-    let mut conv_flags = 0u32;
+    let mut conv_flags = 0u64;
 
     for b_id in reached {
         let Some(block) = func.blocks.get(b_id) else {
@@ -630,10 +790,17 @@ fn extract_jir_edges_and_refs(
                         bv_refs.insert(s);
                         let guard = match semantic {
                             CallSemantic::Standard(std_op) => {
-                                if *std_op == StandardOperation::VecResize
-                                    && vec_resize_is_ta(func, ty_table, interns, args)
-                                {
-                                    HeapCalleeGuard::VecResizeTa
+                                if let Some((_, intercept)) = vec_method_intercept(
+                                    func, ty_table, interns, op.result, *std_op, args,
+                                ) {
+                                    match intercept {
+                                        VecMethodIntercept::NativeVec => {
+                                            HeapCalleeGuard::VecResizeTa
+                                        }
+                                        VecMethodIntercept::NativeVecAndString => {
+                                            HeapCalleeGuard::DropMask(DROP_SKIP_NVEC_NSTR)
+                                        }
+                                    }
                                 } else if std_op_ever_skipped_in_reachability(*std_op) {
                                     HeapCalleeGuard::StandardCall(*std_op)
                                 } else {
@@ -782,8 +949,11 @@ const fn std_op_ever_skipped_in_reachability(op: StandardOperation) -> bool {
     InterceptedOpPolicy::all_intercepted().skips_hook_in_reachability(op)
 }
 
-fn fallback_item_flags(item: &LinkItem) -> u32 {
-    let mut flags = 0u32;
+fn fallback_item_flags(item: &LinkItem) -> u64 {
+    if crate::link::compile::is_weak_getrandom_fallback(item) {
+        return FLAG_WEAK_GETRANDOM_FALLBACK;
+    }
+    let mut flags = 0u64;
     if item.kind == ItemKind::Fn {
         if item.js.contains("__rt.unscale(")
             || item.js.contains("__rt.unscale_uninit(")
@@ -875,15 +1045,28 @@ fn fallback_item_flags(item: &LinkItem) -> u32 {
     flags
 }
 
-fn collect_partition_referenced_types(
-    interns: &Interns,
-    adt_defs: &mut BTreeSet<DefinitionId>,
-    adt_types: &mut BTreeSet<TypeId>,
-    non_adt_keys: &mut BTreeSet<NonAdtBoxKey>,
-    zst_keys: &mut BTreeSet<ZstKey>,
-    arr_vec_types: &mut BTreeSet<TypeId>,
-    has_native_type_candidate: &mut bool,
-) {
+struct PartitionRefTypesOut<'a> {
+    adt_defs: &'a mut BTreeSet<DefinitionId>,
+    adt_types: &'a mut BTreeSet<TypeId>,
+    non_adt_keys: &'a mut BTreeSet<NonAdtBoxKey>,
+    zst_keys: &'a mut BTreeSet<ZstKey>,
+    arr_vec_types: &'a mut BTreeSet<TypeId>,
+    smi_vec_types: &'a mut BTreeSet<TypeId>,
+    unboxed_box_types: &'a mut BTreeSet<TypeId>,
+    has_native_type_candidate: &'a mut bool,
+}
+
+fn collect_partition_referenced_types(interns: &Interns, out: PartitionRefTypesOut<'_>) {
+    let PartitionRefTypesOut {
+        adt_defs,
+        adt_types,
+        non_adt_keys,
+        zst_keys,
+        arr_vec_types,
+        smi_vec_types,
+        unboxed_box_types,
+        has_native_type_candidate,
+    } = out;
     let ty_table = &interns.types;
     for desc in ty_table.iter() {
         if matches!(
@@ -923,6 +1106,12 @@ fn collect_partition_referenced_types(
         }
         if let Some(vec_ty) = arr_global_vec_ty(ty_table, interns, desc.id) {
             arr_vec_types.insert(vec_ty);
+        }
+        if let Some(vec_ty) = smi_i32_u32_vec_ty(ty_table, interns, desc.id) {
+            smi_vec_types.insert(vec_ty);
+        }
+        if is_global_box_ty(ty_table, desc.id) {
+            unboxed_box_types.insert(desc.id);
         }
     }
 }
@@ -1016,7 +1205,7 @@ fn scan_bv_hazard_and_raw_alloc(
     std_crate_ids: &BTreeSet<u64>,
     pod_flat: Option<&PodFlatPlan>,
     str_pool: &mut StrPoolBuilder,
-) -> (u32, Option<Box<PartRawAllocSummary>>) {
+) -> (u64, Option<Box<PartRawAllocSummary>>) {
     let (bv_haz, raw_alloc_summary) = analyze_func_for_partition_with_raw_alloc(
         item,
         func,
@@ -1025,7 +1214,7 @@ fn scan_bv_hazard_and_raw_alloc(
         std_crate_ids,
         pod_flat,
     );
-    let mut bv_flags = 0u32;
+    let mut bv_flags = 0u64;
     if bv_haz.raw_byte_derefs() {
         bv_flags |= FLAG_BV_RAW_BYTE_DEREFS;
     }
@@ -1051,9 +1240,9 @@ fn world2_func_flags_bits(
     func: &Func,
     ty_table: &mires_object::jir::types::TypeTable,
     interns: &Interns,
-) -> u32 {
+) -> u64 {
     let w2 = scan_func_for_world2_flags(func, ty_table, interns);
-    let mut bits = 0u32;
+    let mut bits = 0u64;
     if w2.has_ptr_mask_or_bitop {
         bits |= FLAG_HAS_PTR_MASK_OR_BITOP;
     }

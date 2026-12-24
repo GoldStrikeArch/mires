@@ -22,7 +22,9 @@ pub use adt::{
 };
 pub use js::{
     EnumRepr, IntFacts, IntRepr, JsFacts, JsShape, PointerForm, SpecializedEnumRepr,
-    TransparentField, WireEnumRepr,
+    TaggedIntPayloadKind, TaggedIntRepr, TaggedIntVariant, TransparentField, TypeofTag,
+    TypeofUnionRepr, TypeofVariant, WireEnumRepr, MAX_TAGGED_INT_VARIANTS,
+    MAX_TYPEOF_UNION_VARIANTS,
 };
 pub use table::{TypeTable, TypeTableIter, TypeWalk};
 

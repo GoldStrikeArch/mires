@@ -67,7 +67,12 @@ fn expands_named_default_compound_and_global_components() {
     assert!(out.contains(r#"get = "LegacyWidget" , global"#), "{out}");
     assert!(out.contains("pub fn as_component ()"), "{out}");
     assert!(out.contains("pub fn __mires_spread"), "{out}");
-    assert!(out.contains("ssr_bailout ()"), "{out}");
+    if cfg!(feature = "ssr") {
+        assert!(out.contains("ssr_bailout ()"), "{out}");
+    } else {
+        assert!(!out.contains("__mires_ssr_render"), "{out}");
+        assert!(!out.contains("ssr_bailout"), "{out}");
+    }
     assert!(!out.contains("marshal_prop_val"), "{out}");
     assert!(out.contains("extern_prop_probe (& __mires_ep)"), "{out}");
     assert!(out.contains(". into_extern_prop (__mires_ep)"), "{out}");

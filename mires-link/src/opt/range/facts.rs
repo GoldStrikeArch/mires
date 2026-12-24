@@ -6,6 +6,7 @@ use mires_object::index_vec::IndexVec;
 
 use crate::analysis::arena::ProgramBoundsFacts;
 use crate::analysis::effects::Summaries as EffectsSummaries;
+use crate::analysis::field_effects::FieldEffects;
 use crate::analysis::heap::is_global_vec_ty;
 use crate::jir::interns::Interns;
 use crate::jir::repr::{Dominators, Func, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
@@ -124,6 +125,7 @@ pub(super) enum SimpleGvnKey {
     Binary(u8, u32, u32, TypeId),
     Unary(u8, u32, TypeId),
     Cast((u8, Option<u32>), u32, TypeId, TypeId),
+    Field(u32, u32, TypeId),
     JsStringLen(u32, TypeId),
     JsStringCharCodeAt(u32, u32, TypeId),
 }
@@ -135,12 +137,14 @@ impl Analysis {
         interns: Option<&Interns>,
         arena_facts: Option<&ProgramBoundsFacts>,
         effects: Option<&EffectsSummaries>,
+        field_effects: Option<&FieldEffects>,
         mode: RangeMode,
     ) -> (Self, bool) {
         let n = func.values.len();
         let n_blocks = func.blocks.len();
         let doms = Dominators::of(func);
 
+        let mut has_vec = func.cells.iter().any(|c| is_global_vec_ty(table, c.ty));
         let mut defs: IndexVec<ValueId, Option<OpSite>> = IndexVec::from_elem(None, n);
         let mut def_blocks: IndexVec<ValueId, RBlockId> = IndexVec::from_elem(RBlockId(0), n);
         for (block_id, block) in func.blocks.iter_enumerated() {
@@ -155,10 +159,18 @@ impl Analysis {
                     });
                     def_blocks[result] = block_id;
                 }
+                if !has_vec {
+                    if let OpKind::BorrowView { path, .. } = &op.kind {
+                        if path.iter().any(|step| {
+                            matches!(step, Proj::Field { ty, .. } if is_global_vec_ty(table, *ty))
+                        }) {
+                            has_vec = true;
+                        }
+                    }
+                }
             }
         }
 
-        let mut has_vec = func.cells.iter().any(|c| is_global_vec_ty(table, c.ty));
         let mut has_unsigned = false;
         let mut widths: IndexVec<ValueId, Option<u32>> = IndexVec::with_capacity(n);
         let mut last_ty: Option<(TypeId, Option<u32>, bool)> = None;
@@ -184,6 +196,7 @@ impl Analysis {
             interns,
             arena_facts,
             effects,
+            field_effects,
         };
         let mut analysis = Self {
             doms,
@@ -209,6 +222,11 @@ impl Analysis {
             min_param_facts: Vec::new(),
             min_intrinsic_facts: Vec::new(),
             nonempty_vec_lens: BTreeSet::new(),
+            vec_len_root: BTreeMap::new(),
+            vec_root_elem_def: BTreeMap::new(),
+            vec_root_ty: BTreeMap::new(),
+            val_place: BTreeMap::new(),
+            vec_internal_mutated: BTreeSet::new(),
             mode,
         };
         let no_excluded = BTreeSet::new();
@@ -370,6 +388,51 @@ impl Analysis {
                         from,
                         to,
                     } => SimpleGvnKey::Cast(simple_cast_tag(*kind), self.canon(*v).0, *from, *to),
+                    OpKind::Cast {
+                        kind: CastKind::Transmute,
+                        v,
+                        from,
+                        to,
+                    } if table.int_info(*from).is_some()
+                        && table.int_info(*to).is_some()
+                        && !table.crosses_transparent_union(*from)
+                        && !table.crosses_transparent_union(*to) =>
+                    {
+                        SimpleGvnKey::Cast(
+                            simple_cast_tag(CastKind::Transmute),
+                            self.canon(*v).0,
+                            *from,
+                            *to,
+                        )
+                    }
+                    OpKind::Field {
+                        base,
+                        variant: None,
+                        field,
+                    } => {
+                        let base_c = self.canon(*base);
+                        let is_overflow_val = *field == 0
+                            && matches!(
+                                self.def_kind(func, base_c),
+                                Some(OpKind::Binary {
+                                    op: BinaryOp::AddWithOverflow
+                                        | BinaryOp::SubWithOverflow
+                                        | BinaryOp::MulWithOverflow,
+                                    ty: op_ty,
+                                    ..
+                                }) if matches!(table.int_info(*op_ty), Some((false, _)))
+                            );
+                        let is_transparent_int = !is_overflow_val
+                            && self.widths[result].is_some()
+                            && table
+                                .transparent_field(func.values[*base].ty)
+                                .is_some_and(|tf| tf.field.0 == *field);
+                        if is_overflow_val || is_transparent_int {
+                            SimpleGvnKey::Field(base_c.0, *field, ty)
+                        } else {
+                            continue;
+                        }
+                    }
                     _ => continue,
                 };
                 let entry = classes.entry(key).or_insert(result);
@@ -578,6 +641,7 @@ impl Analysis {
             Some(interns),
             arena_facts,
             None,
+            None,
             RangeMode::SmiEstimate,
         )
         .0
@@ -591,16 +655,37 @@ impl Analysis {
         effects: Option<&EffectsSummaries>,
         has_bounds_assert: bool,
     ) -> Self {
+        Self::of_with_field_effects(
+            func,
+            table,
+            interns,
+            arena_facts,
+            effects,
+            None,
+            has_bounds_assert,
+        )
+    }
+
+    pub(super) fn of_with_field_effects(
+        func: &Func,
+        table: &TypeTable,
+        interns: Option<&Interns>,
+        arena_facts: Option<&ProgramBoundsFacts>,
+        effects: Option<&EffectsSummaries>,
+        field_effects: Option<&FieldEffects>,
+        has_bounds_assert: bool,
+    ) -> Self {
         let (mut analysis, has_vec) = Self::init(
             func,
             table,
             interns,
             arena_facts,
             effects,
+            field_effects,
             RangeMode::BoundsProof,
         );
         if has_bounds_assert {
-            analysis.compute_downward_bounds(func, table);
+            analysis.compute_downward_bounds(func, table, interns);
             analysis.compute_local_bounded_vecs(func, table, has_vec);
             if let Some(af) = arena_facts {
                 analysis.compute_arena_origins(func, table, interns, af);
@@ -792,7 +877,7 @@ impl Analysis {
         self.scope_facts();
         self.collect_min_param_facts(ctx.func, ctx.table, ctx.interns);
         self.compute_intervals_with_signed_bridge(ctx, excluded);
-        self.compute_downward_bounds(ctx.func, ctx.table);
+        self.compute_downward_bounds(ctx.func, ctx.table, ctx.interns);
     }
 
     pub(super) fn canon(&self, v: ValueId) -> ValueId {

@@ -497,6 +497,26 @@ pub enum StandardOperation {
     PartialOrdLt,
     /// `core::iter::adapters::zip::Zip::new`.
     ZipNew,
+    /// `alloc::rc::Rc::ptr_eq` / `alloc::sync::Arc::ptr_eq` (`mires_rc_ptr_eq` / `mires_arc_ptr_eq`).
+    RcPtrEq,
+    /// `alloc::rc::Rc::strong_count` / `alloc::sync::Arc::strong_count` (Global allocator).
+    RcStrongCount,
+    /// `alloc::rc::Rc::get_mut` / `alloc::sync::Arc::get_mut` (Global allocator, sized `T`).
+    RcGetMut,
+    /// `alloc::rc::Rc::make_mut` / `alloc::sync::Arc::make_mut` (Global allocator, sized `T`).
+    RcMakeMut,
+    /// `alloc::rc::Rc::try_unwrap` / `alloc::sync::Arc::try_unwrap` (Global allocator, sized `T`).
+    RcTryUnwrap,
+    /// `alloc::vec::Vec::insert`.
+    VecInsert,
+    /// `alloc::vec::Vec::split_off`.
+    VecSplitOff,
+    /// `core::cell::Cell::swap`.
+    CellSwap,
+    /// `alloc::vec::Vec::append`.
+    VecAppend,
+    /// `core::slice::<impl [T]>::copy_from_slice`.
+    SliceCopyFromSlice,
 }
 
 /// Intrinsics lowered natively by `mires-link` in every profile without ever calling their

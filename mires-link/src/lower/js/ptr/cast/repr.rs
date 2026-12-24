@@ -577,6 +577,18 @@ fn direct_enum_reprs_differ_at(
                 some_variant: s2,
                 some_field: sf2,
             }),
+        )
+        | (
+            EnumRepr::Specialized(SpecializedEnumRepr::ZeroNicheU32 {
+                none_variant: n1,
+                some_variant: s1,
+                some_field: sf1,
+            }),
+            EnumRepr::Specialized(SpecializedEnumRepr::ZeroNicheU32 {
+                none_variant: n2,
+                some_variant: s2,
+                some_field: sf2,
+            }),
         ) => {
             if va.len() != 2 || vb.len() != 2 || n1 != n2 || s1 != s2 || n1 == s1 {
                 return true;
@@ -647,6 +659,86 @@ fn direct_enum_reprs_differ_at(
             }
             direct_enum_payload_differs(table, interns, pod_flat, ofd1, ofd2, depth, visited)
                 || direct_enum_payload_differs(table, interns, pod_flat, efd1, efd2, depth, visited)
+        }
+        (
+            EnumRepr::Specialized(SpecializedEnumRepr::TypeofUnion(u1)),
+            EnumRepr::Specialized(SpecializedEnumRepr::TypeofUnion(u2)),
+        ) => {
+            if u1 != u2 || va.len() != u1.len() || vb.len() != u2.len() {
+                return true;
+            }
+            for (vi, tv) in u1.variants().iter().enumerate() {
+                let idx = mires_object::jir::types::VariantIdx(vi as u32);
+                let (Some(v1), Some(v2)) = (va.get(idx), vb.get(idx)) else {
+                    return true;
+                };
+                match tv.field_idx() {
+                    None => {
+                        if v1.fields.iter().any(|f| !table.is_zst(f.ty))
+                            || v2.fields.iter().any(|f| !table.is_zst(f.ty))
+                        {
+                            return true;
+                        }
+                    }
+                    Some(fi) => {
+                        let (Some((i1, f1)), Some((i2, f2))) = (
+                            unique_non_zst_variant_field(table, v1),
+                            unique_non_zst_variant_field(table, v2),
+                        ) else {
+                            return true;
+                        };
+                        if i1 != fi || i2 != fi {
+                            return true;
+                        }
+                        if direct_enum_payload_differs(
+                            table, interns, pod_flat, f1, f2, depth, visited,
+                        ) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+        (
+            EnumRepr::Specialized(SpecializedEnumRepr::TaggedInt(t1)),
+            EnumRepr::Specialized(SpecializedEnumRepr::TaggedInt(t2)),
+        ) => {
+            if t1 != t2 || va.len() != t1.len() || vb.len() != t2.len() {
+                return true;
+            }
+            for (vi, tv) in t1.variants().iter().enumerate() {
+                let idx = mires_object::jir::types::VariantIdx(vi as u32);
+                let (Some(v1), Some(v2)) = (va.get(idx), vb.get(idx)) else {
+                    return true;
+                };
+                match tv.field_idx() {
+                    None => {
+                        if v1.fields.iter().any(|f| !table.is_zst(f.ty))
+                            || v2.fields.iter().any(|f| !table.is_zst(f.ty))
+                        {
+                            return true;
+                        }
+                    }
+                    Some(fi) => {
+                        let (Some((i1, f1)), Some((i2, f2))) = (
+                            unique_non_zst_variant_field(table, v1),
+                            unique_non_zst_variant_field(table, v2),
+                        ) else {
+                            return true;
+                        };
+                        if i1 != fi || i2 != fi {
+                            return true;
+                        }
+                        if direct_enum_payload_differs(
+                            table, interns, pod_flat, f1, f2, depth, visited,
+                        ) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
         }
         (
             EnumRepr::Wire(WireEnumRepr::Tag { fieldless: true }),

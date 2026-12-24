@@ -12,10 +12,12 @@ use mires_runtime::rt_helper::ShimHelper;
 use crate::item::JsName;
 use crate::lower::js::ast_util::{
     alloc_fresh_local, collect_written_idents_expr, collect_written_idents_stmts_with,
-    expr_has_side_effect, expr_mentions_ident, is_panic_callee, is_pure_math_callee, rt_shim_call,
-    rt_shim_member, stmts_definitely_diverge, TypedArrayKind, WriteScanMode,
+    expr_has_side_effect, expr_mentions_ident, is_panic_callee, rt_shim_call, rt_shim_member,
+    stmts_definitely_diverge, TypedArrayKind, WriteScanMode,
 };
-use crate::lower::js::loop_opt::util::{is_pure_char_callee, prop_name_written};
+use crate::lower::js::loop_opt::util::{
+    is_pure_char_callee, is_pure_math_callee_ext, is_readonly_shim_helper, prop_name_written,
+};
 
 use super::props::is_hoistable_field_prop;
 use super::{static_prop_access, HoistPropsCx, LoopHoistAnalysis};
@@ -357,10 +359,7 @@ impl TryVisit for MutatingCallFinder<'_> {
                     }
                     return ControlFlow::Continue(());
                 }
-                let is_readonly_rt = matches!(
-                    rt_shim_member(callee),
-                    Some(ShimHelper::Unwindow | ShimHelper::ArrayRef)
-                );
+                let is_readonly_rt = rt_shim_member(callee).is_some_and(is_readonly_shim_helper);
                 let is_pure_array_check = matches!(
                     callee.as_ref(),
                     Expr::Member(obj, prop)
@@ -379,7 +378,7 @@ impl TryVisit for MutatingCallFinder<'_> {
                                 .readonly_callees
                                 .is_some_and(|ro| ro.contains(name.as_str()))
                 );
-                if !is_pure_math_callee(callee)
+                if !is_pure_math_callee_ext(callee, self.local_names)
                     && !is_pure_char_callee(callee)
                     && !is_readonly_rt
                     && !is_pure_array_check

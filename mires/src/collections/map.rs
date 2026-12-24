@@ -352,6 +352,7 @@ impl<K: MapKey, V> HashMap<K, V> {
     }
 
     /// Gets the given key's corresponding entry in the map for in-place manipulation.
+    #[inline(never)]
     #[must_use]
     pub fn entry(&mut self, key: K) -> Entry<'_, K, V> {
         if self.contains_key(key.as_class()) {
@@ -454,12 +455,14 @@ impl<K: MapKey + fmt::Debug, V: fmt::Debug> fmt::Debug for OccupiedEntry<'_, K, 
 
 impl<'a, K: MapKey, V> OccupiedEntry<'a, K, V> {
     /// Gets a reference to the key in the entry.
+    #[inline(never)]
     #[must_use]
     pub fn key(&self) -> &K {
         &self.key
     }
 
     /// Gets a reference to the value in the entry.
+    #[inline(never)]
     #[must_use]
     pub fn get(&self) -> &V {
         self.map
@@ -468,6 +471,7 @@ impl<'a, K: MapKey, V> OccupiedEntry<'a, K, V> {
     }
 
     /// Gets a mutable reference to the value in the entry.
+    #[inline(never)]
     #[must_use]
     pub fn get_mut(&mut self) -> &mut V {
         self.map
@@ -476,6 +480,7 @@ impl<'a, K: MapKey, V> OccupiedEntry<'a, K, V> {
     }
 
     /// Converts the entry into a mutable reference to its value tied to the map's lifetime.
+    #[inline(never)]
     #[must_use]
     pub fn into_mut(self) -> &'a mut V {
         self.map
@@ -484,11 +489,13 @@ impl<'a, K: MapKey, V> OccupiedEntry<'a, K, V> {
     }
 
     /// Sets the value of the entry, returning the previous value.
+    #[inline(never)]
     pub fn insert(&mut self, value: V) -> V {
         core::mem::replace(self.get_mut(), value)
     }
 
     /// Removes the entry from the map and returns its value.
+    #[inline(never)]
     pub fn remove(self) -> V {
         self.map
             .remove(self.key.as_class())
@@ -496,6 +503,7 @@ impl<'a, K: MapKey, V> OccupiedEntry<'a, K, V> {
     }
 
     /// Removes the entry from the map and returns its `(key, value)` pair.
+    #[inline(never)]
     pub fn remove_entry(self) -> (K, V) {
         let value = self
             .map
@@ -521,18 +529,21 @@ impl<K: MapKey + fmt::Debug, V> fmt::Debug for VacantEntry<'_, K, V> {
 
 impl<'a, K: MapKey, V> VacantEntry<'a, K, V> {
     /// Gets a reference to the key that would be used when inserting a value.
+    #[inline(never)]
     #[must_use]
     pub fn key(&self) -> &K {
         &self.key
     }
 
     /// Takes ownership of the key.
+    #[inline(never)]
     #[must_use]
     pub fn into_key(self) -> K {
         self.key
     }
 
     /// Inserts `value` into the map under this entry's key and returns a mutable reference to it.
+    #[inline(never)]
     pub fn insert(self, value: V) -> &'a mut V {
         let class = self.key.as_class();
         raw::map_set(
@@ -631,6 +642,7 @@ impl<K: MapKey, V> IntoIterator for HashMap<K, V> {
     type Item = (K, V);
     type IntoIter = IntoIter<K, V>;
 
+    #[inline(never)]
     fn into_iter(self) -> IntoIter<K, V> {
         #[expect(
             unsafe_code,

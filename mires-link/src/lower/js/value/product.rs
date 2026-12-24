@@ -11,7 +11,10 @@ use crate::plan::abi_flat::{
 };
 
 use super::classify::{can_omit_zst_struct_fields, field_expr, field_key_name};
-use super::enum_repr::{enum_variants, pad_uniform_int_tag_expr, tag_expr, variant_tag, TAG};
+use super::enum_repr::{
+    enum_variants, pad_uniform_int_tag_expr, tag_expr, uniform_int_tag_keys,
+    uniform_int_tag_pad_expr, variant_tag, TAG,
+};
 
 /// The object keys read by a tagged physical product, tag first.
 pub fn tagged_product_keys(
@@ -33,7 +36,8 @@ pub fn tagged_product_keys(
     Some(keys)
 }
 
-fn variants_present_cond(
+/// Builds `tag === tag_v0 || tag === tag_v1 || ...` for a non-empty `present_variants` list.
+pub fn tagged_variants_present_cond(
     table: &TypeTable,
     interns: &Interns,
     ty: TypeId,
@@ -95,7 +99,7 @@ pub fn tagged_product_lanes(
         });
         let partial = lane.present_variants.len() < total_variants;
         let cond = if partial {
-            Some(variants_present_cond(
+            Some(tagged_variants_present_cond(
                 table,
                 interns,
                 shape.ty,
@@ -191,6 +195,8 @@ pub fn tagged_product_canonical_value(
         return None;
     }
     let total_variants = enum_variants(table, shape.ty).len();
+    let peeled = table.peeled(shape.ty);
+    let is_uniform_int_tag = optimized && uniform_int_tag_keys(table, interns, peeled).is_some();
     let has_reuse = shape.has_slot_reuse();
     let mut entries = Vec::with_capacity(shape.lanes.len() + 1);
     entries.push((TAG.to_owned(), tag.clone()));
@@ -210,18 +216,134 @@ pub fn tagged_product_canonical_value(
             return None;
         }
         if has_reuse && lane.present_variants.len() < total_variants {
-            let cond =
-                variants_present_cond(table, interns, shape.ty, &tag, &lane.present_variants)?;
-            value = jsast::cond(cond, value, jsast::undefined());
+            let cond = tagged_variants_present_cond(
+                table,
+                interns,
+                shape.ty,
+                &tag,
+                &lane.present_variants,
+            )?;
+            let inactive = if is_uniform_int_tag {
+                uniform_int_tag_pad_expr(table, interns, peeled, key.as_str())
+            } else {
+                jsast::undefined()
+            };
+            value = jsast::cond(cond, value, inactive);
         }
         entries.push((key.into_string(), value));
     }
     let obj = jsast::object(entries);
     Some(if optimized {
-        pad_uniform_int_tag_expr(table, interns, table.peeled(shape.ty), obj)
+        pad_uniform_int_tag_expr(table, interns, peeled, obj)
     } else {
         obj
     })
+}
+
+/// Rebuilds the canonical JS enum object `{ TAG: tag_v, ...variant_fields }` for a statically
+/// known `variant` of `shape` from its physical `payloads` (`0..shape.payload_lanes`), normalized
+/// through [`pad_uniform_int_tag_expr`] when `optimized` so both [`super::IntTagShape::Uniform`]
+/// and [`super::IntTagShape::CompactPerVariant`] enums receive their exact object shape.
+pub fn tagged_variant_canonical_value(
+    table: &TypeTable,
+    interns: &Interns,
+    shape: &TaggedShape,
+    variant: u32,
+    payloads: &[Expr],
+    optimized: bool,
+) -> Option<Expr> {
+    if payloads.len() != shape.payload_lanes as usize {
+        return None;
+    }
+    let peeled = table.peeled(shape.ty);
+    let variants = enum_variants(table, shape.ty);
+    let vdesc = variants.get(variant as usize)?;
+    let tag = variant_tag(table, interns, shape.ty, variant)?;
+    let mut entries = Vec::with_capacity(vdesc.fields.len() + 1);
+    entries.push((TAG.to_owned(), tag));
+    for (fi, fdesc) in vdesc.fields.iter().enumerate() {
+        if matches!(fdesc.key, FieldKey::Transparent) {
+            continue;
+        }
+        if table.is_zst(fdesc.ty) {
+            continue;
+        }
+        let key = field_key_name(interns, fdesc.key)?;
+        let lane = shape.lane_for_field(table, variant, fi as u32)?;
+        let start = lane.slot_offset as usize;
+        let end = start + lane.node.fields() as usize;
+        let slice = payloads.get(start..end)?;
+        let mut iter = slice.iter().cloned();
+        let value = rebuild_product_node(table, interns, &lane.node, &mut iter)?;
+        if iter.next().is_some() {
+            return None;
+        }
+        entries.push((key, value));
+    }
+    let obj = jsast::object(entries);
+    Some(if optimized {
+        pad_uniform_int_tag_expr(table, interns, peeled, obj)
+    } else {
+        obj
+    })
+}
+
+/// Reads semantic field `(variant, field)` of a virtual `TaggedShape` directly from its captured
+/// physical payload slot expressions (`0..shape.payload_lanes`).
+pub fn tagged_field_from_slots(
+    table: &TypeTable,
+    interns: &Interns,
+    shape: &TaggedShape,
+    variant: u32,
+    field: u32,
+    payload_slots: &[Expr],
+) -> Option<Expr> {
+    if payload_slots.len() != shape.payload_lanes as usize {
+        return None;
+    }
+    let lane = shape.lane_for_field(table, variant, field)?;
+    let start = lane.slot_offset as usize;
+    let end = start + lane.node.fields() as usize;
+    let slice = payload_slots.get(start..end)?;
+    let mut iter = slice.iter().cloned();
+    let value = rebuild_product_node(table, interns, &lane.node, &mut iter)?;
+    iter.next().is_none().then_some(value)
+}
+
+/// Projects a variant construction `(variant, field_exprs)` of `shape` into `(tag_expr, writes)`
+/// where `writes` lists `(slot_offset, expr)` for only the active variant's non-ZST payload slots.
+pub fn tagged_construct_slot_writes(
+    table: &TypeTable,
+    interns: &Interns,
+    shape: &TaggedShape,
+    variant: u32,
+    field_exprs: &[Expr],
+) -> Option<(Expr, Vec<(u32, Expr)>)> {
+    let variants = enum_variants(table, shape.ty);
+    let vdesc = variants.get(variant as usize)?;
+    if field_exprs.len() < vdesc.fields.len() {
+        return None;
+    }
+    let tag = variant_tag(table, interns, shape.ty, variant)?;
+    let mut writes: Vec<(u32, Expr)> = Vec::new();
+    for (fi, fdesc) in vdesc.fields.iter().enumerate() {
+        if table.is_zst(fdesc.ty) || matches!(fdesc.key, FieldKey::Transparent) {
+            continue;
+        }
+        let lane = shape.lane_for_field(table, variant, fi as u32)?;
+        let mut projected = Vec::with_capacity(lane.node.fields() as usize);
+        project_product_node(
+            table,
+            interns,
+            &lane.node,
+            field_exprs[fi].clone(),
+            &mut projected,
+        )?;
+        for (k, expr) in projected.into_iter().enumerate() {
+            writes.push((lane.slot_offset + k as u32, expr));
+        }
+    }
+    Some((tag, writes))
 }
 
 /// The top-level keys read by a [`NichePayloadShape`].
@@ -316,6 +438,13 @@ fn is_gc_free_js_primitive(table: &TypeTable, ty: TypeId) -> bool {
         desc.kind,
         TypeKind::Bool | TypeKind::Char | TypeKind::Integer { .. } | TypeKind::Float(..)
     ) || table.is_primitive_enum(peeled)
+        || matches!(
+            table.enum_repr(peeled),
+            Some(mires_object::jir::types::EnumRepr::Specialized(
+                mires_object::jir::types::SpecializedEnumRepr::ZeroNicheU32 { .. }
+                    | mires_object::jir::types::SpecializedEnumRepr::TaggedInt(_)
+            ))
+        )
 }
 
 /// Per-lane flags indicating whether each physical lane of `node` may hold a JS heap object

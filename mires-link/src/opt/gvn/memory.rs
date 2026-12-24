@@ -1,32 +1,43 @@
 //! Memory-place resolution, disjointness proofs, mutation classification, pure-load CSE,
 //! store-to-load forwarding, and intra-block dead-store elimination for GVN.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use mires_object::index_vec::IndexVec;
 
 use crate::analysis::effects::{
     classify_pure_js_string_op, Purity as EffectsPurity, Summaries as EffectsSummaries,
 };
+use crate::analysis::field_effects::{FnEffectSummary, VecResizeEffect};
+use crate::analysis::heap::is_global_vec_ty;
 use crate::jir::interns::Interns;
 use crate::jir::repr::{
     Carrier, CellId, Func, FuncMut, Op, OpKind, Proj, RBlockId, RCallee, Root, ValueId,
 };
 use crate::jir::semantic::{BinaryOp, CallSemantic, DropGlue, StandardOperation, TypeId};
-use crate::jir::types::{AdtKind, FieldIdx, TypeKind, VariantIdx};
+use crate::jir::types::{
+    AdtKind, EnumRepr, FieldIdx, JsShape, PointerForm, SpecializedEnumRepr, TypeKind, VariantIdx,
+    WireEnumRepr,
+};
 use crate::jir::TypeTable;
 use crate::lower::semantic_ops;
 
 use crate::opt::dynamic_witness::{ActualSource, EmitReadSpec, GvnShadowSite, WitnessPass};
 
 use super::key::{
-    is_cse_result_ty, peeled_desc, LoadKey, PlaceRoot, ProjKey, PureBinOp, PureCastKind,
+    is_cse_result_ty, peeled_desc, LoadKey, PlaceRoot, ProjKey, PureBinOp, PureCastKind, RecvKey,
+    StdReadOp,
 };
 use super::rewrite::GvnState;
 
 pub(in crate::opt) const FLAG_EXCLUDED: u8 = 1 << 0;
 pub(in crate::opt) const FLAG_MUTATED: u8 = 1 << 1;
 pub(in crate::opt) const FLAG_WRITTEN: u8 = 1 << 2;
+pub(in crate::opt) const FLAG_MOVED: u8 = 1 << 3;
+/// Value has at least one use other than `OpKind::Discriminant` / `OpKind::Field` (e.g. `Copy`,
+/// `Move`, `Call`, `BorrowView`, terminator). Values without this bit (and without excluded/mutated/
+/// written/moved bits) are strictly read-only projection bases.
+pub(in crate::opt) const FLAG_NON_PROJ_USE: u8 = 1 << 4;
 
 pub(in crate::opt) type DefsTable = IndexVec<ValueId, Option<(RBlockId, u32)>>;
 
@@ -46,7 +57,12 @@ pub(in crate::opt) fn scan_defs_and_flags(func: &Func) -> (DefsTable, IndexVec<V
                 }
             }
             if let Some(m) = op.kind.moved() {
-                flags[m] |= FLAG_EXCLUDED;
+                flags[m] |= FLAG_MOVED;
+            }
+            if !matches!(op.kind, OpKind::Discriminant(_) | OpKind::Field { .. }) {
+                op.kind.for_each_use(|u| {
+                    flags[u] |= FLAG_NON_PROJ_USE;
+                });
             }
             match &op.kind {
                 OpKind::SetField { base, .. } | OpKind::SetDiscriminant { base, .. } => {
@@ -79,8 +95,46 @@ pub(in crate::opt) fn scan_defs_and_flags(func: &Func) -> (DefsTable, IndexVec<V
                 _ => {}
             }
         }
+        block.term.for_each_use(|u| {
+            flags[u] |= FLAG_NON_PROJ_USE;
+        });
     }
     (defs, flags)
+}
+
+/// Marks every local [`CellId`] whose address is ever taken by `BorrowView`, `RawView`, or a
+/// non-trivial `Drop`. Writes (`CellStore` / `CellAlloc`) to any cell with `addr_taken[c] ==
+/// false` cannot alias any pointer or heap object and only invalidate loads rooted at `Cell(c)`.
+pub(super) fn scan_addr_taken_cells(func: &Func) -> IndexVec<CellId, bool> {
+    let mut addr_taken = IndexVec::from_elem(false, func.cells.len());
+    if func.cells.is_empty() {
+        return addr_taken;
+    }
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::BorrowView {
+                    root: Root::Cell(c),
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Cell(c),
+                    ..
+                } => {
+                    addr_taken[*c] = true;
+                }
+                OpKind::Drop {
+                    root: Root::Cell(c),
+                    glue,
+                    ..
+                } if !matches!(glue, DropGlue::None) => {
+                    addr_taken[*c] = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    addr_taken
 }
 
 fn place_root_ty(func: &Func, root: PlaceRoot) -> TypeId {
@@ -218,6 +272,57 @@ fn safe_place_target_ty(
         return None;
     }
     Some(cur_ty)
+}
+
+/// Returns `true` iff every step of `(root, path)` traverses only safe references and non-union
+/// aggregates AND every `ProjKey::Deref` traverses a mutable (`&mut`) reference (never `&` or raw
+/// pointer), ensuring a `&mut` borrow of `(root, path)` is sound and well-typed.
+pub(super) fn path_all_derefs_mutable(
+    func: &Func,
+    table: &TypeTable,
+    root: PlaceRoot,
+    path: &[ProjKey],
+) -> bool {
+    let mut cur_ty = place_root_ty(func, root);
+    let mut pending_variant: Option<u32> = None;
+    for &step in path {
+        if table.crosses_transparent_union(cur_ty) {
+            return false;
+        }
+        if step == ProjKey::Deref {
+            if pending_variant.is_some() {
+                return false;
+            }
+            match peeled_desc(table, cur_ty).map(|d| &d.kind) {
+                Some(TypeKind::Reference {
+                    mutable: true,
+                    pointee,
+                }) => {
+                    cur_ty = *pointee;
+                    continue;
+                }
+                _ => return false,
+            }
+        }
+        let Some((next_ty, next_var)) = step_safe_place_ty(table, cur_ty, pending_variant, step)
+        else {
+            return false;
+        };
+        cur_ty = next_ty;
+        pending_variant = next_var;
+    }
+    pending_variant.is_none() && !table.crosses_transparent_union(cur_ty)
+}
+
+/// If `ty` is a slice reference (`&[T]` or `&mut [T]`), returns its peeled element type `T`.
+pub(super) fn slice_elem_ty(table: &TypeTable, ty: TypeId) -> Option<TypeId> {
+    let TypeKind::Reference { pointee, .. } = &peeled_desc(table, ty)?.kind else {
+        return None;
+    };
+    let TypeKind::Slice(elem) = &peeled_desc(table, *pointee)?.kind else {
+        return None;
+    };
+    Some(table.peeled(*elem))
 }
 
 /// Returns `true` iff every step of `(root, path)` traverses only safe references and non-union
@@ -405,7 +510,16 @@ pub(in crate::opt) fn may_mutate_memory(
             CallSemantic::Standard(std_op) => {
                 if matches!(
                     std_op,
-                    StandardOperation::StrLen | StandardOperation::StrIsAscii
+                    StandardOperation::StrLen
+                        | StandardOperation::StrIsAscii
+                        | StandardOperation::NativeVecCapacity
+                        | StandardOperation::NativeVecAsPtr
+                        | StandardOperation::NativeVecAsMutPtr
+                        | StandardOperation::NativeVecAsSlice
+                        | StandardOperation::NativeVecAsMutSlice
+                        | StandardOperation::NativeStrLen
+                        | StandardOperation::NativeStrCapacity
+                        | StandardOperation::NativeStrAsStr
                 ) || std_op.is_type_id_cmp()
                 {
                     return false;
@@ -553,6 +667,399 @@ fn is_pure_total_intrinsic(name: &str) -> bool {
     )
 }
 
+/// Pure 1- or 2-argument arithmetic/bit/float compiler intrinsics eligible for SSA expression GVN.
+/// Returns `Some((arity, is_commutative))`.
+pub(super) fn pure_cse_intrinsic_info(name: &str) -> Option<(u8, bool)> {
+    Some(match name {
+        "wrapping_add" | "wrapping_mul" | "saturating_add" | "unchecked_add" | "unchecked_mul"
+        | "disjoint_bitor" | "integer_min" | "integer_max" | "minimumf32" | "maximumf32"
+        | "minimumf64" | "maximumf64" => (2, true),
+        "wrapping_sub" | "saturating_sub" | "unchecked_sub" | "unchecked_shl" | "unchecked_shr"
+        | "rotate_left" | "rotate_right" | "copysignf32" | "copysignf64" => (2, false),
+        "ctlz"
+        | "ctlz_nonzero"
+        | "cttz"
+        | "cttz_nonzero"
+        | "ctpop"
+        | "bswap"
+        | "bitreverse"
+        | "fabsf32"
+        | "fabsf64"
+        | "sqrtf32"
+        | "sqrtf64"
+        | "floorf32"
+        | "floorf64"
+        | "ceilf32"
+        | "ceilf64"
+        | "truncf32"
+        | "truncf64"
+        | "roundf32"
+        | "roundf64"
+        | "round_ties_even_f32"
+        | "round_ties_even_f64" => (1, false),
+        _ => return None,
+    })
+}
+
+/// Returns `Some(mutable)` iff `res_ty` is a real (non-synthetic) thin reference to a non-ZST,
+/// non-union indirect pointee — the exact class of `BorrowView`s whose JS value is a stable
+/// object reference eligible for `ThinBorrow` CSE and prefix re-rooting.
+pub(super) fn is_thin_indirect_borrow_ty(table: &TypeTable, res_ty: TypeId) -> Option<bool> {
+    let desc = table.get(res_ty)?;
+    if !matches!(desc.js.shape, JsShape::Pointer(PointerForm::Thin)) {
+        return None;
+    }
+    let TypeKind::Reference { pointee, mutable } = desc.kind else {
+        return None;
+    };
+    if table.is_indirect(pointee)
+        && !table.is_zst(pointee)
+        && !table.crosses_transparent_union(pointee)
+    {
+        Some(mutable)
+    } else {
+        None
+    }
+}
+
+/// Returns `true` iff every step of `(root, path)` is a pure non-indexed struct/tuple/closure
+/// projection whose field slots are closed-world slot-immutable in `fe`.
+pub(super) fn path_is_slot_immutable(
+    func: &Func,
+    table: &TypeTable,
+    val_flags: &IndexVec<ValueId, u8>,
+    fe: &crate::analysis::field_effects::FieldEffects,
+    root: PlaceRoot,
+    path: &[ProjKey],
+) -> bool {
+    if !fe.closed_world || path.is_empty() {
+        return false;
+    }
+    let PlaceRoot::Value(v) = root else {
+        return false;
+    };
+    if (val_flags[v] & FLAG_MUTATED) != 0 {
+        return false;
+    }
+    let mut cur_ty = func.values[v].ty;
+    for &step in path {
+        if table.crosses_transparent_union(cur_ty) {
+            return false;
+        }
+        match step {
+            ProjKey::Deref => match peeled_desc(table, cur_ty).map(|d| &d.kind) {
+                Some(TypeKind::Reference { pointee, .. }) => cur_ty = *pointee,
+                _ => return false,
+            },
+            ProjKey::Field { field, ty } => {
+                if !fe.is_slot_immutable(table, cur_ty, field) {
+                    return false;
+                }
+                cur_ty = ty;
+            }
+            ProjKey::Index(_)
+            | ProjKey::ConstIndex { .. }
+            | ProjKey::Subslice { .. }
+            | ProjKey::Downcast { .. } => return false,
+        }
+    }
+    true
+}
+
+/// Returns `true` iff `(root, path)` traverses only slot-immutable fields AND ends in a
+/// closed-world value-immutable field (so by-value `Deref`/`Field` loads survive calls/merges).
+fn path_is_value_immutable(
+    func: &Func,
+    table: &TypeTable,
+    val_flags: &IndexVec<ValueId, u8>,
+    fe: &crate::analysis::field_effects::FieldEffects,
+    root: PlaceRoot,
+    path: &[ProjKey],
+) -> bool {
+    if !fe.closed_world || path.is_empty() {
+        return false;
+    }
+    let PlaceRoot::Value(v) = root else {
+        return false;
+    };
+    if (val_flags[v] & FLAG_MUTATED) != 0 {
+        return false;
+    }
+    let mut cur_ty = func.values[v].ty;
+    let last_idx = path.len() - 1;
+    for (i, &step) in path.iter().enumerate() {
+        if table.crosses_transparent_union(cur_ty) {
+            return false;
+        }
+        match step {
+            ProjKey::Deref => {
+                if i == last_idx {
+                    return false;
+                }
+                match peeled_desc(table, cur_ty).map(|d| &d.kind) {
+                    Some(TypeKind::Reference { pointee, .. }) => cur_ty = *pointee,
+                    _ => return false,
+                }
+            }
+            ProjKey::Field { field, ty } => {
+                let ok = if i == last_idx {
+                    fe.is_value_immutable(table, cur_ty, field)
+                } else {
+                    fe.is_slot_immutable(table, cur_ty, field)
+                };
+                if !ok {
+                    return false;
+                }
+                cur_ty = ty;
+            }
+            ProjKey::Index(_)
+            | ProjKey::ConstIndex { .. }
+            | ProjKey::Subslice { .. }
+            | ProjKey::Downcast { .. } => return false,
+        }
+    }
+    true
+}
+
+/// Returns `true` iff `ty` is a non-union enum whose runtime discriminant lives in a dedicated
+/// tag property (`$t` / `TAG`) physically disjoint from every variant payload field.
+fn enum_has_separate_tag(table: &TypeTable, ty: TypeId) -> bool {
+    if table.crosses_transparent_union(ty) {
+        return false;
+    }
+    let peeled = table.peeled(ty);
+    matches!(
+        table.enum_repr(peeled),
+        Some(
+            EnumRepr::Wire(WireEnumRepr::Tag { fieldless: false } | WireEnumRepr::State)
+                | EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: false })
+        )
+    )
+}
+
+/// Read-only view over immutable [`GvnState`] tables (disjoint from `loads`) for resolving
+/// `LoadKey::Discriminant { base, .. }` places directly inside `self.loads.retain(...)`.
+struct GvnDiscrCtx<'a> {
+    table: &'a TypeTable,
+    defs: &'a DefsTable,
+    val_flags: &'a IndexVec<ValueId, u8>,
+    deref_alias: &'a super::scoped::ScopedMap<ValueId, (PlaceRoot, Vec<ProjKey>)>,
+    subst: &'a super::scoped::ScopedDenseMap<ValueId>,
+}
+
+impl GvnDiscrCtx<'_> {
+    fn def_kind<'f>(&self, func: &'f Func, v: ValueId) -> Option<&'f OpKind> {
+        let (block, idx) = self.defs.get(v).copied().flatten()?;
+        func.blocks.get(block)?.op(idx as usize).map(|op| &op.kind)
+    }
+
+    fn resolve_subst(&self, mut v: ValueId) -> ValueId {
+        if self.subst.is_empty() {
+            return v;
+        }
+        for _ in 0..16 {
+            let Some(next) = self.subst.get(v) else {
+                break;
+            };
+            if next == v {
+                break;
+            }
+            v = next;
+        }
+        v
+    }
+
+    fn key_val(&self, func: &Func, v: ValueId) -> ValueId {
+        let mut cur = self.resolve_subst(v);
+        for _ in 0..16 {
+            let Some(OpKind::Copy(src) | OpKind::Move(src)) = self.def_kind(func, cur) else {
+                break;
+            };
+            let cur_def = func.values[cur];
+            let src_def = func.values[*src];
+            if cur_def.carrier != Carrier::Baseline
+                || src_def.carrier != Carrier::Baseline
+                || cur_def.ty != src_def.ty
+                || !is_cse_result_ty(self.table, cur_def)
+                || (self.val_flags[cur] & FLAG_MUTATED) != 0
+                || (self.val_flags[*src] & FLAG_MUTATED) != 0
+            {
+                break;
+            }
+            let next = self.resolve_subst(*src);
+            if next == cur {
+                break;
+            }
+            cur = next;
+        }
+        cur
+    }
+
+    fn root_key(&self, func: &Func, root: Root) -> PlaceRoot {
+        match root {
+            Root::Value(v) => PlaceRoot::Value(self.key_val(func, v)),
+            Root::Cell(c) => PlaceRoot::Cell(c),
+        }
+    }
+
+    fn proj_key(&self, func: &Func, proj: Proj) -> ProjKey {
+        match proj {
+            Proj::Deref => ProjKey::Deref,
+            Proj::Field { field, ty } => ProjKey::Field { field, ty },
+            Proj::Index(v) => {
+                let kv = self.key_val(func, v);
+                ProjKey::Index(super::key::OperandKey::Val(kv))
+            }
+            Proj::ConstantIndex {
+                offset, from_end, ..
+            } => ProjKey::ConstIndex { offset, from_end },
+            Proj::Subslice { from, to, from_end } => ProjKey::Subslice { from, to, from_end },
+            Proj::Downcast { variant } => ProjKey::Downcast { variant },
+        }
+    }
+
+    fn resolve_borrow_place(&self, func: &Func, ptr: ValueId) -> Option<(PlaceRoot, Vec<ProjKey>)> {
+        let p = self.key_val(func, ptr);
+        let OpKind::BorrowView { root, path, .. } = self.def_kind(func, p)? else {
+            return None;
+        };
+        let mut cur_root = self.root_key(func, *root);
+        let mut cur_path: Vec<ProjKey> =
+            path.iter().map(|&step| self.proj_key(func, step)).collect();
+        for _ in 0..16 {
+            let PlaceRoot::Value(inner) = cur_root else {
+                break;
+            };
+            if cur_path.first() != Some(&ProjKey::Deref) {
+                break;
+            }
+            let inner_k = self.key_val(func, inner);
+            let Some(OpKind::BorrowView {
+                root: ir, path: ip, ..
+            }) = self.def_kind(func, inner_k)
+            else {
+                break;
+            };
+            let mut merged = Vec::with_capacity(ip.len() + cur_path.len() - 1);
+            merged.extend(ip.iter().map(|&step| self.proj_key(func, step)));
+            merged.extend_from_slice(&cur_path[1..]);
+            cur_root = self.root_key(func, *ir);
+            cur_path = merged;
+        }
+        normalize_place_path(func, self.table, cur_root, &mut cur_path);
+        Some((cur_root, cur_path))
+    }
+
+    fn resolve_safe_deref_place(
+        &self,
+        func: &Func,
+        ptr: ValueId,
+    ) -> Option<(PlaceRoot, Vec<ProjKey>)> {
+        if let Some((root, path)) = self.resolve_borrow_place(func, ptr) {
+            return is_safe_ref_place(func, self.table, root, &path).then_some((root, path));
+        }
+        let p = self.key_val(func, ptr);
+        if matches!(self.def_kind(func, p), Some(OpKind::RawView { .. })) {
+            return None;
+        }
+        let ptr_ty = func.values[p].ty;
+        if self.table.crosses_transparent_union(ptr_ty) {
+            return None;
+        }
+        if matches!(
+            peeled_desc(self.table, ptr_ty).map(|d| &d.kind),
+            Some(TypeKind::Reference { pointee, .. })
+                if !self.table.crosses_transparent_union(*pointee)
+        ) {
+            Some((PlaceRoot::Value(p), vec![ProjKey::Deref]))
+        } else {
+            None
+        }
+    }
+
+    /// Resolves the memory place `(root, path)` backing an `OpKind::Discriminant(base)` operand.
+    ///
+    /// Uses live `deref_alias` entries first, then walks a bounded non-mutated `Copy`/`Move`/
+    /// `Field` chain back to a single-level safe `Deref` or local `CellLoad`. Fails closed
+    /// (`None`) on mutated values, raw pointers, unions, multi-level unaliased derefs, or
+    /// opaque/unknown producers.
+    fn resolve_discriminant_place(
+        &self,
+        func: &Func,
+        base: ValueId,
+    ) -> Option<(PlaceRoot, Vec<ProjKey>)> {
+        let mut cur = self.key_val(func, base);
+        if (self.val_flags[cur] & FLAG_MUTATED) != 0 {
+            return None;
+        }
+        if let Some((root, path)) = self.deref_alias.get(&cur) {
+            return is_safe_ref_place(func, self.table, *root, path).then(|| (*root, path.clone()));
+        }
+        let mut rev_suffix: Vec<ProjKey> = Vec::new();
+        for _ in 0..8 {
+            if (self.val_flags[cur] & FLAG_MUTATED) != 0 {
+                return None;
+            }
+            if !rev_suffix.is_empty() {
+                if let Some((root, prefix)) = self.deref_alias.get(&cur) {
+                    let mut full_path = Vec::with_capacity(prefix.len() + rev_suffix.len());
+                    full_path.extend_from_slice(prefix);
+                    full_path.extend(rev_suffix.into_iter().rev());
+                    normalize_place_path(func, self.table, *root, &mut full_path);
+                    return is_safe_ref_place(func, self.table, *root, &full_path)
+                        .then_some((*root, full_path));
+                }
+            }
+            match self.def_kind(func, cur)? {
+                OpKind::Copy(src) | OpKind::Move(src)
+                    if func.values[*src].ty == func.values[cur].ty =>
+                {
+                    cur = self.key_val(func, *src);
+                }
+                OpKind::Field {
+                    base: inner,
+                    variant,
+                    field,
+                } => {
+                    rev_suffix.push(ProjKey::Field {
+                        field: *field,
+                        ty: func.values[cur].ty,
+                    });
+                    if let Some(v) = variant {
+                        rev_suffix.push(ProjKey::Downcast { variant: *v });
+                    }
+                    cur = self.key_val(func, *inner);
+                }
+                OpKind::Deref(ptr) => {
+                    let (root, mut path) = self.resolve_safe_deref_place(func, *ptr)?;
+                    let extra_deref = match root {
+                        PlaceRoot::Cell(_) => path.contains(&ProjKey::Deref),
+                        PlaceRoot::Value(_) => {
+                            path.get(1..).is_some_and(|t| t.contains(&ProjKey::Deref))
+                        }
+                    };
+                    if extra_deref {
+                        return None;
+                    }
+                    path.extend(rev_suffix.into_iter().rev());
+                    normalize_place_path(func, self.table, root, &mut path);
+                    return is_safe_ref_place(func, self.table, root, &path)
+                        .then_some((root, path));
+                }
+                OpKind::CellLoad(cell) => {
+                    let root = PlaceRoot::Cell(*cell);
+                    let mut path: Vec<ProjKey> = rev_suffix.into_iter().rev().collect();
+                    normalize_place_path(func, self.table, root, &mut path);
+                    return is_safe_ref_place(func, self.table, root, &path)
+                        .then_some((root, path));
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+}
+
 impl GvnState<'_> {
     /// Resolves a `BorrowView` chain by collapsing `BorrowView` + leading `Proj::Deref` steps
     /// (`*(&place) == place`). Returns `None` if `ptr` is not a `BorrowView`.
@@ -695,7 +1202,7 @@ impl GvnState<'_> {
     ) {
         if let Some(&existing) = self.loads.get(&key) {
             let target = self.resolve_subst(existing);
-            self.subst.insert(res, target);
+            self.record_subst(func, res, target);
             if self.can_emit_gvn_shadow(func, res, target) {
                 self.changed = true;
                 self.shadow_checks.push(GvnShadowSite {
@@ -724,7 +1231,7 @@ impl GvnState<'_> {
     ) {
         if let Some(existing) = self.lookup_load_with_alias(&key, alias_key.as_ref()) {
             let target = self.resolve_subst(existing);
-            self.subst.insert(res, target);
+            self.record_subst(func, res, target);
             if self.can_emit_gvn_shadow(func, res, target) {
                 self.changed = true;
                 self.shadow_checks.push(GvnShadowSite {
@@ -745,33 +1252,362 @@ impl GvnState<'_> {
         }
     }
 
+    /// Invalidates ONLY cached loads, thin borrows, `Vec` slice views, and snapshot aliases rooted
+    /// at a local non-address-taken cell matching `is_written_cell`, preserving all heap,
+    /// parameter, and disjoint-cell entries.
+    ///
+    /// Soundness: callers must prove every cell where `is_written_cell(c)` holds has
+    /// `!self.addr_taken_cells[c]` (no `BorrowView`, `RawView`, or non-trivial `Drop` takes `c`'s
+    /// address anywhere in `func`), so storing or re-allocating `c` cannot alias any pointer or
+    /// mutate any other memory location.
+    fn invalidate_local_cells_by(&mut self, is_written_cell: impl Fn(CellId) -> bool) {
+        let is_written_root = |root: PlaceRoot| match root {
+            PlaceRoot::Cell(c) => is_written_cell(c),
+            PlaceRoot::Value(_) => false,
+        };
+        let is_written_recv = |recv: &RecvKey| match recv {
+            RecvKey::Place { root, .. } => is_written_root(*root),
+            RecvKey::Val(_) => false,
+        };
+        self.loads.retain(|load_key, _| match load_key {
+            LoadKey::Place { root, .. }
+            | LoadKey::RawPlace { root, .. }
+            | LoadKey::ThinBorrow { root, .. }
+            | LoadKey::IndirectObjectField { root, .. } => !is_written_root(*root),
+            LoadKey::StdRead { recv, .. }
+            | LoadKey::NativeMapLen { recv, .. }
+            | LoadKey::NativeMapIsEmpty { recv, .. }
+            | LoadKey::NativeMapHas { recv, .. }
+            | LoadKey::NativeMapProbe { recv, .. }
+            | LoadKey::NativeMapSlotReadVal { recv, .. }
+            | LoadKey::NativeMapTier1Field { recv, .. } => !is_written_recv(recv),
+            LoadKey::Discriminant { .. } => true,
+        });
+        self.thin_borrows
+            .retain(|(root, _), _| !is_written_root(*root));
+        self.vec_slices.retain(|recv, _| !is_written_recv(recv));
+        self.deref_alias
+            .retain(|_, (root, _)| !is_written_root(*root));
+    }
+
+    /// Invalidates cached loads rooted at any non-address-taken local cell in `cells`.
+    pub(super) fn invalidate_local_cells(&mut self, cells: &BTreeSet<CellId>) {
+        if !cells.is_empty() {
+            self.invalidate_local_cells_by(|c| cells.contains(&c));
+        }
+    }
+
+    /// Invalidates cached loads rooted at one non-address-taken local `cell`.
+    pub(super) fn invalidate_local_cell(&mut self, cell: CellId) {
+        self.invalidate_local_cells_by(|c| c == cell);
+    }
+
+    /// Selectively clears mutable loads at a multi-predecessor merge block (never used on
+    /// `Invoke` unwind edges, which always wipe everything with [`Self::clear_loads`]).
+    ///
+    /// When `region_effects` is provided (computed over the CFG subgraph strictly between `idom`
+    /// and the merge block), `Vec` reads survive whenever that region cannot resize the `Vec` even
+    /// if some unrelated block elsewhere in `func` does.
+    pub(super) fn clear_mutable_loads_at_merge(
+        &mut self,
+        func: &Func,
+        region_effects: Option<&FnEffectSummary>,
+    ) {
+        self.deref_alias.clear();
+        let Some(fe) = self.field_effects else {
+            self.loads.clear();
+            self.thin_borrows.clear();
+            self.vec_slices.clear();
+            return;
+        };
+        let table = self.table;
+        let val_flags = &self.val_flags;
+        let active_effects = region_effects.or(self.func_effects.as_ref());
+        let stable_vec_ty = |op: StdReadOp, recv: &RecvKey| -> Option<TypeId> {
+            if !op.is_vec_read() {
+                return None;
+            }
+            let target_ty = match recv {
+                RecvKey::Val(v) => {
+                    if (val_flags[*v] & FLAG_MUTATED) != 0 {
+                        return None;
+                    }
+                    let ty = func.values[*v].ty;
+                    table.pointee(ty).unwrap_or(ty)
+                }
+                RecvKey::Place { root, path } => {
+                    if let PlaceRoot::Value(v) = *root {
+                        if (val_flags[v] & FLAG_MUTATED) != 0 {
+                            return None;
+                        }
+                    }
+                    if !path.is_empty()
+                        && !path_is_slot_immutable(func, table, val_flags, fe, *root, path)
+                    {
+                        return None;
+                    }
+                    if matches!(root, PlaceRoot::Cell(_)) {
+                        return None;
+                    }
+                    let ty = safe_place_target_ty(func, table, *root, path)?;
+                    table.pointee(ty).unwrap_or(ty)
+                }
+            };
+            is_global_vec_ty(table, target_ty).then(|| table.peeled(target_ty))
+        };
+        self.loads.retain(|load_key, _| match load_key {
+            LoadKey::ThinBorrow { root, path, .. }
+            | LoadKey::IndirectObjectField { root, path, .. } => {
+                path_is_slot_immutable(func, table, val_flags, fe, *root, path)
+            }
+            LoadKey::Place { root, path, .. } => {
+                path_is_value_immutable(func, table, val_flags, fe, *root, path)
+            }
+            LoadKey::StdRead { op, recv, .. } => stable_vec_ty(*op, recv).is_some_and(|vty| {
+                active_effects
+                    .is_some_and(|f| !f.may_call_external && f.vec_resize.is_disjoint_from(vty))
+            }),
+            _ => false,
+        });
+        self.thin_borrows.retain(|(root, path), _| {
+            path_is_slot_immutable(func, table, val_flags, fe, *root, path)
+        });
+        self.vec_slices.retain(|recv, _| {
+            stable_vec_ty(StdReadOp::VecAsSlice, recv).is_some_and(|vty| {
+                active_effects
+                    .is_some_and(|f| !f.may_call_external && f.vec_resize.is_disjoint_from(vty))
+            })
+        });
+    }
+
+    /// Selectively invalidates cached loads on a mutating op (call, invoke, drop, set-field,
+    /// cell-store, intrinsic, etc.), preserving closed-world immutable fields and unaffected
+    /// `Vec` headers when [`FieldEffects`] proves the op cannot invalidate them.
+    pub(super) fn invalidate_for_op(&mut self, func: &Func, op: &Op) {
+        self.deref_alias.clear();
+        let Some(fe) = self.field_effects else {
+            self.loads.clear();
+            self.thin_borrows.clear();
+            self.vec_slices.clear();
+            return;
+        };
+        let op_summary = fe.op_effect_summary(func, self.table, self.interns, op);
+        let written_cell = match &op.kind {
+            OpKind::CellStore { cell, .. } => Some(*cell),
+            _ => None,
+        };
+        let table = self.table;
+        let val_flags = &self.val_flags;
+        let vec_preserved = |std_op: StdReadOp, recv: &RecvKey| -> bool {
+            if !std_op.is_vec_read() || op_summary.may_call_external {
+                return false;
+            }
+            let target_ty = match recv {
+                RecvKey::Val(v) => {
+                    if (val_flags[*v] & FLAG_MUTATED) != 0 {
+                        return false;
+                    }
+                    let ty = func.values[*v].ty;
+                    table.pointee(ty).unwrap_or(ty)
+                }
+                RecvKey::Place { root, path } => {
+                    if let PlaceRoot::Value(v) = *root {
+                        if (val_flags[v] & FLAG_MUTATED) != 0 {
+                            return false;
+                        }
+                    }
+                    if let (Some(wc), PlaceRoot::Cell(rc)) = (written_cell, *root) {
+                        if wc == rc {
+                            return false;
+                        }
+                    }
+                    if !path.is_empty()
+                        && !path_is_slot_immutable(func, table, val_flags, fe, *root, path)
+                    {
+                        return false;
+                    }
+                    if matches!(root, PlaceRoot::Cell(_)) && written_cell.is_none() {
+                        return false;
+                    }
+                    let Some(ty) = safe_place_target_ty(func, table, *root, path) else {
+                        return false;
+                    };
+                    table.pointee(ty).unwrap_or(ty)
+                }
+            };
+            is_global_vec_ty(table, target_ty)
+                && op_summary
+                    .vec_resize
+                    .is_disjoint_from(table.peeled(target_ty))
+        };
+
+        self.loads.retain(|load_key, _| match load_key {
+            LoadKey::ThinBorrow { root, path, .. }
+            | LoadKey::IndirectObjectField { root, path, .. } => {
+                path_is_slot_immutable(func, table, val_flags, fe, *root, path)
+            }
+            LoadKey::Place { root, path, .. } => {
+                path_is_value_immutable(func, table, val_flags, fe, *root, path)
+            }
+            LoadKey::StdRead {
+                op: std_op, recv, ..
+            } => vec_preserved(*std_op, recv),
+            _ => false,
+        });
+        self.thin_borrows.retain(|(root, path), _| {
+            path_is_slot_immutable(func, table, val_flags, fe, *root, path)
+        });
+        self.vec_slices
+            .retain(|recv, _| vec_preserved(StdReadOp::VecAsSlice, recv));
+    }
+
     /// Invalidates cached loads and snapshot aliases on `OpKind::StoreThrough { ptr, .. }`,
-    /// preserving only cached `LoadKey::Place` entries provably disjoint from the written
-    /// field or constant index on the exact same base place.
+    /// preserving provably disjoint places, strictly deeper stores under a cached `ThinBorrow`,
+    /// closed-world immutable fields, and `Vec` headers unaffected by the stored type.
     fn invalidate_store_through_resolved(
         &mut self,
         func: &Func,
+        store_op: &Op,
         resolved: Option<(PlaceRoot, &[ProjKey])>,
     ) {
-        let Some((store_root, store_path)) = resolved else {
-            self.clear_loads();
-            return;
+        let store_vec_effect: VecResizeEffect = if let Some(fe) = self.field_effects {
+            fe.op_effect_summary(func, self.table, self.interns, store_op)
+                .vec_resize
+        } else {
+            VecResizeEffect::Unknown
         };
-        let has_disjoint_step = store_path
-            .iter()
-            .any(|step| matches!(step, ProjKey::Field { .. } | ProjKey::ConstIndex { .. }));
-        if !has_disjoint_step || !is_safe_ref_place(func, self.table, store_root, store_path) {
+        let safe_resolved = resolved.filter(|&(sr, sp)| {
+            is_safe_ref_place(func, self.table, sr, sp)
+                && sp
+                    .iter()
+                    .any(|step| matches!(step, ProjKey::Field { .. } | ProjKey::ConstIndex { .. }))
+        });
+        if safe_resolved.is_none() && self.field_effects.is_none() {
+            if let Some((store_root, store_path)) = resolved {
+                if is_safe_ref_place(func, self.table, store_root, store_path) {
+                    let allow_deeper = |root: PlaceRoot, path: &[ProjKey]| -> bool {
+                        store_root == root
+                            && store_path.len() > path.len()
+                            && store_path.starts_with(path)
+                    };
+                    self.loads.retain(|load_key, _| match load_key {
+                        LoadKey::ThinBorrow { root, path, .. }
+                        | LoadKey::IndirectObjectField { root, path, .. } => {
+                            allow_deeper(*root, path)
+                        }
+                        _ => false,
+                    });
+                    self.thin_borrows
+                        .retain(|(root, path), _| allow_deeper(*root, path));
+                    self.vec_slices.clear();
+                    self.deref_alias.clear();
+                    return;
+                }
+            }
             self.clear_loads();
             return;
         }
         let table = self.table;
+        let fe = self.field_effects;
+        let val_flags = &self.val_flags;
+        let is_slot_immut = |root: PlaceRoot, path: &[ProjKey]| -> bool {
+            fe.is_some_and(|fe| path_is_slot_immutable(func, table, val_flags, fe, root, path))
+        };
+        let is_val_immut = |root: PlaceRoot, path: &[ProjKey]| -> bool {
+            fe.is_some_and(|fe| path_is_value_immutable(func, table, val_flags, fe, root, path))
+        };
+        let allow_deeper = |root: PlaceRoot, path: &[ProjKey]| -> bool {
+            resolved.is_some_and(|(store_root, store_path)| {
+                store_root == root
+                    && store_path.len() > path.len()
+                    && store_path.starts_with(path)
+                    && is_safe_ref_place(func, table, store_root, store_path)
+            })
+        };
+        let is_disjoint = |root: PlaceRoot, path: &[ProjKey]| -> bool {
+            safe_resolved.is_some_and(|(store_root, store_path)| {
+                places_provably_disjoint(func, table, store_root, store_path, root, path)
+            })
+        };
+        let keep_std_read = |std_op: StdReadOp, recv: &RecvKey| -> bool {
+            if !std_op.is_vec_read() {
+                return false;
+            }
+            let target_ty = match recv {
+                RecvKey::Val(v) => {
+                    if (val_flags[*v] & FLAG_MUTATED) != 0 {
+                        return false;
+                    }
+                    let ty = func.values[*v].ty;
+                    table.pointee(ty).unwrap_or(ty)
+                }
+                RecvKey::Place { root, path } => {
+                    let place_preserved = match *root {
+                        PlaceRoot::Value(v) if path.is_empty() => {
+                            (val_flags[v] & FLAG_MUTATED) == 0
+                        }
+                        _ => is_disjoint(*root, path) || is_slot_immut(*root, path),
+                    };
+                    if !place_preserved {
+                        return false;
+                    }
+                    let Some(ty) = safe_place_target_ty(func, table, *root, path) else {
+                        return false;
+                    };
+                    table.pointee(ty).unwrap_or(ty)
+                }
+            };
+            is_global_vec_ty(table, target_ty)
+                && store_vec_effect.is_disjoint_from(table.peeled(target_ty))
+        };
+
+        let is_deeper_variant_payload = |dr: PlaceRoot, dp: &[ProjKey]| -> bool {
+            let Some((store_root, store_path)) = safe_resolved else {
+                return false;
+            };
+            if store_root != dr || store_path.len() <= dp.len() + 1 || !store_path.starts_with(dp) {
+                return false;
+            }
+            let tail = &store_path[dp.len()..];
+            if !matches!(tail[0], ProjKey::Downcast { .. })
+                || !matches!(tail[1], ProjKey::Field { .. })
+                || tail.contains(&ProjKey::Deref)
+            {
+                return false;
+            }
+            safe_place_target_ty(func, table, dr, dp)
+                .is_some_and(|ty| enum_has_separate_tag(table, ty))
+        };
+        let discr_ctx = GvnDiscrCtx {
+            table,
+            defs: &self.defs,
+            val_flags,
+            deref_alias: &self.deref_alias,
+            subst: &self.subst,
+        };
+        let keep_discriminant = |base: ValueId| -> bool {
+            discr_ctx
+                .resolve_discriminant_place(func, base)
+                .is_some_and(|(dr, dp)| {
+                    is_disjoint(dr, &dp)
+                        || is_deeper_variant_payload(dr, &dp)
+                        || is_val_immut(dr, &dp)
+                })
+        };
+
         self.loads.retain(|load_key, _| match load_key {
             LoadKey::Place { root, path, .. } => {
-                places_provably_disjoint(func, table, store_root, store_path, *root, path)
+                is_disjoint(*root, path) || is_val_immut(*root, path)
             }
+            LoadKey::ThinBorrow { root, path, .. }
+            | LoadKey::IndirectObjectField { root, path, .. } => {
+                is_disjoint(*root, path) || allow_deeper(*root, path) || is_slot_immut(*root, path)
+            }
+            LoadKey::StdRead {
+                op: std_op, recv, ..
+            } => keep_std_read(*std_op, recv),
+            LoadKey::Discriminant { base, .. } => keep_discriminant(*base),
             LoadKey::RawPlace { .. }
-            | LoadKey::Discriminant { .. }
-            | LoadKey::StdRead { .. }
             | LoadKey::NativeMapLen { .. }
             | LoadKey::NativeMapIsEmpty { .. }
             | LoadKey::NativeMapHas { .. }
@@ -779,9 +1615,25 @@ impl GvnState<'_> {
             | LoadKey::NativeMapSlotReadVal { .. }
             | LoadKey::NativeMapTier1Field { .. } => false,
         });
-        self.deref_alias.retain(|_, (alias_root, alias_path)| {
-            places_provably_disjoint(func, table, store_root, store_path, *alias_root, alias_path)
+        self.thin_borrows.retain(|(root, path), _| {
+            is_disjoint(*root, path) || allow_deeper(*root, path) || is_slot_immut(*root, path)
         });
+        self.vec_slices
+            .retain(|recv, _| keep_std_read(StdReadOp::VecAsSlice, recv));
+        if let Some((store_root, store_path)) = safe_resolved {
+            self.deref_alias.retain(|_, (alias_root, alias_path)| {
+                places_provably_disjoint(
+                    func,
+                    table,
+                    store_root,
+                    store_path,
+                    *alias_root,
+                    alias_path,
+                )
+            });
+        } else {
+            self.deref_alias.clear();
+        }
     }
 
     pub(super) fn sweep_dead_stores(&mut self, func: &mut FuncMut<'_>) {
@@ -817,9 +1669,15 @@ impl GvnState<'_> {
         pending_dead_stores: &mut PendingStores,
     ) {
         let resolved = self.resolve_borrow_place(func, ptr);
-        if !self.loads.is_empty() || !self.deref_alias.is_empty() {
+        if !self.loads.is_empty()
+            || !self.deref_alias.is_empty()
+            || !self.thin_borrows.is_empty()
+            || !self.vec_slices.is_empty()
+        {
+            let store_op = &func.blocks[bb].plain_ops[idx];
             self.invalidate_store_through_resolved(
                 func,
+                store_op,
                 resolved.as_ref().map(|(r, p)| (*r, p.as_slice())),
             );
         }
@@ -867,7 +1725,7 @@ impl GvnState<'_> {
 
         // Part 1A: store-to-load forwarding for direct non-excluded scalar baseline values.
         if exact_typed
-            && !self.is_excluded(v)
+            && self.can_share_val(func, v)
             && is_cse_result_ty(self.table, v_def)
             && !matches!(
                 self.def_kind(func, v),
@@ -917,11 +1775,11 @@ impl GvnState<'_> {
         let res_ty = func.values[res].ty;
         if self.can_emit_gvn_shadow(func, res, target) {
             let origin = func.blocks[bb].plain_ops[idx].origin;
-            if !self.is_excluded(res) {
+            if !self.is_excluded(res) && self.can_share_val(func, res) {
                 // Keep the original load live as `actual` while forwarding all downstream uses to
                 // `target`. Flush `pending_dead_stores` so DSE never drops a store observed by the
                 // kept shadow load.
-                self.subst.insert(res, target);
+                self.record_subst(func, res, target);
                 self.changed = true;
                 self.shadow_checks.push(GvnShadowSite {
                     pass: WitnessPass::Gvn,
@@ -957,8 +1815,8 @@ impl GvnState<'_> {
             // `OpKind::Move(res)` never moves `target`.
             func.plain_ops_mut(bb)[idx].kind = OpKind::Copy(target);
             self.changed = true;
-            if !self.is_excluded(res) {
-                self.subst.insert(res, target);
+            if self.can_share_val(func, res) && self.can_share_val(func, target) {
+                self.record_subst(func, res, target);
             }
             false
         }
@@ -984,7 +1842,7 @@ impl GvnState<'_> {
                     let target = self.resolve_subst(existing);
                     kept_shadow_read = self.forward_scalar_load(func, bb, idx, res, target);
                     forwarded = true;
-                } else if !self.is_excluded(res) {
+                } else if self.can_share_val(func, res) {
                     self.loads.insert(key, res);
                     if let Some(ak) = alias_key {
                         self.loads.insert(ak, res);
@@ -1025,7 +1883,7 @@ impl GvnState<'_> {
                     let target = self.resolve_subst(existing);
                     kept_shadow_read = self.forward_scalar_load(func, bb, idx, res, target);
                     forwarded = true;
-                } else if !self.is_excluded(res) {
+                } else if self.can_share_val(func, res) {
                     self.loads.insert(key, res);
                 }
             }
@@ -1060,8 +1918,9 @@ impl GvnState<'_> {
             OpKind::Copy(src) | OpKind::Repeat { v: src, .. }
                 if !self.table.is_indirect(func.values[*src].ty)
                     && !self.table.needs_clone(func.values[*src].ty) => {}
-            OpKind::Binary { op: bin, .. }
-                if (PureBinOp::from_binary(*bin).is_some() && *bin != BinaryOp::Offset)
+            OpKind::Binary { op: bin, ty, .. }
+                if (PureBinOp::from_binary_typed(self.table, *bin, *ty).is_some()
+                    && *bin != BinaryOp::Offset)
                     || matches!(
                         bin,
                         BinaryOp::AddWithOverflow
@@ -1101,5 +1960,564 @@ impl GvnState<'_> {
             }
             _ => pending_dead_stores.clear(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU64;
+
+    use mires_object::index_vec::IndexVec;
+
+    use crate::jir::interns::StrId;
+    use crate::jir::origin::OriginId;
+    use crate::jir::repr::{FuncBuilder, OpKind, Proj, RTerm, Root};
+    use crate::jir::semantic::{AbiSignature, ConstTree, DefinitionId, ItemId, Signature, TypeId};
+    use crate::jir::types::{
+        AdtKind, EnumMeta, EnumTagLayout, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts,
+        JsShape, LayoutFacts, NominalAbi, PinnedBoundary, PointerForm, StructMeta, TypeDescriptor,
+        TypeKind, VariantDescriptor, WireEnumRepr,
+    };
+    use crate::jir::TypeTable;
+    use crate::opt::gvn;
+
+    const O: OriginId = OriginId(0);
+    const U32: TypeId = TypeId(1);
+    const U8: TypeId = TypeId(2);
+    const KIND: TypeId = TypeId(3);
+    const NODE: TypeId = TypeId(4);
+    const MUT_REF_NODE: TypeId = TypeId(5);
+    const MUT_REF_U32: TypeId = TypeId(6);
+    const MUT_REF_KIND: TypeId = TypeId(7);
+    const MUT_RAW_U32: TypeId = TypeId(8);
+
+    fn make_enum_node_table() -> TypeTable {
+        let mut table = TypeTable::new();
+        let mut u32_js = JsFacts::plain(U32);
+        u32_js.shape = JsShape::Int(IntFacts {
+            signed: false,
+            width: IntWidth::W32,
+        });
+        table.insert(TypeDescriptor {
+            id: U32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: u32_js,
+        });
+        let mut u8_js = JsFacts::plain(U8);
+        u8_js.shape = JsShape::Int(IntFacts {
+            signed: false,
+            width: IntWidth::W8,
+        });
+        table.insert(TypeDescriptor {
+            id: U8,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            layout: LayoutFacts::sized(1, NonZeroU64::MIN),
+            js: u8_js,
+        });
+
+        // Tagged indirect enum `Kind { A(u32), B(u32) }`.
+        let mut kind_js = JsFacts::plain(KIND);
+        kind_js.is_indirect = true;
+        kind_js.needs_clone = true;
+        kind_js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+        let variants = IndexVec::from(vec![
+            VariantDescriptor {
+                name: StrId(10),
+                logical_discr: 0,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: U32,
+                    offset: 4,
+                }]),
+            },
+            VariantDescriptor {
+                name: StrId(11),
+                logical_discr: 1,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: U32,
+                    offset: 4,
+                }]),
+            },
+        ]);
+        table.insert(TypeDescriptor {
+            id: KIND,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 100,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants,
+                    result_ok_variant: None,
+                    tag_key: None,
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
+            js: kind_js,
+        });
+
+        // `struct Node { kind: Kind, flags: u32 }`
+        let mut node_js = JsFacts::plain(NODE);
+        node_js.is_indirect = true;
+        node_js.needs_clone = true;
+        table.insert(TypeDescriptor {
+            id: NODE,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 101,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: StrId(13),
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(StrId(14)),
+                            ty: KIND,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(StrId(15)),
+                            ty: U32,
+                            offset: 8,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(12, NonZeroU64::new(4).unwrap()),
+            js: node_js,
+        });
+
+        for (id, pointee, form) in [
+            (MUT_REF_NODE, NODE, PointerForm::Thin),
+            (MUT_REF_U32, U32, PointerForm::Slot),
+            (MUT_REF_KIND, KIND, PointerForm::Thin),
+        ] {
+            let mut js = JsFacts::plain(id);
+            js.shape = JsShape::Pointer(form);
+            table.insert(TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee,
+                    mutable: true,
+                },
+                layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+                js,
+            });
+        }
+        let mut raw_js = JsFacts::plain(MUT_RAW_U32);
+        raw_js.shape = JsShape::Pointer(PointerForm::Slot);
+        table.insert(TypeDescriptor {
+            id: MUT_RAW_U32,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: U32,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: raw_js,
+        });
+        table
+    }
+
+    fn mk_builder(args: Vec<TypeId>, result: TypeId) -> FuncBuilder {
+        let params = args.len() as u16;
+        FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 1,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: args,
+                result,
+                abi: AbiSignature {
+                    parameters: params,
+                    ..AbiSignature::default()
+                },
+            },
+        )
+    }
+
+    fn add_operands(
+        func: &crate::jir::repr::Func,
+        sum: crate::jir::repr::ValueId,
+    ) -> (crate::jir::repr::ValueId, crate::jir::repr::ValueId) {
+        let op = func.blocks[FuncBuilder::ENTRY]
+            .plain_ops
+            .iter()
+            .find(|op| op.result == Some(sum))
+            .expect("sum op exists");
+        match op.kind {
+            OpKind::Binary { l, r, .. } => (l, r),
+            ref other => panic!("expected Binary op for sum, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn discriminant_survives_disjoint_sibling_field_and_variant_payload_stores() {
+        let table = make_enum_node_table();
+        let entry = FuncBuilder::ENTRY;
+
+        // 1. Disjoint sibling field store (`node.flags = 1`) preserves `Discriminant(node.kind)`.
+        let mut b = mk_builder(vec![MUT_REF_NODE], U8);
+        let node = b.param(MUT_REF_NODE, O);
+        let node_val = b.op(entry, OpKind::Deref(node), NODE, O);
+        let k1 = b.op(
+            entry,
+            OpKind::Field {
+                base: node_val,
+                variant: None,
+                field: 0,
+            },
+            KIND,
+            O,
+        );
+        let d1 = b.op(entry, OpKind::Discriminant(k1), U8, O);
+        let p_flags = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(node),
+                path: vec![Proj::Deref, Proj::Field { field: 1, ty: U32 }],
+                mutable: true,
+            },
+            MUT_REF_U32,
+            O,
+        );
+        let one = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            U32,
+            O,
+        );
+        b.effect(
+            entry,
+            OpKind::StoreThrough {
+                ptr: p_flags,
+                v: one,
+            },
+            O,
+        );
+        let node_val2 = b.op(entry, OpKind::Deref(node), NODE, O);
+        let k2 = b.op(
+            entry,
+            OpKind::Field {
+                base: node_val2,
+                variant: None,
+                field: 0,
+            },
+            KIND,
+            O,
+        );
+        let d2 = b.op(entry, OpKind::Discriminant(k2), U8, O);
+        let sum = b.op(
+            entry,
+            OpKind::Binary {
+                op: crate::jir::semantic::BinaryOp::Add,
+                l: d1,
+                r: d2,
+                ty: U8,
+            },
+            U8,
+            O,
+        );
+        b.terminate(entry, RTerm::Return(Some(sum)));
+        let mut func = b.finish();
+        func.verify(&table).expect("pre-GVN verifies");
+        assert!(gvn::run(&mut func, &table, None));
+        func.verify(&table).expect("post-GVN verifies");
+        assert_eq!(
+            add_operands(&func, sum),
+            (d1, d1),
+            "second Discriminant after disjoint Node.flags store must be CSE'd to d1"
+        );
+
+        // 2. Deeper variant payload field write (`node.kind.Downcast(0).Field(0) = 99`)
+        //    preserves `Discriminant(node.kind)` on a separate-tag enum.
+        let mut b = mk_builder(vec![MUT_REF_NODE], U8);
+        let node = b.param(MUT_REF_NODE, O);
+        let node_val = b.op(entry, OpKind::Deref(node), NODE, O);
+        let k1 = b.op(
+            entry,
+            OpKind::Field {
+                base: node_val,
+                variant: None,
+                field: 0,
+            },
+            KIND,
+            O,
+        );
+        let d1 = b.op(entry, OpKind::Discriminant(k1), U8, O);
+        let p_payload = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(node),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field { field: 0, ty: KIND },
+                    Proj::Downcast { variant: 0 },
+                    Proj::Field { field: 0, ty: U32 },
+                ],
+                mutable: true,
+            },
+            MUT_REF_U32,
+            O,
+        );
+        let val = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 99,
+                width: IntWidth::W32,
+            }),
+            U32,
+            O,
+        );
+        b.effect(
+            entry,
+            OpKind::StoreThrough {
+                ptr: p_payload,
+                v: val,
+            },
+            O,
+        );
+        let d2 = b.op(entry, OpKind::Discriminant(k1), U8, O);
+        let sum = b.op(
+            entry,
+            OpKind::Binary {
+                op: crate::jir::semantic::BinaryOp::Add,
+                l: d1,
+                r: d2,
+                ty: U8,
+            },
+            U8,
+            O,
+        );
+        b.terminate(entry, RTerm::Return(Some(sum)));
+        let mut func = b.finish();
+        func.verify(&table).expect("pre-GVN verifies");
+        assert!(gvn::run(&mut func, &table, None));
+        func.verify(&table).expect("post-GVN verifies");
+        assert_eq!(
+            add_operands(&func, sum),
+            (d1, d1),
+            "Discriminant must survive strictly deeper tagged-enum variant payload store"
+        );
+    }
+
+    #[test]
+    fn discriminant_fails_closed_on_same_field_aliased_or_raw_store() {
+        let table = make_enum_node_table();
+        let entry = FuncBuilder::ENTRY;
+
+        // 1. Overwriting `node.kind` itself (`Field(0)`) MUST invalidate `Discriminant(k1)`.
+        let mut b = mk_builder(vec![MUT_REF_NODE, KIND], U8);
+        let node = b.param(MUT_REF_NODE, O);
+        let new_kind = b.param(KIND, O);
+        let node_val = b.op(entry, OpKind::Deref(node), NODE, O);
+        let k1 = b.op(
+            entry,
+            OpKind::Field {
+                base: node_val,
+                variant: None,
+                field: 0,
+            },
+            KIND,
+            O,
+        );
+        let d1 = b.op(entry, OpKind::Discriminant(k1), U8, O);
+        let p_kind = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(node),
+                path: vec![Proj::Deref, Proj::Field { field: 0, ty: KIND }],
+                mutable: true,
+            },
+            MUT_REF_KIND,
+            O,
+        );
+        b.effect(
+            entry,
+            OpKind::StoreThrough {
+                ptr: p_kind,
+                v: new_kind,
+            },
+            O,
+        );
+        let d2 = b.op(entry, OpKind::Discriminant(k1), U8, O);
+        let sum = b.op(
+            entry,
+            OpKind::Binary {
+                op: crate::jir::semantic::BinaryOp::Add,
+                l: d1,
+                r: d2,
+                ty: U8,
+            },
+            U8,
+            O,
+        );
+        b.terminate(entry, RTerm::Return(Some(sum)));
+        let mut func = b.finish();
+        func.verify(&table).expect("pre-GVN verifies");
+        assert!(!gvn::run(&mut func, &table, None));
+        assert_eq!(
+            add_operands(&func, sum),
+            (d1, d2),
+            "store to same enum field must invalidate cached Discriminant"
+        );
+
+        // 2. Store through a different root (`other.flags = 1`) MUST invalidate (potential alias).
+        let mut b = mk_builder(vec![MUT_REF_NODE, MUT_REF_NODE], U8);
+        let node = b.param(MUT_REF_NODE, O);
+        let other = b.param(MUT_REF_NODE, O);
+        let node_val = b.op(entry, OpKind::Deref(node), NODE, O);
+        let k1 = b.op(
+            entry,
+            OpKind::Field {
+                base: node_val,
+                variant: None,
+                field: 0,
+            },
+            KIND,
+            O,
+        );
+        let d1 = b.op(entry, OpKind::Discriminant(k1), U8, O);
+        let p_other_flags = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(other),
+                path: vec![Proj::Deref, Proj::Field { field: 1, ty: U32 }],
+                mutable: true,
+            },
+            MUT_REF_U32,
+            O,
+        );
+        let one = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            U32,
+            O,
+        );
+        b.effect(
+            entry,
+            OpKind::StoreThrough {
+                ptr: p_other_flags,
+                v: one,
+            },
+            O,
+        );
+        let d2 = b.op(entry, OpKind::Discriminant(k1), U8, O);
+        let sum = b.op(
+            entry,
+            OpKind::Binary {
+                op: crate::jir::semantic::BinaryOp::Add,
+                l: d1,
+                r: d2,
+                ty: U8,
+            },
+            U8,
+            O,
+        );
+        b.terminate(entry, RTerm::Return(Some(sum)));
+        let mut func = b.finish();
+        func.verify(&table).expect("pre-GVN verifies");
+        assert!(!gvn::run(&mut func, &table, None));
+        assert_eq!(
+            add_operands(&func, sum),
+            (d1, d2),
+            "store to distinct pointer root must invalidate cached Discriminant"
+        );
+
+        // 3. Store through a raw pointer (`RawView`) MUST invalidate.
+        let mut b = mk_builder(vec![MUT_REF_NODE], U8);
+        let node = b.param(MUT_REF_NODE, O);
+        let node_val = b.op(entry, OpKind::Deref(node), NODE, O);
+        let k1 = b.op(
+            entry,
+            OpKind::Field {
+                base: node_val,
+                variant: None,
+                field: 0,
+            },
+            KIND,
+            O,
+        );
+        let d1 = b.op(entry, OpKind::Discriminant(k1), U8, O);
+        let raw_flags = b.op(
+            entry,
+            OpKind::RawView {
+                root: Root::Value(node),
+                path: vec![Proj::Deref, Proj::Field { field: 1, ty: U32 }],
+                mutable: true,
+            },
+            MUT_RAW_U32,
+            O,
+        );
+        let one = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            U32,
+            O,
+        );
+        b.effect(
+            entry,
+            OpKind::StoreThrough {
+                ptr: raw_flags,
+                v: one,
+            },
+            O,
+        );
+        let d2 = b.op(entry, OpKind::Discriminant(k1), U8, O);
+        let sum = b.op(
+            entry,
+            OpKind::Binary {
+                op: crate::jir::semantic::BinaryOp::Add,
+                l: d1,
+                r: d2,
+                ty: U8,
+            },
+            U8,
+            O,
+        );
+        b.terminate(entry, RTerm::Return(Some(sum)));
+        let mut func = b.finish();
+        func.verify(&table).expect("pre-GVN verifies");
+        assert!(!gvn::run(&mut func, &table, None));
+        assert_eq!(
+            add_operands(&func, sum),
+            (d1, d2),
+            "store through RawView must invalidate cached Discriminant"
+        );
     }
 }

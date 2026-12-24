@@ -86,7 +86,7 @@ impl<T: 'static> State<T> {
         }
     }
 
-    #[cfg(mires)]
+    #[cfg(all(mires, feature = "ssr"))]
     #[inline(always)]
     pub(crate) fn from_raw_box(boxed: HostBox<T>) -> Self {
         Self::from_box_inner(boxed)
@@ -259,6 +259,7 @@ pub fn make_state_init_thunk<T: 'static>(init: impl Fn() -> T + 'static) -> Stat
 #[cfg(mires)]
 #[inline(never)]
 fn react_use_state_or_ssr(lazy_init: JsFn<(), JsValue>) -> JsValue {
+    #[cfg(feature = "ssr")]
     if crate::ssr::is_ssr_active() {
         return mires::js_arr2(lazy_init.call0(), crate::ssr::noop_setter_fn().as_value());
     }
@@ -296,7 +297,7 @@ pub fn use_state_with_thunk<T: 'static>(
 /// Declares a piece of React component state initialized lazily by `init` (`React.useState`).
 #[must_use]
 pub fn use_state<T: 'static>(init: impl Fn() -> T + 'static) -> (State<T>, StateSetter<T>) {
-    #[cfg(mires)]
+    #[cfg(all(mires, feature = "ssr"))]
     if crate::ssr::is_ssr_active() {
         return (
             State::from_box_inner(HostBox::new(init())),
@@ -355,7 +356,7 @@ pub fn use_reducer<S: 'static, A: 'static>(
     reducer: impl Fn(&S, &A) -> S + 'static,
     init: impl Fn() -> S + 'static,
 ) -> (State<S>, Dispatch<A>) {
-    #[cfg(mires)]
+    #[cfg(all(mires, feature = "ssr"))]
     if crate::ssr::is_ssr_active() {
         return (
             State::from_box_inner(HostBox::new(init())),
@@ -411,7 +412,7 @@ impl TransitionStarter {
 /// (`React.useTransition`).
 #[must_use]
 pub fn use_transition() -> (bool, TransitionStarter) {
-    #[cfg(mires)]
+    #[cfg(all(mires, feature = "ssr"))]
     if crate::ssr::is_ssr_active() {
         return (false, TransitionStarter(crate::ssr::noop_setter_fn()));
     }
@@ -494,22 +495,73 @@ impl_deferrable_primitive!(bool, i8, i16, i32, isize, u8, u16, u32, usize, f32, 
 /// (`React.useDeferredValue`).
 #[must_use]
 pub fn use_deferred_value<T: Deferrable>(value: T) -> T {
+    #[cfg(feature = "ssr")]
     if crate::ssr::is_ssr_active() {
         return value;
     }
     value.defer()
 }
 
+#[inline(always)]
+fn use_latest_ref<T: 'static>(value: T) -> Ref<T> {
+    let mut slot = Some(value);
+    let r = use_ref(|| {
+        slot.take()
+            .expect("use_ref initializer runs at most once on mount")
+    });
+    if let Some(latest) = slot {
+        r.set(latest);
+    }
+    r
+}
+
+#[inline(always)]
+fn use_stable_js_fn<A, R>(init: impl FnOnce() -> JsFn<A, R>) -> JsValue {
+    let ref_obj = react_use_ref(JsValue::null());
+    let current = mires::js_prop_get(ref_obj, "current");
+    if current.is_null() || current.is_undefined() {
+        let val = init().as_value();
+        mires::js_prop_set(ref_obj, "current", val);
+        val
+    } else {
+        current
+    }
+}
+
+#[inline(always)]
+fn use_cached_snapshot_fn<T: PartialEq + 'static>(
+    get_snapshot: impl Fn() -> T + 'static,
+) -> JsValue {
+    let cached: Ref<Option<State<T>>> = use_ref(|| None);
+    let snapshot_ref = use_latest_ref(get_snapshot);
+    use_stable_js_fn(|| {
+        JsFn::new(move || -> JsValue {
+            let next = snapshot_ref.with_ref(|f| f());
+            if let Some(prev) = cached.with_ref(|slot| *slot) {
+                if prev.with(|p| *p == next) {
+                    return prev.dep_value();
+                }
+            }
+            let fresh = State::from_box_inner(HostBox::new(next));
+            cached.set(Some(fresh));
+            fresh.dep_value()
+        })
+    })
+}
+
 /// Subscribes to an external mutable store (`React.useSyncExternalStore`).
 ///
-/// Snapshots are compared by `PartialEq` and cached by handle identity so React's `Object.is`
-/// check never enters an infinite re-render loop when the store's value has not changed.
+/// The JS `subscribe` and snapshot wrappers are cached in refs across renders while forwarding to
+/// the latest Rust closures, so React never unsubscribes and resubscribes on re-render. Snapshots
+/// are compared by `PartialEq` and cached by handle identity so React's `Object.is` check never
+/// enters an infinite re-render loop when the store's value has not changed.
 #[must_use]
 pub fn use_sync_external_store<T: PartialEq + 'static>(
     subscribe: impl Fn(Callback<()>) -> Option<Box<dyn FnOnce()>> + 'static,
     get_snapshot: impl Fn() -> T + 'static,
     get_server_snapshot: Option<impl Fn() -> T + 'static>,
 ) -> State<T> {
+    #[cfg(feature = "ssr")]
     if crate::ssr::is_ssr_active() {
         match get_server_snapshot {
             Some(server_fn) => return State::from_box_inner(HostBox::new(server_fn())),
@@ -517,51 +569,31 @@ pub fn use_sync_external_store<T: PartialEq + 'static>(
         }
     }
 
-    let cached: Ref<Option<State<T>>> = use_ref(|| None);
-    let subscribe_js = JsFn::new(move |on_store_change: JsValue| -> JsValue {
-        let notify = Callback::new(move |()| {
-            let _ = mires::invoke(on_store_change, JsValue::undefined(), &[]);
-        });
-        match subscribe(notify) {
-            Some(unsub) => {
-                let slot = RefCell::new(Some(unsub));
-                let unsub_fn: JsFn<(), ()> = JsFn::new(move || {
-                    if let Some(run) = slot.borrow_mut().take() {
-                        run();
-                    }
-                });
-                unsub_fn.as_value()
+    let subscribe_ref = use_latest_ref(subscribe);
+    let subscribe_js = use_stable_js_fn(|| {
+        JsFn::new(move |on_store_change: JsValue| -> JsValue {
+            let notify = Callback::new(move |()| {
+                let _ = mires::invoke(on_store_change, JsValue::undefined(), &[]);
+            });
+            match subscribe_ref.with_ref(|sub| sub(notify)) {
+                Some(unsub) => {
+                    let slot = RefCell::new(Some(unsub));
+                    let unsub_fn: JsFn<(), ()> = JsFn::new(move || {
+                        if let Some(run) = slot.borrow_mut().take() {
+                            run();
+                        }
+                    });
+                    unsub_fn.as_value()
+                }
+                None => JsValue::undefined(),
             }
-            None => JsValue::undefined(),
-        }
+        })
     });
-
-    let get_snapshot_js = JsFn::new(move || -> JsValue {
-        let next = get_snapshot();
-        if let Some(prev) = cached.with_ref(|slot| *slot) {
-            if prev.with(|p| *p == next) {
-                return prev.dep_value();
-            }
-        }
-        let fresh = State::from_box_inner(HostBox::new(next));
-        cached.set(Some(fresh));
-        fresh.dep_value()
-    });
+    let get_snapshot_js = use_cached_snapshot_fn(get_snapshot);
 
     let raw = match get_server_snapshot {
         Some(server_fn) => {
-            let server_cached: Ref<Option<State<T>>> = use_ref(|| None);
-            let get_server_js = JsFn::new(move || -> JsValue {
-                let next = server_fn();
-                if let Some(prev) = server_cached.with_ref(|slot| *slot) {
-                    if prev.with(|p| *p == next) {
-                        return prev.dep_value();
-                    }
-                }
-                let fresh = State::from_box_inner(HostBox::new(next));
-                server_cached.set(Some(fresh));
-                fresh.dep_value()
-            });
+            let get_server_js = use_cached_snapshot_fn(server_fn);
             react_use_sync_external_store_with_server(subscribe_js, get_snapshot_js, get_server_js)
         }
         None => react_use_sync_external_store(subscribe_js, get_snapshot_js),
@@ -573,6 +605,7 @@ pub fn use_sync_external_store<T: PartialEq + 'static>(
 /// suspending the enclosing `<Suspense>` boundary until the promise settles.
 #[must_use]
 pub fn use_promise<T: 'static>(promise: &TypedPromise<T>) -> T {
+    #[cfg(feature = "ssr")]
     if crate::ssr::is_ssr_active() {
         crate::ssr::bailout_to_react_ssr();
     }
@@ -582,9 +615,10 @@ pub fn use_promise<T: 'static>(promise: &TypedPromise<T>) -> T {
 
 /// Reads a React [`Context<T>`] via React 19's `React.use(context)` API, which may be called
 /// conditionally inside branches or loops.
+#[cfg_attr(not(feature = "ssr"), inline(always))]
 #[must_use]
 pub fn use_context_value<T: 'static>(ctx: &Context<T>) -> State<T> {
-    #[cfg(mires)]
+    #[cfg(all(mires, feature = "ssr"))]
     if crate::ssr::is_ssr_active() {
         return crate::ssr::ssr_read_context(ctx);
     }
@@ -595,6 +629,7 @@ pub fn use_context_value<T: 'static>(ctx: &Context<T>) -> State<T> {
 /// Unwraps any JavaScript React 19 usable (Promise or Context) via `React.use(usable)`.
 #[must_use]
 pub fn use_js(usable: JsValue) -> JsValue {
+    #[cfg(feature = "ssr")]
     if crate::ssr::is_ssr_active() {
         crate::ssr::bailout_to_react_ssr();
     }
@@ -909,6 +944,7 @@ impl_tuple_into_deps!(js_arr12; 0: A0, 1: A1, 2: A2, 3: A3, 4: A4, 5: A5, 6: A6,
 
 /// Runs a side effect after React commits changes matching `deps` (`React.useEffect`).
 pub fn use_effect(effect: impl Fn() + 'static, deps: impl IntoDeps) {
+    #[cfg(feature = "ssr")]
     if crate::ssr::is_ssr_active() {
         return;
     }
@@ -927,6 +963,7 @@ pub fn use_effect_with_cleanup(
     effect: impl Fn() -> Option<Box<dyn FnOnce()>> + 'static,
     deps: impl IntoDeps,
 ) {
+    #[cfg(feature = "ssr")]
     if crate::ssr::is_ssr_active() {
         return;
     }
@@ -947,6 +984,7 @@ pub fn use_effect_with_cleanup(
 
 /// Runs a synchronous DOM layout effect before browser paint (`React.useLayoutEffect`).
 pub fn use_layout_effect(effect: impl Fn() + 'static, deps: impl IntoDeps) {
+    #[cfg(feature = "ssr")]
     if crate::ssr::is_ssr_active() {
         return;
     }
@@ -963,6 +1001,7 @@ pub fn use_layout_effect_with_cleanup(
     effect: impl Fn() -> Option<Box<dyn FnOnce()>> + 'static,
     deps: impl IntoDeps,
 ) {
+    #[cfg(feature = "ssr")]
     if crate::ssr::is_ssr_active() {
         return;
     }
@@ -991,6 +1030,7 @@ pub fn use_callback<T: 'static>(
     let cb = Callback::new(callback);
     #[cfg(mires)]
     {
+        #[cfg(feature = "ssr")]
         if crate::ssr::is_ssr_active() {
             return cb;
         }
@@ -1098,6 +1138,7 @@ impl<T> Memo<T> {
 /// Caches the result of `compute` between re-renders until `deps` change (`React.useMemo`).
 #[must_use]
 pub fn use_memo<T: 'static>(compute: impl Fn() -> T + 'static, deps: impl IntoDeps) -> Memo<T> {
+    #[cfg(feature = "ssr")]
     if crate::ssr::is_ssr_active() {
         return Memo::from_box_inner(HostBox::new(compute()));
     }
@@ -1225,6 +1266,7 @@ impl<T> Ref<T> {
 /// extra allocations on subsequent re-renders.
 #[must_use]
 pub fn use_ref<T: 'static>(init: impl FnOnce() -> T) -> Ref<T> {
+    #[cfg(feature = "ssr")]
     if crate::ssr::is_ssr_active() {
         return Ref::from_box_inner(HostBox::new(init()));
     }
@@ -1288,12 +1330,14 @@ impl<T> NodeRef<T> {
 }
 
 impl<T> IntoPropValue for NodeRef<T> {
+    #[inline(always)]
     fn into_prop_value(self) -> JsValue {
         self.as_value()
     }
 }
 
 /// Creates a React DOM ref object initialized to `null` (`React.useRef(null)`).
+#[cfg_attr(not(feature = "ssr"), inline(always))]
 #[must_use]
 pub fn use_dom_ref() -> NodeRef {
     use_typed_dom_ref::<JsValue>()
@@ -1301,8 +1345,10 @@ pub fn use_dom_ref() -> NodeRef {
 
 /// Creates a typed React DOM ref object (`NodeRef<T>`) initialized to `null`
 /// (`React.useRef(null)`).
+#[cfg_attr(not(feature = "ssr"), inline(always))]
 #[must_use]
 pub fn use_typed_dom_ref<T: HostValue>() -> NodeRef<T> {
+    #[cfg(feature = "ssr")]
     if crate::ssr::is_ssr_active() {
         return NodeRef::from_value_unchecked(
             mires::js_obj1("current", JsValue::null()).as_value(),
@@ -1314,6 +1360,7 @@ pub fn use_typed_dom_ref<T: HostValue>() -> NodeRef<T> {
 /// Generates a unique, SSR-stable React ID string (`React.useId()`).
 #[must_use]
 pub fn use_id() -> String {
+    #[cfg(feature = "ssr")]
     if crate::ssr::is_ssr_active() {
         crate::ssr::bailout_to_react_ssr();
     }
@@ -1395,15 +1442,16 @@ impl<T: 'static> Context<T> {
 pub fn create_context<T: 'static>(default: T) -> Context<T> {
     let default_box = HostBox::new(default).as_value();
     let raw = react_create_context(default_box);
-    #[cfg(mires)]
+    #[cfg(all(mires, feature = "ssr"))]
     mires::js_prop_set(raw, "__miresDefault", default_box);
     Context::from_value_unchecked(raw)
 }
 
 /// Subscribes to the nearest enclosing provider for `ctx` (`React.useContext`).
+#[cfg_attr(not(feature = "ssr"), inline(always))]
 #[must_use]
 pub fn use_context<T: 'static>(ctx: &Context<T>) -> State<T> {
-    #[cfg(mires)]
+    #[cfg(all(mires, feature = "ssr"))]
     if crate::ssr::is_ssr_active() {
         return crate::ssr::ssr_read_context(ctx);
     }
@@ -1478,16 +1526,17 @@ impl<T> JsContext<T> {
 pub fn create_js_context<T>(default: T) -> JsContext<T> {
     let default_js = mires::marshal_to_js(&default);
     let raw = react_create_context(default_js);
-    #[cfg(mires)]
+    #[cfg(all(mires, feature = "ssr"))]
     mires::js_prop_set(raw, "__miresJsDefault", default_js);
     JsContext::from_value_unchecked(raw)
 }
 
 /// Subscribes to the nearest enclosing provider for a JS-interoperable [`JsContext<T>`]
 /// (`React.useContext`) and unmarshals the value into `T`.
+#[cfg_attr(not(feature = "ssr"), inline(always))]
 #[must_use]
 pub fn use_js_context<T>(ctx: &JsContext<T>) -> T {
-    #[cfg(mires)]
+    #[cfg(all(mires, feature = "ssr"))]
     if crate::ssr::is_ssr_active() {
         return crate::ssr::ssr_read_js_context(ctx);
     }
@@ -1498,7 +1547,7 @@ pub fn use_js_context<T>(ctx: &JsContext<T>) -> T {
 /// Like [`use_js_context`], returning `Err(JsDecodeError)` instead of throwing if the JS provider
 /// supplied an unexpected value shape.
 pub fn try_use_js_context<T>(ctx: &JsContext<T>) -> Result<T, mires::JsDecodeError> {
-    #[cfg(mires)]
+    #[cfg(all(mires, feature = "ssr"))]
     if crate::ssr::is_ssr_active() {
         let raw = crate::ssr::ssr_read_js_context_raw(ctx);
         return mires::marshal_from_js(raw);
@@ -1539,16 +1588,13 @@ js_bindings! {
     fn react_use_deferred_value(value: JsValue) -> JsValue;
 
     #[js(call = "useSyncExternalStore")]
-    fn react_use_sync_external_store(
-        subscribe: JsFn<(JsValue,), JsValue>,
-        get_snapshot: JsFn<(), JsValue>,
-    ) -> JsValue;
+    fn react_use_sync_external_store(subscribe: JsValue, get_snapshot: JsValue) -> JsValue;
 
     #[js(call = "useSyncExternalStore")]
     fn react_use_sync_external_store_with_server(
-        subscribe: JsFn<(JsValue,), JsValue>,
-        get_snapshot: JsFn<(), JsValue>,
-        get_server_snapshot: JsFn<(), JsValue>,
+        subscribe: JsValue,
+        get_snapshot: JsValue,
+        get_server_snapshot: JsValue,
     ) -> JsValue;
 
     #[js(call = "use")]

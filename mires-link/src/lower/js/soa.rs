@@ -19,11 +19,13 @@ use mires_object::index_vec::Idx;
 use mires_object::item::{ItemKind, ItemMap, JsName, LinkItem, Linkage};
 use mires_object::jir::interns::StrId;
 use mires_object::jir::semantic::{ConstTree, DropGlue, StandardOperation};
-use mires_object::jir::types::{AdtKind, TypeId, TypeKind};
+use mires_object::jir::types::{
+    AdtKind, AllocatorIdentity, RepresentationCandidate, TypeId, TypeKind,
+};
 
 use crate::plan::soa_vec::{
-    SoaAggregate, SoaAggregateKind, SoaChildKind, SoaColIdx, SoaFieldKey, SoaLayout, SoaPlan,
-    SoaScalar,
+    SoaAggregate, SoaAggregateKind, SoaChildKind, SoaColIdx, SoaField, SoaFieldKey, SoaLayout,
+    SoaPlan, SoaScalar,
 };
 
 use super::ast_util::{is_pos_zero, is_pure_atom, is_zero_num};
@@ -48,6 +50,65 @@ pub fn decode_bool(raw: Expr) -> Expr {
     jsast::binary(BinOp::StrictNe, raw, jsast::num(0))
 }
 
+/// Encodes a canonical `NullNiche` `Option<NonZeroU32>` JS expression (`null | u32`, where
+/// `u32 >= 1`) into a 32-bit integer for `Uint32Array` storage (`0 <-> null`, `v <-> v | 0`,
+/// where `Uint32Array` writes coerce via `ToUint32` and `null | 0 === 0`). Evaluates `val` once;
+/// `v | 0` avoids polymorphic branches while wrapping identically mod 2^32.
+pub fn encode_zero_niche_u32(val: Expr) -> Expr {
+    match val {
+        Expr::Null => jsast::num(0),
+        Expr::Num(n)
+            if n.is_finite() && n.fract() == 0.0 && n >= 0.0 && n <= f64::from(u32::MAX) =>
+        {
+            jsast::num(f64::from(n as u32))
+        }
+        other => jsast::binary(BinOp::BitOr, other, jsast::num(0)),
+    }
+}
+
+/// Decodes an unsigned 32-bit `Uint32Array` element (`0` or non-zero `u32` in `1..=u32::MAX`)
+/// back into canonical `NullNiche` `Option<NonZeroU32>` (`null` or unsigned `u32`).
+/// Evaluates `raw` once with zero `>>> 0`: `0` is falsy -> `null`, every non-zero element in
+/// `Uint32Array` is already unsigned `1..=4294967295` (truthy).
+pub fn decode_zero_niche_u32(raw: Expr) -> Expr {
+    jsast::binary(BinOp::Or, raw, Expr::Null)
+}
+
+fn decode_soa_col_expr(f: &SoaField, raw: Expr) -> Expr {
+    match f.scalar {
+        SoaScalar::Bool => decode_bool(raw),
+        SoaScalar::ZeroNicheU32 => decode_zero_niche_u32(raw),
+        SoaScalar::SmiU32 if !f.is_heap_smi_u32 => jsast::u32_wrap(raw),
+        SoaScalar::U8
+        | SoaScalar::I8
+        | SoaScalar::U16
+        | SoaScalar::I16
+        | SoaScalar::U32
+        | SoaScalar::I32
+        | SoaScalar::SmiU32
+        | SoaScalar::F32
+        | SoaScalar::F64
+        | SoaScalar::JsRef => raw,
+    }
+}
+
+fn encode_soa_col_expr(scalar: SoaScalar, val: Expr) -> Expr {
+    match scalar {
+        SoaScalar::Bool => encode_bool(val),
+        SoaScalar::ZeroNicheU32 => encode_zero_niche_u32(val),
+        SoaScalar::U8
+        | SoaScalar::I8
+        | SoaScalar::U16
+        | SoaScalar::I16
+        | SoaScalar::U32
+        | SoaScalar::I32
+        | SoaScalar::SmiU32
+        | SoaScalar::F32
+        | SoaScalar::F64
+        | SoaScalar::JsRef => val,
+    }
+}
+
 /// Recursively materializes a canonical JS object or tuple literal for `agg` from bound
 /// SoA column buffer `b` and index `o`.
 fn build_soa_agg_expr(layout: &SoaLayout, agg: &SoaAggregate, b: &Atom, o: &Atom) -> Expr {
@@ -62,11 +123,7 @@ fn build_soa_agg_expr(layout: &SoaLayout, agg: &SoaAggregate, b: &Atom, o: &Atom
                             jsast::member(b.to_expr(), f.col_name.clone()),
                             o.to_expr(),
                         );
-                        if f.scalar.is_bool() {
-                            decode_bool(raw)
-                        } else {
-                            raw
-                        }
+                        decode_soa_col_expr(f, raw)
                     }
                     SoaChildKind::Nested(sub) => build_soa_agg_expr(layout, sub, b, o),
                 };
@@ -88,11 +145,7 @@ fn build_soa_agg_expr(layout: &SoaLayout, agg: &SoaAggregate, b: &Atom, o: &Atom
                                 jsast::member(b.to_expr(), f.col_name.clone()),
                                 o.to_expr(),
                             );
-                            if f.scalar.is_bool() {
-                                decode_bool(raw)
-                            } else {
-                                raw
-                            }
+                            decode_soa_col_expr(f, raw)
                         }
                         SoaChildKind::Nested(sub) => build_soa_agg_expr(layout, sub, b, o),
                     };
@@ -125,40 +178,47 @@ pub fn empty_slice_expr(layout: &SoaLayout) -> Expr {
     )
 }
 
-/// Element byte size (and required `ArrayBuffer` byteOffset alignment) for an SoA column scalar.
-fn soa_scalar_bytes(scalar: SoaScalar) -> u64 {
+/// Element byte size (and required `ArrayBuffer` byteOffset alignment) for a TypedArray SoA column
+/// scalar, or `None` for packed JS `Array` ([`SoaScalar::JsRef`]) columns.
+fn soa_scalar_bytes(scalar: SoaScalar) -> Option<u64> {
     match scalar {
-        SoaScalar::F64 => 8,
-        SoaScalar::U32 | SoaScalar::I32 | SoaScalar::SmiU32 | SoaScalar::F32 => 4,
-        SoaScalar::U16 | SoaScalar::I16 => 2,
-        SoaScalar::U8 | SoaScalar::I8 | SoaScalar::Bool => 1,
+        SoaScalar::F64 => Some(8),
+        SoaScalar::U32
+        | SoaScalar::I32
+        | SoaScalar::SmiU32
+        | SoaScalar::ZeroNicheU32
+        | SoaScalar::F32 => Some(4),
+        SoaScalar::U16 | SoaScalar::I16 => Some(2),
+        SoaScalar::U8 | SoaScalar::I8 | SoaScalar::Bool => Some(1),
+        SoaScalar::JsRef => None,
     }
 }
 
-/// Computes single-`ArrayBuffer` packing `(total_stride, col_stride_offsets)` for a multi-column
-/// SoA layout (`fields.len() >= 2`).
+/// Computes single-`ArrayBuffer` packing `(total_stride, col_stride_offsets)` for the TypedArray
+/// columns of a multi-column SoA layout (`ta_col_count >= 2`). `JsRef` columns get `None` in
+/// `col_stride_offsets` and are allocated as fresh empty `[]` literals to keep V8 `PACKED_ELEMENTS`.
 ///
-/// Columns are placed in descending element-size order (`8 -> 4 -> 2 -> 1`). Because every column's
-/// element size is a power of two and every preceding column has size `>=` it, each column's
-/// cumulative stride offset `P_j` is a multiple of its own element size `s_j`, so `n * P_j` is
-/// naturally aligned for EVERY `n >= 0` with zero padding bytes and zero runtime alignment math.
-fn soa_packed_layout(layout: &SoaLayout) -> Option<(u64, Vec<u64>)> {
-    if layout.fields.len() < 2 {
-        return None;
-    }
+/// TypedArray columns are placed in descending element-size order (`8 -> 4 -> 2 -> 1`). Because
+/// every column's element size is a power of two and every preceding column has size `>=` it, each
+/// column's cumulative stride offset `P_j` is a multiple of its own element size `s_j`, so `n * P_j`
+/// is naturally aligned for EVERY `n >= 0` with zero padding bytes and zero runtime alignment math.
+fn soa_packed_layout(layout: &SoaLayout) -> Option<(u64, Vec<Option<u64>>)> {
     let mut order: Vec<(usize, u64)> = layout
         .fields
         .iter()
         .enumerate()
-        .map(|(idx, f)| (idx, soa_scalar_bytes(f.scalar)))
+        .filter_map(|(idx, f)| Some((idx, soa_scalar_bytes(f.scalar)?)))
         .collect();
+    if order.len() < 2 {
+        return None;
+    }
     order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-    let mut offsets = vec![0u64; layout.fields.len()];
+    let mut offsets = vec![None; layout.fields.len()];
     let mut cursor = 0u64;
     for (idx, bytes) in order {
         debug_assert_eq!(cursor % bytes, 0);
-        offsets[idx] = cursor;
+        offsets[idx] = Some(cursor);
         cursor = cursor.checked_add(bytes)?;
     }
     if cursor == 0
@@ -172,8 +232,8 @@ fn soa_packed_layout(layout: &SoaLayout) -> Option<(u64, Vec<u64>)> {
     Some((cursor, offsets))
 }
 
-/// Emits `{ f0: new TA0(cap), f1: new TA1(cap), ... }` (or a single backing `ArrayBuffer` when
-/// `fields.len() >= 2` and `cap` is a non-zero constant) inline for small constant allocations.
+/// Emits `{ f0: ..., f1: ... }` (packing `>= 2` TypedArray columns into one `ArrayBuffer` when
+/// `cap > 0`, and ALWAYS allocating `[]` for `JsRef` columns so V8 keeps `PACKED_ELEMENTS`).
 fn inline_alloc_cols_with_prelude(
     cx: &mut JsCx<'_>,
     layout: &SoaLayout,
@@ -193,9 +253,8 @@ fn inline_alloc_cols_with_prelude(
                     .iter()
                     .enumerate()
                     .map(|(idx, f)| {
-                        let byte_off = cap * offsets[idx];
-                        (
-                            f.col_name.clone(),
+                        let init = if let Some(stride_off) = offsets[idx] {
+                            let byte_off = cap * stride_off;
                             jsast::new(
                                 jsast::id(f.scalar.ta_ctor()),
                                 vec![
@@ -203,8 +262,11 @@ fn inline_alloc_cols_with_prelude(
                                     jsast::num(byte_off as f64),
                                     jsast::num(cap as f64),
                                 ],
-                            ),
-                        )
+                            )
+                        } else {
+                            jsast::array(Vec::new())
+                        };
+                        (f.col_name.clone(), init)
                     })
                     .collect();
                 return jsast::object(entries);
@@ -216,13 +278,19 @@ fn inline_alloc_cols_with_prelude(
         .fields
         .iter()
         .map(|f| {
-            (
-                f.col_name.clone(),
-                jsast::new(jsast::id(f.scalar.ta_ctor()), vec![cap_expr.clone()]),
-            )
+            let init = if f.scalar.is_js_ref() {
+                jsast::array(Vec::new())
+            } else {
+                jsast::new(jsast::id(f.scalar.ta_ctor()), vec![cap_expr.clone()])
+            };
+            (f.col_name.clone(), init)
         })
         .collect();
     jsast::object(entries)
+}
+
+fn col_prop(col_name: &str) -> jsast::PropName {
+    jsast::PropName::from_str_checked(col_name).expect("SoA column name is never __proto__")
 }
 
 impl<'a> JsCx<'a> {
@@ -253,6 +321,54 @@ impl<'a> JsCx<'a> {
             }
             _ => None,
         }
+    }
+
+    /// Whether dropping `(root, path)` targets a committed coinductively drop-free SoA type
+    /// (`T`, `[T]`, `Vec<T, Global>`, or `Box<[T], Global>`).
+    pub(super) fn drop_place_targets_soa(&self, root: &Root, path: &[Proj]) -> bool {
+        let Some(mut cur) = self.func.root_ty(*root) else {
+            return false;
+        };
+        for step in path {
+            match step {
+                Proj::Deref => {
+                    let Some(pt) = value::pointee_of(self.table, cur) else {
+                        return false;
+                    };
+                    cur = pt;
+                }
+                Proj::Field { ty, .. } => cur = *ty,
+                Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                    match value::kind(self.table, self.table.peeled(cur)) {
+                        Some(TypeKind::Array { element, .. } | TypeKind::Slice(element)) => {
+                            cur = *element;
+                        }
+                        _ => return false,
+                    }
+                }
+                Proj::Subslice { .. } | Proj::Downcast { .. } => {}
+            }
+        }
+        if self.soa_layout(cur).is_some()
+            || self.soa_slice_layout(cur).is_some()
+            || self.soa_vec_layout(cur).is_some()
+        {
+            return true;
+        }
+        if let Some(desc) = self.table.get(cur) {
+            if desc.candidate() == RepresentationCandidate::Box
+                && desc.allocator() == AllocatorIdentity::Global
+            {
+                if let TypeKind::Adt { args, .. } = &desc.kind {
+                    if let Some(&inner) = args.first() {
+                        if self.soa_slice_layout(inner).is_some() {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// Allocates a fresh zero-initialized `SoaCols` buffer of capacity `len` (`len > 0`).
@@ -288,7 +404,19 @@ impl<'a> JsCx<'a> {
             .into_iter()
             .map(|(col_idx, rhs)| {
                 let f = &layout.fields[col_idx];
-                (f.col_name.clone(), jsast::array(vec![rhs]))
+                // `ZeroNicheU32` columns MUST stay `Uint32Array` even for 1-element boxed stack
+                // buffers so signed `i32` (`word32_of` / `v | 0`) writes coerce via `ToUint32` and
+                // `decode_zero_niche_u32` (`raw || null`) never observes negative numbers.
+                let col_expr = if f.scalar == SoaScalar::ZeroNicheU32 {
+                    if is_pos_zero(&rhs) {
+                        jsast::new(jsast::id("Uint32Array"), vec![jsast::num(1)])
+                    } else {
+                        jsast::new(jsast::id("Uint32Array"), vec![jsast::array(vec![rhs])])
+                    }
+                } else {
+                    jsast::array(vec![rhs])
+                };
+                (f.col_name.clone(), col_expr)
             })
             .collect();
         jsast::object(entries)
@@ -353,7 +481,20 @@ impl<'a> JsCx<'a> {
                 .fields
                 .iter()
                 .zip(per_col)
-                .map(|(f, vals)| (f.col_name.clone(), jsast::array(vals)))
+                .map(|(f, vals)| {
+                    // `ZeroNicheU32` columns MUST stay `Uint32Array` so signed `word32_of` /
+                    // `v | 0` writes wrap mod 2^32 and `raw || null` reads stay unsigned.
+                    let col_expr = if f.scalar == SoaScalar::ZeroNicheU32 {
+                        if vals.iter().all(is_pos_zero) {
+                            jsast::new(jsast::id("Uint32Array"), vec![jsast::num(n as f64)])
+                        } else {
+                            jsast::new(jsast::id("Uint32Array"), vec![jsast::array(vals)])
+                        }
+                    } else {
+                        jsast::array(vals)
+                    };
+                    (f.col_name.clone(), col_expr)
+                })
                 .collect();
             jsast::object(entries)
         } else {
@@ -361,17 +502,27 @@ impl<'a> JsCx<'a> {
             let (bind_b, b) = self.temp(alloc);
             stmts.push(bind_b);
             for (f, vals) in layout.fields.iter().zip(per_col) {
-                for (i, rhs) in vals.into_iter().enumerate() {
-                    if is_pos_zero(&rhs) {
-                        continue;
-                    }
-                    stmts.push(jsast::assign_stmt(
-                        jsast::AssignTarget::index(
+                if f.scalar.is_js_ref() {
+                    for rhs in vals {
+                        stmts.push(jsast::expr_stmt(jsast::method_call(
                             jsast::member(b.clone(), f.col_name.clone()),
-                            jsast::num(i as f64),
-                        ),
-                        rhs,
-                    ));
+                            "push",
+                            vec![rhs],
+                        )));
+                    }
+                } else {
+                    for (i, rhs) in vals.into_iter().enumerate() {
+                        if is_pos_zero(&rhs) {
+                            continue;
+                        }
+                        stmts.push(jsast::assign_stmt(
+                            jsast::AssignTarget::index(
+                                jsast::member(b.clone(), f.col_name.clone()),
+                                jsast::num(i as f64),
+                            ),
+                            rhs,
+                        ));
+                    }
                 }
             }
             b
@@ -405,7 +556,19 @@ impl<'a> JsCx<'a> {
                 .into_iter()
                 .map(|(col_idx, rhs)| {
                     let f = &layout.fields[col_idx];
-                    let col_expr = if len <= 8 {
+                    let col_expr = if f.scalar == SoaScalar::ZeroNicheU32 {
+                        // `ZeroNicheU32` columns MUST stay `Uint32Array` so signed `word32_of` /
+                        // `v | 0` writes wrap mod 2^32 and `raw || null` reads stay unsigned.
+                        if is_pos_zero(&rhs) {
+                            jsast::new(jsast::id("Uint32Array"), vec![jsast::num(len as f64)])
+                        } else {
+                            jsast::method_call(
+                                jsast::new(jsast::id("Uint32Array"), vec![jsast::num(len as f64)]),
+                                "fill",
+                                vec![rhs],
+                            )
+                        }
+                    } else if len <= 8 {
                         let v = if jsast::is_droppable(&rhs) {
                             rhs
                         } else {
@@ -414,6 +577,25 @@ impl<'a> JsCx<'a> {
                             id
                         };
                         jsast::array((0..len).map(|_| v.clone()).collect())
+                    } else if f.scalar.is_js_ref() {
+                        let (ba, a) = self.temp(jsast::array(Vec::new()));
+                        stmts.push(ba);
+                        let val = self.bind_atom(&mut stmts, rhs).into_expr();
+                        let (bi, i_name) = self.temp_var(jsast::num(0));
+                        let i = jsast::id(i_name.clone());
+                        stmts.push(bi);
+                        stmts.push(jsast::while_(
+                            jsast::binary(BinOp::Lt, i, jsast::num(len as f64)),
+                            vec![
+                                jsast::expr_stmt(jsast::method_call(a.clone(), "push", vec![val])),
+                                jsast::expr_stmt(jsast::compound_assign(
+                                    CompoundOp::Add,
+                                    jsast::AssignTarget::ident(i_name),
+                                    jsast::num(1),
+                                )),
+                            ],
+                        ));
+                        a
                     } else {
                         jsast::method_call(
                             jsast::new(jsast::id("Array"), vec![jsast::num(len as f64)]),
@@ -426,23 +608,52 @@ impl<'a> JsCx<'a> {
                 .collect();
             jsast::object(entries)
         } else {
-            let all_zero = leaves.iter().all(|(_, rhs)| is_pos_zero(rhs));
+            let all_zero =
+                !layout.has_js_ref_cols() && leaves.iter().all(|(_, rhs)| is_pos_zero(rhs));
             let alloc = self.soa_alloc_cols_expr(layout, len, &mut stmts);
             if all_zero {
                 alloc
             } else {
                 let (bind_b, b) = self.temp(alloc);
                 stmts.push(bind_b);
+                let mut js_ref_fills = Vec::new();
                 for (col_idx, rhs) in leaves {
+                    let f = &layout.fields[col_idx];
+                    if f.scalar.is_js_ref() {
+                        let val = self.bind_atom(&mut stmts, rhs).into_expr();
+                        js_ref_fills.push((f.col_name.clone(), val));
+                        continue;
+                    }
                     if is_pos_zero(&rhs) {
                         continue;
                     }
-                    let f = &layout.fields[col_idx];
                     stmts.push(jsast::expr_stmt(jsast::method_call(
                         jsast::member(b.clone(), f.col_name.clone()),
                         "fill",
                         vec![rhs],
                     )));
+                }
+                if !js_ref_fills.is_empty() {
+                    let (bi, i_name) = self.temp_var(jsast::num(0));
+                    let i = jsast::id(i_name.clone());
+                    stmts.push(bi);
+                    let mut loop_body = Vec::with_capacity(js_ref_fills.len() + 1);
+                    for (col_name, val) in js_ref_fills {
+                        loop_body.push(jsast::expr_stmt(jsast::method_call(
+                            jsast::member(b.clone(), col_name),
+                            "push",
+                            vec![val],
+                        )));
+                    }
+                    loop_body.push(jsast::expr_stmt(jsast::compound_assign(
+                        CompoundOp::Add,
+                        jsast::AssignTarget::ident(i_name),
+                        jsast::num(1),
+                    )));
+                    stmts.push(jsast::while_(
+                        jsast::binary(BinOp::Lt, i, jsast::num(len as f64)),
+                        loop_body,
+                    ));
                 }
                 b
             }
@@ -472,9 +683,9 @@ impl<'a> JsCx<'a> {
         let v = self.bind_temp_if_needed(vec_expr, &mut setup);
         let (bl, l) = self.temp(jsast::member(v.clone(), "len"));
         setup.push(bl);
-        let first_col = layout.fields[SoaColIdx(0)].col_name.as_str();
+        let cap_col = layout.cap_col_name();
         let cap_expr = jsast::member(
-            jsast::member(jsast::member(v.clone(), "buf"), first_col),
+            jsast::member(jsast::member(v.clone(), "buf"), cap_col),
             "length",
         );
         setup.push(jsast::if_(
@@ -540,12 +751,43 @@ impl<'a> JsCx<'a> {
                 body,
             ));
         } else {
+            let mut js_ref_cols = Vec::new();
             for f in &layout.fields {
-                stmts.push(jsast::expr_stmt(jsast::method_call(
-                    jsast::member(d.clone(), f.col_name.clone()),
-                    "set",
-                    vec![jsast::member(s.clone(), f.col_name.clone())],
-                )));
+                if f.scalar.is_js_ref() {
+                    js_ref_cols.push(f.col_name.clone());
+                } else {
+                    stmts.push(jsast::expr_stmt(jsast::method_call(
+                        jsast::member(d.clone(), f.col_name.clone()),
+                        "set",
+                        vec![jsast::member(s.clone(), f.col_name.clone())],
+                    )));
+                }
+            }
+            if !js_ref_cols.is_empty() {
+                let idx_name = self.alloc_temp();
+                let idx = jsast::id(idx_name.clone());
+                stmts.push(jsast::assign_stmt(
+                    jsast::AssignTarget::ident(idx_name.clone()),
+                    jsast::num(0.0),
+                ));
+                let mut body = Vec::with_capacity(js_ref_cols.len() + 1);
+                for col_name in js_ref_cols {
+                    body.push(jsast::assign_stmt(
+                        jsast::AssignTarget::index(
+                            jsast::member(d.clone(), col_name.clone()),
+                            idx.clone(),
+                        ),
+                        jsast::index(jsast::member(s.clone(), col_name), idx.clone()),
+                    ));
+                }
+                body.push(jsast::assign_stmt(
+                    jsast::AssignTarget::ident(idx_name),
+                    jsast::binary(BinOp::Add, idx.clone(), jsast::num(1.0)),
+                ));
+                stmts.push(jsast::while_(
+                    jsast::binary(BinOp::Lt, idx, jsast::num(len as f64)),
+                    body,
+                ));
             }
         }
         stmts
@@ -577,6 +819,9 @@ impl<'a> JsCx<'a> {
             .iter()
             .zip(per_col)
             .map(|(f, vals)| {
+                if f.scalar.is_js_ref() {
+                    return (f.col_name.clone(), jsast::array(vals));
+                }
                 let all_zero = vals.iter().all(is_zero_num);
                 let init = if all_zero {
                     vec![jsast::num(len as f64)]
@@ -610,11 +855,7 @@ impl<'a> JsCx<'a> {
                 &SoaChildKind::Leaf { col_idx } => {
                     let f = &layout.fields[col_idx];
                     let raw = self.const_expr(sub, f.ty)?;
-                    let encoded = if f.scalar.is_bool() {
-                        encode_bool(raw)
-                    } else {
-                        raw
-                    };
+                    let encoded = encode_soa_col_expr(f.scalar, raw);
                     per_col[col_idx.index()].push(encoded);
                 }
                 SoaChildKind::Nested(nested) => {
@@ -799,11 +1040,8 @@ impl<'a> JsCx<'a> {
                                     } else {
                                         self.bind_atom(stmts, v).into_expr()
                                     };
-                                    let rhs = if layout.fields[col_idx].scalar.is_bool() {
-                                        encode_bool(atom)
-                                    } else {
-                                        atom
-                                    };
+                                    let rhs =
+                                        encode_soa_col_expr(layout.fields[col_idx].scalar, atom);
                                     out.push((col_idx, rhs));
                                 }
                                 SoaChildKind::Nested(sub) => {
@@ -854,11 +1092,10 @@ impl<'a> JsCx<'a> {
                                             } else {
                                                 self.bind_atom(stmts, item).into_expr()
                                             };
-                                        let rhs = if layout.fields[col_idx].scalar.is_bool() {
-                                            encode_bool(atom)
-                                        } else {
-                                            atom
-                                        };
+                                        let rhs = encode_soa_col_expr(
+                                            layout.fields[col_idx].scalar,
+                                            atom,
+                                        );
                                         out.push((col_idx, rhs));
                                     }
                                     SoaChildKind::Nested(sub) => {
@@ -898,11 +1135,7 @@ impl<'a> JsCx<'a> {
                     } else {
                         raw
                     };
-                    let rhs = if layout.fields[col_idx].scalar.is_bool() {
-                        encode_bool(val)
-                    } else {
-                        val
-                    };
+                    let rhs = encode_soa_col_expr(layout.fields[col_idx].scalar, val);
                     out.push((col_idx, rhs));
                 }
                 SoaChildKind::Nested(sub) => {
@@ -1376,7 +1609,7 @@ impl<'a> JsCx<'a> {
     }
 
     /// Lowers `Vec::resize(&mut self, new_len, value)` on an SoA `Vec<T, Global>` directly to
-    /// reserve + per-column `TypedArray.prototype.fill`.
+    /// reserve + per-column fills (and packed-push / GC-clearing truncation for `JsRef` columns).
     pub(super) fn lower_soa_vec_resize(&mut self, args: &[ValueId]) -> Res<Option<Lowered>> {
         let [v_v, new_len_v, val_v] = args else {
             return Ok(None);
@@ -1388,6 +1621,9 @@ impl<'a> JsCx<'a> {
         let Some(layout) = self.soa_vec_layout(vec_ty) else {
             return Ok(None);
         };
+        if !layout.supports_soa_vec_resize(self.table) {
+            return Ok(None);
+        }
 
         let mut setup = Vec::new();
         let v_expr = self.expr_of(*v_v)?;
@@ -1411,13 +1647,14 @@ impl<'a> JsCx<'a> {
 
         let (b_ol, ol) = self.temp(jsast::member(v.clone(), "len"));
         setup.push(b_ol);
-        let mut grow_body = Vec::with_capacity(layout.fields.len() + 2);
+        let cap_col = layout.cap_col_name();
+        let mut grow_body = Vec::with_capacity(layout.fields.len() + 4);
         grow_body.push(jsast::if_(
             jsast::binary(
                 BinOp::Gt,
                 nl.clone(),
                 jsast::member(
-                    jsast::member(jsast::member(v.clone(), "buf"), "f0"),
+                    jsast::member(jsast::member(v.clone(), "buf"), cap_col),
                     "length",
                 ),
             ),
@@ -1433,22 +1670,285 @@ impl<'a> JsCx<'a> {
         ));
         let (bb, b) = self.temp(jsast::member(v.clone(), "buf"));
         grow_body.push(bb);
+        let mut js_ref_fills = Vec::new();
         for (f, fv) in layout.fields.iter().zip(fill_vals) {
-            grow_body.push(jsast::expr_stmt(jsast::method_call(
-                jsast::member(b.clone(), f.col_name.clone()),
-                "fill",
-                vec![fv, ol.clone(), nl.clone()],
-            )));
+            if f.scalar.is_js_ref() {
+                let atom = self.bind_atom(&mut grow_body, fv).into_expr();
+                js_ref_fills.push((f.col_name.clone(), atom));
+            } else {
+                grow_body.push(jsast::expr_stmt(jsast::method_call(
+                    jsast::member(b.clone(), f.col_name.clone()),
+                    "fill",
+                    vec![fv, ol.clone(), nl.clone()],
+                )));
+            }
         }
-        setup.push(jsast::if_(
-            jsast::binary(BinOp::Gt, nl.clone(), ol),
-            grow_body,
-        ));
+        if !js_ref_fills.is_empty() {
+            let (bi, i_name) = self.temp_var(ol.clone());
+            let i = jsast::id(i_name.clone());
+            grow_body.push(bi);
+            let mut loop_body = Vec::with_capacity(js_ref_fills.len() + 1);
+            for (col_name, val) in js_ref_fills {
+                let col = jsast::member(b.clone(), col_name);
+                loop_body.push(jsast::if_else(
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        i.clone(),
+                        jsast::member(col.clone(), "length"),
+                    ),
+                    vec![jsast::expr_stmt(jsast::method_call(
+                        col.clone(),
+                        "push",
+                        vec![val.clone()],
+                    ))],
+                    vec![jsast::assign_stmt(
+                        jsast::AssignTarget::index(col, i.clone()),
+                        val,
+                    )],
+                ));
+            }
+            loop_body.push(jsast::expr_stmt(jsast::compound_assign(
+                CompoundOp::Add,
+                jsast::AssignTarget::ident(i_name),
+                jsast::num(1),
+            )));
+            grow_body.push(jsast::while_(
+                jsast::binary(BinOp::Lt, i, nl.clone()),
+                loop_body,
+            ));
+        }
+
+        if layout.has_js_ref_cols() {
+            let mut shrink_inner = Vec::new();
+            let (bsb, sb) = self.temp(jsast::member(v.clone(), "buf"));
+            shrink_inner.push(bsb);
+            for f in &layout.fields {
+                if f.scalar.is_js_ref() {
+                    let col = jsast::member(sb.clone(), f.col_name.clone());
+                    shrink_inner.push(jsast::if_(
+                        jsast::binary(BinOp::Gt, jsast::member(col.clone(), "length"), nl.clone()),
+                        vec![jsast::assign_stmt(
+                            jsast::AssignTarget::member(col, "length"),
+                            nl.clone(),
+                        )],
+                    ));
+                }
+            }
+            setup.push(jsast::if_else(
+                jsast::binary(BinOp::Gt, nl.clone(), ol.clone()),
+                grow_body,
+                vec![jsast::if_(
+                    jsast::binary(BinOp::Lt, nl.clone(), ol),
+                    shrink_inner,
+                )],
+            ));
+        } else {
+            setup.push(jsast::if_(
+                jsast::binary(BinOp::Gt, nl.clone(), ol),
+                grow_body,
+            ));
+        }
         setup.push(jsast::assign_stmt(
             jsast::AssignTarget::member(v, "len"),
             nl,
         ));
         Ok(Some(Lowered::Done(setup)))
+    }
+
+    pub(super) fn lower_soa_vec_method_call(
+        &mut self,
+        op: &Op,
+        operation: StandardOperation,
+        args: &[ValueId],
+    ) -> Res<Option<Lowered>> {
+        if self.plans.soa.is_none_or(SoaPlan::is_empty) {
+            return Ok(None);
+        }
+        if !matches!(
+            operation,
+            StandardOperation::VecClear
+                | StandardOperation::VecTruncate
+                | StandardOperation::VecSwapRemove
+        ) {
+            return Ok(None);
+        }
+        let Some(&v_v) = args.first() else {
+            return Ok(None);
+        };
+        let arg_ty = self.ty_of(v_v)?;
+        let Some(vec_ty) = value::pointee_of(self.table, arg_ty) else {
+            return Ok(None);
+        };
+        let Some(layout) = self.soa_vec_layout(vec_ty) else {
+            return Ok(None);
+        };
+
+        match operation {
+            StandardOperation::VecClear => {
+                if args.len() != 1 {
+                    return Ok(None);
+                }
+                let mut setup = Vec::new();
+                let v_expr = self.expr_of(v_v)?;
+                let v = self.bind_temp_if_needed(v_expr, &mut setup);
+                if layout.has_js_ref_cols() {
+                    let mut body = Vec::new();
+                    let (bb, b) = self.temp(jsast::member(v.clone(), "buf"));
+                    body.push(bb);
+                    for f in &layout.fields {
+                        if f.scalar.is_js_ref() {
+                            body.push(jsast::assign_stmt(
+                                jsast::AssignTarget::member(
+                                    jsast::member(b.clone(), f.col_name.clone()),
+                                    "length",
+                                ),
+                                jsast::num(0),
+                            ));
+                        }
+                    }
+                    body.push(jsast::assign_stmt(
+                        jsast::AssignTarget::member(v.clone(), "len"),
+                        jsast::num(0),
+                    ));
+                    setup.push(jsast::if_(
+                        jsast::binary(BinOp::StrictNe, jsast::member(v, "len"), jsast::num(0)),
+                        body,
+                    ));
+                } else {
+                    setup.push(jsast::assign_stmt(
+                        jsast::AssignTarget::member(v, "len"),
+                        jsast::num(0),
+                    ));
+                }
+                Ok(Some(Lowered::Done(setup)))
+            }
+            StandardOperation::VecTruncate => {
+                let [_, n_v] = args else {
+                    return Ok(None);
+                };
+                let mut setup = Vec::new();
+                let v_expr = self.expr_of(v_v)?;
+                let v = self.bind_temp_if_needed(v_expr, &mut setup);
+                let n_expr = self.expr_of(*n_v)?;
+                let n = self.bind_atom(&mut setup, n_expr).into_expr();
+                let (bl, l) = self.temp(jsast::member(v.clone(), "len"));
+                setup.push(bl);
+                let mut body = Vec::new();
+                if layout.has_js_ref_cols() {
+                    let (bb, b) = self.temp(jsast::member(v.clone(), "buf"));
+                    body.push(bb);
+                    for f in &layout.fields {
+                        if f.scalar.is_js_ref() {
+                            let col = jsast::member(b.clone(), f.col_name.clone());
+                            body.push(jsast::if_(
+                                jsast::binary(
+                                    BinOp::Gt,
+                                    jsast::member(col.clone(), "length"),
+                                    n.clone(),
+                                ),
+                                vec![jsast::assign_stmt(
+                                    jsast::AssignTarget::member(col, "length"),
+                                    n.clone(),
+                                )],
+                            ));
+                        }
+                    }
+                }
+                body.push(jsast::assign_stmt(
+                    jsast::AssignTarget::member(v, "len"),
+                    n.clone(),
+                ));
+                setup.push(jsast::if_(jsast::binary(BinOp::Lt, n, l), body));
+                Ok(Some(Lowered::Done(setup)))
+            }
+            StandardOperation::VecSwapRemove => {
+                let [_, idx_v] = args else {
+                    return Ok(None);
+                };
+                let mut setup = Vec::new();
+                let v_expr = self.expr_of(v_v)?;
+                let v = self.bind_temp_if_needed(v_expr, &mut setup);
+                let idx_expr = self.expr_of(*idx_v)?;
+                let idx = self.bind_atom(&mut setup, idx_expr).into_expr();
+                let (bl, l) = self.temp(jsast::member(v.clone(), "len"));
+                setup.push(bl);
+                let oob_msg = jsast::binary(
+                    BinOp::Add,
+                    jsast::binary(
+                        BinOp::Add,
+                        jsast::binary(
+                            BinOp::Add,
+                            jsast::binary(
+                                BinOp::Add,
+                                jsast::string("swap_remove index (is "),
+                                idx.clone(),
+                            ),
+                            jsast::string(") should be < len (is "),
+                        ),
+                        l.clone(),
+                    ),
+                    jsast::string(")"),
+                );
+                let oob_stmt = self.vec_oob_panic_stmt(op, idx.clone(), l.clone(), oob_msg)?;
+                setup.push(jsast::if_(
+                    jsast::binary(BinOp::Ge, idx.clone(), l.clone()),
+                    vec![oob_stmt],
+                ));
+                let (bnl, nl) = self.temp(jsast::binary(BinOp::Sub, l.clone(), jsast::num(1)));
+                setup.push(bnl);
+                let (bb, b) = self.temp(jsast::member(v.clone(), "buf"));
+                setup.push(bb);
+                let elem_expr = self.soa_read_elem(layout, b.clone(), idx.clone());
+                let (be, elem) = self.temp(elem_expr);
+                setup.push(be);
+                let mut move_last = Vec::with_capacity(layout.fields.len());
+                for f in &layout.fields {
+                    let col = jsast::member(b.clone(), f.col_name.clone());
+                    move_last.push(jsast::assign_stmt(
+                        jsast::AssignTarget::index(col.clone(), idx.clone()),
+                        jsast::index(col, nl.clone()),
+                    ));
+                }
+                setup.push(jsast::if_(
+                    jsast::binary(BinOp::Lt, idx, nl.clone()),
+                    move_last,
+                ));
+                for f in &layout.fields {
+                    if f.scalar.is_js_ref() {
+                        let col = jsast::member(b.clone(), f.col_name.clone());
+                        setup.push(jsast::if_else(
+                            jsast::binary(
+                                BinOp::StrictEq,
+                                jsast::member(col.clone(), "length"),
+                                l.clone(),
+                            ),
+                            vec![jsast::expr_stmt(jsast::method_call(
+                                col.clone(),
+                                "pop",
+                                Vec::new(),
+                            ))],
+                            vec![jsast::if_(
+                                jsast::binary(
+                                    BinOp::Gt,
+                                    jsast::member(col.clone(), "length"),
+                                    nl.clone(),
+                                ),
+                                vec![jsast::assign_stmt(
+                                    jsast::AssignTarget::member(col, "length"),
+                                    nl.clone(),
+                                )],
+                            )],
+                        ));
+                    }
+                }
+                setup.push(jsast::assign_stmt(
+                    jsast::AssignTarget::member(v, "len"),
+                    nl,
+                ));
+                Ok(Some(Lowered::Value(setup, elem)))
+            }
+            _ => unreachable!("filtered above"),
+        }
     }
 
     /// Lowers universal flat `Vec<T, Global>` hooks for an SoA element type `T`.
@@ -1560,7 +2060,7 @@ impl<'a> JsCx<'a> {
                     if c == 0 {
                         return Ok(Some(Lowered::value(empty_vec_expr(layout))));
                     }
-                    if c <= u128::from(layout.max_elems) {
+                    if c <= u128::from(layout.max_elems) && (!layout.has_js_ref_cols() || c <= 4) {
                         let mut prelude = Vec::new();
                         let buf = if layout.fields.len() <= 4 {
                             inline_alloc_cols_with_prelude(self, layout, c as u64, &mut prelude)
@@ -1570,13 +2070,21 @@ impl<'a> JsCx<'a> {
                                 vec![jsast::num(c as f64)],
                             )
                         };
-                        let has_non_zero =
-                            layout.fields.iter().any(|f| f.non_zero_zeroed.is_some());
-                        let buf = if has_non_zero {
+                        let needs_post_init = layout.has_js_ref_cols()
+                            || layout.fields.iter().any(|f| f.non_zero_zeroed.is_some());
+                        let buf = if needs_post_init {
                             let (bb, b) = self.temp(buf);
                             prelude.push(bb);
                             for f in &layout.fields {
-                                if let Some(z) = f.non_zero_zeroed {
+                                if f.scalar.is_js_ref() {
+                                    for _ in 0..c {
+                                        prelude.push(jsast::expr_stmt(jsast::method_call(
+                                            jsast::member(b.clone(), f.col_name.clone()),
+                                            "push",
+                                            vec![Expr::Null],
+                                        )));
+                                    }
+                                } else if let Some(z) = f.non_zero_zeroed {
                                     prelude.push(jsast::expr_stmt(jsast::method_call(
                                         jsast::member(b.clone(), f.col_name.clone()),
                                         "fill",
@@ -1631,12 +2139,23 @@ impl<'a> JsCx<'a> {
         self.collect_agg_leaf_exprs(layout, &layout.root, elem, false, setup, &mut leaves);
         leaves.sort_by_key(|(col_idx, _)| *col_idx);
         for (col_idx, rhs) in leaves {
+            let f = &layout.fields[col_idx];
+            if f.scalar.is_js_ref() {
+                setup.push(jsast::expr_stmt(jsast::method_call(
+                    jsast::member(b.clone(), f.col_name.clone()),
+                    "push",
+                    vec![rhs],
+                )));
+                continue;
+            }
             if is_pos_zero(&rhs) {
                 continue;
             }
-            let col_name = layout.fields[col_idx].col_name.clone();
             setup.push(jsast::assign_stmt(
-                jsast::AssignTarget::index(jsast::member(b.clone(), col_name), idx.clone()),
+                jsast::AssignTarget::index(
+                    jsast::member(b.clone(), f.col_name.clone()),
+                    idx.clone(),
+                ),
                 rhs,
             ));
         }
@@ -1707,11 +2226,41 @@ impl<'a> JsCx<'a> {
                 );
                 leaves.sort_by_key(|(col_idx, _)| *col_idx);
                 let b = self.alloc_soa_vec_cols(layout, len, &mut setup);
+                let mut js_ref_repeats = Vec::new();
                 for (col_idx, rhs) in leaves {
+                    let f = &layout.fields[col_idx];
+                    let col = jsast::member(b.clone(), f.col_name.clone());
+                    if f.scalar.is_js_ref() {
+                        if len == 1 {
+                            setup.push(jsast::expr_stmt(jsast::method_call(
+                                col,
+                                "push",
+                                vec![rhs],
+                            )));
+                        } else if len <= 4 {
+                            let val = if is_pure_atom(&rhs) {
+                                rhs
+                            } else {
+                                let (bind, id) = self.temp(rhs);
+                                setup.push(bind);
+                                id
+                            };
+                            for _ in 0..len {
+                                setup.push(jsast::expr_stmt(jsast::method_call(
+                                    col.clone(),
+                                    "push",
+                                    vec![val.clone()],
+                                )));
+                            }
+                        } else {
+                            let val = self.bind_atom(&mut setup, rhs).into_expr();
+                            js_ref_repeats.push((f.col_name.clone(), val));
+                        }
+                        continue;
+                    }
                     if is_pos_zero(&rhs) {
                         continue;
                     }
-                    let col = jsast::member(b.clone(), layout.fields[col_idx].col_name.clone());
                     if len == 1 {
                         setup.push(jsast::assign_stmt(
                             jsast::AssignTarget::index(col, jsast::num(0)),
@@ -1735,6 +2284,28 @@ impl<'a> JsCx<'a> {
                         setup.push(jsast::expr_stmt(jsast::method_call(col, "fill", vec![rhs])));
                     }
                 }
+                if !js_ref_repeats.is_empty() {
+                    let (bi, i_name) = self.temp_var(jsast::num(0));
+                    let i = jsast::id(i_name.clone());
+                    setup.push(bi);
+                    let mut loop_body = Vec::with_capacity(js_ref_repeats.len() + 1);
+                    for (col_name, val) in js_ref_repeats {
+                        loop_body.push(jsast::expr_stmt(jsast::method_call(
+                            jsast::member(b.clone(), col_name),
+                            "push",
+                            vec![val],
+                        )));
+                    }
+                    loop_body.push(jsast::expr_stmt(jsast::compound_assign(
+                        CompoundOp::Add,
+                        jsast::AssignTarget::ident(i_name),
+                        jsast::num(1),
+                    )));
+                    setup.push(jsast::while_(
+                        jsast::binary(BinOp::Lt, i, jsast::num(len as f64)),
+                        loop_body,
+                    ));
+                }
                 Ok(Some(Lowered::Value(
                     setup,
                     jsast::object_of(vec![("buf", b), ("len", jsast::num(len as f64))]),
@@ -1754,6 +2325,13 @@ impl<'a> JsCx<'a> {
                 let direct_writes =
                     len <= 16 && len.saturating_mul(layout.fields.len() as u64) <= 64;
                 for (f, vals) in layout.fields.iter().zip(per_col) {
+                    if f.scalar.is_js_ref() {
+                        setup.push(jsast::assign_stmt(
+                            jsast::AssignTarget::member_prop(b.clone(), col_prop(&f.col_name)),
+                            jsast::array(vals),
+                        ));
+                        continue;
+                    }
                     if vals.iter().all(is_pos_zero) {
                         continue;
                     }
@@ -1908,7 +2486,7 @@ impl<'a> JsCx<'a> {
 
     fn lower_soa_vec_index_slice(
         &mut self,
-        _layout: &SoaLayout,
+        layout: &SoaLayout,
         operation: StandardOperation,
         args: &[ValueId],
     ) -> Res<Option<Lowered>> {
@@ -1918,8 +2496,9 @@ impl<'a> JsCx<'a> {
         match operation {
             StandardOperation::NativeVecCapacity => {
                 let v = self.expr_of(*v_v)?;
+                let cap_col = layout.cap_col_name();
                 Ok(Some(Lowered::value(jsast::member(
-                    jsast::member(jsast::member(v, "buf"), "f0"),
+                    jsast::member(jsast::member(v, "buf"), cap_col),
                     "length",
                 ))))
             }
@@ -1966,12 +2545,13 @@ impl<'a> JsCx<'a> {
                 let used = self.bind_atom(&mut setup, used_expr);
                 let add_expr = self.expr_of(*add_v)?;
                 let add = self.bind_atom(&mut setup, add_expr);
+                let cap_col = layout.cap_col_name();
                 setup.push(jsast::if_(
                     jsast::binary(
                         BinOp::Gt,
                         jsast::binary(BinOp::Add, used.to_expr(), add.to_expr()),
                         jsast::member(
-                            jsast::member(jsast::member(v.clone(), "buf"), "f0"),
+                            jsast::member(jsast::member(v.clone(), "buf"), cap_col),
                             "length",
                         ),
                     ),
@@ -2049,18 +2629,59 @@ impl<'a> JsCx<'a> {
                 let (bb, b_name) = self.temp_var(jsast::member(v.clone(), "buf"));
                 let b = jsast::id(b_name.clone());
                 setup.push(bb);
+                let cap_col = layout.cap_col_name();
                 setup.push(jsast::if_(
                     jsast::binary(
                         BinOp::StrictEq,
                         l.clone(),
-                        jsast::member(jsast::member(b.clone(), "f0"), "length"),
+                        jsast::member(jsast::member(b.clone(), cap_col), "length"),
                     ),
                     vec![jsast::assign_stmt(
                         jsast::AssignTarget::ident(b_name),
                         jsast::call(jsast::id(layout.grow_name.as_str()), vec![v.clone()]),
                     )],
                 ));
-                setup.extend(self.soa_write_elem(layout, b.clone(), l.clone(), val_expr)?);
+                if layout.has_js_ref_cols() {
+                    let mut leaves = Vec::with_capacity(layout.fields.len());
+                    self.collect_agg_leaf_exprs(
+                        layout,
+                        &layout.root,
+                        val_expr,
+                        false,
+                        &mut setup,
+                        &mut leaves,
+                    );
+                    leaves.sort_by_key(|(col_idx, _)| *col_idx);
+                    for (col_idx, rhs) in leaves {
+                        let f = &layout.fields[col_idx];
+                        let col = jsast::member(b.clone(), f.col_name.clone());
+                        if f.scalar.is_js_ref() {
+                            setup.push(jsast::if_else(
+                                jsast::binary(
+                                    BinOp::StrictEq,
+                                    l.clone(),
+                                    jsast::member(col.clone(), "length"),
+                                ),
+                                vec![jsast::expr_stmt(jsast::method_call(
+                                    col.clone(),
+                                    "push",
+                                    vec![rhs.clone()],
+                                ))],
+                                vec![jsast::assign_stmt(
+                                    jsast::AssignTarget::index(col, l.clone()),
+                                    rhs,
+                                )],
+                            ));
+                        } else {
+                            setup.push(jsast::assign_stmt(
+                                jsast::AssignTarget::index(col, l.clone()),
+                                rhs,
+                            ));
+                        }
+                    }
+                } else {
+                    setup.extend(self.soa_write_elem(layout, b.clone(), l.clone(), val_expr)?);
+                }
                 setup.push(jsast::assign_stmt(
                     jsast::AssignTarget::member(v, "len"),
                     jsast::binary(BinOp::Add, l.clone(), jsast::num(1)),
@@ -2123,10 +2744,13 @@ impl<'a> JsCx<'a> {
         let res_name = self.alloc_temp();
         let res_id = jsast::id(res_name.clone());
 
+        let (b_ol, ol) = self.temp(jsast::member(v.clone(), "len"));
+        setup.push(b_ol);
+
         let mut some_body = Vec::new();
         let (bl, l) = self.temp(jsast::binary(
             BinOp::UShr,
-            jsast::binary(BinOp::Sub, jsast::member(v.clone(), "len"), jsast::num(1)),
+            jsast::binary(BinOp::Sub, ol.clone(), jsast::num(1)),
             jsast::num(0),
         ));
         some_body.push(bl);
@@ -2134,9 +2758,9 @@ impl<'a> JsCx<'a> {
             jsast::AssignTarget::member(v.clone(), "len"),
             l.clone(),
         ));
-        let (bb, b) = self.temp(jsast::member(v.clone(), "buf"));
+        let (bb, b) = self.temp(jsast::member(v, "buf"));
         some_body.push(bb);
-        let elem_expr = self.soa_read_elem(layout, b, l);
+        let elem_expr = self.soa_read_elem(layout, b.clone(), l.clone());
         let some_fields = match value::key_name(self.interns, some_key) {
             Some(k) => vec![(k, elem_expr)],
             None => Vec::new(),
@@ -2149,9 +2773,33 @@ impl<'a> JsCx<'a> {
             jsast::AssignTarget::ident(res_name.clone()),
             some_expr,
         ));
+        for f in &layout.fields {
+            if f.scalar.is_js_ref() {
+                let col = jsast::member(b.clone(), f.col_name.clone());
+                some_body.push(jsast::if_else(
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::member(col.clone(), "length"),
+                        ol.clone(),
+                    ),
+                    vec![jsast::expr_stmt(jsast::method_call(
+                        col.clone(),
+                        "pop",
+                        Vec::new(),
+                    ))],
+                    vec![jsast::if_(
+                        jsast::binary(BinOp::Gt, jsast::member(col.clone(), "length"), l.clone()),
+                        vec![jsast::assign_stmt(
+                            jsast::AssignTarget::member(col, "length"),
+                            l.clone(),
+                        )],
+                    )],
+                ));
+            }
+        }
 
         setup.push(jsast::if_else(
-            jsast::binary(BinOp::StrictEq, jsast::member(v, "len"), jsast::num(0)),
+            jsast::binary(BinOp::StrictEq, ol, jsast::num(0)),
             vec![jsast::assign_stmt(
                 jsast::AssignTarget::ident(res_name),
                 none_expr,
@@ -2502,33 +3150,51 @@ fn col_alloc_object(layout: &SoaLayout, size_arg: &Expr) -> Expr {
         .fields
         .iter()
         .map(|f| {
-            (
-                f.col_name.clone(),
-                jsast::new(jsast::id(f.scalar.ta_ctor()), vec![size_arg.clone()]),
-            )
+            let init = if f.scalar.is_js_ref() {
+                jsast::array(Vec::new())
+            } else {
+                jsast::new(jsast::id(f.scalar.ta_ctor()), vec![size_arg.clone()])
+            };
+            (f.col_name.clone(), init)
         })
         .collect();
     jsast::object(entries)
 }
 
 fn reserve_copy_stmts(layout: &SoaLayout) -> Vec<Stmt> {
-    layout
-        .fields
-        .iter()
-        .map(|f| {
-            let old_col = jsast::member(jsast::id("old"), f.col_name.clone());
+    let mut out = Vec::with_capacity(layout.fields.len() * 2);
+    for f in &layout.fields {
+        let old_col = jsast::member(jsast::id("old"), f.col_name.clone());
+        if f.scalar.is_js_ref() {
+            out.push(jsast::if_(
+                jsast::binary(
+                    BinOp::Gt,
+                    jsast::member(old_col.clone(), "length"),
+                    jsast::id("used"),
+                ),
+                vec![jsast::assign_stmt(
+                    jsast::AssignTarget::member(old_col.clone(), "length"),
+                    jsast::id("used"),
+                )],
+            ));
+            out.push(jsast::assign_stmt(
+                jsast::AssignTarget::member_prop(jsast::id("nb"), col_prop(&f.col_name)),
+                old_col,
+            ));
+        } else {
             let src = jsast::cond(
                 jsast::binary(BinOp::StrictEq, jsast::id("used"), jsast::id("cap")),
                 old_col.clone(),
                 jsast::method_call(old_col, "subarray", vec![jsast::num(0), jsast::id("used")]),
             );
-            jsast::expr_stmt(jsast::method_call(
+            out.push(jsast::expr_stmt(jsast::method_call(
                 jsast::member(jsast::id("nb"), f.col_name.clone()),
                 "set",
                 vec![src],
-            ))
-        })
-        .collect()
+            )));
+        }
+    }
+    out
 }
 
 fn emit_soa_helpers(
@@ -2596,18 +3262,20 @@ fn build_soa_alloc_helper(layout: &SoaLayout) -> LinkItem {
             .iter()
             .enumerate()
             .map(|(idx, f)| {
-                let off_expr = if offsets[idx] == 0 {
-                    jsast::num(0)
-                } else {
-                    jsast::binary(BinOp::Mul, jsast::id("n"), jsast::num(offsets[idx] as f64))
-                };
-                (
-                    f.col_name.clone(),
+                let init = if let Some(stride_off) = offsets[idx] {
+                    let off_expr = if stride_off == 0 {
+                        jsast::num(0)
+                    } else {
+                        jsast::binary(BinOp::Mul, jsast::id("n"), jsast::num(stride_off as f64))
+                    };
                     jsast::new(
                         jsast::id(f.scalar.ta_ctor()),
                         vec![jsast::id("ab"), off_expr, jsast::id("n")],
-                    ),
-                )
+                    )
+                } else {
+                    jsast::array(Vec::new())
+                };
+                (f.col_name.clone(), init)
             })
             .collect();
         body.push(jsast::ret(jsast::object(entries)));
@@ -2624,7 +3292,7 @@ fn build_soa_alloc_helper(layout: &SoaLayout) -> LinkItem {
 }
 
 fn build_soa_zeroed_helper(layout: &SoaLayout) -> LinkItem {
-    let fills: Vec<Stmt> = layout
+    let mut fills: Vec<Stmt> = layout
         .fields
         .iter()
         .filter_map(|f| {
@@ -2636,6 +3304,28 @@ fn build_soa_zeroed_helper(layout: &SoaLayout) -> LinkItem {
             )))
         })
         .collect();
+    if layout.has_js_ref_cols() {
+        let mut loop_body = Vec::new();
+        for f in &layout.fields {
+            if f.scalar.is_js_ref() {
+                loop_body.push(jsast::expr_stmt(jsast::method_call(
+                    jsast::member(jsast::id("b"), f.col_name.clone()),
+                    "push",
+                    vec![Expr::Null],
+                )));
+            }
+        }
+        loop_body.push(jsast::expr_stmt(jsast::compound_assign(
+            CompoundOp::Add,
+            jsast::AssignTarget::ident("i"),
+            jsast::num(1),
+        )));
+        fills.push(jsast::let_("i", jsast::num(0)));
+        fills.push(jsast::while_(
+            jsast::binary(BinOp::Lt, jsast::id("i"), jsast::id("n")),
+            loop_body,
+        ));
+    }
     let empty_vec = jsast::object_of(vec![
         ("buf", jsast::id(layout.empty_name.as_str())),
         ("len", jsast::num(0)),
@@ -2671,24 +3361,31 @@ fn build_soa_zeroed_helper(layout: &SoaLayout) -> LinkItem {
 }
 
 fn build_soa_grow_helper(layout: &SoaLayout) -> LinkItem {
-    let first_col = layout.fields[SoaColIdx(0)].col_name.as_str();
+    let cap_col = layout.cap_col_name();
     let max_elems = jsast::num(layout.max_elems as f64);
     let copy_stmts: Vec<Stmt> = layout
         .fields
         .iter()
         .map(|f| {
-            jsast::expr_stmt(jsast::method_call(
-                jsast::member(jsast::id("nb"), f.col_name.clone()),
-                "set",
-                vec![jsast::member(jsast::id("old"), f.col_name.clone())],
-            ))
+            if f.scalar.is_js_ref() {
+                jsast::assign_stmt(
+                    jsast::AssignTarget::member_prop(jsast::id("nb"), col_prop(&f.col_name)),
+                    jsast::member(jsast::id("old"), f.col_name.clone()),
+                )
+            } else {
+                jsast::expr_stmt(jsast::method_call(
+                    jsast::member(jsast::id("nb"), f.col_name.clone()),
+                    "set",
+                    vec![jsast::member(jsast::id("old"), f.col_name.clone())],
+                ))
+            }
         })
         .collect();
     let body = vec![
         jsast::const_("old", jsast::member(jsast::id("v"), "buf")),
         jsast::const_(
             "cap",
-            jsast::member(jsast::member(jsast::id("old"), first_col), "length"),
+            jsast::member(jsast::member(jsast::id("old"), cap_col), "length"),
         ),
         jsast::let_(
             "next",
@@ -2738,7 +3435,7 @@ fn build_soa_grow_helper(layout: &SoaLayout) -> LinkItem {
 }
 
 fn build_soa_reserve_helper(layout: &SoaLayout, fallible: bool) -> LinkItem {
-    let first_col = layout.fields[SoaColIdx(0)].col_name.as_str();
+    let cap_col = layout.cap_col_name();
     let max_elems = jsast::num(layout.max_elems as f64);
     let mut body = vec![
         jsast::const_(
@@ -2756,7 +3453,7 @@ fn build_soa_reserve_helper(layout: &SoaLayout, fallible: bool) -> LinkItem {
         jsast::const_("old", jsast::member(jsast::id("v"), "buf")),
         jsast::const_(
             "cap",
-            jsast::member(jsast::member(jsast::id("old"), first_col), "length"),
+            jsast::member(jsast::member(jsast::id("old"), cap_col), "length"),
         ),
         jsast::if_(
             jsast::binary(BinOp::Le, jsast::id("req"), jsast::id("cap")),
@@ -2797,7 +3494,11 @@ fn build_soa_reserve_helper(layout: &SoaLayout, fallible: bool) -> LinkItem {
             ),
         ),
         jsast::if_(
-            jsast::binary(BinOp::Gt, jsast::id("used"), jsast::num(0)),
+            jsast::binary(
+                BinOp::And,
+                jsast::binary(BinOp::Gt, jsast::id("used"), jsast::num(0)),
+                jsast::binary(BinOp::Gt, jsast::id("cap"), jsast::num(0)),
+            ),
             reserve_copy_stmts(layout),
         ),
         jsast::assign_stmt(
@@ -2827,14 +3528,14 @@ fn build_soa_reserve_helper(layout: &SoaLayout, fallible: bool) -> LinkItem {
 }
 
 fn build_soa_shrink_helper(layout: &SoaLayout) -> LinkItem {
-    let first_col = layout.fields[SoaColIdx(0)].col_name.as_str();
+    let cap_col = layout.cap_col_name();
     let mut body = vec![
         jsast::const_("old", jsast::member(jsast::id("v"), "buf")),
         jsast::if_(
             jsast::binary(
                 BinOp::Ge,
                 jsast::id("target"),
-                jsast::member(jsast::member(jsast::id("old"), first_col), "length"),
+                jsast::member(jsast::member(jsast::id("old"), cap_col), "length"),
             ),
             vec![jsast::ret_void()],
         ),
@@ -2858,15 +3559,26 @@ fn build_soa_shrink_helper(layout: &SoaLayout) -> LinkItem {
             ),
         ));
         for f in &layout.fields {
-            body.push(jsast::expr_stmt(jsast::method_call(
-                jsast::member(jsast::id("nb"), f.col_name.clone()),
-                "set",
-                vec![jsast::method_call(
-                    jsast::member(jsast::id("old"), f.col_name.clone()),
-                    "subarray",
-                    vec![jsast::num(0), jsast::id("target")],
-                )],
-            )));
+            if f.scalar.is_js_ref() {
+                body.push(jsast::assign_stmt(
+                    jsast::AssignTarget::member_prop(jsast::id("nb"), col_prop(&f.col_name)),
+                    jsast::method_call(
+                        jsast::member(jsast::id("old"), f.col_name.clone()),
+                        "slice",
+                        vec![jsast::num(0), jsast::id("target")],
+                    ),
+                ));
+            } else {
+                body.push(jsast::expr_stmt(jsast::method_call(
+                    jsast::member(jsast::id("nb"), f.col_name.clone()),
+                    "set",
+                    vec![jsast::method_call(
+                        jsast::member(jsast::id("old"), f.col_name.clone()),
+                        "subarray",
+                        vec![jsast::num(0), jsast::id("target")],
+                    )],
+                )));
+            }
         }
         body.push(jsast::assign_stmt(
             jsast::AssignTarget::member(jsast::id("v"), "buf"),
@@ -2903,32 +3615,37 @@ fn build_soa_shrink_helper(layout: &SoaLayout) -> LinkItem {
 }
 
 fn build_soa_copy_helper(layout: &SoaLayout) -> LinkItem {
-    let first_col = layout.fields[SoaColIdx(0)].col_name.as_str();
-    let mut same_buf = Vec::with_capacity(layout.fields.len() + 1);
+    let cap_col = layout.cap_col_name();
+    let mut same_buf = Vec::with_capacity(layout.fields.len() + 3);
     same_buf.push(jsast::if_(
         jsast::binary(BinOp::StrictEq, jsast::id("doff"), jsast::id("soff")),
         vec![jsast::ret_void()],
     ));
-    let mut diff_ta = Vec::with_capacity(layout.fields.len());
+    let mut diff_ta = Vec::with_capacity(layout.fields.len() + 3);
     let mut arr_loop_body = Vec::with_capacity(layout.fields.len() + 1);
+    let mut js_ref_cols: Vec<String> = Vec::new();
     for f in &layout.fields {
-        same_buf.push(jsast::expr_stmt(jsast::method_call(
-            jsast::member(jsast::id("db"), f.col_name.clone()),
-            "copyWithin",
-            vec![jsast::id("doff"), jsast::id("soff"), jsast::id("end")],
-        )));
-        diff_ta.push(jsast::expr_stmt(jsast::method_call(
-            jsast::member(jsast::id("db"), f.col_name.clone()),
-            "set",
-            vec![
-                jsast::method_call(
-                    jsast::member(jsast::id("sb"), f.col_name.clone()),
-                    "subarray",
-                    vec![jsast::id("soff"), jsast::id("end")],
-                ),
-                jsast::id("doff"),
-            ],
-        )));
+        if f.scalar.is_js_ref() {
+            js_ref_cols.push(f.col_name.clone());
+        } else {
+            same_buf.push(jsast::expr_stmt(jsast::method_call(
+                jsast::member(jsast::id("db"), f.col_name.clone()),
+                "copyWithin",
+                vec![jsast::id("doff"), jsast::id("soff"), jsast::id("end")],
+            )));
+            diff_ta.push(jsast::expr_stmt(jsast::method_call(
+                jsast::member(jsast::id("db"), f.col_name.clone()),
+                "set",
+                vec![
+                    jsast::method_call(
+                        jsast::member(jsast::id("sb"), f.col_name.clone()),
+                        "subarray",
+                        vec![jsast::id("soff"), jsast::id("end")],
+                    ),
+                    jsast::id("doff"),
+                ],
+            )));
+        }
         arr_loop_body.push(jsast::assign_stmt(
             jsast::AssignTarget::index(
                 jsast::member(jsast::id("db"), f.col_name.clone()),
@@ -2938,6 +3655,116 @@ fn build_soa_copy_helper(layout: &SoaLayout) -> LinkItem {
                 jsast::member(jsast::id("sb"), f.col_name.clone()),
                 jsast::binary(BinOp::Add, jsast::id("soff"), jsast::id("i")),
             ),
+        ));
+    }
+    if !js_ref_cols.is_empty() {
+        // Same-buffer JsRef copy cannot use `Array.prototype.copyWithin` (which truncates at
+        // `arr.length` and drops right-shifted elements). Keep `PACKED_ELEMENTS` on right-shift
+        // by padding to `doff + count` with `.push(undefined)` before copying backward.
+        let mut fwd_body = Vec::with_capacity(js_ref_cols.len() + 1);
+        let mut bwd_pad = Vec::with_capacity(js_ref_cols.len() + 2);
+        let mut bwd_body = Vec::with_capacity(js_ref_cols.len() + 1);
+        let mut diff_js_body = Vec::with_capacity(js_ref_cols.len() + 1);
+        bwd_pad.push(jsast::const_(
+            "tlen",
+            jsast::binary(BinOp::Add, jsast::id("doff"), jsast::id("count")),
+        ));
+        for col_name in &js_ref_cols {
+            let db_col = jsast::member(jsast::id("db"), col_name.clone());
+            let sb_col = jsast::member(jsast::id("sb"), col_name.clone());
+            fwd_body.push(jsast::assign_stmt(
+                jsast::AssignTarget::index(
+                    db_col.clone(),
+                    jsast::binary(BinOp::Add, jsast::id("doff"), jsast::id("i")),
+                ),
+                jsast::index(
+                    db_col.clone(),
+                    jsast::binary(BinOp::Add, jsast::id("soff"), jsast::id("i")),
+                ),
+            ));
+            bwd_pad.push(jsast::while_(
+                jsast::binary(
+                    BinOp::Lt,
+                    jsast::member(db_col.clone(), "length"),
+                    jsast::id("tlen"),
+                ),
+                vec![jsast::expr_stmt(jsast::method_call(
+                    db_col.clone(),
+                    "push",
+                    vec![jsast::undefined()],
+                ))],
+            ));
+            bwd_body.push(jsast::assign_stmt(
+                jsast::AssignTarget::index(
+                    db_col.clone(),
+                    jsast::binary(BinOp::Add, jsast::id("doff"), jsast::id("i")),
+                ),
+                jsast::index(
+                    db_col.clone(),
+                    jsast::binary(BinOp::Add, jsast::id("soff"), jsast::id("i")),
+                ),
+            ));
+            diff_ta.push(jsast::while_(
+                jsast::binary(
+                    BinOp::Lt,
+                    jsast::member(db_col.clone(), "length"),
+                    jsast::id("doff"),
+                ),
+                vec![jsast::expr_stmt(jsast::method_call(
+                    db_col.clone(),
+                    "push",
+                    vec![jsast::undefined()],
+                ))],
+            ));
+            diff_js_body.push(jsast::assign_stmt(
+                jsast::AssignTarget::index(
+                    db_col,
+                    jsast::binary(BinOp::Add, jsast::id("doff"), jsast::id("i")),
+                ),
+                jsast::index(
+                    sb_col,
+                    jsast::binary(BinOp::Add, jsast::id("soff"), jsast::id("i")),
+                ),
+            ));
+        }
+        fwd_body.push(jsast::expr_stmt(jsast::compound_assign(
+            CompoundOp::Add,
+            jsast::AssignTarget::ident("i"),
+            jsast::num(1),
+        )));
+        bwd_body.push(jsast::expr_stmt(jsast::compound_assign(
+            CompoundOp::Sub,
+            jsast::AssignTarget::ident("i"),
+            jsast::num(1),
+        )));
+        bwd_pad.push(jsast::let_(
+            "i",
+            jsast::binary(BinOp::Sub, jsast::id("count"), jsast::num(1)),
+        ));
+        bwd_pad.push(jsast::while_(
+            jsast::binary(BinOp::Ge, jsast::id("i"), jsast::num(0)),
+            bwd_body,
+        ));
+        same_buf.push(jsast::if_else(
+            jsast::binary(BinOp::Lt, jsast::id("doff"), jsast::id("soff")),
+            vec![
+                jsast::let_("i", jsast::num(0)),
+                jsast::while_(
+                    jsast::binary(BinOp::Lt, jsast::id("i"), jsast::id("count")),
+                    fwd_body,
+                ),
+            ],
+            bwd_pad,
+        ));
+        diff_js_body.push(jsast::expr_stmt(jsast::compound_assign(
+            CompoundOp::Add,
+            jsast::AssignTarget::ident("i"),
+            jsast::num(1),
+        )));
+        diff_ta.push(jsast::let_("i", jsast::num(0)));
+        diff_ta.push(jsast::while_(
+            jsast::binary(BinOp::Lt, jsast::id("i"), jsast::id("count")),
+            diff_js_body,
         ));
     }
     arr_loop_body.push(jsast::expr_stmt(jsast::compound_assign(
@@ -2957,12 +3784,12 @@ fn build_soa_copy_helper(layout: &SoaLayout) -> LinkItem {
         jsast::method_call(
             jsast::id("Array"),
             "isArray",
-            vec![jsast::member(jsast::id("db"), first_col)],
+            vec![jsast::member(jsast::id("db"), cap_col)],
         ),
         jsast::method_call(
             jsast::id("Array"),
             "isArray",
-            vec![jsast::member(jsast::id("sb"), first_col)],
+            vec![jsast::member(jsast::id("sb"), cap_col)],
         ),
     );
     let body = vec![
@@ -3046,6 +3873,8 @@ mod tests {
                     ty: TypeId(2),
                     scalar: SoaScalar::U16,
                     non_zero_zeroed: None,
+                    is_heap_smi_u32: false,
+                    null_zeroed: false,
                 },
                 SoaField {
                     field_path: vec![1],
@@ -3053,6 +3882,8 @@ mod tests {
                     ty: TypeId(3),
                     scalar: SoaScalar::U32,
                     non_zero_zeroed: None,
+                    is_heap_smi_u32: false,
+                    null_zeroed: false,
                 },
             ]),
             elem_size: NonZeroU64::new(8).expect("non-zero"),
@@ -3133,6 +3964,8 @@ mod tests {
                 ty: TypeId(2),
                 scalar: SoaScalar::Bool,
                 non_zero_zeroed: None,
+                is_heap_smi_u32: false,
+                null_zeroed: false,
             },
             SoaField {
                 field_path: vec![1],
@@ -3140,6 +3973,8 @@ mod tests {
                 ty: TypeId(3),
                 scalar: SoaScalar::U16,
                 non_zero_zeroed: None,
+                is_heap_smi_u32: false,
+                null_zeroed: false,
             },
             SoaField {
                 field_path: vec![2],
@@ -3147,6 +3982,8 @@ mod tests {
                 ty: TypeId(4),
                 scalar: SoaScalar::F64,
                 non_zero_zeroed: None,
+                is_heap_smi_u32: false,
+                null_zeroed: false,
             },
             SoaField {
                 field_path: vec![3],
@@ -3154,6 +3991,8 @@ mod tests {
                 ty: TypeId(5),
                 scalar: SoaScalar::SmiU32,
                 non_zero_zeroed: None,
+                is_heap_smi_u32: true,
+                null_zeroed: false,
             },
         ]);
         let layout = SoaLayout {
@@ -3185,12 +4024,12 @@ mod tests {
         // Total stride = 8 + 4 + 2 + 1 = 15.
         assert_eq!(stride, 15);
         // Descending order places: f2 (F64) @ 0, f3 (SmiU32) @ 8, f1 (U16) @ 12, f0 (Bool) @ 14.
-        assert_eq!(offsets, vec![14, 12, 0, 8]);
+        assert_eq!(offsets, vec![Some(14), Some(12), Some(0), Some(8)]);
         // Every column byte offset `n * off` is naturally aligned for odd `n` (1, 3, 7).
         for n in [1u64, 3, 7, 13] {
             for (idx, f) in layout.fields.iter().enumerate() {
-                let align = soa_scalar_bytes(f.scalar);
-                assert_eq!((n * offsets[idx]) % align, 0);
+                let align = soa_scalar_bytes(f.scalar).expect("typed array scalar");
+                assert_eq!((n * offsets[idx].expect("offset")) % align, 0);
             }
         }
 
@@ -3253,6 +4092,8 @@ mod tests {
                     ty: TypeId(2),
                     scalar: SoaScalar::F64,
                     non_zero_zeroed: None,
+                    is_heap_smi_u32: false,
+                    null_zeroed: false,
                 },
                 SoaField {
                     field_path: vec![1],
@@ -3260,6 +4101,8 @@ mod tests {
                     ty: TypeId(3),
                     scalar: SoaScalar::F64,
                     non_zero_zeroed: None,
+                    is_heap_smi_u32: false,
+                    null_zeroed: false,
                 },
             ]),
             elem_size: NonZeroU64::new(16).expect("non-zero"),
@@ -3592,6 +4435,8 @@ mod tests {
                     ty: t_u32,
                     scalar: SoaScalar::U32,
                     non_zero_zeroed: None,
+                    is_heap_smi_u32: false,
+                    null_zeroed: false,
                 },
                 SoaField {
                     field_path: vec![1],
@@ -3599,6 +4444,8 @@ mod tests {
                     ty: t_u32,
                     scalar: SoaScalar::U32,
                     non_zero_zeroed: None,
+                    is_heap_smi_u32: false,
+                    null_zeroed: false,
                 },
             ]),
             elem_size: NonZeroU64::new(8).expect("non-zero"),

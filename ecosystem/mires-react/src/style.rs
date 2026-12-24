@@ -285,11 +285,32 @@ impl Classes {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn trim_class_fallback(class: &str) -> &str {
+    class.trim()
+}
+
+#[inline]
 fn push_non_empty_class(buf: &mut String, class: &str) {
-    let trimmed = class.trim();
-    if trimmed.is_empty() {
+    let bytes = class.as_bytes();
+    if bytes.is_empty() {
         return;
     }
+    // Fast path: non-empty ASCII class names with printable non-space boundary bytes (`0x21..=0x7F`)
+    // cannot have leading or trailing Unicode whitespace, avoiding `str::trim()`'s `CharIndices`
+    // searcher on static/common class tokens.
+    let first = bytes[0];
+    let last = bytes[bytes.len() - 1];
+    let trimmed = if first > b' ' && first < 0x80 && last > b' ' && last < 0x80 {
+        class
+    } else {
+        let t = trim_class_fallback(class);
+        if t.is_empty() {
+            return;
+        }
+        t
+    };
     if !buf.is_empty() {
         buf.push(' ');
     }
@@ -486,5 +507,19 @@ mod tests {
             .push_if(true, "open")
             .push_if(false, "closed");
         assert_eq!(builder.finish(), "card open");
+
+        // ASCII whitespace, non-ASCII Unicode whitespace, and non-ASCII class tokens.
+        assert_eq!(
+            classes!(
+                "  leading",
+                "trailing\t\n",
+                "\u{00A0}\u{3000}",
+                "\u{00A0}nbsp-trimmed\u{2000}",
+                "café",
+                "a",
+                "\x0b\x0c",
+            ),
+            "leading trailing nbsp-trimmed café a"
+        );
     }
 }

@@ -618,6 +618,72 @@ pub(super) fn peel_affine_under<D: IntDomain>(
                     _ => break,
                 }
             }
+            OpKind::Field {
+                base,
+                variant: None,
+                field: 0,
+            } => {
+                let Some(OpKind::Binary { op, l, r, ty }) =
+                    unsigned.def_kind(func, unsigned.canon(*base))
+                else {
+                    break;
+                };
+                let Some((signed, bits)) = table.int_info(*ty) else {
+                    break;
+                };
+                if signed != D::IS_SIGNED {
+                    break;
+                }
+                let point_of = |side: ValueId| -> Option<D::Scalar> {
+                    if let Some(OpKind::Const(ConstTree::Scalar { bits: raw, width })) =
+                        unsigned.def_kind(func, unsigned.canon(side))
+                    {
+                        return Some(D::decode_scalar(*raw, width.bytes(), bits));
+                    }
+                    interval_of(side).and_then(|iv| {
+                        let lo = D::lo(iv);
+                        (lo == D::hi(iv)).then_some(lo)
+                    })
+                };
+                match op {
+                    BinaryOp::AddWithOverflow => {
+                        let (base_v, k) = match (point_of(*l), point_of(*r)) {
+                            (None, Some(k)) => (*l, k),
+                            (Some(k), None) => (*r, k),
+                            _ => break,
+                        };
+                        let Some(iv) = interval_of(base_v) else {
+                            break;
+                        };
+                        let Some(k_i) = D::checked_peel_add(iv, k, bits) else {
+                            break;
+                        };
+                        let Some(total) = offset.checked_add(k_i) else {
+                            break;
+                        };
+                        offset = total;
+                        at = base_v;
+                    }
+                    BinaryOp::SubWithOverflow => {
+                        let Some(k) = point_of(*r) else { break };
+                        if point_of(*l).is_some() {
+                            break;
+                        }
+                        let Some(iv) = interval_of(*l) else {
+                            break;
+                        };
+                        let Some(k_i) = D::checked_peel_sub(iv, k, bits) else {
+                            break;
+                        };
+                        let Some(total) = offset.checked_sub(k_i) else {
+                            break;
+                        };
+                        offset = total;
+                        at = *l;
+                    }
+                    _ => break,
+                }
+            }
             _ => break,
         }
     }

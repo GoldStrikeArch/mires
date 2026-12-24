@@ -46,7 +46,9 @@ pub mod word32;
 
 pub use ast_util::Atom;
 pub(crate) use byte_view as byte_view_analysis;
-pub use byte_view::{ByteView, ByteViewBase, ByteViewMode, ThinPtrSource};
+pub use byte_view::{
+    ByteView, ByteViewBase, ByteViewMode, LazyByteViewMat, LazyMatStrategy, ThinPtrSource,
+};
 
 #[cfg(test)]
 mod tests;
@@ -172,6 +174,46 @@ pub(super) enum PendingReturn {
     NicheProduct(PendingNicheProductReturn),
     /// Payload for a `flat_abi` `ByValueOptRef` return (`null` or dereferenced `*p`).
     ByValueOptRef(PendingByValueOptRefReturn),
+    /// Payload for a virtualized small 2..=4-variant `Tagged` enum return (`TAG` + spill slots).
+    Tagged(PendingTaggedReturn),
+}
+
+/// Parked return payload for a callee returning a small virtualized
+/// [`crate::plan::abi_flat::TaggedShape`].
+pub(super) enum PendingTaggedReturn {
+    Construct {
+        variant: u32,
+        field_exprs: Vec<Expr>,
+        shape: crate::plan::abi_flat::TaggedShape,
+    },
+    Virtual {
+        lanes: Vec<Expr>,
+        shape: crate::plan::abi_flat::TaggedShape,
+    },
+    Canonical {
+        value: Expr,
+        shape: crate::plan::abi_flat::TaggedShape,
+    },
+}
+
+/// How a virtual small 2..=4-variant [`crate::plan::abi_flat::TaggedShape`] value is represented
+/// in [`JsCx`].
+#[derive(Clone, Debug)]
+pub(super) enum VirtualTaggedRep {
+    /// Materialized in `1 + payload_lanes` local variables: `lane_vars[0]` holds the enum `TAG`
+    /// value and `lane_vars[1..]` hold the packed physical payload slots.
+    Slot { lane_vars: Vec<String> },
+    /// Inline `Move`/`Copy` alias forwarding lazily to `source`.
+    InlineAlias(ValueId),
+    /// Inline `Aggregate` or `Const(ConstTree::Variant)` emitted directly at `Return` or a
+    /// virtual `Phi` edge copy.
+    InlineConstruct,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct VirtualTagged {
+    pub shape: crate::plan::abi_flat::TaggedShape,
+    pub rep: VirtualTaggedRep,
 }
 
 /// Parked return payload for a callee returning [`crate::plan::abi_flat::ByValueOptRefResultShape`].
@@ -301,6 +343,8 @@ pub(super) enum SpecialValueRepr {
     /// Unwrapped `&T` (or `Copy`/`Move`/`&*r` alias) extracted from a `VirtualByValueOptRef`:
     /// holds the already-dereferenced `pointee` value directly so `Deref` is an identity read.
     VirtualByValueOptRefUnwrap,
+    /// Virtual small 2..=4-variant `Tagged` enum kept unboxed across calls, phis, and returns.
+    VirtualTagged(VirtualTagged),
     /// Tagged direct-call result or unwrapped niche payload kept as a virtual canonical object
     /// description backed by captured scalar locals.
     TaggedExpr(Expr),
@@ -333,13 +377,14 @@ struct VirtualCandidates<S> {
 }
 
 /// Parameterizes virtual-carrier candidate collection, alias/use fixpoint pruning, and slot
-/// materialization across `SentinelResultShape` and `NicheProductResultShape`.
+/// materialization across `SentinelResultShape`, `NicheProductResultShape`,
+/// `ByValueOptRefResultShape`, and small `TaggedShape` enums.
 trait VirtualCarrierShape: Clone + PartialEq {
     type Virtual;
 
     fn ty(&self) -> TypeId;
     fn target_shape(env: &LowerEnv<'_>) -> Option<Self>;
-    fn variant_valid(&self, variant: u32, field_count: usize) -> bool;
+    fn variant_valid(&self, table: &TypeTable, variant: u32, field_count: usize) -> bool;
     fn payload_needs_clone(&self, table: &TypeTable) -> bool;
     fn field_read_allowed(&self, variant: u32, field: u32, res_zst: bool) -> bool;
     fn build_slot(
@@ -366,7 +411,7 @@ impl VirtualCarrierShape for crate::plan::abi_flat::SentinelResultShape {
             .cloned()
     }
 
-    fn variant_valid(&self, variant: u32, field_count: usize) -> bool {
+    fn variant_valid(&self, _table: &TypeTable, variant: u32, field_count: usize) -> bool {
         (variant == self.ok_variant
             && self
                 .ok_payload
@@ -444,7 +489,7 @@ impl VirtualCarrierShape for crate::plan::abi_flat::NicheProductResultShape {
             .cloned()
     }
 
-    fn variant_valid(&self, variant: u32, field_count: usize) -> bool {
+    fn variant_valid(&self, _table: &TypeTable, variant: u32, field_count: usize) -> bool {
         variant == self.none_variant
             || (variant == self.some_variant && (self.some_field as usize) < field_count)
     }
@@ -504,7 +549,7 @@ impl VirtualCarrierShape for crate::plan::abi_flat::ByValueOptRefResultShape {
             .and_then(|result| result.by_value_opt_ref_shape())
     }
 
-    fn variant_valid(&self, variant: u32, field_count: usize) -> bool {
+    fn variant_valid(&self, _table: &TypeTable, variant: u32, field_count: usize) -> bool {
         variant == self.none_variant
             || (variant == self.some_variant && (self.some_field as usize) < field_count)
     }
@@ -541,6 +586,68 @@ impl VirtualCarrierShape for crate::plan::abi_flat::ByValueOptRefResultShape {
         VirtualByValueOptRef {
             shape: self,
             rep: VirtualByValueOptRefRep::InlineAlias(src),
+        }
+    }
+}
+
+impl VirtualCarrierShape for crate::plan::abi_flat::TaggedShape {
+    type Virtual = VirtualTagged;
+
+    fn ty(&self) -> TypeId {
+        self.ty
+    }
+
+    fn target_shape(env: &LowerEnv<'_>) -> Option<Self> {
+        env.target_abi()
+            .and_then(|sig| sig.result.as_ref())
+            .and_then(|result| result.tagged())
+            .filter(|shape| shape.is_small_virtual_enum(env.table))
+            .cloned()
+    }
+
+    fn variant_valid(&self, table: &TypeTable, variant: u32, field_count: usize) -> bool {
+        value::enum_variants(table, self.ty)
+            .get(variant as usize)
+            .is_some_and(|vdesc| vdesc.fields.len() <= field_count)
+    }
+
+    fn payload_needs_clone(&self, table: &TypeTable) -> bool {
+        self.payload_needs_clone(table)
+    }
+
+    fn field_read_allowed(&self, variant: u32, field: u32, res_zst: bool) -> bool {
+        res_zst || self.fields.contains(&(variant, field))
+    }
+
+    fn build_slot(
+        self,
+        primary: String,
+        env: &LowerEnv<'_>,
+        state: &mut EmitState,
+    ) -> Self::Virtual {
+        let lane_count = 1 + self.payload_lanes as usize;
+        let mut lane_vars = Vec::with_capacity(lane_count);
+        lane_vars.push(primary);
+        for _ in 1..lane_count {
+            lane_vars.push(state.alloc_temp(&env.plan.globals));
+        }
+        VirtualTagged {
+            shape: self,
+            rep: VirtualTaggedRep::Slot { lane_vars },
+        }
+    }
+
+    fn build_inline_construct(self) -> Self::Virtual {
+        VirtualTagged {
+            shape: self,
+            rep: VirtualTaggedRep::InlineConstruct,
+        }
+    }
+
+    fn build_inline_alias(self, src: ValueId) -> Self::Virtual {
+        VirtualTagged {
+            shape: self,
+            rep: VirtualTaggedRep::InlineAlias(src),
         }
     }
 }
@@ -584,6 +691,7 @@ pub(super) enum FlatVirtualCallShape<'a> {
     Sentinel(&'a crate::plan::abi_flat::SentinelResultShape),
     NicheProduct(&'a crate::plan::abi_flat::NicheProductResultShape),
     ByValueOptRef(crate::plan::abi_flat::ByValueOptRefResultShape),
+    Tagged(&'a crate::plan::abi_flat::TaggedShape),
 }
 
 /// Per-test lowering overrides passed to [`JsCx::for_test`].
@@ -693,6 +801,9 @@ pub struct LowerEnv<'a> {
     /// Per-function typed SSA scalar `compare_bytes == 0 / != 0` lowering plan.
     scalar_compare_eq: ptr::ScalarCompareEqAnalysis,
     byte_string_views: IndexVec<ValueId, Option<ByteView>>,
+    /// Per-escaping-value lazy `bstr_bytes` materialization plans computed alongside
+    /// `byte_string_views` (empty when all byte views are non-escaping).
+    lazy_byte_views: BTreeMap<ValueId, LazyByteViewMat>,
     /// Boxed scalar cells whose borrows only feed read-only `Deref` or `HostPayload::Map` key
     /// reads (`has`/`get`/`getmut`/`set`/`del`) when optimized (`opts.is_optimized()`), allowing
     /// the `[k]` box array to be elided completely (empty when none exist).
@@ -852,6 +963,9 @@ pub(super) struct EmitState {
     /// Allocation-bearing expressions paired with the JIR value that produced them. The final
     /// JavaScript allocation walker uses these only for provenance; they never affect emission.
     pub(super) allocation_origins: Vec<(ValueId, Expr)>,
+    /// Per-base hoisted lazy-materialization temps for `LazyByteViewMat`:
+    /// `(val_temp, optional_key_temp)` keyed by the dominating base string `ValueId`.
+    pub(super) lazy_bstr_temps: BTreeMap<ValueId, (String, Option<String>)>,
     /// The hoisted `$tN` temporaries this body has asked for, in allocation order.
     pub(super) temps: Vec<String>,
     /// The zombies this body carries.
@@ -901,6 +1015,8 @@ pub(super) struct EmitState {
     pub(super) skip_next_return: bool,
     /// Block and op index currently being lowered by `payload_into`, if any.
     pub(super) cur_op_loc: Option<(RBlockId, u32)>,
+    /// Lazily-built unique CFG predecessor map (`None` for entry block or multi-predecessor joins).
+    pub(super) single_preds: Option<IndexVec<RBlockId, Option<RBlockId>>>,
     /// Lazily-built non-escaping cell summary for known-`Option::None` drop elision.
     pub(super) known_none_option_cells: Option<KnownNoneOptionCells>,
 }
@@ -1095,19 +1211,18 @@ impl<'a> std::ops::Deref for JsCx<'a> {
 }
 
 fn compute_byte_string_views(
-    func: &Func,
-    plan: &Plan,
-    table: &TypeTable,
-    interns: &Interns,
+    args: &JsCxBuildArgs<'_>,
     target_abi: Option<&crate::plan::abi_flat::FlatSig>,
     abi: Option<&crate::plan::abi_flat::AbiPlan>,
-) -> BTreeMap<ValueId, ByteView> {
+) -> byte_view_analysis::ByteViewAnalysis {
     let param_roots = target_abi.map_or_else(Vec::new, |sig| sig.byte_str_jir_positions());
-    byte_view_analysis::analyze_with(
-        func,
-        Some(plan),
-        table,
-        interns,
+    let rc_cell_ops = args.plans.repr.rc_cell_ops;
+    let map_inline_ops = args.plans.repr.map_inline_ops;
+    byte_view_analysis::analyze_with_lazy(
+        args.func,
+        Some(args.plan),
+        args.table,
+        args.interns,
         &param_roots,
         false,
         &|op, arg_idx| {
@@ -1126,6 +1241,24 @@ fn compute_byte_string_views(
             sig.byte_str_jir_positions()
                 .into_iter()
                 .find_map(|(pos, mode)| (pos == arg_idx).then_some(mode))
+        },
+        &|op| {
+            let OpKind::Call {
+                callee: mires_jir_ssa::repr::RCallee::Direct { item, link_name },
+                ..
+            } = &op.kind
+            else {
+                return false;
+            };
+            if args.plans.items.get(item).is_some_and(|entry| {
+                entry.is_core && emit::names_lang_fn(&entry.name, "mires_pad_float")
+            }) {
+                return true;
+            }
+            args.interns.str(*link_name).is_some_and(|name| {
+                rc_cell_ops.is_some_and(|ops| ops.contains_key(name))
+                    || map_inline_ops.is_some_and(|ops| ops.contains_key(name))
+            })
         },
     )
 }
@@ -1796,6 +1929,19 @@ impl<'a> LowerEnv<'a> {
         self.plans.heap()
     }
 
+    /// Whether `vec_ty` lowers as a bare JS `Array` (`[]`, `.length`) rather than `{ buf, len }`.
+    ///
+    /// Always `false` for `SoaVecPlan`-committed vectors because SoA wraps its column buffers in
+    /// `{ buf: { f0, ... }, len }`.
+    #[inline]
+    pub(super) fn is_bare_arr_vec(&self, vec_ty: TypeId) -> bool {
+        let is_soa = self.plans.soa.is_some_and(|s| {
+            crate::analysis::heap::global_vec_elem_ty(self.table, vec_ty)
+                .is_some_and(|e| s.get(self.table, e).is_some())
+        });
+        !is_soa && self.heap().is_bare_arr_vec(self.table, vec_ty)
+    }
+
     /// Whether whole-program lossless UTF-16 JS-string container lowering (`Utf16StrPlan`) is active.
     #[inline]
     pub(super) fn utf16_str_enabled(&self) -> bool {
@@ -1866,9 +2012,11 @@ impl<'a> LowerEnv<'a> {
         value::FlatPlans {
             pod_flat: self.plans.pod_flat,
             flat_i64_array: self.plans.flat_i64_array,
+            flat_fields: self.plans.flat_fields,
             split_i64_fields: Some(self.heap().split_i64_fields()),
             soa: self.plans.soa,
             native_map_iters: self.plans.repr.native_map_iters,
+            string_capacity_observed: Some(self.heap().string_capacity_observed()),
         }
     }
 
@@ -2141,6 +2289,14 @@ impl<'a> LowerEnv<'a> {
         self.byte_string_views.get(v).copied().flatten()
     }
 
+    #[inline]
+    pub fn lazy_byte_view_mat(&self, v: ValueId) -> Option<LazyByteViewMat> {
+        if self.lazy_byte_views.is_empty() {
+            return None;
+        }
+        self.lazy_byte_views.get(&v).copied()
+    }
+
     /// The `let` name of a value the plan named.
     #[inline]
     pub fn name_of(&self, v: ValueId) -> Option<&'a str> {
@@ -2234,10 +2390,13 @@ impl<'a> LowerEnv<'a> {
             Some(FlatVirtualCallShape::Sentinel(shape))
         } else if let Some(shape) = result.niche_product() {
             Some(FlatVirtualCallShape::NicheProduct(shape))
+        } else if let Some(shape) = result.by_value_opt_ref_shape() {
+            Some(FlatVirtualCallShape::ByValueOptRef(shape))
         } else {
             result
-                .by_value_opt_ref_shape()
-                .map(FlatVirtualCallShape::ByValueOptRef)
+                .tagged()
+                .filter(|shape| shape.is_small_virtual_enum(self.table))
+                .map(FlatVirtualCallShape::Tagged)
         }
     }
 
@@ -2536,13 +2695,13 @@ impl<'a> LowerEnv<'a> {
                         active_field: None,
                         fields,
                     } if *ty == shape.ty()
-                        && shape.variant_valid(*variant, fields.len())
+                        && shape.variant_valid(self.table, *variant, fields.len())
                         && fields.iter().all(|&f| self.byte_view(f).is_none()) =>
                     {
                         cands.insert(res, (shape.clone(), VirtualCandKind::Construct));
                     }
                     OpKind::Const(ConstTree::Variant { variant, fields })
-                        if shape.variant_valid(variant.as_u32(), fields.len()) =>
+                        if shape.variant_valid(self.table, variant.as_u32(), fields.len()) =>
                     {
                         cands.insert(res, (shape.clone(), VirtualCandKind::Construct));
                     }
@@ -4051,6 +4210,7 @@ fn build_dense_names<I: mires_object::index_vec::Idx + Ord>(
 
 struct PtrAndByteAnalyses {
     byte_string_views: IndexVec<ValueId, Option<ByteView>>,
+    lazy_byte_views: BTreeMap<ValueId, LazyByteViewMat>,
     ptr_to_int: ptr::PtrToIntAnalysis,
     scalar_compare_eq: ptr::ScalarCompareEqAnalysis,
     unboxed_map_key_cells: IndexVec<CellId, bool>,
@@ -4064,17 +4224,13 @@ fn build_ptr_and_byte_analyses(
 ) -> PtrAndByteAnalyses {
     let abi_plan = args.phase.abi().map(crate::lower::ActiveAbi::plan);
     let target_abi = args.phase.abi().and_then(crate::lower::ActiveAbi::target);
-    let byte_string_views_map = if op_features.flags.has(OpFeatureFlags::BYTE_VIEW_SEED) {
-        compute_byte_string_views(
-            args.func,
-            args.plan,
-            args.table,
-            args.interns,
-            target_abi,
-            abi_plan,
-        )
+    let byte_view_analysis::ByteViewAnalysis {
+        views: byte_string_views_map,
+        lazy_mats: lazy_byte_views,
+    } = if op_features.flags.has(OpFeatureFlags::BYTE_VIEW_SEED) {
+        compute_byte_string_views(args, target_abi, abi_plan)
     } else {
-        BTreeMap::new()
+        byte_view_analysis::ByteViewAnalysis::default()
     };
     let ptr_to_int = if op_features.flags.has(OpFeatureFlags::PTR_TO_INT_CANDIDATE) {
         ptr::analyze_ptr_to_int(&ptr::PtrToIntInputs {
@@ -4123,6 +4279,7 @@ fn build_ptr_and_byte_analyses(
         };
     PtrAndByteAnalyses {
         byte_string_views,
+        lazy_byte_views,
         ptr_to_int,
         scalar_compare_eq,
         unboxed_map_key_cells,
@@ -4164,6 +4321,7 @@ fn compute_local_u32_reprs(
         i128_limb_values: &i128_analysis.limb_values,
         fused_be_bytes: &i64_analysis.fused_be_bytes,
         native_vec_enabled: args.plans.heap.native_vec_enabled(),
+        smi_arr_vec_types: Some(args.plans.heap.smi_arr_vec_types()),
         optimized: args.opts.is_optimized(),
     });
     for (v, &repr) in u32_analysis.reprs.iter_enumerated() {
@@ -4322,6 +4480,7 @@ impl<'a> JsCx<'a> {
         let nested_clone = args.plans.nested_clone();
         let PtrAndByteAnalyses {
             byte_string_views,
+            lazy_byte_views,
             ptr_to_int,
             scalar_compare_eq,
             unboxed_map_key_cells,
@@ -4485,6 +4644,7 @@ impl<'a> JsCx<'a> {
                 ptr_to_int,
                 scalar_compare_eq,
                 byte_string_views,
+                lazy_byte_views,
                 unboxed_map_key_cells,
                 unboxed_map_key_views,
                 i64_analysis,
@@ -5279,6 +5439,8 @@ impl<'a> JsCx<'a> {
             <crate::plan::abi_flat::ByValueOptRefResultShape as VirtualCarrierShape>::target_shape(
                 &self.env,
             );
+        let tagged_target =
+            <crate::plan::abi_flat::TaggedShape as VirtualCarrierShape>::target_shape(&self.env);
         let mut sentinel_calls = BTreeMap::new();
         let mut sentinel_relevant = BTreeMap::new();
         if let Some(ref shape) = sentinel_target {
@@ -5293,6 +5455,11 @@ impl<'a> JsCx<'a> {
         let mut by_value_opt_ref_relevant = BTreeMap::new();
         if let Some(shape) = by_value_opt_ref_target {
             by_value_opt_ref_relevant.insert(shape.ty, shape);
+        }
+        let mut tagged_calls = BTreeMap::new();
+        let mut tagged_relevant = BTreeMap::new();
+        if let Some(ref shape) = tagged_target {
+            tagged_relevant.insert(shape.ty, shape.clone());
         }
         if self.env.has_any_call() {
             if let Some(abi) = self.env.abi_plan() {
@@ -5334,6 +5501,16 @@ impl<'a> JsCx<'a> {
                             by_value_opt_ref_relevant.insert(shape.ty, shape);
                             if let Some(res) = op.result {
                                 by_value_opt_ref_calls.insert(res, shape);
+                            }
+                            continue;
+                        }
+                        if let Some(shape) = result
+                            .tagged()
+                            .filter(|shape| shape.is_small_virtual_enum(self.env.table))
+                        {
+                            tagged_relevant.insert(shape.ty, shape.clone());
+                            if let Some(res) = op.result {
+                                tagged_calls.insert(res, shape.clone());
                             }
                         }
                     }
@@ -5421,6 +5598,23 @@ impl<'a> JsCx<'a> {
                 );
                 self.state
                     .insert_special_value(x, SpecialValueRepr::VirtualByValueOptRefUnwrap);
+            }
+        }
+        if !tagged_relevant.is_empty() {
+            let tagged_virtuals = self.env.finish_virtual_carriers(
+                tagged_target,
+                tagged_calls,
+                tagged_relevant,
+                &mut self.state,
+            );
+            for (v, vt) in tagged_virtuals {
+                debug_assert!(
+                    self.state.special_value(v).is_none(),
+                    "SSA value {:?} cannot hold both a VirtualTagged and another SpecialValueRepr",
+                    v
+                );
+                self.state
+                    .insert_special_value(v, SpecialValueRepr::VirtualTagged(vt));
             }
         }
     }
@@ -5511,6 +5705,31 @@ impl<'a> JsCx<'a> {
             match self.state.special_value(v) {
                 Some(SpecialValueRepr::VirtualNicheProduct(VirtualNicheProduct {
                     rep: VirtualNicheProductRep::InlineAlias(src),
+                    ..
+                })) => v = *src,
+                _ => break,
+            }
+        }
+        v
+    }
+
+    /// Returns virtual small-enum `TaggedShape` metadata for `v`, if `v` is kept unboxed in this
+    /// body.
+    pub(super) fn virtual_tagged(&mut self, v: ValueId) -> Option<VirtualTagged> {
+        match self.special_value(v) {
+            Some(SpecialValueRepr::VirtualTagged(vt)) => Some(vt.clone()),
+            _ => None,
+        }
+    }
+
+    /// Follows any `InlineAlias` chain for `VirtualTagged` to its backing `Slot` or
+    /// `InlineConstruct` value.
+    pub(super) fn resolve_virtual_tagged(&mut self, mut v: ValueId) -> ValueId {
+        self.ensure_virtual_carriers();
+        for _ in 0..32 {
+            match self.state.special_value(v) {
+                Some(SpecialValueRepr::VirtualTagged(VirtualTagged {
+                    rep: VirtualTaggedRep::InlineAlias(src),
                     ..
                 })) => v = *src,
                 _ => break,

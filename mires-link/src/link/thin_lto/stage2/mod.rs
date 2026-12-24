@@ -43,7 +43,7 @@ use crate::link::partition::{
 };
 use crate::lower::bigint::BigIntNames;
 use crate::lower::bstr::FatStrOptCtx;
-use crate::lower::js::host::{DropGlueIndex, ItemIndex};
+use crate::lower::js::host::{DropGlueIndex, ItemIndex, VecOobAssertIndex};
 use crate::lower::js::ptr::ErasedCastFacts;
 use crate::lower::js::unsize::VtableIndex;
 use crate::opt::devirtualize::DevirtStats;
@@ -52,6 +52,7 @@ use crate::opt::OptStats;
 use crate::opts::Opts;
 use crate::plan::abi_flat::AbiPlan;
 use crate::plan::enum_repr::EnumReprPlan;
+use crate::plan::flat_fields::FlatFieldsPlan;
 use crate::plan::flat_i64_array::FlatI64ArrayPlan;
 use crate::plan::native_types::ReprOutcome;
 use crate::plan::pod_flat::PodFlatPlan;
@@ -111,11 +112,13 @@ pub(crate) struct ThinLtoLowerEnv<'a> {
     pub(crate) opts: &'a Opts,
     pub(crate) items: &'a ItemIndex,
     pub(crate) drop_glue: &'a DropGlueIndex,
+    pub(crate) vec_oob_asserts: &'a VecOobAssertIndex,
     pub(crate) vtables: &'a VtableIndex,
     pub(crate) byte_views: ByteViewPlan,
     pub(crate) heap: &'a HeapPlan,
     pub(crate) pod_flat: &'a PodFlatPlan,
     pub(crate) flat_i64_array: &'a FlatI64ArrayPlan,
+    pub(crate) flat_fields: &'a FlatFieldsPlan,
     pub(crate) erased_cast_facts: Option<&'a ErasedCastFacts>,
     pub(crate) enum_repr: &'a EnumReprPlan,
     pub(crate) fat_str: bool,
@@ -370,7 +373,7 @@ pub(crate) trait ThinLtoLowerer: Sync {
     fn build_indexes(
         &self,
         input: ThinLtoIndexInput<'_>,
-    ) -> (ItemIndex, DropGlueIndex, VtableIndex);
+    ) -> (ItemIndex, DropGlueIndex, VtableIndex, VecOobAssertIndex);
 
     fn build_funcs(
         &self,

@@ -8,7 +8,9 @@ use crate::jir::interns::{Interns, StrId};
 use crate::jir::repr::{
     Carrier, CellId, Func, FuncMut, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
 };
-use crate::jir::semantic::{CallSemantic, ConstTree, DropGlue, HostPayload, TypeId};
+use crate::jir::semantic::{
+    CallSemantic, ConstTree, DropGlue, HostPayload, StandardOperation, TypeId,
+};
 use crate::jir::types::TypeKind;
 use crate::jir::TypeTable;
 use crate::lower::fuse::{op_purity, Purity};
@@ -227,6 +229,38 @@ fn is_deletable_pure_intrinsic(
     }
 }
 
+/// Returns `true` iff `op` is a read-only, non-panicking, side-effect-free standard query whose
+/// unused result can be dropped without changing observable behavior.
+fn is_deletable_pure_standard_op(op: StandardOperation) -> bool {
+    matches!(
+        op,
+        StandardOperation::VecLen
+            | StandardOperation::VecCapacity
+            | StandardOperation::VecIsEmpty
+            | StandardOperation::VecAsSlice
+            | StandardOperation::VecAsMutSlice
+            | StandardOperation::NativeVecCapacity
+            | StandardOperation::NativeVecAsPtr
+            | StandardOperation::NativeVecAsMutPtr
+            | StandardOperation::NativeVecAsSlice
+            | StandardOperation::NativeVecAsMutSlice
+            | StandardOperation::StringLen
+            | StandardOperation::StringCapacity
+            | StandardOperation::StringAsStr
+            | StandardOperation::NativeStrLen
+            | StandardOperation::NativeStrCapacity
+            | StandardOperation::NativeStrAsStr
+            | StandardOperation::StrLen
+            | StandardOperation::StrIsAscii
+            | StandardOperation::SliceIsAscii
+            | StandardOperation::BTreeMapLen
+            | StandardOperation::BTreeMapIsEmpty
+            | StandardOperation::TypeIdEq
+            | StandardOperation::TypeIdPartialEq
+            | StandardOperation::TypeIdPartialNe
+    )
+}
+
 fn is_deletable_value_op(
     func: &Func,
     table: &TypeTable,
@@ -240,8 +274,13 @@ fn is_deletable_value_op(
         // payload, a `mires.host.*`/`mires.map.*` marker, raw JavaScript — is summarized by its
         // Rust stub body, which is NOT what runs at lowering time. The inliner's `collect_sites`
         // spells the same refusal. Pure, non-throwing host markers (`Erase`, `Undefined`, `Null`,
-        // `IsString`, ...) and pure immutable `JsString` extern ops (`length`, `charCodeAt`) are
-        // safe to sweep when their result is unused.
+        // `IsString`, ...), pure immutable `JsString` extern ops (`length`, `charCodeAt`), and
+        // read-only, non-panicking `StandardOperation` queries (`NativeVecAsSlice`, `VecAsSlice`,
+        // `VecLen`, etc.) are safe to sweep when their result is unused.
+        OpKind::Call {
+            semantic: CallSemantic::Standard(std_op),
+            ..
+        } if is_deletable_pure_standard_op(*std_op) => true,
         OpKind::Call {
             callee,
             semantic:
@@ -506,6 +545,12 @@ fn scan_dead_ops_inputs(
                         }
                     }
                     kind if is_dead_nop_call(kind) => initial_dead.push((block_id, op_idx)),
+                    OpKind::Call {
+                        semantic: CallSemantic::Standard(std_op),
+                        ..
+                    } if is_deletable_pure_standard_op(*std_op) => {
+                        initial_dead.push((block_id, op_idx));
+                    }
                     OpKind::Drop {
                         glue: DropGlue::None,
                         ..

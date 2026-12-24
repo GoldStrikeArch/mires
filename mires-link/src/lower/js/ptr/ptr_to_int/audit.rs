@@ -2,7 +2,9 @@
 
 use std::collections::BTreeSet;
 
-use mires_jir_ssa::repr::{CellId, Op, OpKind, Proj, RCallee, Root, ValueId};
+use mires_jir_ssa::repr::{
+    CellId, NativeMapAction, NativeMapKey, Op, OpKind, Proj, RCallee, Root, ValueId,
+};
 use mires_object::jir::interns::StrId;
 use mires_object::jir::semantic::{
     BinaryOp, CallSemantic, CastKind, DirectItemRef, DropGlue, ItemId, UnaryOp,
@@ -571,6 +573,7 @@ impl<'env, 'a> AddrObserveAudit<'env, 'a> {
                 true
             }
             OpKind::Call { .. } => self.check_call(op, cur, AddrTrackState::DirectRef),
+            OpKind::NativeMap(nm) => visit_direct_ref_native_map(cur, &nm.action),
             _ => false,
         }
     }
@@ -1013,5 +1016,399 @@ impl<'a> JsCx<'a> {
             }
         }
         self.view_may_observe_addr(&seeds)
+    }
+}
+
+fn native_map_key_uses(key: &NativeMapKey, cur: ValueId) -> bool {
+    let mut used = false;
+    key.for_each_use(|v| {
+        if v == cur {
+            used = true;
+        }
+    });
+    used
+}
+
+fn native_map_key_is_addr_free_lookup(key: &NativeMapKey, cur: ValueId) -> bool {
+    match *key {
+        NativeMapKey::StrRef { val }
+        | NativeMapKey::U16SliceRef { val }
+        | NativeMapKey::U8SliceRef { val } => val == cur,
+        NativeMapKey::OwnedString { val, preserve_orig }
+        | NativeMapKey::OwnedU16Vec { val, preserve_orig }
+        | NativeMapKey::OwnedU8Vec { val, preserve_orig } => {
+            val == cur && preserve_orig != Some(cur)
+        }
+        NativeMapKey::Direct { .. } | NativeMapKey::PackedPair { .. } => false,
+    }
+}
+
+/// Exhaustive address-observation check for `OpKind::NativeMap` when `cur` is a `DirectRef`:
+/// - Map receivers (`&Map` / `&mut Map`) only read/mutate map state without observing the map
+///   header's address; `SlotReadVal`/`SlotReadRef` return values/refs into the map's value buffer,
+///   not into the map header `cur` itself.
+/// - Read-only lookup keys (`Has`, `Probe`, `Remove`) on slice/owned string/vec keys only read
+///   key contents without observing pointer addresses or storing the key.
+/// - Any key or value stored into the map (`Insert`, `SetInsert`, `SlotWriteVal`) fails closed.
+fn visit_direct_ref_native_map(cur: ValueId, action: &NativeMapAction) -> bool {
+    match action {
+        NativeMapAction::New
+        | NativeMapAction::WithCapacity { .. }
+        | NativeMapAction::SlotIsHit { .. } => false,
+        NativeMapAction::Len { map }
+        | NativeMapAction::IsEmpty { map }
+        | NativeMapAction::Clear { map }
+        | NativeMapAction::Tier1Field { map, .. } => *map == cur,
+        NativeMapAction::Reserve { map, additional } => *map == cur && *additional != cur,
+        NativeMapAction::SlotReadVal { map, slot }
+        | NativeMapAction::SlotReadRef { map, slot, .. } => *map == cur && *slot != cur,
+        NativeMapAction::SlotWriteVal { map, slot, val } => {
+            *map == cur && *slot != cur && *val != cur
+        }
+        NativeMapAction::Insert { map, key, val } => {
+            *map == cur && *val != cur && !native_map_key_uses(key, cur)
+        }
+        NativeMapAction::SetInsert { map, key } => *map == cur && !native_map_key_uses(key, cur),
+        NativeMapAction::Has { map, key }
+        | NativeMapAction::Probe { map, key }
+        | NativeMapAction::Remove { map, key } => {
+            let used_as_map = *map == cur;
+            let used_as_key = native_map_key_uses(key, cur);
+            (used_as_map || used_as_key)
+                && (!used_as_key || native_map_key_is_addr_free_lookup(key, cur))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU64;
+
+    use mires_jir_ssa::repr::{
+        FuncBuilder, NativeMapAction, NativeMapKey, NativeMapMeta, NativeMapOp, NativeMapStorage,
+        OpKind, RTerm, Root, ValueId,
+    };
+    use mires_object::item::JsName;
+    use mires_object::jir::interns::Interns;
+    use mires_object::jir::origin::OriginId;
+    use mires_object::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature};
+    use mires_object::jir::summary::ItemSummary;
+    use mires_object::jir::types::{
+        IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts, PointerForm, TypeDescriptor, TypeId,
+        TypeKind,
+    };
+    use mires_object::opts::Opts;
+
+    use super::super::super::super::JsCx;
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies NativeMap receiver, read-only lookup key, and escaping insert key/value address-observation audit cases"
+    )]
+    fn native_map_direct_ref_audit_allows_receiver_and_lookup_keys_and_rejects_stored_values() {
+        const O: OriginId = OriginId(0);
+        let u32_ty = TypeId(1);
+        let bool_ty = TypeId(2);
+        let str_ty = TypeId(3);
+        let ref_str_ty = TypeId(4);
+        let map_ty = TypeId(5);
+        let ref_mut_map_ty = TypeId(6);
+        let ref_u32_ty = TypeId(7);
+        let unit_ty = TypeId(8);
+
+        let mut interns = Interns::new();
+        let mk_js = |id: TypeId, is_indirect: bool, shape: JsShape| JsFacts {
+            is_indirect,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: id,
+            byte_element: false,
+            shape,
+        };
+        interns.intern_type(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: mk_js(
+                u32_ty,
+                false,
+                JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+            ),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: bool_ty,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, NonZeroU64::MIN),
+            js: mk_js(bool_ty, false, JsShape::Plain),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: str_ty,
+            name: None,
+            kind: TypeKind::Str,
+            layout: LayoutFacts::unsized_layout(0, NonZeroU64::MIN),
+            js: mk_js(str_ty, true, JsShape::Plain),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: ref_str_ty,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: str_ty,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
+            js: mk_js(ref_str_ty, false, JsShape::Pointer(PointerForm::FatSlice)),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: map_ty,
+            name: None,
+            kind: TypeKind::Tuple(vec![u32_ty]),
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: mk_js(map_ty, true, JsShape::Plain),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: ref_mut_map_ty,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: map_ty,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: mk_js(ref_mut_map_ty, false, JsShape::Pointer(PointerForm::Slot)),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: ref_u32_ty,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: u32_ty,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: mk_js(ref_u32_ty, false, JsShape::Pointer(PointerForm::Slot)),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: unit_ty,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::sized(0, NonZeroU64::MIN),
+            js: mk_js(unit_ty, false, JsShape::Plain),
+        });
+
+        let map_meta = NativeMapMeta {
+            map_ty,
+            key_ty: ref_str_ty,
+            storage: NativeMapStorage::JsMap {
+                val_ty: ref_u32_ty,
+                unboxed_values: true,
+                preserve_key: false,
+                is_btree_str: false,
+            },
+            checks_hash_capacity: false,
+        };
+
+        let check = |interns: &Interns, build: &dyn Fn(&mut FuncBuilder) -> ValueId| -> bool {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 700,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: vec![ref_mut_map_ty, ref_str_ty, u32_ty],
+                    result: unit_ty,
+                    abi: AbiSignature {
+                        parameters: 3,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let seed = build(&mut b);
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            let func = b.finish();
+            let opts = Opts::default();
+            let plan = crate::lower::fuse::plan_raw(&func, None, &interns.types, interns, &opts);
+            let summary = ItemSummary::synthetic_available(JsName::from("nm_audit"), None);
+            let mut cx = JsCx::new(&func, &plan, &interns.types, interns, &opts, &summary, None);
+            cx.view_may_observe_addr(&[seed])
+        };
+
+        // 1. Receiver-only NativeMap ops (`Len`, `Probe`, `SlotReadRef`, `Insert`, `Remove`) on
+        //    `&mut Map` must NOT mark the map reference as address-observing.
+        let recv_observes = check(&interns, &|b| {
+            let e = FuncBuilder::ENTRY;
+            let _p_map = b.param(ref_mut_map_ty, O);
+            let p_key = b.param(ref_str_ty, O);
+            let p_val = b.param(u32_ty, O);
+            let cell = b.cell(map_ty, false, O);
+            let map_ref = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                ref_mut_map_ty,
+                O,
+            );
+            let _len = b.op(
+                e,
+                OpKind::NativeMap(Box::new(NativeMapOp {
+                    meta: map_meta,
+                    action: NativeMapAction::Len { map: map_ref },
+                })),
+                u32_ty,
+                O,
+            );
+            let probe = b.op(
+                e,
+                OpKind::NativeMap(Box::new(NativeMapOp {
+                    meta: map_meta,
+                    action: NativeMapAction::Probe {
+                        map: map_ref,
+                        key: NativeMapKey::StrRef { val: p_key },
+                    },
+                })),
+                u32_ty,
+                O,
+            );
+            let _slot_ref = b.op(
+                e,
+                OpKind::NativeMap(Box::new(NativeMapOp {
+                    meta: map_meta,
+                    action: NativeMapAction::SlotReadRef {
+                        map: map_ref,
+                        slot: probe,
+                        mutable: false,
+                    },
+                })),
+                ref_u32_ty,
+                O,
+            );
+            b.effect(
+                e,
+                OpKind::NativeMap(Box::new(NativeMapOp {
+                    meta: map_meta,
+                    action: NativeMapAction::Insert {
+                        map: map_ref,
+                        key: NativeMapKey::StrRef { val: p_key },
+                        val: p_val,
+                    },
+                })),
+                O,
+            );
+            map_ref
+        });
+        assert!(
+            !recv_observes,
+            "NativeMap receiver-only ops must be address-free"
+        );
+
+        // 2. Read-only lookup key (`Has` / `Probe` / `Remove` with `StrRef`) must be address-free.
+        let lookup_key_observes = check(&interns, &|b| {
+            let e = FuncBuilder::ENTRY;
+            let p_map = b.param(ref_mut_map_ty, O);
+            let p_key = b.param(ref_str_ty, O);
+            let _p_val = b.param(u32_ty, O);
+            let _has = b.op(
+                e,
+                OpKind::NativeMap(Box::new(NativeMapOp {
+                    meta: map_meta,
+                    action: NativeMapAction::Has {
+                        map: p_map,
+                        key: NativeMapKey::StrRef { val: p_key },
+                    },
+                })),
+                bool_ty,
+                O,
+            );
+            b.effect(
+                e,
+                OpKind::NativeMap(Box::new(NativeMapOp {
+                    meta: map_meta,
+                    action: NativeMapAction::Remove {
+                        map: p_map,
+                        key: NativeMapKey::StrRef { val: p_key },
+                    },
+                })),
+                O,
+            );
+            p_key
+        });
+        assert!(
+            !lookup_key_observes,
+            "read-only NativeMap lookup key must be address-free"
+        );
+
+        // 3. Storing a reference as `Insert.val` must fail closed (may escape / observe addr).
+        let stored_val_observes = check(&interns, &|b| {
+            let e = FuncBuilder::ENTRY;
+            let p_map = b.param(ref_mut_map_ty, O);
+            let p_key = b.param(ref_str_ty, O);
+            let _p_val = b.param(u32_ty, O);
+            let cell = b.cell(u32_ty, false, O);
+            let r = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path: Vec::new(),
+                    mutable: false,
+                },
+                ref_u32_ty,
+                O,
+            );
+            b.effect(
+                e,
+                OpKind::NativeMap(Box::new(NativeMapOp {
+                    meta: map_meta,
+                    action: NativeMapAction::Insert {
+                        map: p_map,
+                        key: NativeMapKey::StrRef { val: p_key },
+                        val: r,
+                    },
+                })),
+                O,
+            );
+            r
+        });
+        assert!(
+            stored_val_observes,
+            "NativeMap::Insert storing a ref as value must fail closed"
+        );
+
+        // 4. Storing a reference as `Insert.key` must fail closed.
+        let stored_key_observes = check(&interns, &|b| {
+            let e = FuncBuilder::ENTRY;
+            let p_map = b.param(ref_mut_map_ty, O);
+            let p_key = b.param(ref_str_ty, O);
+            let p_val = b.param(u32_ty, O);
+            b.effect(
+                e,
+                OpKind::NativeMap(Box::new(NativeMapOp {
+                    meta: map_meta,
+                    action: NativeMapAction::Insert {
+                        map: p_map,
+                        key: NativeMapKey::StrRef { val: p_key },
+                        val: p_val,
+                    },
+                })),
+                O,
+            );
+            p_key
+        });
+        assert!(
+            stored_key_observes,
+            "NativeMap::Insert storing a ref as key must fail closed"
+        );
     }
 }

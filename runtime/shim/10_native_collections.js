@@ -312,6 +312,7 @@ globalThis.__rt._nv_ea = (align) => {
   return buf;
 };
 globalThis.__rt.arr_repeat = (n, v) => {
+  if (n > 4096) return new Array(n).fill(v);
   const a = [];
   for (let i = 0; i < n; i++) a.push(v);
   return a;
@@ -349,6 +350,7 @@ globalThis.__rt.nv_with_cap_arr = (cap, align, maxElems) => {
 globalThis.__rt.nv_zeroed_arr = (n, align, maxElems, val) => {
   if (n === 0) return { buf: globalThis.__rt._nv_ea(align), len: 0 };
   if (n > maxElems) globalThis.__rt._cap_overflow();
+  if (n > 4096) return { buf: new Array(n).fill(val), len: n };
   const b = [];
   for (let i = 0; i < n; i++) b.push(val);
   return { buf: b, len: n };
@@ -373,6 +375,7 @@ globalThis.__rt.nv_zeroed_arr_fn_tracked = (n, align, maxElems, mk) => {
 };
 globalThis.__rt.nv_zeroed_arr_p = (n, maxElems, val) => {
   if (n > maxElems) globalThis.__rt._cap_overflow();
+  if (n > 4096) return { buf: new Array(n).fill(val), len: n };
   const b = [];
   for (let i = 0; i < n; i++) b.push(val);
   return { buf: b, len: n };

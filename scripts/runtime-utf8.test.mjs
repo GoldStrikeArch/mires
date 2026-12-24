@@ -464,3 +464,83 @@ test('HostUtf16 helpers match Rust UTF-8 semantics on surrogates, White_Space, O
   assert.equal(rt.ustr_reverse('abcdef', 1, 5), 'aedcbf')
   assert.equal(rt.ustr_reverse('abc', 1, 2), 'abc')
 })
+
+test('utf8_byte_len and utf8_cmp_utf16 match exact Rust UTF-8 semantics with and without Buffer', () => {
+  const rtNoBuf = runtime(source)
+  const ctxWithBuf = vm.createContext({ TextEncoder, TextDecoder, Uint8Array, Buffer })
+  vm.runInContext(source, ctxWithBuf)
+  const rtWithBuf = ctxWithBuf.__rt
+
+  const byteCmp = (a, b) => {
+    const ba = encoder.encode(a)
+    const bb = encoder.encode(b)
+    const n = Math.min(ba.length, bb.length)
+    for (let i = 0; i < n; i++) {
+      if (ba[i] !== bb[i]) return ba[i] < bb[i] ? -1 : 1
+    }
+    return ba.length < bb.length ? -1 : ba.length > bb.length ? 1 : 0
+  }
+
+  const samples = [
+    '',
+    'a',
+    'hello',
+    'exactly 16 chars',
+    'a'.repeat(64),
+    'a'.repeat(65),
+    'a'.repeat(200),
+    'é',
+    'café',
+    '€',
+    '\u007f',
+    '\u0080',
+    '\u07ff',
+    '\u0800',
+    '\ud7ff',
+    '\ue000',
+    '\ufeff',
+    '\uffff',
+    '\u{10000}',
+    '\u{103ff}',
+    '\u{10400}',
+    '😀',
+    '🦀',
+    '\u{10ffff}',
+    'a'.repeat(70) + 'é' + '€' + '😀',
+    'é'.repeat(40) + '😀'.repeat(20),
+    'prefix\ue000tail',
+    'prefix\u{10000}tail',
+    'prefix\uffff',
+    'prefix😀',
+    '\u{1f600}a',
+    '\u{1f600}b',
+    '\u{1f601}',
+  ]
+
+  for (const rt of [rtNoBuf, rtWithBuf]) {
+    for (const s of samples) {
+      assert.equal(rt.utf8_byte_len(s), encoder.encode(s).length, `utf8_byte_len(${JSON.stringify(s.slice(0, 20))})`)
+    }
+    // Lone surrogates match TextEncoder U+FFFD (3 bytes each).
+    for (const bad of ['\ud800', '\udc00', 'a\ud800b', '\udc00\ud800', astral + '\ud800']) {
+      assert.equal(rt.utf8_byte_len(bad), encoder.encode(bad).length, `utf8_byte_len lone surrogate`)
+    }
+    // Exhaustive pairwise UTF-8 byte-order verification across all boundary samples.
+    for (const a of samples) {
+      for (const b of samples) {
+        const want = byteCmp(a, b)
+        assert.equal(rt.utf8_cmp_utf16(a, b), want, `utf8_cmp_utf16(${JSON.stringify(a.slice(0, 16))}, ${JSON.stringify(b.slice(0, 16))})`)
+        assert.equal(rt.hstr_cmp(a, b), want, `hstr_cmp(${JSON.stringify(a.slice(0, 16))}, ${JSON.stringify(b.slice(0, 16))})`)
+      }
+    }
+    // Explicit critical boundary checks: U+D7FF < U+E000 < U+FFFF < U+10000 < U+1F600 < U+10FFFF.
+    assert.equal(rt.utf8_cmp_utf16('\ud7ff', '\ue000'), -1)
+    assert.equal(rt.utf8_cmp_utf16('\ue000', '\uffff'), -1)
+    assert.equal(rt.utf8_cmp_utf16('\ue000', '\u{10000}'), -1)
+    assert.equal(rt.utf8_cmp_utf16('\u{10000}', '\ue000'), 1)
+    assert.equal(rt.utf8_cmp_utf16('\uffff', '\u{10000}'), -1)
+    assert.equal(rt.utf8_cmp_utf16('\u{10000}', '😀'), -1)
+    assert.equal(rt.utf8_cmp_utf16('😀', '\u{10ffff}'), -1)
+    assert.equal(rt.utf8_cmp_utf16('😀', '😀'), 0)
+  }
+})

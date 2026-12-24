@@ -4,12 +4,23 @@
 use std::collections::BTreeSet;
 
 use crate::jir::decline::OpClass;
-use mires_jir_ssa::repr::{Func, Op, OpKind, Proj, RBlockId, Root, ValueId};
+use mires_jir_ssa::repr::{
+    Carrier, Func, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
+};
 use mires_jsast::jsast::{self, BinOp, Expr};
 use mires_jsast::ptr::{self, BUF, META, OFF};
-use mires_object::jir::semantic::{CastKind, DropGlue};
+use mires_object::jir::interns::StrId;
+use mires_object::jir::semantic::{
+    CallSemantic, CastKind, DefinitionId, DropGlue, ItemId, StandardOperation, UnaryOp,
+};
 use mires_object::jir::types::{AdtKind, FieldIdx, FieldKey, TypeId, TypeKind, TypeTable};
 use mires_runtime::rt_helper::ShimHelper;
+
+use crate::analysis::heap::addr_free::{
+    aggregate_track_state, is_ever_intercepted_std_op, is_ref_or_raw_ptr,
+    std_op_addr_free_arg_mode, ty_may_contain_ptr, AddrTrackState, StdOpArgAddrMode,
+    DEEP_PARAM0_SLOT,
+};
 
 use super::super::ptr::cast_aggregate::FieldRawViewMode;
 use super::super::value::{self, is_slot_pointee};
@@ -46,7 +57,7 @@ impl<'a> JsCx<'a> {
             }
         }
         let track_addr = match result {
-            Some(r) => !path.is_empty() && self.view_may_observe_addr(&[r]),
+            Some(r) => !path.is_empty() && self.borrow_view_may_observe_addr_for(r, mutable),
             None => self.borrow_view_may_observe_addr(root, path, mutable),
         };
         let walk = self.walk_place_with(root, path, track_addr)?;
@@ -200,6 +211,43 @@ impl<'a> JsCx<'a> {
                 "escaping borrow of split i64 struct field",
             ));
         }
+        if let JsPlace::FlatFieldsSub { base, prefix, ty } = walk.place {
+            if result.is_some_and(|r| {
+                !self.plan.physical_slots.contains(&r)
+                    && crate::plan::flat_fields::is_local_flat_fields_sub_borrow(
+                        self.func, self.table, r,
+                    )
+            }) {
+                return Ok(base);
+            }
+            if !mutable && result.is_some_and(|r| {
+                !self.plan.physical_slots.contains(&r)
+                    && crate::plan::flat_fields::is_materializable_shared_flat_fields_sub_borrow(
+                        self.func, self.table, r,
+                    )
+            }) {
+                return Ok(self.read_flat_fields_sub(base, &prefix, ty, self.flat_fields_plan()));
+            }
+            return Err(decline(
+                OpClass::Place,
+                "escaping borrow of FlatFields flattened sub-aggregate",
+            ));
+        }
+        if matches!(walk.place, JsPlace::FlatArrayDynElem { .. }) {
+            return Err(decline(
+                OpClass::Place,
+                "escaping borrow of dynamically indexed FlatFields array element",
+            ));
+        }
+        if let JsPlace::TaggedIntPayload(expr) = walk.place {
+            if mutable {
+                return Err(decline(
+                    OpClass::Place,
+                    "mutable borrow of packed TaggedInt enum payload",
+                ));
+            }
+            return Ok(ptr::slot(jsast::array(vec![expr]), jsast::num(0)));
+        }
         if self.table.is_indirect(walk.ty) {
             let elide_pod_init = self.opts.is_optimized()
                 && super::super::ptr::is_deeply_freeze_and_uninit_free(
@@ -262,6 +310,682 @@ impl<'a> JsCx<'a> {
                         })
                     )
             )
+    }
+
+    /// Refined per-borrow address-observation check over `view_may_observe_addr`.
+    ///
+    /// Falls back to fail-closed `true` unless either:
+    /// 1. `view_may_observe_addr` already proved `seed` address-free,
+    /// 2. `seed` is a shared `&dyn Trait` borrow whose transitive uses are strictly metadata reads
+    ///    (`VtableEq` / `PtrMetadata`), address-free `Deref` data-pointer extractions (from SSA
+    ///    devirtualization), and `RCallee::Virtual` calls whose complete live vtable targets in
+    ///    `vtable_pics` are all `NoAddrNoRet` on receiver param 0, or
+    /// 3. every transitive use of `seed` is address-free once `fmt_kernel`-committed formatting
+    ///    argument calls (`Carrier != Baseline`) are recognized as pure value reads.
+    fn borrow_view_may_observe_addr_for(&mut self, seed: ValueId, mutable: bool) -> bool {
+        if !self.view_may_observe_addr(&[seed]) {
+            return false;
+        }
+        if !mutable && self.shared_dyn_view_is_addr_free(seed) {
+            return false;
+        }
+        if self.borrow_view_addr_free_with_fmt_kernel(seed) {
+            return false;
+        }
+        true
+    }
+
+    fn dyn_principal_of_ty(&self, ty: TypeId) -> Option<DefinitionId> {
+        let mut cur = self.table.peeled(ty);
+        for _ in 0..4 {
+            match &self.table.get(cur)?.kind {
+                TypeKind::Dynamic { principal, .. } => return *principal,
+                TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
+                    cur = self.table.peeled(*pointee);
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn shared_dyn_principal_of_val(&self, v: ValueId) -> Option<DefinitionId> {
+        let ty = self.func.ty(v)?;
+        let TypeKind::Reference {
+            mutable: false,
+            pointee,
+        } = value::kind(self.table, self.table.peeled(ty))?
+        else {
+            return None;
+        };
+        let TypeKind::Dynamic {
+            principal: Some(principal),
+            ..
+        } = value::kind(self.table, self.table.peeled(*pointee))?
+        else {
+            return None;
+        };
+        Some(*principal)
+    }
+
+    fn is_dyn_ref_val(&self, v: ValueId) -> bool {
+        let Some(ty) = self.func.ty(v) else {
+            return true;
+        };
+        let Some(pointee) = value::pointee_of(self.table, self.table.peeled(ty)) else {
+            return false;
+        };
+        matches!(
+            value::kind(self.table, self.table.peeled(pointee)),
+            Some(TypeKind::Dynamic { .. })
+        )
+    }
+
+    fn lookup_addr_free_name(&self, name: &str, slot_idx: usize) -> StdOpArgAddrMode {
+        let mode = self
+            .env
+            .heap()
+            .addr_free_ref_params()
+            .lookup(name, slot_idx);
+        if !matches!(mode, StdOpArgAddrMode::MayObserveOrEscape) {
+            return mode;
+        }
+        if let Some(source) = self.env.abi_plan().and_then(|abi| abi.clones().get(name)) {
+            return self
+                .env
+                .heap()
+                .addr_free_ref_params()
+                .lookup(source.as_str(), slot_idx);
+        }
+        StdOpArgAddrMode::MayObserveOrEscape
+    }
+
+    fn lookup_addr_free_direct(
+        &self,
+        item: ItemId,
+        link_name: StrId,
+        slot_idx: usize,
+    ) -> StdOpArgAddrMode {
+        let primary = match self.env.call_retargets.get(&item) {
+            Some(r) => r.as_str(),
+            None => match self.env.interns.str(link_name) {
+                Some(s) => s,
+                None => return StdOpArgAddrMode::MayObserveOrEscape,
+            },
+        };
+        self.lookup_addr_free_name(primary, slot_idx)
+    }
+
+    fn pre_abi_arg_index(&self, item: ItemId, arg_idx: usize) -> Option<usize> {
+        match self.env.abi_plan().and_then(|abi| abi.call_signature(item)) {
+            Some(sig) => sig.pre_abi_param_index(arg_idx),
+            None => Some(arg_idx),
+        }
+    }
+
+    fn virtual_call_receiver_is_addr_free(
+        &self,
+        principal: DefinitionId,
+        slot: u32,
+        receiver_ty: TypeId,
+        args: &[ValueId],
+        result: Option<ValueId>,
+    ) -> bool {
+        if slot < 3 || self.dyn_principal_of_ty(receiver_ty) != Some(principal) {
+            return false;
+        }
+        let Some(entries) = self.env.plans.vtable_pics.get(&principal) else {
+            return false;
+        };
+        if entries.is_empty() {
+            return false;
+        }
+        // Defense in depth: fail closed if `vtables` records any live vtable for `principal`
+        // absent from `vtable_pics`.
+        for ((_, p), vt_name) in self.env.plans.vtables {
+            if *p == Some(principal) && !entries.iter().any(|e| e.vtable == *vt_name) {
+                return false;
+            }
+        }
+        let Some(call_arg_tys) = args
+            .iter()
+            .skip(1)
+            .map(|&v| self.ty_of(v).ok().map(|ty| self.table.peeled(ty)))
+            .collect::<Option<Vec<TypeId>>>()
+        else {
+            return false;
+        };
+        let call_ret_ty: Option<Option<TypeId>> = match result {
+            Some(r) => {
+                let Ok(rty) = self.ty_of(r) else {
+                    return false;
+                };
+                Some((!self.table.is_zst(rty)).then(|| self.table.peeled(rty)))
+            }
+            None => None,
+        };
+        let mut matched = 0usize;
+        for entry in entries {
+            let Some(method) = entry.methods.get(&slot) else {
+                return false;
+            };
+            if !method.matches_call_site(args.len(), &call_arg_tys, call_ret_ty) {
+                continue;
+            }
+            matched += 1;
+            if !matches!(
+                self.lookup_addr_free_name(&method.name, 0),
+                StdOpArgAddrMode::NoAddrNoRet
+            ) {
+                return false;
+            }
+        }
+        matched > 0
+    }
+
+    /// Verifies that the raw data pointer extracted via `data = OpKind::Deref(fat)` (from SSA
+    /// devirtualization of `&dyn Trait`) never observes the address of the pointed-to value.
+    fn dyn_data_ptr_is_addr_free(&mut self, data_val: ValueId) -> bool {
+        if !self.view_may_observe_addr(&[data_val]) {
+            return true;
+        }
+        let mut queue = vec![data_val];
+        let mut seen = BTreeSet::new();
+        while let Some(cur) = queue.pop() {
+            if !seen.insert(cur) {
+                continue;
+            }
+            let block_count = self.func.blocks.len();
+            for bi in 0..block_count {
+                let block = &self.func.blocks[RBlockId(bi as u32)];
+                if term_uses_value_outside_invoke(&block.term, cur) {
+                    return false;
+                }
+                let plain_len = block.plain_ops.len();
+                let total_ops = plain_len + usize::from(block.invoke_op().is_some());
+                for oi in 0..total_ops {
+                    let op = if oi < plain_len {
+                        &self.func.blocks[RBlockId(bi as u32)].plain_ops[oi]
+                    } else {
+                        match self.func.blocks[RBlockId(bi as u32)].invoke_op() {
+                            Some(inv) => inv,
+                            None => continue,
+                        }
+                    };
+                    let mut used = false;
+                    op.kind.for_each_use(|u| {
+                        if u == cur {
+                            used = true;
+                        }
+                    });
+                    if !used {
+                        continue;
+                    }
+                    let op_res = op.result;
+                    enum Step {
+                        Safe,
+                        Push(ValueId),
+                        CheckAddrFree(ValueId),
+                        Fail,
+                    }
+                    let step = match &op.kind {
+                        OpKind::Copy(s) | OpKind::Move(s) if *s == cur => {
+                            op_res.map_or(Step::Fail, Step::Push)
+                        }
+                        OpKind::Cast {
+                            kind: CastKind::Subtype,
+                            v: s,
+                            ..
+                        } if *s == cur => op_res.map_or(Step::Fail, Step::Push),
+                        OpKind::Cast {
+                            kind:
+                                CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Transmute,
+                            v: s,
+                            to,
+                            ..
+                        } if *s == cur
+                            && matches!(
+                                value::kind(self.table, self.table.peeled(*to)),
+                                Some(TypeKind::Reference { mutable: false, .. })
+                            ) =>
+                        {
+                            op_res.map_or(Step::Fail, Step::CheckAddrFree)
+                        }
+                        OpKind::Field { base, .. } if *base == cur => match op_res {
+                            None => Step::Safe,
+                            Some(r) => {
+                                if self
+                                    .func
+                                    .ty(r)
+                                    .is_some_and(|t| !ty_may_contain_ptr(self.table, t))
+                                {
+                                    Step::Safe
+                                } else {
+                                    Step::CheckAddrFree(r)
+                                }
+                            }
+                        },
+                        OpKind::Deref(p) if *p == cur => match op_res {
+                            None => Step::Safe,
+                            Some(r) => {
+                                if self
+                                    .func
+                                    .ty(r)
+                                    .is_some_and(|t| !ty_may_contain_ptr(self.table, t))
+                                {
+                                    Step::Safe
+                                } else {
+                                    Step::CheckAddrFree(r)
+                                }
+                            }
+                        },
+                        OpKind::BorrowView {
+                            root: Root::Value(u),
+                            path,
+                            mutable: false,
+                        } if *u == cur
+                            && !path
+                                .iter()
+                                .any(|p| matches!(p, Proj::Index(iv) if *iv == cur)) =>
+                        {
+                            op_res.map_or(Step::Fail, Step::CheckAddrFree)
+                        }
+                        OpKind::Drop {
+                            root: Root::Value(u),
+                            path,
+                            glue: DropGlue::None,
+                        } if *u == cur && path.is_empty() => Step::Safe,
+                        OpKind::Call {
+                            callee: RCallee::Direct { item, link_name },
+                            args,
+                            semantic: CallSemantic::Ordinary,
+                            ..
+                        } if args.first() == Some(&cur) && !args[1..].contains(&cur) => {
+                            match self.pre_abi_arg_index(*item, 0) {
+                                Some(pre_idx)
+                                    if pre_idx < DEEP_PARAM0_SLOT
+                                        && matches!(
+                                            self.lookup_addr_free_direct(
+                                                *item, *link_name, pre_idx
+                                            ),
+                                            StdOpArgAddrMode::NoAddrNoRet
+                                        ) =>
+                                {
+                                    Step::Safe
+                                }
+                                _ => Step::Fail,
+                            }
+                        }
+                        _ => Step::Fail,
+                    };
+                    match step {
+                        Step::Safe => {}
+                        Step::Push(r) => queue.push(r),
+                        Step::CheckAddrFree(r) => {
+                            if self.view_may_observe_addr(&[r]) {
+                                return false;
+                            }
+                        }
+                        Step::Fail => return false,
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn shared_dyn_view_is_addr_free(&mut self, seed: ValueId) -> bool {
+        let Some(principal) = self.shared_dyn_principal_of_val(seed) else {
+            return false;
+        };
+        let mut queue = vec![seed];
+        let mut seen = BTreeSet::new();
+        let mut deref_data_vals = Vec::new();
+        while let Some(cur) = queue.pop() {
+            if !seen.insert(cur) {
+                continue;
+            }
+            for block in &self.func.blocks {
+                let mut check_target = |target: &mires_jir_ssa::repr::BlockTarget| -> bool {
+                    for (pos, &arg) in target.args.iter().enumerate() {
+                        if arg != cur {
+                            continue;
+                        }
+                        let Some(&param) = self.func.blocks[target.block].params.get(pos) else {
+                            return false;
+                        };
+                        if self.shared_dyn_principal_of_val(param) != Some(principal) {
+                            return false;
+                        }
+                        queue.push(param);
+                    }
+                    true
+                };
+                match &block.term {
+                    RTerm::Goto(t) => {
+                        if !check_target(t) {
+                            return false;
+                        }
+                    }
+                    RTerm::Switch {
+                        scrut,
+                        cases,
+                        default,
+                        ..
+                    } => {
+                        if *scrut == cur || !check_target(default) {
+                            return false;
+                        }
+                        for c in cases {
+                            if !check_target(&c.target) {
+                                return false;
+                            }
+                        }
+                    }
+                    RTerm::Invoke { normal, unwind, .. } => {
+                        if !check_target(normal) || !check_target(unwind) {
+                            return false;
+                        }
+                    }
+                    RTerm::Return(v) | RTerm::Throw(v) => {
+                        if *v == Some(cur) {
+                            return false;
+                        }
+                    }
+                    RTerm::Unreachable => {}
+                }
+                for op in block.all_ops() {
+                    let mut used = false;
+                    op.kind.for_each_use(|u| {
+                        if u == cur {
+                            used = true;
+                        }
+                    });
+                    if !used {
+                        continue;
+                    }
+                    match &op.kind {
+                        OpKind::Copy(s) | OpKind::Move(s) if *s == cur => {
+                            let Some(r) = op.result else { return false };
+                            queue.push(r);
+                        }
+                        OpKind::Cast {
+                            kind: CastKind::Subtype,
+                            v: s,
+                            ..
+                        } if *s == cur => {
+                            let Some(r) = op.result else { return false };
+                            queue.push(r);
+                        }
+                        OpKind::BorrowView {
+                            root: Root::Value(u),
+                            path,
+                            mutable: false,
+                        } if *u == cur && path.as_slice() == [Proj::Deref] => {
+                            let Some(r) = op.result else { return false };
+                            if self.shared_dyn_principal_of_val(r) != Some(principal) {
+                                return false;
+                            }
+                            queue.push(r);
+                        }
+                        OpKind::Drop {
+                            root: Root::Value(u),
+                            path,
+                            glue: DropGlue::None,
+                        } if *u == cur && path.is_empty() => {}
+                        OpKind::VtableEq { fat, .. } if *fat == cur => {}
+                        OpKind::Unary {
+                            op: UnaryOp::PtrMetadata,
+                            v,
+                            ..
+                        } if *v == cur => {}
+                        OpKind::Deref(ptr) if *ptr == cur => {
+                            if let Some(data_val) = op.result {
+                                deref_data_vals.push(data_val);
+                            }
+                        }
+                        OpKind::Call {
+                            callee: RCallee::Virtual { slot, receiver },
+                            args,
+                            track_caller,
+                            semantic: CallSemantic::Ordinary,
+                        } if !track_caller.is_tracked()
+                            && args.first() == Some(&cur)
+                            && !args[1..].contains(&cur) =>
+                        {
+                            if !self.virtual_call_receiver_is_addr_free(
+                                principal, *slot, *receiver, args, op.result,
+                            ) {
+                                return false;
+                            }
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+        }
+        for data_val in deref_data_vals {
+            if !self.dyn_data_ptr_is_addr_free(data_val) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn is_committed_fmt_kernel_arg_call(&self, op: &Op, cur: ValueId) -> bool {
+        let OpKind::Call {
+            callee,
+            args,
+            semantic,
+            ..
+        } = &op.kind
+        else {
+            return false;
+        };
+        if args.as_slice() != [cur] {
+            return false;
+        }
+        let Some(res) = op.result else {
+            return false;
+        };
+        if self.func.values[res].carrier == Carrier::Baseline {
+            return false;
+        }
+        let std_op = match semantic {
+            CallSemantic::Standard(so) => Some(*so),
+            CallSemantic::Ordinary => match callee {
+                RCallee::Direct { item, .. } => {
+                    self.env.plans.items.get(item).and_then(|s| s.standard)
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        matches!(
+            std_op,
+            Some(
+                StandardOperation::FormatArgumentNewDisplay
+                    | StandardOperation::FormatArgumentNewLowerHex
+                    | StandardOperation::FormatArgumentNewUpperHex
+            )
+        )
+    }
+
+    /// True iff `seed` feeds at least one `fmt_kernel`-committed `FormatArgumentNew*` call
+    /// (`Carrier != Baseline`) and every transitive use of `seed` is address-free.
+    ///
+    /// Uncommitted (`Carrier::Baseline`) formatting calls — e.g. custom `Display` impls that may
+    /// inspect pointer addresses — fail closed.
+    fn borrow_view_addr_free_with_fmt_kernel(&mut self, seed: ValueId) -> bool {
+        let mut queue = vec![seed];
+        let mut seen = BTreeSet::new();
+        let mut saw_fmt_kernel = false;
+        let mut extra_addr_free = Vec::new();
+        while let Some(cur) = queue.pop() {
+            if !seen.insert(cur) {
+                continue;
+            }
+            for block in &self.func.blocks {
+                if term_uses_value_outside_invoke(&block.term, cur) {
+                    return false;
+                }
+                for op in block.all_ops() {
+                    let mut used = false;
+                    op.kind.for_each_use(|u| {
+                        if u == cur {
+                            used = true;
+                        }
+                    });
+                    if !used {
+                        continue;
+                    }
+                    if self.is_committed_fmt_kernel_arg_call(op, cur) {
+                        saw_fmt_kernel = true;
+                        continue;
+                    }
+                    match &op.kind {
+                        OpKind::Copy(s) | OpKind::Move(s) if *s == cur => {
+                            let Some(r) = op.result else { return false };
+                            queue.push(r);
+                        }
+                        OpKind::Cast {
+                            kind: CastKind::Subtype,
+                            v: s,
+                            ..
+                        } if *s == cur => {
+                            let Some(r) = op.result else { return false };
+                            queue.push(r);
+                        }
+                        OpKind::BorrowView {
+                            root: Root::Value(u),
+                            path,
+                            mutable: false,
+                        } if *u == cur && path.as_slice() == [Proj::Deref] => {
+                            let Some(r) = op.result else { return false };
+                            queue.push(r);
+                        }
+                        OpKind::Drop {
+                            root: Root::Value(u),
+                            path,
+                            glue: DropGlue::None,
+                        } if *u == cur && path.is_empty() => {}
+                        OpKind::Deref(p) if *p == cur && !self.is_dyn_ref_val(cur) => {}
+                        OpKind::Discriminant(base) if *base == cur => {}
+                        OpKind::Unary {
+                            op: UnaryOp::PtrMetadata,
+                            v,
+                            ..
+                        } if *v == cur => {}
+                        OpKind::Aggregate { ty, .. }
+                            if aggregate_track_state(
+                                self.table,
+                                *ty,
+                                AddrTrackState::DirectRef,
+                            ) == Some(AddrTrackState::WrappedInAgg) =>
+                        {
+                            if let Some(r) = op.result {
+                                extra_addr_free.push(r);
+                            }
+                        }
+                        OpKind::Call {
+                            callee,
+                            args,
+                            semantic,
+                            ..
+                        } => {
+                            if matches!(callee, RCallee::Indirect { .. } | RCallee::Virtual { .. })
+                            {
+                                return false;
+                            }
+                            let mut may_ret = false;
+                            let mut matched = false;
+                            for (arg_idx, &arg) in args.iter().enumerate() {
+                                if arg != cur {
+                                    continue;
+                                }
+                                matched = true;
+                                let mode = match semantic {
+                                    CallSemantic::Standard(std_op) => {
+                                        let Some(pre_idx) = (match callee {
+                                            RCallee::Direct { item, .. } => {
+                                                self.pre_abi_arg_index(*item, arg_idx)
+                                            }
+                                            _ => Some(arg_idx),
+                                        }) else {
+                                            return false;
+                                        };
+                                        let sm = std_op_addr_free_arg_mode(*std_op, pre_idx);
+                                        match sm {
+                                            StdOpArgAddrMode::MayObserveOrEscape
+                                                if !is_ever_intercepted_std_op(*std_op) =>
+                                            {
+                                                let RCallee::Direct { item, link_name } = callee
+                                                else {
+                                                    return false;
+                                                };
+                                                if pre_idx >= DEEP_PARAM0_SLOT {
+                                                    return false;
+                                                }
+                                                self.lookup_addr_free_direct(
+                                                    *item, *link_name, pre_idx,
+                                                )
+                                            }
+                                            other => other,
+                                        }
+                                    }
+                                    CallSemantic::Ordinary => {
+                                        let RCallee::Direct { item, link_name } = callee else {
+                                            return false;
+                                        };
+                                        let Some(pre_idx) = self.pre_abi_arg_index(*item, arg_idx)
+                                        else {
+                                            return false;
+                                        };
+                                        if pre_idx >= DEEP_PARAM0_SLOT {
+                                            return false;
+                                        }
+                                        self.lookup_addr_free_direct(*item, *link_name, pre_idx)
+                                    }
+                                    CallSemantic::GlobalAllocator
+                                    | CallSemantic::RawParts
+                                    | CallSemantic::Host(_) => StdOpArgAddrMode::MayObserveOrEscape,
+                                };
+                                match mode {
+                                    StdOpArgAddrMode::NoAddrNoRet => {}
+                                    StdOpArgAddrMode::NoAddrMayRet => may_ret = true,
+                                    StdOpArgAddrMode::MayObserveOrEscape => return false,
+                                }
+                            }
+                            if !matched {
+                                return false;
+                            }
+                            if may_ret {
+                                if let Some(res) = op.result {
+                                    let Some(res_ty) = self.func.ty(res) else {
+                                        return false;
+                                    };
+                                    if is_ref_or_raw_ptr(self.table, res_ty) {
+                                        queue.push(res);
+                                    } else if ty_may_contain_ptr(self.table, res_ty) {
+                                        extra_addr_free.push(res);
+                                    }
+                                }
+                            }
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+        }
+        if !saw_fmt_kernel {
+            return false;
+        }
+        for v in extra_addr_free {
+            if self.view_may_observe_addr(&[v]) {
+                return false;
+            }
+        }
+        true
     }
 
     fn path_crosses_union(&self, root: &Root, path: &[Proj]) -> bool {
@@ -404,10 +1128,7 @@ impl<'a> JsCx<'a> {
                                 let vec_ty =
                                     value::pointee_of(self.table, self.table.peeled(arg_ty))
                                         .unwrap_or(arg_ty);
-                                return self
-                                    .heap()
-                                    .packed_arr_vec_types()
-                                    .contains(&self.table.peeled(vec_ty));
+                                return self.heap().is_packed_arr_vec(self.table, vec_ty);
                             }
                             _ => return false,
                         },
@@ -425,7 +1146,11 @@ impl<'a> JsCx<'a> {
         ty: TypeId,
         elide_pod_init: bool,
     ) -> Expr {
-        if !elide_pod_init {
+        if !elide_pod_init
+            && self
+                .flat_fields_plan()
+                .is_none_or(|p| p.get(self.table, ty).is_none())
+        {
             if let JsPlace::Slot {
                 pointer,
                 access: SlotAccess::IndirectAggregate,
@@ -500,7 +1225,11 @@ impl<'a> JsCx<'a> {
                         if let Some(s) = setup {
                             seq.push(s);
                         }
-                        if !elide_pod_init {
+                        if !elide_pod_init
+                            && self
+                                .flat_fields_plan()
+                                .is_none_or(|p| p.get(self.table, ty).is_none())
+                        {
                             if let Some(dag) = self.pod_init_dag(ty) {
                                 let init_call =
                                     shim_call(ShimHelper::PodInitSlot, vec![slot.clone(), dag]);
@@ -696,6 +1425,9 @@ impl<'a> JsCx<'a> {
             if !self.table.is_indirect(agg_ty)
                 || self.soa_layout(agg_ty).is_some()
                 || self.pod_flat_layout(agg_ty).is_some()
+                || self
+                    .flat_fields_plan()
+                    .is_some_and(|p| p.get(self.table, agg_ty).is_some())
             {
                 continue;
             }
@@ -741,6 +1473,9 @@ impl<'a> JsCx<'a> {
                 | JsPlace::Unit(_)
                 | JsPlace::ByteAt { .. }
                 | JsPlace::FlatSub { .. }
+                | JsPlace::FlatFieldsSub { .. }
+                | JsPlace::FlatArrayDynElem { .. }
+                | JsPlace::TaggedIntPayload(_)
         ) {
             return Ok(None);
         }
@@ -806,6 +1541,10 @@ impl<'a> JsCx<'a> {
 
     /// Like [`Self::raw_view`], carrying the defining SSA [`ValueId`] when available so local
     /// single-element use analysis can skip `pod_elem_view` and safe same-block `field_ptr` calls.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "handles raw-pointer views across POD, SoA, flat-fields, enum reprs, and general projections"
+    )]
     pub(in crate::lower::js) fn raw_view_for(
         &mut self,
         result: Option<ValueId>,
@@ -817,7 +1556,68 @@ impl<'a> JsCx<'a> {
             return Ok(view);
         }
         let track_addr = result.is_some_and(|r| self.view_may_observe_addr(&[r]));
-        let walk = self.walk_place_with(root, path, track_addr)?;
+        // When the raw pointer's address/provenance is not observed, unfold single-use inlined
+        // `BorrowView`/`RawView` chains (`&raw mut *(&mut slice[i])`, `&raw const *(&s.f)`)
+        // targeting sized thin pointees so `raw_view_for` yields the backing `{ $b, $o }` slot
+        // instead of eagerly reading an uninitialized indirect element into `__rt.box(arr[i])`
+        // (e.g. `ptr::write(&mut maybe_uninit_slice[idx], val)`).
+        let mut eff_root = *root;
+        let mut eff_path_owned: Option<Vec<Proj>> = None;
+        if !track_addr {
+            for _ in 0..8 {
+                let cur_path = eff_path_owned.as_deref().unwrap_or(path);
+                let (Root::Value(v), Some(Proj::Deref)) = (eff_root, cur_path.first()) else {
+                    break;
+                };
+                if !self.is_inline(v)
+                    || self.state.has_soa_elem_or_sub(v)
+                    || self.is_inline_soa_view(v)
+                {
+                    break;
+                }
+                let Ok(v_ty) = self.ty_of(v) else {
+                    break;
+                };
+                let Some(pt) = value::pointee_of(self.table, v_ty) else {
+                    break;
+                };
+                let pt_peeled = self.table.peeled(pt);
+                let can_unfold = self.table.get(pt_peeled).is_some_and(|d| {
+                    d.layout.is_sized()
+                        && !matches!(
+                            d.kind,
+                            TypeKind::Dynamic { .. } | TypeKind::Slice(_) | TypeKind::Str
+                        )
+                }) && self.table.unsized_tail(pt_peeled).is_none()
+                    && self.soa_layout(pt).is_none();
+                if !can_unfold {
+                    break;
+                }
+                let Some(Op {
+                    kind:
+                        OpKind::BorrowView {
+                            root: inner_root,
+                            path: inner_path,
+                            ..
+                        }
+                        | OpKind::RawView {
+                            root: inner_root,
+                            path: inner_path,
+                            ..
+                        },
+                    ..
+                }) = self.def_of(v)
+                else {
+                    break;
+                };
+                let mut combined = inner_path.clone();
+                combined.extend_from_slice(&cur_path[1..]);
+                eff_root = *inner_root;
+                eff_path_owned = Some(combined);
+            }
+        }
+        let eff_path = eff_path_owned.as_deref().unwrap_or(path);
+        let walk = self.walk_place_with(&eff_root, eff_path, track_addr)?;
         if value::is_str(self.table, walk.ty) {
             return Ok(match (walk.meta, mutable) {
                 (
@@ -871,6 +1671,24 @@ impl<'a> JsCx<'a> {
             return Err(decline(
                 OpClass::Place,
                 "escaping raw pointer to SoA bool field",
+            ));
+        }
+        if matches!(walk.place, JsPlace::FlatFieldsSub { .. }) {
+            return Err(decline(
+                OpClass::Place,
+                "escaping raw pointer to FlatFields flattened sub-aggregate",
+            ));
+        }
+        if matches!(walk.place, JsPlace::FlatArrayDynElem { .. }) {
+            return Err(decline(
+                OpClass::Place,
+                "escaping raw pointer to dynamically indexed FlatFields array element",
+            ));
+        }
+        if matches!(walk.place, JsPlace::TaggedIntPayload(_)) {
+            return Err(decline(
+                OpClass::Place,
+                "escaping raw pointer to packed TaggedInt enum payload",
             ));
         }
         if let JsPlace::FlatSub {
@@ -1308,7 +2126,7 @@ impl<'a> JsCx<'a> {
     }
 
     /// The slot naming a place: the place walk, run backwards (`place.rs::slot_of`).
-    fn slot_of(&self, place: JsPlace, ty: TypeId) -> Res<Expr> {
+    pub(super) fn slot_of(&self, place: JsPlace, ty: TypeId) -> Res<Expr> {
         match place {
             JsPlace::Elem { base, index } if reborrowed(&base, &index).is_some() => {
                 Ok(reborrowed(&base, &index)
@@ -1352,6 +2170,14 @@ impl<'a> JsCx<'a> {
                 OpClass::Place,
                 "escaping slot pointer to split i64 struct field",
             )),
+            JsPlace::FlatFieldsSub { .. } => Err(decline(
+                OpClass::Place,
+                "escaping slot pointer to FlatFields flattened sub-aggregate",
+            )),
+            JsPlace::FlatArrayDynElem { .. } => Err(decline(
+                OpClass::Place,
+                "escaping slot pointer to dynamically indexed FlatFields array element",
+            )),
             JsPlace::Utf16CodeUnit { str_expr, idx_expr } => Ok(ptr::slot(
                 jsast::array(vec![jsast::method_call(
                     str_expr,
@@ -1359,6 +2185,10 @@ impl<'a> JsCx<'a> {
                     vec![idx_expr],
                 )]),
                 jsast::num(0),
+            )),
+            JsPlace::TaggedIntPayload(_) => Err(decline(
+                OpClass::Place,
+                "escaping slot pointer to packed TaggedInt enum payload",
             )),
             // No storage, so no slot either: the pointer is the address the run shares.
             JsPlace::Unit(address) => Ok(address),
@@ -1412,6 +2242,27 @@ impl<'a> JsCx<'a> {
                 "PtrMetadata of a pointee whose metadata has no JavaScript form",
             )),
         }
+    }
+}
+
+fn term_uses_value_outside_invoke(term: &RTerm, cur: ValueId) -> bool {
+    match term {
+        RTerm::Goto(t) => t.args.contains(&cur),
+        RTerm::Switch {
+            scrut,
+            cases,
+            default,
+            ..
+        } => {
+            *scrut == cur
+                || default.args.contains(&cur)
+                || cases.iter().any(|c| c.target.args.contains(&cur))
+        }
+        RTerm::Return(v) | RTerm::Throw(v) => *v == Some(cur),
+        RTerm::Invoke { normal, unwind, .. } => {
+            normal.args.contains(&cur) || unwind.args.contains(&cur)
+        }
+        RTerm::Unreachable => false,
     }
 }
 
@@ -1514,4 +2365,1518 @@ fn ty_is_provably_freeze(table: &TypeTable, ty: TypeId) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::num::NonZeroU64;
+    use std::sync::Arc;
+
+    use mires_jir_ssa::repr::{
+        BlockTarget, Func, FuncBuilder, OpKind, Proj, RCallee, RTerm, Root, SwitchCase,
+    };
+    use mires_jsast::jsast;
+    use mires_object::ident::JsName;
+    use mires_object::index_vec::IndexVec;
+    use mires_object::jir::interns::Interns;
+    use mires_object::jir::origin::{CallerLocation, OriginId, OriginTable};
+    use mires_object::jir::semantic::{
+        AbiSignature, BinaryOp, Body, BodySemantic, CallSemantic, DefinitionId, FnBody, ItemId,
+        Signature,
+    };
+    use mires_object::jir::summary::ItemSummary;
+    use mires_object::jir::types::{
+        AdtKind, FieldDescriptor, FieldKey, FloatWidth, IntFacts, IntWidth, JsFacts, JsShape,
+        LayoutFacts, NominalAbi, PinnedBoundary, PointerForm, StructMeta, TypeDescriptor, TypeId,
+        TypeKind,
+    };
+    use mires_object::object::ItemKind;
+
+    use crate::analysis::heap::addr_free::AddrFreeRefParams;
+    use crate::analysis::heap::HeapPlan;
+    use crate::lower::js::host::{DropGlueIndex, ItemEntry, ItemIndex};
+    use crate::lower::js::unsize::VtableIndex;
+    use crate::lower::js::JsCx;
+    use crate::lower::{lower_func_final_verified, FinalPhase, LowerInput, WholeProgramPlans};
+    use crate::plan::flat_fields::FlatFieldsPlan;
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end Node-executed test covering materialized shared FlatFieldsSub borrows, StandaloneArray Point::nth, and Float64Array.of write unpacking"
+    )]
+    fn materialized_shared_flat_fields_sub_borrow_and_standalone_array_nth_execute_in_node() {
+        let mut interns = Interns::new();
+        let f64_ty = TypeId(1);
+        let u32_ty = TypeId(2);
+        let bool_ty = TypeId(3);
+        let arr2_ty = TypeId(4);
+        let aabb_ty = TypeId(5);
+        let bbox_ty = TypeId(6);
+        let item_ty = TypeId(7);
+        let ref_arr2 = TypeId(8);
+        let ref_aabb = TypeId(9);
+        let ref_bbox = TypeId(10);
+        let ref_item = TypeId(11);
+        let ref_f64 = TypeId(12);
+        let mut_item = TypeId(13);
+        let mut_bbox = TypeId(14);
+        let unit_ty = TypeId(15);
+
+        let s_lower = interns.intern_str("lower");
+        let s_upper = interns.intern_str("upper");
+        let s_bbox = interns.intern_str("bbox");
+        let s_min_x = interns.intern_str("min_x");
+        let s_min_y = interns.intern_str("min_y");
+        let s_id = interns.intern_str("id");
+        let s_aabb = interns.intern_str("AABB");
+        let s_bbox_name = interns.intern_str("BBox");
+        let s_item = interns.intern_str("Item");
+        let s_intersects = interns.intern_str("bbox_intersects");
+        let s_nth = interns.intern_str("point_nth");
+
+        interns.types.insert(TypeDescriptor {
+            id: unit_ty,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: JsFacts::plain(unit_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: f64_ty,
+            name: None,
+            kind: TypeKind::Float(FloatWidth::F64),
+            layout: LayoutFacts::sized(8, NonZeroU64::new(8).unwrap()),
+            js: JsFacts::plain(f64_ty),
+        });
+        let mut u32_js = JsFacts::plain(u32_ty);
+        u32_js.shape = JsShape::Int(IntFacts {
+            width: IntWidth::W32,
+            signed: false,
+        });
+        interns.types.insert(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: u32_js,
+        });
+        interns.types.insert(TypeDescriptor {
+            id: bool_ty,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, NonZeroU64::new(1).unwrap()),
+            js: JsFacts::plain(bool_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: arr2_ty,
+            name: None,
+            kind: TypeKind::Array {
+                element: f64_ty,
+                length: 2,
+            },
+            layout: LayoutFacts::sized(16, NonZeroU64::new(8).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(arr2_ty)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: aabb_ty,
+            name: Some(s_aabb),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 1,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_aabb,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_lower),
+                            ty: arr2_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_upper),
+                            ty: arr2_ty,
+                            offset: 16,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(32, NonZeroU64::new(8).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(aabb_ty)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: bbox_ty,
+            name: Some(s_bbox_name),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 2,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_bbox_name,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_min_x),
+                            ty: f64_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_min_y),
+                            ty: f64_ty,
+                            offset: 8,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(16, NonZeroU64::new(8).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(bbox_ty)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: item_ty,
+            name: Some(s_item),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 3,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_item,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_bbox),
+                            ty: bbox_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_id),
+                            ty: u32_ty,
+                            offset: 16,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(24, NonZeroU64::new(8).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(item_ty)
+            },
+        });
+        for (rid, pt, mutable, form) in [
+            (ref_arr2, arr2_ty, false, PointerForm::Thin),
+            (ref_aabb, aabb_ty, false, PointerForm::Thin),
+            (ref_bbox, bbox_ty, false, PointerForm::Thin),
+            (ref_item, item_ty, false, PointerForm::Thin),
+            (ref_f64, f64_ty, false, PointerForm::Slot),
+            (mut_item, item_ty, true, PointerForm::Thin),
+            (mut_bbox, bbox_ty, true, PointerForm::Thin),
+        ] {
+            let mut rjs = JsFacts::plain(rid);
+            rjs.shape = JsShape::Pointer(form);
+            interns.types.insert(TypeDescriptor {
+                id: rid,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: pt,
+                    mutable,
+                },
+                layout: LayoutFacts::sized(8, NonZeroU64::new(8).unwrap()),
+                js: rjs,
+            });
+        }
+
+        // 1. `bbox_intersects(a: &BBox, b: &BBox) -> bool`
+        let intersects_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: 10,
+            },
+            instantiation: 0,
+        };
+        let intersects_sig = Signature {
+            arguments: vec![ref_bbox, ref_bbox],
+            result: bool_ty,
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+        };
+        let mut bi = FuncBuilder::new(intersects_id, intersects_sig.clone());
+        let p_a = bi.param(ref_bbox, OriginId(0));
+        let p_b = bi.param(ref_bbox, OriginId(0));
+        let ra_x = bi.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Value(p_a),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: f64_ty,
+                    },
+                ],
+                mutable: false,
+            },
+            ref_f64,
+            OriginId(0),
+        );
+        let ax = bi.op(FuncBuilder::ENTRY, OpKind::Deref(ra_x), f64_ty, OriginId(0));
+        let rb_x = bi.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Value(p_b),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: f64_ty,
+                    },
+                ],
+                mutable: false,
+            },
+            ref_f64,
+            OriginId(0),
+        );
+        let bx = bi.op(FuncBuilder::ENTRY, OpKind::Deref(rb_x), f64_ty, OriginId(0));
+        let cmp = bi.op(
+            FuncBuilder::ENTRY,
+            OpKind::Binary {
+                op: BinaryOp::Le,
+                l: ax,
+                r: bx,
+                ty: f64_ty,
+            },
+            bool_ty,
+            OriginId(0),
+        );
+        bi.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(cmp)));
+        let fn_intersects = bi.finish();
+
+        // 2. `point_nth(p: &[f64; 2], axis: u32) -> f64` (`p[axis]`)
+        let nth_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: 11,
+            },
+            instantiation: 0,
+        };
+        let nth_sig = Signature {
+            arguments: vec![ref_arr2, u32_ty],
+            result: f64_ty,
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+        };
+        let mut bn = FuncBuilder::new(nth_id, nth_sig.clone());
+        let p_arr = bn.param(ref_arr2, OriginId(0));
+        let p_idx = bn.param(u32_ty, OriginId(0));
+        let r_el = bn.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Value(p_arr),
+                path: vec![Proj::Deref, Proj::Index(p_idx)],
+                mutable: false,
+            },
+            ref_f64,
+            OriginId(0),
+        );
+        let el = bn.op(FuncBuilder::ENTRY, OpKind::Deref(r_el), f64_ty, OriginId(0));
+        bn.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(el)));
+        let fn_nth = bn.finish();
+
+        // 3. `eval_all(flag: bool, item: &Item, other: &BBox, aabb: &AABB, axis: u32) -> f64`:
+        //    - Goto join block taking either `&item.bbox` (materialized snapshot) or `other`
+        //    - Non-inlined `bbox_intersects(&item.bbox, other)`
+        //    - Non-inlined `point_nth(&aabb.lower, axis)`
+        let eval_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: 12,
+            },
+            instantiation: 0,
+        };
+        let eval_sig = Signature {
+            arguments: vec![bool_ty, ref_item, ref_bbox, ref_aabb, u32_ty],
+            result: f64_ty,
+            abi: AbiSignature {
+                parameters: 5,
+                ..AbiSignature::default()
+            },
+        };
+        let mut be = FuncBuilder::new(eval_id, eval_sig.clone());
+        let flag = be.param(bool_ty, OriginId(0));
+        let item = be.param(ref_item, OriginId(0));
+        let other = be.param(ref_bbox, OriginId(0));
+        let aabb = be.param(ref_aabb, OriginId(0));
+        let axis = be.param(u32_ty, OriginId(0));
+        let bb_item = be.block();
+        let bb_other = be.block();
+        let bb_join = be.block();
+        let joined = be.block_param(bb_join, ref_bbox, OriginId(0));
+        be.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Switch {
+                scrut: flag,
+                scrut_ty: bool_ty,
+                cases: vec![SwitchCase {
+                    value: 1,
+                    target: BlockTarget {
+                        block: bb_item,
+                        args: Vec::new(),
+                    },
+                }],
+                default: BlockTarget {
+                    block: bb_other,
+                    args: Vec::new(),
+                },
+            },
+        );
+        let r_item_join = be.op(
+            bb_item,
+            OpKind::BorrowView {
+                root: Root::Value(item),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: bbox_ty,
+                    },
+                ],
+                mutable: false,
+            },
+            ref_bbox,
+            OriginId(0),
+        );
+        be.terminate(
+            bb_item,
+            RTerm::Goto(BlockTarget {
+                block: bb_join,
+                args: vec![r_item_join],
+            }),
+        );
+        be.terminate(
+            bb_other,
+            RTerm::Goto(BlockTarget {
+                block: bb_join,
+                args: vec![other],
+            }),
+        );
+        let r_jx = be.op(
+            bb_join,
+            OpKind::BorrowView {
+                root: Root::Value(joined),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: f64_ty,
+                    },
+                ],
+                mutable: false,
+            },
+            ref_f64,
+            OriginId(0),
+        );
+        let jx = be.op(bb_join, OpKind::Deref(r_jx), f64_ty, OriginId(0));
+        let r_jy = be.op(
+            bb_join,
+            OpKind::BorrowView {
+                root: Root::Value(joined),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 1,
+                        ty: f64_ty,
+                    },
+                ],
+                mutable: false,
+            },
+            ref_f64,
+            OriginId(0),
+        );
+        let jy = be.op(bb_join, OpKind::Deref(r_jy), f64_ty, OriginId(0));
+        let r_item_call = be.op(
+            bb_join,
+            OpKind::BorrowView {
+                root: Root::Value(item),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: bbox_ty,
+                    },
+                ],
+                mutable: false,
+            },
+            ref_bbox,
+            OriginId(0),
+        );
+        let hit = be.op(
+            bb_join,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: intersects_id,
+                    link_name: s_intersects,
+                },
+                args: vec![r_item_call, other],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            bool_ty,
+            OriginId(0),
+        );
+        let r_lower = be.op(
+            bb_join,
+            OpKind::BorrowView {
+                root: Root::Value(aabb),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: arr2_ty,
+                    },
+                ],
+                mutable: false,
+            },
+            ref_arr2,
+            OriginId(0),
+        );
+        let coord = be.op(
+            bb_join,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: nth_id,
+                    link_name: s_nth,
+                },
+                args: vec![r_lower, axis],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            f64_ty,
+            OriginId(0),
+        );
+        let s1 = be.op(
+            bb_join,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: jx,
+                r: jy,
+                ty: f64_ty,
+            },
+            f64_ty,
+            OriginId(0),
+        );
+        let s2 = be.op(
+            bb_join,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: s1,
+                r: coord,
+                ty: f64_ty,
+            },
+            f64_ty,
+            OriginId(0),
+        );
+        let bb_hit = be.block();
+        let bb_miss = be.block();
+        let hundred = be.op(
+            bb_hit,
+            OpKind::Const(mires_object::jir::semantic::ConstTree::Scalar {
+                bits: 100.0f64.to_bits().into(),
+                width: IntWidth::W64,
+            }),
+            f64_ty,
+            OriginId(0),
+        );
+        let s_hit = be.op(
+            bb_hit,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: s2,
+                r: hundred,
+                ty: f64_ty,
+            },
+            f64_ty,
+            OriginId(0),
+        );
+        be.terminate(bb_hit, RTerm::Return(Some(s_hit)));
+        be.terminate(bb_miss, RTerm::Return(Some(s2)));
+        be.terminate(
+            bb_join,
+            RTerm::Switch {
+                scrut: hit,
+                scrut_ty: bool_ty,
+                cases: vec![SwitchCase {
+                    value: 1,
+                    target: BlockTarget {
+                        block: bb_hit,
+                        args: Vec::new(),
+                    },
+                }],
+                default: BlockTarget {
+                    block: bb_miss,
+                    args: Vec::new(),
+                },
+            },
+        );
+        let fn_eval = be.finish();
+
+        // Run real `FlatFieldsPlan::analyze_with_heap` across all 3 functions!
+        let interns_arc = Arc::new(interns);
+        let mut af = AddrFreeRefParams::default();
+        af.no_addr_no_ret
+            .insert(JsName::new("bbox_intersects".to_owned()), 0b11);
+        af.no_addr_no_ret
+            .insert(JsName::new("point_nth".to_owned()), 0b1);
+        let heap = HeapPlan::default()
+            .with_no_boxes()
+            .with_addr_free_ref_params(af.into());
+
+        let fn_specs = [
+            (
+                "bbox_intersects",
+                intersects_id,
+                intersects_sig,
+                fn_intersects,
+            ),
+            ("point_nth", nth_id, nth_sig, fn_nth),
+            ("eval_all", eval_id, eval_sig, fn_eval),
+        ];
+        let mut table = BTreeMap::new();
+        let mut funcs_map: BTreeMap<JsName, Result<&Func, crate::jir::decline::Decline>> =
+            BTreeMap::new();
+        let mut live = BTreeSet::new();
+        let mut items_index: ItemIndex = BTreeMap::new();
+        for (name, id, sig, func) in &fn_specs {
+            let js_name = JsName::new((*name).to_owned());
+            let body = Body::Function(FnBody {
+                item: *id,
+                signature: sig.clone(),
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+            });
+            let summary = ItemSummary::synthetic_available(js_name.clone(), Some(*id))
+                .with_kind(ItemKind::Fn)
+                .with_linkage(crate::item::Linkage::internal());
+            let jir = crate::item::LinkJir::from_decoded(
+                summary,
+                body,
+                OriginTable::empty(mires_object::jir::StrId(0)),
+                Arc::clone(&interns_arc),
+            );
+            table.insert(
+                js_name.clone(),
+                crate::item::LinkItem {
+                    name: js_name.clone(),
+                    kind: ItemKind::Fn,
+                    js: String::new(),
+                    refs: BTreeSet::new(),
+                    zombies: Vec::new(),
+                    linkage: crate::item::Linkage::internal(),
+                    debug_path: (*name).to_owned(),
+                    crate_name: "test".to_owned(),
+                    synthesized: None,
+                    map: crate::item::ItemMap::default(),
+                    dts: None,
+                    optimization: Default::default(),
+                    allocator_provider: Default::default(),
+                    jir,
+                },
+            );
+            funcs_map.insert(js_name.clone(), Ok(func));
+            live.insert(js_name);
+            items_index.insert(
+                *id,
+                ItemEntry {
+                    name: (*name).to_owned(),
+                    params: Some(sig.arguments.len()),
+                    result: Some(sig.result),
+                    arguments: sig.arguments.clone(),
+                    caller_location: false,
+                    caller_location_def: None,
+                    is_core: false,
+                    is_zst_closure_receiver: false,
+                    standard: None,
+                },
+            );
+        }
+        let repr_bodies: BTreeMap<JsName, ()> = BTreeMap::new();
+        let opts = crate::opts::Opts::default().with_optimized();
+        let ff_plan = FlatFieldsPlan::analyze_with_heap(
+            &table,
+            &funcs_map,
+            &repr_bodies,
+            &live,
+            &opts,
+            None,
+            None,
+            Some(&heap),
+        );
+        assert!(ff_plan
+            .standalone_array(&interns_arc.types, arr2_ty)
+            .is_some());
+        assert!(ff_plan.struct_layout(&interns_arc.types, aabb_ty).is_some());
+        assert!(ff_plan.struct_layout(&interns_arc.types, item_ty).is_some());
+
+        let drop_glue = DropGlueIndex::default();
+        let vtables = VtableIndex::default();
+        let plans = WholeProgramPlans {
+            items: &items_index,
+            drop_glue: &drop_glue,
+            vtables: &vtables,
+            heap: &heap,
+            flat_fields: Some(&ff_plan),
+            ..WholeProgramPlans::default()
+        };
+        let origins = OriginTable::empty(mires_object::jir::StrId(0));
+        let mut js_parts = Vec::new();
+        for (name, id, sig, func) in &fn_specs {
+            let js_name = JsName::new((*name).to_owned());
+            let summary = ItemSummary::synthetic_available(js_name.clone(), Some(*id))
+                .with_kind(ItemKind::Fn)
+                .with_linkage(crate::item::Linkage::internal());
+            let body = Body::Function(FnBody {
+                item: *id,
+                signature: sig.clone(),
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+            });
+            let verified = func
+                .clone()
+                .into_verified::<mires_jir_ssa::repr::PreAbi>(&interns_arc.types)
+                .expect("verified func")
+                .into_abi_rewritten_unchanged();
+            let input = LowerInput {
+                name: &js_name,
+                summary: &summary,
+                body: crate::item::BodyRef::Decoded(&body),
+                origins: Some(&origins),
+                origin_object: None,
+                interns: &interns_arc,
+                table: &interns_arc.types,
+                opts: &opts,
+                plans: &plans,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                ascii: None,
+            };
+            let lowered = lower_func_final_verified(
+                &input,
+                &verified,
+                FinalPhase {
+                    abi: None,
+                    bigints: None,
+                },
+            )
+            .expect("lower_func_final_verified succeeds");
+            crate::lower::js::verify_ast::verify_decl(
+                &lowered.item.decl,
+                &crate::lower::js::verify_ast::VerifyConfig::default(),
+            )
+            .expect("lowered JS AST verifies");
+            js_parts.push(jsast::stmt_to_string(&lowered.item.decl));
+        }
+        let all_js = js_parts.join("\n");
+        assert!(
+            !all_js.contains("Float64Array") && !all_js.contains(".slice("),
+            "flattened lowering must emit ZERO Float64Array / .slice():\n{all_js}"
+        );
+        assert!(
+            all_js.contains("bbox$min_x") && all_js.contains("lower$0"),
+            "expected flattened bbox$min_x and lower$0 properties:\n{all_js}"
+        );
+
+        // Also verify `write_flat_fields_sub_stmts` unpacks `Float64Array.of(x, y)` directly
+        // AND `borrow_view_for` still fails closed on an escaping `&mut item.bbox` borrow!
+        let mut bm = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 13,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![mut_item],
+                result: unit_ty,
+                abi: AbiSignature::default(),
+            },
+        );
+        let p_mut_item = bm.param(mut_item, OriginId(0));
+        let r_mut_bbox = bm.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Value(p_mut_item),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: bbox_ty,
+                    },
+                ],
+                mutable: true,
+            },
+            mut_bbox,
+            OriginId(0),
+        );
+        bm.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: intersects_id,
+                    link_name: s_intersects,
+                },
+                args: vec![r_mut_bbox, r_mut_bbox],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            OriginId(0),
+        );
+        bm.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        let fn_mut_esc = bm.finish();
+        let mut_plan = crate::lower::fuse::plan_raw(
+            &fn_mut_esc,
+            None,
+            &interns_arc.types,
+            &interns_arc,
+            &opts,
+        );
+        let mut_summary = ItemSummary::synthetic_available(JsName::new("mut_esc".to_owned()), None);
+        let mut cx = JsCx::for_test(
+            &fn_mut_esc,
+            &mut_plan,
+            &interns_arc.types,
+            &interns_arc,
+            &opts,
+            &mut_summary,
+            crate::lower::js::TestLowerConfig {
+                plans: &plans,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+        let mut_err = cx.borrow_view_for(
+            Some(r_mut_bbox),
+            &Root::Value(p_mut_item),
+            &[
+                Proj::Deref,
+                Proj::Field {
+                    field: 0,
+                    ty: bbox_ty,
+                },
+            ],
+            true,
+        );
+        assert!(
+            mut_err.is_err(),
+            "escaping &mut FlatFieldsSub borrow must still decline in borrow_view_for"
+        );
+        let unpacked_stmts = cx
+            .write_flat_fields_sub_stmts(
+                jsast::id("a"),
+                "lower",
+                arr2_ty,
+                jsast::method_call(
+                    jsast::id("Float64Array"),
+                    "of",
+                    vec![jsast::num(1.5), jsast::num(2.5)],
+                ),
+                None,
+            )
+            .expect("write_flat_fields_sub_stmts ok");
+        let unpacked_js: String = unpacked_stmts.iter().map(jsast::stmt_to_string).collect();
+        assert!(
+            !unpacked_js.contains("Float64Array")
+                && unpacked_js.contains("a.lower$0 = 1.5")
+                && unpacked_js.contains("a.lower$1 = 2.5"),
+            "write_flat_fields_sub_stmts must unpack Float64Array.of inline:\n{unpacked_js}"
+        );
+
+        // Execute the lowered JS in Node.js!
+        let script = format!(
+            "{all_js}\n\
+             const item = {{ bbox$min_x: 3.5, bbox$min_y: 4.25, id: 7 }};\n\
+             const otherHi = {{ min_x: 10.0, min_y: 20.0 }};\n\
+             const otherLo = {{ min_x: 1.0, min_y: 2.0 }};\n\
+             const aabb = {{ lower$0: 11.5, lower$1: 22.75, upper$0: 30.0, upper$1: 40.0 }};\n\
+             // flag=true selects &item.bbox (3.5+4.25), intersects(3.5 <= 10) -> +100, nth(lower, 0)=11.5 => 119.25\n\
+             const r1 = eval_all(true, item, otherHi, aabb, 0);\n\
+             if (r1 !== 119.25) throw new Error('r1=' + r1);\n\
+             // flag=false selects otherLo (1+2), intersects(3.5 <= 1) -> false, nth(lower, 1)=22.75 => 25.75\n\
+             const r2 = eval_all(false, item, otherLo, aabb, 1);\n\
+             if (r2 !== 25.75) throw new Error('r2=' + r2);\n\
+             // StandaloneArray &[f64; 2] direct point_nth call\n\
+             const pt = {{ _0: -5.5, _1: 8.25 }};\n\
+             if (point_nth(pt, 0) !== -5.5 || point_nth(pt, 1) !== 8.25) throw new Error('point_nth');\n"
+        );
+        let output = test_node::run(test_node::Node::Stdin(&script)).expect("spawn node");
+        assert!(
+            output.status.success(),
+            "Node verification of materialized FlatFieldsSub + StandaloneArray failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers positive and negative soundness cases for shared dyn tail provenance elision and committed fmt_kernel borrow elision"
+    )]
+    fn shared_dyn_tail_and_committed_fmt_kernel_borrow_provenance_elision_and_fail_closed() {
+        use crate::analysis::heap::addr_free::AddrFreeRefParams as RawAddrFreeRefParams;
+        use crate::analysis::heap::{AddrFreeRefParams as HeapAddrFreeRefParams, TrackedSet};
+        use crate::lower::js::unsize::{VtablePicEntry, VtablePicIndex, VtablePicMethod};
+        use mires_jir_ssa::repr::{Carrier, ValueId};
+        use mires_object::jir::interns::StrId;
+        use mires_object::jir::semantic::{CastKind, StandardOperation};
+        use mires_object::jir::types::{FieldIdx, TransparentField};
+
+        const O: OriginId = OriginId(0);
+        let align4 = NonZeroU64::new(4).unwrap();
+        let align8 = NonZeroU64::new(8).unwrap();
+
+        let mut interns = Interns::new();
+        let s_rc_inner = interns.intern_str("RcInnerDyn");
+        let s_strong = interns.intern_str("strong");
+        let s_weak = interns.intern_str("weak");
+        let s_value = interns.intern_str("value");
+        let s_edge = interns.intern_str("FlowEdge");
+        let s_source = interns.intern_str("source");
+        let s_str_struct = interns.intern_str("String");
+        let s_vt_fn = interns.intern_str("$vt_fn");
+        let s_fn_safe = interns.intern_str("clos_safe");
+        let s_fn_unsafe = interns.intern_str("clos_unsafe");
+        let s_fmt_disp = interns.intern_str("fmt_arg_new_display");
+        let s_str_len = interns.intern_str("str_len");
+
+        let principal_fn = DefinitionId {
+            crate_id: 9,
+            local_hash: 1,
+        };
+        let rc_inner_def = DefinitionId {
+            crate_id: 9,
+            local_hash: 2,
+        };
+        let edge_def = DefinitionId {
+            crate_id: 9,
+            local_hash: 3,
+        };
+        let string_def = DefinitionId {
+            crate_id: 9,
+            local_hash: 4,
+        };
+
+        let u32_ty = TypeId(1);
+        let f64_ty = TypeId(2);
+        let bool_ty = TypeId(3);
+        let unit_ty = TypeId(4);
+        let dyn_fn_ty = TypeId(5);
+        let ref_dyn_fn = TypeId(6);
+        let mut_dyn_fn = TypeId(7);
+        let rc_inner_ty = TypeId(8);
+        let raw_rc_inner = TypeId(9);
+        let string_ty = TypeId(10);
+        let ref_string = TypeId(11);
+        let edge_ty = TypeId(12);
+        let ref_edge = TypeId(13);
+        let fmt_arg_ty = TypeId(14);
+
+        let mk_int = |id: TypeId| TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: JsFacts {
+                shape: JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                ..JsFacts::plain(id)
+            },
+        };
+        interns.intern_type(mk_int(u32_ty));
+        interns.intern_type(TypeDescriptor {
+            id: f64_ty,
+            name: None,
+            kind: TypeKind::Float(FloatWidth::F64),
+            layout: LayoutFacts::sized(8, align8),
+            js: JsFacts::plain(f64_ty),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: bool_ty,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, NonZeroU64::MIN),
+            js: JsFacts::plain(bool_ty),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: unit_ty,
+            name: None,
+            kind: TypeKind::Tuple(vec![]),
+            layout: LayoutFacts::zst(),
+            js: JsFacts::plain(unit_ty),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: dyn_fn_ty,
+            name: None,
+            kind: TypeKind::Dynamic {
+                principal: Some(principal_fn),
+                auto: vec![],
+            },
+            layout: LayoutFacts::unsized_layout(0, align4),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(dyn_fn_ty)
+            },
+        });
+        let mk_ptr = |id: TypeId, kind: TypeKind, pf: PointerForm| TypeDescriptor {
+            id,
+            name: None,
+            kind,
+            layout: LayoutFacts::sized(8, align4),
+            js: JsFacts {
+                shape: JsShape::Pointer(pf),
+                ..JsFacts::plain(id)
+            },
+        };
+        interns.intern_type(mk_ptr(
+            ref_dyn_fn,
+            TypeKind::Reference {
+                pointee: dyn_fn_ty,
+                mutable: false,
+            },
+            PointerForm::FatDyn,
+        ));
+        interns.intern_type(mk_ptr(
+            mut_dyn_fn,
+            TypeKind::Reference {
+                pointee: dyn_fn_ty,
+                mutable: true,
+            },
+            PointerForm::FatDyn,
+        ));
+        interns.intern_type(TypeDescriptor {
+            id: rc_inner_ty,
+            name: Some(s_rc_inner),
+            kind: TypeKind::Adt {
+                def: rc_inner_def,
+                args: vec![dyn_fn_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_rc_inner,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_strong),
+                            ty: u32_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_weak),
+                            ty: u32_ty,
+                            offset: 4,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_value),
+                            ty: dyn_fn_ty,
+                            offset: 8,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::unsized_layout(8, align4),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                shape: JsShape::UnsizedTail(TransparentField {
+                    field: FieldIdx(2),
+                    ty: dyn_fn_ty,
+                }),
+                ..JsFacts::plain(rc_inner_ty)
+            },
+        });
+        interns.intern_type(mk_ptr(
+            raw_rc_inner,
+            TypeKind::RawPointer {
+                pointee: rc_inner_ty,
+                mutable: false,
+            },
+            PointerForm::FatTail,
+        ));
+        interns.intern_type(TypeDescriptor {
+            id: string_ty,
+            name: Some(s_str_struct),
+            kind: TypeKind::Adt {
+                def: string_def,
+                args: vec![],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_str_struct,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_value),
+                        ty: u32_ty,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(12, align4),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(string_ty)
+            },
+        });
+        interns.intern_type(mk_ptr(
+            ref_string,
+            TypeKind::Reference {
+                pointee: string_ty,
+                mutable: false,
+            },
+            PointerForm::Thin,
+        ));
+        interns.intern_type(TypeDescriptor {
+            id: edge_ty,
+            name: Some(s_edge),
+            kind: TypeKind::Adt {
+                def: edge_def,
+                args: vec![],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_edge,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_strong),
+                            ty: u32_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_source),
+                            ty: string_ty,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(16, align4),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(edge_ty)
+            },
+        });
+        interns.intern_type(mk_ptr(
+            ref_edge,
+            TypeKind::Reference {
+                pointee: edge_ty,
+                mutable: false,
+            },
+            PointerForm::Thin,
+        ));
+        interns.intern_type(mk_int(fmt_arg_ty));
+
+        let opts = crate::opts::Opts::default();
+        let summary = ItemSummary::synthetic_available(JsName::from("test_fn"), None);
+        let dyn_path = vec![
+            Proj::Deref,
+            Proj::Field {
+                field: 2,
+                ty: dyn_fn_ty,
+            },
+        ];
+
+        // Helper building a devirtualized + virtual fallback `Rc<dyn Fn(u32) -> f64>` caller.
+        let build_dyn_fn =
+            |mutable: bool, direct_sym: StrId, escape_data: bool| -> (Func, ValueId, ValueId) {
+                let view_ty = if mutable { mut_dyn_fn } else { ref_dyn_fn };
+                let mut b = FuncBuilder::new(
+                    ItemId {
+                        definition: DefinitionId {
+                            crate_id: 9,
+                            local_hash: 50,
+                        },
+                        instantiation: 0,
+                    },
+                    Signature {
+                        arguments: vec![raw_rc_inner, u32_ty],
+                        result: f64_ty,
+                        abi: AbiSignature::default(),
+                    },
+                );
+                let e = FuncBuilder::ENTRY;
+                let p_rc = b.param(raw_rc_inner, O);
+                let p_idx = b.param(u32_ty, O);
+                let q = b.op(
+                    e,
+                    OpKind::BorrowView {
+                        root: Root::Value(p_rc),
+                        path: dyn_path.clone(),
+                        mutable,
+                    },
+                    view_ty,
+                    O,
+                );
+                let data = b.op(e, OpKind::Deref(q), dyn_fn_ty, O);
+                if escape_data {
+                    let _p2i = b.op(
+                        e,
+                        OpKind::Cast {
+                            kind: CastKind::PointerExposeProvenance,
+                            v: data,
+                            from: dyn_fn_ty,
+                            to: u32_ty,
+                        },
+                        u32_ty,
+                        O,
+                    );
+                }
+                let eq = b.op(
+                    e,
+                    OpKind::VtableEq {
+                        fat: q,
+                        vtable: s_vt_fn,
+                    },
+                    bool_ty,
+                    O,
+                );
+                let b_fast = b.block();
+                let b_slow = b.block();
+                let b_join = b.block();
+                let join_res = b.block_param(b_join, f64_ty, O);
+                b.terminate(
+                    e,
+                    RTerm::Switch {
+                        scrut: eq,
+                        scrut_ty: bool_ty,
+                        cases: vec![SwitchCase {
+                            value: 1,
+                            target: BlockTarget::bare(b_fast),
+                        }],
+                        default: BlockTarget::bare(b_slow),
+                    },
+                );
+                let r_fast = b.op(
+                    b_fast,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: ItemId {
+                                definition: DefinitionId {
+                                    crate_id: 9,
+                                    local_hash: 51,
+                                },
+                                instantiation: 0,
+                            },
+                            link_name: direct_sym,
+                        },
+                        args: vec![data, p_idx],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    f64_ty,
+                    O,
+                );
+                b.terminate(b_fast, RTerm::Goto(BlockTarget::new(b_join, vec![r_fast])));
+                let r_slow = b.op(
+                    b_slow,
+                    OpKind::Call {
+                        callee: RCallee::Virtual {
+                            slot: 5,
+                            receiver: dyn_fn_ty,
+                        },
+                        args: vec![q, p_idx],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    f64_ty,
+                    O,
+                );
+                b.terminate(b_slow, RTerm::Goto(BlockTarget::new(b_join, vec![r_slow])));
+                b.terminate(b_join, RTerm::Return(Some(join_res)));
+                (b.finish(), p_rc, q)
+            };
+
+        let mut no_addr_no_ret = BTreeMap::new();
+        no_addr_no_ret.insert(JsName::from("clos_safe"), 1u64 << 0);
+        let addr_free = HeapAddrFreeRefParams::from(RawAddrFreeRefParams {
+            no_addr_no_ret,
+            no_addr_may_ret: BTreeMap::new(),
+        });
+
+        let heap_boxed = HeapPlan::default()
+            .with_boxed_defs(TrackedSet::Exact(BTreeSet::from([
+                rc_inner_def,
+                edge_def,
+                string_def,
+            ])))
+            .with_addr_free_ref_params(addr_free);
+
+        let mk_pics = |method_name: &str| -> VtablePicIndex {
+            let mut methods = BTreeMap::new();
+            methods.insert(
+                5,
+                VtablePicMethod {
+                    name: method_name.to_owned(),
+                    param_count: 2,
+                    arg_tys: vec![u32_ty],
+                    ret_ty: Some(f64_ty),
+                },
+            );
+            BTreeMap::from([(
+                principal_fn,
+                vec![VtablePicEntry {
+                    vtable: "$vt_fn".to_owned(),
+                    methods,
+                }],
+            )])
+        };
+
+        let lower_dyn =
+            |func: &Func, p_rc: ValueId, q: ValueId, mutable: bool, pics: &VtablePicIndex| {
+                let plan =
+                    crate::lower::fuse::plan_raw(func, None, &interns.types, &interns, &opts);
+                let plans = WholeProgramPlans {
+                    heap: &heap_boxed,
+                    vtable_pics: pics,
+                    ..WholeProgramPlans::default()
+                };
+                let mut cx = JsCx::for_test(
+                    func,
+                    &plan,
+                    &interns.types,
+                    &interns,
+                    &opts,
+                    &summary,
+                    crate::lower::js::TestLowerConfig {
+                        plans: &plans,
+                        ..crate::lower::js::TestLowerConfig::default()
+                    },
+                );
+                jsast::expr_to_string(
+                    &cx.borrow_view_for(Some(q), &Root::Value(p_rc), &dyn_path, mutable)
+                        .expect("dyn borrow lowers"),
+                )
+            };
+
+        // 1a. Positive: shared `&dyn Fn` with all matching `vtable_pics` methods `NoAddrNoRet` and
+        //     addr-free `Deref(fat)` -> zero `_track_field`, zero `_boxes`, zero `$bo`, zero IIFE!
+        let (fn_ok, p_rc_ok, q_ok) = build_dyn_fn(false, s_fn_safe, false);
+        let pics_safe = mk_pics("clos_safe");
+        let js_ok = lower_dyn(&fn_ok, p_rc_ok, q_ok, false, &pics_safe);
+        assert!(
+            !js_ok.contains("_track_field")
+                && !js_ok.contains("_boxes")
+                && !js_ok.contains("$bo")
+                && !js_ok.contains("=>"),
+            "addr-free shared &dyn Trait borrow must elide provenance and arrow IIFE: {js_ok}"
+        );
+
+        // 1b. Negative soundness: matching vtable method NOT `NoAddrNoRet` -> MUST fail closed!
+        let (fn_bad_vt, p_rc_bv, q_bv) = build_dyn_fn(false, s_fn_safe, false);
+        let pics_unsafe = mk_pics("clos_unsafe");
+        let js_bad_vt = lower_dyn(&fn_bad_vt, p_rc_bv, q_bv, false, &pics_unsafe);
+        assert!(
+            js_bad_vt.contains("_track_field") && js_bad_vt.contains("_boxes"),
+            "non-addr-free vtable method MUST fail closed and keep provenance: {js_bad_vt}"
+        );
+
+        // 1c. Negative soundness: empty `vtable_pics` -> MUST fail closed!
+        let empty_pics = VtablePicIndex::new();
+        let js_empty_pics = lower_dyn(&fn_ok, p_rc_ok, q_ok, false, &empty_pics);
+        assert!(
+            js_empty_pics.contains("_track_field") && js_empty_pics.contains("_boxes"),
+            "empty vtable_pics MUST fail closed and keep provenance: {js_empty_pics}"
+        );
+
+        // 1d. Negative soundness: devirtualized `Deref(fat)` data pointer escapes to `PtrToInt` ->
+        //     MUST fail closed!
+        let (fn_esc, p_rc_esc, q_esc) = build_dyn_fn(false, s_fn_safe, true);
+        let js_esc = lower_dyn(&fn_esc, p_rc_esc, q_esc, false, &pics_safe);
+        assert!(
+            js_esc.contains("_track_field") && js_esc.contains("_boxes"),
+            "escaping Deref(fat) data pointer MUST fail closed and keep provenance: {js_esc}"
+        );
+
+        // 1e. Negative soundness: devirtualized direct call arm calls non-addr-free `clos_unsafe`
+        //     -> MUST fail closed even when `vtable_pics` is safe!
+        let (fn_bad_dir, p_rc_bd, q_bd) = build_dyn_fn(false, s_fn_unsafe, false);
+        let js_bad_dir = lower_dyn(&fn_bad_dir, p_rc_bd, q_bd, false, &pics_safe);
+        assert!(
+            js_bad_dir.contains("_track_field") && js_bad_dir.contains("_boxes"),
+            "non-addr-free devirtualized direct call MUST fail closed and keep provenance: {js_bad_dir}"
+        );
+
+        // 1f. Negative soundness: mutable `&mut dyn Trait` -> MUST fail closed!
+        let (fn_mut, p_rc_mut, q_mut) = build_dyn_fn(true, s_fn_safe, false);
+        let js_mut = lower_dyn(&fn_mut, p_rc_mut, q_mut, true, &pics_safe);
+        assert!(
+            js_mut.contains("_track_field") && js_mut.contains("_boxes"),
+            "mutable &mut dyn Trait borrow MUST fail closed and keep provenance: {js_mut}"
+        );
+
+        // 2. Goal 2: `fmt_kernel`-committed vs uncommitted `FormatArgumentNewDisplay` borrows.
+        let field_path = vec![
+            Proj::Deref,
+            Proj::Field {
+                field: 1,
+                ty: string_ty,
+            },
+        ];
+        let build_fmt_fn = |committed: bool, also_escape: bool| -> (Func, ValueId, ValueId) {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 9,
+                        local_hash: 60,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: vec![ref_edge],
+                    result: if also_escape { ref_string } else { unit_ty },
+                    abi: AbiSignature::default(),
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let p_edge = b.param(ref_edge, O);
+            let v_src = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(p_edge),
+                    path: field_path.clone(),
+                    mutable: false,
+                },
+                ref_string,
+                O,
+            );
+            let _cl = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 9,
+                                local_hash: 61,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_str_len,
+                    },
+                    args: vec![v_src],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::StringLen),
+                },
+                u32_ty,
+                O,
+            );
+            let fmt_res = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 9,
+                                local_hash: 62,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_fmt_disp,
+                    },
+                    args: vec![v_src],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::FormatArgumentNewDisplay),
+                },
+                fmt_arg_ty,
+                O,
+            );
+            b.terminate(e, RTerm::Return(also_escape.then_some(v_src)));
+            let mut f = b.finish();
+            if committed {
+                f.values[fmt_res].carrier = Carrier::FmtKernel;
+            }
+            (f, p_edge, v_src)
+        };
+
+        let lower_fmt = |func: &Func, p_edge: ValueId, v_src: ValueId| {
+            let plan = crate::lower::fuse::plan_raw(func, None, &interns.types, &interns, &opts);
+            let plans = WholeProgramPlans {
+                heap: &heap_boxed,
+                ..WholeProgramPlans::default()
+            };
+            let mut cx = JsCx::for_test(
+                func,
+                &plan,
+                &interns.types,
+                &interns,
+                &opts,
+                &summary,
+                crate::lower::js::TestLowerConfig {
+                    plans: &plans,
+                    ..crate::lower::js::TestLowerConfig::default()
+                },
+            );
+            jsast::expr_to_string(
+                &cx.borrow_view_for(Some(v_src), &Root::Value(p_edge), &field_path, false)
+                    .expect("fmt field borrow lowers"),
+            )
+        };
+
+        // 2a. Positive: `Carrier::FmtKernel` + `StringClone` -> elides `_track_field`!
+        let (fn_fmt_ok, pe_ok, vs_ok) = build_fmt_fn(true, false);
+        let js_fmt_ok = lower_fmt(&fn_fmt_ok, pe_ok, vs_ok);
+        assert!(
+            !js_fmt_ok.contains("_track_field"),
+            "fmt_kernel-committed FormatArgumentNewDisplay borrow must elide _track_field: {js_fmt_ok}"
+        );
+
+        // 2b. Negative soundness: uncommitted `Carrier::Baseline` -> MUST fail closed!
+        let (fn_fmt_base, pe_base, vs_base) = build_fmt_fn(false, false);
+        let js_fmt_base = lower_fmt(&fn_fmt_base, pe_base, vs_base);
+        assert!(
+            js_fmt_base.contains("_track_field"),
+            "uncommitted Baseline FormatArgumentNewDisplay MUST fail closed: {js_fmt_base}"
+        );
+
+        // 2c. Negative soundness: `Carrier::FmtKernel` + escaping Return -> MUST fail closed!
+        let (fn_fmt_esc, pe_esc, vs_esc) = build_fmt_fn(true, true);
+        let js_fmt_esc = lower_fmt(&fn_fmt_esc, pe_esc, vs_esc);
+        assert!(
+            js_fmt_esc.contains("_track_field"),
+            "escaping borrow with fmt_kernel use MUST fail closed: {js_fmt_esc}"
+        );
+    }
 }

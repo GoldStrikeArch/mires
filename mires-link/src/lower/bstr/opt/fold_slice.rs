@@ -4,13 +4,323 @@
 use mires_jsast::ptr;
 use mires_runtime::rt_helper::ShimHelper;
 
-use crate::jsast::{self, BinOp, Expr};
+use crate::jsast::{self, BinOp, Expr, UnOp};
 
 use super::super::super::js::ast_util::{
     exact_u32, exact_u8, expr_has_side_effect, ident_member, is_simple_atom, is_zero_num,
 };
 use super::super::{byte_string, ByteStrExpr};
-use super::{is_ascii_str_lit, rt_shim_call, strip_u32_wrap, unwrap_rt_unary};
+use super::{rt_shim_call, strip_u32_wrap, unwrap_rt_unary};
+
+const MAX_ASCII_EXPR_DEPTH: u8 = 16;
+
+fn is_provably_u7(expr: &Expr, depth: u8) -> bool {
+    if depth >= MAX_ASCII_EXPR_DEPTH {
+        return false;
+    }
+    if let Some(n) = exact_u32(expr) {
+        return n < 128;
+    }
+    match expr {
+        Expr::Binary(BinOp::BitAnd, l, r) => {
+            exact_u32(l).is_some_and(|m| m < 128) || exact_u32(r).is_some_and(|m| m < 128)
+        }
+        Expr::Binary(BinOp::UShr, _, r) => exact_u32(r).is_some_and(|s| (25..=31).contains(&s)),
+        Expr::Cond(_, t, f) => is_provably_u7(t, depth + 1) && is_provably_u7(f, depth + 1),
+        Expr::Seq(items) => items.last().is_some_and(|e| is_provably_u7(e, depth + 1)),
+        _ => false,
+    }
+}
+
+/// Returns `true` iff `expr` is guaranteed to evaluate to a JS `number` primitive.
+fn is_provably_js_number(expr: &Expr, depth: u8) -> bool {
+    if depth >= MAX_ASCII_EXPR_DEPTH {
+        return false;
+    }
+    match expr {
+        Expr::Num(_) => true,
+        Expr::Unary(UnOp::Neg | UnOp::BitNot, inner) => is_provably_js_number(inner, depth + 1),
+        Expr::Binary(BinOp::UShr, _, _) => true,
+        Expr::Binary(
+            BinOp::Sub
+            | BinOp::Mul
+            | BinOp::Div
+            | BinOp::Rem
+            | BinOp::BitAnd
+            | BinOp::BitOr
+            | BinOp::BitXor
+            | BinOp::Shl
+            | BinOp::Shr,
+            l,
+            r,
+        ) => is_provably_js_number(l, depth + 1) || is_provably_js_number(r, depth + 1),
+        Expr::Binary(BinOp::Add, l, r) => {
+            is_provably_js_number(l, depth + 1) && is_provably_js_number(r, depth + 1)
+        }
+        Expr::Cond(_, t, f) | Expr::Binary(BinOp::And | BinOp::Or, t, f) => {
+            is_provably_js_number(t, depth + 1) && is_provably_js_number(f, depth + 1)
+        }
+        Expr::Seq(items) => items
+            .last()
+            .is_some_and(|e| is_provably_js_number(e, depth + 1)),
+        Expr::Member(obj, prop) if prop == "length" => {
+            matches!(obj.as_ref(), Expr::Array(_) | Expr::Str(_))
+                || is_provably_ascii_js_str_depth(obj, depth + 1)
+        }
+        Expr::Call(callee, _) => match callee.as_ref() {
+            Expr::Ident(id) => id == "Number",
+            Expr::Member(obj, prop) => match obj.as_ref() {
+                Expr::Ident(base) if base == "Math" => matches!(
+                    prop.as_str(),
+                    "abs"
+                        | "acos"
+                        | "acosh"
+                        | "asin"
+                        | "asinh"
+                        | "atan"
+                        | "atan2"
+                        | "atanh"
+                        | "cbrt"
+                        | "ceil"
+                        | "clz32"
+                        | "cos"
+                        | "cosh"
+                        | "exp"
+                        | "expm1"
+                        | "floor"
+                        | "fround"
+                        | "hypot"
+                        | "imul"
+                        | "log"
+                        | "log10"
+                        | "log1p"
+                        | "log2"
+                        | "max"
+                        | "min"
+                        | "pow"
+                        | "random"
+                        | "round"
+                        | "sign"
+                        | "sin"
+                        | "sinh"
+                        | "sqrt"
+                        | "tan"
+                        | "tanh"
+                        | "trunc"
+                ),
+                Expr::Ident(base) if base == "Number" => {
+                    matches!(prop.as_str(), "parseInt" | "parseFloat")
+                }
+                _ => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Returns `true` iff `expr` is guaranteed to evaluate to a non-nullish JS scalar
+/// (`number | bigint | boolean`), whose `ToString` / `.toString()` representation is strictly
+/// ASCII. Fails closed on arbitrary identifiers, member reads, and objects.
+fn is_provably_non_nullish_ascii_scalar(expr: &Expr, depth: u8) -> bool {
+    if depth >= MAX_ASCII_EXPR_DEPTH {
+        return false;
+    }
+    if is_provably_js_number(expr, depth) {
+        return true;
+    }
+    match expr {
+        Expr::Bool(_) | Expr::BigInt(_) => true,
+        Expr::Unary(UnOp::Not | UnOp::Neg | UnOp::BitNot, _) => true,
+        Expr::Binary(
+            BinOp::Sub
+            | BinOp::Mul
+            | BinOp::Div
+            | BinOp::Rem
+            | BinOp::BitAnd
+            | BinOp::BitOr
+            | BinOp::BitXor
+            | BinOp::Shl
+            | BinOp::Shr
+            | BinOp::Eq
+            | BinOp::Ne
+            | BinOp::StrictEq
+            | BinOp::StrictNe
+            | BinOp::Lt
+            | BinOp::Le
+            | BinOp::Gt
+            | BinOp::Ge
+            | BinOp::Instanceof,
+            _,
+            _,
+        ) => true,
+        Expr::Binary(BinOp::Add, l, r) => {
+            is_provably_non_nullish_ascii_scalar(l, depth + 1)
+                && is_provably_non_nullish_ascii_scalar(r, depth + 1)
+        }
+        Expr::Cond(_, t, f) | Expr::Binary(BinOp::And | BinOp::Or, t, f) => {
+            is_provably_non_nullish_ascii_scalar(t, depth + 1)
+                && is_provably_non_nullish_ascii_scalar(f, depth + 1)
+        }
+        Expr::Seq(items) => items
+            .last()
+            .is_some_and(|e| is_provably_non_nullish_ascii_scalar(e, depth + 1)),
+        Expr::Call(callee, _) => match callee.as_ref() {
+            Expr::Ident(id) => matches!(id.as_str(), "Boolean" | "BigInt" | "Number"),
+            Expr::Member(obj, prop) => match obj.as_ref() {
+                Expr::Ident(base) if base == "BigInt" => {
+                    matches!(prop.as_str(), "asIntN" | "asUintN")
+                }
+                Expr::Ident(base) if base == "Number" => matches!(
+                    prop.as_str(),
+                    "isFinite" | "isInteger" | "isNaN" | "isSafeInteger"
+                ),
+                Expr::Ident(base) if base == "Array" => prop == "isArray",
+                Expr::Ident(base) if base == "ArrayBuffer" => prop == "isView",
+                _ => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Returns `true` iff `expr` is guaranteed to evaluate to a JS primitive scalar
+/// (`number | bigint | boolean | null | undefined`) whose string conversion is strictly ASCII.
+fn is_provably_ascii_js_scalar(expr: &Expr, depth: u8) -> bool {
+    if depth >= MAX_ASCII_EXPR_DEPTH {
+        return false;
+    }
+    matches!(expr, Expr::Null | Expr::Undefined)
+        || is_provably_non_nullish_ascii_scalar(expr, depth)
+}
+
+/// Returns `true` iff `expr` is guaranteed to evaluate to a JS `string` whose UTF-16 code units
+/// are all `< 128` (strictly ASCII), making `__rt.bstr_in(expr)` / `__rt.bstr_out(expr)` an exact
+/// identity. Fails closed on unknown variables, host strings, and object expressions.
+pub(super) fn is_provably_ascii_js_str(expr: &Expr) -> bool {
+    is_provably_ascii_js_str_depth(expr, 0)
+}
+
+fn is_provably_ascii_js_str_depth(expr: &Expr, depth: u8) -> bool {
+    if depth >= MAX_ASCII_EXPR_DEPTH {
+        return false;
+    }
+    match expr {
+        Expr::Str(s) => s.bytes().all(|b| b < 128),
+        Expr::Unary(UnOp::TypeOf, _) => true,
+        Expr::Binary(BinOp::Add, l, r) => {
+            let l_str = is_provably_ascii_js_str_depth(l, depth + 1);
+            let r_str = is_provably_ascii_js_str_depth(r, depth + 1);
+            (l_str && (r_str || is_provably_ascii_js_scalar(r, depth + 1)))
+                || (r_str && is_provably_ascii_js_scalar(l, depth + 1))
+        }
+        Expr::Binary(BinOp::And | BinOp::Or, l, r) | Expr::Cond(_, l, r) => {
+            is_provably_ascii_js_str_depth(l, depth + 1)
+                && is_provably_ascii_js_str_depth(r, depth + 1)
+        }
+        Expr::Seq(items) => items
+            .last()
+            .is_some_and(|e| is_provably_ascii_js_str_depth(e, depth + 1)),
+        Expr::Call(callee, args) => is_provably_ascii_js_str_call(expr, callee, args, depth + 1),
+        _ => false,
+    }
+}
+
+fn is_provably_ascii_js_str_call(
+    expr: &Expr,
+    callee: &Expr,
+    args: &[jsast::ArgOrElem],
+    depth: u8,
+) -> bool {
+    if let Some((helper, helper_args)) = rt_shim_call(expr) {
+        return match helper {
+            ShimHelper::F64DisplayStr
+            | ShimHelper::F32DisplayStr
+            | ShimHelper::FmtFloatFixed
+            | ShimHelper::FmtIntHex
+            | ShimHelper::FmtIntDec => true,
+            ShimHelper::BstrChar => matches!(
+                helper_args,
+                [jsast::ArgOrElem::Value(n)] if is_provably_u7(n, depth)
+            ),
+            ShimHelper::BstrIn
+            | ShimHelper::BstrOut
+            | ShimHelper::BstrSlice
+            | ShimHelper::BstrTrim
+            | ShimHelper::BstrTrimStart
+            | ShimHelper::BstrTrimEnd
+            | ShimHelper::StrTrimAscii
+            | ShimHelper::StrTrimAsciiStart
+            | ShimHelper::StrTrimAsciiEnd
+            | ShimHelper::BstrToLowercase
+            | ShimHelper::BstrToUppercase
+            | ShimHelper::HostStrToLowercase
+            | ShimHelper::HostStrToUppercase => matches!(
+                helper_args.first(),
+                Some(jsast::ArgOrElem::Value(a0)) if is_provably_ascii_js_str_depth(a0, depth)
+            ),
+            _ => false,
+        };
+    }
+
+    match callee {
+        Expr::Ident(id) if id == "String" => match args {
+            [] => true,
+            [jsast::ArgOrElem::Value(arg)] => {
+                is_provably_ascii_js_str_depth(arg, depth)
+                    || is_provably_ascii_js_scalar(arg, depth)
+            }
+            _ => false,
+        },
+        Expr::Member(obj, method) => {
+            if matches!(obj.as_ref(), Expr::Ident(base) if base == "String")
+                && method == "fromCharCode"
+            {
+                return args
+                    .iter()
+                    .all(|a| a.as_value().is_some_and(|e| is_provably_u7(e, depth)));
+            }
+            match method.as_str() {
+                "toString" => {
+                    let valid_radix = args.is_empty()
+                        || matches!(
+                            args,
+                            [jsast::ArgOrElem::Value(r)]
+                                if exact_u32(r).is_some_and(|rad| (2..=36).contains(&rad))
+                        );
+                    (valid_radix && is_provably_non_nullish_ascii_scalar(obj, depth))
+                        || (args.is_empty() && is_provably_ascii_js_str_depth(obj, depth))
+                }
+                "toFixed" | "toExponential" | "toPrecision" => is_provably_js_number(obj, depth),
+                "toUpperCase" | "toLowerCase" | "trim" | "trimStart" | "trimEnd" | "slice"
+                | "substring" | "repeat" | "charAt" => is_provably_ascii_js_str_depth(obj, depth),
+                "padStart" | "padEnd" => {
+                    is_provably_ascii_js_str_depth(obj, depth)
+                        && match args {
+                            [jsast::ArgOrElem::Value(_)] => true,
+                            [jsast::ArgOrElem::Value(_), jsast::ArgOrElem::Value(pad)] => {
+                                is_provably_ascii_js_str_depth(pad, depth)
+                                    || is_provably_ascii_js_scalar(pad, depth)
+                            }
+                            _ => false,
+                        }
+                }
+                "concat" => {
+                    is_provably_ascii_js_str_depth(obj, depth)
+                        && args.iter().all(|a| {
+                            a.as_value().is_some_and(|e| {
+                                is_provably_ascii_js_str_depth(e, depth)
+                                    || is_provably_ascii_js_scalar(e, depth)
+                            })
+                        })
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
 
 /// Folds constant byte-string helper calls:
 /// - `__rt.bstr_char(N)` for a constant valid Unicode scalar `N` -> UTF-8 byte-string literal;
@@ -51,7 +361,7 @@ pub(super) fn try_fold_bstr_const_expr(expr: &Expr) -> Option<Expr> {
             Some(ByteStrExpr::from_encoded_literal(out).into_expr())
         }
         (ShimHelper::BstrIn | ShimHelper::BstrOut, [jsast::ArgOrElem::Value(s)])
-            if is_ascii_str_lit(s) =>
+            if is_provably_ascii_js_str(s) =>
         {
             Some(s.clone())
         }
@@ -557,5 +867,71 @@ mod tests {
             try_fold_bstr_const_expr(&empty_same).map(|e| jsast::expr_to_string(&e)),
             Some("\"\"".to_owned())
         );
+    }
+
+    #[test]
+    fn folds_provably_ascii_js_expressions_through_bstr_out_and_in() {
+        let wrap_out = |arg: Expr| call_rt(ShimHelper::BstrOut, vec![arg]);
+        let wrap_in = |arg: Expr| call_rt(ShimHelper::BstrIn, vec![arg]);
+
+        // Concatenation of ASCII literal + numeric/boolean expressions folds away `__rt.bstr_out`.
+        let concat_num = jsast::binary(
+            BinOp::Add,
+            jsast::string("translateY("),
+            jsast::binary(
+                BinOp::Add,
+                jsast::call(
+                    jsast::id("String"),
+                    vec![jsast::binary(BinOp::UShr, jsast::id("x"), jsast::num(0.0))],
+                ),
+                jsast::string("px)"),
+            ),
+        );
+        assert_eq!(
+            try_fold_bstr_const_expr(&wrap_out(concat_num.clone()))
+                .map(|e| jsast::expr_to_string(&e)),
+            Some(jsast::expr_to_string(&concat_num))
+        );
+
+        // Numeric shim formatters and `.toString(16).toUpperCase().padStart(8, "0")` fold cleanly.
+        let fmt_f64 = call_rt(ShimHelper::F64DisplayStr, vec![jsast::id("v")]);
+        assert_eq!(
+            try_fold_bstr_const_expr(&wrap_out(fmt_f64.clone())).map(|e| jsast::expr_to_string(&e)),
+            Some(jsast::expr_to_string(&fmt_f64))
+        );
+        let hex_pad = jsast::method_call(
+            jsast::method_call(
+                jsast::method_call(
+                    jsast::binary(BinOp::UShr, jsast::id("n"), jsast::num(0.0)),
+                    "toString",
+                    vec![jsast::num(16.0)],
+                ),
+                "toUpperCase",
+                vec![],
+            ),
+            "padStart",
+            vec![jsast::num(8.0), jsast::string("0")],
+        );
+        assert_eq!(
+            try_fold_bstr_const_expr(&wrap_in(hex_pad.clone())).map(|e| jsast::expr_to_string(&e)),
+            Some(jsast::expr_to_string(&hex_pad))
+        );
+
+        // Ternary with two ASCII arms folds; ternary with one unknown ident fails closed.
+        let cond_ascii = jsast::cond(jsast::id("c"), jsast::string("yes"), jsast::string("no"));
+        assert!(try_fold_bstr_const_expr(&wrap_out(cond_ascii)).is_some());
+        let cond_unknown = jsast::cond(jsast::id("c"), jsast::string("yes"), jsast::id("s"));
+        assert!(try_fold_bstr_const_expr(&wrap_out(cond_unknown)).is_none());
+
+        // Negative cases MUST fail closed: unknown ident in `+`, `String(unknown)`, non-ASCII lit,
+        // and `{ s, cap }` returning `nstr_*` helpers.
+        let unknown_concat = jsast::binary(BinOp::Add, jsast::string("id-"), jsast::id("u"));
+        assert!(try_fold_bstr_const_expr(&wrap_out(unknown_concat)).is_none());
+        let string_unknown = jsast::call(jsast::id("String"), vec![jsast::id("u")]);
+        assert!(try_fold_bstr_const_expr(&wrap_out(string_unknown)).is_none());
+        let non_ascii = jsast::string("café");
+        assert!(try_fold_bstr_const_expr(&wrap_out(non_ascii)).is_none());
+        let nstr_obj = call_rt(ShimHelper::NstrAsciiLower, vec![jsast::string("ABC")]);
+        assert!(try_fold_bstr_const_expr(&wrap_out(nstr_obj)).is_none());
     }
 }

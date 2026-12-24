@@ -186,6 +186,10 @@ pub enum FlatParamKind {
     /// A 1-lane scalar reference (`&Scalar` / `&mut Scalar`) passed by value (and copied back iff
     /// [`ScalarRefAccess::MutWritten`]).
     ScalarRef { access: ScalarRefAccess },
+    /// A 1-lane non-reassigned direct-value reference (`&T` / `&mut T` with `PointerForm::Slot`)
+    /// where `T` is a committed `rc_direct` `Rc<U>` / `Arc<U>` or a `PointerForm::Thin` indirect
+    /// reference (`&U` / `&mut U`), passed directly as `T` with zero copy-back.
+    DirectRef { mutable: bool },
     /// A `&mut Enum` (`EnumRepr::Tag | IntTag`, 2..=4 variants) passed as `(tag, payload_lanes...)`
     /// and copied back at `Return` iff `written`.
     MutEnum {
@@ -284,6 +288,13 @@ impl FlatParam {
         }
     }
 
+    pub(crate) fn direct_ref(ty: TypeId, mutable: bool) -> Self {
+        Self {
+            ty,
+            kind: FlatParamKind::DirectRef { mutable },
+        }
+    }
+
     pub(crate) fn mut_enum(
         ty: TypeId,
         field_tys: Vec<TypeId>,
@@ -338,6 +349,7 @@ impl FlatParam {
                 },
                 ..
             } | FlatParamKind::ScalarRef { .. }
+                | FlatParamKind::DirectRef { .. }
                 | FlatParamKind::MutEnum { .. }
         )
     }
@@ -351,7 +363,8 @@ impl FlatParam {
                 ..
             } | FlatParamKind::ScalarRef {
                 access: ScalarRefAccess::MutReadOnly | ScalarRefAccess::MutWritten,
-            } | FlatParamKind::MutEnum { .. }
+            } | FlatParamKind::DirectRef { mutable: true }
+                | FlatParamKind::MutEnum { .. }
         )
     }
 
@@ -422,6 +435,11 @@ impl FlatParam {
     /// Whether this parameter is a flattened 1-lane scalar reference (`&T` / `&mut T`).
     pub fn is_scalar_ref(&self) -> bool {
         matches!(self.kind, FlatParamKind::ScalarRef { .. })
+    }
+
+    /// Whether this parameter is a flattened 1-lane non-reassigned direct-value reference.
+    pub fn is_direct_ref(&self) -> bool {
+        matches!(self.kind, FlatParamKind::DirectRef { .. })
     }
 
     /// Whether this parameter is a flattened `&mut Enum`.
@@ -517,7 +535,7 @@ impl FlatParam {
                 i64_pair_lanes,
                 ..
             } => lanes.len() as u32 + i64_pair_lanes.count_ones(),
-            FlatParamKind::ScalarRef { .. } => 1,
+            FlatParamKind::ScalarRef { .. } | FlatParamKind::DirectRef { .. } => 1,
             FlatParamKind::Slice { zero_offset, .. } => {
                 if *zero_offset {
                     2
@@ -543,6 +561,7 @@ impl FlatParam {
             }
             FlatParamKind::ClosureFlat { lanes, .. } => lanes.len(),
             FlatParamKind::ScalarRef { .. }
+            | FlatParamKind::DirectRef { .. }
             | FlatParamKind::Slice { .. }
             | FlatParamKind::ByteStr { .. }
             | FlatParamKind::I64Pair
@@ -723,6 +742,115 @@ impl TaggedShape {
             .map(|lane| lane.node.fields())
             .sum::<u32>()
             > self.payload_lanes
+    }
+
+    /// Whether copying a value of this shape requires cloning any payload lane.
+    pub(crate) fn payload_needs_clone(&self, table: &TypeTable) -> bool {
+        if self
+            .lanes
+            .iter()
+            .any(|lane| product_node_leaf_needs_clone(table, &lane.node))
+        {
+            return true;
+        }
+        // Two variants sharing a key may merge a primitive leaf (`u32`) and an opaque `needs_clone`
+        // leaf into one `TaggedLane` whose `node` stores only the first variant's `TypeId`.
+        let peeled = table.peeled(self.ty);
+        table
+            .variants(peeled)
+            .iter()
+            .enumerate()
+            .any(|(vi, vdesc)| {
+                vdesc.fields.iter().enumerate().any(|(fi, fdesc)| {
+                    !table.is_zst(fdesc.ty)
+                        && self
+                            .lane_for_field(table, vi as u32, fi as u32)
+                            .is_some_and(|lane| {
+                                matches!(
+                                    &lane.node,
+                                    ProductNode::Leaf { components, .. }
+                                        if components.as_slice() == [LaneComponent::Value]
+                                ) && table.needs_clone(fdesc.ty)
+                            })
+                })
+            })
+    }
+
+    /// Whether this tagged shape is a small 2..=4-variant `Tag`/`IntTag` enum eligible for
+    /// virtualized Phase-C multi-return (`TAG` returned directly + packed payloads in spill
+    /// registers, zero sentinel `$se`, zero allocation across `Phi`/recursive/escaping boundaries).
+    pub(crate) fn is_small_virtual_enum(&self, table: &TypeTable) -> bool {
+        let peeled = table.peeled(self.ty);
+        matches!(
+            table.enum_repr(peeled),
+            Some(
+                EnumRepr::Wire(WireEnumRepr::Tag { fieldless: false })
+                    | EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: false })
+            )
+        ) && (2..=4).contains(&table.variants(peeled).len())
+    }
+
+    /// Resolves the physical [`TaggedLane`] carrying `(variant, field)`, matching both variant
+    /// membership (`present_variants`) and canonical `FieldKey` so variants sharing a field key at
+    /// different field indices resolve cleanly.
+    pub(crate) fn lane_for_field(
+        &self,
+        table: &TypeTable,
+        variant: u32,
+        field: u32,
+    ) -> Option<&TaggedLane> {
+        let target_key = table
+            .field(
+                self.ty,
+                Some(VariantIdx(variant)),
+                mires_object::jir::types::FieldIdx(field),
+            )?
+            .key;
+        self.lanes.iter().find(|lane| {
+            lane.present_variants.contains(&variant)
+                && table
+                    .field(
+                        self.ty,
+                        Some(VariantIdx(lane.variant)),
+                        mires_object::jir::types::FieldIdx(lane.field),
+                    )
+                    .is_some_and(|f| f.key == target_key)
+        })
+    }
+
+    /// Sorted, deduplicated variant indices whose payload populates physical spill slot `slot_idx`
+    /// (`0..payload_lanes`).
+    pub(crate) fn active_variants_for_slot(&self, slot_idx: u32) -> Vec<u32> {
+        let mut out = Vec::new();
+        for lane in &self.lanes {
+            let start = lane.slot_offset;
+            let end = start + lane.node.fields();
+            if slot_idx >= start && slot_idx < end {
+                for &v in &lane.present_variants {
+                    if !out.contains(&v) {
+                        out.push(v);
+                    }
+                }
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+
+    /// Whether physical payload slot `slot_idx` (`0..payload_lanes`) may hold a GC-managed JS heap
+    /// object in any variant that writes it.
+    pub(crate) fn slot_may_hold_object(&self, slot_idx: u32) -> bool {
+        self.lanes.iter().any(|lane| {
+            let start = lane.slot_offset;
+            let end = start + lane.node.fields();
+            slot_idx >= start
+                && slot_idx < end
+                && lane
+                    .may_hold_object
+                    .get((slot_idx - start) as usize)
+                    .copied()
+                    .unwrap_or(false)
+        })
     }
 }
 
@@ -1373,6 +1501,7 @@ impl FlatSig {
                         }
                         FlatParamKind::Aggregate { .. }
                         | FlatParamKind::ScalarRef { .. }
+                        | FlatParamKind::DirectRef { .. }
                         | FlatParamKind::MutEnum { .. }
                         | FlatParamKind::I64Pair => false,
                     },
@@ -1566,6 +1695,7 @@ pub(crate) fn signature_shape(sig: &FlatSig) -> String {
             FlatParamKind::Tagged(_) => "tagged",
             FlatParamKind::MutEnum { .. } => "mut-enum",
             FlatParamKind::ScalarRef { .. } => "scalar-ref",
+            FlatParamKind::DirectRef { .. } => "direct-ref",
             FlatParamKind::ClosureFlat { .. } => "closure-flat",
             FlatParamKind::Recursive(_) => "recursive-product",
             FlatParamKind::Aggregate { .. } => "product",
@@ -1633,6 +1763,9 @@ pub(super) fn flat_param_with_opaque(
         let is_slot = unpeeled_desc.js.pointer_form() == Some(PointerForm::Slot);
         if is_slot && is_flattenable_scalar(table, aggregate) {
             return Some(FlatParam::scalar_ref(aggregate, mutable, written));
+        }
+        if is_slot && is_flattenable_direct_ref(table, aggregate, opaque_types) {
+            return Some(FlatParam::direct_ref(aggregate, mutable));
         }
         if mutable
             && matches!(
@@ -1991,6 +2124,12 @@ pub(super) fn scalar_leaf_result(table: &TypeTable, ty: TypeId) -> bool {
                 | TypeKind::Never
         )
     ) || table.is_primitive_enum(ty)
+        || matches!(
+            table.enum_repr(ty),
+            Some(EnumRepr::Specialized(
+                SpecializedEnumRepr::ZeroNicheU32 { .. } | SpecializedEnumRepr::TaggedInt(_)
+            ))
+        )
 }
 
 /// Whether an operation in a tagged leaf stays inside scalar computation.
@@ -2573,6 +2712,12 @@ fn niche_product_node(
             | TypeKind::Str
             | TypeKind::FnPtr { .. }
     ) || table.is_primitive_enum(ty)
+        || matches!(
+            table.enum_repr(ty),
+            Some(EnumRepr::Specialized(
+                SpecializedEnumRepr::ZeroNicheU32 { .. } | SpecializedEnumRepr::TaggedInt(_)
+            ))
+        )
     {
         return Some(ProductNode::Leaf {
             ty,
@@ -2773,6 +2918,12 @@ fn product_node_with_opaque(
             | TypeKind::Str
             | TypeKind::FnPtr { .. }
     ) || table.is_primitive_enum(ty)
+        || matches!(
+            table.enum_repr(ty),
+            Some(EnumRepr::Specialized(
+                SpecializedEnumRepr::ZeroNicheU32 { .. } | SpecializedEnumRepr::TaggedInt(_)
+            ))
+        )
     {
         return Some(ProductNode::Leaf {
             ty,
@@ -3168,6 +3319,7 @@ pub(super) fn shape_agrees_with_ref_check(
             types.get(shape.ty).is_some() && types.get(*usize_ty).is_some()
         }
         FlatParamKind::ScalarRef { .. } => is_flattenable_scalar(types, shape.ty),
+        FlatParamKind::DirectRef { .. } => is_flattenable_direct_ref(types, shape.ty, opaque_types),
         FlatParamKind::MutEnum { field_tys, .. } => {
             mut_enum_shape(None, types, shape.ty, Some(field_tys)).is_some()
         }
@@ -3217,6 +3369,86 @@ pub(super) fn shapes_agree(types: &TypeTable, shapes: &[Option<FlatParam>]) -> b
         .all(|shape| shape_agrees(types, shape, true))
 }
 
+/// Whether `ty` is a non-ZST, sized direct single-JS-value pointee eligible for non-reassigned
+/// `DirectRef` (`&T` / `&mut T` with `PointerForm::Slot`) parameter flattening:
+/// 1. A committed `rc_direct` `Rc<U, Global>` / `Arc<U, Global>` (`!is_indirect(ty)` and present
+///    in `opaque_types` from `plan::rc_cell`), OR
+/// 2. A bare thin JS object reference (`&U` / `&mut U` with `PointerForm::Thin`, sized indirect
+///    pointee `U`, non-Drop), such as `&Row` inside `&&Row`.
+pub(super) fn is_flattenable_direct_ref(
+    table: &TypeTable,
+    ty: TypeId,
+    opaque_types: Option<&BTreeSet<TypeId>>,
+) -> bool {
+    let Some(outer) = table.get(ty) else {
+        return false;
+    };
+    if !outer.layout.is_sized()
+        || outer.layout.is_zst()
+        || outer.js.crosses_transparent_union
+        || outer.boundary() != PinnedBoundary::None
+        || outer.abi() == NominalAbi::C
+        || outer.js.is_indirect
+    {
+        return false;
+    }
+    if is_direct_rc_ty(table, ty) && is_opaque_native_type(opaque_types, table, ty) {
+        return true;
+    }
+    is_thin_indirect_ref_ty(table, ty)
+}
+
+/// Whether `ty` is a direct-represented (`!is_indirect`) `Rc<U, Global>` / `Arc<U, Global>`.
+pub(super) fn is_direct_rc_ty(table: &TypeTable, ty: TypeId) -> bool {
+    let Some(outer) = table.get(ty) else {
+        return false;
+    };
+    !outer.js.is_indirect
+        && outer.layout.is_sized()
+        && !outer.layout.is_zst()
+        && outer.boundary() == PinnedBoundary::None
+        && outer.abi() == NominalAbi::Rust
+        && outer.allocator() == mires_object::jir::types::AllocatorIdentity::Global
+        && matches!(
+            outer.candidate(),
+            mires_object::jir::types::RepresentationCandidate::Rc
+                | mires_object::jir::types::RepresentationCandidate::Arc
+        )
+}
+
+/// Whether `ty` is a non-Drop `PointerForm::Thin` reference (`&U` / `&mut U`) to a sized indirect
+/// JS object `U` (so `&ty` / `&mut ty` has `PointerForm::Slot`).
+pub(super) fn is_thin_indirect_ref_ty(table: &TypeTable, ty: TypeId) -> bool {
+    let Some(outer) = table.get(ty) else {
+        return false;
+    };
+    if !outer.layout.is_sized()
+        || outer.layout.is_zst()
+        || outer.layout.needs_drop()
+        || outer.js.crosses_transparent_union
+        || outer.boundary() != PinnedBoundary::None
+        || outer.abi() == NominalAbi::C
+        || outer.js.is_indirect
+        || outer.js.needs_clone
+    {
+        return false;
+    }
+    let Some(peeled) = table.get(table.peeled(ty)) else {
+        return false;
+    };
+    peeled.js.pointer_form() == Some(PointerForm::Thin)
+        && !peeled.js.is_indirect
+        && !peeled.js.needs_clone
+        && !peeled.layout.needs_drop()
+        && matches!(
+            peeled.kind,
+            TypeKind::Reference { pointee, .. }
+                if table
+                    .get(pointee)
+                    .is_some_and(|pd| pd.layout.is_sized() && pd.js.is_indirect)
+        )
+}
+
 /// Whether `ty` is a non-ZST `Copy` 1-lane scalar eligible for `&Scalar` / `&mut Scalar`
 /// flattening (`Bool`, `Char`, `Integer { bits <= 32 }`, `Float`, `is_primitive_enum`).
 pub(super) fn is_flattenable_scalar(table: &TypeTable, ty: TypeId) -> bool {
@@ -3254,6 +3486,12 @@ pub(super) fn is_flattenable_scalar(table: &TypeTable, ty: TypeId) -> bool {
             ..
         }
     ) || table.is_primitive_enum(peeled.id)
+        || matches!(
+            table.enum_repr(peeled.id),
+            Some(EnumRepr::Specialized(
+                SpecializedEnumRepr::ZeroNicheU32 { .. } | SpecializedEnumRepr::TaggedInt(_)
+            ))
+        )
 }
 
 fn has_pattern_type(table: &TypeTable, ty: TypeId) -> bool {

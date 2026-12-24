@@ -6,6 +6,8 @@
 //! mutable slots) when no potentially rehashing map op, key-memory mutation, or opaque call
 //! intervenes between `Probe`/`SlotReadRef` and its use.
 
+use std::collections::VecDeque;
+
 use mires_jir_ssa::repr::{
     Decision, Func, FuncMut, FuncStage, NativeMapAction, NativeMapKey, NativeMapMeta, NativeMapOp,
     OpKind, Proj, RBlockId, RTerm, Root, ValueId, VerifiedFunc,
@@ -16,10 +18,23 @@ use mires_object::jir::verify::VerifyError;
 
 use crate::jir::TypeTable;
 
-/// Maximum number of single-predecessor hops / fixpoint propagation rounds.
-const MAX_CHAIN_HOPS: usize = 4;
+/// Maximum number of fixpoint propagation rounds across copy/reborrow/Option-unpack chains.
+const MAX_CHAIN_HOPS: usize = 16;
+/// Maximum number of CFG blocks explored by reverse-BFS barrier checks per fold site.
+const MAX_BFS_BLOCKS: usize = 32;
 
-#[derive(Clone, Copy)]
+/// Guard describing a `Some(slot_ref)` / `None` phi merge at `merge_bb` whose `Switch(Discriminant)`
+/// routes `some_variant` exclusively into `bb_some`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct OptionGuard {
+    merge_bb: RBlockId,
+    bb_some: RBlockId,
+    /// Predecessors of `merge_bb` that pass `WrappedSlotRef` (every other predecessor passes a
+    /// fieldless `None` variant with discriminant `!= some_variant`).
+    some_preds: Vec<RBlockId>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct SlotRefInfo {
     meta: NativeMapMeta,
     map: ValueId,
@@ -27,6 +42,7 @@ struct SlotRefInfo {
     mutable: bool,
     def_bb: RBlockId,
     def_idx: usize,
+    guard: Option<OptionGuard>,
 }
 
 #[derive(Clone)]
@@ -37,12 +53,30 @@ struct ProbeInfo {
     def_idx: usize,
 }
 
-/// SSA facts tracked per `ValueId`. `SlotReadRef` (a reference to a slot value) and `Probe`
-/// (an opaque `Carrier::NativeMap` slot token) are disjoint by op kind and SSA definition.
+/// SSA facts tracked per `ValueId`. `SlotReadRef` (a reference to a slot value), `Option`-wrapped
+/// `SlotReadRef` values, and `Probe` (an opaque `Carrier::NativeMap` slot token) are disjoint by
+/// op kind and SSA definition.
 #[derive(Clone)]
 enum ValueFact {
     Unknown,
     SlotRef(SlotRefInfo),
+    /// `Aggregate { variant: Some(variant), fields: [slot_ref] }` (e.g. `Option::Some(slot_ref)`).
+    WrappedSlotRef {
+        variant: u32,
+        info: SlotRefInfo,
+    },
+    /// Reference to the `slot_ref` field inside a `WrappedSlotRef` (e.g. `BorrowView([Downcast, Field(0)])`),
+    /// whose `Deref` yields `SlotRef(info)`.
+    DoubleSlotRef(SlotRefInfo),
+    /// Fieldless enum variant (`Aggregate { variant: Some(v), fields: [] }`, e.g. `Option::None`).
+    FieldlessVariant(u32),
+    /// Block parameter at `merge_bb` combining `WrappedSlotRef(some_variant, info)` edges with
+    /// fieldless `!= some_variant` edges, switched on by `Discriminant` into `bb_some`.
+    OptionMerge {
+        some_variant: u32,
+        info: SlotRefInfo,
+        guard: OptionGuard,
+    },
     Probe(ProbeInfo),
 }
 
@@ -88,7 +122,11 @@ pub(crate) struct SlotRewritePlan {
 
 struct FoldAnalysis {
     facts: IndexVec<ValueId, ValueFact>,
-    incoming: IndexVec<RBlockId, Incoming>,
+    preds: IndexVec<RBlockId, Vec<RBlockId>>,
+    /// Immediate dominator per reachable block (`None` for entry block `0` and unreachable blocks).
+    idom: IndexVec<RBlockId, Option<RBlockId>>,
+    /// Defining block and op index (`None` for block params) for each `ValueId`.
+    val_def: IndexVec<ValueId, Option<(RBlockId, Option<usize>)>>,
     block_has_barrier: IndexVec<RBlockId, bool>,
     block_has_key_mem_barrier: IndexVec<RBlockId, bool>,
 }
@@ -178,7 +216,7 @@ fn analyze(func: &Func, table: &TypeTable) -> Vec<SlotRewrite> {
     if !has_slot_read_ref(func) {
         return Vec::new();
     }
-    let analysis = collect_analysis(func);
+    let analysis = collect_analysis(func, table);
     let mut rewrites = Vec::new();
     for (bb, block) in func.blocks.iter_enumerated() {
         for (op_idx, op) in block.plain_ops.iter().enumerate() {
@@ -235,41 +273,186 @@ fn op_is_key_mem_barrier(kind: &OpKind, facts: &IndexVec<ValueId, ValueFact>) ->
     }
 }
 
-fn collect_analysis(func: &Func) -> FoldAnalysis {
+fn compute_idom(
+    func: &Func,
+    preds: &IndexVec<RBlockId, Vec<RBlockId>>,
+) -> IndexVec<RBlockId, Option<RBlockId>> {
+    let n = func.blocks.len();
+    let mut idom = IndexVec::from_elem(None, n);
+    if n == 0 {
+        return idom;
+    }
+    // Compute RPO from entry block 0.
+    let mut visited = vec![false; n];
+    let mut postorder = Vec::with_capacity(n);
+    let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
+    visited[0] = true;
+    let succs: Vec<Vec<usize>> = func
+        .blocks
+        .iter()
+        .map(|b| {
+            let mut v = Vec::new();
+            b.term.for_each_target(|t| v.push(t.block.0 as usize));
+            v
+        })
+        .collect();
+    while let Some((u, next_i)) = stack.last_mut() {
+        let cur = *u;
+        if *next_i < succs[cur].len() {
+            let v = succs[cur][*next_i];
+            *next_i += 1;
+            if v < n && !visited[v] {
+                visited[v] = true;
+                stack.push((v, 0));
+            }
+        } else {
+            postorder.push(cur);
+            stack.pop();
+        }
+    }
+    postorder.reverse(); // now RPO
+    let mut rpo_num = vec![usize::MAX; n];
+    for (idx, &bb) in postorder.iter().enumerate() {
+        rpo_num[bb] = idx;
+    }
+
+    // Cooper-Harvey-Kennedy iterative dominator tree over RPO.
+    let mut dom = vec![usize::MAX; n];
+    dom[0] = 0;
+    let intersect = |mut b1: usize, mut b2: usize, dom: &[usize]| -> usize {
+        while b1 != b2 {
+            while rpo_num[b1] > rpo_num[b2] {
+                b1 = dom[b1];
+            }
+            while rpo_num[b2] > rpo_num[b1] {
+                b2 = dom[b2];
+            }
+        }
+        b1
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &b in &postorder[1..] {
+            let mut new_idom = usize::MAX;
+            for &p in &preds[RBlockId(b as u32)] {
+                let p_idx = p.0 as usize;
+                if dom[p_idx] != usize::MAX {
+                    new_idom = if new_idom == usize::MAX {
+                        p_idx
+                    } else {
+                        intersect(p_idx, new_idom, &dom)
+                    };
+                }
+            }
+            if new_idom != usize::MAX && dom[b] != new_idom {
+                dom[b] = new_idom;
+                changed = true;
+            }
+        }
+    }
+    for (idx, &d) in dom.iter().enumerate() {
+        if idx != 0 && d != usize::MAX {
+            idom[RBlockId(idx as u32)] = Some(RBlockId(d as u32));
+        }
+    }
+    idom
+}
+
+fn block_dominates(
+    idom: &IndexVec<RBlockId, Option<RBlockId>>,
+    a: RBlockId,
+    mut b: RBlockId,
+) -> bool {
+    if a == b {
+        return true;
+    }
+    let mut steps = 0usize;
+    while let Some(parent) = idom[b] {
+        if parent == a {
+            return true;
+        }
+        b = parent;
+        steps += 1;
+        if steps > idom.len() {
+            return false;
+        }
+    }
+    false
+}
+
+fn is_enum_type(table: &TypeTable, ty: mires_object::jir::semantic::TypeId) -> bool {
+    matches!(
+        table.get(table.peeled(ty)).map(|d| &d.kind),
+        Some(mires_object::jir::types::TypeKind::Adt {
+            kind: mires_object::jir::types::AdtKind::Enum { .. },
+            ..
+        })
+    )
+}
+
+fn collect_analysis(func: &Func, table: &TypeTable) -> FoldAnalysis {
     let mut facts = IndexVec::from_elem(ValueFact::Unknown, func.values.len());
     let mut block_has_barrier = IndexVec::from_elem(false, func.blocks.len());
     let mut incoming = IndexVec::from_elem(Incoming::None, func.blocks.len());
+    let mut preds: IndexVec<RBlockId, Vec<RBlockId>> =
+        IndexVec::from_elem(Vec::new(), func.blocks.len());
+    let mut val_def: IndexVec<ValueId, Option<(RBlockId, Option<usize>)>> =
+        IndexVec::from_elem(None, func.values.len());
     if !func.blocks.is_empty() {
         incoming[RBlockId(0)] = Incoming::Entry;
     }
 
     for (bb, block) in func.blocks.iter_enumerated() {
+        for &param in &block.params {
+            val_def[param] = Some((bb, None));
+        }
         for (op_idx, op) in block.plain_ops.iter().enumerate() {
+            if let Some(res) = op.result {
+                val_def[res] = Some((bb, Some(op_idx)));
+            }
             if op_is_rehash_barrier(&op.kind) {
                 block_has_barrier[bb] = true;
             }
-            if let (Some(res), OpKind::NativeMap(m)) = (op.result, &op.kind) {
-                match &m.action {
-                    NativeMapAction::SlotReadRef { map, slot, mutable } => {
-                        facts[res] = ValueFact::SlotRef(SlotRefInfo {
-                            meta: m.meta,
-                            map: *map,
-                            slot: *slot,
-                            mutable: *mutable,
-                            def_bb: bb,
-                            def_idx: op_idx,
-                        });
-                    }
-                    NativeMapAction::Probe { map, key } => {
-                        facts[res] = ValueFact::Probe(ProbeInfo {
-                            map: *map,
-                            key: *key,
-                            def_bb: bb,
-                            def_idx: op_idx,
-                        });
+            if let Some(res) = op.result {
+                match &op.kind {
+                    OpKind::NativeMap(m) => match &m.action {
+                        NativeMapAction::SlotReadRef { map, slot, mutable } => {
+                            facts[res] = ValueFact::SlotRef(SlotRefInfo {
+                                meta: m.meta,
+                                map: *map,
+                                slot: *slot,
+                                mutable: *mutable,
+                                def_bb: bb,
+                                def_idx: op_idx,
+                                guard: None,
+                            });
+                        }
+                        NativeMapAction::Probe { map, key } => {
+                            facts[res] = ValueFact::Probe(ProbeInfo {
+                                map: *map,
+                                key: *key,
+                                def_bb: bb,
+                                def_idx: op_idx,
+                            });
+                        }
+                        _ => {}
+                    },
+                    OpKind::Aggregate {
+                        ty,
+                        variant,
+                        fields,
+                        ..
+                    } if fields.is_empty() && is_enum_type(table, *ty) => {
+                        facts[res] = ValueFact::FieldlessVariant(*variant);
                     }
                     _ => {}
                 }
+            }
+        }
+        if let Some(invoke_op) = block.term.invoke_op() {
+            if let Some(res) = invoke_op.as_op().result {
+                val_def[res] = Some((bb, Some(block.plain_ops.len())));
             }
         }
         if matches!(block.term, RTerm::Invoke { .. }) {
@@ -277,58 +460,256 @@ fn collect_analysis(func: &Func) -> FoldAnalysis {
         }
         block.term.for_each_target(|target| {
             incoming[target.block].record_edge(bb);
+            if !preds[target.block].contains(&bb) {
+                preds[target.block].push(bb);
+            }
         });
     }
 
-    propagate_facts(func, &incoming, &mut facts);
+    let idom = compute_idom(func, &preds);
+    propagate_facts(func, table, &incoming, &idom, &mut facts);
     let block_has_key_mem_barrier = compute_key_mem_barriers(func, &block_has_barrier, &facts);
 
     FoldAnalysis {
         facts,
-        incoming,
+        preds,
+        idom,
+        val_def,
         block_has_barrier,
         block_has_key_mem_barrier,
     }
 }
 
-/// Propagates `SlotRef` and `Probe` facts through plain `Copy`/`Move`, `[Deref]` reborrows,
-/// and strictly single-edge (`Incoming::One`) block parameters.
-fn propagate_facts(
+/// Resolves `val`'s fact inside block `bb`, narrowing `OptionMerge` to `WrappedSlotRef` (carrying
+/// its `OptionGuard`) strictly in blocks dominated by `guard.bb_some`.
+fn fact_in_block(
+    facts: &IndexVec<ValueId, ValueFact>,
+    idom: &IndexVec<RBlockId, Option<RBlockId>>,
+    bb: RBlockId,
+    val: ValueId,
+) -> ValueFact {
+    match &facts[val] {
+        ValueFact::OptionMerge {
+            some_variant,
+            info,
+            guard,
+        } if block_dominates(idom, guard.bb_some, bb) => {
+            let mut guarded = info.clone();
+            guarded.guard = Some(guard.clone());
+            ValueFact::WrappedSlotRef {
+                variant: *some_variant,
+                info: guarded,
+            }
+        }
+        other => other.clone(),
+    }
+}
+
+/// If `merge_bb` switches on `Discriminant(param)` (tracing `Copy`/`Move` in `merge_bb`) and routes
+/// `some_variant` exclusively to a single-predecessor `bb_some`, returns `Some(bb_some)`.
+fn find_option_switch_some_target(
     func: &Func,
     incoming: &IndexVec<RBlockId, Incoming>,
-    facts: &mut IndexVec<ValueId, ValueFact>,
-) {
-    for _ in 0..MAX_CHAIN_HOPS {
-        let mut changed = false;
-        for block in &func.blocks {
-            for op in &block.plain_ops {
-                match (op.result, &op.kind) {
-                    (Some(res), OpKind::Copy(src) | OpKind::Move(src))
-                        if matches!(facts[res], ValueFact::Unknown)
-                            && !matches!(facts[*src], ValueFact::Unknown) =>
-                    {
-                        facts[res] = facts[*src].clone();
-                        changed = true;
+    merge_bb: RBlockId,
+    param: ValueId,
+    some_variant: u32,
+    other_variants: &[u32],
+) -> Option<RBlockId> {
+    let block = &func.blocks[merge_bb];
+    let RTerm::Switch {
+        mut scrut,
+        cases,
+        default,
+        ..
+    } = &block.term
+    else {
+        return None;
+    };
+    // Trace `scrut` through `Copy`/`Move` inside `merge_bb` to `Discriminant(opt)`.
+    for _ in 0..8 {
+        let mut stepped = false;
+        for op in &block.plain_ops {
+            if op.result == Some(scrut) {
+                match op.kind {
+                    OpKind::Copy(s) | OpKind::Move(s) => {
+                        scrut = s;
+                        stepped = true;
+                        break;
                     }
-                    (
-                        Some(res),
-                        OpKind::BorrowView {
-                            root: Root::Value(src),
-                            path,
-                            mutable,
-                        },
-                    ) if path.as_slice() == [Proj::Deref]
-                        && matches!(facts[res], ValueFact::Unknown) =>
-                    {
-                        if let ValueFact::SlotRef(mut info) = facts[*src] {
-                            info.mutable &= *mutable;
-                            facts[res] = ValueFact::SlotRef(info);
-                            changed = true;
+                    OpKind::Discriminant(mut opt) => {
+                        // Trace `opt` through `Copy`/`Move` inside `merge_bb` back to `param`.
+                        for _ in 0..8 {
+                            if opt == param {
+                                // Find the unique target for `some_variant`.
+                                let matched_case =
+                                    cases.iter().find(|c| c.value == u128::from(some_variant));
+                                let target_bb = if let Some(c) = matched_case {
+                                    // Ensure no other case ALSO jumps to `c.target.block` with a
+                                    // non-some variant (already guaranteed by `Incoming::One`).
+                                    c.target.block
+                                } else {
+                                    // Only accept `default` as `bb_some` if EVERY non-`some_variant`
+                                    // incoming discriminant is explicitly matched by a `cases` arm.
+                                    let all_others_matched = other_variants
+                                        .iter()
+                                        .all(|&ov| cases.iter().any(|c| c.value == u128::from(ov)));
+                                    if !all_others_matched {
+                                        return None;
+                                    }
+                                    default.block
+                                };
+                                // `bb_some` must have `merge_bb` as its sole incoming edge.
+                                if incoming[target_bb] == Incoming::One(merge_bb) {
+                                    return Some(target_bb);
+                                }
+                                return None;
+                            }
+                            let mut opt_stepped = false;
+                            for op2 in &block.plain_ops {
+                                if op2.result == Some(opt) {
+                                    if let OpKind::Copy(s2) | OpKind::Move(s2) = op2.kind {
+                                        opt = s2;
+                                        opt_stepped = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if !opt_stepped {
+                                return None;
+                            }
                         }
+                        return None;
                     }
-                    _ => {}
+                    _ => return None,
                 }
             }
+        }
+        if !stepped {
+            break;
+        }
+    }
+    None
+}
+
+/// Propagates `SlotRef`, `WrappedSlotRef`, `DoubleSlotRef`, `OptionMerge`, and `Probe` facts
+/// through `Copy`/`Move`, `Aggregate`, `Field`, `BorrowView`, `Deref`, single-edge block
+/// parameters, and `Option::Some(slot_ref)`/`None` phi merges switched by `Discriminant`.
+fn propagate_facts(
+    func: &Func,
+    table: &TypeTable,
+    incoming: &IndexVec<RBlockId, Incoming>,
+    idom: &IndexVec<RBlockId, Option<RBlockId>>,
+    facts: &mut IndexVec<ValueId, ValueFact>,
+) {
+    // Collect all incoming `(pred_bb, args)` edges per block for `OptionMerge` detection.
+    let mut incoming_edges: IndexVec<RBlockId, Vec<(RBlockId, &[ValueId])>> =
+        IndexVec::from_elem(Vec::new(), func.blocks.len());
+    for (bb, block) in func.blocks.iter_enumerated() {
+        block.term.for_each_target(|target| {
+            incoming_edges[target.block].push((bb, target.args.as_slice()));
+        });
+    }
+
+    for _ in 0..MAX_CHAIN_HOPS {
+        let mut changed = false;
+        for (bb, block) in func.blocks.iter_enumerated() {
+            for op in &block.plain_ops {
+                let Some(res) = op.result else {
+                    continue;
+                };
+                if !matches!(facts[res], ValueFact::Unknown) {
+                    continue;
+                }
+                let next_fact = match &op.kind {
+                    OpKind::Copy(src) | OpKind::Move(src) => {
+                        let f = fact_in_block(facts, idom, bb, *src);
+                        (!matches!(f, ValueFact::Unknown)).then_some(f)
+                    }
+                    OpKind::Aggregate {
+                        ty,
+                        variant,
+                        fields,
+                        ..
+                    } if fields.len() == 1 && is_enum_type(table, *ty) => {
+                        if let ValueFact::SlotRef(info) = fact_in_block(facts, idom, bb, fields[0])
+                        {
+                            Some(ValueFact::WrappedSlotRef {
+                                variant: *variant,
+                                info,
+                            })
+                        } else {
+                            None
+                        }
+                    }
+                    OpKind::Field {
+                        base,
+                        variant,
+                        field,
+                    } if *field == 0 => {
+                        if let ValueFact::WrappedSlotRef { variant: wv, info } =
+                            fact_in_block(facts, idom, bb, *base)
+                        {
+                            if variant.is_none_or(|v| v == wv) {
+                                Some(ValueFact::SlotRef(info))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    OpKind::Deref(src) => {
+                        if let ValueFact::DoubleSlotRef(info) = fact_in_block(facts, idom, bb, *src)
+                        {
+                            Some(ValueFact::SlotRef(info))
+                        } else {
+                            None
+                        }
+                    }
+                    OpKind::BorrowView {
+                        root: Root::Value(src),
+                        path,
+                        mutable,
+                    } => match fact_in_block(facts, idom, bb, *src) {
+                        ValueFact::SlotRef(mut info) if path.as_slice() == [Proj::Deref] => {
+                            info.mutable &= *mutable;
+                            Some(ValueFact::SlotRef(info))
+                        }
+                        ValueFact::WrappedSlotRef {
+                            variant: wv,
+                            mut info,
+                        } => match path.as_slice() {
+                            [Proj::Field { field, .. }] if *field == 0 => {
+                                Some(ValueFact::DoubleSlotRef(info))
+                            }
+                            [Proj::Downcast { variant }, Proj::Field { field, .. }]
+                                if *variant == wv && *field == 0 =>
+                            {
+                                Some(ValueFact::DoubleSlotRef(info))
+                            }
+                            [Proj::Field { field, .. }, Proj::Deref] if *field == 0 => {
+                                info.mutable &= *mutable;
+                                Some(ValueFact::SlotRef(info))
+                            }
+                            [Proj::Downcast { variant }, Proj::Field { field, .. }, Proj::Deref]
+                                if *variant == wv && *field == 0 =>
+                            {
+                                info.mutable &= *mutable;
+                                Some(ValueFact::SlotRef(info))
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(fact) = next_fact {
+                    facts[res] = fact;
+                    changed = true;
+                }
+            }
+
+            // Single-edge block parameter propagation (strictly `Incoming::One`).
             block.term.for_each_target(|target| {
                 if incoming[target.block].single_pred().is_some() {
                     for (&param, &arg) in func.blocks[target.block]
@@ -336,15 +717,104 @@ fn propagate_facts(
                         .iter()
                         .zip(target.args.iter())
                     {
-                        if matches!(facts[param], ValueFact::Unknown)
-                            && !matches!(facts[arg], ValueFact::Unknown)
-                        {
-                            facts[param] = facts[arg].clone();
-                            changed = true;
+                        if matches!(facts[param], ValueFact::Unknown) {
+                            let f = fact_in_block(facts, idom, bb, arg);
+                            if !matches!(f, ValueFact::Unknown) {
+                                facts[param] = f;
+                                changed = true;
+                            }
                         }
                     }
                 }
             });
+
+            // Multi-edge `Option::Some(slot_ref)` / `Option::None` merge propagation (never on
+            // entry block `RBlockId(0)`).
+            if bb != RBlockId(0) && incoming[bb] == Incoming::Multiple {
+                let edges = &incoming_edges[bb];
+                if edges.len() >= 2 {
+                    for (p_idx, &param) in block.params.iter().enumerate() {
+                        if !matches!(facts[param], ValueFact::Unknown) {
+                            continue;
+                        }
+                        let mut some_candidate: Option<(u32, SlotRefInfo)> = None;
+                        let mut some_preds: Vec<RBlockId> = Vec::new();
+                        let mut other_variants: Vec<u32> = Vec::new();
+                        let mut ok = true;
+                        for &(pred_bb, args) in edges {
+                            let Some(&arg) = args.get(p_idx) else {
+                                ok = false;
+                                break;
+                            };
+                            match fact_in_block(facts, idom, pred_bb, arg) {
+                                ValueFact::WrappedSlotRef { variant, info } => {
+                                    // Do not chain nested OptionGuards (keep proof flat & fast).
+                                    if info.guard.is_some() {
+                                        ok = false;
+                                        break;
+                                    }
+                                    match &some_candidate {
+                                        None => {
+                                            some_candidate = Some((variant, info));
+                                            if !some_preds.contains(&pred_bb) {
+                                                some_preds.push(pred_bb);
+                                            }
+                                        }
+                                        Some((prev_v, prev_info))
+                                            if *prev_v == variant && *prev_info == info =>
+                                        {
+                                            if !some_preds.contains(&pred_bb) {
+                                                some_preds.push(pred_bb);
+                                            }
+                                        }
+                                        Some(_) => {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                ValueFact::FieldlessVariant(v) => {
+                                    if !other_variants.contains(&v) {
+                                        other_variants.push(v);
+                                    }
+                                }
+                                _ => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if !ok {
+                            continue;
+                        }
+                        let Some((some_variant, info)) = some_candidate else {
+                            continue;
+                        };
+                        if other_variants.is_empty() || other_variants.contains(&some_variant) {
+                            continue;
+                        }
+                        if let Some(bb_some) = find_option_switch_some_target(
+                            func,
+                            incoming,
+                            bb,
+                            param,
+                            some_variant,
+                            &other_variants,
+                        ) {
+                            facts[param] = ValueFact::OptionMerge {
+                                some_variant,
+                                info,
+                                guard: OptionGuard {
+                                    merge_bb: bb,
+                                    bb_some,
+                                    some_preds,
+                                },
+                            };
+                            changed = true;
+                        }
+                    }
+                }
+            }
         }
         if !changed {
             break;
@@ -372,19 +842,59 @@ fn compute_key_mem_barriers(
 }
 
 impl FoldAnalysis {
-    fn path_is_free(
+    /// Returns `true` when SSA value `val` is defined at a program point strictly dominating
+    /// `(use_bb, use_idx)`, guaranteeing that referencing `val` in a replacement op at
+    /// `(use_bb, use_idx)` preserves SSA dominance verification.
+    fn value_dominates(&self, val: ValueId, use_bb: RBlockId, use_idx: usize) -> bool {
+        let Some((def_bb, def_op_idx)) = self.val_def[val] else {
+            return false;
+        };
+        if def_bb == use_bb {
+            def_op_idx.is_none_or(|idx| idx < use_idx)
+        } else {
+            block_dominates(&self.idom, def_bb, use_bb)
+        }
+    }
+
+    fn key_values_dominate(&self, key: NativeMapKey, use_bb: RBlockId, use_idx: usize) -> bool {
+        let dom = |v: ValueId| self.value_dominates(v, use_bb, use_idx);
+        match key {
+            NativeMapKey::Direct { val, .. }
+            | NativeMapKey::StrRef { val }
+            | NativeMapKey::U16SliceRef { val }
+            | NativeMapKey::U8SliceRef { val } => dom(val),
+            NativeMapKey::PackedPair { first, second, .. } => dom(first) && dom(second),
+            NativeMapKey::OwnedString { val, preserve_orig }
+            | NativeMapKey::OwnedU16Vec { val, preserve_orig }
+            | NativeMapKey::OwnedU8Vec { val, preserve_orig } => {
+                dom(val) && preserve_orig.is_none_or(dom)
+            }
+        }
+    }
+
+    /// Bounded reverse-BFS verifying that EVERY CFG path from `(use_bb, use_idx)` backwards
+    /// reaches `(def_bb, def_idx)` (with `def_start = Some(idx)` meaning ops strictly after `idx`,
+    /// or `None` meaning block entry of `def_bb`) without encountering any barrier or escaping to
+    /// function entry `RBlockId(0)`.
+    fn reverse_bfs_path_is_free(
         &self,
         func: &Func,
-        (def_bb, def_idx): (RBlockId, usize),
+        (def_bb, def_after_idx): (RBlockId, Option<usize>),
         (use_bb, use_idx): (RBlockId, usize),
         block_barriers: &IndexVec<RBlockId, bool>,
-        is_barrier: impl Fn(&OpKind) -> bool,
+        is_barrier: &impl Fn(&OpKind) -> bool,
     ) -> bool {
         if def_bb == use_bb {
-            if use_idx <= def_idx {
-                return false;
-            }
-            return !func.blocks[def_bb].plain_ops[def_idx + 1..use_idx]
+            let start = match def_after_idx {
+                Some(idx) => {
+                    if use_idx <= idx {
+                        return false;
+                    }
+                    idx + 1
+                }
+                None => 0,
+            };
+            return !func.blocks[def_bb].plain_ops[start..use_idx]
                 .iter()
                 .any(|o| is_barrier(&o.kind));
         }
@@ -394,57 +904,140 @@ impl FoldAnalysis {
         {
             return false;
         }
-        let mut cur = use_bb;
-        for _ in 0..MAX_CHAIN_HOPS {
-            let Some(pred) = self.incoming[cur].single_pred() else {
+        if use_bb == RBlockId(0) || self.preds[use_bb].is_empty() {
+            return false;
+        }
+        let mut visited = vec![false; func.blocks.len()];
+        let mut queue: VecDeque<RBlockId> = VecDeque::new();
+        let mut explored = 0usize;
+        for &p in &self.preds[use_bb] {
+            if !visited[p.0 as usize] {
+                visited[p.0 as usize] = true;
+                queue.push_back(p);
+            }
+        }
+        while let Some(cur) = queue.pop_front() {
+            explored += 1;
+            if explored > MAX_BFS_BLOCKS {
                 return false;
-            };
-            if pred == def_bb {
-                return !func.blocks[def_bb].plain_ops[def_idx + 1..]
+            }
+            if cur == def_bb {
+                let start = def_after_idx.map_or(0, |idx| idx + 1);
+                if func.blocks[def_bb].plain_ops[start..]
                     .iter()
                     .any(|o| is_barrier(&o.kind))
-                    && !matches!(func.blocks[def_bb].term, RTerm::Invoke { .. });
+                    || matches!(func.blocks[def_bb].term, RTerm::Invoke { .. })
+                {
+                    return false;
+                }
+                continue;
             }
-            if block_barriers[pred] {
+            // Reached function entry without encountering `def_bb`.
+            if cur == RBlockId(0) {
                 return false;
             }
-            cur = pred;
+            if block_barriers[cur] {
+                return false;
+            }
+            if self.preds[cur].is_empty() {
+                return false;
+            }
+            for &p in &self.preds[cur] {
+                if !visited[p.0 as usize] {
+                    visited[p.0 as usize] = true;
+                    queue.push_back(p);
+                }
+            }
         }
-        false
+        true
     }
 
-    fn rehash_path_is_free(
+    fn slot_ref_path_is_free(
         &self,
         func: &Func,
-        def_bb: RBlockId,
-        def_idx: usize,
+        info: &SlotRefInfo,
         use_bb: RBlockId,
         use_idx: usize,
+        block_barriers: &IndexVec<RBlockId, bool>,
+        is_barrier: &impl Fn(&OpKind) -> bool,
     ) -> bool {
-        self.path_is_free(
-            func,
-            (def_bb, def_idx),
-            (use_bb, use_idx),
-            &self.block_has_barrier,
-            op_is_rehash_barrier,
-        )
+        match &info.guard {
+            None => self.reverse_bfs_path_is_free(
+                func,
+                (info.def_bb, Some(info.def_idx)),
+                (use_bb, use_idx),
+                block_barriers,
+                is_barrier,
+            ),
+            Some(guard) => {
+                if block_barriers[guard.merge_bb] {
+                    return false;
+                }
+                let preds_ok = guard.some_preds.iter().all(|&sp| {
+                    let end = func.blocks[sp].plain_ops.len();
+                    !matches!(func.blocks[sp].term, RTerm::Invoke { .. })
+                        && self.reverse_bfs_path_is_free(
+                            func,
+                            (info.def_bb, Some(info.def_idx)),
+                            (sp, end),
+                            block_barriers,
+                            is_barrier,
+                        )
+                });
+                preds_ok
+                    && self.reverse_bfs_path_is_free(
+                        func,
+                        (guard.bb_some, None),
+                        (use_bb, use_idx),
+                        block_barriers,
+                        is_barrier,
+                    )
+            }
+        }
     }
 
-    fn key_mem_path_is_free(
+    fn probe_path_is_free(
         &self,
         func: &Func,
-        def_bb: RBlockId,
-        def_idx: usize,
-        use_bb: RBlockId,
-        use_idx: usize,
+        probe: &ProbeInfo,
+        guard: Option<&OptionGuard>,
+        use_loc: (RBlockId, usize),
+        block_barriers: &IndexVec<RBlockId, bool>,
+        is_barrier: &impl Fn(&OpKind) -> bool,
     ) -> bool {
-        self.path_is_free(
-            func,
-            (def_bb, def_idx),
-            (use_bb, use_idx),
-            &self.block_has_key_mem_barrier,
-            |kind| op_is_key_mem_barrier(kind, &self.facts),
-        )
+        match guard {
+            None => self.reverse_bfs_path_is_free(
+                func,
+                (probe.def_bb, Some(probe.def_idx)),
+                use_loc,
+                block_barriers,
+                is_barrier,
+            ),
+            Some(guard) => {
+                if block_barriers[guard.merge_bb] {
+                    return false;
+                }
+                let preds_ok = guard.some_preds.iter().all(|&sp| {
+                    let end = func.blocks[sp].plain_ops.len();
+                    !matches!(func.blocks[sp].term, RTerm::Invoke { .. })
+                        && self.reverse_bfs_path_is_free(
+                            func,
+                            (probe.def_bb, Some(probe.def_idx)),
+                            (sp, end),
+                            block_barriers,
+                            is_barrier,
+                        )
+                });
+                preds_ok
+                    && self.reverse_bfs_path_is_free(
+                        func,
+                        (guard.bb_some, None),
+                        use_loc,
+                        block_barriers,
+                        is_barrier,
+                    )
+            }
+        }
     }
 }
 
@@ -457,14 +1050,26 @@ fn try_fold_deref(
     ptr: ValueId,
     result: Option<ValueId>,
 ) -> Option<OpKind> {
-    let ValueFact::SlotRef(info) = analysis.facts[ptr] else {
+    let ValueFact::SlotRef(info) = &analysis.facts[ptr] else {
         return None;
     };
     let res = result?;
     if table.needs_clone(func.values[res].ty) {
         return None;
     }
-    if !analysis.rehash_path_is_free(func, info.def_bb, info.def_idx, bb, op_idx) {
+    if !analysis.value_dominates(info.map, bb, op_idx)
+        || !analysis.value_dominates(info.slot, bb, op_idx)
+    {
+        return None;
+    }
+    if !analysis.slot_ref_path_is_free(
+        func,
+        info,
+        bb,
+        op_idx,
+        &analysis.block_has_barrier,
+        &op_is_rehash_barrier,
+    ) {
         return None;
     }
     Some(OpKind::NativeMap(Box::new(NativeMapOp {
@@ -485,7 +1090,7 @@ fn try_fold_store_through(
     ptr: ValueId,
     val: ValueId,
 ) -> Option<OpKind> {
-    let ValueFact::SlotRef(info) = analysis.facts[ptr] else {
+    let ValueFact::SlotRef(info) = &analysis.facts[ptr] else {
         return None;
     };
     if !info.mutable {
@@ -499,7 +1104,19 @@ fn try_fold_store_through(
     let writable_in_place =
         info.meta.is_tier1() || (!val_is_indirect && !info.meta.unboxed_values());
     if writable_in_place {
-        if !analysis.rehash_path_is_free(func, info.def_bb, info.def_idx, bb, op_idx) {
+        if !analysis.value_dominates(info.map, bb, op_idx)
+            || !analysis.value_dominates(info.slot, bb, op_idx)
+        {
+            return None;
+        }
+        if !analysis.slot_ref_path_is_free(
+            func,
+            info,
+            bb,
+            op_idx,
+            &analysis.block_has_barrier,
+            &op_is_rehash_barrier,
+        ) {
             return None;
         }
         return Some(OpKind::NativeMap(Box::new(NativeMapOp {
@@ -524,7 +1141,7 @@ fn try_fold_store_through(
 fn try_fold_unboxed_insert(
     func: &Func,
     analysis: &FoldAnalysis,
-    info: SlotRefInfo,
+    info: &SlotRefInfo,
     bb: RBlockId,
     op_idx: usize,
     val: ValueId,
@@ -535,13 +1152,39 @@ fn try_fold_unboxed_insert(
     if probe.map != info.map {
         return None;
     }
-    if !analysis.rehash_path_is_free(func, info.def_bb, info.def_idx, bb, op_idx) {
+    if !analysis.value_dominates(info.map, bb, op_idx)
+        || !analysis.key_values_dominate(probe.key, bb, op_idx)
+    {
+        return None;
+    }
+    if !analysis.slot_ref_path_is_free(
+        func,
+        info,
+        bb,
+        op_idx,
+        &analysis.block_has_barrier,
+        &op_is_rehash_barrier,
+    ) {
         return None;
     }
     let probe_ok = if probe.key.reads_memory() {
-        analysis.key_mem_path_is_free(func, probe.def_bb, probe.def_idx, bb, op_idx)
+        analysis.probe_path_is_free(
+            func,
+            probe,
+            info.guard.as_ref(),
+            (bb, op_idx),
+            &analysis.block_has_key_mem_barrier,
+            &|kind| op_is_key_mem_barrier(kind, &analysis.facts),
+        )
     } else {
-        analysis.rehash_path_is_free(func, probe.def_bb, probe.def_idx, bb, op_idx)
+        analysis.probe_path_is_free(
+            func,
+            probe,
+            info.guard.as_ref(),
+            (bb, op_idx),
+            &analysis.block_has_barrier,
+            &op_is_rehash_barrier,
+        )
     };
     if !probe_ok {
         return None;
@@ -993,5 +1636,481 @@ mod tests {
         let (vf2, changed2) = run_verified(vf, &interns).expect("second pass skips cleanly");
         assert!(!changed2);
         assert_eq!(vf2.carrier_policy(), native_map_carriers());
+    }
+
+    const OPT_MUT_REF_U32: TypeId = TypeId(6);
+    const REF_MUT_REF_U32: TypeId = TypeId(7);
+
+    fn make_table_with_option() -> (Interns, TypeTable) {
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::types::{
+            AdtKind, EnumMeta, EnumTagLayout, FieldDescriptor, FieldKey, NominalAbi,
+            PinnedBoundary, VariantDescriptor, WireEnumRepr,
+        };
+
+        let mut interns = Interns::default();
+        let none_name = interns.intern_str("None");
+        let some_name = interns.intern_str("Some");
+        let mut table = make_table();
+        let mut opt_desc = TypeDescriptor {
+            id: OPT_MUT_REF_U32,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 6,
+                },
+                args: vec![MUT_REF_U32],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: none_name,
+                            fields: IndexVec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: some_name,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: MUT_REF_U32,
+                                offset: 0,
+                            }]),
+                            logical_discr: 1,
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+                ..JsFacts::plain(OPT_MUT_REF_U32)
+            },
+        };
+        opt_desc.js.peeled = OPT_MUT_REF_U32;
+        table.insert(opt_desc);
+        table.insert(TypeDescriptor {
+            id: REF_MUT_REF_U32,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: MUT_REF_U32,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Slot),
+                ..JsFacts::plain(REF_MUT_REF_U32)
+            },
+        });
+        interns.types = table.clone();
+        (interns, table)
+    }
+
+    #[test]
+    fn option_merge_rmw_get_mut_folds_tier1_and_unboxed_tier2() {
+        use mires_object::jir::semantic::BinaryOp;
+
+        let (_, table) = make_table_with_option();
+
+        for (case_id, meta, use_borrow_deref, expect_insert) in [
+            (10u64, tier1_meta(), false, false),
+            (11u64, unboxed_js_map_meta(), false, true),
+            (12u64, unboxed_js_map_meta(), true, true),
+        ] {
+            let sig = make_sig(vec![MAP_TY, U32, U32], U32);
+            let mut b = FuncBuilder::new(test_item(case_id), sig);
+            let map = b.param(MAP_TY, O);
+            let key = b.param(U32, O);
+            let delta = b.param(U32, O);
+
+            let bb0 = FuncBuilder::ENTRY;
+            let bb_hit = b.block();
+            let bb_miss = b.block();
+            let bb_merge = b.block();
+            let bb_some = b.block();
+            let bb_none = b.block();
+
+            // `if let Some(v) = map.get_mut(&k) { *v += delta; }`
+            let slot = b.op_with_carrier(
+                bb0,
+                probe_op(meta, map, key),
+                SLOT_TY,
+                Carrier::NativeMap,
+                O,
+            );
+            let exists = b.op(
+                bb0,
+                OpKind::NativeMap(Box::new(NativeMapOp {
+                    meta,
+                    action: NativeMapAction::SlotIsHit { slot },
+                })),
+                BOOL,
+                O,
+            );
+            b.terminate(
+                bb0,
+                RTerm::Switch {
+                    scrut: exists,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase {
+                        value: 1,
+                        target: BlockTarget::bare(bb_hit),
+                    }],
+                    default: BlockTarget::bare(bb_miss),
+                },
+            );
+
+            let slot_ref = b.op(bb_hit, slot_ref_op(meta, map, slot, true), MUT_REF_U32, O);
+            let some_opt = b.op(
+                bb_hit,
+                OpKind::Aggregate {
+                    ty: OPT_MUT_REF_U32,
+                    variant: 1,
+                    active_field: None,
+                    fields: vec![slot_ref],
+                },
+                OPT_MUT_REF_U32,
+                O,
+            );
+            b.terminate(
+                bb_hit,
+                RTerm::Goto(BlockTarget {
+                    block: bb_merge,
+                    args: vec![some_opt],
+                }),
+            );
+
+            let none_opt = b.op(
+                bb_miss,
+                OpKind::Aggregate {
+                    ty: OPT_MUT_REF_U32,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![],
+                },
+                OPT_MUT_REF_U32,
+                O,
+            );
+            b.terminate(
+                bb_miss,
+                RTerm::Goto(BlockTarget {
+                    block: bb_merge,
+                    args: vec![none_opt],
+                }),
+            );
+
+            let opt_param = b.block_param(bb_merge, OPT_MUT_REF_U32, O);
+            let disc = b.op(bb_merge, OpKind::Discriminant(opt_param), U32, O);
+            b.terminate(
+                bb_merge,
+                RTerm::Switch {
+                    scrut: disc,
+                    scrut_ty: U32,
+                    cases: vec![SwitchCase {
+                        value: 1,
+                        target: BlockTarget::bare(bb_some),
+                    }],
+                    default: BlockTarget::bare(bb_none),
+                },
+            );
+
+            let unpacked = if use_borrow_deref {
+                let ref_to_slot_ref = b.op(
+                    bb_some,
+                    OpKind::BorrowView {
+                        root: Root::Value(opt_param),
+                        path: vec![
+                            Proj::Downcast { variant: 1 },
+                            Proj::Field {
+                                field: 0,
+                                ty: MUT_REF_U32,
+                            },
+                        ],
+                        mutable: false,
+                    },
+                    REF_MUT_REF_U32,
+                    O,
+                );
+                b.op(bb_some, OpKind::Deref(ref_to_slot_ref), MUT_REF_U32, O)
+            } else {
+                b.op(
+                    bb_some,
+                    OpKind::Field {
+                        base: opt_param,
+                        variant: Some(1),
+                        field: 0,
+                    },
+                    MUT_REF_U32,
+                    O,
+                )
+            };
+            let cur = b.op(bb_some, OpKind::Deref(unpacked), U32, O);
+            let next = b.op(
+                bb_some,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: cur,
+                    r: delta,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            b.effect(
+                bb_some,
+                OpKind::StoreThrough {
+                    ptr: unpacked,
+                    v: next,
+                },
+                O,
+            );
+            b.terminate(bb_some, RTerm::Return(Some(next)));
+            b.terminate(bb_none, RTerm::Return(Some(delta)));
+
+            let mut func = b.finish();
+            func.verify_carriers(&table, native_map_carriers())
+                .expect("pre-fold Option-merge RMW IR must verify");
+
+            assert!(
+                fold_native_map_slot_refs(&mut func, &table),
+                "case {case_id}: Option-merge RMW get_mut must fold"
+            );
+            let some_ops = &func.blocks[bb_some].plain_ops;
+            assert!(
+                some_ops.iter().any(|o| matches!(
+                    &o.kind,
+                    OpKind::NativeMap(nm)
+                        if matches!(nm.action, NativeMapAction::SlotReadVal { map: m, slot: s } if m == map && s == slot)
+                )),
+                "case {case_id}: Deref(*v) must fold to SlotReadVal"
+            );
+            if expect_insert {
+                assert!(
+                    some_ops.iter().any(|o| matches!(
+                        &o.kind,
+                        OpKind::NativeMap(nm)
+                            if matches!(&nm.action, NativeMapAction::Insert { map: m, key: k, val } if *m == map && k.primary_val() == key && *val == next)
+                    )),
+                    "case {case_id}: unboxed Tier-2 StoreThrough(*v = next) must fold to Insert"
+                );
+            } else {
+                assert!(
+                    some_ops.iter().any(|o| matches!(
+                        &o.kind,
+                        OpKind::NativeMap(nm)
+                            if matches!(nm.action, NativeMapAction::SlotWriteVal { map: m, slot: s, val } if m == map && s == slot && val == next)
+                    )),
+                    "case {case_id}: Tier-1 StoreThrough(*v = next) must fold to SlotWriteVal"
+                );
+            }
+            func.verify_carriers(&table, native_map_carriers())
+                .expect("post-fold Option-merge RMW IR must verify");
+        }
+    }
+
+    #[test]
+    fn option_merge_inner_diamond_folds_and_rehash_barrier_fails_closed() {
+        use mires_object::jir::semantic::BinaryOp;
+
+        let (_, table) = make_table_with_option();
+        let meta = unboxed_js_map_meta();
+
+        let build_and_fold = |with_barrier: bool| -> bool {
+            let sig = make_sig(vec![MAP_TY, U32, U32, BOOL], U32);
+            let mut b = FuncBuilder::new(test_item(if with_barrier { 21 } else { 20 }), sig);
+            let map = b.param(MAP_TY, O);
+            let key = b.param(U32, O);
+            let delta = b.param(U32, O);
+            let cond = b.param(BOOL, O);
+
+            let bb0 = FuncBuilder::ENTRY;
+            let bb_hit = b.block();
+            let bb_miss = b.block();
+            let bb_merge = b.block();
+            let bb_some = b.block();
+            let bb_then = b.block();
+            let bb_else = b.block();
+            let bb_join = b.block();
+            let bb_none = b.block();
+
+            let slot = b.op_with_carrier(
+                bb0,
+                probe_op(meta, map, key),
+                SLOT_TY,
+                Carrier::NativeMap,
+                O,
+            );
+            let exists = b.op(
+                bb0,
+                OpKind::NativeMap(Box::new(NativeMapOp {
+                    meta,
+                    action: NativeMapAction::SlotIsHit { slot },
+                })),
+                BOOL,
+                O,
+            );
+            b.terminate(
+                bb0,
+                RTerm::Switch {
+                    scrut: exists,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase {
+                        value: 1,
+                        target: BlockTarget::bare(bb_hit),
+                    }],
+                    default: BlockTarget::bare(bb_miss),
+                },
+            );
+
+            let slot_ref = b.op(bb_hit, slot_ref_op(meta, map, slot, true), MUT_REF_U32, O);
+            let some_opt = b.op(
+                bb_hit,
+                OpKind::Aggregate {
+                    ty: OPT_MUT_REF_U32,
+                    variant: 1,
+                    active_field: None,
+                    fields: vec![slot_ref],
+                },
+                OPT_MUT_REF_U32,
+                O,
+            );
+            b.terminate(
+                bb_hit,
+                RTerm::Goto(BlockTarget {
+                    block: bb_merge,
+                    args: vec![some_opt],
+                }),
+            );
+
+            let none_opt = b.op(
+                bb_miss,
+                OpKind::Aggregate {
+                    ty: OPT_MUT_REF_U32,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![],
+                },
+                OPT_MUT_REF_U32,
+                O,
+            );
+            b.terminate(
+                bb_miss,
+                RTerm::Goto(BlockTarget {
+                    block: bb_merge,
+                    args: vec![none_opt],
+                }),
+            );
+
+            let opt_param = b.block_param(bb_merge, OPT_MUT_REF_U32, O);
+            let disc = b.op(bb_merge, OpKind::Discriminant(opt_param), U32, O);
+            b.terminate(
+                bb_merge,
+                RTerm::Switch {
+                    scrut: disc,
+                    scrut_ty: U32,
+                    cases: vec![SwitchCase {
+                        value: 1,
+                        target: BlockTarget::bare(bb_some),
+                    }],
+                    default: BlockTarget::bare(bb_none),
+                },
+            );
+
+            let v_ref = b.op(
+                bb_some,
+                OpKind::Field {
+                    base: opt_param,
+                    variant: Some(1),
+                    field: 0,
+                },
+                MUT_REF_U32,
+                O,
+            );
+            b.terminate(
+                bb_some,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase {
+                        value: 1,
+                        target: BlockTarget::bare(bb_then),
+                    }],
+                    default: BlockTarget::bare(bb_else),
+                },
+            );
+
+            if with_barrier {
+                b.effect(
+                    bb_then,
+                    OpKind::NativeMap(Box::new(NativeMapOp {
+                        meta,
+                        action: NativeMapAction::Clear { map },
+                    })),
+                    O,
+                );
+            }
+            b.terminate(
+                bb_then,
+                RTerm::Goto(BlockTarget {
+                    block: bb_join,
+                    args: vec![delta],
+                }),
+            );
+            b.terminate(
+                bb_else,
+                RTerm::Goto(BlockTarget {
+                    block: bb_join,
+                    args: vec![key],
+                }),
+            );
+
+            let addend = b.block_param(bb_join, U32, O);
+            let cur = b.op(bb_join, OpKind::Deref(v_ref), U32, O);
+            let next = b.op(
+                bb_join,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: cur,
+                    r: addend,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            b.effect(
+                bb_join,
+                OpKind::StoreThrough {
+                    ptr: v_ref,
+                    v: next,
+                },
+                O,
+            );
+            b.terminate(bb_join, RTerm::Return(Some(next)));
+            b.terminate(bb_none, RTerm::Return(Some(delta)));
+
+            let mut func = b.finish();
+            func.verify_carriers(&table, native_map_carriers())
+                .expect("pre-fold diamond IR must verify");
+            let folded = fold_native_map_slot_refs(&mut func, &table);
+            func.verify_carriers(&table, native_map_carriers())
+                .expect("post-fold diamond IR must verify");
+            folded
+        };
+
+        assert!(
+            build_and_fold(false),
+            "barrier-free inner diamond after Option-merge must fold"
+        );
+        assert!(
+            !build_and_fold(true),
+            "rehash barrier on one arm of inner diamond must fail closed"
+        );
     }
 }

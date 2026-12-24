@@ -8,13 +8,18 @@ use mires_jir_ssa::repr::{
     BlockTarget, CellId, Func, Op, OpKind, PreAbi, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
     VerifiedFunc,
 };
+use mires_marker_abi::host::{HostIntrinsic, MapIntrinsic};
 use mires_object::index_vec::{Idx, IndexVec};
 use mires_object::jir::interns::Interns;
 use mires_object::jir::semantic::{
-    Body, CastKind, ConstTree, DefinitionId, DropGlue, VtableMethod,
+    Body, BodySemantic, CallSemantic, CastKind, ConstTree, DefinitionId, DropGlue, HostPayload,
+    StandardOperation, UnaryOp, VtableMethod,
 };
-use mires_object::jir::types::{AdtKind, RepresentationCandidate, TypeId, TypeKind, TypeTable};
+use mires_object::jir::types::{
+    AdtKind, AllocatorIdentity, RepresentationCandidate, TypeId, TypeKind, TypeTable,
+};
 use mires_object::object::ItemKind;
+use mires_runtime::rt_helper::ShimHelper;
 
 use crate::analysis::graph::{Lattice, Worklist, WorklistSolver};
 use crate::analysis::intrinsic::{IntrinsicId, MemEffect};
@@ -24,7 +29,7 @@ use crate::plan::native_types::{NativeBody, ReprCx};
 use crate::ptr_key::TypeTableKey;
 
 use super::discover::{deref_peeled, deref_unpeeled, Discovery};
-use super::CellOpKind;
+use super::{CellOpKind, RcMakeMutClone, RcOpKind};
 
 fn collect_const_tree_links<'a>(
     tree: &ConstTree,
@@ -78,11 +83,13 @@ fn collect_const_tree_links<'a>(
     }
 }
 
-/// Borrowed view of the active `rcfree` / `cell_form` candidate sets for one fixpoint iteration.
+/// Borrowed view of the active `rcfree` / `rc_counted` / `cell_form` candidate sets for one
+/// fixpoint iteration.
 #[derive(Clone, Copy)]
 pub(super) struct ActivePlanView<'a> {
     pub(super) discovery: &'a Discovery,
     pub(super) active_rc: &'a BTreeSet<TypeId>,
+    pub(super) active_rc_counted: &'a BTreeSet<TypeId>,
     pub(super) active_cell: &'a BTreeSet<TypeId>,
 }
 
@@ -103,6 +110,7 @@ pub(super) struct ReachabilityCx<'a, F> {
     pub(super) existing_bodies: &'a BTreeMap<JsName, NativeBody>,
     pub(super) existing_ssa_bodies: &'a BTreeMap<JsName, VerifiedFunc<PreAbi>>,
     pub(super) view: ActivePlanView<'a>,
+    pub(super) rc_counted_drop_is_noop: &'a BTreeSet<TypeId>,
     pub(super) cell_drop_is_noop: &'a BTreeSet<TypeId>,
 }
 
@@ -139,10 +147,23 @@ impl<F: Borrow<Func>> ReachabilityCx<'_, F> {
                         callee: RCallee::Direct { link_name, .. },
                         ..
                     } => interns.str(*link_name),
+                    OpKind::Call {
+                        callee: RCallee::Foreign { symbol, .. },
+                        ..
+                    } => interns.str(*symbol).filter(|s| {
+                        self.table
+                            .get(*s)
+                            .is_some_and(|item| item.kind == ItemKind::Fn)
+                    }),
                     OpKind::Drop {
                         glue: DropGlue::Direct(target),
                         ..
                     } => interns.str(target.link_name),
+                    OpKind::Intrinsic { name, args, .. }
+                        if interns.str(*name) == Some("const_eval_select") =>
+                    {
+                        resolve_const_eval_select_runtime_callee(func, args, interns)
+                    }
                     OpKind::Call { .. }
                     | OpKind::Drop { .. }
                     | OpKind::Const(_)
@@ -176,11 +197,33 @@ impl<F: Borrow<Func>> ReachabilityCx<'_, F> {
                 if let Some(target_str) = direct_name {
                     self.enqueue_live_non_dead_hook(target_str, seen, queue);
                 }
+                if let OpKind::Call {
+                    semantic: CallSemantic::Standard(std_op),
+                    args,
+                    ..
+                } = &op.kind
+                {
+                    if let Some(InterceptedStdCallEffect::ElemDrop { drop_glue, .. }) =
+                        classify_intercepted_std_call_effect(
+                            func,
+                            interns,
+                            self.cx.heap,
+                            self.cx.drop_glue,
+                            op.result,
+                            *std_op,
+                            args,
+                            false,
+                        )
+                    {
+                        self.enqueue_live_non_dead_hook(drop_glue, seen, queue);
+                    }
+                }
             }
         }
     }
 
     fn collect_func_reach_edges<'b>(
+        &self,
         func: &Func,
         interns: &'b Interns,
     ) -> (Vec<&'b str>, Vec<&'b str>) {
@@ -191,14 +234,25 @@ impl<F: Borrow<Func>> ReachabilityCx<'_, F> {
                 match &op.kind {
                     OpKind::Intrinsic {
                         name: iname,
-                        fallback: Some(d),
+                        args,
+                        fallback,
                         ..
-                    } if interns.str(*iname).is_some_and(
-                        mires_object::jir::semantic::intrinsic_never_uses_fallback,
-                    ) =>
-                    {
-                        if let Some(s) = interns.str(d.link_name) {
-                            dead_fallbacks.push(s);
+                    } => {
+                        let iname_str = interns.str(*iname);
+                        if iname_str == Some("const_eval_select") {
+                            if let Some(s) =
+                                resolve_const_eval_select_runtime_callee(func, args, interns)
+                            {
+                                direct_targets.push(s);
+                            }
+                        } else if let Some(d) = fallback {
+                            if iname_str.is_some_and(
+                                mires_object::jir::semantic::intrinsic_never_uses_fallback,
+                            ) {
+                                if let Some(s) = interns.str(d.link_name) {
+                                    dead_fallbacks.push(s);
+                                }
+                            }
                         }
                     }
                     OpKind::Call {
@@ -209,6 +263,20 @@ impl<F: Borrow<Func>> ReachabilityCx<'_, F> {
                             direct_targets.push(s);
                         }
                     }
+                    OpKind::Call {
+                        callee: RCallee::Foreign { symbol, .. },
+                        ..
+                    } => {
+                        if let Some(s) = interns.str(*symbol) {
+                            if self
+                                .table
+                                .get(s)
+                                .is_some_and(|item| item.kind == ItemKind::Fn)
+                            {
+                                direct_targets.push(s);
+                            }
+                        }
+                    }
                     OpKind::Drop {
                         glue: DropGlue::Direct(target),
                         ..
@@ -217,8 +285,7 @@ impl<F: Borrow<Func>> ReachabilityCx<'_, F> {
                             direct_targets.push(s);
                         }
                     }
-                    OpKind::Intrinsic { .. }
-                    | OpKind::Call { .. }
+                    OpKind::Call { .. }
                     | OpKind::Drop { .. }
                     | OpKind::Const(_)
                     | OpKind::Copy(_)
@@ -343,6 +410,30 @@ impl<F: Borrow<Func>> ReachabilityCx<'_, F> {
         while let Some(name) = queue.pop_front() {
             if let Some(info) = discovery.supported_rc_items.get(&name) {
                 if active_rc.contains(&info.rc_ty) {
+                    if self.view.active_rc_counted.contains(&info.rc_ty) {
+                        if matches!(
+                            info.op,
+                            RcOpKind::Drop | RcOpKind::DropGlue | RcOpKind::MakeMut
+                        ) && !self.rc_counted_drop_is_noop.contains(&info.rc_ty)
+                        {
+                            if let Some(glue) = discovery
+                                .rc_candidates
+                                .get(&info.rc_ty)
+                                .and_then(|c| c.elem_drop_glue.as_ref())
+                            {
+                                if live.contains(glue) && seen.insert(glue.clone()) {
+                                    queue.push_back(glue.clone());
+                                }
+                            }
+                        }
+                        if info.op == RcOpKind::MakeMut {
+                            if let Some(RcMakeMutClone::Call(clone_fn)) = &info.make_mut_clone {
+                                if live.contains(clone_fn) && seen.insert(clone_fn.clone()) {
+                                    queue.push_back(clone_fn.clone());
+                                }
+                            }
+                        }
+                    }
                     continue;
                 }
             }
@@ -434,7 +525,7 @@ impl<F: Borrow<Func>> ReachabilityCx<'_, F> {
 
             let (dead_fallbacks, direct_targets) =
                 if let (Some(Ok(func)), Some(interns)) = (funcs.get(&name), item.jir.interns()) {
-                    Self::collect_func_reach_edges(func.borrow(), interns)
+                    self.collect_func_reach_edges(func.borrow(), interns)
                 } else {
                     (Vec::new(), Vec::new())
                 };
@@ -450,6 +541,81 @@ impl<F: Borrow<Func>> ReachabilityCx<'_, F> {
             }
         }
         seen
+    }
+
+    /// Returns `true` when any reachable item can install a custom Rust panic hook
+    /// (`StandardOperation::PanicHookInstall`).
+    pub(super) fn program_has_custom_panic_hook(&self, reachable: &BTreeSet<JsName>) -> bool {
+        reachable.iter().any(|name| {
+            self.table.get(name).is_some_and(|item| {
+                item.jir.semantic()
+                    == Some(BodySemantic::Standard(StandardOperation::PanicHookInstall))
+            })
+        })
+    }
+
+    /// Returns `true` when any `BodySemantic::PanicImpl` item in `table` can unwind via catchable
+    /// `__rt.js_panic_error` (rather than aborting via `__rt.js_abort`).
+    pub(super) fn program_has_unwinding_panic(&self) -> bool {
+        let mut visited: BTreeSet<&str> = BTreeSet::new();
+        let mut work: Vec<&str> = self
+            .table
+            .iter()
+            .filter_map(|(name, item)| {
+                (item.kind == ItemKind::Fn && item.jir.semantic() == Some(BodySemantic::PanicImpl))
+                    .then_some(name.as_str())
+            })
+            .collect();
+        while let Some(cur) = work.pop() {
+            if !visited.insert(cur) {
+                continue;
+            }
+            if cur == ShimHelper::JsPanicError.js_name() {
+                return true;
+            }
+            let Some(item) = self.table.get(cur) else {
+                continue;
+            };
+            if let (Some(Ok(func)), Some(interns)) = (self.funcs.get(cur), item.jir.interns()) {
+                let func: &Func = func.borrow();
+                for block in &func.blocks {
+                    for op in block.all_ops() {
+                        let OpKind::Call { callee, .. } = &op.kind else {
+                            continue;
+                        };
+                        match callee {
+                            RCallee::Runtime { member, .. } => {
+                                if interns.str(*member) == Some(ShimHelper::JsPanicError.js_name())
+                                {
+                                    return true;
+                                }
+                            }
+                            RCallee::Foreign { symbol, .. } => {
+                                if let Some(sym) = interns.str(*symbol) {
+                                    if sym == ShimHelper::JsPanicError.js_name() {
+                                        return true;
+                                    }
+                                    if self.table.contains_key(sym) {
+                                        work.push(sym);
+                                    }
+                                }
+                            }
+                            RCallee::Direct { link_name, .. } => {
+                                if let Some(sym) = interns.str(*link_name) {
+                                    work.push(sym);
+                                }
+                            }
+                            RCallee::Virtual { .. } | RCallee::Indirect { .. } | RCallee::Nop => {}
+                        }
+                    }
+                }
+            } else {
+                for r in &item.refs {
+                    work.push(r.as_str());
+                }
+            }
+        }
+        false
     }
 }
 
@@ -1473,17 +1639,40 @@ fn is_harmless_rc_cell_cast(
 }
 
 fn is_array_to_slice_coercion(types: &TypeTable, from: TypeId, to: TypeId) -> bool {
-    let ptr_pointee = |ty: TypeId| {
-        if let TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } =
-            types.get(ty)?.kind
-        {
-            Some(pointee)
-        } else {
-            None
+    let (from_p, to_p) = match (
+        types
+            .get(from)
+            .map(|d| (d.candidate(), d.allocator(), &d.kind)),
+        types
+            .get(to)
+            .map(|d| (d.candidate(), d.allocator(), &d.kind)),
+    ) {
+        (
+            Some((_, _, TypeKind::Reference { pointee: a, .. })),
+            Some((_, _, TypeKind::Reference { pointee: b, .. })),
+        )
+        | (
+            Some((_, _, TypeKind::RawPointer { pointee: a, .. })),
+            Some((_, _, TypeKind::RawPointer { pointee: b, .. })),
+        ) => (*a, *b),
+        (
+            Some((
+                RepresentationCandidate::Box,
+                AllocatorIdentity::Global,
+                TypeKind::Adt { args: fa, .. },
+            )),
+            Some((
+                RepresentationCandidate::Box,
+                AllocatorIdentity::Global,
+                TypeKind::Adt { args: ta, .. },
+            )),
+        ) => {
+            let (Some(&a), Some(&b)) = (fa.first(), ta.first()) else {
+                return false;
+            };
+            (a, b)
         }
-    };
-    let (Some(from_p), Some(to_p)) = (ptr_pointee(from), ptr_pointee(to)) else {
-        return false;
+        _ => return false,
     };
     matches!(
         (
@@ -1546,6 +1735,64 @@ fn is_safe_ref_to_dyn_coercion(types: &TypeTable, from: TypeId, to: TypeId) -> b
             Some(TypeKind::Dynamic { .. })
         )
     )
+}
+
+/// Outer-pointer `T -> dyn Trait` unsizing coercion that leaves `T`'s concrete fields/upvars
+/// untouched (never nested structural unsizing such as `Box<RefCell<Concrete>> -> Box<RefCell<dyn Tr>>`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OuterDynCoercion {
+    /// `&T -> &dyn Trait` or `&mut T -> &mut dyn Trait`.
+    SafeRef,
+    /// `Box<T, Global> -> Box<dyn Trait, Global>`, `Rc<T, Global> -> Rc<dyn Trait, Global>`, or
+    /// `Arc<T, Global> -> Arc<dyn Trait, Global>` where the direct pointee `to_pointee` is
+    /// unpeeled `TypeKind::Dynamic`.
+    GlobalSmartPtr {
+        from_pointee: TypeId,
+        to_pointee: TypeId,
+    },
+}
+
+fn classify_outer_dyn_coercion(
+    types: &TypeTable,
+    from: TypeId,
+    to: TypeId,
+) -> Option<OuterDynCoercion> {
+    if is_safe_ref_to_dyn_coercion(types, from, to) {
+        return Some(OuterDynCoercion::SafeRef);
+    }
+    let (Some(fd), Some(td)) = (types.get(from), types.get(to)) else {
+        return None;
+    };
+    if fd.allocator() != AllocatorIdentity::Global
+        || td.allocator() != AllocatorIdentity::Global
+        || fd.candidate() != td.candidate()
+        || !matches!(
+            fd.candidate(),
+            RepresentationCandidate::Box
+                | RepresentationCandidate::Rc
+                | RepresentationCandidate::Arc
+        )
+    {
+        return None;
+    }
+    let (TypeKind::Adt { args: fa, .. }, TypeKind::Adt { args: ta, .. }) = (&fd.kind, &td.kind)
+    else {
+        return None;
+    };
+    let (&from_pointee, &to_pointee) = (fa.first()?, ta.first()?);
+    // Require `to_pointee` ITSELF (unpeeled) to be `TypeKind::Dynamic` so nested structural
+    // unsizing like `Box<RefCell<Concrete>> -> Box<RefCell<dyn Tr>>` fails closed.
+    if matches!(
+        types.get(to_pointee).map(|d| &d.kind),
+        Some(TypeKind::Dynamic { .. })
+    ) {
+        Some(OuterDynCoercion::GlobalSmartPtr {
+            from_pointee,
+            to_pointee,
+        })
+    } else {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2034,6 +2281,337 @@ pub(super) struct CallEffects {
     shared: BTreeMap<JsName, BTreeSet<TypeId>>,
     exclusive: BTreeMap<JsName, BTreeSet<TypeId>>,
     opaque: BTreeSet<JsName>,
+    may_throw: BTreeSet<JsName>,
+    non_opaque_diverging: BTreeSet<JsName>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HostCallEffect {
+    /// Provably non-reentrant and cannot throw a catchable JS exception.
+    PureNonReentrant,
+    /// Provably non-reentrant (cannot invoke Rust/JS callbacks or destructors), but may throw
+    /// a JS exception (must still trigger unwind-poison checks on `Mutex`/`RwLock`).
+    NonReentrantMayThrow,
+    /// May invoke arbitrary JS/Rust callbacks, destructors, or unknown host code: fail closed.
+    Opaque,
+}
+
+fn classify_host_intrinsic_effect(intrinsic: HostIntrinsic) -> HostCallEffect {
+    match intrinsic {
+        HostIntrinsic::Map(_)
+        | HostIntrinsic::Undefined
+        | HostIntrinsic::Null
+        | HostIntrinsic::IsUndefined
+        | HostIntrinsic::IsNull
+        | HostIntrinsic::Truthy
+        | HostIntrinsic::StrictEq
+        | HostIntrinsic::IsBoolean
+        | HostIntrinsic::IsNumber
+        | HostIntrinsic::IsBigInt
+        | HostIntrinsic::IsString
+        | HostIntrinsic::IsFunction
+        | HostIntrinsic::IsObject
+        | HostIntrinsic::IsError
+        | HostIntrinsic::IsInteger
+        | HostIntrinsic::Erase
+        | HostIntrinsic::Read
+        | HostIntrinsic::ObjLit
+        | HostIntrinsic::ArrLit
+        | HostIntrinsic::Uint8ArrayFromBytes
+        | HostIntrinsic::RawToJs
+        | HostIntrinsic::RawFromJs
+        | HostIntrinsic::OpaqueToJs
+        | HostIntrinsic::OpaqueFromJs
+        | HostIntrinsic::Abort => HostCallEffect::PureNonReentrant,
+        HostIntrinsic::BigIntRange
+        | HostIntrinsic::Uint8ArrayLength
+        | HostIntrinsic::Uint8ArrayIntoBytes
+        | HostIntrinsic::BoxAlive
+        | HostIntrinsic::SlotGet
+        | HostIntrinsic::SlotSet
+        | HostIntrinsic::PropGet
+        | HostIntrinsic::PropSet
+        | HostIntrinsic::Throw
+        | HostIntrinsic::BadRead => HostCallEffect::NonReentrantMayThrow,
+        HostIntrinsic::Add
+        | HostIntrinsic::Invoke
+        | HostIntrinsic::Construct
+        | HostIntrinsic::Try
+        | HostIntrinsic::VecArr
+        | HostIntrinsic::Callback0
+        | HostIntrinsic::Callback1
+        | HostIntrinsic::Callback2
+        | HostIntrinsic::Callback3
+        | HostIntrinsic::Callback4
+        | HostIntrinsic::CallbackMut
+        | HostIntrinsic::CallbackOnce
+        | HostIntrinsic::CallbackDisposable
+        | HostIntrinsic::CallbackScoped
+        | HostIntrinsic::CallbackScopedMut
+        | HostIntrinsic::CallbackScopedOnce
+        | HostIntrinsic::Settled
+        | HostIntrinsic::Task
+        | HostIntrinsic::Spawn
+        | HostIntrinsic::FuturePromise
+        | HostIntrinsic::BoxNew
+        | HostIntrinsic::BoxRef
+        | HostIntrinsic::BoxMut
+        | HostIntrinsic::BoxVal
+        | HostIntrinsic::BoxTake
+        | HostIntrinsic::BoxDrop
+        | HostIntrinsic::Init
+        | HostIntrinsic::Once
+        | HostIntrinsic::ImportChunk => HostCallEffect::Opaque,
+    }
+}
+
+/// True when `payload` is a representation-opaque host carrier or map intrinsic that never
+/// inspects or marshals the internal JS representation of Rust `Rc`/`Arc`/cell values (matching
+/// `native_types/audit.rs` and `enum_repr/scan.rs`). `RawToJs`/`RawFromJs` and dynamic JS ops
+/// (`Invoke`, `Prop*`, `Slot*`, `ObjLit`, `ArrLit`, `Extern`, `Block`, etc.) MUST return `false`.
+fn is_repr_opaque_host_payload(interns: &Interns, payload: &HostPayload) -> bool {
+    match payload {
+        HostPayload::Map { marker } => interns
+            .str(*marker)
+            .and_then(MapIntrinsic::from_marker)
+            .is_some(),
+        HostPayload::Marker { section, .. } => {
+            let Some(intrinsic) = interns.str(*section).and_then(HostIntrinsic::from_section)
+            else {
+                return false;
+            };
+            match intrinsic {
+                HostIntrinsic::OpaqueToJs
+                | HostIntrinsic::OpaqueFromJs
+                | HostIntrinsic::BoxNew
+                | HostIntrinsic::BoxRef
+                | HostIntrinsic::BoxMut
+                | HostIntrinsic::BoxVal
+                | HostIntrinsic::BoxTake
+                | HostIntrinsic::BoxDrop
+                | HostIntrinsic::BoxAlive
+                | HostIntrinsic::Callback0
+                | HostIntrinsic::Callback1
+                | HostIntrinsic::Callback2
+                | HostIntrinsic::Callback3
+                | HostIntrinsic::Callback4
+                | HostIntrinsic::CallbackMut
+                | HostIntrinsic::CallbackOnce
+                | HostIntrinsic::CallbackDisposable
+                | HostIntrinsic::CallbackScoped
+                | HostIntrinsic::CallbackScopedMut
+                | HostIntrinsic::CallbackScopedOnce
+                | HostIntrinsic::Settled
+                | HostIntrinsic::Task
+                | HostIntrinsic::Spawn
+                | HostIntrinsic::FuturePromise
+                | HostIntrinsic::Try
+                | HostIntrinsic::Init
+                | HostIntrinsic::Once
+                | HostIntrinsic::Map(_) => true,
+                HostIntrinsic::Undefined
+                | HostIntrinsic::Null
+                | HostIntrinsic::IsUndefined
+                | HostIntrinsic::IsNull
+                | HostIntrinsic::Truthy
+                | HostIntrinsic::StrictEq
+                | HostIntrinsic::Add
+                | HostIntrinsic::IsBoolean
+                | HostIntrinsic::IsNumber
+                | HostIntrinsic::IsBigInt
+                | HostIntrinsic::IsString
+                | HostIntrinsic::IsFunction
+                | HostIntrinsic::IsObject
+                | HostIntrinsic::IsError
+                | HostIntrinsic::IsInteger
+                | HostIntrinsic::BigIntRange
+                | HostIntrinsic::Erase
+                | HostIntrinsic::Read
+                | HostIntrinsic::BadRead
+                | HostIntrinsic::Invoke
+                | HostIntrinsic::Construct
+                | HostIntrinsic::Throw
+                | HostIntrinsic::Abort
+                | HostIntrinsic::Uint8ArrayFromBytes
+                | HostIntrinsic::Uint8ArrayLength
+                | HostIntrinsic::Uint8ArrayIntoBytes
+                | HostIntrinsic::ObjLit
+                | HostIntrinsic::ArrLit
+                | HostIntrinsic::SlotGet
+                | HostIntrinsic::SlotSet
+                | HostIntrinsic::PropGet
+                | HostIntrinsic::PropSet
+                | HostIntrinsic::VecArr
+                | HostIntrinsic::RawToJs
+                | HostIntrinsic::RawFromJs
+                | HostIntrinsic::ImportChunk => false,
+            }
+        }
+        HostPayload::Extern(_) | HostPayload::Block(_) => false,
+    }
+}
+
+fn classify_host_payload_effect(payload: &HostPayload, interns: &Interns) -> HostCallEffect {
+    match payload {
+        HostPayload::Map { marker } => interns
+            .str(*marker)
+            .and_then(MapIntrinsic::from_marker)
+            .map_or(HostCallEffect::Opaque, |m| {
+                classify_host_intrinsic_effect(HostIntrinsic::Map(m))
+            }),
+        HostPayload::Marker {
+            section, helpers, ..
+        } => {
+            if !helpers.is_empty() {
+                return HostCallEffect::Opaque;
+            }
+            interns
+                .str(*section)
+                .and_then(HostIntrinsic::from_section)
+                .map_or(HostCallEffect::Opaque, classify_host_intrinsic_effect)
+        }
+        HostPayload::Extern(_) | HostPayload::Block(_) => HostCallEffect::Opaque,
+    }
+}
+
+/// Computes the blocks reachable from `RBlockId(0)` when no custom panic hook can be installed
+/// (`StandardOperation::PanicHasCustomHook` always evaluates to `false` / `0`), pruning dead
+/// `panic_handler_with_hook` / `invoke_custom_hook` arms before `post_dce::panic_hook` runs.
+fn live_blocks_without_custom_panic_hook(
+    func: &Func,
+    table: &BTreeMap<JsName, LinkItem>,
+    interns: &Interns,
+) -> Vec<bool> {
+    let n = func.blocks.len();
+    let mut live = vec![false; n];
+    if n == 0 {
+        return live;
+    }
+    let mut hook_bool: HashMap<ValueId, bool> = HashMap::new();
+    let mut queue = VecDeque::new();
+    live[0] = true;
+    queue.push_back(RBlockId(0));
+    while let Some(bb) = queue.pop_front() {
+        let block = &func.blocks[bb];
+        for op in block.all_ops() {
+            let Some(res) = op.result else {
+                continue;
+            };
+            match &op.kind {
+                OpKind::Call {
+                    callee, semantic, ..
+                } => {
+                    let is_hook_check = matches!(
+                        semantic,
+                        CallSemantic::Standard(StandardOperation::PanicHasCustomHook)
+                    ) || matches!(
+                        callee,
+                        RCallee::Direct { link_name, .. }
+                            if interns
+                                .str(*link_name)
+                                .and_then(|s| table.get(s))
+                                .is_some_and(|item| {
+                                    item.jir.semantic()
+                                        == Some(BodySemantic::Standard(
+                                            StandardOperation::PanicHasCustomHook,
+                                        ))
+                                })
+                    );
+                    if is_hook_check {
+                        hook_bool.insert(res, false);
+                    }
+                }
+                OpKind::Copy(src) | OpKind::Move(src) => {
+                    if let Some(&val) = hook_bool.get(src) {
+                        hook_bool.insert(res, val);
+                    }
+                }
+                OpKind::Unary {
+                    op: UnaryOp::Not,
+                    v,
+                    ..
+                } => {
+                    if let Some(&val) = hook_bool.get(v) {
+                        hook_bool.insert(res, !val);
+                    }
+                }
+                OpKind::Cast {
+                    kind: CastKind::IntToInt,
+                    v,
+                    ..
+                } => {
+                    if let Some(&val) = hook_bool.get(v) {
+                        hook_bool.insert(res, val);
+                    }
+                }
+                OpKind::Const(_)
+                | OpKind::Aggregate { .. }
+                | OpKind::Repeat { .. }
+                | OpKind::Field { .. }
+                | OpKind::SetField { .. }
+                | OpKind::Discriminant(_)
+                | OpKind::SetDiscriminant { .. }
+                | OpKind::CellAlloc(_)
+                | OpKind::CellLoad(_)
+                | OpKind::CellStore { .. }
+                | OpKind::BorrowView { .. }
+                | OpKind::RawView { .. }
+                | OpKind::SliceView { .. }
+                | OpKind::Deref(_)
+                | OpKind::StoreThrough { .. }
+                | OpKind::Binary { .. }
+                | OpKind::Unary {
+                    op: UnaryOp::Neg | UnaryOp::PtrMetadata,
+                    ..
+                }
+                | OpKind::Cast { .. }
+                | OpKind::Intrinsic { .. }
+                | OpKind::Host { .. }
+                | OpKind::Drop { .. }
+                | OpKind::Assert { .. }
+                | OpKind::SpillRead(_)
+                | OpKind::SpillWrite { .. }
+                | OpKind::NativeMap(_)
+                | OpKind::VtableEq { .. } => {}
+            }
+        }
+        let mut push = |target: RBlockId| {
+            let ti = target.index();
+            if ti < n && !live[ti] {
+                live[ti] = true;
+                queue.push_back(target);
+            }
+        };
+        match &block.term {
+            RTerm::Goto(t) => push(t.block),
+            RTerm::Invoke { normal, unwind, .. } => {
+                push(normal.block);
+                push(unwind.block);
+            }
+            RTerm::Switch {
+                scrut,
+                cases,
+                default,
+                ..
+            } => {
+                if let Some(&val) = hook_bool.get(scrut) {
+                    let expected = u128::from(val);
+                    let chosen = cases
+                        .iter()
+                        .find(|c| c.value == expected)
+                        .map_or(default.block, |c| c.target.block);
+                    push(chosen);
+                } else {
+                    for c in cases {
+                        push(c.target.block);
+                    }
+                    push(default.block);
+                }
+            }
+            RTerm::Return(_) | RTerm::Throw(_) | RTerm::Unreachable => {}
+        }
+    }
+    live
 }
 
 fn is_pure_non_borrowing_intrinsic(name: &str) -> bool {
@@ -2094,7 +2672,11 @@ fn is_pure_non_borrowing_intrinsic(name: &str) -> bool {
         | IntrinsicId::CarryingMulAdd
         | IntrinsicId::OverflowingArith(_)
         | IntrinsicId::SelectUnpredictable
-        | IntrinsicId::FloatOp(_) => true,
+        | IntrinsicId::FloatOp(_)
+        | IntrinsicId::VolatileLoad
+        | IntrinsicId::VolatileStore
+        | IntrinsicId::VolatileMemOp
+        | IntrinsicId::NontemporalStore => true,
         IntrinsicId::Unknown => {
             matches!(name, "minnumf32" | "minnumf64" | "maxnumf32" | "maxnumf64")
         }
@@ -2106,10 +2688,6 @@ fn is_pure_non_borrowing_intrinsic(name: &str) -> bool {
         | IntrinsicId::PtrMask
         | IntrinsicId::AggregateRawPtr
         | IntrinsicId::SliceGetUnchecked
-        | IntrinsicId::VolatileLoad
-        | IntrinsicId::VolatileStore
-        | IntrinsicId::VolatileMemOp
-        | IntrinsicId::NontemporalStore
         | IntrinsicId::AtomicLoad
         | IntrinsicId::AtomicStore
         | IntrinsicId::AtomicRmw(_)
@@ -2125,6 +2703,183 @@ fn is_pure_non_borrowing_intrinsic(name: &str) -> bool {
         | IntrinsicId::ConstEvalSelect
         | IntrinsicId::VariantCount => matches!(id.mem_effect(), MemEffect::Pure),
     }
+}
+
+fn resolve_const_eval_select_runtime_callee<'a>(
+    func: &Func,
+    args: &[ValueId],
+    interns: &'a Interns,
+) -> Option<&'a str> {
+    let rt_arg = *args.get(2)?;
+    let ty = func.ty(rt_arg)?;
+    let peeled = interns.types.peeled(ty);
+    let Some(TypeKind::FnDef {
+        instance: Some(d), ..
+    }) = interns.types.get(peeled).map(|desc| &desc.kind)
+    else {
+        return None;
+    };
+    interns.str(d.link_name)
+}
+
+fn drop_op_is_skipped_noop(
+    func: &Func,
+    interns: &Interns,
+    heap: &crate::analysis::heap::HeapPlan,
+    table: &BTreeMap<JsName, LinkItem>,
+    root: &Root,
+    path: &[Proj],
+    target_name: &str,
+) -> bool {
+    (heap.native_string_enabled()
+        && crate::analysis::heap::drop_targets_native_string(func, &interns.types, root, path))
+        || crate::analysis::heap::drop_targets_noop_native_vec_for_heap(
+            func,
+            &interns.types,
+            interns,
+            root,
+            path,
+            heap,
+        )
+        || crate::analysis::heap::drop_targets_unboxed_box(func, &interns.types, heap, root, path)
+        || table
+            .get(target_name)
+            .is_some_and(|item| heap.skips_hook(Some(item)))
+}
+
+enum InterceptedStdCallEffect<'a> {
+    /// Natively lowered with zero user-Rust callbacks and zero panic paths.
+    PureNonReentrant,
+    /// Natively lowered with zero user-Rust callbacks, but may panic (bounds/capacity/UTF-16).
+    NonReentrantMayThrow,
+    /// Natively lowered `VecClear`/`VecTruncate`/`VecInsert` whose only potential re-entrant
+    /// Rust execution is `drop_glue` on dropped elements (plus bounds/capacity panic when
+    /// `may_throw` is set).
+    ElemDrop { drop_glue: &'a str, may_throw: bool },
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "classifies call-site native interceptions against heap plan, drop-glue index, and panic-hook flag"
+)]
+fn classify_intercepted_std_call_effect<'a>(
+    func: &Func,
+    interns: &Interns,
+    heap: &crate::analysis::heap::HeapPlan,
+    drop_glue_map: &'a BTreeMap<TypeId, String>,
+    op_result: Option<ValueId>,
+    std_op: StandardOperation,
+    args: &[ValueId],
+    has_custom_panic_hook: bool,
+) -> Option<InterceptedStdCallEffect<'a>> {
+    use crate::analysis::heap::{
+        global_vec_elem_ty, ty_effectively_needs_drop_for_heap, vec_method_intercept,
+        VecMethodIntercept,
+    };
+    use StandardOperation as SO;
+
+    let types = &interns.types;
+    if let Some((peeled_vec_ty, guard)) =
+        vec_method_intercept(func, types, interns, op_result, std_op, args)
+    {
+        let guard_ok = heap.native_vec_enabled()
+            && heap.is_native_vec_ty(types, peeled_vec_ty)
+            && match guard {
+                VecMethodIntercept::NativeVec => true,
+                VecMethodIntercept::NativeVecAndString => heap.native_string_enabled(),
+            };
+        if guard_ok {
+            if matches!(
+                std_op,
+                SO::VecRemove
+                    | SO::VecSwapRemove
+                    | SO::VecSplitOff
+                    | SO::VecAppend
+                    | SO::VecResize
+                    | SO::VecClone
+                    | SO::SliceToVec
+                    | SO::VecExtendFromSlice
+            ) {
+                return Some(InterceptedStdCallEffect::NonReentrantMayThrow);
+            }
+            if matches!(std_op, SO::VecClear | SO::VecTruncate | SO::VecInsert) {
+                let vec_ty = args
+                    .first()
+                    .and_then(|&a| func.ty(a))
+                    .and_then(|t| crate::lower::js::value::pointee_of(types, t))?;
+                let elem_ty = global_vec_elem_ty(types, vec_ty)?;
+                let may_throw = std_op == SO::VecInsert;
+                if !ty_effectively_needs_drop_for_heap(types, elem_ty, heap, &BTreeSet::new()) {
+                    return Some(if may_throw {
+                        InterceptedStdCallEffect::NonReentrantMayThrow
+                    } else {
+                        InterceptedStdCallEffect::PureNonReentrant
+                    });
+                }
+                if let Some(glue) = drop_glue_map.get(&elem_ty) {
+                    return Some(InterceptedStdCallEffect::ElemDrop {
+                        drop_glue: glue.as_str(),
+                        may_throw,
+                    });
+                }
+                return None;
+            }
+        }
+    }
+
+    if matches!(std_op, SO::F64FromStr | SO::F32FromStr) {
+        return Some(InterceptedStdCallEffect::PureNonReentrant);
+    }
+    if !heap.fat_str()
+        && matches!(
+            std_op,
+            SO::BstrEq
+                | SO::BstrCmp
+                | SO::BstrStartsWith
+                | SO::BstrEndsWith
+                | SO::BstrContains
+                | SO::BstrFindChar
+                | SO::BstrRfindChar
+                | SO::BstrFindStr
+                | SO::BstrRfindStr
+        )
+    {
+        return Some(InterceptedStdCallEffect::PureNonReentrant);
+    }
+    if heap.native_string_enabled() {
+        if matches!(
+            std_op,
+            SO::StringAsStr | SO::StrToLowercase | SO::StrToUppercase
+        ) {
+            return Some(InterceptedStdCallEffect::PureNonReentrant);
+        }
+        if matches!(std_op, SO::StrFromUtf16 | SO::StrFromUtf16Lossy) {
+            return Some(InterceptedStdCallEffect::NonReentrantMayThrow);
+        }
+    }
+    if std_op == SO::VecAsSlice
+        && heap.native_vec_enabled()
+        && args
+            .first()
+            .and_then(|&a| func.ty(a))
+            .and_then(|t| crate::lower::js::value::pointee_of(types, t))
+            .is_some_and(|vt| heap.is_native_vec_ty(types, vt))
+    {
+        return Some(InterceptedStdCallEffect::PureNonReentrant);
+    }
+    if std_op == SO::BoxDrop
+        && args
+            .first()
+            .and_then(|&a| func.ty(a))
+            .and_then(|t| crate::lower::js::value::pointee_of(types, t))
+            .is_some_and(|pt| heap.is_unboxed_box_ty(types, pt))
+    {
+        return Some(InterceptedStdCallEffect::PureNonReentrant);
+    }
+    if std_op == SO::PanicHasCustomHook && !has_custom_panic_hook {
+        return Some(InterceptedStdCallEffect::PureNonReentrant);
+    }
+    None
 }
 
 fn is_default_alloc_foreign_symbol(default_allocator: bool, symbol: Option<&str>) -> bool {
@@ -2155,13 +2910,14 @@ impl Idx for EffectFnIdx {
 #[derive(Clone, Default, Eq, PartialEq)]
 struct FnBorrowEffect {
     opaque: bool,
+    may_throw: bool,
     shared: BTreeSet<TypeId>,
     exclusive: BTreeSet<TypeId>,
 }
 
 impl FnBorrowEffect {
     fn is_non_bottom(&self) -> bool {
-        self.opaque || !self.shared.is_empty() || !self.exclusive.is_empty()
+        self.opaque || self.may_throw || !self.shared.is_empty() || !self.exclusive.is_empty()
     }
 }
 
@@ -2174,6 +2930,10 @@ impl Lattice for FnBorrowEffect {
         let mut changed = false;
         if other.opaque && !self.opaque {
             self.opaque = true;
+            changed = true;
+        }
+        if other.may_throw && !self.may_throw {
+            self.may_throw = true;
             changed = true;
         }
         for &c in &other.shared {
@@ -2193,14 +2953,31 @@ impl Lattice for FnBorrowEffect {
 struct CallEffectGraphBuilder<'a, F> {
     reach: &'a ReachabilityCx<'a, F>,
     default_allocator: bool,
+    has_custom_panic_hook: bool,
+    has_unwinding_panic: bool,
     vtable_idx: &'a CellVtableIndex,
     name_to_idx: HashMap<&'a str, EffectFnIdx>,
     callees: IndexVec<EffectFnIdx, Vec<EffectFnIdx>>,
     rev_callers: IndexVec<EffectFnIdx, Vec<EffectFnIdx>>,
     initial: IndexVec<EffectFnIdx, FnBorrowEffect>,
+    non_opaque_diverging: BTreeSet<JsName>,
+    diverging_panic_cache: HashMap<JsName, bool>,
 }
 
-impl<F: Borrow<Func>> CallEffectGraphBuilder<'_, F> {
+fn item_returns_never(item: &LinkItem) -> bool {
+    let (Some(sig), Some(interns)) = (item.jir.fn_signature(), item.jir.interns()) else {
+        return false;
+    };
+    matches!(
+        interns
+            .types
+            .get(interns.types.peeled(sig.result))
+            .map(|d| &d.kind),
+        Some(TypeKind::Never)
+    )
+}
+
+impl<'a, F: Borrow<Func>> CallEffectGraphBuilder<'a, F> {
     fn add_edge(&mut self, caller: EffectFnIdx, callee: EffectFnIdx) {
         if caller == callee {
             return;
@@ -2215,67 +2992,466 @@ impl<F: Borrow<Func>> CallEffectGraphBuilder<'_, F> {
         }
     }
 
-    fn scan_func_ops(&mut self, idx: EffectFnIdx, func: &Func, interns: &Interns) -> bool {
+    fn check_diverging_panic_op(
+        &self,
+        callee_func: &Func,
+        interns: &Interns,
+        op: &mires_jir_ssa::repr::Op,
+        visited: &mut BTreeSet<&'a str>,
+        work: &mut VecDeque<&'a str>,
+    ) -> bool {
+        match &op.kind {
+            OpKind::Host { payload, .. } => {
+                classify_host_payload_effect(payload, interns) != HostCallEffect::Opaque
+            }
+            OpKind::Call {
+                callee,
+                args,
+                semantic,
+                ..
+            } => {
+                if let CallSemantic::Host(payload) = semantic {
+                    return classify_host_payload_effect(payload, interns)
+                        != HostCallEffect::Opaque;
+                }
+                if let CallSemantic::Standard(std_op) = semantic {
+                    if let Some(eff) = classify_intercepted_std_call_effect(
+                        callee_func,
+                        interns,
+                        self.reach.cx.heap,
+                        self.reach.cx.drop_glue,
+                        op.result,
+                        *std_op,
+                        args,
+                        self.has_custom_panic_hook,
+                    ) {
+                        return match eff {
+                            InterceptedStdCallEffect::PureNonReentrant
+                            | InterceptedStdCallEffect::NonReentrantMayThrow => true,
+                            InterceptedStdCallEffect::ElemDrop { drop_glue, .. } => {
+                                if self
+                                    .reach
+                                    .table
+                                    .get(drop_glue)
+                                    .is_some_and(|it| self.reach.cx.heap.skips_hook(Some(it)))
+                                {
+                                    return true;
+                                }
+                                let Some((target_key, _)) =
+                                    self.reach.table.get_key_value(drop_glue)
+                                else {
+                                    return false;
+                                };
+                                if visited.insert(target_key.as_str()) {
+                                    work.push_back(target_key.as_str());
+                                }
+                                true
+                            }
+                        };
+                    }
+                }
+                match callee {
+                    RCallee::Runtime { member, .. } => {
+                        interns.str(*member) != Some(ShimHelper::JsPanicError.js_name())
+                    }
+                    RCallee::Nop => true,
+                    RCallee::Foreign { symbol, .. }
+                        if is_default_alloc_foreign_symbol(
+                            self.default_allocator,
+                            interns.str(*symbol),
+                        ) =>
+                    {
+                        true
+                    }
+                    RCallee::Foreign { symbol, .. } => {
+                        let Some((target_key, target_item)) = interns
+                            .str(*symbol)
+                            .and_then(|sym| self.reach.table.get_key_value(sym))
+                        else {
+                            return false;
+                        };
+                        if target_item.kind != ItemKind::Fn {
+                            return false;
+                        }
+                        if visited.insert(target_key.as_str()) {
+                            work.push_back(target_key.as_str());
+                        }
+                        true
+                    }
+                    RCallee::Direct { link_name, .. } => {
+                        let Some((target_key, _)) = interns
+                            .str(*link_name)
+                            .and_then(|sym| self.reach.table.get_key_value(sym))
+                        else {
+                            return false;
+                        };
+                        if visited.insert(target_key.as_str()) {
+                            work.push_back(target_key.as_str());
+                        }
+                        true
+                    }
+                    RCallee::Virtual { .. } | RCallee::Indirect { .. } => false,
+                }
+            }
+            OpKind::Drop {
+                glue: DropGlue::None,
+                ..
+            } => true,
+            OpKind::Drop {
+                root,
+                path,
+                glue: DropGlue::Direct(d),
+            } => interns.str(d.link_name).is_some_and(|s| {
+                drop_op_is_skipped_noop(
+                    callee_func,
+                    interns,
+                    self.reach.cx.heap,
+                    self.reach.table,
+                    root,
+                    path,
+                    s,
+                )
+            }),
+            OpKind::Drop {
+                glue: DropGlue::Dynamic,
+                ..
+            } => false,
+            OpKind::Intrinsic { name, args, .. } => {
+                let iname = interns.str(*name).unwrap_or("");
+                if iname == "const_eval_select" {
+                    let Some(target_str) =
+                        resolve_const_eval_select_runtime_callee(callee_func, args, interns)
+                    else {
+                        return false;
+                    };
+                    let Some((target_key, _)) = self.reach.table.get_key_value(target_str) else {
+                        return false;
+                    };
+                    if visited.insert(target_key.as_str()) {
+                        work.push_back(target_key.as_str());
+                    }
+                    true
+                } else {
+                    is_pure_non_borrowing_intrinsic(iname)
+                }
+            }
+            OpKind::Const(_)
+            | OpKind::Copy(_)
+            | OpKind::Move(_)
+            | OpKind::Aggregate { .. }
+            | OpKind::Repeat { .. }
+            | OpKind::Field { .. }
+            | OpKind::SetField { .. }
+            | OpKind::Discriminant(_)
+            | OpKind::SetDiscriminant { .. }
+            | OpKind::CellAlloc(_)
+            | OpKind::CellLoad(_)
+            | OpKind::CellStore { .. }
+            | OpKind::BorrowView { .. }
+            | OpKind::RawView { .. }
+            | OpKind::SliceView { .. }
+            | OpKind::Deref(_)
+            | OpKind::StoreThrough { .. }
+            | OpKind::Binary { .. }
+            | OpKind::Unary { .. }
+            | OpKind::Cast { .. }
+            | OpKind::Assert { .. }
+            | OpKind::SpillRead(_)
+            | OpKind::SpillWrite { .. }
+            | OpKind::NativeMap(_)
+            | OpKind::VtableEq { .. } => true,
+        }
+    }
+
+    fn is_non_opaque_diverging_panic_callee(&mut self, s: &str) -> bool {
+        // Under a custom panic hook or unwinding panics, an unanalyzed diverging callee could
+        // invoke arbitrary user callbacks or unwind through destructors whose borrow effects
+        // were not scanned into the effect graph.
+        if self.has_custom_panic_hook || self.has_unwinding_panic {
+            return false;
+        }
+        if let Some(&cached) = self.diverging_panic_cache.get(s) {
+            return cached;
+        }
+        let Some((root_key, root_item)) = self.reach.table.get_key_value(s) else {
+            return false;
+        };
+        if root_item.kind != ItemKind::Fn || !item_returns_never(root_item) {
+            return false;
+        }
+
+        // Coinductive transitive fixpoint over direct (and internal table-fn foreign) callees
+        // starting from `root_key`: every transitively reachable callee must be borrow-free,
+        // non-opaque, and drop-free (no virtual/indirect calls, no external non-alloc foreign
+        // calls, no non-noop drops, no opaque host/intrinsics, no active cell/rc ops, and no
+        // unwinding `js_panic_error`). Call sites still record `may_throw = true` so
+        // `Mutex`/`RwLock` unwind-poisoning remains sound.
+        let mut visited: BTreeSet<&str> = BTreeSet::new();
+        let mut work: VecDeque<&str> = VecDeque::new();
+        visited.insert(root_key.as_str());
+        work.push_back(root_key.as_str());
+        let mut ok = true;
+
+        'bfs: while let Some(cur) = work.pop_front() {
+            if let Some(&cached) = self.diverging_panic_cache.get(cur) {
+                if cached {
+                    continue;
+                }
+                ok = false;
+                break;
+            }
+            let view = self.reach.view;
+            if view
+                .discovery
+                .supported_cell_items
+                .get(cur)
+                .is_some_and(|info| view.active_cell.contains(&info.cell_ty))
+                || view
+                    .discovery
+                    .supported_rc_items
+                    .get(cur)
+                    .is_some_and(|info| view.active_rc.contains(&info.rc_ty))
+                || self.reach.existing_bodies.contains_key(cur)
+            {
+                ok = false;
+                break;
+            }
+            let Some(item) = self.reach.table.get(cur) else {
+                ok = false;
+                break;
+            };
+            if item.kind != ItemKind::Fn {
+                ok = false;
+                break;
+            }
+            if crate::analysis::heap::is_dead_native_hook_item(self.reach.cx.heap, item)
+                || item.jir.semantic()
+                    == Some(BodySemantic::Standard(
+                        StandardOperation::PanicHasCustomHook,
+                    ))
+            {
+                continue;
+            }
+            if item.jir.semantic()
+                == Some(BodySemantic::Standard(StandardOperation::PanicHookInstall))
+            {
+                ok = false;
+                break;
+            }
+            let Some(interns) = item.jir.interns() else {
+                ok = false;
+                break;
+            };
+            let callee_func: Option<&Func> = self
+                .reach
+                .existing_ssa_bodies
+                .get(cur)
+                .map(VerifiedFunc::as_func)
+                .or_else(|| {
+                    self.reach
+                        .funcs
+                        .get(cur)
+                        .and_then(|r| r.as_ref().ok().map(Borrow::borrow))
+                });
+            let Some(callee_func) = callee_func else {
+                if item.jir.semantic() == Some(BodySemantic::PanicImpl)
+                    && item.refs.is_empty()
+                    && item_returns_never(item)
+                {
+                    continue;
+                }
+                ok = false;
+                break;
+            };
+            let live_blocks =
+                live_blocks_without_custom_panic_hook(callee_func, self.reach.table, interns);
+            for (bi, block) in callee_func.blocks.iter().enumerate() {
+                if !live_blocks[bi] {
+                    continue;
+                }
+                for op in block.all_ops() {
+                    if !self.check_diverging_panic_op(
+                        callee_func,
+                        interns,
+                        op,
+                        &mut visited,
+                        &mut work,
+                    ) {
+                        ok = false;
+                        break 'bfs;
+                    }
+                }
+            }
+        }
+
+        self.diverging_panic_cache.insert(root_key.clone(), ok);
+        if ok {
+            self.non_opaque_diverging.insert(root_key.clone());
+            for v in visited {
+                if let Some((k, v_item)) = self.reach.table.get_key_value(v) {
+                    if item_returns_never(v_item) {
+                        self.diverging_panic_cache.insert(k.clone(), true);
+                        self.non_opaque_diverging.insert(k.clone());
+                    }
+                }
+            }
+        }
+        ok
+    }
+
+    fn scan_func_ops(&mut self, idx: EffectFnIdx, func: &Func, interns: &Interns) -> (bool, bool) {
         let heap = self.reach.cx.heap;
         let table = self.reach.table;
+        let live_blocks = (!self.has_custom_panic_hook)
+            .then(|| live_blocks_without_custom_panic_hook(func, table, interns));
         let mut is_opaque = false;
-        for block in &func.blocks {
+        let mut may_throw = false;
+        for (bi, block) in func.blocks.iter().enumerate() {
+            if let Some(live) = &live_blocks {
+                if !live[bi] {
+                    continue;
+                }
+            }
             for op in block.all_ops() {
                 match &op.kind {
-                    OpKind::Call { callee, .. } => match callee {
-                        RCallee::Direct { link_name, .. } => {
-                            let Some(s) = interns.str(*link_name) else {
-                                is_opaque = true;
-                                continue;
-                            };
-                            if let Some(&target_idx) = self.name_to_idx.get(s) {
-                                self.add_edge(idx, target_idx);
-                            } else if !table.get(s).is_some_and(|callee_item| {
-                                crate::analysis::heap::is_dead_native_hook_item(heap, callee_item)
-                            }) {
-                                is_opaque = true;
+                    OpKind::Call {
+                        callee,
+                        args,
+                        semantic,
+                        ..
+                    } => {
+                        if let CallSemantic::Host(payload) = semantic {
+                            match classify_host_payload_effect(payload, interns) {
+                                HostCallEffect::PureNonReentrant => {}
+                                HostCallEffect::NonReentrantMayThrow => may_throw = true,
+                                HostCallEffect::Opaque => is_opaque = true,
                             }
+                            continue;
                         }
-                        RCallee::Virtual { slot, receiver } => {
-                            if let Some(targets) = self.vtable_idx.resolve_targets(
-                                table,
-                                &interns.types,
-                                *slot,
-                                *receiver,
+                        if let CallSemantic::Standard(std_op) = semantic {
+                            if let Some(eff) = classify_intercepted_std_call_effect(
+                                func,
+                                interns,
+                                heap,
+                                self.reach.cx.drop_glue,
+                                op.result,
+                                *std_op,
+                                args,
+                                self.has_custom_panic_hook,
                             ) {
-                                for s in targets {
-                                    if let Some(&target_idx) = self.name_to_idx.get(s) {
-                                        self.add_edge(idx, target_idx);
-                                    } else if !table.get(s).is_some_and(|callee_item| {
-                                        crate::analysis::heap::is_dead_native_hook_item(
-                                            heap,
-                                            callee_item,
-                                        )
-                                    }) {
-                                        is_opaque = true;
+                                match eff {
+                                    InterceptedStdCallEffect::PureNonReentrant => {}
+                                    InterceptedStdCallEffect::NonReentrantMayThrow => {
+                                        may_throw = true;
+                                    }
+                                    InterceptedStdCallEffect::ElemDrop {
+                                        drop_glue,
+                                        may_throw: op_may_throw,
+                                    } => {
+                                        if op_may_throw {
+                                            may_throw = true;
+                                        }
+                                        if let Some(&target_idx) = self.name_to_idx.get(drop_glue) {
+                                            self.add_edge(idx, target_idx);
+                                        } else if !table
+                                            .get(drop_glue)
+                                            .is_some_and(|it| heap.skips_hook(Some(it)))
+                                        {
+                                            is_opaque = true;
+                                        }
                                     }
                                 }
-                            } else {
+                                continue;
+                            }
+                        }
+                        match callee {
+                            RCallee::Direct { link_name, .. } => {
+                                let Some(s) = interns.str(*link_name) else {
+                                    is_opaque = true;
+                                    continue;
+                                };
+                                if let Some(&target_idx) = self.name_to_idx.get(s) {
+                                    self.add_edge(idx, target_idx);
+                                } else if table.get(s).is_some_and(|callee_item| {
+                                    crate::analysis::heap::is_dead_native_hook_item(
+                                        heap,
+                                        callee_item,
+                                    )
+                                }) {
+                                    // Dead native hook is never called at runtime.
+                                } else if self.is_non_opaque_diverging_panic_callee(s) {
+                                    may_throw = true;
+                                } else {
+                                    is_opaque = true;
+                                }
+                            }
+                            RCallee::Virtual { slot, receiver } => {
+                                if let Some(targets) = self.vtable_idx.resolve_targets(
+                                    table,
+                                    &interns.types,
+                                    *slot,
+                                    *receiver,
+                                ) {
+                                    for s in targets {
+                                        if let Some(&target_idx) = self.name_to_idx.get(s) {
+                                            self.add_edge(idx, target_idx);
+                                        } else if !table.get(s).is_some_and(|callee_item| {
+                                            crate::analysis::heap::is_dead_native_hook_item(
+                                                heap,
+                                                callee_item,
+                                            )
+                                        }) {
+                                            is_opaque = true;
+                                        }
+                                    }
+                                } else {
+                                    is_opaque = true;
+                                }
+                            }
+                            RCallee::Runtime { member, .. } => {
+                                if interns.str(*member) == Some(ShimHelper::JsPanicError.js_name())
+                                {
+                                    may_throw = true;
+                                }
+                            }
+                            RCallee::Nop => {}
+                            RCallee::Foreign { symbol, .. }
+                                if is_default_alloc_foreign_symbol(
+                                    self.default_allocator,
+                                    interns.str(*symbol),
+                                ) => {}
+                            RCallee::Foreign { symbol, .. } => {
+                                let Some(s) = interns.str(*symbol) else {
+                                    is_opaque = true;
+                                    continue;
+                                };
+                                if let Some(&target_idx) = self.name_to_idx.get(s) {
+                                    if table.get(s).is_some_and(|i| i.kind == ItemKind::Fn) {
+                                        self.add_edge(idx, target_idx);
+                                    } else {
+                                        is_opaque = true;
+                                    }
+                                } else if self.is_non_opaque_diverging_panic_callee(s) {
+                                    may_throw = true;
+                                } else {
+                                    is_opaque = true;
+                                }
+                            }
+                            RCallee::Indirect { .. } => {
                                 is_opaque = true;
                             }
                         }
-                        RCallee::Runtime { .. } | RCallee::Nop => {}
-                        RCallee::Foreign { symbol, .. }
-                            if is_default_alloc_foreign_symbol(
-                                self.default_allocator,
-                                interns.str(*symbol),
-                            ) => {}
-                        RCallee::Indirect { .. } | RCallee::Foreign { .. } => {
-                            is_opaque = true;
-                        }
-                    },
-                    OpKind::Drop { glue, .. } => match glue {
+                    }
+                    OpKind::Drop { root, path, glue } => match glue {
                         DropGlue::None => {}
                         DropGlue::Direct(d) => {
                             let Some(s) = interns.str(d.link_name) else {
                                 is_opaque = true;
                                 continue;
                             };
+                            if drop_op_is_skipped_noop(func, interns, heap, table, root, path, s) {
+                                continue;
+                            }
                             if let Some(&target_idx) = self.name_to_idx.get(s) {
                                 self.add_edge(idx, target_idx);
                             } else {
@@ -2286,15 +3462,43 @@ impl<F: Borrow<Func>> CallEffectGraphBuilder<'_, F> {
                             is_opaque = true;
                         }
                     },
-                    OpKind::Host { .. } => {
-                        is_opaque = true;
+                    OpKind::Host { payload, .. } => {
+                        match classify_host_payload_effect(payload, interns) {
+                            HostCallEffect::PureNonReentrant => {}
+                            HostCallEffect::NonReentrantMayThrow => may_throw = true,
+                            HostCallEffect::Opaque => is_opaque = true,
+                        }
+                    }
+                    OpKind::Assert { .. } => {
+                        may_throw = true;
                     }
                     OpKind::Intrinsic {
                         name: iname,
+                        args,
                         fallback,
                         ..
                     } => {
                         let iname_str = interns.str(*iname).unwrap_or("");
+                        if iname_str == "const_eval_select" {
+                            let Some(target_str) =
+                                resolve_const_eval_select_runtime_callee(func, args, interns)
+                            else {
+                                is_opaque = true;
+                                continue;
+                            };
+                            if let Some(&target_idx) = self.name_to_idx.get(target_str) {
+                                self.add_edge(idx, target_idx);
+                            } else if table.get(target_str).is_some_and(|callee_item| {
+                                crate::analysis::heap::is_dead_native_hook_item(heap, callee_item)
+                            }) {
+                                // Dead native hook is never called at runtime.
+                            } else if self.is_non_opaque_diverging_panic_callee(target_str) {
+                                may_throw = true;
+                            } else {
+                                is_opaque = true;
+                            }
+                            continue;
+                        }
                         if is_pure_non_borrowing_intrinsic(iname_str) {
                             continue;
                         }
@@ -2330,7 +3534,6 @@ impl<F: Borrow<Func>> CallEffectGraphBuilder<'_, F> {
                     | OpKind::Binary { .. }
                     | OpKind::Unary { .. }
                     | OpKind::Cast { .. }
-                    | OpKind::Assert { .. }
                     | OpKind::SpillRead(_)
                     | OpKind::SpillWrite { .. }
                     | OpKind::NativeMap(_)
@@ -2338,7 +3541,7 @@ impl<F: Borrow<Func>> CallEffectGraphBuilder<'_, F> {
                 }
             }
         }
-        is_opaque
+        (is_opaque, may_throw)
     }
 
     fn scan_item(&mut self, idx: EffectFnIdx, name: &JsName) {
@@ -2346,6 +3549,36 @@ impl<F: Borrow<Func>> CallEffectGraphBuilder<'_, F> {
         let discovery = view.discovery;
         if let Some(info) = discovery.supported_rc_items.get(name) {
             if view.active_rc.contains(&info.rc_ty) {
+                if view.active_rc_counted.contains(&info.rc_ty) {
+                    if matches!(
+                        info.op,
+                        RcOpKind::Drop | RcOpKind::DropGlue | RcOpKind::MakeMut
+                    ) && !self.reach.rc_counted_drop_is_noop.contains(&info.rc_ty)
+                    {
+                        if let Some(glue) = discovery
+                            .rc_candidates
+                            .get(&info.rc_ty)
+                            .and_then(|c| c.elem_drop_glue.as_ref())
+                        {
+                            if let Some(&target_idx) = self.name_to_idx.get(glue.as_str()) {
+                                self.add_edge(idx, target_idx);
+                            } else {
+                                self.initial[idx].opaque = true;
+                            }
+                        } else {
+                            self.initial[idx].opaque = true;
+                        }
+                    }
+                    if info.op == RcOpKind::MakeMut {
+                        if let Some(RcMakeMutClone::Call(clone_fn)) = &info.make_mut_clone {
+                            if let Some(&target_idx) = self.name_to_idx.get(clone_fn.as_str()) {
+                                self.add_edge(idx, target_idx);
+                            } else {
+                                self.initial[idx].opaque = true;
+                            }
+                        }
+                    }
+                }
                 return;
             }
         }
@@ -2433,7 +3666,15 @@ impl<F: Borrow<Func>> CallEffectGraphBuilder<'_, F> {
             })
         else {
             if item.jir.body_ref().and_then(|b| b.fn_signature()).is_some() {
-                self.initial[idx].opaque = true;
+                if item.jir.semantic() == Some(BodySemantic::PanicImpl)
+                    && item.refs.is_empty()
+                    && !self.has_custom_panic_hook
+                    && !self.has_unwinding_panic
+                {
+                    self.initial[idx].may_throw = true;
+                } else {
+                    self.initial[idx].opaque = true;
+                }
             }
             return;
         };
@@ -2441,8 +3682,12 @@ impl<F: Borrow<Func>> CallEffectGraphBuilder<'_, F> {
             self.initial[idx].opaque = true;
             return;
         };
-        if self.scan_func_ops(idx, func, interns) {
+        let (is_opaque, may_throw) = self.scan_func_ops(idx, func, interns);
+        if is_opaque {
             self.initial[idx].opaque = true;
+        }
+        if may_throw {
+            self.initial[idx].may_throw = true;
         }
     }
 }
@@ -2453,6 +3698,8 @@ impl<F: Borrow<Func>> ReachabilityCx<'_, F> {
         reachable: &BTreeSet<JsName>,
         default_allocator: bool,
         vtable_idx: &CellVtableIndex,
+        has_custom_panic_hook: bool,
+        has_unwinding_panic: bool,
     ) -> CallEffects {
         let names: Vec<&JsName> = reachable.iter().collect();
         let n = names.len();
@@ -2464,11 +3711,15 @@ impl<F: Borrow<Func>> ReachabilityCx<'_, F> {
         let mut builder = CallEffectGraphBuilder {
             reach: self,
             default_allocator,
+            has_custom_panic_hook,
+            has_unwinding_panic,
             vtable_idx,
             name_to_idx,
             callees: IndexVec::from_elem(Vec::new(), n),
             rev_callers: IndexVec::from_elem(Vec::new(), n),
             initial: IndexVec::from_elem(FnBorrowEffect::bottom(), n),
+            non_opaque_diverging: BTreeSet::new(),
+            diverging_panic_cache: HashMap::new(),
         };
         for (i, &name) in names.iter().enumerate() {
             builder.scan_item(EffectFnIdx::new(i), name);
@@ -2478,6 +3729,7 @@ impl<F: Borrow<Func>> ReachabilityCx<'_, F> {
             callees,
             rev_callers,
             initial,
+            non_opaque_diverging,
             ..
         } = builder;
         let seeded: Vec<EffectFnIdx> = initial
@@ -2505,11 +3757,17 @@ impl<F: Borrow<Func>> ReachabilityCx<'_, F> {
             },
         );
 
-        let mut effects = CallEffects::default();
+        let mut effects = CallEffects {
+            non_opaque_diverging,
+            ..CallEffects::default()
+        };
         for (idx, eff) in solver.into_states().into_iter().enumerate() {
             let name = names[idx];
             if eff.opaque {
                 effects.opaque.insert(name.clone());
+            }
+            if eff.may_throw {
+                effects.may_throw.insert(name.clone());
             }
             if !eff.shared.is_empty() {
                 effects.shared.insert(name.clone(), eff.shared);
@@ -2529,7 +3787,10 @@ pub(super) struct RcCellAuditCx<'a> {
     pub(super) table: &'a BTreeMap<JsName, LinkItem>,
     pub(super) reachable: &'a BTreeSet<JsName>,
     pub(super) heap: &'a crate::analysis::heap::HeapPlan,
+    pub(super) drop_glue: &'a BTreeMap<TypeId, String>,
+    pub(super) has_custom_panic_hook: bool,
     pub(super) view: ActivePlanView<'a>,
+    pub(super) rc_counted_drop_is_noop: &'a BTreeSet<TypeId>,
     pub(super) effects: &'a CallEffects,
     pub(super) vtable_idx: &'a CellVtableIndex,
     pub(super) explain: bool,
@@ -2781,14 +4042,19 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
             OpKind::BorrowView { root, path, .. } => self.audit_borrow_view(root, path),
             OpKind::RawView { root, path, .. } => self.audit_raw_view(root, path),
             OpKind::Cast { kind, v, from, to } => self.audit_cast(op, kind, *v, *from, *to),
-            OpKind::Call { callee, args, .. } => self.audit_call(op, callee, args),
+            OpKind::Call {
+                callee,
+                args,
+                semantic,
+                ..
+            } => self.audit_call(op, callee, args, semantic),
             OpKind::Intrinsic {
                 name: iname,
                 types: itypes,
                 args,
                 ..
             } => self.audit_intrinsic(op, *iname, itypes, args),
-            OpKind::Host { args, .. } => self.audit_host(op, args),
+            OpKind::Host { payload, args } => self.audit_host(op, payload, args),
             OpKind::Drop { root, path, glue } => self.audit_drop(root, path, glue),
             OpKind::Assert { cond, .. } => self.disq_any_guard(self.val_guard(*cond)),
         }
@@ -2984,45 +4250,106 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
             | CastKind::FloatToFloat
             | CastKind::IntToFloat => {}
             CastKind::PointerCoercion => {
-                let safe_ref_dyn = is_safe_ref_to_dyn_coercion(types, from, to);
                 if is_array_to_slice_coercion(types, from, to)
                     || is_same_pointee_mut_to_const_coercion(types, from, to)
                     || is_fn_item_to_fn_ptr_coercion(types, from, to)
                 {
                     // Preserves element/pointee types identically (no `CoerceUnsized` type change
                     // on any nested `RefCell`/`Mutex`/`RwLock`).
-                } else if safe_ref_dyn {
-                    for ty in [from, to] {
-                        if view.active_rc.contains(&ty) {
-                            self.disq.rc.insert(ty);
-                        }
-                        let raw_p = deref_unpeeled(types, ty);
-                        if view.active_rc.contains(&raw_p) {
-                            self.disq.rc.insert(raw_p);
-                        }
-                        let p = deref_peeled(types, ty);
-                        if view.active_rc.contains(&p) {
-                            self.disq.rc.insert(p);
-                        }
-                        for check_ty in [ty, raw_p] {
-                            if let Some(&owner) = view.discovery.guard_to_cell.get(&check_ty) {
-                                if view.active_cell.contains(&owner) {
-                                    self.disq.cell.insert(owner);
+                } else if let Some(outer_dyn) = classify_outer_dyn_coercion(types, from, to) {
+                    match outer_dyn {
+                        OuterDynCoercion::SafeRef => {
+                            for ty in [from, to] {
+                                if view.active_rc.contains(&ty) {
+                                    self.disq.rc.insert(ty);
                                 }
-                            }
-                            if let Some(&owner) = view.discovery.guard_result_to_cell.get(&check_ty)
-                            {
-                                if view.active_cell.contains(&owner) {
-                                    self.disq.cell.insert(owner);
+                                let raw_p = deref_unpeeled(types, ty);
+                                if view.active_rc.contains(&raw_p) {
+                                    self.disq.rc.insert(raw_p);
                                 }
-                            }
-                            if !allow_guard_err_unsize {
-                                if let Some(&owner) =
-                                    view.discovery.guard_err_to_cell.get(&check_ty)
-                                {
-                                    if view.active_cell.contains(&owner) {
-                                        self.disq.cell.insert(owner);
+                                let p = deref_peeled(types, ty);
+                                if view.active_rc.contains(&p) {
+                                    self.disq.rc.insert(p);
+                                }
+                                for check_ty in [ty, raw_p] {
+                                    if let Some(&owner) =
+                                        view.discovery.guard_to_cell.get(&check_ty)
+                                    {
+                                        if view.active_cell.contains(&owner) {
+                                            self.disq.cell.insert(owner);
+                                        }
                                     }
+                                    if let Some(&owner) =
+                                        view.discovery.guard_result_to_cell.get(&check_ty)
+                                    {
+                                        if view.active_cell.contains(&owner) {
+                                            self.disq.cell.insert(owner);
+                                        }
+                                    }
+                                    if !allow_guard_err_unsize {
+                                        if let Some(&owner) =
+                                            view.discovery.guard_err_to_cell.get(&check_ty)
+                                        {
+                                            if view.active_cell.contains(&owner) {
+                                                self.disq.cell.insert(owner);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        OuterDynCoercion::GlobalSmartPtr {
+                            from_pointee,
+                            to_pointee,
+                        } => {
+                            // Outer-only `Box<T, Global> -> Box<dyn Tr, Global>` or
+                            // `Rc<T, Global> -> Rc<dyn Tr, Global>` (`Arc` likewise): disqualify
+                            // the outer `Rc`/`Arc` itself (since `Rc<dyn Tr>` stays baseline) and
+                            // disqualify the direct pointee `T` if `T` itself (or a transparent
+                            // wrapper around it) is an active `Rc`/cell/guard, without
+                            // disqualifying unrelated `Rc`/cells merely captured inside `T`'s
+                            // fields/upvars (their concrete layout is unchanged and vtable
+                            // methods are audited independently).
+                            for outer_ty in [from, to] {
+                                if view.active_rc.contains(&outer_ty) {
+                                    self.disq.rc.insert(outer_ty);
+                                }
+                                let peeled_outer = types.peeled(outer_ty);
+                                if view.active_rc.contains(&peeled_outer) {
+                                    self.disq.rc.insert(peeled_outer);
+                                }
+                            }
+                            for pointee in [from_pointee, to_pointee] {
+                                let mut cur = pointee;
+                                for _ in 0..16 {
+                                    if view.active_rc.contains(&cur) {
+                                        self.disq.rc.insert(cur);
+                                    }
+                                    if view.active_cell.contains(&cur) {
+                                        self.disq.cell.insert(cur);
+                                    }
+                                    for map in [
+                                        &view.discovery.guard_to_cell,
+                                        &view.discovery.guard_result_to_cell,
+                                        &view.discovery.guard_err_to_cell,
+                                    ] {
+                                        if let Some(&owner) = map.get(&cur) {
+                                            if view.active_cell.contains(&owner) {
+                                                self.disq.cell.insert(owner);
+                                            }
+                                        }
+                                    }
+                                    let Some(next) = types
+                                        .get(cur)
+                                        .and_then(|d| d.js.transparent)
+                                        .map(|tf| tf.ty)
+                                    else {
+                                        break;
+                                    };
+                                    if next == cur {
+                                        break;
+                                    }
+                                    cur = next;
                                 }
                             }
                         }
@@ -3076,7 +4403,11 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
         }
     }
 
-    fn audit_call(&mut self, op: &Op, callee: &RCallee, args: &[ValueId]) {
+    fn audit_call(&mut self, op: &Op, callee: &RCallee, args: &[ValueId], semantic: &CallSemantic) {
+        if let CallSemantic::Host(payload) = semantic {
+            self.audit_host(op, payload, args);
+            return;
+        }
         let view = self.cx.view;
         let cell_info = if let RCallee::Direct { link_name, .. } = callee {
             self.interns
@@ -3288,9 +4619,26 @@ impl<'a, 'b> RcCellAuditor<'a, 'b> {
         }
     }
 
-    fn audit_host(&mut self, op: &Op, args: &[ValueId]) {
+    fn audit_host(&mut self, op: &Op, payload: &HostPayload, args: &[ValueId]) {
         let types = self.types();
         let view = self.cx.view;
+        if is_repr_opaque_host_payload(self.interns, payload) {
+            // Repr-opaque carriers (`opaquetojs`/`opaquefromjs`, `HostBox`, callbacks, `Try`,
+            // `Task`/`Spawn`/`FuturePromise`, `mires.map.*`) never inspect or marshal `Rc`/cell
+            // internals, but cell guards (`Ref`/`RefMut`/`MutexGuard`/`RwLock*Guard`) and their
+            // `LockResult`/`PoisonError` wrappers must still never escape across host boundaries.
+            for &a in args {
+                if let Some(at) = self.func.ty(a) {
+                    self.type_memo
+                        .collect_sig_guards(types, at, view, false, &mut self.disq.cell);
+                }
+            }
+            if let Some(rt) = op.result.and_then(|r| self.func.ty(r)) {
+                self.type_memo
+                    .collect_sig_guards(types, rt, view, false, &mut self.disq.cell);
+            }
+            return;
+        }
         for &a in args {
             if let Some(at) = self.func.ty(a) {
                 self.type_memo
@@ -3478,9 +4826,13 @@ impl<'a, 'b> GuardOverlapChecker<'a, 'b> {
         callee_shared: Option<&BTreeSet<TypeId>>,
         callee_excl: Option<&BTreeSet<TypeId>>,
         callee_opaque: bool,
+        callee_may_throw: bool,
     ) {
         if state.active.is_empty() {
             return;
+        }
+        if callee_may_throw {
+            self.check_poison_on_possible_panic(state);
         }
         for tok in &state.active {
             if self.disq_cell.contains(&tok.cell_ty) {
@@ -3509,7 +4861,13 @@ impl<'a, 'b> GuardOverlapChecker<'a, 'b> {
         let view = self.cx.view;
         if let Some(info) = view.discovery.supported_rc_items.get(s) {
             if view.active_rc.contains(&info.rc_ty) {
-                return;
+                let calls_user_code = view.active_rc_counted.contains(&info.rc_ty)
+                    && (info.op == RcOpKind::MakeMut
+                        || (matches!(info.op, RcOpKind::Drop | RcOpKind::DropGlue)
+                            && !self.cx.rc_counted_drop_is_noop.contains(&info.rc_ty)));
+                if !calls_user_code {
+                    return;
+                }
             }
         }
         if let Some(info) = view.discovery.supported_cell_items.get(s) {
@@ -3550,7 +4908,8 @@ impl<'a, 'b> GuardOverlapChecker<'a, 'b> {
                         let c_shared = self.cx.effects.shared.get(s);
                         let c_excl = self.cx.effects.exclusive.get(s);
                         let c_opaque = self.cx.effects.opaque.contains(s);
-                        self.check_call_conflict(state, c_shared, c_excl, c_opaque);
+                        let c_may_throw = self.cx.effects.may_throw.contains(s);
+                        self.check_call_conflict(state, c_shared, c_excl, c_opaque, c_may_throw);
                     }
                 }
                 return;
@@ -3562,11 +4921,14 @@ impl<'a, 'b> GuardOverlapChecker<'a, 'b> {
                 self.cx.effects.shared.get(target),
                 self.cx.effects.exclusive.get(target),
                 self.cx.effects.opaque.contains(target),
+                self.cx.effects.may_throw.contains(target),
             );
+        } else if self.cx.effects.non_opaque_diverging.contains(s) {
+            self.check_poison_on_possible_panic(state);
         } else if !self.cx.table.get(s).is_some_and(|callee_item| {
             crate::analysis::heap::is_dead_native_hook_item(self.cx.heap, callee_item)
         }) {
-            self.check_call_conflict(state, None, None, true);
+            self.check_call_conflict(state, None, None, true, false);
         }
     }
 
@@ -3586,90 +4948,217 @@ impl<'a, 'b> GuardOverlapChecker<'a, 'b> {
         }
     }
 
-    fn check_op_conflicts(&mut self, bi: usize, oi: usize, op: &Op, state: &GuardFlowState) {
+    fn check_direct_drop_glue_conflict(&mut self, s: &str, state: &GuardFlowState) {
         let view = self.cx.view;
+        if let Some(info) = view.discovery.supported_cell_items.get(s) {
+            if view.active_cell.contains(&info.cell_ty)
+                && matches!(
+                    info.op,
+                    CellOpKind::GuardDropGlue | CellOpKind::GuardResultDropGlue
+                )
+            {
+                return;
+            }
+        }
+        if let Some(info) = view.discovery.supported_rc_items.get(s) {
+            if view.active_rc.contains(&info.rc_ty)
+                && (!view.active_rc_counted.contains(&info.rc_ty)
+                    || self.cx.rc_counted_drop_is_noop.contains(&info.rc_ty))
+            {
+                return;
+            }
+        }
+        if self
+            .cx
+            .table
+            .get(s)
+            .is_some_and(|item| self.cx.heap.skips_hook(Some(item)))
+        {
+            return;
+        }
+        if let Some(target) = self.cx.reachable.get(s) {
+            self.check_call_conflict(
+                state,
+                self.cx.effects.shared.get(target),
+                self.cx.effects.exclusive.get(target),
+                self.cx.effects.opaque.contains(target),
+                self.cx.effects.may_throw.contains(target),
+            );
+        } else {
+            self.check_call_conflict(state, None, None, true, false);
+        }
+    }
+
+    fn check_op_conflicts(&mut self, bi: usize, oi: usize, op: &Op, state: &GuardFlowState) {
         match &op.kind {
-            OpKind::Call { callee, .. } => match callee {
-                RCallee::Direct { link_name, .. } => {
-                    let Some(s) = self.interns.str(*link_name) else {
-                        self.check_call_conflict(state, None, None, true);
-                        return;
-                    };
-                    self.check_direct_callee_conflict(bi, oi, s, state);
-                }
-                RCallee::Virtual { slot, receiver } => {
-                    if let Some(targets) = self.cx.vtable_idx.resolve_targets(
-                        self.cx.table,
-                        &self.interns.types,
-                        *slot,
-                        *receiver,
-                    ) {
-                        for s in targets {
-                            self.check_direct_callee_conflict(bi, oi, s, state);
+            OpKind::Call {
+                callee,
+                args,
+                semantic,
+                ..
+            } => {
+                if let CallSemantic::Host(payload) = semantic {
+                    match classify_host_payload_effect(payload, self.interns) {
+                        HostCallEffect::PureNonReentrant => {}
+                        HostCallEffect::NonReentrantMayThrow => {
+                            self.check_poison_on_possible_panic(state);
                         }
-                    } else {
-                        self.check_call_conflict(state, None, None, true);
+                        HostCallEffect::Opaque => {
+                            self.check_call_conflict(state, None, None, true, false);
+                        }
+                    }
+                    return;
+                }
+                if let CallSemantic::Standard(std_op) = semantic {
+                    if let Some(eff) = classify_intercepted_std_call_effect(
+                        self.func,
+                        self.interns,
+                        self.cx.heap,
+                        self.cx.drop_glue,
+                        op.result,
+                        *std_op,
+                        args,
+                        self.cx.has_custom_panic_hook,
+                    ) {
+                        match eff {
+                            InterceptedStdCallEffect::PureNonReentrant => {}
+                            InterceptedStdCallEffect::NonReentrantMayThrow => {
+                                self.check_poison_on_possible_panic(state);
+                            }
+                            InterceptedStdCallEffect::ElemDrop {
+                                drop_glue,
+                                may_throw,
+                            } => {
+                                if may_throw {
+                                    self.check_poison_on_possible_panic(state);
+                                }
+                                self.check_direct_drop_glue_conflict(drop_glue, state);
+                            }
+                        }
+                        return;
                     }
                 }
-                RCallee::Runtime { .. } | RCallee::Nop => {}
-                RCallee::Foreign { symbol, .. }
-                    if is_default_alloc_foreign_symbol(
-                        self.cx.default_allocator,
-                        self.interns.str(*symbol),
-                    ) => {}
-                RCallee::Indirect { .. } | RCallee::Foreign { .. } => {
-                    self.check_call_conflict(state, None, None, true);
+                match callee {
+                    RCallee::Direct { link_name, .. } => {
+                        let Some(s) = self.interns.str(*link_name) else {
+                            self.check_call_conflict(state, None, None, true, false);
+                            return;
+                        };
+                        self.check_direct_callee_conflict(bi, oi, s, state);
+                    }
+                    RCallee::Virtual { slot, receiver } => {
+                        if let Some(targets) = self.cx.vtable_idx.resolve_targets(
+                            self.cx.table,
+                            &self.interns.types,
+                            *slot,
+                            *receiver,
+                        ) {
+                            for s in targets {
+                                self.check_direct_callee_conflict(bi, oi, s, state);
+                            }
+                        } else {
+                            self.check_call_conflict(state, None, None, true, false);
+                        }
+                    }
+                    RCallee::Runtime { member, .. } => {
+                        if self.interns.str(*member) == Some(ShimHelper::JsPanicError.js_name()) {
+                            self.check_poison_on_possible_panic(state);
+                        }
+                    }
+                    RCallee::Nop => {}
+                    RCallee::Foreign { symbol, .. }
+                        if is_default_alloc_foreign_symbol(
+                            self.cx.default_allocator,
+                            self.interns.str(*symbol),
+                        ) => {}
+                    RCallee::Foreign { symbol, .. } => {
+                        let Some(s) = self.interns.str(*symbol) else {
+                            self.check_call_conflict(state, None, None, true, false);
+                            return;
+                        };
+                        if let Some(target) = self.cx.reachable.get(s) {
+                            if self
+                                .cx
+                                .table
+                                .get(s)
+                                .is_some_and(|item| item.kind == ItemKind::Fn)
+                            {
+                                self.check_call_conflict(
+                                    state,
+                                    self.cx.effects.shared.get(target),
+                                    self.cx.effects.exclusive.get(target),
+                                    self.cx.effects.opaque.contains(target),
+                                    self.cx.effects.may_throw.contains(target),
+                                );
+                            } else {
+                                self.check_call_conflict(state, None, None, true, false);
+                            }
+                        } else if self.cx.effects.non_opaque_diverging.contains(s) {
+                            self.check_poison_on_possible_panic(state);
+                        } else {
+                            self.check_call_conflict(state, None, None, true, false);
+                        }
+                    }
+                    RCallee::Indirect { .. } => {
+                        self.check_call_conflict(state, None, None, true, false);
+                    }
                 }
-            },
-            OpKind::Drop { glue, .. } => match glue {
+            }
+            OpKind::Drop { root, path, glue } => match glue {
                 DropGlue::None => {}
                 DropGlue::Direct(d) => {
                     let Some(s) = self.interns.str(d.link_name) else {
-                        self.check_call_conflict(state, None, None, true);
+                        self.check_call_conflict(state, None, None, true, false);
                         return;
                     };
-                    if let Some(info) = view.discovery.supported_cell_items.get(s) {
-                        if view.active_cell.contains(&info.cell_ty)
-                            && matches!(
-                                info.op,
-                                CellOpKind::GuardDropGlue | CellOpKind::GuardResultDropGlue
-                            )
-                        {
-                            return;
-                        }
+                    if drop_op_is_skipped_noop(
+                        self.func,
+                        self.interns,
+                        self.cx.heap,
+                        self.cx.table,
+                        root,
+                        path,
+                        s,
+                    ) {
+                        return;
                     }
-                    if let Some(info) = view.discovery.supported_rc_items.get(s) {
-                        if view.active_rc.contains(&info.rc_ty) {
-                            return;
-                        }
-                    }
-                    if let Some(target) = self.cx.reachable.get(s) {
-                        self.check_call_conflict(
-                            state,
-                            self.cx.effects.shared.get(target),
-                            self.cx.effects.exclusive.get(target),
-                            self.cx.effects.opaque.contains(target),
-                        );
-                    } else {
-                        self.check_call_conflict(state, None, None, true);
-                    }
+                    self.check_direct_drop_glue_conflict(s, state);
                 }
                 DropGlue::Dynamic => {
-                    self.check_call_conflict(state, None, None, true);
+                    self.check_call_conflict(state, None, None, true, false);
                 }
             },
-            OpKind::Host { .. } => {
-                self.check_call_conflict(state, None, None, true);
+            OpKind::Host { payload, .. } => {
+                match classify_host_payload_effect(payload, self.interns) {
+                    HostCallEffect::PureNonReentrant => {}
+                    HostCallEffect::NonReentrantMayThrow => {
+                        self.check_poison_on_possible_panic(state);
+                    }
+                    HostCallEffect::Opaque => {
+                        self.check_call_conflict(state, None, None, true, false);
+                    }
+                }
             }
             OpKind::Assert { .. } => {
                 self.check_poison_on_possible_panic(state);
             }
             OpKind::Intrinsic {
                 name: iname,
+                args,
                 fallback,
                 ..
             } => {
                 let iname_str = self.interns.str(*iname).unwrap_or("");
+                if iname_str == "const_eval_select" {
+                    let Some(target_str) =
+                        resolve_const_eval_select_runtime_callee(self.func, args, self.interns)
+                    else {
+                        self.check_call_conflict(state, None, None, true, false);
+                        return;
+                    };
+                    self.check_direct_callee_conflict(bi, oi, target_str, state);
+                    return;
+                }
                 if is_pure_non_borrowing_intrinsic(iname_str) {
                     return;
                 }
@@ -3684,11 +5173,12 @@ impl<'a, 'b> GuardOverlapChecker<'a, 'b> {
                             self.cx.effects.shared.get(target),
                             self.cx.effects.exclusive.get(target),
                             self.cx.effects.opaque.contains(target),
+                            self.cx.effects.may_throw.contains(target),
                         );
                         return;
                     }
                 }
-                self.check_call_conflict(state, None, None, true);
+                self.check_call_conflict(state, None, None, true, false);
             }
             // Local non-calling SSA ops cannot trigger re-entrant borrows or unwind-poisoning.
             OpKind::Const(_)

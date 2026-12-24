@@ -1187,12 +1187,38 @@ impl<'a> JsCx<'a> {
             .is_empty()
         {
             let empty_pairs = self.hoist_ptr_const("$fp", jsast::array(Vec::new()));
+            if self.table.crosses_transparent_union(cast.from_pointee)
+                && self.table.is_indirect(cast.from)
+            {
+                return Ok(Some(Self::wrap_uninit_cast(
+                    value,
+                    cast.from_size,
+                    cast.to_size,
+                    shim_call(
+                        ShimHelper::UnprojectField,
+                        vec![jsast::id("$p"), empty_pairs],
+                    ),
+                )));
+            }
             return Ok(Some(shim_call(
                 ShimHelper::UnprojectField,
                 vec![value, empty_pairs],
             )));
         }
         Ok(None)
+    }
+
+    fn wrap_uninit_cast(value: Expr, from_size: u64, to_size: u64, fallback_body: Expr) -> Expr {
+        let fallback = jsast::arrow(vec!["$p".to_owned()], fallback_body);
+        shim_call(
+            ShimHelper::UninitCast,
+            vec![
+                value,
+                jsast::num(from_size as f64),
+                jsast::num(to_size as f64),
+                fallback,
+            ],
+        )
     }
 
     pub(super) fn cast_initialized_aggregate_ptr(
@@ -1290,19 +1316,47 @@ impl<'a> JsCx<'a> {
         {
             return Ok(Some(elem_cast));
         }
-        if let Some(reprojected) = self.reproject_to_field(from, to, &value, depth) {
-            return Ok(Some(reprojected));
+        if !table.crosses_transparent_union(from_pointee) {
+            if let Some(reprojected) = self.reproject_to_field(from, to, &value, depth) {
+                return Ok(Some(reprojected));
+            }
+        } else if table.is_indirect(from) {
+            if let Some(reprojected) = self.reproject_to_field(from, to, &jsast::id("$p"), depth) {
+                return Ok(Some(Self::wrap_uninit_cast(
+                    value,
+                    from_size,
+                    to_size,
+                    reprojected,
+                )));
+            }
         }
         if to_size > 1 || table.is_indirect(to) {
             if let Some(key) = self.zero_offset_field(from, to) {
-                return Ok(Some(shim_call(
-                    ShimHelper::Prefix,
-                    vec![
+                if !table.crosses_transparent_union(from_pointee) {
+                    return Ok(Some(shim_call(
+                        ShimHelper::Prefix,
+                        vec![
+                            value,
+                            self.field_key_expr(key)?,
+                            jsast::num(from_size as f64),
+                        ],
+                    )));
+                }
+                if table.is_indirect(from) {
+                    return Ok(Some(Self::wrap_uninit_cast(
                         value,
-                        self.field_key_expr(key)?,
-                        jsast::num(from_size as f64),
-                    ],
-                )));
+                        from_size,
+                        to_size,
+                        shim_call(
+                            ShimHelper::Prefix,
+                            vec![
+                                jsast::id("$p"),
+                                self.field_key_expr(key)?,
+                                jsast::num(from_size as f64),
+                            ],
+                        ),
+                    )));
+                }
             }
         }
         if let Some(key) = self.zero_offset_field(to, from) {
@@ -1316,8 +1370,17 @@ impl<'a> JsCx<'a> {
             || table.is_indirect(to)
             || (from_size == 1 && to_size == 1 && self.pod_flat_layout(from).is_none())
         {
-            if let Some(projected) = self.cast_offset0_prefix(from, to, &value, depth) {
-                return Ok(Some(projected));
+            if !table.crosses_transparent_union(from_pointee) {
+                if let Some(projected) = self.cast_offset0_prefix(from, to, &value, depth) {
+                    return Ok(Some(projected));
+                }
+            } else if table.is_indirect(from) {
+                if let Some(projected) = self.cast_offset0_prefix(from, to, &jsast::id("$p"), depth)
+                {
+                    return Ok(Some(Self::wrap_uninit_cast(
+                        value, from_size, to_size, projected,
+                    )));
+                }
             }
         }
         if let Some(array_cast) =
@@ -1676,7 +1739,7 @@ impl<'a> JsCx<'a> {
 
     /// Recursively descends through offset-0 non-ZST struct/tuple fields and arrays from `from`
     /// until reaching `to`, preserving `__rt.prefix` / `project_field` / `__rt.unwindow` aliasing.
-    fn cast_offset0_prefix(
+    pub(super) fn cast_offset0_prefix(
         &self,
         from: TypeId,
         to: TypeId,
@@ -1987,12 +2050,16 @@ impl<'a> JsCx<'a> {
     }
 
     /// All non-zero-sized fields of `aggregate` at non-zero byte offsets (`field.offset > 0`)
-    /// matching `target` (when `Some`), used for container-of / `Arc::from_raw` / `Rc::from_raw`.
+    /// matching `target` (when `Some`), returning `(key, offset, field_size)` triples for
+    /// container-of / `Arc::from_raw` / `Rc::from_raw`. Carrying `field_size` prevents an
+    /// intermediate `byte_sub` cast back to `Field` (whose scaled byte view has `$s = size_of(Field)`)
+    /// from falsely matching a nested field inside `Field` with the same name and offset (e.g.
+    /// `ArcInner<SparseChunk>::data` at offset 16 vs `SparseChunk::data` at offset 16).
     pub(super) fn nonzero_offset_fields(
         &self,
         aggregate: TypeId,
         target: Option<TypeId>,
-    ) -> Vec<(FieldKey, u64)> {
+    ) -> Vec<(FieldKey, u64, u64)> {
         let table = self.table;
         let aggregate = table.peeled(aggregate);
         let target = target.map(|t| table.peeled(t));
@@ -2034,15 +2101,22 @@ impl<'a> JsCx<'a> {
                     && !matches!(field.key, FieldKey::Transparent)
                     && target.is_none_or(|tgt| table.peeled(field.ty) == tgt)
             })
-            .map(|field| (field.key, field.offset))
+            .map(|field| {
+                (
+                    field.key,
+                    field.offset,
+                    size_of(table, field.ty).unwrap_or(0),
+                )
+            })
             .collect()
     }
 
-    pub(super) fn field_offset_pairs_expr(&self, pairs: &[(FieldKey, u64)]) -> Res<Expr> {
-        let mut items = Vec::with_capacity(pairs.len() * 2);
-        for &(key, offset) in pairs {
+    pub(super) fn field_offset_pairs_expr(&self, pairs: &[(FieldKey, u64, u64)]) -> Res<Expr> {
+        let mut items = Vec::with_capacity(pairs.len() * 3);
+        for &(key, offset, field_size) in pairs {
             items.push(self.field_key_expr(key)?);
             items.push(jsast::num(offset as f64));
+            items.push(jsast::num(field_size as f64));
         }
         Ok(jsast::array(items))
     }
@@ -6245,5 +6319,229 @@ mod tests {
             T_STORE_ERR_A,
             T_STORE_ERR_BAD
         ));
+    }
+
+    #[test]
+    fn maybe_uninit_struct_to_offset0_usize_cast_uses_uninit_cast_and_runs_in_node() {
+        const T_USIZE: TypeId = TypeId(1);
+        const T_OPAQUE: TypeId = TypeId(2);
+        const T_RRB: TypeId = TypeId(3);
+        const T_MU_RRB: TypeId = TypeId(4);
+        const T_PTR_MU_RRB: TypeId = TypeId(5);
+        const T_PTR_RRB: TypeId = TypeId(6);
+        const T_PTR_USIZE: TypeId = TypeId(7);
+
+        let mut interns = Interns::new();
+        let s_opaque = interns.intern_str("NodeHandle");
+        let s_rrb = interns.intern_str("RRB");
+        let s_mu = interns.intern_str("MaybeUninit");
+        let f_length = interns.intern_str("length");
+        let f_level = interns.intern_str("middle_level");
+        let f_handle = interns.intern_str("handle");
+
+        interns.intern_type(mk_test_type_desc(
+            T_USIZE,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+            None,
+        ));
+        interns.intern_type(mk_test_type_desc(
+            T_OPAQUE,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 900,
+                },
+                args: Vec::new(),
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_opaque,
+                    fields: IndexVec::new(),
+                    meta: mires_object::jir::types::StructMeta {
+                        candidate: mires_object::jir::types::StructCandidate::String,
+                        ..mires_object::jir::types::StructMeta::default()
+                    },
+                },
+            },
+            20,
+            true,
+            None,
+        ));
+        interns.intern_type(mk_test_type_desc(
+            T_RRB,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 901,
+                },
+                args: Vec::new(),
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_rrb,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_length),
+                            ty: T_USIZE,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_level),
+                            ty: T_USIZE,
+                            offset: 4,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_handle),
+                            ty: T_OPAQUE,
+                            offset: 8,
+                        },
+                    ]),
+                    meta: mires_object::jir::types::StructMeta::default(),
+                },
+            },
+            28,
+            true,
+            None,
+        ));
+        let mut mu_desc = mk_test_type_desc(
+            T_MU_RRB,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 902,
+                },
+                args: Vec::new(),
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: AdtKind::Union {
+                    name: s_mu,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Transparent,
+                        ty: T_RRB,
+                        offset: 0,
+                    }]),
+                    opaque: false,
+                },
+            },
+            28,
+            true,
+            None,
+        );
+        mu_desc.js.peeled = T_RRB;
+        mu_desc.js.crosses_transparent_union = true;
+        mu_desc.js.transparent = Some(mires_object::jir::types::TransparentField {
+            field: mires_object::jir::types::FieldIdx(0),
+            ty: T_RRB,
+        });
+        interns.intern_type(mu_desc);
+        for (id, pointee) in [
+            (T_PTR_MU_RRB, T_MU_RRB),
+            (T_PTR_RRB, T_RRB),
+            (T_PTR_USIZE, T_USIZE),
+        ] {
+            interns.intern_type(mk_test_type_desc(
+                id,
+                TypeKind::RawPointer {
+                    pointee,
+                    mutable: false,
+                },
+                4,
+                false,
+                Some(PointerForm::Slot),
+            ));
+        }
+
+        let func = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 903,
+                },
+                instantiation: 0,
+            },
+            sig: Signature {
+                arguments: Vec::new(),
+                result: T_USIZE,
+                abi: AbiSignature::default(),
+            },
+            cells: IndexVec::new(),
+            values: IndexVec::new(),
+            blocks: IndexVec::from(vec![RBlock {
+                params: Vec::new(),
+                plain_ops: Vec::new(),
+                term: RTerm::Return(None),
+            }]),
+        };
+        let opts = crate::opts::Opts::for_profile(mires_object::opts::Profile::ReleaseSpeed);
+        let plan = crate::lower::fuse::plan_raw(&func, None, &interns.types, &interns, &opts);
+        let summary = ItemSummary::synthetic_available(JsName::from("mu_rrb_cast"), None);
+        let mut cx = super::super::JsCx::new(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            None,
+        );
+
+        let mu_cast = jsast::expr_to_string(
+            &cx.cast_pointer(T_MU_RRB, T_USIZE, jsast::id("p"))
+                .expect("MaybeUninit<RRB> -> *const usize lowers"),
+        );
+        assert!(
+            mu_cast.contains("__rt.uninit_cast(")
+                && mu_cast.contains("28, 4, ($p) => __rt.prefix($p, \"length\", 28)"),
+            "*const MaybeUninit<RRB> -> *const usize must guard uninit storage via __rt.uninit_cast:\n{mu_cast}"
+        );
+
+        let init_cast = jsast::expr_to_string(
+            &cx.cast_pointer(T_RRB, T_USIZE, jsast::id("p"))
+                .expect("RRB -> *const usize lowers"),
+        );
+        assert_eq!(
+            init_cast, "__rt.prefix(p, \"length\", 28)",
+            "non-union *const RRB -> *const usize must stay direct __rt.prefix:\n{init_cast}"
+        );
+
+        let shim = mires_runtime::runtime_shim::SHIM;
+        let script = format!(
+            r#"'use strict';
+const assert = require('node:assert/strict');
+{shim}
+const castMu = (p) => ({mu_cast});
+
+// 1. Uninitialized MaybeUninit<RRB> (`data === undefined`) gets a numeric-offset scratch slot
+//    shared across writes and reads, supporting `.add(1)` cleanly!
+const inlineObj = {{ data: undefined }};
+const pUninit = {{ $b: inlineObj, $o: "data" }};
+const wPtr = castMu(pUninit);
+assert.equal(typeof wPtr.$o, "number");
+assert.equal(wPtr.$pr, undefined);
+wPtr.$b[wPtr.$o] = 3;
+wPtr.$b[wPtr.$o + 1] = 99;
+const rPtr = castMu(pUninit);
+assert.equal(rPtr.$b[rPtr.$o], 3);
+assert.equal(rPtr.$b[rPtr.$o + 1], 99);
+
+// 2. Initialized MaybeUninit<RRB> falls back to __rt.prefix and reads `length` cleanly.
+const initSlot = {{ $b: [{{ length: 42, middle_level: 1, handle: {{}} }}], $o: 0 }};
+const pInit = castMu(initSlot);
+assert.equal(pInit.$b[pInit.$o], 42);
+assert.strictEqual(__rt.unproject(pInit, "length", 4, 28), initSlot);
+"#
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+        assert!(
+            out.status.success(),
+            "node failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

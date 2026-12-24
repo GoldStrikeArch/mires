@@ -13,8 +13,8 @@ use crate::jir::semantic::{
     Rvalue, StandardOperation, Statement, StatementKind, Terminator, TypeId, Unwind,
 };
 use crate::jir::types::{
-    AdtKind, IntWidth, NominalAbi, RepresentationCandidate, TypeKind, TypeTable, TypeWalk,
-    VariantIdx,
+    AdtKind, FieldIdx, IntWidth, NominalAbi, RepresentationCandidate, TypeKind, TypeTable,
+    TypeWalk, VariantIdx,
 };
 
 use super::{ThinCallEdge, ThinFlags, ThinFnSummary, ThinSummary, ThinSummaryKind};
@@ -196,7 +196,11 @@ impl<'a> ThinScan<'a> {
                     self.flags.insert(ThinFlags::HAS_RAW_BYTE_DEREF);
                 }
                 self.check_direct_container_ty(*result);
-                self.disqualify_dyn_principals(*result);
+                if matches!(kind, AggregateKind::RawPointer { .. })
+                    || is_forging_aggregate_ty(self.types(), *result)
+                {
+                    self.disqualify_dyn_principals(*result);
+                }
             }
         }
     }
@@ -299,7 +303,9 @@ impl<'a> ThinScan<'a> {
                 {
                     self.flags.insert(ThinFlags::HAS_STR_PROV_SINK);
                 }
-                self.disqualify_dyn_principals(result);
+                if !is_safe_ptr_to_ptr_for_cha(types, op.ty, result) {
+                    self.disqualify_dyn_principals(result);
+                }
                 self.collect_escaped_enums(op.ty);
                 self.collect_escaped_enums(result);
             }
@@ -357,7 +363,11 @@ impl<'a> ThinScan<'a> {
                 self.flags.insert(ThinFlags::TOUCHES_VEC_INTERNALS);
             }
         }
-        self.disqualify_dyn_principals(to);
+        let safe_const_dangling = is_thin_sized_raw_ptr(types, to)
+            && op.is_some_and(is_provenance_free_const_scalar_operand);
+        if !is_safe_ptr_to_ptr_for_cha(types, from, to) && !safe_const_dangling {
+            self.disqualify_dyn_principals(to);
+        }
         self.collect_escaped_enums(from);
         self.collect_escaped_enums(to);
     }
@@ -541,7 +551,11 @@ impl<'a> ThinScan<'a> {
 
     fn scan_host_payload(&mut self, payload: &HostPayload) {
         match payload {
-            HostPayload::Block(_) | HostPayload::Extern(_) => {
+            HostPayload::Block(_) => {
+                self.flags.insert(ThinFlags::HAS_HOST_OR_ZOMBIE);
+                self.flags.insert(ThinFlags::HAS_HOST_BLOCK);
+            }
+            HostPayload::Extern(_) => {
                 self.flags.insert(ThinFlags::HAS_HOST_OR_ZOMBIE);
             }
             HostPayload::Marker { section, .. } => {
@@ -551,6 +565,7 @@ impl<'a> ThinScan<'a> {
                     }
                 } else {
                     self.flags.insert(ThinFlags::HAS_HOST_OR_ZOMBIE);
+                    self.flags.insert(ThinFlags::HAS_HOST_BLOCK);
                 }
             }
             HostPayload::Map { .. } => {}
@@ -636,13 +651,19 @@ impl<'a> ThinScan<'a> {
     }
 
     fn scan_intrinsic(&mut self, name: StrId, intr_types: &[TypeId], call: &Call) {
-        self.disqualify_dyn_principals(call.destination.ty);
-        for arg in &call.arguments {
-            if is_mut_ptr_or_ref(self.types(), arg.ty) {
-                self.disqualify_dyn_principals(arg.ty);
+        let sym_opt = self.interns.str(name);
+        let non_forging_cha = sym_opt.is_some_and(|sym| {
+            is_non_forging_cha_intrinsic(sym) || matches!(sym, "transmute" | "transmute_unchecked")
+        });
+        if !non_forging_cha {
+            self.disqualify_dyn_principals(call.destination.ty);
+            for arg in &call.arguments {
+                if is_mut_ptr_or_ref(self.types(), arg.ty) {
+                    self.disqualify_dyn_principals(arg.ty);
+                }
             }
         }
-        let Some(sym) = self.interns.str(name) else {
+        let Some(sym) = sym_opt else {
             self.flags.insert(ThinFlags::MAY_THROW);
             self.flags.insert(ThinFlags::HAS_RAW_BYTE_DEREF);
             self.flags.insert(ThinFlags::HAS_STR_PROV_SINK);
@@ -666,6 +687,7 @@ impl<'a> ThinScan<'a> {
                     self.flags.insert(ThinFlags::HAS_BOX_OR_UNSIZE);
                     self.flags.insert(ThinFlags::HAS_RAW_BYTE_DEREF);
                     self.flags.insert(ThinFlags::HAS_STR_PROV_SINK);
+                    self.disqualify_dyn_principals(call.destination.ty);
                     for &ty in intr_types {
                         self.disqualify_dyn_principals(ty);
                         self.collect_escaped_enums(ty);
@@ -2422,4 +2444,256 @@ fn transmute_touches_candidate(
         }
         _ => false,
     }
+}
+
+fn type_carries_any_dyn(types: &TypeTable, root: TypeId) -> bool {
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![root];
+    while let Some(ty) = stack.pop() {
+        if !visited.insert(ty) {
+            continue;
+        }
+        let Some(desc) = types.get(ty) else {
+            return true;
+        };
+        match &desc.kind {
+            TypeKind::Dynamic { .. } => return true,
+            TypeKind::Tuple(elems) => stack.extend(elems.iter().copied()),
+            TypeKind::Array { element, .. }
+            | TypeKind::Slice(element)
+            | TypeKind::Pattern(element)
+            | TypeKind::Reference {
+                pointee: element, ..
+            }
+            | TypeKind::RawPointer {
+                pointee: element, ..
+            } => stack.push(*element),
+            TypeKind::Adt { kind, .. } => match kind {
+                AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                    stack.extend(fields.iter().map(|f| f.ty));
+                }
+                AdtKind::Enum { variants, .. } => {
+                    for variant in variants {
+                        stack.extend(variant.fields.iter().map(|f| f.ty));
+                    }
+                }
+                AdtKind::Opaque => {}
+            },
+            TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
+                stack.extend(upvars.iter().copied());
+            }
+            TypeKind::Coroutine(coro) => {
+                stack.extend(coro.saved_locals.iter().map(|s| s.ty));
+                stack.extend(coro.upvars.iter().copied());
+            }
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Str
+            | TypeKind::Never
+            | TypeKind::Opaque
+            | TypeKind::FnDef { .. }
+            | TypeKind::FnPtr { .. }
+            | TypeKind::Foreign(_) => {}
+        }
+    }
+    false
+}
+
+fn unsized_dyn_principal(types: &TypeTable, ty: TypeId) -> Option<DefinitionId> {
+    let mut cur = ty;
+    for _ in 0..16 {
+        let peeled = types.peeled(cur);
+        let desc = types.get(peeled)?;
+        match &desc.kind {
+            TypeKind::Dynamic { principal, .. } => return *principal,
+            TypeKind::Adt {
+                kind: AdtKind::Struct { fields, .. },
+                ..
+            } if !desc.layout.is_sized() => {
+                cur = desc
+                    .js
+                    .unsized_tail()
+                    .map(|tf| tf.ty)
+                    .or_else(|| fields.last().map(|f| f.ty))?;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn unsized_non_tail_carries_dyn(types: &TypeTable, ty: TypeId) -> bool {
+    let mut cur = ty;
+    for _ in 0..16 {
+        let peeled = types.peeled(cur);
+        let Some(desc) = types.get(peeled) else {
+            return true;
+        };
+        match &desc.kind {
+            TypeKind::Dynamic { .. } => return false,
+            TypeKind::Adt {
+                kind: AdtKind::Struct { fields, .. },
+                ..
+            } if !desc.layout.is_sized() => {
+                let tail_idx = desc
+                    .js
+                    .unsized_tail()
+                    .map(|tf| tf.field)
+                    .or_else(|| fields.len().checked_sub(1).map(|i| FieldIdx(i as u32)));
+                let Some(tail_idx) = tail_idx else {
+                    return true;
+                };
+                for (i, field) in fields.iter_enumerated() {
+                    if i != tail_idx && type_carries_any_dyn(types, field.ty) {
+                        return true;
+                    }
+                }
+                let Some(tail_field) = fields.get(tail_idx) else {
+                    return true;
+                };
+                cur = tail_field.ty;
+            }
+            _ => return true,
+        }
+    }
+    true
+}
+
+fn same_dyn_principal_cast(types: &TypeTable, from: TypeId, to: TypeId) -> bool {
+    let from_p = types.peeled(from);
+    let to_p = types.peeled(to);
+    if from_p == to_p {
+        return true;
+    }
+    let (Some(from_pt), Some(to_pt)) = (types.pointee(from_p), types.pointee(to_p)) else {
+        return false;
+    };
+    let from_pt_p = types.peeled(from_pt);
+    let to_pt_p = types.peeled(to_pt);
+    if from_pt_p == to_pt_p {
+        return true;
+    }
+    if let (Some(p_from), Some(p_to)) = (
+        unsized_dyn_principal(types, from_pt_p),
+        unsized_dyn_principal(types, to_pt_p),
+    ) {
+        return p_from == p_to && !unsized_non_tail_carries_dyn(types, to_pt_p);
+    }
+    false
+}
+
+fn is_thin_sized_raw_ptr(types: &TypeTable, ty: TypeId) -> bool {
+    let peeled = types.peeled(ty);
+    matches!(
+        types.get(peeled).map(|d| &d.kind),
+        Some(TypeKind::RawPointer { pointee, .. })
+            if types.get(types.peeled(*pointee)).is_some_and(|d| d.layout.is_sized())
+    )
+}
+
+fn is_provenance_free_const_scalar_operand(op: &Operand) -> bool {
+    match &op.kind {
+        OperandKind::Constant(Constant::Scalar { .. }) => true,
+        OperandKind::Constant(Constant::Memory(tree)) => {
+            matches!(tree, ConstTree::Scalar { .. })
+                || matches!(tree, ConstTree::Variant { fields, .. } if fields.is_empty())
+        }
+        _ => false,
+    }
+}
+
+fn is_safe_ptr_to_ptr_for_cha(types: &TypeTable, from: TypeId, to: TypeId) -> bool {
+    if same_dyn_principal_cast(types, from, to) {
+        return true;
+    }
+    let from_p = types.peeled(from);
+    let to_p = types.peeled(to);
+    let (
+        Some(TypeKind::RawPointer {
+            pointee: from_pt, ..
+        }),
+        Some(TypeKind::RawPointer { pointee: to_pt, .. }),
+    ) = (
+        types.get(from_p).map(|d| &d.kind),
+        types.get(to_p).map(|d| &d.kind),
+    )
+    else {
+        return false;
+    };
+    let from_pt_p = types.peeled(*from_pt);
+    let to_pt_p = types.peeled(*to_pt);
+    if !types.get(to_pt_p).is_some_and(|d| d.layout.is_sized()) {
+        return false;
+    }
+    if types.byte_element(from_pt_p) || types.is_zst(from_pt_p) {
+        return true;
+    }
+    if let Some(TypeKind::Slice(elem) | TypeKind::Array { element: elem, .. }) =
+        types.get(from_pt_p).map(|d| &d.kind)
+    {
+        if types.peeled(*elem) == to_pt_p {
+            return true;
+        }
+    }
+    if let Some(TypeKind::Slice(elem) | TypeKind::Array { element: elem, .. }) =
+        types.get(to_pt_p).map(|d| &d.kind)
+    {
+        if types.peeled(*elem) == from_pt_p {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_multi_payload_union(types: &TypeTable, ty: TypeId) -> bool {
+    for candidate in [ty, types.peeled(ty)] {
+        if let Some(TypeKind::Adt {
+            kind: AdtKind::Union { fields, .. },
+            ..
+        }) = types.get(candidate).map(|d| &d.kind)
+        {
+            let non_zst = fields.iter().filter(|f| !types.is_zst(f.ty)).count();
+            if non_zst > 1 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_forging_aggregate_ty(types: &TypeTable, ty: TypeId) -> bool {
+    matches!(
+        types.get(types.peeled(ty)).map(|d| &d.kind),
+        Some(TypeKind::RawPointer { .. })
+    ) || is_multi_payload_union(types, ty)
+}
+
+fn is_non_forging_cha_intrinsic(name: &str) -> bool {
+    matches!(
+        name,
+        "copy"
+            | "copy_nonoverlapping"
+            | "read_via_copy"
+            | "write_via_move"
+            | "forget"
+            | "black_box"
+            | "likely"
+            | "unlikely"
+            | "assume"
+            | "size_of_val"
+            | "align_of_val"
+            | "min_align_of_val"
+            | "needs_drop"
+            | "type_id"
+            | "type_name"
+            | "offset"
+            | "arith_offset"
+            | "ptr_offset_from"
+            | "ptr_offset_from_unsigned"
+            | "ptr_guaranteed_cmp"
+            | "is_val_statically_known"
+            | "raw_eq"
+    )
 }

@@ -1863,6 +1863,341 @@ mod cell_demotion_tests {
             assert!(func.cells[cell].boxed);
         }
     }
+
+    #[test]
+    fn scalarizes_transparent_closure_wrapping_cell_borrow_and_unboxes_non_borrowed_indirect_cell()
+    {
+        use crate::jir::types::{
+            AdtKind, EnumMeta, EnumTagLayout, FieldDescriptor, FieldIdx, FieldKey,
+            TransparentField, VariantDescriptor, WireEnumRepr,
+        };
+        use crate::opt::dce;
+
+        let mut interns = world();
+        let inner_cl = TypeId(20);
+        let outer_cl = TypeId(21);
+        let res_enum = TypeId(22);
+
+        // `InnerClosure(&i32, i32)` (2 upvars -> non-transparent).
+        interns.intern_type(TypeDescriptor {
+            id: inner_cl,
+            name: None,
+            kind: TypeKind::Closure {
+                def: item(200).definition,
+                upvars: vec![REF_I32, I32],
+                fn_pointer_shim: None,
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                shape: JsShape::PositionalFields(IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: REF_I32,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Index(1),
+                        ty: I32,
+                        offset: 4,
+                    },
+                ])),
+                ..js_facts(inner_cl)
+            },
+        });
+
+        // `OuterClosure(InnerClosure)` (1 upvar -> `js.transparent = Some(field 0)`).
+        interns.intern_type(TypeDescriptor {
+            id: outer_cl,
+            name: None,
+            kind: TypeKind::Closure {
+                def: item(201).definition,
+                upvars: vec![inner_cl],
+                fn_pointer_shim: None,
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                transparent: Some(TransparentField {
+                    field: FieldIdx(0),
+                    ty: inner_cl,
+                }),
+                shape: JsShape::PositionalFields(IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: inner_cl,
+                    offset: 0,
+                }])),
+                ..js_facts(outer_cl)
+            },
+        });
+
+        // Non-transparent `is_indirect && needs_clone` 2-variant enum (`Result<i32, Pair>`-like).
+        let ok_name = interns.intern_str("Ok");
+        let err_name = interns.intern_str("Err");
+        let tag_key = interns.intern_str("$");
+        let v0_key = interns.intern_str("0");
+        interns.intern_type(TypeDescriptor {
+            id: res_enum,
+            name: None,
+            kind: TypeKind::Adt {
+                def: item(202).definition,
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: ok_name,
+                            logical_discr: 0,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(v0_key),
+                                ty: I32,
+                                offset: 0,
+                            }]),
+                        },
+                        VariantDescriptor {
+                            name: err_name,
+                            logical_discr: 1,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(v0_key),
+                                ty: PAIR,
+                                offset: 0,
+                            }]),
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: Some(mires_object::jir::types::VariantIdx(0)),
+                    tag_key: Some(tag_key),
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+                ..js_facts(res_enum)
+            },
+        });
+
+        let table = &interns.types;
+
+        // 1. Transparent `OuterClosure` wrapping `InnerClosure(&cell, y)` passed across a cold
+        //    branch block param must scalarize completely, letting `promote_cell_borrows` + `dce`
+        //    + `unbox_cells` unbox the captured cell.
+        {
+            let sig = Signature {
+                arguments: vec![BOOL, I32, I32],
+                result: I32,
+                abi: AbiSignature {
+                    parameters: 3,
+                    ..AbiSignature::default()
+                },
+            };
+            let mut b = FuncBuilder::new(item(210), sig);
+            let entry = FuncBuilder::ENTRY;
+            let cond = b.param(BOOL, O);
+            let x = b.param(I32, O);
+            let y = b.param(I32, O);
+            let hot_bb = b.block();
+            let cold_bb = b.block();
+
+            let cell = b.cell(I32, true, O);
+            b.effect(entry, OpKind::CellAlloc(cell), O);
+            b.effect(entry, OpKind::CellStore { cell, v: x }, O);
+            let r = b.op(
+                entry,
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path: Vec::new(),
+                    mutable: false,
+                },
+                REF_I32,
+                O,
+            );
+            let inner = b.op(
+                entry,
+                OpKind::Aggregate {
+                    ty: inner_cl,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![r, y],
+                },
+                inner_cl,
+                O,
+            );
+            let outer = b.op(
+                entry,
+                OpKind::Aggregate {
+                    ty: outer_cl,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![inner],
+                },
+                outer_cl,
+                O,
+            );
+            b.terminate(
+                entry,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::new(1, BlockTarget::new(cold_bb, vec![outer]))],
+                    default: BlockTarget::bare(hot_bb),
+                },
+            );
+
+            let hot_load = b.op(hot_bb, OpKind::CellLoad(cell), I32, O);
+            b.terminate(hot_bb, RTerm::Return(Some(hot_load)));
+
+            let p_outer = b.block_param(cold_bb, outer_cl, O);
+            let unpacked_inner = b.op(
+                cold_bb,
+                OpKind::Field {
+                    base: p_outer,
+                    variant: None,
+                    field: 0,
+                },
+                inner_cl,
+                O,
+            );
+            let unpacked_ref = b.op(
+                cold_bb,
+                OpKind::Field {
+                    base: unpacked_inner,
+                    variant: None,
+                    field: 0,
+                },
+                REF_I32,
+                O,
+            );
+            let derefed = b.op(cold_bb, OpKind::Deref(unpacked_ref), I32, O);
+            b.terminate(cold_bb, RTerm::Return(Some(derefed)));
+
+            let mut func = b.finish();
+            func.verify(table).expect("pre verify transparent closure");
+            let s1 = super::super::run(&mut func, table);
+            func.verify(table).expect("round 1 verify");
+            assert!(
+                s1.scalarized >= 1,
+                "round 1 must scalarize transparent OuterClosure: {s1:?}"
+            );
+            let _ = dce::run(&mut func, table);
+            let s2 = super::super::run(&mut func, table);
+            func.verify(table).expect("round 2 verify");
+            assert!(
+                s1.scalarized + s2.scalarized >= 2,
+                "both OuterClosure and InnerClosure must scalarize: s1={s1:?}, s2={s2:?}"
+            );
+            assert!(
+                !func.blocks.iter().any(|blk| {
+                    blk.plain_ops.iter().any(|op| {
+                        matches!(
+                            op.kind,
+                            OpKind::Aggregate { ty, .. } if ty == outer_cl || ty == inner_cl
+                        )
+                    })
+                }),
+                "no closure Aggregate may remain after PEA"
+            );
+            let _ = super::super::promote_cell_borrows(&mut func, table);
+            let _ = dce::run(&mut func, table);
+            assert!(
+                super::super::unbox_cells(&mut func, table) || !func.cells[cell].boxed,
+                "cell must be unboxed once closure borrows are promoted"
+            );
+            assert!(!func.cells[cell].boxed);
+            func.verify(table).expect("final verify");
+        }
+
+        // 2. Non-borrowed non-transparent `is_indirect && needs_clone` enum cell must be unboxed.
+        {
+            let sig = Signature {
+                arguments: vec![I32],
+                result: I32,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            };
+            let mut b = FuncBuilder::new(item(211), sig);
+            let entry = FuncBuilder::ENTRY;
+            let x = b.param(I32, O);
+            let cell = b.cell(res_enum, true, O);
+            b.effect(entry, OpKind::CellAlloc(cell), O);
+            let ok = b.op(
+                entry,
+                OpKind::Aggregate {
+                    ty: res_enum,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![x],
+                },
+                res_enum,
+                O,
+            );
+            b.effect(entry, OpKind::CellStore { cell, v: ok }, O);
+            let loaded = b.op(entry, OpKind::CellLoad(cell), res_enum, O);
+            let field0 = b.op(
+                entry,
+                OpKind::Field {
+                    base: loaded,
+                    variant: Some(0),
+                    field: 0,
+                },
+                I32,
+                O,
+            );
+            b.terminate(entry, RTerm::Return(Some(field0)));
+
+            let mut func = b.finish();
+            func.verify(table).expect("pre verify enum cell");
+            assert!(
+                super::super::unbox_cells(&mut func, table),
+                "non-borrowed indirect/cloning enum cell must be unboxed"
+            );
+            assert!(!func.cells[cell].boxed);
+            func.verify(table).expect("post verify enum cell");
+        }
+
+        // 3. Fail-closed: indirect/cloning cell whose `CellLoad` is mutated by `SetField` stays boxed.
+        {
+            let sig = Signature {
+                arguments: vec![PAIR, I32],
+                result: PAIR,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            };
+            let mut b = FuncBuilder::new(item(212), sig);
+            let entry = FuncBuilder::ENTRY;
+            let p = b.param(PAIR, O);
+            let x = b.param(I32, O);
+            let cell = b.cell(PAIR, true, O);
+            b.effect(entry, OpKind::CellAlloc(cell), O);
+            b.effect(entry, OpKind::CellStore { cell, v: p }, O);
+            let loaded = b.op(entry, OpKind::CellLoad(cell), PAIR, O);
+            b.effect(
+                entry,
+                OpKind::SetField {
+                    base: loaded,
+                    variant: None,
+                    field: 0,
+                    v: x,
+                },
+                O,
+            );
+            b.terminate(entry, RTerm::Return(Some(loaded)));
+
+            let mut func = b.finish();
+            func.verify(table).expect("pre verify mutated load");
+            assert!(
+                !super::super::unbox_cells(&mut func, table),
+                "indirect cell with SetField on CellLoad must remain boxed"
+            );
+            assert!(func.cells[cell].boxed);
+            func.verify(table).expect("post verify mutated load");
+        }
+    }
 }
 
 /// A reference to an object that escapes is still a reference to an object.
@@ -6934,6 +7269,527 @@ mod unit {
             );
             assert_eq!(stats.scalarized, 0);
             assert!(has_aggregate_of(&f, ty));
+        }
+    }
+
+    #[test]
+    fn forwards_loop_multi_write_unboxed_cells_and_unboxes_cell_after_same_round_scalarization() {
+        use crate::jir::repr::Root;
+        use crate::jir::semantic::{BinaryOp, ConstTree};
+        use crate::jir::types::PointerForm;
+
+        const BOOL: TypeId = TypeId(39);
+        const REF_I32: TypeId = TypeId(40);
+        const WRAP_REF: TypeId = TypeId(41);
+
+        let mut tbl = table();
+        tbl.insert(TypeDescriptor {
+            id: BOOL,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+            js: JsFacts::plain(BOOL),
+        });
+        tbl.insert(TypeDescriptor {
+            id: REF_I32,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: I32,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Thin),
+                ..JsFacts::plain(REF_I32)
+            },
+        });
+        let mk_item = |n: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: n,
+            },
+            instantiation: 0,
+        };
+        tbl.insert(TypeDescriptor {
+            id: WRAP_REF,
+            name: None,
+            kind: TypeKind::Adt {
+                def: mk_item(9200).definition,
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
+                    name: StrId(0),
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: REF_I32,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Index(1),
+                            ty: I32,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                shape: JsShape::PositionalFields(IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: REF_I32,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Index(1),
+                        ty: I32,
+                        offset: 4,
+                    },
+                ])),
+                ..JsFacts::plain(WRAP_REF)
+            },
+        });
+
+        // 1. Positive: Loop body overwrites an unboxed cell before reading it in both loop body
+        //    and a nested branch -> all `CellLoad`s forward and `CellAlloc`/`CellStore` vanish.
+        {
+            let sig = Signature {
+                arguments: vec![I32, BOOL],
+                result: I32,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            };
+            let mut b = FuncBuilder::new(mk_item(9201), sig);
+            let entry = FuncBuilder::ENTRY;
+            let x = b.param(I32, NO_ORIGIN);
+            let cond = b.param(BOOL, NO_ORIGIN);
+            let loop_hdr = b.block();
+            let cold = b.block();
+            let exit = b.block();
+            let cell = b.cell(I32, false, NO_ORIGIN);
+            b.effect(entry, OpKind::CellAlloc(cell), NO_ORIGIN);
+            b.terminate(entry, RTerm::Goto(BlockTarget::bare(loop_hdr)));
+
+            b.effect(loop_hdr, OpKind::CellStore { cell, v: x }, NO_ORIGIN);
+            let l1 = b.op(loop_hdr, OpKind::CellLoad(cell), I32, NO_ORIGIN);
+            b.terminate(
+                loop_hdr,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(1, cold)],
+                    default: BlockTarget::new(exit, vec![l1]),
+                },
+            );
+
+            let l2 = b.op(cold, OpKind::CellLoad(cell), I32, NO_ORIGIN);
+            let one = b.op(
+                cold,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                I32,
+                NO_ORIGIN,
+            );
+            let sum = b.op(
+                cold,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: l2,
+                    r: one,
+                    ty: I32,
+                },
+                I32,
+                NO_ORIGIN,
+            );
+            b.effect(cold, OpKind::CellStore { cell, v: sum }, NO_ORIGIN);
+            b.terminate(cold, RTerm::Goto(BlockTarget::bare(loop_hdr)));
+
+            let res = b.block_param(exit, I32, NO_ORIGIN);
+            b.terminate(exit, RTerm::Return(Some(res)));
+
+            let mut func = b.finish();
+            func.verify(&tbl).expect("pre verify loop cell forward");
+            let stats = run(&mut func, &tbl);
+            func.verify(&tbl).expect("post verify loop cell forward");
+            assert!(stats.changed(), "expected loop cell loads forwarded");
+            assert!(
+                !func.blocks.iter().any(|blk| {
+                    blk.plain_ops.iter().any(|op| {
+                        matches!(
+                            op.kind,
+                            OpKind::CellAlloc(_) | OpKind::CellStore { .. } | OpKind::CellLoad(_)
+                        )
+                    })
+                }),
+                "overwrite-before-read loop cell ops must be completely eliminated"
+            );
+        }
+
+        // 2. Negative: Loop-carried accumulator cell (`CellLoad` BEFORE `CellStore` in header)
+        //    MUST NOT forward `CellLoad` to the initial pre-loop value!
+        {
+            let sig = Signature {
+                arguments: vec![I32, BOOL],
+                result: I32,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            };
+            let mut b = FuncBuilder::new(mk_item(9202), sig);
+            let entry = FuncBuilder::ENTRY;
+            let init = b.param(I32, NO_ORIGIN);
+            let cond = b.param(BOOL, NO_ORIGIN);
+            let loop_hdr = b.block();
+            let exit = b.block();
+            let cell = b.cell(I32, false, NO_ORIGIN);
+            b.effect(entry, OpKind::CellAlloc(cell), NO_ORIGIN);
+            b.effect(entry, OpKind::CellStore { cell, v: init }, NO_ORIGIN);
+            b.terminate(entry, RTerm::Goto(BlockTarget::bare(loop_hdr)));
+
+            let cur = b.op(loop_hdr, OpKind::CellLoad(cell), I32, NO_ORIGIN);
+            let one = b.op(
+                loop_hdr,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                I32,
+                NO_ORIGIN,
+            );
+            let next = b.op(
+                loop_hdr,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: cur,
+                    r: one,
+                    ty: I32,
+                },
+                I32,
+                NO_ORIGIN,
+            );
+            b.effect(loop_hdr, OpKind::CellStore { cell, v: next }, NO_ORIGIN);
+            b.terminate(
+                loop_hdr,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(1, loop_hdr)],
+                    default: BlockTarget::new(exit, vec![cur]),
+                },
+            );
+            let out = b.block_param(exit, I32, NO_ORIGIN);
+            b.terminate(exit, RTerm::Return(Some(out)));
+
+            let mut func = b.finish();
+            func.verify(&tbl).expect("pre verify loop-carried cell");
+            let _ = run(&mut func, &tbl);
+            func.verify(&tbl).expect("post verify loop-carried cell");
+            assert!(
+                func.blocks[loop_hdr]
+                    .plain_ops
+                    .iter()
+                    .any(|op| matches!(op.kind, OpKind::CellLoad(c) if c == cell)),
+                "loop-carried CellLoad must NOT be wrongly forwarded to init"
+            );
+        }
+
+        // 3. Positive: A boxed cell whose `&i32` borrow was stored inside a non-escaping wrapper
+        //    aggregate MUST be promoted, swept, unboxed, AND forwarded in a SINGLE `run()` call!
+        {
+            let sig = Signature {
+                arguments: vec![I32],
+                result: I32,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            };
+            let mut b = FuncBuilder::new(mk_item(9203), sig);
+            let entry = FuncBuilder::ENTRY;
+            let x = b.param(I32, NO_ORIGIN);
+            let cell = b.cell(I32, true, NO_ORIGIN);
+            b.effect(entry, OpKind::CellAlloc(cell), NO_ORIGIN);
+            b.effect(entry, OpKind::CellStore { cell, v: x }, NO_ORIGIN);
+            let r = b.op(
+                entry,
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path: Vec::new(),
+                    mutable: false,
+                },
+                REF_I32,
+                NO_ORIGIN,
+            );
+            let agg = b.op(
+                entry,
+                OpKind::Aggregate {
+                    ty: WRAP_REF,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![r, x],
+                },
+                WRAP_REF,
+                NO_ORIGIN,
+            );
+            let f0 = b.op(
+                entry,
+                OpKind::Field {
+                    base: agg,
+                    variant: None,
+                    field: 0,
+                },
+                REF_I32,
+                NO_ORIGIN,
+            );
+            let loaded = b.op(entry, OpKind::Deref(f0), I32, NO_ORIGIN);
+            b.terminate(entry, RTerm::Return(Some(loaded)));
+
+            let mut func = b.finish();
+            func.verify(&tbl).expect("pre verify same-round cell unbox");
+            let stats = run(&mut func, &tbl);
+            func.verify(&tbl)
+                .expect("post verify same-round cell unbox");
+            assert_eq!(stats.scalarized, 1);
+            assert!(
+                !func.cells[cell].boxed,
+                "cell borrow exposed by scalarization must unbox in the same PEA round"
+            );
+            assert!(
+                !func.blocks[entry].plain_ops.iter().any(|op| {
+                    matches!(
+                        op.kind,
+                        OpKind::CellAlloc(_) | OpKind::CellStore { .. } | OpKind::CellLoad(_)
+                    )
+                }),
+                "unboxed cell ops must also be completely forwarded and eliminated"
+            );
+        }
+    }
+
+    #[test]
+    fn late_materializes_small_n_upvar_closure_at_cold_call_and_refuses_deeper_loop() {
+        const BOOL: TypeId = TypeId(43);
+        const CL2: TypeId = TypeId(44);
+
+        let mut tbl = table();
+        tbl.insert(TypeDescriptor {
+            id: BOOL,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+            js: JsFacts::plain(BOOL),
+        });
+        let mk_item = |n: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: n,
+            },
+            instantiation: 0,
+        };
+        tbl.insert(TypeDescriptor {
+            id: CL2,
+            name: None,
+            kind: TypeKind::Closure {
+                def: mk_item(9205).definition,
+                upvars: vec![I32, I32],
+                fn_pointer_shim: None,
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                shape: JsShape::PositionalFields(IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: I32,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Index(1),
+                        ty: I32,
+                        offset: 4,
+                    },
+                ])),
+                ..JsFacts::plain(CL2)
+            },
+        });
+        let sink_fn = StrId(0);
+
+        // 1. Positive: 2-upvar closure built in ENTRY, read virtually on hot path, passed to an
+        //    escaping `Call` in `cold_bb` -> zero `Aggregate` in ENTRY/hot, materialized in `cold_bb`.
+        {
+            let sig = Signature {
+                arguments: vec![BOOL, I32, I32],
+                result: I32,
+                abi: AbiSignature {
+                    parameters: 3,
+                    ..AbiSignature::default()
+                },
+            };
+            let mut b = FuncBuilder::new(mk_item(9206), sig);
+            let entry = FuncBuilder::ENTRY;
+            let cond = b.param(BOOL, NO_ORIGIN);
+            let x = b.param(I32, NO_ORIGIN);
+            let y = b.param(I32, NO_ORIGIN);
+            let hot = b.block();
+            let cold = b.block();
+
+            let closure = b.op(
+                entry,
+                OpKind::Aggregate {
+                    ty: CL2,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![x, y],
+                },
+                CL2,
+                NO_ORIGIN,
+            );
+            b.terminate(
+                entry,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(1, cold)],
+                    default: BlockTarget::bare(hot),
+                },
+            );
+
+            let f0 = b.op(
+                hot,
+                OpKind::Field {
+                    base: closure,
+                    variant: None,
+                    field: 0,
+                },
+                I32,
+                NO_ORIGIN,
+            );
+            b.terminate(hot, RTerm::Return(Some(f0)));
+
+            let res = b.op(
+                cold,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(9207),
+                        link_name: sink_fn,
+                    },
+                    args: vec![closure],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                I32,
+                NO_ORIGIN,
+            );
+            b.terminate(cold, RTerm::Return(Some(res)));
+
+            let mut func = b.finish();
+            func.verify(&tbl).expect("pre verify cold call cl2");
+            let stats = run(&mut func, &tbl);
+            func.verify(&tbl).expect("post verify cold call cl2");
+            assert_eq!(
+                stats.scalarized, 1,
+                "2-upvar closure must stay virtual on hot path"
+            );
+            assert!(
+                !func.blocks[entry]
+                    .plain_ops
+                    .iter()
+                    .any(|op| matches!(op.kind, OpKind::Aggregate { ty, .. } if ty == CL2)),
+                "ENTRY must have zero closure Aggregate"
+            );
+            assert!(
+                func.blocks[cold]
+                    .plain_ops
+                    .iter()
+                    .any(|op| matches!(op.kind, OpKind::Aggregate { ty, .. } if ty == CL2)),
+                "cold_bb must late-materialize closure Aggregate before Call"
+            );
+        }
+
+        // 2. Negative: 2-upvar closure defined in ENTRY and called inside a deeper loop MUST NOT
+        //    late-materialize inside the loop.
+        {
+            let sig = Signature {
+                arguments: vec![BOOL, I32, I32],
+                result: I32,
+                abi: AbiSignature {
+                    parameters: 3,
+                    ..AbiSignature::default()
+                },
+            };
+            let mut b = FuncBuilder::new(mk_item(9208), sig);
+            let entry = FuncBuilder::ENTRY;
+            let cond = b.param(BOOL, NO_ORIGIN);
+            let x = b.param(I32, NO_ORIGIN);
+            let y = b.param(I32, NO_ORIGIN);
+            let loop_bb = b.block();
+            let exit_bb = b.block();
+
+            let closure = b.op(
+                entry,
+                OpKind::Aggregate {
+                    ty: CL2,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![x, y],
+                },
+                CL2,
+                NO_ORIGIN,
+            );
+            b.terminate(entry, RTerm::Goto(BlockTarget::bare(loop_bb)));
+
+            let r = b.op(
+                loop_bb,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(9209),
+                        link_name: sink_fn,
+                    },
+                    args: vec![closure],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                I32,
+                NO_ORIGIN,
+            );
+            b.terminate(
+                loop_bb,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(1, loop_bb)],
+                    default: BlockTarget::new(exit_bb, vec![r]),
+                },
+            );
+            let out = b.block_param(exit_bb, I32, NO_ORIGIN);
+            b.terminate(exit_bb, RTerm::Return(Some(out)));
+
+            let mut func = b.finish();
+            func.verify(&tbl).expect("pre verify loop call cl2");
+            let stats = run(&mut func, &tbl);
+            func.verify(&tbl).expect("post verify loop call cl2");
+            assert_eq!(
+                stats.scalarized, 0,
+                "closure called in deeper loop must not late-materialize"
+            );
+            assert!(
+                func.blocks[entry]
+                    .plain_ops
+                    .iter()
+                    .any(|op| matches!(op.kind, OpKind::Aggregate { ty, .. } if ty == CL2)),
+                "closure Aggregate must remain hoisted in ENTRY"
+            );
         }
     }
 }

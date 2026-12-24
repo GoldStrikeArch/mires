@@ -206,6 +206,13 @@ pub(crate) struct ReactMemoOutcome {
 /// Runs whole-program zero-copy memo `HostBox` clone elision (5.4), custom-hook memoization (5.2),
 /// and verified event-only `Callback` stabilization (5.3) over `live` functions. Returns the set
 /// of modified function names and optional React optimization report.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "public entry point without committed_rcfree retained for unit tests"
+    )
+)]
 pub(crate) fn run(
     table: &mut BTreeMap<JsName, LinkItem>,
     funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
@@ -213,17 +220,38 @@ pub(crate) fn run(
     items: &ItemIndex,
     heap: &HeapPlan,
 ) -> ReactMemoOutcome {
+    let empty = BTreeSet::new();
+    run_with_rcfree(table, funcs, live, items, heap, &empty)
+}
+
+/// Like [`run`], also consulting committed `rcfree` `Rc<T>` / `Arc<T>` types for O(1)
+/// pointer-identity dependency checks and no-op drop / deeply-`Freeze` classification.
+pub(crate) fn run_with_rcfree(
+    table: &mut BTreeMap<JsName, LinkItem>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    live: &BTreeSet<JsName>,
+    items: &ItemIndex,
+    heap: &HeapPlan,
+    committed_rcfree: &BTreeSet<mires_object::jir::semantic::TypeId>,
+) -> ReactMemoOutcome {
     let presence = scan_presence(table, funcs, live);
     let mut stats = ReactMemoPassStats::default();
-    let mut touched =
-        if presence.has(ReactMemoPresence::BOX_NEW) && presence.has(ReactMemoPresence::SLOT_SET) {
-            let (zc_touched, zc_slots) =
-                zero_copy::elide_memo_host_box_clones_with_count(table, funcs, live, items, heap);
-            stats.zero_copy_slots = zc_slots;
-            zc_touched
-        } else {
-            BTreeSet::new()
-        };
+    let mut touched = if presence.has(ReactMemoPresence::BOX_NEW)
+        && presence.has(ReactMemoPresence::SLOT_SET)
+    {
+        let (zc_touched, zc_slots) = zero_copy::elide_memo_host_box_clones_with_count_and_rcfree(
+            table,
+            funcs,
+            live,
+            items,
+            heap,
+            committed_rcfree,
+        );
+        stats.zero_copy_slots = zc_slots;
+        zc_touched
+    } else {
+        BTreeSet::new()
+    };
     // Unbox plain Copy-scalar `HostBox<T>` handles BEFORE `analyze_program` / `scopes` so
     // `BoxNew(scalar)` becomes `RawToJs(scalar)` first and cannot be wrapped in a dead `c(N)`
     // `BoxAlloc` memo scope caching a primitive constant.
@@ -239,7 +267,14 @@ pub(crate) fn run(
             | ReactMemoPresence::REACT_HOOK
             | ReactMemoPresence::ISLAND_DISPATCH_MARKER,
     ) {
-        let facts = analysis::analyze_program(table, funcs, live, items);
+        let facts = analysis::analyze_program_with_rcfree(
+            table,
+            funcs,
+            live,
+            items,
+            Some(heap),
+            committed_rcfree,
+        );
         if presence.has(ReactMemoPresence::REACT_HOOK) {
             let (ch_touched, ch_count) = custom_hooks::memoize_custom_hooks_with_stats(
                 table, funcs, live, items, heap, &facts,
@@ -247,18 +282,24 @@ pub(crate) fn run(
             stats.custom_hooks_memoized = ch_count;
             touched.extend(ch_touched);
         }
-        if presence.has(ReactMemoPresence::MEMO_CACHE_ALLOC) {
+        if presence.has(ReactMemoPresence::MEMO_CACHE_ALLOC | ReactMemoPresence::REACT_HOOK) {
             let (sc_touched, sc_counts) = scopes::memoize_c0_components_keeping_empty(
                 table, funcs, live, items, heap, &facts,
             );
             stats.memo_scopes_by_fn = sc_counts;
             touched.extend(sc_touched);
         }
-        if presence.has(ReactMemoPresence::MEMO_CACHE_ALLOC)
+        if (presence.has(ReactMemoPresence::MEMO_CACHE_ALLOC)
+            || !stats.memo_scopes_by_fn.is_empty())
             && presence.has(ReactMemoPresence::BOX_NEW)
         {
-            let (cb_touched, cb_counts) =
-                callbacks::stabilize_event_only_callbacks_with_counts(table, funcs, live, items);
+            let (cb_touched, cb_counts) = callbacks::stabilize_event_only_callbacks_with_counts(
+                table,
+                funcs,
+                live,
+                items,
+                &facts.element_ctors,
+            );
             stats.callbacks_by_fn = cb_counts;
             touched.extend(cb_touched);
         }
@@ -269,6 +310,7 @@ pub(crate) fn run(
             touched.extend(kl_touched);
             touched.extend(scopes::strip_unused_c0_anchors(table, funcs, &facts));
         }
+        eq_synth::wrap_module_cached_sentinels(table, funcs, &touched);
         if presence.has(ReactMemoPresence::ISLAND_DISPATCH_MARKER) {
             let island_out = island::run_with_report(table, funcs, live, items, &facts, &stats);
             touched.extend(island_out.touched);
@@ -298,7 +340,7 @@ pub(crate) fn run(
     ReactMemoOutcome { touched, report }
 }
 
-fn sole_returning_direct_callee(func: &Func, interns: &Interns) -> Option<JsName> {
+pub(super) fn sole_returning_direct_callee(func: &Func, interns: &Interns) -> Option<JsName> {
     let doms = Dominators::of(func);
     let du = common::build_defs_and_uses(func);
     let mut param_loc: BTreeMap<ValueId, (RBlockId, usize)> = BTreeMap::new();

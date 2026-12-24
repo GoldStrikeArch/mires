@@ -31,6 +31,7 @@ pub(crate) mod chunk_shape;
 mod containers;
 mod isolation;
 pub(crate) mod partition_facts;
+mod unboxed_box;
 
 #[cfg(test)]
 #[expect(
@@ -51,7 +52,10 @@ use mires_object::jir::interns::Interns;
 use mires_object::jir::semantic::{
     BodySemantic, CallSemantic, CastKind, ConstTree, DefinitionId, DropGlue, StandardOperation,
 };
-use mires_object::jir::types::{AdtKind, FloatWidth, IntWidth, TypeId, TypeKind, TypeTable};
+use mires_object::jir::types::{
+    AdtKind, BoundaryKind, FloatWidth, IntWidth, RepresentationCandidate, TypeId, TypeKind,
+    TypeTable,
+};
 use mires_object::object::ItemKind;
 
 use crate::analysis::byte_views::{
@@ -77,11 +81,13 @@ pub use containers::{
     filter_ptr_world_escaped_fields, filter_smi_u32_fields_post_ssa,
     filter_split_i64_fields_post_ssa, global_vec_elem_ty, is_direct_global_vec_ty,
     is_global_vec_drop_glue, is_global_vec_ty, is_noop_global_vec_drop_glue,
-    is_noop_global_vec_drop_glue_with_rcfree, is_string_drop_glue, is_unsafe_cell_descriptor,
-    is_vec_len_field, native_vec_drop_glue_elem, native_vec_ta_kind, peeled_typed_array_kind,
+    is_noop_global_vec_drop_glue_with_rcfree, is_string_drop_glue,
+    is_trivial_copy_primitive_vec_elem, is_unsafe_cell_descriptor, is_vec_len_field,
+    native_vec_drop_glue_elem, native_vec_ta_kind, peeled_typed_array_kind,
     ta_zero_is_numeric_zero, ty_effectively_needs_drop, ty_effectively_needs_drop_for_heap,
     view_final_struct_field, NoopVecDropPolicy,
 };
+pub use unboxed_box::drop_targets_unboxed_box;
 
 use array_identity::{compute_identity_free_array_params, compute_windowed_chunk_slice_params};
 pub(crate) use array_identity::{
@@ -92,15 +98,24 @@ use boxes::{
     BoxScanAcc, BoxScanEnv,
 };
 use containers::{
-    collect_embedded_arr_vecs, collect_unowned_vec_consumers, collect_vec_internals_uses,
-    func_uses_string_internals, rc_alloc_slice_item_tys, scan_func_for_packed_arr_vecs_cached,
-    vec_resize_is_ta, EmbeddedArrVecCache,
+    bare_eligible_vec_ty, collect_adt_contained_smi_vecs, collect_embedded_arr_vecs,
+    collect_embedded_smi_vecs, collect_unowned_vec_consumers, collect_vec_internals_uses,
+    func_uses_string_internals, rc_alloc_slice_item_tys, scan_func_for_bare_arr_vecs_cached,
+    scan_func_for_packed_arr_vecs_cached, scan_func_for_smi_arr_vecs_cached,
+    scan_func_for_smi_stack_vecs, EmbeddedArrVecCache, EmbeddedSmiVecCache,
 };
-pub(crate) use containers::{is_raw_vec_drop_glue, vec_item_ty};
+pub(crate) use containers::{
+    is_raw_vec_drop_glue, ty_drop_is_std_container_only, vec_item_ty, vec_method_intercept,
+    VecMethodIntercept,
+};
 pub(crate) use isolation::leaf_unsized_tail_ty;
 use isolation::{
     func_has_unsized_dyn_byte_access, scan_func_for_conversion_hooks_and_addr_taken,
     verify_tier_a_isolation, ConversionHookFlags, TierAIsolation,
+};
+use unboxed_box::{
+    collect_embedded_global_boxes, is_global_box_ty, scan_func_for_unboxed_boxes_cached,
+    solve_unboxed_box_types, EmbeddedGlobalBoxCache, UnboxedBoxMeta, UnboxedBoxScanOut,
 };
 
 pub(super) fn debug_enabled() -> bool {
@@ -645,6 +660,17 @@ pub struct HeapPlan {
     /// everywhere (never observes `.capacity()`, raw pointers `as_ptr`/`as_mut_ptr`,
     /// `from_raw_parts`, `grow_one`, direct `.len` mutation, or `Const`/`Static` frozen `_nv_ea`).
     pub(in crate::analysis::heap) packed_arr_vec_types: BTreeSet<TypeId>,
+    /// Global `Vec<i32, Global>` / `Vec<u32, Global>` types stored inside recursive or `Rc`/`Arc`-
+    /// shared ADTs and cloned via `Vec::clone`/`[T]::to_vec`, promoted to dense `PACKED_SMI` JS
+    /// `Array` storage instead of `Int32Array`/`Uint32Array` (eliminating TypedArray overhead on
+    /// small copy-on-write node chunks while keeping bulk/streaming numeric `Vec`s on TypedArrays).
+    pub(in crate::analysis::heap) smi_arr_vec_types: BTreeSet<TypeId>,
+    /// Strict fail-closed subset of `packed_arr_vec_types ∪ smi_arr_vec_types` whose `{ buf, len }`
+    /// JS object wrapper is erased completely to a bare JS `Array` (`arr` with `arr.length`).
+    pub(in crate::analysis::heap) bare_arr_vec_types: BTreeSet<TypeId>,
+    /// Unpeeled `Box<T, Global>` types proven safe to represent as bare indirect JS objects `T`
+    /// (zero `{ $b: [val], $o: 0 }` wrapper; `Option<Box<T>>` lowers to `T | null`).
+    pub(in crate::analysis::heap) unboxed_box_types: BTreeSet<TypeId>,
     /// Per-function bitmask (bits `0..64`) of parameters proven never to observe pointer identity
     /// (`===`, `ptr_eq`, `addr`, `offset_from`, `unwindow`, `dealloc`, `transmute`, or escape via
     /// return/global/opaque call). Used by `ptr.rs::all_array_refs_identity_free` so `&[E; N]`
@@ -701,6 +727,9 @@ pub struct HeapFacadeKey<'a> {
     pub raw_field_projected_non_adt_keys: &'a BTreeSet<NonAdtBoxKey>,
     pub observed_zst_fields: &'a TrackedSet<ZstKey>,
     pub packed_arr_vec_types: &'a BTreeSet<TypeId>,
+    pub smi_arr_vec_types: &'a BTreeSet<TypeId>,
+    pub bare_arr_vec_types: &'a BTreeSet<TypeId>,
+    pub unboxed_box_types: &'a BTreeSet<TypeId>,
     pub smi_u32_fields: &'a BTreeSet<(TypeId, u32)>,
     pub split_i64_fields: &'a BTreeSet<(TypeId, u32)>,
     pub addr_free_ref_params: &'a AddrFreeRefParams,
@@ -738,6 +767,9 @@ impl HeapFacadeKey<'_> {
             raw_field_projected_defs: _,
             raw_field_projected_non_adt_keys: _,
             packed_arr_vec_types: _,
+            smi_arr_vec_types: _,
+            bare_arr_vec_types: _,
+            unboxed_box_types: _,
             smi_u32_fields: _,
             split_i64_fields: _,
             addr_free_ref_params: _,
@@ -888,6 +920,9 @@ pub static DEFAULT_HEAP_PLAN: HeapPlan = HeapPlan {
     smi_u32_fields: BTreeSet::new(),
     split_i64_fields: BTreeSet::new(),
     packed_arr_vec_types: BTreeSet::new(),
+    smi_arr_vec_types: BTreeSet::new(),
+    bare_arr_vec_types: BTreeSet::new(),
+    unboxed_box_types: BTreeSet::new(),
     identity_free_array_params: BTreeMap::new(),
     addr_free_ref_params: AddrFreeRefParams::empty(),
     unsize_vtables: BTreeMap::new(),
@@ -1008,6 +1043,9 @@ impl HeapPlan {
             smi_u32_fields,
             split_i64_fields,
             packed_arr_vec_types,
+            smi_arr_vec_types,
+            bare_arr_vec_types,
+            unboxed_box_types,
             // Recomputed deterministically per partition (or whole-program under `program_b1_key`)
             // in Stage 2 after Phase O; never populated in Stage 1's `plan.heap`.
             identity_free_array_params: _,
@@ -1029,6 +1067,9 @@ impl HeapPlan {
             raw_field_projected_non_adt_keys,
             observed_zst_fields,
             packed_arr_vec_types,
+            smi_arr_vec_types,
+            bare_arr_vec_types,
+            unboxed_box_types,
             smi_u32_fields,
             split_i64_fields,
             addr_free_ref_params,
@@ -1172,6 +1213,26 @@ impl HeapPlan {
     #[inline]
     pub fn packed_arr_vec_types(&self) -> &BTreeSet<TypeId> {
         &self.packed_arr_vec_types
+    }
+
+    /// Global `Vec<i32, Global>` / `Vec<u32, Global>` types promoted to dense `PACKED_SMI` JS Arrays.
+    #[inline]
+    pub fn smi_arr_vec_types(&self) -> &BTreeSet<TypeId> {
+        &self.smi_arr_vec_types
+    }
+
+    /// Strict fail-closed subset of `packed_arr_vec_types ∪ smi_arr_vec_types` lowered directly
+    /// to bare JS `Array`s (`arr`) without a `{ buf, len }` wrapper.
+    #[cfg(test)]
+    #[inline]
+    pub fn bare_arr_vec_types(&self) -> &BTreeSet<TypeId> {
+        &self.bare_arr_vec_types
+    }
+
+    /// Unpeeled `Box<T, Global>` types lowered as bare `T` (`Option<Box<T>>` -> `T | null`).
+    #[inline]
+    pub fn unboxed_box_types(&self) -> &BTreeSet<TypeId> {
+        &self.unboxed_box_types
     }
 
     /// Per-function bitmask (bits `0..64`) of identity-free array parameters.
@@ -1326,65 +1387,120 @@ impl HeapPlan {
         if self.boxed_defs.is_all() || self.boxed_non_adt_keys.is_all() {
             return true;
         }
-        let mut needed = false;
-        table.visit_types(
-            ty,
-            mires_object::jir::types::TypeWalk::ByValue,
-            &mut |cur| {
-                if needed {
-                    return;
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![ty];
+        while let Some(cur) = stack.pop() {
+            if !seen.insert(cur) {
+                continue;
+            }
+            let peeled = table.peeled(cur);
+            if table.unsized_tail(peeled).is_some() {
+                return true;
+            }
+            let cur_desc = table.get(cur);
+            if let Some(TypeKind::Adt { def, .. }) = cur_desc.map(|d| &d.kind) {
+                if self.boxed_defs.contains(def) || self.raw_field_projected_defs.contains(def) {
+                    return true;
                 }
-                let peeled = table.peeled(cur);
-                if table.unsized_tail(peeled).is_some() {
-                    needed = true;
-                    return;
+            }
+            let Some(peeled_desc) = table.get(peeled) else {
+                return true;
+            };
+            match &peeled_desc.kind {
+                TypeKind::Adt {
+                    kind: AdtKind::Opaque,
+                    ..
+                } => return true,
+                TypeKind::Adt { def, args, .. } => {
+                    if self.boxed_defs.contains(def) || self.raw_field_projected_defs.contains(def)
+                    {
+                        return true;
+                    }
+                    // Skip internal Rust storage fields of native JS containers (`Map`/`Set`/
+                    // `BTreeMap`/`String`/`Vec`): those private backing fields (`Vec`s / `RawVec`
+                    // / `BTree` `Root`) are never exposed as JS sub-objects, and calling
+                    // `_track_field` on a native JS `Map`/`Set` pollutes its hidden class with an
+                    // own Symbol property. Retain public `BuildHasher` / custom allocator type
+                    // args in case an uncommitted container's `hasher()`/`allocator()` is boxed.
+                    let bk = cur_desc.map_or(peeled_desc.boundary_kind(), |d| d.boundary_kind());
+                    let cand = cur_desc.map_or(peeled_desc.candidate(), |d| d.candidate());
+                    if matches!(bk, BoundaryKind::HostHashMap | BoundaryKind::HostHashSet)
+                        || (cand == RepresentationCandidate::String && self.native_string_enabled())
+                        || (cand == RepresentationCandidate::Vec
+                            && self.is_native_vec_ty(table, cur))
+                    {
+                        continue;
+                    }
+                    if matches!(bk, BoundaryKind::StdHashMap | BoundaryKind::BTreeMap)
+                        || cand == RepresentationCandidate::BTreeMap
+                    {
+                        if let Some(&extra_ty) = args.get(2) {
+                            stack.push(extra_ty);
+                        }
+                        continue;
+                    }
+                    if matches!(bk, BoundaryKind::StdHashSet | BoundaryKind::BTreeSet) {
+                        if let Some(&extra_ty) = args.get(1) {
+                            stack.push(extra_ty);
+                        }
+                        continue;
+                    }
                 }
-                match table.get(peeled).map(|d| &d.kind) {
-                    Some(TypeKind::Adt {
-                        kind: mires_object::jir::types::AdtKind::Opaque,
-                        ..
-                    }) => {
-                        needed = true;
+                TypeKind::Array { element, .. } => {
+                    if !table.is_zst(*element) {
+                        return true;
                     }
-                    Some(TypeKind::Adt { def, .. }) => {
-                        if self.boxed_defs.contains(def)
-                            || self.raw_field_projected_defs.contains(def)
-                        {
-                            needed = true;
-                        }
-                    }
-                    Some(TypeKind::Array { element, .. }) => {
-                        if !table.is_zst(*element) {
-                            needed = true;
-                        }
-                    }
-                    Some(
-                        TypeKind::Tuple(_)
-                        | TypeKind::Closure { .. }
-                        | TypeKind::Coroutine(_)
-                        | TypeKind::CoroutineClosure { .. },
-                    ) if non_adt_box_key(table, peeled).is_none_or(|key| {
+                }
+                TypeKind::Tuple(_)
+                | TypeKind::Closure { .. }
+                | TypeKind::Coroutine(_)
+                | TypeKind::CoroutineClosure { .. }
+                    if non_adt_box_key(table, peeled).is_none_or(|key| {
                         self.boxed_non_adt_keys.contains(&key)
                             || self.raw_field_projected_non_adt_keys.contains(&key)
                     }) =>
-                    {
-                        needed = true;
-                    }
-                    Some(
-                        TypeKind::Dynamic { .. }
-                        | TypeKind::Opaque
-                        | TypeKind::Foreign(_)
-                        | TypeKind::Slice(_)
-                        | TypeKind::Str,
-                    )
-                    | None => {
-                        needed = true;
-                    }
-                    _ => {}
+                {
+                    return true;
                 }
-            },
-        );
-        needed
+                TypeKind::Dynamic { .. }
+                | TypeKind::Opaque
+                | TypeKind::Foreign(_)
+                | TypeKind::Slice(_)
+                | TypeKind::Str => return true,
+                _ => {}
+            }
+            let Some(desc) = cur_desc else {
+                continue;
+            };
+            match &desc.kind {
+                TypeKind::Tuple(elements) => {
+                    stack.extend(elements.iter().rev().copied());
+                }
+                TypeKind::Array { element, .. }
+                | TypeKind::Slice(element)
+                | TypeKind::Pattern(element) => stack.push(*element),
+                TypeKind::Adt { kind, .. } => match kind {
+                    AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                        stack.extend(fields.iter().rev().map(|f| f.ty));
+                    }
+                    AdtKind::Enum { variants, .. } => {
+                        for variant in variants.iter().rev() {
+                            stack.extend(variant.fields.iter().rev().map(|f| f.ty));
+                        }
+                    }
+                    AdtKind::Opaque => {}
+                },
+                TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
+                    stack.extend(upvars.iter().rev().copied());
+                }
+                TypeKind::Coroutine(coro) => {
+                    stack.extend(coro.saved_locals.iter().rev().map(|s| s.ty));
+                    stack.extend(coro.upvars.iter().rev().copied());
+                }
+                _ => {}
+            }
+        }
+        false
     }
 
     /// Whether whole-element slot writes to `ty` must overwrite the existing JS object in place
@@ -1537,12 +1653,41 @@ impl HeapPlan {
         }
     }
 
-    /// Whether `vec_ty` (a non-ZST, non-TypedArray `Vec<T, Global>`) is proven safe for dense
-    /// `PACKED_ELEMENTS` JS Array storage (`v.buf.length === v.len`, push via `v.buf.push(x)`,
-    /// pop via `v.buf.pop()`).
+    /// Whether `vec_ty` (a non-ZST `Vec<T, Global>`) is proven safe for dense `PACKED_ELEMENTS`
+    /// or `PACKED_SMI_ELEMENTS` JS Array storage (`v.buf.length === v.len`, push via
+    /// `v.buf.push(x)`, pop via `v.buf.pop()`).
     pub fn is_packed_arr_vec(&self, table: &TypeTable, vec_ty: TypeId) -> bool {
+        let peeled = table.peeled(vec_ty);
         self.is_native_vec_ty(table, vec_ty)
-            && self.packed_arr_vec_types.contains(&table.peeled(vec_ty))
+            && (self.packed_arr_vec_types.contains(&peeled)
+                || self.smi_arr_vec_types.contains(&peeled))
+    }
+
+    /// Whether `vec_ty` (`Vec<i32, Global>` or `Vec<u32, Global>`) is promoted to a dense
+    /// `PACKED_SMI` JS `Array` instead of an `Int32Array` / `Uint32Array`.
+    pub fn is_smi_arr_vec(&self, table: &TypeTable, vec_ty: TypeId) -> bool {
+        self.is_native_vec_ty(table, vec_ty)
+            && self.smi_arr_vec_types.contains(&table.peeled(vec_ty))
+    }
+
+    /// Whether `vec_ty` (a `packed_arr_vec_types` or `smi_arr_vec_types` `Vec<T, Global>`) has its
+    /// `{ buf, len }` JS object wrapper erased completely to a bare JS `Array` (`arr`).
+    pub fn is_bare_arr_vec(&self, table: &TypeTable, vec_ty: TypeId) -> bool {
+        let peeled = table.peeled(vec_ty);
+        self.is_packed_arr_vec(table, vec_ty) && self.bare_arr_vec_types.contains(&peeled)
+    }
+
+    /// Whether unpeeled `ty` (`Box<T, Global>`) is represented as bare `T` without a 1-element
+    /// `{ $b: [val], $o: 0 }` slot wrapper.
+    ///
+    /// Matches **unpeeled** `ty` (never `table.peeled(ty)`) so raw pointers, `NonNull<T>`, and
+    /// `Unique<T>` sharing the same peeled pointer type are never conflated.
+    #[inline]
+    pub fn is_unboxed_box_ty(&self, table: &TypeTable, ty: TypeId) -> bool {
+        self.typed_heap_mode.is_unregistered()
+            && !self.unboxed_box_types.is_empty()
+            && self.unboxed_box_types.contains(&ty)
+            && is_global_box_ty(table, ty)
     }
 
     /// Whether any Tier-A native heap/string/vec lowering mode is enabled.
@@ -1624,6 +1769,9 @@ impl HeapPlan {
             smi_u32_fields: BTreeSet::new(),
             split_i64_fields: BTreeSet::new(),
             packed_arr_vec_types: BTreeSet::new(),
+            smi_arr_vec_types: BTreeSet::new(),
+            bare_arr_vec_types: BTreeSet::new(),
+            unboxed_box_types: BTreeSet::new(),
             identity_free_array_params: BTreeMap::new(),
             addr_free_ref_params: AddrFreeRefParams::empty(),
             unsize_vtables: BTreeMap::new(),
@@ -1742,6 +1890,21 @@ impl HeapPlan {
         self
     }
 
+    pub fn with_smi_arr_vec_types(mut self, types: BTreeSet<TypeId>) -> Self {
+        self.smi_arr_vec_types = types;
+        self
+    }
+
+    pub fn with_bare_arr_vec_types(mut self, types: BTreeSet<TypeId>) -> Self {
+        self.bare_arr_vec_types = types;
+        self
+    }
+
+    pub fn with_unboxed_box_types(mut self, types: BTreeSet<TypeId>) -> Self {
+        self.unboxed_box_types = types;
+        self
+    }
+
     pub fn with_smi_u32_fields(mut self, fields: BTreeSet<(TypeId, u32)>) -> Self {
         self.smi_u32_fields = fields;
         self
@@ -1792,7 +1955,9 @@ impl<F: std::borrow::Borrow<Func>> ReachPolicy<JsName> for FilterReprPolicy<'_, 
                 && is_global_vec_drop_glue(Some(item))
                 && containers::vec_item_ty(Some(item))
                     .is_some_and(|vt| self.heap.is_native_vec_ty(&interns.types, vt));
-            for callee in jir_callees(func, interns, self.op_policy) {
+            for callee in jir_callees(func, interns, self.op_policy, |vt| {
+                !self.heap.is_native_vec_ty(&interns.types, vt)
+            }) {
                 let target_item = self.table.get(callee);
                 if vec_drop_is_native && is_raw_vec_drop_glue(target_item) {
                     continue;
@@ -2412,6 +2577,15 @@ struct HeapReachState<'a, F> {
     addr_taken_items: BTreeSet<JsName>,
     packed_arr_candidates: BTreeSet<TypeId>,
     packed_arr_disqualified: TrackedSet<TypeId>,
+    smi_arr_adt_contained: BTreeSet<TypeId>,
+    smi_arr_cloned: BTreeSet<TypeId>,
+    smi_arr_stack_pushed: BTreeSet<TypeId>,
+    smi_arr_stack_popped: BTreeSet<TypeId>,
+    smi_arr_stack_bulk: BTreeSet<TypeId>,
+    smi_arr_disqualified: TrackedSet<TypeId>,
+    bare_arr_disqualified: TrackedSet<TypeId>,
+    unboxed_box_candidates: BTreeMap<TypeId, UnboxedBoxMeta>,
+    unboxed_box_disqualified: TrackedSet<TypeId>,
     solved_addr_free: addr_free::SolvedAddrFreeRefParams,
     scanned_funcs: BTreeSet<JsName>,
 }
@@ -2431,6 +2605,15 @@ pub(super) struct ReachOutcome {
     pub(super) addr_taken_items: BTreeSet<JsName>,
     packed_arr_candidates: BTreeSet<TypeId>,
     packed_arr_disqualified: TrackedSet<TypeId>,
+    smi_arr_adt_contained: BTreeSet<TypeId>,
+    smi_arr_cloned: BTreeSet<TypeId>,
+    smi_arr_stack_pushed: BTreeSet<TypeId>,
+    smi_arr_stack_popped: BTreeSet<TypeId>,
+    smi_arr_stack_bulk: BTreeSet<TypeId>,
+    smi_arr_disqualified: TrackedSet<TypeId>,
+    bare_arr_disqualified: TrackedSet<TypeId>,
+    unboxed_box_candidates: BTreeMap<TypeId, UnboxedBoxMeta>,
+    unboxed_box_disqualified: TrackedSet<TypeId>,
     solved_addr_free: addr_free::SolvedAddrFreeRefParams,
 }
 
@@ -2511,6 +2694,59 @@ impl ReachOutcome {
         } else {
             BTreeSet::new()
         };
+        let smi_arr_vec_types = if native_vec_enabled
+            && self.byte_views.proxy_free()
+            && !has_fallback_fn
+            && !self.smi_arr_disqualified.is_all()
+        {
+            let mut eligible: BTreeSet<TypeId> = self
+                .smi_arr_adt_contained
+                .into_iter()
+                .filter(|ty| self.smi_arr_cloned.contains(ty))
+                .collect();
+            for ty in self.smi_arr_stack_pushed {
+                if self.smi_arr_stack_popped.contains(&ty) && !self.smi_arr_stack_bulk.contains(&ty)
+                {
+                    eligible.insert(ty);
+                }
+            }
+            eligible
+                .into_iter()
+                .filter(|ty| {
+                    !self.smi_arr_disqualified.contains(ty)
+                        && !self.vec_internally_accessed.contains(ty)
+                        && !vec_from_raw_disqualified.contains(ty)
+                })
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        let bare_arr_vec_types =
+            if native_vec_enabled && !has_fallback_fn && !self.bare_arr_disqualified.is_all() {
+                packed_arr_vec_types
+                    .iter()
+                    .chain(smi_arr_vec_types.iter())
+                    .copied()
+                    .filter(|ty| !self.bare_arr_disqualified.contains(ty))
+                    .collect()
+            } else {
+                BTreeSet::new()
+            };
+        let unboxed_box_types = if typed_heap_mode.is_unregistered()
+            && !effective_raw_alloc.any()
+            && !has_fallback_fn
+            && !self.flags.has(HeapReachFlags::NATIVE_VEC_FROM_RAW_PARTS)
+            && vec_from_raw_disqualified.is_empty()
+        {
+            solve_unboxed_box_types(
+                &self.unboxed_box_candidates,
+                &self.unboxed_box_disqualified,
+                &boxes.boxed_defs,
+                &boxes.raw_field_projected_defs,
+            )
+        } else {
+            BTreeSet::new()
+        };
         let has_int_to_ptr = self.flags.effective_has_int_to_ptr();
         let world2_mode = World2Mode::compute(self.flags.world2_demand(default_allocator));
         debug_assert_eq!(self.typed_heap_enabled, typed_heap_mode.is_unregistered());
@@ -2545,6 +2781,9 @@ impl ReachOutcome {
             smi_u32_fields: BTreeSet::new(),
             split_i64_fields: BTreeSet::new(),
             packed_arr_vec_types,
+            smi_arr_vec_types,
+            bare_arr_vec_types,
+            unboxed_box_types,
             identity_free_array_params: BTreeMap::new(),
             addr_free_ref_params,
             unsize_vtables,
@@ -2655,7 +2894,9 @@ impl<'a, F: std::borrow::Borrow<Func>> HeapReachState<'a, F> {
         }
         // Traverse callees from JIR so we skip dead fallback bodies of intercepted hooks when
         // enabled.
-        for callee in jir_callees(func, interns, self.op_policy) {
+        for callee in jir_callees(func, interns, self.op_policy, |vt| {
+            self.disqualified_vecs.contains(&vt)
+        }) {
             let target_entry = self.table.get_key_value(callee);
             let target_item = target_entry.map(|(_, v)| v);
             if self.op_policy.native_string() && is_string_drop_glue(target_item) {
@@ -2806,6 +3047,12 @@ impl<'a, F: std::borrow::Borrow<Func>> HeapReachState<'a, F> {
     }
 
     fn visit_fallback_item(&mut self, name: &JsName, item: &LinkItem, next_non_rc: bool) {
+        // Weak `getrandom` fallbacks only fill an existing byte buffer via
+        // `__rt.js_getrandom_bytes` and never allocate, free, retype, or touch Rust heap/array
+        // internals; do not poison `HAS_FALLBACK_FN` or `packed_arr_disqualified`.
+        if crate::link::compile::is_weak_getrandom_fallback(item) {
+            return;
+        }
         // Non-JIR or declined item: scan JS conservatively.
         if self.scanned_funcs.insert(name.clone()) {
             if item.kind == ItemKind::Fn {
@@ -2895,9 +3142,41 @@ impl<'a, F: std::borrow::Borrow<Func>> HeapReachState<'a, F> {
                 }
                 self.flags.set(HeapReachFlags::STRING_INTERNALLY_ACCESSED);
             }
+            if self.op_policy.typed_heap() {
+                match item.kind {
+                    ItemKind::Fn => {
+                        self.unboxed_box_disqualified.mark_all();
+                    }
+                    ItemKind::Static => {
+                        if let (Some(static_body), Some(interns)) = (
+                            item.jir.body().and_then(|b| b.as_static()),
+                            item.jir.interns(),
+                        ) {
+                            if let Some(set) = self.unboxed_box_disqualified.exact_mut() {
+                                collect_embedded_global_boxes(&interns.types, static_body.ty, set);
+                            }
+                        } else {
+                            self.unboxed_box_disqualified.mark_all();
+                        }
+                    }
+                    ItemKind::Vtable => {
+                        if let (Some(vt), Some(interns)) = (
+                            item.jir.body().and_then(|b| b.as_vtable()),
+                            item.jir.interns(),
+                        ) {
+                            if is_global_box_ty(&interns.types, vt.concrete) {
+                                self.unboxed_box_disqualified.insert(vt.concrete);
+                            }
+                        }
+                    }
+                    ItemKind::Alloc | ItemKind::Const | ItemKind::Import => {}
+                }
+            }
             if self.op_policy.native_vec() {
                 if item.kind == ItemKind::Fn {
                     self.packed_arr_disqualified.mark_all();
+                    self.smi_arr_disqualified.mark_all();
+                    self.bare_arr_disqualified.mark_all();
                     if item.debug_path.contains("alloc::vec")
                         || item.name.as_str().contains("alloc$vec$")
                         || item.js.contains(".buf")
@@ -2919,8 +3198,24 @@ impl<'a, F: std::borrow::Borrow<Func>> HeapReachState<'a, F> {
                         if let Some(set) = self.packed_arr_disqualified.exact_mut() {
                             collect_embedded_arr_vecs(&interns.types, interns, static_body.ty, set);
                         }
+                        if let Some(set) = self.smi_arr_disqualified.exact_mut() {
+                            collect_embedded_smi_vecs(&interns.types, interns, static_body.ty, set);
+                        }
                     } else if item.js.contains("_nv_ea") || item.js.contains(".buf") {
                         self.packed_arr_disqualified.mark_all();
+                        self.smi_arr_disqualified.mark_all();
+                        self.bare_arr_disqualified.mark_all();
+                    }
+                } else if item.kind == ItemKind::Vtable {
+                    if let (Some(vt), Some(interns)) = (
+                        item.jir.body().and_then(|b| b.as_vtable()),
+                        item.jir.interns(),
+                    ) {
+                        if let Some(vec_ty) =
+                            bare_eligible_vec_ty(&interns.types, interns, vt.concrete)
+                        {
+                            self.bare_arr_disqualified.insert(vec_ty);
+                        }
                     }
                 }
             }
@@ -2971,6 +3266,13 @@ impl<'a, F: std::borrow::Borrow<Func>> HeapReachState<'a, F> {
                         }
                     }
                 }
+                if self.op_policy.native_vec() {
+                    collect_adt_contained_smi_vecs(
+                        ty_table,
+                        interns,
+                        &mut self.smi_arr_adt_contained,
+                    );
+                }
                 map
             });
         }
@@ -2994,6 +3296,7 @@ impl<'a, F: std::borrow::Borrow<Func>> HeapReachState<'a, F> {
         );
         let skip_native_string = self.op_policy.native_string();
         let skip_native_vec = self.op_policy.native_vec();
+        let typed_heap_enabled = self.op_policy.typed_heap();
         let n_chunks = (crate::par::num_threads() * 4).clamp(1, jir_items.len().max(1));
         let chunk_size = jir_items.len().div_ceil(n_chunks);
         let chunks: Vec<std::ops::Range<usize>> = (0..jir_items.len())
@@ -3030,6 +3333,8 @@ impl<'a, F: std::borrow::Borrow<Func>> HeapReachState<'a, F> {
                         table,
                         skip_native_string,
                         skip_native_vec,
+                        typed_heap_enabled,
+                        pod_flat,
                     },
                     &mut local,
                 );
@@ -3075,6 +3380,22 @@ impl<'a, F: std::borrow::Borrow<Func>> HeapReachState<'a, F> {
             .extend(partial.packed_arr_candidates);
         self.packed_arr_disqualified
             .extend_exact(partial.packed_arr_disqualified);
+        self.smi_arr_cloned.extend(partial.smi_arr_cloned);
+        self.smi_arr_stack_pushed
+            .extend(partial.smi_arr_stack_pushed);
+        self.smi_arr_stack_popped
+            .extend(partial.smi_arr_stack_popped);
+        self.smi_arr_stack_bulk.extend(partial.smi_arr_stack_bulk);
+        self.smi_arr_disqualified
+            .extend_exact(partial.smi_arr_disqualified);
+        let _ = partial.has_react_memo_anchor;
+        self.bare_arr_disqualified
+            .extend_exact(partial.bare_arr_disqualified);
+        for (box_ty, meta) in partial.unboxed_box_candidates {
+            self.unboxed_box_candidates.entry(box_ty).or_insert(meta);
+        }
+        self.unboxed_box_disqualified
+            .extend_exact(partial.unboxed_box_disqualified);
     }
 
     fn into_outcome(self) -> ReachOutcome {
@@ -3093,6 +3414,15 @@ impl<'a, F: std::borrow::Borrow<Func>> HeapReachState<'a, F> {
             addr_taken_items: self.addr_taken_items,
             packed_arr_candidates: self.packed_arr_candidates,
             packed_arr_disqualified: self.packed_arr_disqualified,
+            smi_arr_adt_contained: self.smi_arr_adt_contained,
+            smi_arr_cloned: self.smi_arr_cloned,
+            smi_arr_stack_pushed: self.smi_arr_stack_pushed,
+            smi_arr_stack_popped: self.smi_arr_stack_popped,
+            smi_arr_stack_bulk: self.smi_arr_stack_bulk,
+            smi_arr_disqualified: self.smi_arr_disqualified,
+            bare_arr_disqualified: self.bare_arr_disqualified,
+            unboxed_box_candidates: self.unboxed_box_candidates,
+            unboxed_box_disqualified: self.unboxed_box_disqualified,
             solved_addr_free: self.solved_addr_free,
         }
     }
@@ -3109,7 +3439,18 @@ struct JirScanChunk<'a> {
     addr_taken_items: BTreeSet<JsName>,
     packed_arr_candidates: BTreeSet<TypeId>,
     packed_arr_disqualified: BTreeSet<TypeId>,
+    smi_arr_cloned: BTreeSet<TypeId>,
+    smi_arr_stack_pushed: BTreeSet<TypeId>,
+    smi_arr_stack_popped: BTreeSet<TypeId>,
+    smi_arr_stack_bulk: BTreeSet<TypeId>,
+    smi_arr_disqualified: BTreeSet<TypeId>,
+    bare_arr_disqualified: BTreeSet<TypeId>,
+    has_react_memo_anchor: bool,
+    unboxed_box_candidates: BTreeMap<TypeId, UnboxedBoxMeta>,
+    unboxed_box_disqualified: BTreeSet<TypeId>,
     embedded_arr_vec_cache: EmbeddedArrVecCache<'a>,
+    embedded_smi_vec_cache: EmbeddedSmiVecCache<'a>,
+    embedded_box_cache: EmbeddedGlobalBoxCache<'a>,
 }
 
 struct JirItemScanCtx<'a> {
@@ -3119,6 +3460,8 @@ struct JirItemScanCtx<'a> {
     table: &'a BTreeMap<JsName, LinkItem>,
     skip_native_string: bool,
     skip_native_vec: bool,
+    typed_heap_enabled: bool,
+    pod_flat: Option<&'a PodFlatPlan>,
 }
 
 fn scan_jir_item_into_chunk<'a>(ctx: JirItemScanCtx<'a>, local: &mut JirScanChunk<'a>) {
@@ -3210,6 +3553,47 @@ fn scan_jir_item_into_chunk<'a>(ctx: JirItemScanCtx<'a>, local: &mut JirScanChun
             &mut local.packed_arr_disqualified,
             &mut local.embedded_arr_vec_cache,
         );
+        scan_func_for_smi_arr_vecs_cached(
+            ctx.item,
+            ctx.func,
+            &ctx.interns.types,
+            ctx.interns,
+            &mut local.smi_arr_cloned,
+            &mut local.smi_arr_disqualified,
+            &mut local.embedded_smi_vec_cache,
+        );
+        scan_func_for_smi_stack_vecs(
+            ctx.func,
+            &ctx.interns.types,
+            ctx.interns,
+            &mut local.smi_arr_stack_pushed,
+            &mut local.smi_arr_stack_popped,
+            &mut local.smi_arr_stack_bulk,
+        );
+        scan_func_for_bare_arr_vecs_cached(
+            ctx.item,
+            ctx.func,
+            &ctx.interns.types,
+            ctx.interns,
+            &mut local.bare_arr_disqualified,
+            &mut local.has_react_memo_anchor,
+            &mut local.embedded_arr_vec_cache,
+            &mut local.embedded_smi_vec_cache,
+        );
+    }
+    if ctx.typed_heap_enabled {
+        scan_func_for_unboxed_boxes_cached(
+            ctx.item,
+            ctx.func,
+            &ctx.interns.types,
+            ctx.interns,
+            ctx.pod_flat,
+            &mut UnboxedBoxScanOut {
+                candidates: &mut local.unboxed_box_candidates,
+                disqualified: &mut local.unboxed_box_disqualified,
+                cache: &mut local.embedded_box_cache,
+            },
+        );
     }
 }
 
@@ -3247,6 +3631,15 @@ fn run_reachability<F: std::borrow::Borrow<Func>>(inputs: ReachInputs<'_, F>) ->
         addr_taken_items: BTreeSet::new(),
         packed_arr_candidates: BTreeSet::new(),
         packed_arr_disqualified: TrackedSet::empty(),
+        smi_arr_adt_contained: BTreeSet::new(),
+        smi_arr_cloned: BTreeSet::new(),
+        smi_arr_stack_pushed: BTreeSet::new(),
+        smi_arr_stack_popped: BTreeSet::new(),
+        smi_arr_stack_bulk: BTreeSet::new(),
+        smi_arr_disqualified: TrackedSet::empty(),
+        bare_arr_disqualified: TrackedSet::empty(),
+        unboxed_box_candidates: BTreeMap::new(),
+        unboxed_box_disqualified: TrackedSet::empty(),
         solved_addr_free: addr_free::SolvedAddrFreeRefParams::default(),
         scanned_funcs: BTreeSet::new(),
     };
@@ -3450,7 +3843,12 @@ pub fn is_dead_native_hook_item(heap: &HeapPlan, callee: &LinkItem) -> bool {
     heap.skips_hook(Some(callee))
 }
 
-fn jir_callees<'a>(func: &Func, interns: &'a Interns, policy: InterceptedOpPolicy) -> Vec<&'a str> {
+fn jir_callees<'a>(
+    func: &Func,
+    interns: &'a Interns,
+    policy: InterceptedOpPolicy,
+    vec_disqualified: impl Fn(TypeId) -> bool,
+) -> Vec<&'a str> {
     let mut out = Vec::new();
     for b_id in reachable_blocks(func, &interns.types) {
         let Some(block) = func.blocks.get(b_id) else {
@@ -3465,11 +3863,24 @@ fn jir_callees<'a>(func: &Func, interns: &'a Interns, policy: InterceptedOpPolic
                     ..
                 } => {
                     if let CallSemantic::Standard(std_op) = *semantic {
-                        if policy.skips_hook_in_reachability(std_op)
-                            || (policy.native_vec()
-                                && std_op == StandardOperation::VecResize
-                                && vec_resize_is_ta(func, &interns.types, interns, args))
-                        {
+                        let intercepted_vec_method = vec_method_intercept(
+                            func,
+                            &interns.types,
+                            interns,
+                            op.result,
+                            std_op,
+                            args,
+                        )
+                        .is_some_and(|(peeled_vec, guard)| {
+                            !vec_disqualified(peeled_vec)
+                                && match guard {
+                                    VecMethodIntercept::NativeVec => policy.native_vec(),
+                                    VecMethodIntercept::NativeVecAndString => {
+                                        policy.native_vec() && policy.native_string()
+                                    }
+                                }
+                        });
+                        if policy.skips_hook_in_reachability(std_op) || intercepted_vec_method {
                             continue;
                         }
                     }
@@ -3535,9 +3946,10 @@ fn jir_callees<'a>(func: &Func, interns: &'a Interns, policy: InterceptedOpPolic
 }
 
 /// Collects MIR fallback symbols belonging solely to natively-lowered intrinsics
-/// (`intrinsic_never_uses_fallback`, such as `typed_swap_nonoverlapping`) that are never called
-/// or referenced live anywhere else in `func`, so stale `item.refs` cannot pull dead fallback
-/// bodies into heap reachability or Tier-A isolation audits.
+/// (`intrinsic_never_uses_fallback`, such as `typed_swap_nonoverlapping`) or natively-intercepted
+/// `Vec<T, Global>` method calls (`vec_method_intercept`, whose conditional call edge is already
+/// carried by `jir_callees`) that are never called or referenced live anywhere else in `func`, so
+/// stale `item.refs` cannot pull dead fallback bodies into heap reachability or Tier-A audits.
 pub(super) fn dead_inline_intrinsic_fallbacks<'a>(
     func: &Func,
     interns: &'a Interns,
@@ -3545,7 +3957,9 @@ pub(super) fn dead_inline_intrinsic_fallbacks<'a>(
     let mut dead: BTreeSet<&'a str> = BTreeSet::new();
     let mut live: BTreeSet<&'a str> = BTreeSet::new();
     let mut has_host = false;
-    for block in &func.blocks {
+    let reached = reachable_blocks(func, &interns.types);
+    for (b_id, block) in func.blocks.iter_enumerated() {
+        let is_reached = reached.contains(&b_id);
         for op in block.all_ops() {
             match &op.kind {
                 OpKind::Intrinsic {
@@ -3566,10 +3980,55 @@ pub(super) fn dead_inline_intrinsic_fallbacks<'a>(
                 }
                 OpKind::Call {
                     callee: RCallee::Direct { link_name, .. },
+                    args,
+                    semantic,
                     ..
                 } => {
+                    if semantic.is_host() {
+                        has_host = true;
+                    }
                     if let Some(s) = interns.str(*link_name) {
-                        live.insert(s);
+                        let intercepted = is_reached
+                            && matches!(semantic, CallSemantic::Standard(std_op)
+                                if vec_method_intercept(
+                                    func,
+                                    &interns.types,
+                                    interns,
+                                    op.result,
+                                    *std_op,
+                                    args,
+                                )
+                                .is_some());
+                        if intercepted {
+                            dead.insert(s);
+                        } else {
+                            live.insert(s);
+                        }
+                    }
+                }
+                OpKind::Call { semantic, .. } if semantic.is_host() => {
+                    has_host = true;
+                }
+                OpKind::Cast {
+                    kind: CastKind::PointerCoercion,
+                    from,
+                    ..
+                } => {
+                    if let Some(desc) = interns.types.get(interns.types.peeled(*from)) {
+                        match &desc.kind {
+                            TypeKind::FnDef {
+                                instance: Some(r), ..
+                            }
+                            | TypeKind::Closure {
+                                fn_pointer_shim: Some(r),
+                                ..
+                            } => {
+                                if let Some(s) = interns.str(r.link_name) {
+                                    live.insert(s);
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 OpKind::Drop {
@@ -4337,4 +4796,400 @@ pub(super) fn scan_func_for_int_to_ptr(func: &Func, table: &TypeTable, interns: 
         }
     }
     false
+}
+
+#[cfg(test)]
+mod w9_heap_tests {
+    use super::*;
+    use mires_jir_ssa::repr::{FuncBuilder, OpKind, RCallee, RTerm};
+    use mires_object::index_vec::IndexVec;
+    use mires_object::jir::interns::{Interns, StrId};
+    use mires_object::jir::origin::{CallerLocation, OriginId};
+    use mires_object::jir::semantic::{
+        AbiSignature, CallSemantic, DefinitionId, ItemId, Signature,
+    };
+    use mires_object::jir::types::{
+        AdtKind, FieldDescriptor, FieldKey, HeapAllocator, IntWidth, JsFacts, LayoutFacts,
+        NominalAbi, PinnedBoundary, StructBoundaryKind, StructCandidate, StructMeta,
+        TypeDescriptor, TypeId, TypeKind,
+    };
+
+    #[test]
+    fn field_box_tracking_skips_native_map_set_internal_storage_and_fails_closed_on_boxed_hasher() {
+        let mut interns = Interns::new();
+        let nz4 = std::num::NonZeroU64::new(4).unwrap();
+        let boxed_inner = TypeId(1);
+        let boxed_def = DefinitionId {
+            crate_id: 1,
+            local_hash: 10,
+        };
+        let safe_hasher = TypeId(2);
+        let boxed_hasher = TypeId(3);
+        let boxed_hasher_def = DefinitionId {
+            crate_id: 1,
+            local_hash: 11,
+        };
+        let std_map_safe = TypeId(4);
+        let std_map_boxed_hasher = TypeId(5);
+        let host_map = TypeId(6);
+        let wrapper_safe = TypeId(7);
+        let wrapper_bad = TypeId(8);
+        let s_inner = interns.intern_str("Inner");
+        let s_hash = interns.intern_str("Hasher");
+        let s_map = interns.intern_str("HashMap");
+        let s_wrap = interns.intern_str("Graph");
+        let f_inner = interns.intern_str("storage");
+        let f_map = interns.intern_str("nodes");
+
+        let mk_struct = |id: TypeId,
+                         def: DefinitionId,
+                         name: StrId,
+                         args: Vec<TypeId>,
+                         fields: Vec<(StrId, TypeId)>,
+                         meta: StructMeta| {
+            let mut fvec = IndexVec::new();
+            for (k, ty) in fields {
+                fvec.push(FieldDescriptor {
+                    key: FieldKey::Name(k),
+                    ty,
+                    offset: 0,
+                });
+            }
+            TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Adt {
+                    def,
+                    args,
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name,
+                        fields: fvec,
+                        meta,
+                    },
+                },
+                layout: LayoutFacts::sized(4, nz4),
+                js: JsFacts {
+                    is_indirect: true,
+                    ..JsFacts::plain(id)
+                },
+            }
+        };
+
+        interns.types.insert(mk_struct(
+            boxed_inner,
+            boxed_def,
+            s_inner,
+            vec![],
+            vec![],
+            StructMeta::default(),
+        ));
+        interns.types.insert(mk_struct(
+            safe_hasher,
+            DefinitionId {
+                crate_id: 1,
+                local_hash: 12,
+            },
+            s_hash,
+            vec![],
+            vec![],
+            StructMeta::default(),
+        ));
+        interns.types.insert(mk_struct(
+            boxed_hasher,
+            boxed_hasher_def,
+            s_hash,
+            vec![],
+            vec![],
+            StructMeta::default(),
+        ));
+        // `StdHashMap` whose internal private storage field holds `boxed_inner`, with safe `S`.
+        interns.types.insert(mk_struct(
+            std_map_safe,
+            DefinitionId {
+                crate_id: 2,
+                local_hash: 20,
+            },
+            s_map,
+            vec![boxed_inner, boxed_inner, safe_hasher],
+            vec![(f_inner, boxed_inner)],
+            StructMeta {
+                boundary_kind: StructBoundaryKind::StdHashMap,
+                ..StructMeta::default()
+            },
+        ));
+        // `StdHashMap` with a boxed custom hasher `S` (`args[2]`).
+        interns.types.insert(mk_struct(
+            std_map_boxed_hasher,
+            DefinitionId {
+                crate_id: 2,
+                local_hash: 20,
+            },
+            s_map,
+            vec![boxed_inner, boxed_inner, boxed_hasher],
+            vec![(f_inner, boxed_inner)],
+            StructMeta {
+                boundary_kind: StructBoundaryKind::StdHashMap,
+                ..StructMeta::default()
+            },
+        ));
+        // `HostHashMap` whose internal field holds `boxed_inner`.
+        interns.types.insert(mk_struct(
+            host_map,
+            DefinitionId {
+                crate_id: 3,
+                local_hash: 30,
+            },
+            s_map,
+            vec![boxed_inner, boxed_inner],
+            vec![(f_inner, boxed_inner)],
+            StructMeta {
+                boundary_kind: StructBoundaryKind::HostHashMap,
+                ..StructMeta::default()
+            },
+        ));
+        interns.types.insert(mk_struct(
+            wrapper_safe,
+            DefinitionId {
+                crate_id: 1,
+                local_hash: 40,
+            },
+            s_wrap,
+            vec![],
+            vec![(f_map, std_map_safe), (f_inner, host_map)],
+            StructMeta::default(),
+        ));
+        interns.types.insert(mk_struct(
+            wrapper_bad,
+            DefinitionId {
+                crate_id: 1,
+                local_hash: 41,
+            },
+            s_wrap,
+            vec![],
+            vec![(f_map, std_map_boxed_hasher)],
+            StructMeta::default(),
+        ));
+
+        let plan = HeapPlan {
+            boxed_defs: TrackedSet::from_parts(
+                false,
+                BTreeSet::from([boxed_def, boxed_hasher_def]),
+            ),
+            boxed_non_adt_keys: TrackedSet::empty(),
+            ..HeapPlan::default()
+        };
+        assert!(
+            !plan.ty_needs_field_box_tracking(&interns.types, wrapper_safe),
+            "Graph containing StdHashMap/HostHashMap with safe hasher must skip internal storage"
+        );
+        assert!(
+            plan.ty_needs_field_box_tracking(&interns.types, wrapper_bad),
+            "StdHashMap with boxed custom BuildHasher S must fail closed to tracked"
+        );
+        assert!(
+            plan.ty_needs_field_box_tracking(&interns.types, boxed_inner),
+            "directly boxed type must still report tracked"
+        );
+    }
+
+    #[test]
+    fn short_lived_u32_stack_vec_promotes_to_smi_arr_and_bulk_or_u8_stays_typed_array() {
+        let mut interns = Interns::new();
+        let nz4 = std::num::NonZeroU64::new(4).unwrap();
+        let nz1 = std::num::NonZeroU64::new(1).unwrap();
+        let t_unit = TypeId(1);
+        let t_u32 = TypeId(2);
+        let t_u8 = TypeId(3);
+        let t_vec_u32 = TypeId(4);
+        let t_mut_vec_u32 = TypeId(5);
+        let t_vec_u8 = TypeId(6);
+        let t_mut_vec_u8 = TypeId(7);
+        let s_vec = interns.intern_str("Vec");
+        let s_push = interns.intern_str("push");
+        let s_pop = interns.intern_str("pop");
+        let s_resize = interns.intern_str("resize");
+
+        interns.types.insert(TypeDescriptor {
+            id: t_unit,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::sized(0, nz1),
+            js: JsFacts::plain(t_unit),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_u32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(t_u32),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_u8,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            layout: LayoutFacts::sized(1, nz1),
+            js: JsFacts::plain(t_u8),
+        });
+        for (vid, mid, elem) in [
+            (t_vec_u32, t_mut_vec_u32, t_u32),
+            (t_vec_u8, t_mut_vec_u8, t_u8),
+        ] {
+            interns.types.insert(TypeDescriptor {
+                id: vid,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 1,
+                    },
+                    args: vec![elem],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_vec,
+                        fields: IndexVec::new(),
+                        meta: StructMeta {
+                            candidate: StructCandidate::Vec(HeapAllocator::Global),
+                            boundary_kind: StructBoundaryKind::Vec(HeapAllocator::Global),
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(12, nz4),
+                js: JsFacts {
+                    is_indirect: true,
+                    ..JsFacts::plain(vid)
+                },
+            });
+            interns.types.insert(TypeDescriptor {
+                id: mid,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: vid,
+                    mutable: true,
+                },
+                layout: LayoutFacts::sized(4, nz4),
+                js: JsFacts::plain(mid),
+            });
+        }
+
+        let build_fn = |mut_vec_ty: TypeId, elem_ty: TypeId, with_bulk: bool| {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 50,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: vec![mut_vec_ty, elem_ty],
+                    result: t_unit,
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let rv = b.param(mut_vec_ty, OriginId(0));
+            let val = b.param(elem_ty, OriginId(0));
+            let e = FuncBuilder::ENTRY;
+            b.effect(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 2,
+                                local_hash: 2,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_push,
+                    },
+                    args: vec![rv, val],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeVecPush),
+                },
+                OriginId(0),
+            );
+            b.effect(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 2,
+                                local_hash: 3,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_pop,
+                    },
+                    args: vec![rv],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeVecPop),
+                },
+                OriginId(0),
+            );
+            if with_bulk {
+                b.effect(
+                    e,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: ItemId {
+                                definition: DefinitionId {
+                                    crate_id: 2,
+                                    local_hash: 4,
+                                },
+                                instantiation: 0,
+                            },
+                            link_name: s_resize,
+                        },
+                        args: vec![rv, val, val],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Standard(StandardOperation::VecResize),
+                    },
+                    OriginId(0),
+                );
+            }
+            b.terminate(e, RTerm::Return(None));
+            b.finish()
+        };
+
+        let check = |func: &Func, vec_ty: TypeId| {
+            let (mut pushed, mut popped, mut bulk) =
+                (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+            containers::scan_func_for_smi_stack_vecs(
+                func,
+                &interns.types,
+                &interns,
+                &mut pushed,
+                &mut popped,
+                &mut bulk,
+            );
+            pushed.contains(&vec_ty) && popped.contains(&vec_ty) && !bulk.contains(&vec_ty)
+        };
+
+        assert!(
+            check(&build_fn(t_mut_vec_u32, t_u32, false), t_vec_u32),
+            "stack-only Vec<u32> (push + pop, no bulk resize) must qualify for SMI array promotion"
+        );
+        assert!(
+            !check(&build_fn(t_mut_vec_u32, t_u32, true), t_vec_u32),
+            "bulk-resized Vec<u32> must stay Uint32Array"
+        );
+        assert!(
+            !check(&build_fn(t_mut_vec_u8, t_u8, false), t_vec_u8),
+            "Vec<u8> must stay Uint8Array"
+        );
+    }
 }

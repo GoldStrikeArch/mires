@@ -131,33 +131,42 @@ globalThis.__rt.ptr_eq = (a, b) => {
   if (typeof a === "number") a = a >>> 0;
   if (typeof b === "number") b = b >>> 0;
   if (a === b) return true;
-  if (typeof a === "object" && typeof b === "object" &&
-      a.$b === b.$b && ((typeof a.$b === "object" && a.$b !== null) || typeof a.$b === "string") &&
-      a.$s === b.$s && a.$w === b.$w && a.$es === b.$es) {
-    if (a.$pr === undefined && b.$pr === undefined) {
-      if (a.$o === b.$o) return true;
-      if (
-        a.$bo === undefined && b.$bo === undefined &&
-        typeof a.$o === "number" && typeof b.$o === "number" &&
-        (typeof a.$b === "string" || !_has_views || a.$b[globalThis.__rt._view_sym] === undefined)
+  if (typeof a === "object" && typeof b === "object") {
+    const ab = a.$b;
+    if (ab === b.$b) {
+      if (ab === undefined) {
+        if (
+          !("$b" in a) && !("$b" in b) &&
+          (globalThis.__rt._element_view_of === null || !_has_views ||
+            (a[globalThis.__rt._view_sym] === undefined && b[globalThis.__rt._view_sym] === undefined))
+        ) return false;
+      } else if (
+        ab !== null && (typeof ab === "object" || typeof ab === "string") &&
+        a.$s === b.$s && a.$w === b.$w && a.$es === b.$es
       ) {
-        if (a.$o >= 0 && b.$o >= 0 && a.$o <= a.$b.length && b.$o <= a.$b.length) return false;
-        let step;
-        if (a.$s !== undefined) step = 1;
-        else if (a.$es !== undefined) step = a.$es;
-        else if (typeof a.$b === "string") step = 2;
-        else if (ArrayBuffer.isView(a.$b) && a.$b.BYTES_PER_ELEMENT) step = a.$b.BYTES_PER_ELEMENT;
-        else {
-          const blk = globalThis.__rt._blk_get(a.$b);
-          step = blk !== undefined ? blk.es : 1;
+        if (a.$pr === undefined && b.$pr === undefined) {
+          if (a.$o === b.$o) return true;
+          if (
+            a.$bo === undefined && b.$bo === undefined &&
+            (typeof ab === "string" || !_has_views || ab[globalThis.__rt._view_sym] === undefined)
+          ) {
+            if (typeof a.$o !== "number" || typeof b.$o !== "number") return false;
+            if (a.$o >= 0 && b.$o >= 0 && a.$o <= ab.length && b.$o <= ab.length) return false;
+            let step;
+            if (a.$s !== undefined) step = 1;
+            else if (a.$es !== undefined) step = a.$es;
+            else if (typeof ab === "string") step = 2;
+            else if (ArrayBuffer.isView(ab) && ab.BYTES_PER_ELEMENT) step = ab.BYTES_PER_ELEMENT;
+            else {
+              const blk = globalThis.__rt._blk_get(ab);
+              step = blk !== undefined ? blk.es : 1;
+            }
+            return (Math.imul(a.$o, step) >>> 0) === (Math.imul(b.$o, step) >>> 0);
+          }
         }
-        return (Math.imul(a.$o, step) >>> 0) === (Math.imul(b.$o, step) >>> 0);
-      }
-      if (a.$bo === undefined && b.$bo === undefined && (typeof a.$b === "string" || !_has_views || a.$b[globalThis.__rt._view_sym] === undefined)) {
-        return false;
+        if (a.$pr === b.$pr && a.$o === b.$o) return true;
       }
     }
-    if (a.$pr === b.$pr && a.$o === b.$o) return true;
   }
   return _ptr_eq_slow(a, b);
 };
@@ -840,7 +849,12 @@ globalThis.__rt._run = (p, count, op) => {
     }
     return { buf: buf, off: off, n: n };
   }
-  if ((Array.isArray(buf) || ArrayBuffer.isView(buf)) && off + n > buf.length) {
+  if (
+    (Array.isArray(buf) ||
+      ArrayBuffer.isView(buf) ||
+      (globalThis.__rt._field_view_of !== null && globalThis.__rt._field_view_of.has(buf))) &&
+    off + n > buf.length
+  ) {
     throw __rt.abort_error(new Error(
       "mires: `" + op + "` over " + n + " elements at " + off +
         " reaches past the end of a buffer of " + buf.length,
@@ -977,13 +991,18 @@ globalThis.__rt.copy = (dst, src, count, clone, plain, es) => {
   if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.active) {
     const dW2 = typeof dst === "number" && (dst | 0) < 0;
     const sW2 = typeof src === "number" && (src | 0) < 0;
+    if (dW2 && sW2) {
+      const doff = dst & 0x7fffffff;
+      const soff = src & 0x7fffffff;
+      if (doff !== soff) {
+        const bytes = es > 1 ? count * es : count;
+        globalThis.__rt._w2.u8.copyWithin(doff, soff, soff + bytes);
+      }
+      return;
+    }
     if (dW2 || sW2) {
       if (es === -1) {
-        if (dW2 && sW2) {
-          globalThis.__rt._w2.copy(dst, src, count, clone, plain, 1);
-        } else {
-          _w2_copy_bool(globalThis.__rt._w2.u8, dst, src, count, dW2);
-        }
+        _w2_copy_bool(globalThis.__rt._w2.u8, dst, src, count, dW2);
         return;
       }
       globalThis.__rt._w2.copy(dst, src, count, clone, plain, es);
@@ -1504,13 +1523,18 @@ globalThis.__rt.copy_nonoverlapping = (dst, src, count, clone, plain, es) => {
   if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.active) {
     const dW2 = typeof dst === "number" && (dst | 0) < 0;
     const sW2 = typeof src === "number" && (src | 0) < 0;
+    if (dW2 && sW2) {
+      const doff = dst & 0x7fffffff;
+      const soff = src & 0x7fffffff;
+      if (doff !== soff) {
+        const bytes = es > 1 ? count * es : count;
+        globalThis.__rt._w2.u8.copyWithin(doff, soff, soff + bytes);
+      }
+      return;
+    }
     if (dW2 || sW2) {
       if (es === -1) {
-        if (dW2 && sW2) {
-          globalThis.__rt._w2.copy(dst, src, count, clone, plain, 1);
-        } else {
-          _w2_copy_bool(globalThis.__rt._w2.u8, dst, src, count, dW2);
-        }
+        _w2_copy_bool(globalThis.__rt._w2.u8, dst, src, count, dW2);
         return;
       }
       globalThis.__rt._w2.copy(dst, src, count, clone, plain, es);
@@ -1653,7 +1677,8 @@ globalThis.__rt._copy_window = (dst, src, count, clone, plain, overlapping) => {
 globalThis.__rt.write_bytes = (dst, byte, count, zero, es) => {
   if (count === 0) return;
   if (globalThis.__rt._w2 !== null && globalThis.__rt._w2.active && typeof dst === "number" && (dst | 0) < 0) {
-    globalThis.__rt._w2.fill(dst, byte, count, es);
+    const off = dst & 0x7fffffff;
+    globalThis.__rt._w2.u8.fill(byte & 255, off, off + (es > 1 ? count * es : count));
     return;
   }
   if (typeof dst === "number" && globalThis.__rt._live_addrs !== null && dst >= 4096) {

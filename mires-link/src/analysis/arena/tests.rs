@@ -1567,3 +1567,494 @@ fn nested_counted_push_loop_does_not_prove_param_slice_eq_len() {
         "nested counted push loop over outer-initialized Vec must NOT prove v.len() == s.len()"
     );
 }
+
+#[test]
+fn monotone_len_vec_analysis_proves_closed_world_and_fails_closed_on_shrink_overwrite_foreign_raw()
+{
+    #[derive(Clone, Copy)]
+    enum Mode {
+        /// Valid closed-world monotone `Vec<Node>`: push + element overwrite (`StoreThrough` to
+        /// `&mut Node`) + virtual callback taking `&mut Vec<Node>` + sibling `Vec<Other>` pop.
+        MonotoneWithElemOverwriteAndVirtualCall,
+        /// Shrinking `Vec<Node>` via `VecPop` -> MUST disqualify `Node`.
+        ShrinkPop,
+        /// Overwriting `&mut Vec<Node>` via `StoreThrough` -> MUST disqualify `Node`.
+        OverwriteVecThroughRef,
+        /// Overwriting `&mut Graph` containing `Vec<Node>` by value -> MUST disqualify `Node`.
+        OverwriteEnclosingStruct,
+        /// Passing `&mut Vec<Node>` to `RCallee::Foreign` -> MUST disqualify `Node`.
+        ForeignMutEscape,
+        /// Taking `*mut Vec<Node>` via `RawView` -> MUST disqualify `Node`.
+        RawViewVec,
+        /// External `Host` fabricating a `FnPtr` disables closed-world `Virtual` trust.
+        ExternalIndirectTarget,
+    }
+
+    const OTHER_DEF: DefinitionId = DefinitionId {
+        crate_id: 99,
+        local_hash: 1002,
+    };
+    const GRAPH_DEF: DefinitionId = DefinitionId {
+        crate_id: 99,
+        local_hash: 1003,
+    };
+    const OTHER: TypeId = TypeId(40);
+    const VEC_OTHER: TypeId = TypeId(41);
+    const REF_MUT_VEC_OTHER: TypeId = TypeId(42);
+    const GRAPH: TypeId = TypeId(43);
+    const REF_MUT_GRAPH: TypeId = TypeId(44);
+    const REF_MUT_NODE: TypeId = TypeId(45);
+    const RAW_MUT_VEC_NODE: TypeId = TypeId(46);
+    const DYN_FN: TypeId = TypeId(47);
+    const REF_MUT_DYN_FN: TypeId = TypeId(48);
+
+    let run_mode = |mode: Mode| -> ProgramBoundsFacts {
+        let mut interns = make_arena_interns();
+        let other_k = interns.intern_str("Other");
+        let graph_k = interns.intern_str("Graph");
+        let slots_k = interns.intern_str("slots");
+        let val_k = interns.intern_str("val");
+        let vec_k = interns.intern_str("Vec");
+        let len_k = interns.intern_str("len");
+        let foreign_sym = interns.intern_str("js_foreign_mutate");
+        let helper_sym = interns.intern_str("monotone_helper");
+
+        interns.types.insert(make_desc(
+            OTHER,
+            TypeKind::Adt {
+                def: OTHER_DEF,
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: other_k,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(val_k),
+                        ty: U32,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            4,
+            false,
+        ));
+        interns.types.insert(make_desc(
+            VEC_OTHER,
+            TypeKind::Adt {
+                def: VEC_DEF,
+                args: vec![OTHER],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: vec_k,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(len_k),
+                        ty: U32,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Vec(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            12,
+            true,
+        ));
+        let mut ref_mut_vec_other = make_desc(
+            REF_MUT_VEC_OTHER,
+            TypeKind::Reference {
+                pointee: VEC_OTHER,
+                mutable: true,
+            },
+            4,
+            false,
+        );
+        ref_mut_vec_other.js.shape = JsShape::Pointer(PointerForm::Thin);
+        interns.types.insert(ref_mut_vec_other);
+
+        interns.types.insert(make_desc(
+            GRAPH,
+            TypeKind::Adt {
+                def: GRAPH_DEF,
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: graph_k,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(slots_k),
+                        ty: VEC_NODE,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            12,
+            true,
+        ));
+        for (id, pointee, raw) in [
+            (REF_MUT_GRAPH, GRAPH, false),
+            (REF_MUT_NODE, NODE, false),
+            (RAW_MUT_VEC_NODE, VEC_NODE, true),
+        ] {
+            let mut d = make_desc(
+                id,
+                if raw {
+                    TypeKind::RawPointer {
+                        pointee,
+                        mutable: true,
+                    }
+                } else {
+                    TypeKind::Reference {
+                        pointee,
+                        mutable: true,
+                    }
+                },
+                4,
+                false,
+            );
+            d.js.shape = JsShape::Pointer(PointerForm::Thin);
+            interns.types.insert(d);
+        }
+        interns.types.insert(TypeDescriptor {
+            id: DYN_FN,
+            name: None,
+            kind: TypeKind::Dynamic {
+                principal: Some(DefinitionId {
+                    crate_id: 99,
+                    local_hash: 9001,
+                }),
+                auto: Vec::new(),
+            },
+            layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::MIN),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(DYN_FN)
+            },
+        });
+        let mut ref_mut_dyn = make_desc(
+            REF_MUT_DYN_FN,
+            TypeKind::Reference {
+                pointee: DYN_FN,
+                mutable: true,
+            },
+            8,
+            false,
+        );
+        ref_mut_dyn.js.shape = JsShape::Pointer(PointerForm::FatDyn);
+        interns.types.insert(ref_mut_dyn);
+
+        let helper_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 99,
+                local_hash: 501,
+            },
+            instantiation: 0,
+        };
+        let helper_sig = Signature {
+            arguments: vec![
+                REF_MUT_GRAPH,
+                REF_MUT_VEC_OTHER,
+                REF_MUT_NODE,
+                REF_MUT_DYN_FN,
+            ],
+            result: UNIT,
+            abi: AbiSignature::default(),
+        };
+        let mut bh = FuncBuilder::new(helper_id, helper_sig.clone());
+        let e = FuncBuilder::ENTRY;
+        let g = bh.param(REF_MUT_GRAPH, NO_ORIGIN);
+        let ov = bh.param(REF_MUT_VEC_OTHER, NO_ORIGIN);
+        let np = bh.param(REF_MUT_NODE, NO_ORIGIN);
+        let dyn_cb = bh.param(REF_MUT_DYN_FN, NO_ORIGIN);
+
+        let z0 = bh.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            U32,
+            NO_ORIGIN,
+        );
+        let node_val = bh.op(
+            e,
+            OpKind::Aggregate {
+                ty: NODE,
+                variant: 0,
+                active_field: None,
+                fields: vec![z0, z0],
+            },
+            NODE,
+            NO_ORIGIN,
+        );
+        let slots_ref = bh.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(g),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: VEC_NODE,
+                    },
+                ],
+                mutable: true,
+            },
+            REF_MUT_VEC_NODE,
+            NO_ORIGIN,
+        );
+        // Always push onto `g.slots` and pop from unrelated `Vec<Other>`.
+        std_call_op(
+            &mut bh,
+            e,
+            StandardOperation::VecPush,
+            vec![slots_ref, node_val],
+            None,
+        );
+        std_call_op(&mut bh, e, StandardOperation::VecPop, vec![ov], None);
+        // Free-list element overwrite `*np = node_val` does NOT change `Vec<Node>.len`!
+        bh.effect(
+            e,
+            OpKind::StoreThrough {
+                ptr: np,
+                v: node_val,
+            },
+            NO_ORIGIN,
+        );
+        // Virtual callback passing `&mut Graph`.
+        bh.effect(
+            e,
+            OpKind::Call {
+                callee: RCallee::Virtual {
+                    receiver: DYN_FN,
+                    slot: 3,
+                },
+                args: vec![dyn_cb, g],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            NO_ORIGIN,
+        );
+
+        match mode {
+            Mode::MonotoneWithElemOverwriteAndVirtualCall => {}
+            Mode::ShrinkPop => {
+                std_call_op(&mut bh, e, StandardOperation::VecPop, vec![slots_ref], None);
+            }
+            Mode::OverwriteVecThroughRef => {
+                let fresh = std_call_op(
+                    &mut bh,
+                    e,
+                    StandardOperation::VecNew,
+                    vec![],
+                    Some(VEC_NODE),
+                )
+                .expect("fresh");
+                bh.effect(
+                    e,
+                    OpKind::StoreThrough {
+                        ptr: slots_ref,
+                        v: fresh,
+                    },
+                    NO_ORIGIN,
+                );
+            }
+            Mode::OverwriteEnclosingStruct => {
+                let fresh = std_call_op(
+                    &mut bh,
+                    e,
+                    StandardOperation::VecNew,
+                    vec![],
+                    Some(VEC_NODE),
+                )
+                .expect("fresh");
+                let fresh_g = bh.op(
+                    e,
+                    OpKind::Aggregate {
+                        ty: GRAPH,
+                        variant: 0,
+                        active_field: None,
+                        fields: vec![fresh],
+                    },
+                    GRAPH,
+                    NO_ORIGIN,
+                );
+                bh.effect(e, OpKind::StoreThrough { ptr: g, v: fresh_g }, NO_ORIGIN);
+            }
+            Mode::ForeignMutEscape => {
+                bh.effect(
+                    e,
+                    OpKind::Call {
+                        callee: RCallee::Foreign {
+                            definition: DefinitionId {
+                                crate_id: 99,
+                                local_hash: 9901,
+                            },
+                            symbol: foreign_sym,
+                        },
+                        args: vec![slots_ref],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    NO_ORIGIN,
+                );
+            }
+            Mode::RawViewVec => {
+                let _raw = bh.op(
+                    e,
+                    OpKind::RawView {
+                        root: Root::Value(g),
+                        path: vec![
+                            Proj::Deref,
+                            Proj::Field {
+                                field: 0,
+                                ty: VEC_NODE,
+                            },
+                        ],
+                        mutable: true,
+                    },
+                    RAW_MUT_VEC_NODE,
+                    NO_ORIGIN,
+                );
+            }
+            Mode::ExternalIndirectTarget => {
+                let _ext_cb = bh.op(
+                    e,
+                    OpKind::Call {
+                        callee: RCallee::Foreign {
+                            definition: DefinitionId {
+                                crate_id: 99,
+                                local_hash: 9902,
+                            },
+                            symbol: foreign_sym,
+                        },
+                        args: vec![],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    REF_MUT_DYN_FN,
+                    NO_ORIGIN,
+                );
+            }
+        }
+        bh.terminate(e, RTerm::Return(None));
+
+        // Root caller (does not expose `&mut Graph` to JS boundary).
+        let root_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 99,
+                local_hash: 500,
+            },
+            instantiation: 0,
+        };
+        let root_sig = Signature {
+            arguments: vec![],
+            result: UNIT,
+            abi: AbiSignature::default(),
+        };
+        let mut br = FuncBuilder::new(root_id, root_sig.clone());
+        let re = FuncBuilder::ENTRY;
+        let g_cell = br.cell(GRAPH, false, NO_ORIGIN);
+        let o_cell = br.cell(VEC_OTHER, false, NO_ORIGIN);
+        let n_cell = br.cell(NODE, false, NO_ORIGIN);
+        let d_cell = br.cell(REF_MUT_DYN_FN, false, NO_ORIGIN);
+        let g_ref = br.op(
+            re,
+            OpKind::BorrowView {
+                root: Root::Cell(g_cell),
+                path: vec![],
+                mutable: true,
+            },
+            REF_MUT_GRAPH,
+            NO_ORIGIN,
+        );
+        let o_ref = br.op(
+            re,
+            OpKind::BorrowView {
+                root: Root::Cell(o_cell),
+                path: vec![],
+                mutable: true,
+            },
+            REF_MUT_VEC_OTHER,
+            NO_ORIGIN,
+        );
+        let n_ref = br.op(
+            re,
+            OpKind::BorrowView {
+                root: Root::Cell(n_cell),
+                path: vec![],
+                mutable: true,
+            },
+            REF_MUT_NODE,
+            NO_ORIGIN,
+        );
+        let d_val = br.op(re, OpKind::CellLoad(d_cell), REF_MUT_DYN_FN, NO_ORIGIN);
+        br.effect(
+            re,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: helper_id,
+                    link_name: helper_sym,
+                },
+                args: vec![g_ref, o_ref, n_ref, d_val],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            NO_ORIGIN,
+        );
+        br.terminate(re, RTerm::Return(None));
+
+        let n_root = JsName::new("root_entry".to_owned());
+        let n_helper = JsName::new("monotone_helper".to_owned());
+        let mut table = BTreeMap::new();
+        table.insert(
+            n_root.clone(),
+            make_link_item("root_entry", root_id, true, interns.clone(), root_sig),
+        );
+        table.insert(
+            n_helper.clone(),
+            make_link_item("monotone_helper", helper_id, false, interns, helper_sig),
+        );
+        let mut funcs = BTreeMap::new();
+        funcs.insert(n_root.clone(), Ok(br.finish()));
+        funcs.insert(n_helper.clone(), Ok(bh.finish()));
+        let live: BTreeSet<JsName> = [n_root, n_helper].into_iter().collect();
+
+        analyze(
+            &table,
+            &funcs,
+            &BTreeMap::new(),
+            &live,
+            &Opts::default(),
+            &HeapPlan::default(),
+        )
+    };
+
+    let ok_facts = run_mode(Mode::MonotoneWithElemOverwriteAndVirtualCall);
+    assert!(
+        ok_facts.monotone_len_vecs.contains(&NODE_DEF),
+        "closed-world monotone Vec<Node> with element overwrite and virtual call must be proven monotone"
+    );
+    assert!(
+        !ok_facts.monotone_len_vecs.contains(&OTHER_DEF),
+        "sibling Vec<Other> calling pop() must NOT be proven monotone"
+    );
+
+    for (label, mode) in [
+        ("VecPop", Mode::ShrinkPop),
+        ("StoreThrough &mut Vec<Node>", Mode::OverwriteVecThroughRef),
+        ("StoreThrough &mut Graph", Mode::OverwriteEnclosingStruct),
+        ("Foreign call escape", Mode::ForeignMutEscape),
+        ("RawView *mut Vec<Node>", Mode::RawViewVec),
+        ("External indirect target", Mode::ExternalIndirectTarget),
+    ] {
+        let facts = run_mode(mode);
+        assert!(
+            !facts.monotone_len_vecs.contains(&NODE_DEF),
+            "fail-closed ({label}): Node must NOT be in monotone_len_vecs"
+        );
+    }
+}

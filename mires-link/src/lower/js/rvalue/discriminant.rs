@@ -187,6 +187,30 @@ impl<'a> JsCx<'a> {
                 "SetDiscriminant of an out-of-range ErrBox enum variant",
             ));
         }
+        if let Some(tu) = repr.typeof_union() {
+            let Some(tv) = tu.variant(mires_object::jir::types::VariantIdx(variant)) else {
+                return Err(decline(
+                    OpClass::Statement,
+                    "SetDiscriminant of an out-of-range TypeofUnion enum variant",
+                ));
+            };
+            if tv.tag == mires_object::jir::types::TypeofTag::Null {
+                return self.write_place(place, ty, jsast::null());
+            }
+            return Ok(Vec::new());
+        }
+        if let Some(ti) = repr.tagged_int() {
+            let Some(tv) = ti.variant(mires_object::jir::types::VariantIdx(variant)) else {
+                return Err(decline(
+                    OpClass::Statement,
+                    "SetDiscriminant of an out-of-range TaggedInt enum variant",
+                ));
+            };
+            if tv.is_unit() {
+                return self.write_place(place, ty, jsast::num(f64::from(variant)));
+            }
+            return Ok(Vec::new());
+        }
         let Some(tag) = value::variant_tag(table, self.interns, ty, variant) else {
             return Err(decline(
                 OpClass::Statement,
@@ -214,7 +238,10 @@ impl<'a> JsCx<'a> {
             EnumRepr::Specialized(
                 mires_object::jir::types::SpecializedEnumRepr::NullNiche { .. }
                 | mires_object::jir::types::SpecializedEnumRepr::SentinelNiche { .. }
-                | mires_object::jir::types::SpecializedEnumRepr::ErrBox { .. },
+                | mires_object::jir::types::SpecializedEnumRepr::ZeroNicheU32 { .. }
+                | mires_object::jir::types::SpecializedEnumRepr::ErrBox { .. }
+                | mires_object::jir::types::SpecializedEnumRepr::TypeofUnion(_)
+                | mires_object::jir::types::SpecializedEnumRepr::TaggedInt(_),
             ) => unreachable!(),
         }
     }

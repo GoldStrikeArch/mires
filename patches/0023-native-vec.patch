@@ -1191,7 +1191,7 @@
              IntoIter { buf, phantom: PhantomData, cap, alloc, pos: 0, end }
          }
      }
-@@ -4246,27 +4826,12 @@ impl<T, A: Allocator> Vec<T, A> {
+@@ -4246,27 +4826,8 @@ impl<T, A: Allocator> Vec<T, A> {
      // they have no further optimizations to apply
      #[cfg(not(no_global_oom_handling))]
      fn extend_desugared<I: Iterator<Item = T>>(&mut self, mut iterator: I) {
@@ -1205,10 +1205,9 @@
          while let Some(element) = iterator.next() {
 -            let len = self.len();
 -            if len == self.capacity() {
-+            if self.len() == self.capacity() {
-                 let (lower, _) = iterator.size_hint();
-                 self.reserve(lower.saturating_add(1));
-             }
+-                let (lower, _) = iterator.size_hint();
+-                self.reserve(lower.saturating_add(1));
+-            }
 -            // ignore-tidy-undocumented-unsafe
 -            unsafe {
 -                ptr::write(self.as_mut_ptr().add(len), element);
@@ -1221,7 +1220,7 @@
          }
      }
  
-@@ -4283,18 +4848,9 @@ impl<T, A: Allocator> Vec<T, A> {
+@@ -4283,18 +4844,9 @@ impl<T, A: Allocator> Vec<T, A> {
                  (low, high)
              );
              self.reserve(additional);

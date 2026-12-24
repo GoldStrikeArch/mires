@@ -23,6 +23,7 @@ mod phase_state_tests {
     use crate::lower::js::unsize::VtableIndex;
     use crate::opts::Opts;
     use crate::plan::abi_flat::{AbiPlan, FlatSig};
+    use crate::plan::flat_fields::FlatFieldsPlan;
     use crate::plan::flat_i64_array::FlatI64ArrayPlan;
     use crate::plan::native_types::{NativeBody, ReprOutcome};
     use crate::plan::pod_flat::PodFlatPlan;
@@ -235,10 +236,22 @@ mod phase_state_tests {
                 opts: &opts,
                 items,
                 drop_glue: DropGlueIndex::new(),
+                vec_oob_asserts: crate::lower::js::host::VecOobAssertIndex::new(),
                 vtables: VtableIndex::new(),
                 heap_state,
                 pod_flat: AtEpoch::new(IrEpoch::INITIAL, PodFlatPlan::default()),
                 flat_i64_array: FlatI64ArrayPlan::default(),
+                flat_fields: FlatFieldsPlan::from_entries(BTreeMap::from([(
+                    mires_object::jir::TypeId(999),
+                    crate::plan::flat_fields::FlatFieldsEntry::StandaloneArray(
+                        crate::plan::flat_fields::FlatArrayLayout {
+                            len: 2,
+                            elem_ty: mires_object::jir::TypeId(1),
+                            elem_kind: crate::plan::flat_fields::FlatLeafKind::DirectScalar,
+                            keys: vec!["_0".into(), "_1".into()],
+                        },
+                    ),
+                )])),
                 // Simulate Phase B1 having promoted `FatDecoupled` -> `FatObserved`.
                 str_prov: StrProvState::FatObserved,
                 track_panic_unwind: false,
@@ -364,6 +377,10 @@ mod phase_state_tests {
         assert!(!restored_world.live().contains(&fat_clone_name));
         assert!(!core.indexes.items.contains_key(&fat_item_id));
         assert!(!core.indexes.heap().utf16_str_enabled());
+        assert!(
+            core.indexes.flat_fields.is_empty(),
+            "Speculation::roll_back must clear flat_fields"
+        );
         assert_eq!(core.names, vec![orig_name]);
         assert!(carry.emptied_abi.is_empty());
     }
@@ -1247,6 +1264,7 @@ mod phase_state_tests {
             opts: &opts,
             items: &items,
             drop_glue: &drop_glue,
+            vec_oob_asserts: crate::lower::js::host::EMPTY_VEC_OOB_ASSERTS,
             vtables: &vtables,
             byte_views: crate::analysis::byte_views::ByteViewPlan::RawByteDerefs,
             heap: &heap,
@@ -1842,6 +1860,7 @@ mod phase_state_tests {
         use crate::link::hoist_consts::HoistSkippedSummary;
         use crate::opts::Opts;
         use crate::plan::abi_flat::AbiPlan;
+        use crate::plan::flat_fields::FlatFieldsPlan;
         use crate::plan::flat_i64_array::FlatI64ArrayPlan;
         use crate::plan::pod_flat::PodFlatPlan;
         use crate::plan::soa_vec::SoaPlan;
@@ -2571,12 +2590,14 @@ mod phase_state_tests {
         ];
         let opts = Opts::default().with_optimized();
 
-        let (items_idx, drop_glue_idx, vtables_idx) = super::item_and_vtable_index_full(&pristine);
+        let (items_idx, drop_glue_idx, vtables_idx, vec_oob_asserts) =
+            super::item_and_vtable_index_full(&pristine);
         let heap = crate::analysis::heap::HeapPlan::default();
         let ctx = super::Ctx {
             opts: &opts,
             items: &items_idx,
             drop_glue: &drop_glue_idx,
+            vec_oob_asserts: &vec_oob_asserts,
             vtables: &vtables_idx,
             byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
             heap: &heap,
@@ -2592,6 +2613,7 @@ mod phase_state_tests {
         let soa = SoaPlan::default();
         let pod_flat = PodFlatPlan::default();
         let flat_i64_array = FlatI64ArrayPlan::default();
+        let flat_fields = FlatFieldsPlan::default();
         let str_region = super::InstalledStrRegion::UniformBytes;
         let fat_str_opt = crate::lower::bstr::FatStrOptCtx::default();
         let windowed = BTreeMap::new();
@@ -2613,6 +2635,7 @@ mod phase_state_tests {
                 soa: &soa,
                 pod_flat: &pod_flat,
                 flat_i64_array: &flat_i64_array,
+                flat_fields: &flat_fields,
                 str_region: &str_region,
                 effects: None,
                 windowed_chunk_slice_params: &windowed,
@@ -2678,6 +2701,7 @@ mod phase_state_tests {
                 soa: &soa,
                 pod_flat: &pod_flat,
                 flat_i64_array: &flat_i64_array,
+                flat_fields: &flat_fields,
                 str_region: &str_region,
                 effects: None,
                 windowed_chunk_slice_params: &windowed,

@@ -1,16 +1,18 @@
 //! An immutable slice can stay on its backing string only if all derived
 //! pointers and subslices remain read-only and cannot escape.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use mires_jir_ssa::repr::{
-    CellId, Dominators, Func, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
+    Carrier, CellId, Dominators, Func, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
 };
 use mires_object::jir::interns::Interns;
 use mires_object::jir::semantic::{
     BinaryOp, CallSemantic, CastKind, ConstTree, DropGlue, StandardOperation, UnaryOp,
 };
-use mires_object::jir::types::{AdtKind, EnumRepr, TypeId, TypeKind, TypeTable};
+use mires_object::jir::types::{
+    AdtKind, EnumRepr, JsShape, PointerForm, TypeId, TypeKind, TypeTable,
+};
 
 use super::value;
 use crate::lower::plan::Plan;
@@ -151,6 +153,39 @@ impl ByteView {
     pub const fn is_slice(self) -> bool {
         matches!(self, Self::FullSlice { .. } | Self::VarSlice { .. })
     }
+}
+
+/// Strategy for lazily materializing a [`ByteView`] component into a `{ $b, $o, $l }` byte-slice
+/// view at escaping ordinary call sites.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LazyMatStrategy {
+    /// Single escaping call site that executes at most once per base definition: emit
+    /// `str_to_bytes(base)` directly at the escaping site with no cache local.
+    Direct,
+    /// Acyclic base definition with multiple (or in-loop) escaping call sites: cache in one
+    /// hoisted temp `($t || ($t = str_to_bytes(base)))` so all escaping sites share identical
+    /// object/pointer identity and run `bstr_bytes` at most once.
+    CachedOnce,
+    /// Cyclic base definition with multiple (or inner-loop) escaping call sites: cache keyed by
+    /// the immutable base string `($tk === s ? $tv : ($tk = s, $tv = str_to_bytes(s)))`.
+    CachedByKey,
+}
+
+/// Per-escaping-value lazy materialization plan emitted when a `ByteView` component has both
+/// read-only byte-view consumers and cold/partial escaping call sites.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LazyByteViewMat {
+    /// Unique dominating immutable string backing the component.
+    pub base: ByteViewBase,
+    /// Materialization caching strategy preserving object identity across escaping uses.
+    pub strategy: LazyMatStrategy,
+}
+
+/// Combined output of [`analyze_with_lazy`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ByteViewAnalysis {
+    pub views: BTreeMap<ValueId, ByteView>,
+    pub lazy_mats: BTreeMap<ValueId, LazyByteViewMat>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -313,6 +348,133 @@ fn is_immutable_byte_slice(table: &TypeTable, ty: TypeId) -> bool {
     )
 }
 
+fn is_mutable_byte_slice(table: &TypeTable, ty: TypeId) -> bool {
+    matches!(
+        table.get(table.peeled(ty)).map(|d| &d.kind),
+        Some(TypeKind::Reference {
+            pointee,
+            mutable: true,
+        }) if matches!(
+            value::kind(table, *pointee),
+            Some(TypeKind::Slice(element)) if value::is_u8(table, *element)
+        )
+    )
+}
+
+/// Whether `op` may be intercepted by `try_lower_special_call` before `lower_call_arguments`
+/// (where `lazy_byte_view_mat` materializes escaping `ByteView` arguments) without handling
+/// `ByteView` arguments natively.
+fn std_op_may_intercept_before_call_args(op: StandardOperation) -> bool {
+    op.is_typed_heap()
+        || op.is_native_string()
+        || op.is_native_vec()
+        || op.is_fast_str_op()
+        || op.is_str()
+        || op.is_btree_map_op()
+        || op.is_type_id_cmp()
+        || matches!(
+            op,
+            StandardOperation::VecAsSlice
+                | StandardOperation::VecResize
+                | StandardOperation::VecLen
+                | StandardOperation::VecIsEmpty
+                | StandardOperation::VecShrinkToFit
+                | StandardOperation::VecClear
+                | StandardOperation::VecTruncate
+                | StandardOperation::VecRemove
+                | StandardOperation::VecSwapRemove
+                | StandardOperation::VecInsert
+                | StandardOperation::VecSplitOff
+                | StandardOperation::VecClone
+                | StandardOperation::VecFromElem
+                | StandardOperation::VecAppend
+                | StandardOperation::StringAsStr
+                | StandardOperation::StringLen
+                | StandardOperation::StrToLowercase
+                | StandardOperation::StrToUppercase
+                | StandardOperation::F64SpecToString
+                | StandardOperation::IntToString
+                | StandardOperation::BoolToString
+                | StandardOperation::CharToString
+                | StandardOperation::BoxDrop
+                | StandardOperation::CellSwap
+                | StandardOperation::SliceReverse
+                | StandardOperation::SliceRevSwap
+                | StandardOperation::PtrSwapNonOverlapping
+                | StandardOperation::SliceStartsWithU16
+                | StandardOperation::SliceEndsWithU16
+                | StandardOperation::SliceEqU16
+                | StandardOperation::SliceCmpU16
+                | StandardOperation::StrFromUtf16
+                | StandardOperation::StrFromUtf16Lossy
+                | StandardOperation::StrEncodeUtf16
+                | StandardOperation::EncodeUtf16Next
+                | StandardOperation::EncodeUtf16SizeHint
+                | StandardOperation::EncodeUtf16Count
+                | StandardOperation::VecFromEncodeUtf16
+                | StandardOperation::VecExtendEncodeUtf16
+                | StandardOperation::StrReplace
+                | StandardOperation::StrReplacen
+                | StandardOperation::StrChars
+                | StandardOperation::CharsNext
+                | StandardOperation::CharsNextBack
+                | StandardOperation::CharsCount
+                | StandardOperation::CharsAsStr
+                | StandardOperation::CharsSizeHint
+                | StandardOperation::FormatArgsNew
+                | StandardOperation::FormatArgumentNewDisplay
+                | StandardOperation::FormatArgumentNewLowerHex
+                | StandardOperation::FormatArgumentNewUpperHex
+                | StandardOperation::FormatArgsToString
+                | StandardOperation::StringFmtWriteFmt
+                | StandardOperation::RcNew
+                | StandardOperation::RcClone
+                | StandardOperation::RcDeref
+                | StandardOperation::RcDrop
+                | StandardOperation::RcFromVec
+                | StandardOperation::RcFromSliceCopy
+                | StandardOperation::RcFromBox
+                | StandardOperation::RcFromStr
+                | StandardOperation::RcFromString
+                | StandardOperation::RcSameAlloc
+                | StandardOperation::RcPtrEq
+                | StandardOperation::RcStrongCount
+                | StandardOperation::RcGetMut
+                | StandardOperation::RcMakeMut
+                | StandardOperation::RcTryUnwrap
+                | StandardOperation::RefCellNew
+                | StandardOperation::RefCellBorrow
+                | StandardOperation::RefCellBorrowMut
+                | StandardOperation::RefCellIntoInner
+                | StandardOperation::RefCellGetMut
+                | StandardOperation::RefCellReplace
+                | StandardOperation::RefCellRefDeref
+                | StandardOperation::RefCellRefMutDeref
+                | StandardOperation::RefCellRefMutDerefMut
+                | StandardOperation::MutexNew
+                | StandardOperation::MutexLock
+                | StandardOperation::MutexTryLock
+                | StandardOperation::MutexIntoInner
+                | StandardOperation::MutexGetMut
+                | StandardOperation::MutexIsPoisoned
+                | StandardOperation::MutexClearPoison
+                | StandardOperation::MutexGuardDeref
+                | StandardOperation::MutexGuardDerefMut
+                | StandardOperation::RwLockNew
+                | StandardOperation::RwLockRead
+                | StandardOperation::RwLockTryRead
+                | StandardOperation::RwLockWrite
+                | StandardOperation::RwLockTryWrite
+                | StandardOperation::RwLockIntoInner
+                | StandardOperation::RwLockGetMut
+                | StandardOperation::RwLockIsPoisoned
+                | StandardOperation::RwLockClearPoison
+                | StandardOperation::RwLockReadGuardDeref
+                | StandardOperation::RwLockWriteGuardDeref
+                | StandardOperation::RwLockWriteGuardDerefMut
+        )
+}
+
 fn is_readable_byte_slice(table: &TypeTable, ty: TypeId) -> bool {
     matches!(
         table.get(table.peeled(ty)).map(|d| &d.kind),
@@ -405,6 +567,141 @@ fn is_ptr_ty(table: &TypeTable, ty: TypeId) -> bool {
     is_immutable_byte_ptr(table, ty)
         || is_const_unit_ptr(table, ty)
         || is_immutable_byte_array_ptr(table, ty).is_some()
+}
+
+fn is_mutable_raw_ptr(table: &TypeTable, ty: TypeId) -> bool {
+    matches!(
+        table.get(table.peeled(ty)).map(|d| &d.kind),
+        Some(TypeKind::RawPointer { mutable: true, .. })
+    )
+}
+
+fn is_strictly_immutable_slice_ty(table: &TypeTable, ty: TypeId) -> bool {
+    let peeled = table.peeled(ty);
+    let Some(desc) = table.get(peeled) else {
+        return false;
+    };
+    matches!(desc.js.shape, JsShape::Pointer(PointerForm::FatSlice))
+        && (is_immutable_byte_slice(table, ty) || is_const_str_raw(table, ty))
+}
+
+fn is_strictly_immutable_thin_ptr_ty(table: &TypeTable, ty: TypeId) -> bool {
+    let peeled = table.peeled(ty);
+    let Some(desc) = table.get(peeled) else {
+        return false;
+    };
+    if !matches!(desc.js.shape, JsShape::Pointer(PointerForm::Slot)) {
+        return false;
+    }
+    matches!(
+        &desc.kind,
+        TypeKind::Reference {
+            pointee,
+            mutable: false,
+        } | TypeKind::RawPointer {
+            pointee,
+            mutable: false,
+        } if value::is_u8(table, *pointee) || table.is_zst(*pointee)
+    )
+}
+
+fn is_strictly_immutable_escape_arg(table: &TypeTable, ty: TypeId) -> bool {
+    null_niche_byte_payload(table, ty).is_none()
+        && (is_strictly_immutable_slice_ty(table, ty)
+            || is_strictly_immutable_thin_ptr_ty(table, ty))
+}
+
+fn normal_cfg_succs(term: &RTerm) -> Vec<RBlockId> {
+    match term {
+        RTerm::Goto(t) => vec![t.block],
+        RTerm::Switch { cases, default, .. } => {
+            let mut out = Vec::with_capacity(cases.len() + 1);
+            for case in cases {
+                out.push(case.target.block);
+            }
+            out.push(default.block);
+            out
+        }
+        RTerm::Invoke { normal, .. } => vec![normal.block],
+        RTerm::Return(_) | RTerm::Throw(_) | RTerm::Unreachable => Vec::new(),
+    }
+}
+
+fn all_cfg_succs(func: &Func, block_idx: usize) -> Vec<usize> {
+    let Some(block) = func.blocks.get(RBlockId(block_idx as u32)) else {
+        return Vec::new();
+    };
+    block
+        .term
+        .edges()
+        .into_iter()
+        .map(|(t, _)| t.0 as usize)
+        .collect()
+}
+
+/// Returns `true` iff there exists a normal (non-unwind) CFG path from `start` to a block ending
+/// in `RTerm::Return(_)` that never enters any block in `blocked`.
+fn has_escape_free_return_path(func: &Func, start: RBlockId, blocked: &BTreeSet<RBlockId>) -> bool {
+    if blocked.contains(&start) {
+        return false;
+    }
+    let mut visited = vec![false; func.blocks.len()];
+    let mut queue = VecDeque::new();
+    let s = start.0 as usize;
+    if s >= visited.len() {
+        return false;
+    }
+    visited[s] = true;
+    queue.push_back(start);
+    while let Some(b) = queue.pop_front() {
+        let Some(blk) = func.blocks.get(b) else {
+            continue;
+        };
+        if matches!(blk.term, RTerm::Return(_)) {
+            return true;
+        }
+        for succ in normal_cfg_succs(&blk.term) {
+            let si = succ.0 as usize;
+            if si < visited.len() && !visited[si] && !blocked.contains(&succ) {
+                visited[si] = true;
+                queue.push_back(succ);
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` iff `target` is reachable from `start` via a non-empty path in the full CFG
+/// without passing through `avoid` as an intermediate node (if `start == avoid`, returns `false`).
+fn can_reach_without(func: &Func, start: RBlockId, target: RBlockId, avoid: RBlockId) -> bool {
+    if start == avoid {
+        return false;
+    }
+    let mut visited = vec![false; func.blocks.len()];
+    let mut queue = VecDeque::new();
+    for succ in all_cfg_succs(func, start.0 as usize) {
+        let sb = RBlockId(succ as u32);
+        if sb == target {
+            return true;
+        }
+        if sb != avoid && succ < visited.len() && !visited[succ] {
+            visited[succ] = true;
+            queue.push_back(sb);
+        }
+    }
+    while let Some(b) = queue.pop_front() {
+        for succ in all_cfg_succs(func, b.0 as usize) {
+            let sb = RBlockId(succ as u32);
+            if sb == target {
+                return true;
+            }
+            if sb != avoid && succ < visited.len() && !visited[succ] {
+                visited[succ] = true;
+                queue.push_back(sb);
+            }
+        }
+    }
+    false
 }
 
 fn null_niche_byte_payload_inner(
@@ -796,7 +1093,40 @@ pub(crate) fn analyze_with(
         table,
         interns,
         treat_slice_phi_as_var_slice,
+        false,
         call_accepts,
+        &|_| false,
+    )
+    .run(param_roots)
+    .views
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors analyze_with plus the lazy-escape special-call predicate without duplicating inputs"
+)]
+pub(crate) fn analyze_with_lazy(
+    func: &Func,
+    plan: Option<&Plan>,
+    table: &TypeTable,
+    interns: &Interns,
+    param_roots: &[(usize, ByteStrParam)],
+    treat_slice_phi_as_var_slice: bool,
+    call_accepts: &dyn Fn(&Op, usize) -> Option<ByteStrParam>,
+    call_is_special: &dyn Fn(&Op) -> bool,
+) -> ByteViewAnalysis {
+    if func.values.is_empty() || !func_may_have_byte_view_seed(func, table, interns, param_roots) {
+        return ByteViewAnalysis::default();
+    }
+    ByteViewAnalyzer::new(
+        func,
+        plan,
+        table,
+        interns,
+        treat_slice_phi_as_var_slice,
+        true,
+        call_accepts,
+        call_is_special,
     )
     .run(param_roots)
 }
@@ -807,12 +1137,17 @@ struct ByteViewAnalyzer<'a> {
     table: &'a TypeTable,
     interns: &'a Interns,
     treat_slice_phi_as_var_slice: bool,
+    allow_lazy_escape: bool,
     call_accepts: &'a dyn Fn(&Op, usize) -> Option<ByteStrParam>,
+    call_is_special: &'a dyn Fn(&Op) -> bool,
     uf: UnionFind,
     slice_uf: UnionFind,
     roots: Vec<Option<ByteViewRoot>>,
+    is_param_root: Vec<bool>,
     valid_op_def: Vec<bool>,
     poisoned: Vec<bool>,
+    has_readonly_use: Vec<bool>,
+    lazy_escape_sites: Vec<Vec<RBlockId>>,
     var_slice_seed: Vec<bool>,
     borrow_slice: Vec<Option<ValueId>>,
     def_block: Vec<Option<RBlockId>>,
@@ -837,13 +1172,19 @@ struct ByteViewAnalyzer<'a> {
 }
 
 impl<'a> ByteViewAnalyzer<'a> {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal constructor forwarding analyze_with_lazy inputs"
+    )]
     fn new(
         func: &'a Func,
         plan: Option<&'a Plan>,
         table: &'a TypeTable,
         interns: &'a Interns,
         treat_slice_phi_as_var_slice: bool,
+        allow_lazy_escape: bool,
         call_accepts: &'a dyn Fn(&Op, usize) -> Option<ByteStrParam>,
+        call_is_special: &'a dyn Fn(&Op) -> bool,
     ) -> Self {
         let n = func.values.len();
         let cells = func.cells.len();
@@ -853,12 +1194,17 @@ impl<'a> ByteViewAnalyzer<'a> {
             table,
             interns,
             treat_slice_phi_as_var_slice,
+            allow_lazy_escape,
             call_accepts,
+            call_is_special,
             uf: UnionFind::new(n),
             slice_uf: UnionFind::new(n),
             roots: vec![None; n],
+            is_param_root: vec![false; n],
             valid_op_def: vec![false; n],
             poisoned: vec![false; n],
+            has_readonly_use: vec![false; n],
+            lazy_escape_sites: vec![Vec::new(); n],
             var_slice_seed: vec![false; n],
             borrow_slice: vec![None; n],
             def_block: vec![None; n],
@@ -883,7 +1229,7 @@ impl<'a> ByteViewAnalyzer<'a> {
         }
     }
 
-    fn run(mut self, param_roots: &[(usize, ByteStrParam)]) -> BTreeMap<ValueId, ByteView> {
+    fn run(mut self, param_roots: &[(usize, ByteStrParam)]) -> ByteViewAnalysis {
         self.scan_cells_and_consts();
         self.propagate_ref_to_cell();
         self.analyze_agg_containers();
@@ -891,7 +1237,7 @@ impl<'a> ByteViewAnalyzer<'a> {
         self.union_byte_view_components();
         let comps = self.collect_components();
         if comps.is_empty() {
-            return BTreeMap::new();
+            return ByteViewAnalysis::default();
         }
         self.propagate_base_slices();
         self.materialize_byte_views(comps)
@@ -1648,6 +1994,7 @@ impl<'a> ByteViewAnalyzer<'a> {
                         seed_op: None,
                         kind: ByteKind::Slice,
                     });
+                    self.is_param_root[idx] = true;
                     self.valid_op_def[idx] = true;
                     if bs_mode == ByteStrParam::Sub {
                         self.var_slice_seed[idx] = true;
@@ -1665,12 +2012,12 @@ impl<'a> ByteViewAnalyzer<'a> {
                 }
             }
         }
-        for block in &self.func.blocks {
+        for (block_id, block) in self.func.blocks.iter_enumerated() {
             for op in block.all_ops() {
                 if let Some(res) = op.result {
-                    self.union_valued_op(op, res);
+                    self.union_valued_op(block_id, op, res);
                 } else {
-                    self.union_void_op(op);
+                    self.union_void_op(block_id, op);
                 }
             }
             self.union_term_edges(&block.term);
@@ -1681,6 +2028,76 @@ impl<'a> ByteViewAnalyzer<'a> {
                 if let Some(slot) = self.var_slice_seed.get_mut(v.0 as usize) {
                     *slot = true;
                 }
+            }
+        }
+    }
+
+    fn can_lazy_escape_call(&self, op: &Op) -> bool {
+        if !self.allow_lazy_escape {
+            return false;
+        }
+        let OpKind::Call {
+            callee,
+            args,
+            semantic,
+            ..
+        } = &op.kind
+        else {
+            return false;
+        };
+        match semantic {
+            CallSemantic::Ordinary | CallSemantic::RawParts => {}
+            CallSemantic::Standard(std_op) if !std_op_may_intercept_before_call_args(*std_op) => {}
+            _ => return false,
+        }
+        if !matches!(
+            callee,
+            RCallee::Direct { .. } | RCallee::Indirect { .. } | RCallee::Virtual { .. }
+        ) {
+            return false;
+        }
+        if let RCallee::Direct { link_name, .. } = callee {
+            if self
+                .interns
+                .str(*link_name)
+                .is_some_and(|s| s.starts_with("mires."))
+            {
+                return false;
+            }
+        }
+        if args.iter().any(|&a| {
+            self.func
+                .values
+                .get(a)
+                .is_none_or(|d| d.carrier != Carrier::Baseline)
+        }) || op.result.is_some_and(|r| {
+            self.func
+                .values
+                .get(r)
+                .is_none_or(|d| d.carrier != Carrier::Baseline)
+        }) {
+            return false;
+        }
+        !(self.call_is_special)(op)
+    }
+
+    fn can_lazy_escape_arg(&self, callee: &RCallee, arg_idx: usize, arg: ValueId) -> bool {
+        if matches!(callee, RCallee::Virtual { .. }) && arg_idx == 0 {
+            return false;
+        }
+        self.func
+            .ty(arg)
+            .is_some_and(|ty| is_strictly_immutable_escape_arg(self.table, ty))
+    }
+
+    fn mark_readonly_target(&mut self, v: ValueId) {
+        if is_byte_view_candidate(self.func, self.table, v) {
+            self.has_readonly_use[v.0 as usize] = true;
+        } else if let Some(inner) = self.ref_to_val[v.0 as usize] {
+            self.has_readonly_use[inner.0 as usize] = true;
+        } else if let Some(ci) = self.ref_to_cell[v.0 as usize] {
+            if let Some(rep) = self.cell_rep[ci] {
+                self.has_readonly_use[rep] = true;
             }
         }
     }
@@ -1708,7 +2125,7 @@ impl<'a> ByteViewAnalyzer<'a> {
         });
     }
 
-    fn union_void_op(&mut self, op: &Op) {
+    fn union_void_op(&mut self, block_id: RBlockId, op: &Op) {
         if matches!(
             &op.kind,
             OpKind::Drop {
@@ -1728,12 +2145,38 @@ impl<'a> ByteViewAnalyzer<'a> {
         }
         if let OpKind::Call {
             callee: RCallee::Direct { .. },
+            semantic: CallSemantic::Standard(StandardOperation::SliceCopyFromSlice),
+            args,
+            track_caller,
+        } = &op.kind
+        {
+            if !track_caller.is_tracked()
+                && args.len() == 2
+                && self
+                    .func
+                    .ty(args[0])
+                    .is_some_and(|ty| is_mutable_byte_slice(self.table, ty))
+                && self
+                    .func
+                    .ty(args[1])
+                    .is_some_and(|ty| is_immutable_byte_slice(self.table, ty))
+            {
+                self.has_readonly_use[args[1].0 as usize] = true;
+                if is_byte_view_candidate(self.func, self.table, args[0]) {
+                    self.poisoned[args[0].0 as usize] = true;
+                }
+                return;
+            }
+        }
+        if let OpKind::Call {
+            callee,
             semantic,
             args,
             ..
         } = &op.kind
         {
-            if !semantic.is_host() {
+            let allow_lazy = self.can_lazy_escape_call(op);
+            if matches!(callee, RCallee::Direct { .. }) && !semantic.is_host() {
                 for (arg_idx, &arg) in args.iter().enumerate() {
                     if is_byte_view_candidate(self.func, self.table, arg) {
                         let accepted = (self.call_accepts)(op, arg_idx).is_some()
@@ -1741,7 +2184,28 @@ impl<'a> ByteViewAnalyzer<'a> {
                                 .func
                                 .ty(arg)
                                 .is_some_and(|ty| is_immutable_byte_slice(self.table, ty));
-                        if !accepted {
+                        if accepted {
+                            self.has_readonly_use[arg.0 as usize] = true;
+                        } else if allow_lazy && self.can_lazy_escape_arg(callee, arg_idx, arg) {
+                            self.lazy_escape_sites[arg.0 as usize].push(block_id);
+                        } else {
+                            self.poisoned[arg.0 as usize] = true;
+                        }
+                    }
+                }
+                return;
+            }
+            if allow_lazy {
+                if let RCallee::Indirect { function, .. } = callee {
+                    if is_byte_view_candidate(self.func, self.table, *function) {
+                        self.poisoned[function.0 as usize] = true;
+                    }
+                }
+                for (arg_idx, &arg) in args.iter().enumerate() {
+                    if is_byte_view_candidate(self.func, self.table, arg) {
+                        if self.can_lazy_escape_arg(callee, arg_idx, arg) {
+                            self.lazy_escape_sites[arg.0 as usize].push(block_id);
+                        } else {
                             self.poisoned[arg.0 as usize] = true;
                         }
                     }
@@ -1764,6 +2228,7 @@ impl<'a> ByteViewAnalyzer<'a> {
                     .ty(args[0])
                     .is_some_and(|lt| is_immutable_byte_ptr(self.table, lt))
             {
+                self.has_readonly_use[args[0].0 as usize] = true;
                 if is_byte_view_candidate(self.func, self.table, args[1]) {
                     self.poisoned[args[1].0 as usize] = true;
                 }
@@ -1773,7 +2238,7 @@ impl<'a> ByteViewAnalyzer<'a> {
         self.poison_candidate_uses(op);
     }
 
-    fn union_valued_op(&mut self, op: &Op, res: ValueId) {
+    fn union_valued_op(&mut self, block_id: RBlockId, op: &Op, res: ValueId) {
         let r = res.0 as usize;
         let res_kind = self.func.ty(res).and_then(|ty| classify_ty(self.table, ty));
 
@@ -1893,6 +2358,8 @@ impl<'a> ByteViewAnalyzer<'a> {
             } => {
                 if is_ptr_ty(self.table, *ty) {
                     self.uf.union(l.0 as usize, rhs.0 as usize);
+                    self.has_readonly_use[l.0 as usize] = true;
+                    self.has_readonly_use[rhs.0 as usize] = true;
                     true
                 } else {
                     !is_slice_ty(self.table, *ty)
@@ -1904,13 +2371,21 @@ impl<'a> ByteViewAnalyzer<'a> {
                 op: UnaryOp::PtrMetadata,
                 v,
                 ..
-            } => self
-                .func
-                .ty(*v)
-                .is_some_and(|ty| is_slice_ty(self.table, ty)),
+            } => {
+                if self
+                    .func
+                    .ty(*v)
+                    .is_some_and(|ty| is_slice_ty(self.table, ty))
+                {
+                    self.has_readonly_use[v.0 as usize] = true;
+                    true
+                } else {
+                    false
+                }
+            }
             OpKind::Deref(ptr) => self.union_deref_op(*ptr, r, res_kind),
             OpKind::Intrinsic { .. } => self.union_intrinsic_op(op, res, res_kind),
-            OpKind::Call { .. } => self.union_call_op(op, r, res_kind),
+            OpKind::Call { .. } => self.union_call_op(block_id, op, r, res_kind),
             _ => false,
         };
 
@@ -1963,6 +2438,7 @@ impl<'a> ByteViewAnalyzer<'a> {
                 return true;
             }
         } else if is_slice_ty(self.table, *from) && is_immutable_str_ref(self.table, *to) {
+            self.has_readonly_use[src.0 as usize] = true;
             return true;
         } else if matches!(kind, CastKind::PointerCoercion)
             && self.const_u8_arr[src.0 as usize]
@@ -2090,20 +2566,21 @@ impl<'a> ByteViewAnalyzer<'a> {
                 }
                 _ => {}
             }
-        } else if (path.is_empty()
-            && self.ref_to_val[r] == Some(*src)
-            && !self.ref_to_val_escaped[r])
-            || (matches!(&op.kind, OpKind::BorrowView { mutable: false, .. })
-                && path.as_slice() == [Proj::Deref]
-                && self
-                    .func
-                    .ty(*src)
-                    .is_some_and(|ty| is_slice_ty(self.table, ty))
-                && self
-                    .func
-                    .ty(res)
-                    .is_some_and(|ty| is_immutable_str_ref(self.table, ty)))
+        } else if path.is_empty() && self.ref_to_val[r] == Some(*src) && !self.ref_to_val_escaped[r]
         {
+            return true;
+        } else if matches!(&op.kind, OpKind::BorrowView { mutable: false, .. })
+            && path.as_slice() == [Proj::Deref]
+            && self
+                .func
+                .ty(*src)
+                .is_some_and(|ty| is_slice_ty(self.table, ty))
+            && self
+                .func
+                .ty(res)
+                .is_some_and(|ty| is_immutable_str_ref(self.table, ty))
+        {
+            self.has_readonly_use[src.0 as usize] = true;
             return true;
         }
         false
@@ -2258,6 +2735,7 @@ impl<'a> ByteViewAnalyzer<'a> {
             .ty(ptr)
             .is_some_and(|ty| is_immutable_byte_ptr(self.table, ty))
         {
+            self.has_readonly_use[ptr.0 as usize] = true;
             return true;
         }
         if let Some(ci) = self.ref_to_cell[ptr.0 as usize] {
@@ -2304,6 +2782,7 @@ impl<'a> ByteViewAnalyzer<'a> {
                         return true;
                     }
                 } else if is_slice_ty(self.table, from) && is_immutable_str_ref(self.table, to) {
+                    self.has_readonly_use[src.0 as usize] = true;
                     return true;
                 } else if let (Some(sk), Some(rk)) = (classify_ty(self.table, from), res_kind) {
                     if sk == ByteKind::Slice || rk == ByteKind::ThinPtr {
@@ -2365,6 +2844,8 @@ impl<'a> ByteViewAnalyzer<'a> {
                         .is_some_and(|rt| is_immutable_byte_ptr(self.table, rt)) =>
             {
                 self.uf.union(args[0].0 as usize, args[1].0 as usize);
+                self.has_readonly_use[args[0].0 as usize] = true;
+                self.has_readonly_use[args[1].0 as usize] = true;
                 true
             }
             "read_via_copy" | "volatile_load" | "unaligned_volatile_load"
@@ -2375,6 +2856,7 @@ impl<'a> ByteViewAnalyzer<'a> {
                         .ty(args[0])
                         .is_some_and(|lt| is_immutable_byte_ptr(self.table, lt)) =>
             {
+                self.has_readonly_use[args[0].0 as usize] = true;
                 true
             }
             "ptr_metadata"
@@ -2384,6 +2866,7 @@ impl<'a> ByteViewAnalyzer<'a> {
                         .ty(args[0])
                         .is_some_and(|ty| is_slice_ty(self.table, ty)) =>
             {
+                self.has_readonly_use[args[0].0 as usize] = true;
                 true
             }
             "slice_get_unchecked"
@@ -2409,7 +2892,13 @@ impl<'a> ByteViewAnalyzer<'a> {
                             .ty(arg)
                             .is_some_and(|t| is_immutable_byte_ptr(self.table, t))
                 };
-                arg_ok(args[0]) && arg_ok(args[1])
+                if arg_ok(args[0]) && arg_ok(args[1]) {
+                    self.mark_readonly_target(args[0]);
+                    self.mark_readonly_target(args[1]);
+                    true
+                } else {
+                    false
+                }
             }
             "raw_eq"
                 if args.len() == 2
@@ -2428,7 +2917,13 @@ impl<'a> ByteViewAnalyzer<'a> {
                             .ty(arg)
                             .is_some_and(|t| is_immutable_byte_array_ptr(self.table, t).is_some())
                 };
-                arg_ok(args[0]) && arg_ok(args[1])
+                if arg_ok(args[0]) && arg_ok(args[1]) {
+                    self.mark_readonly_target(args[0]);
+                    self.mark_readonly_target(args[1]);
+                    true
+                } else {
+                    false
+                }
             }
             "copy_nonoverlapping" | "copy"
                 if args.len() == 3
@@ -2438,6 +2933,7 @@ impl<'a> ByteViewAnalyzer<'a> {
                         .ty(args[0])
                         .is_some_and(|lt| is_immutable_byte_ptr(self.table, lt)) =>
             {
+                self.has_readonly_use[args[0].0 as usize] = true;
                 if is_byte_view_candidate(self.func, self.table, args[1]) {
                     self.poisoned[args[1].0 as usize] = true;
                 }
@@ -2447,14 +2943,45 @@ impl<'a> ByteViewAnalyzer<'a> {
         }
     }
 
-    fn union_call_op(&mut self, op: &Op, r: usize, res_kind: Option<ByteKind>) -> bool {
+    fn union_call_op(
+        &mut self,
+        block_id: RBlockId,
+        op: &Op,
+        r: usize,
+        res_kind: Option<ByteKind>,
+    ) -> bool {
         if let OpKind::Call {
+            callee,
             semantic: CallSemantic::Standard(std_op),
             args,
-            ..
+            track_caller,
         } = &op.kind
         {
             match std_op {
+                StandardOperation::SliceCopyFromSlice
+                    if matches!(callee, RCallee::Direct { .. })
+                        && !track_caller.is_tracked()
+                        && args.len() == 2
+                        && res_kind.is_none()
+                        && op
+                            .result
+                            .and_then(|res| self.func.ty(res))
+                            .is_some_and(|t| self.table.is_zst(t))
+                        && self
+                            .func
+                            .ty(args[0])
+                            .is_some_and(|ty| is_mutable_byte_slice(self.table, ty))
+                        && self
+                            .func
+                            .ty(args[1])
+                            .is_some_and(|ty| is_immutable_byte_slice(self.table, ty)) =>
+                {
+                    self.has_readonly_use[args[1].0 as usize] = true;
+                    if is_byte_view_candidate(self.func, self.table, args[0]) {
+                        self.poisoned[args[0].0 as usize] = true;
+                    }
+                    return true;
+                }
                 StandardOperation::SliceIsAscii
                     if args.len() == 1
                         && self
@@ -2462,6 +2989,7 @@ impl<'a> ByteViewAnalyzer<'a> {
                             .ty(args[0])
                             .is_some_and(|ty| is_immutable_byte_slice(self.table, ty)) =>
                 {
+                    self.has_readonly_use[args[0].0 as usize] = true;
                     return true;
                 }
                 StandardOperation::SliceContainsU8 if args.len() == 2 => {
@@ -2486,18 +3014,27 @@ impl<'a> ByteViewAnalyzer<'a> {
                         .ty(args[0])
                         .is_some_and(|ty| value::is_u8(self.table, ty));
                     if a0_slice {
-                        if !a1_byte_ref && is_byte_view_candidate(self.func, self.table, args[1]) {
+                        self.has_readonly_use[args[0].0 as usize] = true;
+                        if a1_byte_ref {
+                            self.has_readonly_use[args[1].0 as usize] = true;
+                        } else if is_byte_view_candidate(self.func, self.table, args[1]) {
                             self.poisoned[args[1].0 as usize] = true;
                         }
                         return true;
                     }
                     if a1_slice && (a0_byte_ref || a0_u8) {
+                        self.has_readonly_use[args[1].0 as usize] = true;
+                        if a0_byte_ref {
+                            self.has_readonly_use[args[0].0 as usize] = true;
+                        }
                         return true;
                     }
                 }
                 StandardOperation::SliceStartsWithU8
                     if is_byte_slice_array_eq_args(self.func, self.table, args) =>
                 {
+                    self.mark_readonly_target(args[0]);
+                    self.mark_readonly_target(args[1]);
                     return true;
                 }
                 StandardOperation::SliceStartsWithU8 | StandardOperation::SliceEndsWithU8
@@ -2511,13 +3048,15 @@ impl<'a> ByteViewAnalyzer<'a> {
                             .ty(args[1])
                             .is_some_and(|ty| is_immutable_byte_slice(self.table, ty)) =>
                 {
+                    self.has_readonly_use[args[0].0 as usize] = true;
+                    self.has_readonly_use[args[1].0 as usize] = true;
                     return true;
                 }
                 _ => {}
             }
         }
         let OpKind::Call {
-            callee: RCallee::Direct { .. },
+            callee,
             semantic,
             args,
             ..
@@ -2525,35 +3064,60 @@ impl<'a> ByteViewAnalyzer<'a> {
         else {
             return false;
         };
-        if semantic.is_host() {
-            return false;
-        }
-        let any_accepted = args.iter().enumerate().any(|(arg_idx, &arg)| {
-            (self.call_accepts)(op, arg_idx).is_some()
-                && self
-                    .func
-                    .ty(arg)
-                    .is_some_and(|ty| is_immutable_byte_slice(self.table, ty))
-        });
-        if !any_accepted {
-            return false;
-        }
-        for (arg_idx, &arg) in args.iter().enumerate() {
-            if is_byte_view_candidate(self.func, self.table, arg) {
-                let accepted = (self.call_accepts)(op, arg_idx).is_some()
+        let allow_lazy = self.can_lazy_escape_call(op);
+        if matches!(callee, RCallee::Direct { .. }) && !semantic.is_host() {
+            let any_accepted = args.iter().enumerate().any(|(arg_idx, &arg)| {
+                (self.call_accepts)(op, arg_idx).is_some()
                     && self
                         .func
                         .ty(arg)
-                        .is_some_and(|ty| is_immutable_byte_slice(self.table, ty));
-                if !accepted {
-                    self.poisoned[arg.0 as usize] = true;
+                        .is_some_and(|ty| is_immutable_byte_slice(self.table, ty))
+            });
+            if !any_accepted && !allow_lazy {
+                return false;
+            }
+            for (arg_idx, &arg) in args.iter().enumerate() {
+                if is_byte_view_candidate(self.func, self.table, arg) {
+                    let accepted = (self.call_accepts)(op, arg_idx).is_some()
+                        && self
+                            .func
+                            .ty(arg)
+                            .is_some_and(|ty| is_immutable_byte_slice(self.table, ty));
+                    if accepted {
+                        self.has_readonly_use[arg.0 as usize] = true;
+                    } else if allow_lazy && self.can_lazy_escape_arg(callee, arg_idx, arg) {
+                        self.lazy_escape_sites[arg.0 as usize].push(block_id);
+                    } else {
+                        self.poisoned[arg.0 as usize] = true;
+                    }
                 }
             }
+            if res_kind.is_some() {
+                self.poisoned[r] = true;
+            }
+            return true;
         }
-        if res_kind.is_some() {
-            self.poisoned[r] = true;
+        if allow_lazy {
+            if let RCallee::Indirect { function, .. } = callee {
+                if is_byte_view_candidate(self.func, self.table, *function) {
+                    self.poisoned[function.0 as usize] = true;
+                }
+            }
+            for (arg_idx, &arg) in args.iter().enumerate() {
+                if is_byte_view_candidate(self.func, self.table, arg) {
+                    if self.can_lazy_escape_arg(callee, arg_idx, arg) {
+                        self.lazy_escape_sites[arg.0 as usize].push(block_id);
+                    } else {
+                        self.poisoned[arg.0 as usize] = true;
+                    }
+                }
+            }
+            if res_kind.is_some() {
+                self.poisoned[r] = true;
+            }
+            return true;
         }
-        true
+        false
     }
 
     fn union_term_edges(&mut self, term: &RTerm) {
@@ -2932,10 +3496,7 @@ impl<'a> ByteViewAnalyzer<'a> {
         changed
     }
 
-    fn materialize_byte_views(
-        &mut self,
-        comps: BTreeMap<usize, Vec<usize>>,
-    ) -> BTreeMap<ValueId, ByteView> {
+    fn materialize_byte_views(&mut self, comps: BTreeMap<usize, Vec<usize>>) -> ByteViewAnalysis {
         let mut var_slice_roots = BTreeSet::new();
         for (i, &is_seed) in self.var_slice_seed.iter().enumerate() {
             if is_seed {
@@ -2944,13 +3505,20 @@ impl<'a> ByteViewAnalyzer<'a> {
         }
 
         let doms = Dominators::of(self.func);
+        let mut cyclic_blocks: Option<Vec<bool>> = None;
         let mut out = BTreeMap::new();
+        let mut lazy_mats = BTreeMap::new();
 
         for members in comps.into_values() {
             let mut disqualified = false;
             let mut comp_roots: BTreeMap<(ValueId, bool), Option<ValueId>> = BTreeMap::new();
+            let mut root_blocks: Vec<RBlockId> = Vec::new();
             let mut needs_single_base = false;
             let mut has_var_slice = false;
+            let mut has_param_root = false;
+            let mut has_mut_raw = false;
+            let mut has_readonly_use = false;
+            let mut escape_sites: Vec<(RBlockId, ValueId)> = Vec::new();
 
             for &v in &members {
                 if self.poisoned[v] {
@@ -2963,15 +3531,30 @@ impl<'a> ByteViewAnalyzer<'a> {
                     disqualified = true;
                     break;
                 }
-                let Some(kind) = self
-                    .func
-                    .ty(ValueId(v as u32))
-                    .and_then(|ty| classify_ty(self.table, ty))
-                else {
+                let Some(ty) = self.func.ty(ValueId(v as u32)) else {
                     disqualified = true;
                     break;
                 };
+                let Some(kind) = classify_ty(self.table, ty) else {
+                    disqualified = true;
+                    break;
+                };
+                if is_mutable_raw_ptr(self.table, ty) {
+                    has_mut_raw = true;
+                }
+                if self.is_param_root[v] {
+                    has_param_root = true;
+                }
+                if self.has_readonly_use[v] {
+                    has_readonly_use = true;
+                }
+                for &esc_blk in &self.lazy_escape_sites[v] {
+                    escape_sites.push((esc_blk, ValueId(v as u32)));
+                }
                 if let Some(root) = self.roots[v] {
+                    if let Some(r_blk) = self.def_block[v] {
+                        root_blocks.push(r_blk);
+                    }
                     comp_roots
                         .entry((root.base, root.is_str_obj))
                         .and_modify(|prev| {
@@ -3018,6 +3601,48 @@ impl<'a> ByteViewAnalyzer<'a> {
                 continue;
             }
 
+            let lazy_plan = if escape_sites.is_empty() {
+                None
+            } else {
+                if has_param_root || has_mut_raw || !has_readonly_use || root_blocks.is_empty() {
+                    continue;
+                }
+                let Some(base) = single_base
+                    .filter(|b| !b.is_string_obj)
+                    .or_else(|| self.find_lazy_root_base(&doms, &members, &comp_roots))
+                else {
+                    continue;
+                };
+                let Some(base_blk) = self.def_block[base.value.0 as usize] else {
+                    continue;
+                };
+                let escaping_blocks: BTreeSet<RBlockId> =
+                    escape_sites.iter().map(|&(b, _)| b).collect();
+                if !root_blocks
+                    .iter()
+                    .all(|&r_blk| has_escape_free_return_path(self.func, r_blk, &escaping_blocks))
+                {
+                    continue;
+                }
+                let may_run_multiple_per_base_def = escape_sites.len() >= 2
+                    || can_reach_without(self.func, escape_sites[0].0, escape_sites[0].0, base_blk);
+                let strategy = if !may_run_multiple_per_base_def {
+                    LazyMatStrategy::Direct
+                } else {
+                    let cyclic = cyclic_blocks.get_or_insert_with(|| {
+                        crate::analysis::graph::cyclic_nodes(self.func.blocks.len(), |b| {
+                            all_cfg_succs(self.func, b)
+                        })
+                    });
+                    if cyclic.get(base_blk.0 as usize).copied().unwrap_or(true) {
+                        LazyMatStrategy::CachedByKey
+                    } else {
+                        LazyMatStrategy::CachedOnce
+                    }
+                };
+                Some(LazyByteViewMat { base, strategy })
+            };
+
             for &v in &members {
                 let kind = self
                     .func
@@ -3048,9 +3673,18 @@ impl<'a> ByteViewAnalyzer<'a> {
                 };
                 out.insert(ValueId(v as u32), view);
             }
+
+            if let Some(plan) = lazy_plan {
+                for (_, esc_val) in escape_sites {
+                    lazy_mats.insert(esc_val, plan);
+                }
+            }
         }
 
-        out
+        ByteViewAnalysis {
+            views: out,
+            lazy_mats,
+        }
     }
 
     fn thin_ptr_has_dominating_slice(&self, doms: &Dominators, v: usize) -> bool {
@@ -3090,6 +3724,54 @@ impl<'a> ByteViewAnalyzer<'a> {
             }
         }
         Some((base, is_str_obj))
+    }
+
+    /// Fallback dominating base for a lazily-escaped component whose raw `&str` producer (e.g. a
+    /// `Call`) was inlined into a single non-inlined slice root `sole_root`: `sole_root` already
+    /// holds the evaluated JS string (or `{ $b: s, $o, $l }` `VarSlice`) without re-running the
+    /// inlined producer.
+    fn find_lazy_root_base(
+        &self,
+        doms: &Dominators,
+        members: &[usize],
+        comp_roots: &BTreeMap<(ValueId, bool), Option<ValueId>>,
+    ) -> Option<ByteViewBase> {
+        if comp_roots.len() != 1 {
+            return None;
+        }
+        let (&(_, is_str_obj), _) = comp_roots.iter().next()?;
+        if is_str_obj {
+            return None;
+        }
+        let mut root_iter = members.iter().filter_map(|&v| {
+            self.roots[v]
+                .filter(|r| !r.is_str_obj && r.kind == ByteKind::Slice)
+                .map(|_| ValueId(v as u32))
+        });
+        let sole_root = root_iter.next()?;
+        if root_iter.next().is_some() {
+            return None;
+        }
+        if self.plan.is_some_and(|p| p.inline.contains(&sole_root)) {
+            return None;
+        }
+        let base_blk = self.def_block[sole_root.0 as usize]?;
+        for &v in members {
+            if let Some(d_blk) = self.def_block[v] {
+                if !doms.dominates(base_blk, d_blk) {
+                    return None;
+                }
+            }
+            for &u_blk in &self.use_blocks[v] {
+                if !doms.dominates(base_blk, u_blk) {
+                    return None;
+                }
+            }
+        }
+        Some(ByteViewBase {
+            value: sole_root,
+            is_string_obj: false,
+        })
     }
 }
 
@@ -3710,6 +4392,16 @@ mod tests {
     }
 
     fn lower_test_func(interns: &Interns, name: &str, func: &Func, plan: &Plan) -> String {
+        lower_test_func_with_repr(interns, name, func, plan, crate::lower::StrWireRepr::Bytes)
+    }
+
+    fn lower_test_func_with_repr(
+        interns: &Interns,
+        name: &str,
+        func: &Func,
+        plan: &Plan,
+        str_repr: crate::lower::StrWireRepr,
+    ) -> String {
         use mires_object::index_vec::IndexVec;
         use mires_object::item::JsName;
         use mires_object::jir::semantic::{Body, BodySemantic, FnBody};
@@ -3744,7 +4436,7 @@ mod tests {
             table: &interns.types,
             opts: &opts,
             call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-            str_repr: crate::lower::StrWireRepr::Bytes,
+            str_repr,
             origin_object: None,
             plans: &_plans_1,
             ascii: None,
@@ -5240,5 +5932,1556 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn run_analyze_lazy(interns: &Interns, func: &Func, plan: &Plan) -> ByteViewAnalysis {
+        analyze_with_lazy(
+            func,
+            Some(plan),
+            &interns.types,
+            interns,
+            &[],
+            false,
+            &|_, _| None,
+            &|_| false,
+        )
+    }
+
+    fn append_hot_byte_sum_loop(
+        b: &mut FuncBuilder,
+        bytes: ValueId,
+        len: ValueId,
+        hot_hdr: RBlockId,
+    ) {
+        let idx = b.block_param(hot_hdr, USIZE, NO_ORIGIN);
+        let acc = b.block_param(hot_hdr, USIZE, NO_ORIGIN);
+        let hot_body = b.block();
+        let hot_ret = b.block();
+
+        let cont = b.op(
+            hot_hdr,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: idx,
+                r: len,
+                ty: USIZE,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            hot_hdr,
+            RTerm::Switch {
+                scrut: cont,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase {
+                    value: 1,
+                    target: BlockTarget {
+                        block: hot_body,
+                        args: Vec::new(),
+                    },
+                }],
+                default: BlockTarget {
+                    block: hot_ret,
+                    args: Vec::new(),
+                },
+            },
+        );
+        let elem_ref = b.op(
+            hot_body,
+            OpKind::BorrowView {
+                root: Root::Value(bytes),
+                path: vec![Proj::Deref, Proj::Index(idx)],
+                mutable: false,
+            },
+            REF_U8,
+            NO_ORIGIN,
+        );
+        let byte_u8 = b.op(hot_body, OpKind::Deref(elem_ref), U8, NO_ORIGIN);
+        let byte_usize = b.op(
+            hot_body,
+            OpKind::Cast {
+                kind: CastKind::IntToInt,
+                v: byte_u8,
+                from: U8,
+                to: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        let next_acc = b.op(
+            hot_body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: acc,
+                r: byte_usize,
+                ty: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        let one = b.op(
+            hot_body,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
+            USIZE,
+            NO_ORIGIN,
+        );
+        let next_idx = b.op(
+            hot_body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: idx,
+                r: one,
+                ty: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            hot_body,
+            RTerm::Goto(BlockTarget {
+                block: hot_hdr,
+                args: vec![next_idx, next_acc],
+            }),
+        );
+        b.terminate(hot_ret, RTerm::Return(Some(acc)));
+    }
+
+    fn build_hot_loop_cold_subslice_func(
+        interns: &mut Interns,
+        item_id: u64,
+        use_invoke: bool,
+    ) -> (Func, ValueId, ValueId, ValueId, ValueId, ValueId, ValueId) {
+        use mires_jir_ssa::repr::{InvokeOp, RCallee};
+        use mires_object::jir::origin::CallerLocation;
+
+        let cold_slice_sym = interns.intern_str("cold_slice_sink");
+        let cold_full_sym = interns.intern_str("cold_full_sink");
+
+        let mut b = FuncBuilder::new(dummy_item(item_id), sig(vec![STR_REF, USIZE], USIZE));
+        let s = b.param(STR_REF, NO_ORIGIN);
+        let split = b.param(USIZE, NO_ORIGIN);
+        let e = FuncBuilder::ENTRY;
+
+        let bytes = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: s,
+                from: STR_REF,
+                to: REF_SLICE_U8,
+            },
+            REF_SLICE_U8,
+            NO_ORIGIN,
+        );
+        let len = b.op(
+            e,
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: bytes,
+                ty: REF_SLICE_U8,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        let thresh = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 16,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
+            USIZE,
+            NO_ORIGIN,
+        );
+        let is_hot = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: len,
+                r: thresh,
+                ty: USIZE,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        let zero = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
+            USIZE,
+            NO_ORIGIN,
+        );
+
+        let hot_hdr = b.block();
+        let cold = b.block();
+        b.terminate(
+            e,
+            RTerm::Switch {
+                scrut: is_hot,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase {
+                    value: 1,
+                    target: BlockTarget {
+                        block: hot_hdr,
+                        args: vec![zero, zero],
+                    },
+                }],
+                default: BlockTarget {
+                    block: cold,
+                    args: Vec::new(),
+                },
+            },
+        );
+        append_hot_byte_sum_loop(&mut b, bytes, len, hot_hdr);
+
+        // Cold branch: forms `sub1 = &[..split]` (`VarSlice`, off=0), `sub2 = &[split..]`
+        // (`VarSlice`, off=split), and passes `sub1`, `sub2`, and `bytes` (`FullSlice`) to
+        // ordinary escaping calls.
+        let p0 = b.op(
+            cold,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: bytes,
+                from: REF_SLICE_U8,
+                to: PTR_U8,
+            },
+            PTR_U8,
+            NO_ORIGIN,
+        );
+        let sub1 = b.op(
+            cold,
+            OpKind::SliceView {
+                ptr: p0,
+                len: split,
+            },
+            REF_SLICE_U8,
+            NO_ORIGIN,
+        );
+        let p1 = b.op(
+            cold,
+            OpKind::Binary {
+                op: BinaryOp::Offset,
+                l: p0,
+                r: split,
+                ty: PTR_U8,
+            },
+            PTR_U8,
+            NO_ORIGIN,
+        );
+        let rem = b.op(
+            cold,
+            OpKind::Binary {
+                op: BinaryOp::Sub,
+                l: len,
+                r: split,
+                ty: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        let sub2 = b.op(
+            cold,
+            OpKind::SliceView { ptr: p1, len: rem },
+            REF_SLICE_U8,
+            NO_ORIGIN,
+        );
+
+        let r1 = b.op(
+            cold,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: dummy_item(item_id + 1),
+                    link_name: cold_slice_sym,
+                },
+                args: vec![sub1],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        let r2 = b.op(
+            cold,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: dummy_item(item_id + 2),
+                    link_name: cold_slice_sym,
+                },
+                args: vec![sub2],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        let full_call_kind = OpKind::Call {
+            callee: RCallee::Direct {
+                item: dummy_item(item_id + 3),
+                link_name: cold_full_sym,
+            },
+            args: vec![bytes],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+        };
+        let (ret_blk, r3) = if use_invoke {
+            let cold_norm = b.block();
+            let cold_unw = b.block();
+            let call_res = b.value(USIZE, NO_ORIGIN);
+            let invoke_op = InvokeOp::try_from_op(mires_jir_ssa::repr::Op {
+                result: Some(call_res),
+                kind: full_call_kind,
+                origin: NO_ORIGIN,
+            })
+            .expect("call is invokable");
+            b.terminate(
+                cold,
+                RTerm::Invoke {
+                    op: Box::new(invoke_op),
+                    normal: BlockTarget {
+                        block: cold_norm,
+                        args: Vec::new(),
+                    },
+                    unwind: BlockTarget {
+                        block: cold_unw,
+                        args: Vec::new(),
+                    },
+                },
+            );
+            b.terminate(cold_unw, RTerm::Throw(None));
+            (cold_norm, call_res)
+        } else {
+            let call_res = b.op(cold, full_call_kind, USIZE, NO_ORIGIN);
+            (cold, call_res)
+        };
+        let sum12 = b.op(
+            ret_blk,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: r1,
+                r: r2,
+                ty: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        let sum_all = b.op(
+            ret_blk,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: sum12,
+                r: r3,
+                ty: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        b.terminate(ret_blk, RTerm::Return(Some(sum_all)));
+
+        (b.finish(), s, bytes, p0, p1, sub1, sub2)
+    }
+
+    #[test]
+    fn lazy_byte_view_hot_loop_and_cold_subslice_calls_execute_in_node() {
+        let mut interns = test_interns();
+        let (func, s, bytes, p0, p1, sub1, sub2) =
+            build_hot_loop_cold_subslice_func(&mut interns, 400, false);
+        let plan =
+            crate::lower::fuse::plan_raw(&func, None, &interns.types, &interns, &Opts::default());
+        let res = run_analyze_lazy(&interns, &func, &plan);
+        assert_eq!(
+            res.views.get(&bytes).map(|v| v.mode()),
+            Some(ByteViewMode::FullSlice)
+        );
+        assert_eq!(
+            res.views.get(&p0).map(|v| v.mode()),
+            Some(ByteViewMode::ThinPtr)
+        );
+        assert_eq!(
+            res.views.get(&p1).map(|v| v.mode()),
+            Some(ByteViewMode::ThinPtr)
+        );
+        assert_eq!(
+            res.views.get(&sub1).map(|v| v.mode()),
+            Some(ByteViewMode::VarSlice)
+        );
+        assert_eq!(
+            res.views.get(&sub2).map(|v| v.mode()),
+            Some(ByteViewMode::VarSlice)
+        );
+        let expected_mat = LazyByteViewMat {
+            base: ByteViewBase {
+                value: s,
+                is_string_obj: false,
+            },
+            strategy: LazyMatStrategy::CachedOnce,
+        };
+        assert_eq!(res.lazy_mats.get(&sub1), Some(&expected_mat));
+        assert_eq!(res.lazy_mats.get(&sub2), Some(&expected_mat));
+        assert_eq!(res.lazy_mats.get(&bytes), Some(&expected_mat));
+
+        let js = lower_test_func(&interns, "write_var_str_model", &func, &plan);
+        assert!(
+            js.contains(".charCodeAt("),
+            "hot path must index string via charCodeAt:\n{js}"
+        );
+        assert!(
+            js.contains("|| ("),
+            "multiple cold escaping calls must share ES2018 lazy cache guard:\n{js}"
+        );
+        // Verify `bstr_bytes` does NOT appear before the hot/cold branch (`< 16`).
+        let branch_pos = js.find("< 16").expect("branch threshold in JS");
+        let bstr_pos = js.find("__rt.bstr_bytes(").expect("cold bstr_bytes in JS");
+        assert!(
+            bstr_pos > branch_pos,
+            "bstr_bytes must NOT run eagerly before hot/cold branch:\n{js}"
+        );
+
+        let shim = mires_runtime::runtime_shim::SHIM;
+        let script = format!(
+            "{shim}\n\
+             let bstrBytesCalls = 0;\n\
+             const origBstrBytes = globalThis.__rt.bstr_bytes;\n\
+             globalThis.__rt.bstr_bytes = (s) => {{ bstrBytesCalls++; return origBstrBytes(s); }};\n\
+             const seen = [];\n\
+             function sliceText(sl) {{\n\
+               let out = '';\n\
+               for (let i = 0; i < sl.$l; i++) out += String.fromCharCode(sl.$b[sl.$o + i]);\n\
+               return out;\n\
+             }}\n\
+             function cold_slice_sink(sl) {{\n\
+               seen.push({{ kind: 'slice', buf: sl.$b, o: sl.$o, l: sl.$l, text: sliceText(sl) }});\n\
+               // Evict runtime memo between cold calls to prove lazy local preserves identity.\n\
+               globalThis.__rt._bstr_memo_clear();\n\
+               return sl.$l;\n\
+             }}\n\
+             function cold_full_sink(sl) {{\n\
+               seen.push({{ kind: 'full', buf: sl.$b, o: sl.$o, l: sl.$l, text: sliceText(sl) }});\n\
+               return sl.$l;\n\
+             }}\n\
+             {js}\n\
+             // 1. Hot path (< 16 bytes): ZERO bstr_bytes calls, exact sum of byte values.\n\
+             bstrBytesCalls = 0;\n\
+             const hotSum = write_var_str_model('hello!', 2);\n\
+             const expSum = [...'hello!'].reduce((a, c) => a + c.charCodeAt(0), 0);\n\
+             if (hotSum !== expSum) throw new Error('hot sum mismatch: ' + hotSum + ' vs ' + expSum);\n\
+             if (bstrBytesCalls !== 0) throw new Error('hot path called bstr_bytes: ' + bstrBytesCalls);\n\
+             // 2. Cold path (>= 16 bytes): ONE bstr_bytes call shared across all 3 escaping calls\n\
+             //    with identical $b pointer identity even across _bstr_memo_clear.\n\
+             seen.length = 0;\n\
+             bstrBytesCalls = 0;\n\
+             const longStr = 'abcdefghijklmnopqrstuvwxyz';\n\
+             const coldRes = write_var_str_model(longStr, 10);\n\
+             if (coldRes !== 10 + 16 + 26) throw new Error('cold sum mismatch: ' + coldRes);\n\
+             if (bstrBytesCalls !== 1) throw new Error('expected 1 bstr_bytes call, got ' + bstrBytesCalls);\n\
+             if (seen.length !== 3) throw new Error('expected 3 cold calls');\n\
+             if (seen[0].text !== 'abcdefghij' || seen[1].text !== 'klmnopqrstuvwxyz' || seen[2].text !== longStr) {{\n\
+               throw new Error('cold slice text mismatch: ' + JSON.stringify(seen));\n\
+             }}\n\
+             if (seen[0].buf !== seen[1].buf || seen[1].buf !== seen[2].buf) {{\n\
+               throw new Error('cold calls must share exact same Uint8Array buffer identity');\n\
+             }}\n\
+             // 3. Cold path over a sliced >64B string cached in _bsub_* with NON-ZERO $o.\n\
+             let parent = '';\n\
+             for (let i = 0; i < 200; i++) parent += String.fromCharCode(65 + (i % 26));\n\
+             const parentView = origBstrBytes(parent);\n\
+             const subStr = globalThis.__rt.bstr_slice(parent, 50, 150);\n\
+             seen.length = 0;\n\
+             bstrBytesCalls = 0;\n\
+             const subRes = write_var_str_model(subStr, 30);\n\
+             if (subRes !== 30 + 70 + 100) throw new Error('subRes mismatch: ' + subRes);\n\
+             if (bstrBytesCalls !== 1) throw new Error('expected 1 bstr_bytes for subStr, got ' + bstrBytesCalls);\n\
+             if (seen[0].buf !== parentView.$b || seen[0].o !== 50 || seen[0].l !== 30) {{\n\
+               throw new Error('non-zero $o sub1 mismatch: ' + JSON.stringify(seen[0]));\n\
+             }}\n\
+             if (seen[1].buf !== parentView.$b || seen[1].o !== 80 || seen[1].l !== 70) {{\n\
+               throw new Error('non-zero $o sub2 mismatch: ' + JSON.stringify(seen[1]));\n\
+             }}\n\
+             if (seen[0].text !== parent.slice(50, 80) || seen[1].text !== parent.slice(80, 150)) {{\n\
+               throw new Error('non-zero $o text mismatch');\n\
+             }}\n\
+             console.log('OK');\n"
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+        assert!(
+            out.status.success(),
+            "stderr: {}\njs:\n{js}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
+    }
+
+    #[test]
+    fn lazy_byte_view_invoke_cold_branch_under_unwind() {
+        let mut interns = test_interns();
+        let (func, s, bytes, _, _, sub1, sub2) =
+            build_hot_loop_cold_subslice_func(&mut interns, 410, true);
+        let plan =
+            crate::lower::fuse::plan_raw(&func, None, &interns.types, &interns, &Opts::default());
+        let res = run_analyze_lazy(&interns, &func, &plan);
+        assert!(res.views.contains_key(&bytes));
+        assert!(res.lazy_mats.contains_key(&sub1));
+        assert!(res.lazy_mats.contains_key(&sub2));
+        assert_eq!(res.lazy_mats[&bytes].base.value, s);
+        assert_eq!(res.lazy_mats[&bytes].strategy, LazyMatStrategy::CachedOnce);
+
+        let js = lower_test_func(&interns, "write_var_str_unwind", &func, &plan);
+        assert!(
+            js.contains(".charCodeAt(") && js.contains("|| ("),
+            "unwind invoke cold path must still use lazy ByteView:\n{js}"
+        );
+    }
+
+    #[test]
+    fn lazy_byte_view_single_cold_use_direct_and_thin_ptr_raw_parts_in_node() {
+        use mires_jir_ssa::repr::RCallee;
+        use mires_object::jir::origin::CallerLocation;
+
+        let mut interns = test_interns();
+        let raw_sink_sym = interns.intern_str("raw_ptr_sink");
+        let mut b = FuncBuilder::new(dummy_item(420), sig(vec![STR_REF, USIZE], USIZE));
+        let s = b.param(STR_REF, NO_ORIGIN);
+        let off = b.param(USIZE, NO_ORIGIN);
+        let e = FuncBuilder::ENTRY;
+
+        let bytes = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: s,
+                from: STR_REF,
+                to: REF_SLICE_U8,
+            },
+            REF_SLICE_U8,
+            NO_ORIGIN,
+        );
+        let len = b.op(
+            e,
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: bytes,
+                ty: REF_SLICE_U8,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        let thresh = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 8,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
+            USIZE,
+            NO_ORIGIN,
+        );
+        let is_hot = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: len,
+                r: thresh,
+                ty: USIZE,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        let hot = b.block();
+        let cold = b.block();
+        b.terminate(
+            e,
+            RTerm::Switch {
+                scrut: is_hot,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase {
+                    value: 1,
+                    target: BlockTarget {
+                        block: hot,
+                        args: Vec::new(),
+                    },
+                }],
+                default: BlockTarget {
+                    block: cold,
+                    args: Vec::new(),
+                },
+            },
+        );
+        b.terminate(hot, RTerm::Return(Some(len)));
+
+        let p0 = b.op(
+            cold,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: bytes,
+                from: REF_SLICE_U8,
+                to: PTR_U8,
+            },
+            PTR_U8,
+            NO_ORIGIN,
+        );
+        let p_off = b.op(
+            cold,
+            OpKind::Binary {
+                op: BinaryOp::Offset,
+                l: p0,
+                r: off,
+                ty: PTR_U8,
+            },
+            PTR_U8,
+            NO_ORIGIN,
+        );
+        let out_val = b.op(
+            cold,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: dummy_item(421),
+                    link_name: raw_sink_sym,
+                },
+                args: vec![p_off],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::RawParts,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        b.terminate(cold, RTerm::Return(Some(out_val)));
+
+        let func = b.finish();
+        let plan =
+            crate::lower::fuse::plan_raw(&func, None, &interns.types, &interns, &Opts::default());
+        let res = run_analyze_lazy(&interns, &func, &plan);
+        assert_eq!(
+            res.views.get(&p_off).map(|v| v.mode()),
+            Some(ByteViewMode::ThinPtr)
+        );
+        assert_eq!(
+            res.lazy_mats.get(&p_off),
+            Some(&LazyByteViewMat {
+                base: ByteViewBase {
+                    value: s,
+                    is_string_obj: false,
+                },
+                strategy: LazyMatStrategy::Direct,
+            })
+        );
+
+        let js = lower_test_func(&interns, "single_cold_thin_ptr", &func, &plan);
+        assert!(
+            !js.contains("|| ("),
+            "single non-loop cold escape must use Direct strategy without || guard:\n{js}"
+        );
+
+        let shim = mires_runtime::runtime_shim::SHIM;
+        let script = format!(
+            "{shim}\n\
+             let calls = 0;\n\
+             const orig = globalThis.__rt.bstr_bytes;\n\
+             globalThis.__rt.bstr_bytes = (s) => {{ calls++; return orig(s); }};\n\
+             function raw_ptr_sink(p) {{ return p.$b[p.$o]; }}\n\
+             {js}\n\
+             if (single_cold_thin_ptr('abc', 1) !== 3 || calls !== 0) throw new Error('hot fail');\n\
+             const ch = single_cold_thin_ptr('0123456789', 7);\n\
+             if (ch !== '7'.charCodeAt(0) || calls !== 1) throw new Error('cold fail: ' + ch + ' calls=' + calls);\n\
+             console.log('OK');\n"
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+        assert!(
+            out.status.success(),
+            "stderr: {}\njs:\n{js}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
+    }
+
+    fn build_cyclic_base_lazy_func(interns: &mut Interns) -> (Func, ValueId) {
+        use mires_jir_ssa::repr::RCallee;
+        use mires_object::jir::origin::CallerLocation;
+
+        let next_str_sym = interns.intern_str("next_str");
+        let cold_sink_sym = interns.intern_str("cold_sink");
+
+        let mut b = FuncBuilder::new(dummy_item(430), sig(vec![USIZE], USIZE));
+        let iters = b.param(USIZE, NO_ORIGIN);
+        let e = FuncBuilder::ENTRY;
+        let zero = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
+            USIZE,
+            NO_ORIGIN,
+        );
+
+        let loop_hdr = b.block();
+        let i = b.block_param(loop_hdr, USIZE, NO_ORIGIN);
+        let acc = b.block_param(loop_hdr, USIZE, NO_ORIGIN);
+        let loop_body = b.block();
+        let hot_arm = b.block();
+        let cold_arm = b.block();
+        let join = b.block();
+        let step_acc = b.block_param(join, USIZE, NO_ORIGIN);
+        let exit = b.block();
+
+        b.terminate(
+            e,
+            RTerm::Goto(BlockTarget {
+                block: loop_hdr,
+                args: vec![zero, zero],
+            }),
+        );
+        let cont = b.op(
+            loop_hdr,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: i,
+                r: iters,
+                ty: USIZE,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            loop_hdr,
+            RTerm::Switch {
+                scrut: cont,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase {
+                    value: 1,
+                    target: BlockTarget {
+                        block: loop_body,
+                        args: Vec::new(),
+                    },
+                }],
+                default: BlockTarget {
+                    block: exit,
+                    args: Vec::new(),
+                },
+            },
+        );
+        let cur_s = b.op(
+            loop_body,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: dummy_item(431),
+                    link_name: next_str_sym,
+                },
+                args: vec![i],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            STR_REF,
+            NO_ORIGIN,
+        );
+        let bytes = b.op(
+            loop_body,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: cur_s,
+                from: STR_REF,
+                to: REF_SLICE_U8,
+            },
+            REF_SLICE_U8,
+            NO_ORIGIN,
+        );
+        let len = b.op(
+            loop_body,
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: bytes,
+                ty: REF_SLICE_U8,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        let thresh = b.op(
+            loop_body,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 5,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
+            USIZE,
+            NO_ORIGIN,
+        );
+        let is_hot = b.op(
+            loop_body,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: len,
+                r: thresh,
+                ty: USIZE,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            loop_body,
+            RTerm::Switch {
+                scrut: is_hot,
+                scrut_ty: BOOL,
+                cases: vec![SwitchCase {
+                    value: 1,
+                    target: BlockTarget {
+                        block: hot_arm,
+                        args: Vec::new(),
+                    },
+                }],
+                default: BlockTarget {
+                    block: cold_arm,
+                    args: Vec::new(),
+                },
+            },
+        );
+        let hot_sum = b.op(
+            hot_arm,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: acc,
+                r: len,
+                ty: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            hot_arm,
+            RTerm::Goto(BlockTarget {
+                block: join,
+                args: vec![hot_sum],
+            }),
+        );
+        let c1 = b.op(
+            cold_arm,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: dummy_item(432),
+                    link_name: cold_sink_sym,
+                },
+                args: vec![bytes],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        let c2 = b.op(
+            cold_arm,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: dummy_item(433),
+                    link_name: cold_sink_sym,
+                },
+                args: vec![bytes],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        let csum = b.op(
+            cold_arm,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: c1,
+                r: c2,
+                ty: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        let cold_sum = b.op(
+            cold_arm,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: acc,
+                r: csum,
+                ty: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            cold_arm,
+            RTerm::Goto(BlockTarget {
+                block: join,
+                args: vec![cold_sum],
+            }),
+        );
+        let one = b.op(
+            join,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: mires_object::jir::types::IntWidth::W32,
+            }),
+            USIZE,
+            NO_ORIGIN,
+        );
+        let next_i = b.op(
+            join,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: i,
+                r: one,
+                ty: USIZE,
+            },
+            USIZE,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            join,
+            RTerm::Goto(BlockTarget {
+                block: loop_hdr,
+                args: vec![next_i, step_acc],
+            }),
+        );
+        b.terminate(exit, RTerm::Return(Some(acc)));
+        (b.finish(), bytes)
+    }
+
+    #[test]
+    fn lazy_byte_view_cyclic_base_uses_cached_by_key_and_refreshes_in_node() {
+        let mut interns = test_interns();
+        let (func, bytes) = build_cyclic_base_lazy_func(&mut interns);
+        let plan =
+            crate::lower::fuse::plan_raw(&func, None, &interns.types, &interns, &Opts::default());
+        let res = run_analyze_lazy(&interns, &func, &plan);
+        assert_eq!(
+            res.lazy_mats.get(&bytes),
+            Some(&LazyByteViewMat {
+                base: ByteViewBase {
+                    value: bytes,
+                    is_string_obj: false,
+                },
+                strategy: LazyMatStrategy::CachedByKey,
+            })
+        );
+
+        let js = lower_test_func(&interns, "cyclic_base_lazy", &func, &plan);
+        let shim = mires_runtime::runtime_shim::SHIM;
+        let script = format!(
+            "{shim}\n\
+             let calls = 0;\n\
+             const orig = globalThis.__rt.bstr_bytes;\n\
+             globalThis.__rt.bstr_bytes = (s) => {{ calls++; return orig(s); }};\n\
+             const inputs = ['hi', 'AAAAAA', 'BBBBBB'];\n\
+             const bufs = [];\n\
+             function next_str(k) {{ return inputs[k]; }}\n\
+             function cold_sink(sl) {{ bufs.push(sl.$b); return sl.$b[sl.$o]; }}\n\
+             {js}\n\
+             const total = cyclic_base_lazy(3);\n\
+             const exp = 2 + 2 * 65 + 2 * 66;\n\
+             if (total !== exp) throw new Error('total mismatch: ' + total + ' vs ' + exp);\n\
+             if (calls !== 2) throw new Error('expected 2 bstr_bytes calls (0 for hi, 1 for A, 1 for B), got ' + calls);\n\
+             if (bufs[0] !== bufs[1] || bufs[2] !== bufs[3] || bufs[1] === bufs[2]) {{\n\
+               throw new Error('keyed cache identity mismatch');\n\
+             }}\n\
+             console.log('OK');\n"
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+        assert!(
+            out.status.success(),
+            "stderr: {}\njs:\n{js}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
+    }
+
+    #[test]
+    fn lazy_byte_view_fails_closed_for_host_utf16_and_escape_only_or_unconditional() {
+        use mires_jir_ssa::repr::RCallee;
+        use mires_object::jir::origin::CallerLocation;
+
+        // 1. HostUtf16 fail-closed: non-ASCII UTF-8 bytes must NOT use raw charCodeAt!
+        {
+            let mut interns = test_interns();
+            let (func, _, _, _, _, _, _) =
+                build_hot_loop_cold_subslice_func(&mut interns, 440, false);
+            let plan = crate::lower::fuse::plan_raw(
+                &func,
+                None,
+                &interns.types,
+                &interns,
+                &Opts::default(),
+            );
+            let js = lower_test_func_with_repr(
+                &interns,
+                "host_utf16_model",
+                &func,
+                &plan,
+                crate::lower::StrWireRepr::HostUtf16,
+            );
+            assert!(
+                !js.contains(".charCodeAt(") && js.contains("bstr_utf8_bytes"),
+                "HostUtf16 must fail closed and encode UTF-8 via bstr_utf8_bytes:\n{js}"
+            );
+            let shim = mires_runtime::runtime_shim::SHIM;
+            let script = format!(
+                "{shim}\n\
+                 function cold_slice_sink(sl) {{ return sl.$l; }}\n\
+                 function cold_full_sink(sl) {{ return sl.$l; }}\n\
+                 {js}\n\
+                 // 'café🚀' is 6 UTF-16 code units, 9 UTF-8 bytes: [99,97,102,195,169,240,159,154,128]\n\
+                 const got = host_utf16_model('café🚀', 3);\n\
+                 const exp = 99 + 97 + 102 + 195 + 169 + 240 + 159 + 154 + 128;\n\
+                 if (got !== exp) throw new Error('HostUtf16 UTF-8 byte sum mismatch: ' + got + ' vs ' + exp);\n\
+                 console.log('OK');\n"
+            );
+            let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+            assert!(
+                out.status.success(),
+                "stderr: {}\njs:\n{js}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
+        }
+
+        // 2. Only escaping uses (even on a conditional branch, with ZERO read-only byte-view
+        //    consumers) -> fails closed, no pointless lazy guard!
+        {
+            let mut interns = test_interns();
+            let sink_sym = interns.intern_str("sink");
+            let mut b = FuncBuilder::new(dummy_item(445), sig(vec![STR_REF, BOOL], UNIT));
+            let s = b.param(STR_REF, NO_ORIGIN);
+            let cond = b.param(BOOL, NO_ORIGIN);
+            let e = FuncBuilder::ENTRY;
+            let bytes = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: s,
+                    from: STR_REF,
+                    to: REF_SLICE_U8,
+                },
+                REF_SLICE_U8,
+                NO_ORIGIN,
+            );
+            let then_b = b.block();
+            let done_b = b.block();
+            b.terminate(
+                e,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase {
+                        value: 1,
+                        target: BlockTarget {
+                            block: then_b,
+                            args: Vec::new(),
+                        },
+                    }],
+                    default: BlockTarget {
+                        block: done_b,
+                        args: Vec::new(),
+                    },
+                },
+            );
+            b.effect(
+                then_b,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: dummy_item(446),
+                        link_name: sink_sym,
+                    },
+                    args: vec![bytes],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                NO_ORIGIN,
+            );
+            b.effect(
+                then_b,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: dummy_item(447),
+                        link_name: sink_sym,
+                    },
+                    args: vec![bytes],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                NO_ORIGIN,
+            );
+            b.terminate(
+                then_b,
+                RTerm::Goto(BlockTarget {
+                    block: done_b,
+                    args: Vec::new(),
+                }),
+            );
+            b.terminate(done_b, RTerm::Return(None));
+            let func = b.finish();
+            let plan = crate::lower::fuse::plan_raw(
+                &func,
+                None,
+                &interns.types,
+                &interns,
+                &Opts::default(),
+            );
+            let res = run_analyze_lazy(&interns, &func, &plan);
+            assert!(
+                !res.views.contains_key(&bytes) && res.lazy_mats.is_empty(),
+                "escaping-only bytes with zero read-only consumers must fail closed: {res:?}"
+            );
+        }
+
+        // 3. Has read-only len, BUT escaping call runs unconditionally on EVERY path -> fails closed.
+        {
+            let mut interns = test_interns();
+            let sink_sym = interns.intern_str("sink");
+            let mut b = FuncBuilder::new(dummy_item(450), sig(vec![STR_REF], USIZE));
+            let s = b.param(STR_REF, NO_ORIGIN);
+            let e = FuncBuilder::ENTRY;
+            let bytes = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: s,
+                    from: STR_REF,
+                    to: REF_SLICE_U8,
+                },
+                REF_SLICE_U8,
+                NO_ORIGIN,
+            );
+            let len = b.op(
+                e,
+                OpKind::Unary {
+                    op: UnaryOp::PtrMetadata,
+                    v: bytes,
+                    ty: USIZE,
+                },
+                USIZE,
+                NO_ORIGIN,
+            );
+            b.effect(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: dummy_item(451),
+                        link_name: sink_sym,
+                    },
+                    args: vec![bytes],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                NO_ORIGIN,
+            );
+            b.terminate(e, RTerm::Return(Some(len)));
+            let func = b.finish();
+            let plan = crate::lower::fuse::plan_raw(
+                &func,
+                None,
+                &interns.types,
+                &interns,
+                &Opts::default(),
+            );
+            let res = run_analyze_lazy(&interns, &func, &plan);
+            assert!(
+                !res.views.contains_key(&bytes) && res.lazy_mats.is_empty(),
+                "unconditional escaping call must fail closed: {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn lazy_byte_view_fails_closed_for_mut_raw_ptr_and_null_niche_option() {
+        use mires_jir_ssa::repr::RCallee;
+        use mires_object::jir::origin::CallerLocation;
+        use mires_object::jir::types::{
+            AdtKind, EnumMeta, EnumTagLayout, FieldDescriptor, FieldKey, NominalAbi,
+            PinnedBoundary, SpecializedEnumRepr, VariantDescriptor, VariantIdx, WireEnumRepr,
+        };
+
+        // 1. Component containing `*mut u8` -> fails closed so mutable raw casts keep `bstr_bytes_mut`.
+        {
+            const PTR_MUT_U8: TypeId = TypeId(45);
+            let mut interns = test_interns();
+            let mut mut_desc = desc(
+                PTR_MUT_U8,
+                TypeKind::RawPointer {
+                    pointee: U8,
+                    mutable: true,
+                },
+                4,
+            );
+            mut_desc.js.shape = JsShape::Pointer(PointerForm::Slot);
+            interns.intern_type(mut_desc);
+            let sink_sym = interns.intern_str("sink");
+
+            let mut b = FuncBuilder::new(dummy_item(455), sig(vec![STR_REF, BOOL], USIZE));
+            let s = b.param(STR_REF, NO_ORIGIN);
+            let cond = b.param(BOOL, NO_ORIGIN);
+            let e = FuncBuilder::ENTRY;
+            let bytes = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: s,
+                    from: STR_REF,
+                    to: REF_SLICE_U8,
+                },
+                REF_SLICE_U8,
+                NO_ORIGIN,
+            );
+            let len = b.op(
+                e,
+                OpKind::Unary {
+                    op: UnaryOp::PtrMetadata,
+                    v: bytes,
+                    ty: USIZE,
+                },
+                USIZE,
+                NO_ORIGIN,
+            );
+            let _mp = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: bytes,
+                    from: REF_SLICE_U8,
+                    to: PTR_MUT_U8,
+                },
+                PTR_MUT_U8,
+                NO_ORIGIN,
+            );
+            let hot = b.block();
+            let cold = b.block();
+            b.terminate(
+                e,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase {
+                        value: 1,
+                        target: BlockTarget {
+                            block: hot,
+                            args: Vec::new(),
+                        },
+                    }],
+                    default: BlockTarget {
+                        block: cold,
+                        args: Vec::new(),
+                    },
+                },
+            );
+            b.terminate(hot, RTerm::Return(Some(len)));
+            b.effect(
+                cold,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: dummy_item(456),
+                        link_name: sink_sym,
+                    },
+                    args: vec![bytes],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                NO_ORIGIN,
+            );
+            b.terminate(cold, RTerm::Return(Some(len)));
+            let func = b.finish();
+            let plan = crate::lower::fuse::plan_raw(
+                &func,
+                None,
+                &interns.types,
+                &interns,
+                &Opts::default(),
+            );
+            let res = run_analyze_lazy(&interns, &func, &plan);
+            assert!(
+                !res.views.contains_key(&bytes) && res.lazy_mats.is_empty(),
+                "component with *mut u8 must fail closed on lazy escape: {res:?}"
+            );
+        }
+
+        // 5. `Option<&[u8]>` NullNiche escaping arg -> fails closed (cannot call bstr_bytes(null)).
+        {
+            const OPT_SLICE: TypeId = TypeId(46);
+            let mut interns = test_interns();
+            let none_name = interns.intern_str("None");
+            let some_name = interns.intern_str("Some");
+            let f0_name = interns.intern_str("_0");
+            let mut opt_desc = desc(
+                OPT_SLICE,
+                TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 46,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Enum {
+                        variants: mires_object::index_vec::IndexVec::from(vec![
+                            VariantDescriptor {
+                                name: none_name,
+                                logical_discr: 0,
+                                fields: mires_object::index_vec::IndexVec::new(),
+                            },
+                            VariantDescriptor {
+                                name: some_name,
+                                logical_discr: 1,
+                                fields: mires_object::index_vec::IndexVec::from(vec![
+                                    FieldDescriptor {
+                                        key: FieldKey::Name(f0_name),
+                                        ty: REF_SLICE_U8,
+                                        offset: 0,
+                                    },
+                                ]),
+                            },
+                        ]),
+                        tag_layout: EnumTagLayout::Direct(mires_object::jir::types::IntWidth::W8),
+                        result_ok_variant: None,
+                        tag_key: None,
+                        meta: EnumMeta::default(),
+                    },
+                },
+                8,
+            );
+            opt_desc.js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+            interns.intern_type(opt_desc);
+            interns.types.set_specialized_enum_repr(
+                OPT_SLICE,
+                SpecializedEnumRepr::NullNiche {
+                    none_variant: VariantIdx(0),
+                    some_variant: VariantIdx(1),
+                },
+            );
+            let sink_sym = interns.intern_str("opt_sink");
+
+            let mut b = FuncBuilder::new(dummy_item(460), sig(vec![STR_REF, BOOL], USIZE));
+            let s = b.param(STR_REF, NO_ORIGIN);
+            let cond = b.param(BOOL, NO_ORIGIN);
+            let e = FuncBuilder::ENTRY;
+            let bytes = b.op(
+                e,
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: s,
+                    from: STR_REF,
+                    to: REF_SLICE_U8,
+                },
+                REF_SLICE_U8,
+                NO_ORIGIN,
+            );
+            let len = b.op(
+                e,
+                OpKind::Unary {
+                    op: UnaryOp::PtrMetadata,
+                    v: bytes,
+                    ty: USIZE,
+                },
+                USIZE,
+                NO_ORIGIN,
+            );
+            let hot = b.block();
+            let cold = b.block();
+            b.terminate(
+                e,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase {
+                        value: 1,
+                        target: BlockTarget {
+                            block: hot,
+                            args: Vec::new(),
+                        },
+                    }],
+                    default: BlockTarget {
+                        block: cold,
+                        args: Vec::new(),
+                    },
+                },
+            );
+            b.terminate(hot, RTerm::Return(Some(len)));
+            let some_bytes = b.op(
+                cold,
+                OpKind::Aggregate {
+                    ty: OPT_SLICE,
+                    variant: 1,
+                    active_field: None,
+                    fields: vec![bytes],
+                },
+                OPT_SLICE,
+                NO_ORIGIN,
+            );
+            b.effect(
+                cold,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: dummy_item(461),
+                        link_name: sink_sym,
+                    },
+                    args: vec![some_bytes],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                NO_ORIGIN,
+            );
+            b.terminate(cold, RTerm::Return(Some(len)));
+            let func = b.finish();
+            let plan = crate::lower::fuse::plan_raw(
+                &func,
+                None,
+                &interns.types,
+                &interns,
+                &Opts::default(),
+            );
+            let res = run_analyze_lazy(&interns, &func, &plan);
+            assert!(
+                !res.views.contains_key(&bytes) && res.lazy_mats.is_empty(),
+                "NullNiche Option<&[u8]> escaping arg must fail closed: {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn slice_copy_from_slice_and_standard_lazy_escape_preserve_byte_view() {
+        use mires_object::jir::origin::CallerLocation;
+        let mut interns = test_interns();
+        const MUT_SLICE_U8: TypeId = TypeId(90);
+        let mut mut_slice_desc = desc(
+            MUT_SLICE_U8,
+            TypeKind::Reference {
+                pointee: SLICE_U8,
+                mutable: true,
+            },
+            8,
+        );
+        mut_slice_desc.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::FatSlice);
+        interns.intern_type(mut_slice_desc);
+        let copy_sym = interns.intern_str("core_copy_from_slice");
+        let cmp_sym = interns.intern_str("core_slice_cmp");
+        let push_sym = interns.intern_str("native_vec_push");
+
+        // 1. Direct untracked `SliceCopyFromSlice(dst: &mut [u8], src: &[u8])` keeps `src`
+        //    in `ByteView` with ZERO lazy materialization.
+        let mut b1 = FuncBuilder::new(dummy_item(470), sig(vec![STR_REF, MUT_SLICE_U8], UNIT));
+        let s1 = b1.param(STR_REF, NO_ORIGIN);
+        let dst1 = b1.param(MUT_SLICE_U8, NO_ORIGIN);
+        let e1 = FuncBuilder::ENTRY;
+        let bytes1 = b1.op(
+            e1,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: s1,
+                from: STR_REF,
+                to: REF_SLICE_U8,
+            },
+            REF_SLICE_U8,
+            NO_ORIGIN,
+        );
+        b1.effect(
+            e1,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: dummy_item(471),
+                    link_name: copy_sym,
+                },
+                args: vec![dst1, bytes1],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::SliceCopyFromSlice),
+            },
+            NO_ORIGIN,
+        );
+        b1.terminate(e1, RTerm::Return(None));
+        let func1 = b1.finish();
+        let plan1 =
+            crate::lower::fuse::plan_raw(&func1, None, &interns.types, &interns, &Opts::default());
+        let res1 = run_analyze_lazy(&interns, &func1, &plan1);
+        assert!(
+            res1.views.contains_key(&bytes1) && res1.lazy_mats.is_empty(),
+            "untracked SliceCopyFromSlice must consume ByteView read-only without materialization: {res1:?}"
+        );
+
+        // 2. Non-intercepted `CallSemantic::Standard(SliceCmp)` in a cold branch lazily
+        //    escapes without poisoning the hot read-only ByteView loop, whereas an intercepted
+        //    `StandardOperation::NativeVecPush` still fails closed.
+        let build_cold_std =
+            |std_op: StandardOperation, link_name: mires_object::jir::interns::StrId| {
+                let mut b = FuncBuilder::new(dummy_item(472), sig(vec![STR_REF, BOOL], USIZE));
+                let s = b.param(STR_REF, NO_ORIGIN);
+                let cond = b.param(BOOL, NO_ORIGIN);
+                let e = FuncBuilder::ENTRY;
+                let bytes = b.op(
+                    e,
+                    OpKind::Cast {
+                        kind: CastKind::Transmute,
+                        v: s,
+                        from: STR_REF,
+                        to: REF_SLICE_U8,
+                    },
+                    REF_SLICE_U8,
+                    NO_ORIGIN,
+                );
+                let len = b.op(
+                    e,
+                    OpKind::Unary {
+                        op: UnaryOp::PtrMetadata,
+                        v: bytes,
+                        ty: USIZE,
+                    },
+                    USIZE,
+                    NO_ORIGIN,
+                );
+                let hot = b.block();
+                let cold = b.block();
+                b.terminate(
+                    e,
+                    RTerm::Switch {
+                        scrut: cond,
+                        scrut_ty: BOOL,
+                        cases: vec![SwitchCase {
+                            value: 1,
+                            target: BlockTarget {
+                                block: hot,
+                                args: Vec::new(),
+                            },
+                        }],
+                        default: BlockTarget {
+                            block: cold,
+                            args: Vec::new(),
+                        },
+                    },
+                );
+                b.terminate(hot, RTerm::Return(Some(len)));
+                b.effect(
+                    cold,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: dummy_item(473),
+                            link_name,
+                        },
+                        args: vec![bytes, bytes],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Standard(std_op),
+                    },
+                    NO_ORIGIN,
+                );
+                b.terminate(cold, RTerm::Return(Some(len)));
+                let func = b.finish();
+                let plan = crate::lower::fuse::plan_raw(
+                    &func,
+                    None,
+                    &interns.types,
+                    &interns,
+                    &Opts::default(),
+                );
+                (bytes, run_analyze_lazy(&interns, &func, &plan))
+            };
+        let (bytes_cmp, res_cmp) = build_cold_std(StandardOperation::SliceCmp, cmp_sym);
+        assert!(
+            res_cmp.views.contains_key(&bytes_cmp)
+                && res_cmp.lazy_mats.contains_key(&bytes_cmp),
+            "cold CallSemantic::Standard(SliceCmp) must lazily escape without poisoning ByteView: {res_cmp:?}"
+        );
+        let (bytes_push, res_push) = build_cold_std(StandardOperation::NativeVecPush, push_sym);
+        assert!(
+            !res_push.views.contains_key(&bytes_push),
+            "intercepted CallSemantic::Standard(NativeVecPush) must fail closed: {res_push:?}"
+        );
     }
 }

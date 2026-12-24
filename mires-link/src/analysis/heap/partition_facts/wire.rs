@@ -1,4 +1,4 @@
-//! Postcard tuple wire codec for [`PartitionHeapFacts`] (schema v12, zero `serde` dependency).
+//! Postcard tuple wire codec for [`PartitionHeapFacts`] (schema v13, zero `serde` dependency).
 
 use std::collections::BTreeMap;
 
@@ -97,7 +97,7 @@ type WireCalleeEdge = (u32, u8, Option<StandardOperation>, u8);
 type WireItemCore = (
     u32,
     ItemKind,
-    u32,
+    u64,
     Option<StandardOperation>,
     Vec<u32>,
     Vec<u32>,
@@ -138,7 +138,7 @@ pub(super) type WirePartitionHeapFacts = (
 type WireItemCoreRef<'a> = (
     u32,
     ItemKind,
-    u32,
+    u64,
     Option<StandardOperation>,
     &'a [u32],
     &'a [u32],
@@ -737,6 +737,10 @@ fn decode_addr_free_param_summaries(
 impl PartitionHeapFacts {
     /// Serializes these partition heap/byte-view facts into a compact, deterministic postcard byte
     /// vector.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single flat postcard wire serialization table mirroring from_wire_bytes"
+    )]
     pub fn to_wire_bytes(&self) -> Vec<u8> {
         let mut pools = WirePoolsBuilder::default();
         let items: Vec<WireItemHeapFactRef<'_>> = self
@@ -897,6 +901,90 @@ impl PartitionHeapFacts {
                 })
                 .collect::<Vec<_>>(),
             self.std_crate_ids.as_slice(),
+            self.referenced_smi_vec_types
+                .iter()
+                .map(|&t| pools.intern_type(t))
+                .collect::<Vec<_>>(),
+            self.smi_arr_adt_contained
+                .iter()
+                .map(|(&idx, tys)| {
+                    (
+                        idx,
+                        tys.iter()
+                            .map(|&t| pools.intern_type(t))
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+            self.smi_arr_cloned
+                .iter()
+                .map(|(&idx, tys)| {
+                    (
+                        idx,
+                        tys.iter()
+                            .map(|&t| pools.intern_type(t))
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+            self.smi_arr_disqualified
+                .iter()
+                .map(|(&idx, tys)| {
+                    (
+                        idx,
+                        tys.iter()
+                            .map(|&t| pools.intern_type(t))
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+            self.referenced_unboxed_box_types
+                .iter()
+                .map(|&t| pools.intern_type(t))
+                .collect::<Vec<_>>(),
+            self.unboxed_box_candidates
+                .iter()
+                .map(|(&idx, entries)| {
+                    (
+                        idx,
+                        entries
+                            .iter()
+                            .map(|(box_ty, meta)| {
+                                (
+                                    pools.intern_type(*box_ty),
+                                    pools.intern_def(meta.pointee_def),
+                                    meta.inner_boxes
+                                        .iter()
+                                        .map(|&t| pools.intern_type(t))
+                                        .collect::<Vec<_>>(),
+                                )
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+            self.unboxed_box_disqualified
+                .iter()
+                .map(|(&idx, tys)| {
+                    (
+                        idx,
+                        tys.iter()
+                            .map(|&t| pools.intern_type(t))
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+            self.bare_arr_disqualified
+                .iter()
+                .map(|(&idx, tys)| {
+                    (
+                        idx,
+                        tys.iter()
+                            .map(|&t| pools.intern_type(t))
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect::<Vec<_>>(),
         );
         let v9_extra_bytes = postcard::to_allocvec(&v9_extra_wire)
             .expect("invariant: PartitionHeapFacts v9 extra serialization is infallible");
@@ -966,6 +1054,7 @@ impl PartitionHeapFacts {
         let referenced_arr_vec_types = try_map_vec(ref_arr_vec_raw, |t| resolver.ty(t))?;
 
         type WireOffset0Raw = Vec<(u32, Vec<(u8, bool, Vec<(u32, u8)>)>)>;
+        type WireUnboxedBoxCandRaw = Vec<(u32, Vec<(u32, u32, Vec<u32>)>)>;
         type WireV9Extra = (
             Vec<(u32, Vec<u8>)>,
             Vec<(u32, Vec<u32>, bool)>,
@@ -975,6 +1064,14 @@ impl PartitionHeapFacts {
             Vec<(u32, u32, Option<u32>)>,
             WireOffset0Raw,
             Vec<u64>,
+            Vec<u32>,
+            Vec<(u32, Vec<u32>)>,
+            Vec<(u32, Vec<u32>)>,
+            Vec<(u32, Vec<u32>)>,
+            Vec<u32>,
+            WireUnboxedBoxCandRaw,
+            Vec<(u32, Vec<u32>)>,
+            Vec<(u32, Vec<u32>)>,
         );
         let (
             (
@@ -986,6 +1083,14 @@ impl PartitionHeapFacts {
                 item_rc_raw,
                 offset0_raw,
                 std_crate_ids,
+                ref_smi_vec_raw,
+                smi_adt_raw,
+                smi_cloned_raw,
+                smi_disq_raw,
+                ref_unboxed_box_raw,
+                unboxed_box_cand_raw,
+                unboxed_box_disq_raw,
+                bare_arr_disq_raw,
             ),
             v9_rest,
         ) = postcard::take_from_bytes::<WireV9Extra>(&v9_extra_bytes).ok()?;
@@ -1037,6 +1142,43 @@ impl PartitionHeapFacts {
             offset0_only_params.insert(idx, ps);
         }
 
+        let referenced_smi_vec_types = try_map_vec(ref_smi_vec_raw, |t| resolver.ty(t))?;
+        let mut smi_arr_adt_contained = BTreeMap::new();
+        for (idx, tys) in smi_adt_raw {
+            smi_arr_adt_contained.insert(idx, try_map_vec(tys, |t| resolver.ty(t))?);
+        }
+        let mut smi_arr_cloned = BTreeMap::new();
+        for (idx, tys) in smi_cloned_raw {
+            smi_arr_cloned.insert(idx, try_map_vec(tys, |t| resolver.ty(t))?);
+        }
+        let mut smi_arr_disqualified = BTreeMap::new();
+        for (idx, tys) in smi_disq_raw {
+            smi_arr_disqualified.insert(idx, try_map_vec(tys, |t| resolver.ty(t))?);
+        }
+        let referenced_unboxed_box_types = try_map_vec(ref_unboxed_box_raw, |t| resolver.ty(t))?;
+        let mut unboxed_box_candidates = BTreeMap::new();
+        for (idx, entries) in unboxed_box_cand_raw {
+            let mut decoded = Vec::with_capacity(entries.len());
+            for (box_ty_idx, def_idx, inner_raw) in entries {
+                decoded.push((
+                    resolver.ty(box_ty_idx)?,
+                    super::UnboxedBoxMeta {
+                        pointee_def: resolver.def(def_idx)?,
+                        inner_boxes: try_map_vec(inner_raw, |t| resolver.ty(t))?,
+                    },
+                ));
+            }
+            unboxed_box_candidates.insert(idx, decoded);
+        }
+        let mut unboxed_box_disqualified = BTreeMap::new();
+        for (idx, tys) in unboxed_box_disq_raw {
+            unboxed_box_disqualified.insert(idx, try_map_vec(tys, |t| resolver.ty(t))?);
+        }
+        let mut bare_arr_disqualified = BTreeMap::new();
+        for (idx, tys) in bare_arr_disq_raw {
+            bare_arr_disqualified.insert(idx, try_map_vec(tys, |t| resolver.ty(t))?);
+        }
+
         Some(Self {
             allocator_provider,
             has_native_type_candidate,
@@ -1048,6 +1190,8 @@ impl PartitionHeapFacts {
             referenced_non_adt_keys,
             referenced_zst_keys,
             referenced_arr_vec_types,
+            referenced_smi_vec_types,
+            referenced_unboxed_box_types,
             vec_int_types,
             rc_retype_types,
             unowned_vec_consumers,
@@ -1056,6 +1200,12 @@ impl PartitionHeapFacts {
             ptr_world_items,
             offset0_only_params,
             std_crate_ids,
+            smi_arr_adt_contained,
+            smi_arr_cloned,
+            smi_arr_disqualified,
+            unboxed_box_candidates,
+            unboxed_box_disqualified,
+            bare_arr_disqualified,
         })
     }
 }

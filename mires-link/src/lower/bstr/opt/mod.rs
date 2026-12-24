@@ -95,10 +95,6 @@ pub(super) fn collect_fn_locals(stmts: &[Stmt], out: &mut BTreeSet<String>) {
     });
 }
 
-pub(super) fn is_ascii_str_lit(expr: &Expr) -> bool {
-    matches!(expr, Expr::Str(s) if s.bytes().all(|b| b < 128))
-}
-
 /// If `expr` is `__rt.<member>` for a canonical [`ShimHelper`], returns that helper.
 pub(super) fn rt_shim_member(expr: &Expr) -> Option<ShimHelper> {
     rt_member(expr).and_then(ShimHelper::from_name)

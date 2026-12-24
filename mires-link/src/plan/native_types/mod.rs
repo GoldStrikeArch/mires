@@ -29,14 +29,16 @@ use mires_object::jir::types::{
 use crate::item::{JsName, LinkItem};
 use crate::link::compile::{ReprBlock, ReprDecision};
 use crate::lower::semantic_ops::map::{
-    self, HashAuxOp, HashIterFamily, JsMapIterMode, JsMapValueMode, MapInlineOp, MapOp, MapStorage,
-    NativeCollectionKind, Tier1Layout,
+    self, HashAuxOp, HashIterFamily, JsMapIterMode, JsMapValueMode, MapInlineOp, MapOp, MapProofs,
+    MapStorage, NativeCollectionKind, Tier1Layout,
 };
 use crate::lower::semantic_ops::{self, LowerCx, MapLowerConfig, SemanticDecline};
 use crate::lower::StrWireRepr;
 use crate::ptr_key::TypeTableKey;
 
-use self::audit::{audit_reachable_items, user_reachable_excluding_maps, FuncUses, TypeAudit};
+use self::audit::{
+    audit_reachable_items, prove_map_extensions, user_reachable_excluding_maps, FuncUses, TypeAudit,
+};
 
 /// What one lane pass hands the whole-type native-container planner.
 pub(crate) struct ReprCx<'a> {
@@ -95,6 +97,10 @@ pub(crate) struct ReprOutcome {
     /// pass, used to keep post-Phase-O re-planning consistent with any `OpKind::NativeMap` ops
     /// already inlined into callers during Phase O.
     pub(crate) committed_map_configs: BTreeMap<TypeId, (MapStorage, MapLowerConfig)>,
+    /// Committed per-collection [`MapProofs`] (pure custom `BuildHasher` and verified derived
+    /// newtype keys) preserved across post-Phase-O re-planning once Phase O prunes dead trait
+    /// items.
+    pub(crate) committed_map_proofs: BTreeMap<TypeId, MapProofs>,
     /// Every collection, iterator, `Rc`/`Arc`, and `RefCell`/`Ref`/`RefMut` `TypeId` whose runtime
     /// representation was committed to a native JS carrier, so Phase B2 `abi_flat` never expands
     /// their baseline Rust struct fields.
@@ -103,10 +109,14 @@ pub(crate) struct ReprOutcome {
     /// cursor shapes (`{ a, i, e }`, `{ a, i }`, `{ it, n }`, `{ m, i }`) rather than baseline
     /// Rust fields, so `value::clone_struct_inline` clones them via `shallow_clone`.
     pub committed_iter_types: BTreeSet<TypeId>,
-    /// Committed `Rc`/`Arc` (`rcfree`) and `RefCell`/`Ref`/`RefMut` (`cell_form`) `TypeId`s.
+    /// Committed `Rc`/`Arc` (`rcfree` and `rc_counted`) and `RefCell`/`Ref`/`RefMut` (`cell_form`)
+    /// `TypeId`s.
     pub committed_rc_cell_types: BTreeSet<TypeId>,
-    /// Committed `Rc`/`Arc` (`rcfree` ONLY — never `RefCell`/`Mutex`/`RwLock`) `TypeId`s.
+    /// Committed `Rc`/`Arc` (`rcfree` ONLY — never `rc_counted` or `RefCell`/`Mutex`/`RwLock`)
+    /// `TypeId`s.
     pub committed_rcfree_types: BTreeSet<TypeId>,
+    /// Committed `Rc`/`Arc` (`rc_counted` / `GcBox1`: `{ $rc, v }`) `TypeId`s.
+    pub committed_rc_counted_types: BTreeSet<TypeId>,
     /// Committed no-op drop glues (`DropGlue(Rc/Arc)`, `RcDrop`, `DropGlue(Ref/RefMut)`, and
     /// drop-free `DropGlue(RefCell)`) seeded into `opt::prune_drops`.
     pub noop_drop_glues: BTreeSet<JsName>,
@@ -143,12 +153,17 @@ impl ReprOutcome {
         !self.committed_rc_cell_types.is_empty()
     }
 
-    /// Returns `true` when `new_repr` preserves every `rcfree`, no-op drop, native-type, and
-    /// collection-lowering config committed in `self` so post-Phase-O re-planning cannot
-    /// contradict `OpKind::NativeMap` ops or pruned drops already baked into callers during Phase O.
+    /// Returns `true` when `new_repr` preserves every `rcfree`, `rc_counted`, no-op drop,
+    /// native-type, and collection-lowering config committed in `self` so post-Phase-O re-planning
+    /// cannot contradict `OpKind::NativeMap` ops or pruned drops already baked into callers during
+    /// Phase O.
     pub(crate) fn is_compatible_post_o_upgrade(&self, new_repr: &Self) -> bool {
         self.committed_rcfree_types
             .is_subset(&new_repr.committed_rcfree_types)
+            && self.committed_rc_counted_types.iter().all(|ty| {
+                new_repr.committed_rc_counted_types.contains(ty)
+                    || new_repr.committed_rcfree_types.contains(ty)
+            })
             && self.noop_drop_glues.is_subset(&new_repr.noop_drop_glues)
             && self
                 .committed_native_types
@@ -157,6 +172,10 @@ impl ReprOutcome {
                 .committed_map_configs
                 .iter()
                 .all(|(ty, prev)| new_repr.committed_map_configs.get(ty) == Some(prev))
+            && self
+                .committed_map_proofs
+                .iter()
+                .all(|(ty, prev)| new_repr.committed_map_proofs.get(ty) == Some(prev))
     }
 
     /// What a lane retry falls back to: accounting kept, commit disowned.
@@ -178,10 +197,12 @@ impl ReprOutcome {
             ssa_bodies: BTreeMap::new(),
             committed_collections: BTreeMap::new(),
             committed_map_configs: BTreeMap::new(),
+            committed_map_proofs: BTreeMap::new(),
             committed_native_types: BTreeSet::new(),
             committed_iter_types: BTreeSet::new(),
             committed_rc_cell_types: BTreeSet::new(),
             committed_rcfree_types: BTreeSet::new(),
+            committed_rc_counted_types: BTreeSet::new(),
             noop_drop_glues: BTreeSet::new(),
             rc_cell_ops: BTreeMap::new(),
             map_inline_ops: BTreeMap::new(),
@@ -338,6 +359,7 @@ fn hash_iter_family_for(kind: NativeCollectionKind, op: MapOp) -> Option<HashIte
         (NativeCollectionKind::HostHashMap, MapOp::Keys) => Some(HashIterFamily::HostKeys),
         (NativeCollectionKind::HostHashMap, MapOp::Values) => Some(HashIterFamily::MapValues),
         (NativeCollectionKind::HostHashMap, MapOp::ValuesMut) => Some(HashIterFamily::MapValuesMut),
+        (NativeCollectionKind::HostHashMap, MapOp::IntoIter) => Some(HashIterFamily::MapIntoIter),
         (NativeCollectionKind::StdHashSet, MapOp::Iter) => Some(HashIterFamily::SetIter),
         (NativeCollectionKind::StdHashSet, MapOp::IntoIter) => Some(HashIterFamily::SetIntoIter),
         (NativeCollectionKind::StdHashMap, MapOp::Iter) => Some(HashIterFamily::MapIter),
@@ -677,6 +699,20 @@ fn index_collection_items(
                                 },
                             );
                         }
+                        AuxTypeRole::OccupiedEntry if kind == NativeCollectionKind::HostHashMap => {
+                            // `mires::collections::map::OccupiedEntry` owns `key: K` just like
+                            // `VacantEntry`, so dropping an unused `OccupiedEntry` with a drop key
+                            // (`String`) routes through the same trivially-nonthrowing key drop.
+                            supported_map_items.insert(
+                                name.clone(),
+                                SupportedMapItem {
+                                    kind,
+                                    map_ty,
+                                    aux_ty: Some(dropped),
+                                    op: CollectionItemOp::HashAux(HashAuxOp::VacantDrop),
+                                },
+                            );
+                        }
                         AuxTypeRole::HashIter(
                             family @ (HashIterFamily::MapIntoIter
                             | HashIterFamily::MapIntoKeys
@@ -775,7 +811,7 @@ pub(crate) fn plan_and_commit<F: std::borrow::Borrow<Func>>(
     live: &BTreeSet<JsName>,
     cx: &ReprCx<'_>,
 ) -> ReprOutcome {
-    plan_and_commit_with_locked(table, funcs, live, cx, None)
+    plan_and_commit_with_locked(table, funcs, live, cx, None, None)
 }
 
 /// Post-Phase-O re-planning entry point that pins already-committed collection lowering configs
@@ -789,7 +825,14 @@ pub(crate) fn plan_and_commit_post_o<F: std::borrow::Borrow<Func>>(
     cx: &ReprCx<'_>,
     prev: &ReprOutcome,
 ) -> ReprOutcome {
-    plan_and_commit_with_locked(table, funcs, live, cx, Some(&prev.committed_map_configs))
+    plan_and_commit_with_locked(
+        table,
+        funcs,
+        live,
+        cx,
+        Some(&prev.committed_map_configs),
+        Some(&prev.committed_map_proofs),
+    )
 }
 
 fn plan_and_commit_with_locked<F: std::borrow::Borrow<Func>>(
@@ -798,7 +841,66 @@ fn plan_and_commit_with_locked<F: std::borrow::Borrow<Func>>(
     live: &BTreeSet<JsName>,
     cx: &ReprCx<'_>,
     locked_map_configs: Option<&BTreeMap<TypeId, (MapStorage, MapLowerConfig)>>,
+    locked_map_proofs: Option<&BTreeMap<TypeId, MapProofs>>,
 ) -> ReprOutcome {
+    let empty_excluded = BTreeMap::new();
+    let (outcome1, rc_only_bodies1, has_declined_maps1) = run_plan_and_commit_once(
+        table,
+        funcs,
+        live,
+        cx,
+        locked_map_configs,
+        locked_map_proofs,
+        &empty_excluded,
+    );
+
+    // Joint `rc_cell` + `native_types` pass-2 refinement: when `rc_cell` replaced `Rc::drop` /
+    // `Weak::drop` / `RefCell` methods in pass 1 and at least one candidate map was declined,
+    // re-run once treating those replaced `rc_cell` bodies as opaque native bodies (still
+    // following all `native_body_idents` they invoke). Commit pass 2 ONLY if strictly more maps
+    // commit, pass-1 compatibility holds, and every assumed `rc_cell` body remains replaced in
+    // pass 2 with a subset of the assumed identifier calls (fail closed back to pass 1 otherwise).
+    if has_declined_maps1 && !rc_only_bodies1.is_empty() {
+        let (outcome2, rc_only_bodies2, _) = run_plan_and_commit_once(
+            table,
+            funcs,
+            live,
+            cx,
+            locked_map_configs,
+            locked_map_proofs,
+            &rc_only_bodies1,
+        );
+        let rc_assumptions_verified = outcome2.committed_collections.len()
+            > outcome1.committed_collections.len()
+            && outcome1.is_compatible_post_o_upgrade(&outcome2)
+            && rc_only_bodies1.iter().all(|(name, assumed_body)| {
+                rc_only_bodies2.get(name).is_some_and(|actual_body| {
+                    let assumed_idents = crate::analysis::reach::native_body_idents(assumed_body);
+                    crate::analysis::reach::native_body_idents(actual_body)
+                        .is_subset(&assumed_idents)
+                })
+            });
+        if rc_assumptions_verified {
+            return outcome2;
+        }
+    }
+
+    outcome1
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass whole-type native-container planning fixpoint and commitment pipeline"
+)]
+fn run_plan_and_commit_once<F: std::borrow::Borrow<Func>>(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
+    live: &BTreeSet<JsName>,
+    cx: &ReprCx<'_>,
+    locked_map_configs: Option<&BTreeMap<TypeId, (MapStorage, MapLowerConfig)>>,
+    locked_map_proofs: Option<&BTreeMap<TypeId, MapProofs>>,
+    excluded_replaced_bodies: &BTreeMap<JsName, NativeBody>,
+) -> (ReprOutcome, BTreeMap<JsName, NativeBody>, bool) {
     let allocator_provider = table
         .values()
         .fold(AllocatorProvider::Unknown, |acc, item| {
@@ -812,6 +914,18 @@ fn plan_and_commit_with_locked<F: std::borrow::Borrow<Func>>(
 
     // 1. Index every reachable supported collection method, `BTreeMap` iterator, and `DropGlue`.
     let mut index = index_collection_items(table, live);
+
+    // 1a. Prove pure custom `BuildHasher`s and derived-`Eq`/`Hash`/`Borrow` newtype keys,
+    //     preserving already-proven post-Phase-O maps whose dead trait methods were pruned.
+    let mut map_proofs =
+        prove_map_extensions(table, funcs, live, &index.supported_map_items, &index.maps);
+    if let Some(prev_proofs) = locked_map_proofs {
+        for (&map_ty, prev) in prev_proofs {
+            if locked_map_configs.is_some_and(|cfg| cfg.contains_key(&map_ty)) {
+                map_proofs.entry(map_ty).or_insert_with(|| prev.clone());
+            }
+        }
+    }
 
     // 1b. Resolve required element drop glues (for `StdHashMap` and `HostHashMap`) and
     //     default-allocator / iterator-conflict constraints before the fixpoint.
@@ -892,6 +1006,7 @@ fn plan_and_commit_with_locked<F: std::borrow::Borrow<Func>>(
             &index.supported_map_items,
             &index.maps,
             &index.iter_to_maps,
+            excluded_replaced_bodies,
         );
         let audit = audit_reachable_items(
             table,
@@ -901,6 +1016,7 @@ fn plan_and_commit_with_locked<F: std::borrow::Borrow<Func>>(
             &index.supported_map_items,
             &active_maps,
             &active_iter_types,
+            excluded_replaced_bodies,
         );
 
         let mut direct_map_items: BTreeMap<TypeId, Vec<JsName>> = BTreeMap::new();
@@ -966,9 +1082,12 @@ fn plan_and_commit_with_locked<F: std::borrow::Borrow<Func>>(
             let canon = *group.iter().next().expect("non-empty map group");
             let kind = index.maps[&canon].kind;
             let first_glue = index.maps[&canon].active_drop_glue().cloned();
+            let first_newtype = map_proofs.get(&canon).and_then(|p| p.newtype_key.as_ref());
             let glue_compatible = group.iter().all(|m| {
                 let e = &index.maps[m];
-                e.kind == kind && e.active_drop_glue().cloned() == first_glue
+                e.kind == kind
+                    && e.active_drop_glue().cloned() == first_glue
+                    && map_proofs.get(m).and_then(|p| p.newtype_key.as_ref()) == first_newtype
             });
             if !glue_compatible {
                 for &m in group {
@@ -1005,6 +1124,7 @@ fn plan_and_commit_with_locked<F: std::borrow::Borrow<Func>>(
                 &group_items,
                 &index,
                 &audit,
+                &map_proofs,
                 cx,
                 locked_map_configs,
             ) {
@@ -1043,11 +1163,19 @@ fn plan_and_commit_with_locked<F: std::borrow::Borrow<Func>>(
         &final_map_items,
         &final_groups,
         validated_rewrites,
+        &map_proofs,
         &mut outcome,
     );
 
     // 5. Plan and commit whole-type `rcfree` (`Rc`/`Arc`) and `cell_form` (`RefCell`).
+    let pre_rc_body_keys: BTreeSet<JsName> = outcome.bodies.keys().cloned().collect();
     crate::plan::rc_cell::plan_and_commit(table, funcs, live, cx, default_allocator, &mut outcome);
+    let rc_only_bodies: BTreeMap<JsName, NativeBody> = outcome
+        .bodies
+        .iter()
+        .filter(|(k, _)| !pre_rc_body_keys.contains(*k))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
 
     // 5b. Refine committed collection `Drop` / `Clear` / `IterDrop` bodies whose element drop
     //     glue became a no-op once `Rc`/`Arc` payloads committed to `rcfree`.
@@ -1056,6 +1184,7 @@ fn plan_and_commit_with_locked<F: std::borrow::Borrow<Func>>(
         &index,
         &final_map_items,
         &committed_map_configs,
+        &map_proofs,
         cx,
         &mut outcome,
     );
@@ -1068,7 +1197,8 @@ fn plan_and_commit_with_locked<F: std::borrow::Borrow<Func>>(
     }
 
     outcome.block.applied = outcome.block.committed;
-    outcome
+    let has_declined_maps = index.maps.values().any(|entry| !entry.is_active());
+    (outcome, rc_only_bodies, has_declined_maps)
 }
 
 #[expect(
@@ -1100,6 +1230,15 @@ fn btree_map_op_of(op: StandardOperation) -> Option<MapOp> {
         | S::VecPop
         | S::VecIsEmpty
         | S::VecRemove
+        | S::VecInsert
+        | S::VecSplitOff
+        | S::VecAppend
+        | S::CellSwap
+        | S::SliceCopyFromSlice
+        | S::RcStrongCount
+        | S::RcGetMut
+        | S::RcMakeMut
+        | S::RcTryUnwrap
         | S::VecIndex
         | S::VecIndexMut
         | S::VecDrop
@@ -1324,6 +1463,7 @@ fn btree_map_op_of(op: StandardOperation) -> Option<MapOp> {
         | S::RcFromStr
         | S::RcFromString
         | S::RcSameAlloc
+        | S::RcPtrEq
         | S::NativeStrPop
         | S::SliceReverse
         | S::SliceStartsWithU16
@@ -1342,6 +1482,51 @@ fn btree_map_op_of(op: StandardOperation) -> Option<MapOp> {
     }
 }
 
+/// Classifies `ty` as a native collection whose `DropGlue` is semantically identical to dropping
+/// the collection itself: either directly, or through zero or more drop-transparent non-union
+/// struct wrappers (such as `UnsafeCell<HashMap<K, V, S>>`) that have no own `Drop` impl, preserve
+/// `needs_drop()` (excluding `ManuallyDrop`), and have no other fields needing drop.
+///
+/// Mirrors `lower::semantic_ops::map::classify::drop_glue_collection_kind_of`.
+fn drop_glue_collection_kind_of(
+    table: &TypeTable,
+    mut ty: TypeId,
+) -> Option<(NativeCollectionKind, TypeId)> {
+    for _ in 0..8 {
+        let desc = table.get(ty)?;
+        if let Some((kind, found_ty)) = map::collection_kind_of(table, ty) {
+            if found_ty == ty {
+                return Some((kind, ty));
+            }
+        }
+        let tf = desc.js.transparent?;
+        if desc.js.crosses_transparent_union
+            || !desc.layout.needs_drop()
+            || desc.layout.has_own_drop()
+        {
+            return None;
+        }
+        let TypeKind::Adt {
+            kind: AdtKind::Struct { fields, .. },
+            ..
+        } = &desc.kind
+        else {
+            return None;
+        };
+        let other_needs_drop = fields.iter_enumerated().any(|(idx, f)| {
+            idx != tf.field && table.get(f.ty).is_none_or(|fd| fd.layout.needs_drop())
+        });
+        if other_needs_drop {
+            return None;
+        }
+        if tf.ty == ty {
+            return None;
+        }
+        ty = tf.ty;
+    }
+    None
+}
+
 fn classify_collection_item(
     item: &LinkItem,
     interns: &Interns,
@@ -1351,7 +1536,7 @@ fn classify_collection_item(
     let sig = body.fn_signature()?;
     match body.semantic()? {
         BodySemantic::DropGlue { ty: dropped, .. } => {
-            let (kind, map_ty) = map::collection_kind_of(table, dropped)?;
+            let (kind, map_ty) = drop_glue_collection_kind_of(table, dropped)?;
             return Some(SupportedMapItem {
                 kind,
                 map_ty,
@@ -1551,11 +1736,13 @@ fn classify_collection_item(
                                 | MapOp::GetMut
                                 | MapOp::Insert
                                 | MapOp::Remove
+                                | MapOp::Entry
                                 | MapOp::Iter
                                 | MapOp::IterMut
                                 | MapOp::Keys
                                 | MapOp::Values
                                 | MapOp::ValuesMut
+                                | MapOp::IntoIter
                                 | MapOp::Drop
                         )
                         && if op == MapOp::ContainsKey {
@@ -1725,6 +1912,149 @@ fn decline_label(decline: SemanticDecline) -> String {
     format!("{code} {}", decline.reason())
 }
 
+/// Coinductively verifies that dropping a `Box<T, Global>` pointee `root_ty` has zero observable
+/// side effects on finite Rust ownership trees: every transitively reachable type with
+/// `needs_drop()` is either a plain structural ADT/tuple/array/slice without custom `Drop`, a
+/// non-disqualified `Box<U, Global>`, a GC-managed `Vec<U, Global>`, or a GC-managed `String`.
+fn box_pointee_is_coinductively_drop_free(
+    table: &TypeTable,
+    root_ty: TypeId,
+    default_allocator: bool,
+    audit: &TypeAudit,
+    heap: &crate::analysis::heap::HeapPlan,
+) -> bool {
+    if !default_allocator {
+        return false;
+    }
+    let unregistered_no_raw = heap.is_unregistered_typed_heap()
+        && !heap.has_vec_from_raw_disqualified()
+        && !heap.raw_alloc_reachable();
+    let mut visited: BTreeSet<TypeId> = BTreeSet::new();
+    let mut stack: Vec<TypeId> = vec![root_ty];
+    while let Some(ty) = stack.pop() {
+        if !visited.insert(ty) {
+            continue;
+        }
+        let Some(desc) = table.get(ty) else {
+            return false;
+        };
+        if !desc.layout.needs_drop() {
+            continue;
+        }
+        if desc.layout.has_own_drop() {
+            match desc.candidate() {
+                RepresentationCandidate::Box => {
+                    let peeled = table.peeled(ty);
+                    if desc.abi() != NominalAbi::Rust
+                        || desc.allocator() != AllocatorIdentity::Global
+                        || desc.boundary() != PinnedBoundary::None
+                        || audit.disqualified_boxes.contains(&ty)
+                        || audit.disqualified_boxes.contains(&peeled)
+                    {
+                        return false;
+                    }
+                    let TypeKind::Adt { args, .. } = &desc.kind else {
+                        return false;
+                    };
+                    let Some(&pointee) = args.first() else {
+                        return false;
+                    };
+                    stack.push(pointee);
+                }
+                RepresentationCandidate::Vec => {
+                    if desc.allocator() != AllocatorIdentity::Global
+                        || desc.boundary() != PinnedBoundary::None
+                    {
+                        return false;
+                    }
+                    let vec_ok = (heap.native_vec_enabled() && heap.is_native_vec_ty(table, ty))
+                        || unregistered_no_raw;
+                    if !vec_ok {
+                        return false;
+                    }
+                    let TypeKind::Adt { args, .. } = &desc.kind else {
+                        return false;
+                    };
+                    let Some(&elem) = args.first() else {
+                        return false;
+                    };
+                    stack.push(elem);
+                }
+                RepresentationCandidate::String => {
+                    if desc.boundary() != PinnedBoundary::None {
+                        return false;
+                    }
+                    if !(heap.native_string_enabled() || unregistered_no_raw) {
+                        return false;
+                    }
+                }
+                RepresentationCandidate::None
+                | RepresentationCandidate::BTreeMap
+                | RepresentationCandidate::StructuralEqEnum
+                | RepresentationCandidate::Rc
+                | RepresentationCandidate::Arc
+                | RepresentationCandidate::RefCell
+                | RepresentationCandidate::RefCellRef
+                | RepresentationCandidate::RefCellRefMut
+                | RepresentationCandidate::Mutex
+                | RepresentationCandidate::MutexGuard
+                | RepresentationCandidate::RwLock
+                | RepresentationCandidate::RwLockReadGuard
+                | RepresentationCandidate::RwLockWriteGuard => return false,
+            }
+            continue;
+        }
+        // Do NOT peel `table.peeled(ty)` here: enum_repr newtype erasure makes single-field
+        // wrappers around `Box<T>` peel transitively to `Box<T>`'s raw pointer `*const T`,
+        // skipping `Box<T>`'s `has_own_drop()` and any custom `Drop` inside `T`.
+        match &desc.kind {
+            TypeKind::Tuple(elems) => stack.extend(elems.iter().copied()),
+            TypeKind::Array { element, .. }
+            | TypeKind::Slice(element)
+            | TypeKind::Pattern(element) => stack.push(*element),
+            TypeKind::Adt {
+                kind: AdtKind::Struct { fields, .. },
+                ..
+            } => {
+                for field in fields {
+                    stack.push(field.ty);
+                }
+            }
+            TypeKind::Adt {
+                kind: AdtKind::Enum { variants, .. },
+                ..
+            } => {
+                for variant in variants {
+                    for field in &variant.fields {
+                        stack.push(field.ty);
+                    }
+                }
+            }
+            TypeKind::Adt {
+                kind: AdtKind::Union { .. } | AdtKind::Opaque,
+                ..
+            }
+            | TypeKind::Dynamic { .. }
+            | TypeKind::Closure { .. }
+            | TypeKind::Coroutine(_)
+            | TypeKind::CoroutineClosure { .. }
+            | TypeKind::Foreign(_)
+            | TypeKind::Opaque => return false,
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Never
+            | TypeKind::Str
+            | TypeKind::Reference { .. }
+            | TypeKind::RawPointer { .. }
+            | TypeKind::FnDef { .. }
+            | TypeKind::FnPtr { .. } => {}
+        }
+    }
+    true
+}
+
 fn plan_box_drops(
     table: &BTreeMap<JsName, LinkItem>,
     live: &BTreeSet<JsName>,
@@ -1806,7 +2136,23 @@ fn plan_box_drops(
                 continue;
             }
         };
+        let coinductive_noop = pointee_drop.is_some_and(|ty| {
+            box_pointee_is_coinductively_drop_free(
+                &interns.types,
+                ty,
+                default_allocator,
+                audit,
+                cx.heap,
+            )
+        });
         let element_glue: Option<JsName> = match pointee_drop {
+            Some(ty) if coinductive_noop => Some(
+                cx.drop_glue
+                    .get(&ty)
+                    .cloned()
+                    .map(JsName::new)
+                    .unwrap_or_else(|| name.clone()),
+            ),
             Some(ty) => match cx.drop_glue.get(&ty) {
                 Some(glue) => Some(JsName::new(glue.clone())),
                 None => {
@@ -1846,6 +2192,13 @@ fn plan_box_drops(
             }
         };
 
+        let is_noop_drop = pointee_drop.is_none() || coinductive_noop;
+        let statements = if is_noop_drop {
+            vec![jsast::ret_void()]
+        } else {
+            rewrite.statements
+        };
+
         outcome.block.legal += 1;
         outcome.block.planned += 1;
         outcome.block.cost_positive += 1;
@@ -1860,11 +2213,14 @@ fn plan_box_drops(
                 items,
             ));
         outcome.touched.insert(name.clone());
+        if is_noop_drop {
+            outcome.noop_drop_glues.insert(name.clone());
+        }
         outcome.bodies.insert(
             name.clone(),
             NativeBody {
                 parameters: rewrite.parameters,
-                statements: rewrite.statements,
+                statements,
             },
         );
     }
@@ -1900,11 +2256,38 @@ fn op_yields_value_ref(op: StandardOperation) -> bool {
     )
 }
 
+fn ty_is_owned_heap_key_leaf(types: &TypeTable, ty: TypeId, allow_byte_or_u16_vec: bool) -> bool {
+    types.get(ty).is_some_and(|k| {
+        if k.allocator() != AllocatorIdentity::Global || k.layout.has_own_drop() {
+            return false;
+        }
+        if k.candidate() == RepresentationCandidate::String {
+            return true;
+        }
+        if allow_byte_or_u16_vec && k.candidate() == RepresentationCandidate::Vec {
+            if let TypeKind::Adt { args: vec_args, .. } = &k.kind {
+                return vec_args.first().is_some_and(|&elem| {
+                    matches!(
+                        types.get(elem).map(|d| &d.kind),
+                        Some(TypeKind::Integer {
+                            signed: false,
+                            width: mires_object::jir::types::IntWidth::W8
+                                | mires_object::jir::types::IntWidth::W16,
+                        })
+                    )
+                });
+            }
+        }
+        false
+    })
+}
+
 fn map_has_owned_heap_key(
     table: &BTreeMap<JsName, LinkItem>,
     map_ty: TypeId,
     items_for_map: &[JsName],
     allow_byte_or_u16_vec: bool,
+    proofs: &MapProofs,
 ) -> bool {
     for name in items_for_map {
         let Some(interns) = table.get(name).and_then(|item| item.jir.interns()) else {
@@ -1912,30 +2295,25 @@ fn map_has_owned_heap_key(
         };
         if let Some(desc) = interns.types.get(map_ty) {
             if let TypeKind::Adt { args, .. } = &desc.kind {
-                if let Some(&k_ty) = args.first() {
-                    return interns.types.get(k_ty).is_some_and(|k| {
-                        if k.allocator() != AllocatorIdentity::Global || k.layout.has_own_drop() {
-                            return false;
-                        }
-                        if k.candidate() == RepresentationCandidate::String {
+                if let Some(&raw_k_ty) = args.first() {
+                    let k_ty = proofs
+                        .newtype_key
+                        .as_ref()
+                        .filter(|nt| nt.outer_ty == raw_k_ty)
+                        .map_or(raw_k_ty, |nt| nt.inner_ty);
+                    if ty_is_owned_heap_key_leaf(&interns.types, k_ty, allow_byte_or_u16_vec) {
+                        return true;
+                    }
+                    if let Some(TypeKind::Tuple(elems)) = interns.types.get(k_ty).map(|d| &d.kind) {
+                        if elems.len() == 2
+                            && elems
+                                .iter()
+                                .any(|&e| ty_is_owned_heap_key_leaf(&interns.types, e, false))
+                        {
                             return true;
                         }
-                        if allow_byte_or_u16_vec && k.candidate() == RepresentationCandidate::Vec {
-                            if let TypeKind::Adt { args: vec_args, .. } = &k.kind {
-                                return vec_args.first().is_some_and(|&elem| {
-                                    matches!(
-                                        interns.types.get(elem).map(|d| &d.kind),
-                                        Some(TypeKind::Integer {
-                                            signed: false,
-                                            width: mires_object::jir::types::IntWidth::W8
-                                                | mires_object::jir::types::IntWidth::W16,
-                                        })
-                                    )
-                                });
-                            }
-                        }
-                        false
-                    });
+                    }
+                    return false;
                 }
             }
         }
@@ -2056,6 +2434,10 @@ fn op_yields_collection_value_ref(kind: NativeCollectionKind, op: CollectionItem
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "storage planner combines collection group, audit facts, proofs, and repr context"
+)]
 fn compute_group_storage(
     table: &BTreeMap<JsName, LinkItem>,
     kind: NativeCollectionKind,
@@ -2063,8 +2445,11 @@ fn compute_group_storage(
     items_for_group: &[JsName],
     index: &CollectionIndex,
     audit: &TypeAudit,
+    map_proofs: &BTreeMap<TypeId, MapProofs>,
     cx: &ReprCx<'_>,
 ) -> (MapStorage, MapLowerConfig, JsMapIterMode) {
+    let default_proofs = MapProofs::default();
+    let proofs_for = |m: TypeId| map_proofs.get(&m).unwrap_or(&default_proofs);
     let supported_map_items = &index.supported_map_items;
     let into_iter_drop_glues = &index.into_iter_drop_glues;
     let needs_key = match kind {
@@ -2089,6 +2474,7 @@ fn compute_group_storage(
                 m,
                 items_for_group,
                 kind == NativeCollectionKind::StdHashMap,
+                proofs_for(m),
             )
         });
     let str_repr = StrWireRepr::from_fat(cx.heap.fat_str());
@@ -2101,6 +2487,11 @@ fn compute_group_storage(
         supported_map_items
             .get(name)
             .is_some_and(|info| op_yields_collection_value_ref(kind, info.op))
+    });
+    let has_get_mut = items_for_group.iter().any(|name| {
+        supported_map_items
+            .get(name)
+            .is_some_and(|info| info.op == CollectionItemOp::Basic(MapOp::GetMut))
     });
     let has_mut_handle = group.iter().any(|m| audit.maps_with_mut_handle.contains(m))
         || items_for_group.iter().any(|name| {
@@ -2145,12 +2536,14 @@ fn compute_group_storage(
                             | MapOp::Keys
                             | MapOp::Values
                             | MapOp::ValuesMut
+                            | MapOp::IntoIter
                     ) | CollectionItemOp::HashAux(HashAuxOp::IterNext(
                         HashIterFamily::HostIter
                             | HashIterFamily::HostIterMut
                             | HashIterFamily::HostKeys
                             | HashIterFamily::MapValues
                             | HashIterFamily::MapValuesMut
+                            | HashIterFamily::MapIntoIter
                     ))
                 )
             })
@@ -2167,33 +2560,19 @@ fn compute_group_storage(
             .filter_map(|name| table.get(name)?.jir.interns())
             .find(|interns| interns.types.get(m).is_some())
     };
-    let tier1 =
-        if !preserve_key && !(kind == NativeCollectionKind::HostHashMap && any_inlined_raw_map) {
-            let mut group_tier1: Option<Option<Tier1Layout>> = None;
-            for &m in group {
-                let t1 = sample_interns_for(m).and_then(|interns| {
-                    map::classify_tier1_layout(&interns.types, interns, kind, m, has_host_iter)
-                });
-                match group_tier1 {
-                    None => group_tier1 = Some(t1),
-                    Some(prev) if prev == t1 => {}
-                    Some(_) => {
-                        group_tier1 = Some(None);
-                        break;
-                    }
-                }
-            }
-            group_tier1.flatten()
-        } else {
-            None
-        };
-    let storage = if let Some(layout) = tier1 {
-        MapStorage::Tier1(layout)
-    } else {
-        let unboxed_values = !preserve_key
+    let is_str_pair = group.iter().all(|&m| {
+        sample_interns_for(m)
+            .is_some_and(|interns| map::is_str_pair_key_map(&interns.types, kind, m))
+    });
+    // `BTreeMap` ordered snapshot iterators decline `UnboxedDirect` on `Iter`/`Values`, while
+    // `StdHashMap` and `HostHashMap` lower shared-ref iterators (`HostIter`/`MapIter`/`MapValues`)
+    // and `GetKeyValue` directly under `UnboxedDirect` once `audit.maps_with_get_identity` proves
+    // `&V` address identity is never observed (mutable value-ref ops stay gated by `!has_mut_handle`).
+    let direct_unboxed_ok = || {
+        !preserve_key
             && !has_mut_handle
             && !get_identity
-            && !has_value_ref_iter
+            && !(kind == NativeCollectionKind::BTreeMap && has_value_ref_iter)
             && group.iter().all(|&m| {
                 sample_interns_for(m).is_some_and(|interns| {
                     map::collection_value_ty(&interns.types, kind, m).is_some_and(|raw_v_ty| {
@@ -2206,7 +2585,82 @@ fn compute_group_storage(
                             )
                     })
                 })
+            })
+    };
+    if is_str_pair {
+        // `NestedStrMap` lowers via `NativeBody` (not SSA `OpKind::NativeMap`), so any reachable
+        // `GetMut` requires boxed `[v]` slots to hand out `&mut V`.
+        let unboxed_values = !has_get_mut && direct_unboxed_ok();
+        let storage = MapStorage::NestedStrMap {
+            values: if unboxed_values {
+                JsMapValueMode::UnboxedDirect
+            } else {
+                JsMapValueMode::BoxedSlot
+            },
+            iter: iter_mode,
+        };
+        return (storage, map_cfg, iter_mode);
+    }
+    let tier1_eligible =
+        !preserve_key && !(kind == NativeCollectionKind::HostHashMap && any_inlined_raw_map);
+    let tier1 = if tier1_eligible {
+        let mut group_tier1: Option<Option<Tier1Layout>> = None;
+        for &m in group {
+            let t1 = sample_interns_for(m).and_then(|interns| {
+                map::classify_tier1_layout_with_proofs(
+                    &interns.types,
+                    interns,
+                    kind,
+                    m,
+                    has_host_iter,
+                    proofs_for(m),
+                )
             });
+            match group_tier1 {
+                None => group_tier1 = Some(t1),
+                Some(prev) if prev == t1 => {}
+                Some(_) => {
+                    group_tier1 = Some(None);
+                    break;
+                }
+            }
+        }
+        group_tier1.flatten()
+    } else {
+        None
+    };
+    let tier1_i64 = if tier1.is_none() && tier1_eligible {
+        let mut group_i64: Option<Option<(map::Tier1ValKind, bool)>> = None;
+        for &m in group {
+            let t1 = sample_interns_for(m).and_then(|interns| {
+                map::classify_tier1_i64_layout(
+                    &interns.types,
+                    interns,
+                    kind,
+                    m,
+                    has_host_iter,
+                    proofs_for(m),
+                )
+            });
+            match group_i64 {
+                None => group_i64 = Some(t1),
+                Some(prev) if prev == t1 => {}
+                Some(_) => {
+                    group_i64 = Some(None);
+                    break;
+                }
+            }
+        }
+        group_i64.flatten()
+    } else {
+        None
+    };
+    let storage = if let Some(layout) = tier1 {
+        MapStorage::Tier1(layout)
+    } else if let Some((val, signed)) = tier1_i64 {
+        MapStorage::Tier1I64 { val, signed }
+    } else {
+        let unboxed_values = direct_unboxed_ok();
         MapStorage::JsMap {
             values: if unboxed_values {
                 JsMapValueMode::UnboxedDirect
@@ -2226,6 +2680,7 @@ struct GroupRewriteParams<'a> {
     element_glue: Option<&'a JsName>,
     storage: MapStorage,
     map_cfg: MapLowerConfig,
+    map_proofs: &'a BTreeMap<TypeId, MapProofs>,
     cx: &'a ReprCx<'a>,
 }
 
@@ -2344,22 +2799,30 @@ fn rewrite_collection_group_item(
             }
         }
         CollectionItemOp::Basic(map_op) => {
-            let rewrite = map::rewrite_collection_with_config(
+            let default_proofs = MapProofs::default();
+            let proofs = params
+                .map_proofs
+                .get(&item_map_ty)
+                .unwrap_or(&default_proofs);
+            let rewrite = map::rewrite_collection_with_proofs(
                 &lcx,
                 params.kind,
                 map_op,
                 params.storage,
                 params.map_cfg,
+                &BTreeSet::new(),
+                proofs,
             )
             .map_err(decline_label)?;
             record_basic_meta(map_op, out);
             if map_op == MapOp::Entry {
-                if let Some(mut meta) = map::classify_entry_meta(
+                if let Some(mut meta) = map::classify_entry_meta_with_proofs(
                     &lcx,
                     params.kind,
                     item_map_ty,
                     params.storage,
                     params.map_cfg,
+                    proofs,
                 ) {
                     // Tag both `Entry` and its shared `EntryAux` helpers with the group's
                     // canonical `TypeId` so `map_entry.rs` matches them.
@@ -2368,13 +2831,15 @@ fn rewrite_collection_group_item(
                         .push((name.clone(), MapInlineOp::Entry(meta)));
                 }
             } else if let Some(ssa_func) = item.jir.body_item_id().and_then(|item_id| {
-                map::try_build_ssa_op(
+                map::try_build_ssa_op_with_proofs(
                     item_id,
                     &lcx,
                     params.kind,
                     map_op,
                     params.storage,
                     params.map_cfg,
+                    &BTreeSet::new(),
+                    proofs,
                 )
             }) {
                 out.ssa_bodies.push((name.clone(), ssa_func));
@@ -2386,13 +2851,20 @@ fn rewrite_collection_group_item(
             }
         }
         CollectionItemOp::HashAux(aux_op) => {
-            let rewrite = map::rewrite_hash_aux(
+            let default_proofs = MapProofs::default();
+            let proofs = params
+                .map_proofs
+                .get(&item_map_ty)
+                .unwrap_or(&default_proofs);
+            let rewrite = map::rewrite_hash_aux_with_proofs(
                 &lcx,
                 params.kind,
                 item_map_ty,
                 aux_op,
                 params.storage,
                 params.map_cfg,
+                &BTreeSet::new(),
+                proofs,
             )
             .map_err(decline_label)?;
             if matches!(
@@ -2433,12 +2905,17 @@ fn rewrite_collection_group_item(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "group validation threads program table, proofs, audit facts, and locked post-O configs"
+)]
 fn validate_collection_group_items(
     table: &BTreeMap<JsName, LinkItem>,
     group: &BTreeSet<TypeId>,
     items_for_group: &[JsName],
     index: &CollectionIndex,
     audit: &TypeAudit,
+    map_proofs: &BTreeMap<TypeId, MapProofs>,
     cx: &ReprCx<'_>,
     locked_map_configs: Option<&BTreeMap<TypeId, (MapStorage, MapLowerConfig)>>,
 ) -> Result<ValidatedMapRewrites, String> {
@@ -2446,8 +2923,16 @@ fn validate_collection_group_items(
     let canon_entry = &index.maps[&canon_map_ty];
     let kind = canon_entry.kind;
     let element_glue = canon_entry.active_drop_glue();
-    let (mut storage, mut map_cfg, iter_mode) =
-        compute_group_storage(table, kind, group, items_for_group, index, audit, cx);
+    let (mut storage, mut map_cfg, iter_mode) = compute_group_storage(
+        table,
+        kind,
+        group,
+        items_for_group,
+        index,
+        audit,
+        map_proofs,
+        cx,
+    );
 
     // Pin to any previously committed post-Phase-O config so un-inlined methods and `NativeBody`
     // rewrites cannot diverge from `OpKind::NativeMap` ops already inlined into callers.
@@ -2470,7 +2955,28 @@ fn validate_collection_group_items(
         if let Some((prev_storage, prev_cfg)) = group_locked {
             let storage_drifted = match (prev_storage, storage) {
                 (MapStorage::Tier1(prev_t1), MapStorage::Tier1(cur_t1)) => prev_t1 != cur_t1,
-                (MapStorage::Tier1(_), MapStorage::JsMap { .. }) => true,
+                (
+                    MapStorage::Tier1(_),
+                    MapStorage::JsMap { .. }
+                    | MapStorage::Tier1I64 { .. }
+                    | MapStorage::NestedStrMap { .. },
+                ) => true,
+                (
+                    MapStorage::Tier1I64 {
+                        val: pv,
+                        signed: ps,
+                    },
+                    MapStorage::Tier1I64 {
+                        val: cv,
+                        signed: cs,
+                    },
+                ) => pv != cv || ps != cs,
+                (
+                    MapStorage::Tier1I64 { .. },
+                    MapStorage::JsMap { .. }
+                    | MapStorage::Tier1(_)
+                    | MapStorage::NestedStrMap { .. },
+                ) => true,
                 (
                     MapStorage::JsMap {
                         values: prev_vals,
@@ -2489,10 +2995,28 @@ fn validate_collection_group_items(
                         values: prev_vals,
                         iter: prev_iter,
                     },
-                    MapStorage::Tier1(_),
+                    MapStorage::Tier1(_) | MapStorage::Tier1I64 { .. },
                 ) => {
                     prev_vals.is_unboxed() || (!prev_iter.is_snapshot() && iter_mode.is_snapshot())
                 }
+                (MapStorage::JsMap { .. }, MapStorage::NestedStrMap { .. }) => true,
+                (
+                    MapStorage::NestedStrMap {
+                        values: prev_vals,
+                        iter: prev_iter,
+                    },
+                    MapStorage::NestedStrMap {
+                        values: cur_vals,
+                        iter: cur_iter,
+                    },
+                ) => {
+                    (prev_vals.is_unboxed() && !cur_vals.is_unboxed())
+                        || (!prev_iter.is_snapshot() && cur_iter.is_snapshot())
+                }
+                (
+                    MapStorage::NestedStrMap { .. },
+                    MapStorage::JsMap { .. } | MapStorage::Tier1(_) | MapStorage::Tier1I64 { .. },
+                ) => true,
             };
             if storage_drifted
                 || (!prev_cfg.preserve_key && map_cfg.preserve_key)
@@ -2571,6 +3095,7 @@ fn validate_collection_group_items(
         element_glue,
         storage,
         map_cfg,
+        map_proofs,
         cx,
     };
     let mut out = ValidatedMapRewrites {
@@ -2622,6 +3147,7 @@ fn commit_collections(
     final_map_items: &BTreeMap<TypeId, Vec<JsName>>,
     final_groups: &[BTreeSet<TypeId>],
     mut validated_rewrites: BTreeMap<TypeId, ValidatedMapRewrites>,
+    map_proofs: &BTreeMap<TypeId, MapProofs>,
     outcome: &mut ReprOutcome,
 ) -> BTreeMap<TypeId, (MapStorage, MapLowerConfig)> {
     let maps = &index.maps;
@@ -2640,14 +3166,11 @@ fn commit_collections(
     }
     let mut group_meta: BTreeMap<TypeId, (MapStorage, MapLowerConfig, bool)> = BTreeMap::new();
     for (&canon, validated) in &validated_rewrites {
-        group_meta.insert(
-            canon,
-            (
-                validated.storage,
-                validated.cfg,
-                validated.storage.tier1_layout().is_some(),
-            ),
+        let is_tier1 = matches!(
+            validated.storage,
+            MapStorage::Tier1(_) | MapStorage::Tier1I64 { .. }
         );
+        group_meta.insert(canon, (validated.storage, validated.cfg, is_tier1));
     }
 
     for (&map_ty, entry) in maps {
@@ -2739,6 +3262,9 @@ fn commit_collections(
                             item_set,
                         ));
                     committed_configs.insert(map_ty, (opts, cfg));
+                    if let Some(proofs) = map_proofs.get(&map_ty) {
+                        outcome.committed_map_proofs.insert(map_ty, proofs.clone());
+                    }
                     continue;
                 }
             }
@@ -2774,9 +3300,11 @@ fn refine_drops_after_rcfree(
     index: &CollectionIndex,
     final_map_items: &BTreeMap<TypeId, Vec<JsName>>,
     committed_map_configs: &BTreeMap<TypeId, (MapStorage, MapLowerConfig)>,
+    map_proofs: &BTreeMap<TypeId, MapProofs>,
     cx: &ReprCx<'_>,
     outcome: &mut ReprOutcome,
 ) {
+    let default_proofs = MapProofs::default();
     let maps = &index.maps;
     let iter_to_maps = &index.iter_to_maps;
     let supported_map_items = &index.supported_map_items;
@@ -2846,10 +3374,20 @@ fn refine_drops_after_rcfree(
                 str_repr: StrWireRepr::from_fat(cx.heap.fat_str()),
                 utf16_str_enabled: cx.heap.utf16_str_enabled(),
             };
+            let proofs = map_proofs.get(&map_ty).unwrap_or(&default_proofs);
             match info.op {
                 CollectionItemOp::Basic(map_op @ (MapOp::Drop | MapOp::Clear)) => {
                     if let Some(ssa_func) = item.jir.body_item_id().and_then(|item_id| {
-                        map::try_build_ssa_op(item_id, &lcx, entry.kind, map_op, storage, map_cfg)
+                        map::try_build_ssa_op_with_proofs(
+                            item_id,
+                            &lcx,
+                            entry.kind,
+                            map_op,
+                            storage,
+                            map_cfg,
+                            &committed_rcfree,
+                            proofs,
+                        )
                     }) {
                         outcome.bodies.remove(name);
                         outcome.ssa_bodies.insert(name.clone(), ssa_func);
@@ -2857,13 +3395,14 @@ fn refine_drops_after_rcfree(
                             outcome.noop_drop_glues.insert(name.clone());
                         }
                     } else if entry.kind != NativeCollectionKind::BTreeMap {
-                        if let Ok(rewrite) = map::rewrite_collection_with_config_and_rcfree(
+                        if let Ok(rewrite) = map::rewrite_collection_with_proofs(
                             &lcx,
                             entry.kind,
                             map_op,
                             storage,
                             map_cfg,
                             &committed_rcfree,
+                            proofs,
                         ) {
                             outcome.bodies.insert(
                                 name.clone(),
@@ -2889,7 +3428,8 @@ fn refine_drops_after_rcfree(
                                 .find(|&m| interns.types.get(m).is_some())
                         })
                         .unwrap_or(map_ty);
-                    if let Ok(rewrite) = map::rewrite_hash_aux_with_rcfree(
+                    let aux_proofs = map_proofs.get(&aux_map_ty).unwrap_or(&default_proofs);
+                    if let Ok(rewrite) = map::rewrite_hash_aux_with_proofs(
                         &lcx,
                         entry.kind,
                         aux_map_ty,
@@ -2897,6 +3437,7 @@ fn refine_drops_after_rcfree(
                         storage,
                         map_cfg,
                         &committed_rcfree,
+                        aux_proofs,
                     ) {
                         outcome.bodies.insert(
                             name.clone(),

@@ -13,10 +13,10 @@ use crate::ptr_key::InternsKey;
 
 use super::classify::{can_omit_zst_struct_fields, key_name};
 use super::clone::{
-    clone_expr_with_flat_plans, clone_struct_inline, shallow_clone, uniform_shallow_clone_object,
-    uniform_variant_clone_object, CloneCx, ClonePolicy,
+    clone_expr_with_flat_plans, clone_struct_inline, compact_variant_clone_object, shallow_clone,
+    uniform_shallow_clone_object, uniform_variant_clone_object, CloneCx, ClonePolicy,
 };
-use super::enum_repr::{tag_literal, uniform_int_tag_keys, variant_tag, TAG};
+use super::enum_repr::{int_tag_shape, tag_literal, variant_tag, IntTagShape, TAG};
 use super::FlatPlans;
 
 /// The number of enum variants past which a copy stops being rebuilt inline variant by variant
@@ -220,10 +220,29 @@ pub(super) fn enum_needs_clone_helper_with_policy(
     if let Some(repr) = table.enum_repr(peeled) {
         if repr.niche_variants().is_some()
             || repr.err_box_variants().is_some()
+            || repr.typeof_union().is_some()
+            || repr.tagged_int().is_some()
             || repr.is_primitive()
         {
             return false;
         }
+    }
+    if let Some(IntTagShape::CompactPerVariant {
+        variants: compact_variants,
+        ..
+    }) = int_tag_shape(table, interns, peeled)
+    {
+        if compact_variants.len() > MAX_CLONED_VARIANTS {
+            return true;
+        }
+        if policy == ClonePolicy::Size {
+            let payload_variants = compact_variants
+                .iter()
+                .filter(|v| !v.keys.is_empty())
+                .count();
+            return payload_variants >= MIN_SIZE_CLONED_ENUM_VARIANTS;
+        }
+        return false;
     }
     if !enum_payload_needs_deep_or_proto_clone(table, interns, variants.as_slice()) {
         return false;
@@ -347,8 +366,87 @@ pub(super) fn build_large_enum_clone_lowering(
     else {
         return None;
     };
-    let uniform_keys = uniform_int_tag_keys(table, interns, peeled);
+    let shape = int_tag_shape(table, interns, peeled);
     let param = "$v";
+    if let Some(IntTagShape::CompactPerVariant {
+        variants: compact_variants,
+        ..
+    }) = shape
+    {
+        let helper_plans = FlatPlans {
+            pod_flat: plans.pod_flat,
+            flat_i64_array: plans.flat_i64_array,
+            flat_fields: plans.flat_fields,
+            split_i64_fields: plans.split_i64_fields,
+            soa: None,
+            native_map_iters: None,
+            string_capacity_observed: plans.string_capacity_observed,
+        };
+        let cx = CloneCx {
+            table,
+            interns,
+            nested_clone,
+            policy,
+            plans: helper_plans,
+        };
+        let mut payload_indices: Vec<usize> = Vec::new();
+        let mut has_unit_variant = false;
+        for (index, layout) in compact_variants.iter().enumerate() {
+            if layout.keys.is_empty() {
+                has_unit_variant = true;
+            } else {
+                payload_indices.push(index);
+            }
+        }
+        let mut cases = Vec::with_capacity(payload_indices.len() + 1);
+        if has_unit_variant {
+            for &index in &payload_indices {
+                let tag = variant_tag(table, interns, peeled, index as u32)
+                    .unwrap_or_else(|| jsast::num(index as f64));
+                let rebuilt = compact_variant_clone_object(
+                    cx,
+                    jsast::id(param),
+                    tag.clone(),
+                    &compact_variants[index],
+                );
+                cases.push(jsast::case(tag, vec![jsast::ret(rebuilt)]));
+            }
+            cases.push(jsast::default_case(vec![jsast::ret(jsast::object_of(
+                vec![(TAG, jsast::member(jsast::id(param), TAG))],
+            ))]));
+        } else if let Some((&last_idx, rest)) = payload_indices.split_last() {
+            for &index in rest {
+                let tag = variant_tag(table, interns, peeled, index as u32)
+                    .unwrap_or_else(|| jsast::num(index as f64));
+                let rebuilt = compact_variant_clone_object(
+                    cx,
+                    jsast::id(param),
+                    tag.clone(),
+                    &compact_variants[index],
+                );
+                cases.push(jsast::case(tag, vec![jsast::ret(rebuilt)]));
+            }
+            let last_tag = variant_tag(table, interns, peeled, last_idx as u32)
+                .unwrap_or_else(|| jsast::num(last_idx as f64));
+            let default_copy = compact_variant_clone_object(
+                cx,
+                jsast::id(param),
+                last_tag,
+                &compact_variants[last_idx],
+            );
+            cases.push(jsast::default_case(vec![jsast::ret(default_copy)]));
+        } else {
+            cases.push(jsast::default_case(vec![jsast::ret(jsast::object_of(
+                vec![(TAG, jsast::member(jsast::id(param), TAG))],
+            ))]));
+        }
+        let body = vec![jsast::switch(jsast::member(jsast::id(param), TAG), cases)];
+        return Some(finish_clone_helper_item(name, param, body));
+    }
+    let uniform_keys = match shape {
+        Some(IntTagShape::Uniform(keys)) => Some(keys),
+        _ => None,
+    };
     let mut cases = Vec::new();
     for (index, variant) in variants.iter().enumerate() {
         let needs_explicit = variant.fields.iter().any(|field| {
@@ -391,9 +489,11 @@ pub(super) fn build_large_enum_clone_lowering(
                         FlatPlans {
                             pod_flat: plans.pod_flat,
                             flat_i64_array: plans.flat_i64_array,
+                            flat_fields: plans.flat_fields,
                             split_i64_fields: plans.split_i64_fields,
                             soa: None,
                             native_map_iters: None,
+                            string_capacity_observed: plans.string_capacity_observed,
                         },
                     )
                 } else {
@@ -578,9 +678,11 @@ pub fn needed_enum_clone_lowerings_with_pod_flat(
         FlatPlans {
             pod_flat,
             flat_i64_array: None,
+            flat_fields: None,
             split_i64_fields: None,
             soa: None,
             native_map_iters: None,
+            string_capacity_observed: None,
         },
     )
 }

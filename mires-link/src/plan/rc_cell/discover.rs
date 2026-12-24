@@ -1,23 +1,27 @@
 //! Candidate discovery and coinductive payload drop-freeness checks for `rcfree`
 //! (`Rc<T>` / `Arc<T>`) and `cell_form` (`RefCell<T>` / `Mutex<T>` / `RwLock<T>`).
 
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use mires_jir_ssa::repr::{PreAbi, VerifiedFunc};
+use mires_jir_ssa::repr::{Func, OpKind, PreAbi, RCallee, VerifiedFunc};
 use mires_object::jir::interns::Interns;
 use mires_object::jir::semantic::{BodySemantic, Signature, StandardOperation};
 use mires_object::jir::types::{
-    AdtKind, AllocatorIdentity, BoundaryKind, EnumRepr, FieldKey, IntRepr, NominalAbi,
-    PinnedBoundary, RepresentationCandidate, TypeId, TypeKind, TypeTable,
+    AdtKind, AllocatorIdentity, BoundaryKind, EnumRepr, FieldKey, IntRepr, IntWidth,
+    IteratorIdentity, NominalAbi, PinnedBoundary, RepresentationCandidate, TypeId, TypeKind,
+    TypeTable,
 };
 
 use crate::item::{JsName, LinkItem};
+use crate::jir::decline::Decline;
 use crate::lower::js::ast_util::{TypedArrayKind, TypedArrayKindExt};
 use crate::plan::native_types::{NativeBody, ReprCx};
 
 use super::{
-    CellCandidate, CellKind, CellOpKind, LockOkRepr, PlanState, RcCandidate, RcOpKind,
-    RcPayloadKind, SupportedCellItem, SupportedRcItem,
+    CellCandidate, CellKind, CellOpKind, LockOkRepr, PlanState, RcCandidate, RcIntrusiveMode,
+    RcMakeMutClone, RcOpKind, RcOptionRepr, RcPayloadKind, RcPlanState, RcResultRepr, RcTier,
+    SupportedCellItem, SupportedRcItem,
 };
 
 pub(super) fn deref_peeled(table: &TypeTable, ty: TypeId) -> TypeId {
@@ -124,13 +128,303 @@ fn rc_payload_kind(
     }
 }
 
+/// Returns `true` when `ty` (or any nested field) could structurally qualify for `PodFlatPlan`
+/// (which runs after `rc_cell` and lowers >=4-byte pure `u8`/`i8` structs to `Uint8Array`/`Int8Array`
+/// rather than plain JS objects).
+fn is_potential_pod_flat_struct(table: &TypeTable, peeled: TypeId) -> bool {
+    let Some(desc) = table.get(peeled) else {
+        return true;
+    };
+    if desc.layout.needs_drop()
+        || desc.layout.has_own_drop()
+        || !desc.layout.size().is_some_and(|sz| sz >= 4)
+    {
+        return false;
+    }
+    let mut stack = vec![peeled];
+    let mut seen = BTreeSet::new();
+    let mut has_byte_leaf = false;
+    while let Some(cur) = stack.pop() {
+        let cur_peeled = table.peeled(cur);
+        if !seen.insert(cur_peeled) {
+            continue;
+        }
+        let Some(d) = table.get(cur_peeled) else {
+            return true;
+        };
+        if d.layout.is_zst() {
+            continue;
+        }
+        if !d.layout.is_sized() || d.layout.needs_drop() || d.layout.has_own_drop() {
+            return false;
+        }
+        match &d.kind {
+            TypeKind::Integer {
+                width: IntWidth::W8,
+                ..
+            } => {
+                has_byte_leaf = true;
+            }
+            TypeKind::Array { element, length } => {
+                if *length == 0 {
+                    return false;
+                }
+                let el = table.peeled(*element);
+                if matches!(
+                    table.get(el).map(|ed| &ed.kind),
+                    Some(TypeKind::Integer {
+                        width: IntWidth::W8,
+                        ..
+                    })
+                ) {
+                    has_byte_leaf = true;
+                } else {
+                    return false;
+                }
+            }
+            TypeKind::Adt {
+                kind: AdtKind::Struct { fields, .. },
+                ..
+            } => {
+                for f in fields {
+                    stack.push(f.ty);
+                }
+            }
+            TypeKind::Tuple(elems) => {
+                for &e in elems {
+                    stack.push(e);
+                }
+            }
+            TypeKind::Adt {
+                kind: AdtKind::Enum { .. } | AdtKind::Union { .. } | AdtKind::Opaque,
+                ..
+            }
+            | TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer {
+                width: IntWidth::W16 | IntWidth::W32 | IntWidth::W64 | IntWidth::W128,
+                ..
+            }
+            | TypeKind::Float(_)
+            | TypeKind::Str
+            | TypeKind::Never
+            | TypeKind::Slice(_)
+            | TypeKind::Reference { .. }
+            | TypeKind::RawPointer { .. }
+            | TypeKind::Pattern(_)
+            | TypeKind::Opaque
+            | TypeKind::FnDef { .. }
+            | TypeKind::FnPtr { .. }
+            | TypeKind::Dynamic { .. }
+            | TypeKind::Closure { .. }
+            | TypeKind::Coroutine(_)
+            | TypeKind::CoroutineClosure { .. }
+            | TypeKind::Foreign(_) => return false,
+        }
+    }
+    has_byte_leaf
+}
+
+/// Level of intrusive `$rc` support for an `Rc<T>` payload under `RcTier::Counted`.
+///
+/// - [`Self::Full`]: `try_inline_overwrite`, `bare_swap_access_for`, and `clone_expr` all preserve
+///   `$rc`, so even `&mut T` operations (`GetMut`/`MakeMut`) are sound.
+/// - [`Self::ReadOnly`]: compact per-variant `IntTag` enums (`<= COMPACT_ENUM_MAX_INLINE_OVERWRITE_VARIANTS`)
+///   preserve `$rc` in `clone_expr` and `try_inline_overwrite`, but `bare_swap_access_for` falls
+///   back to `__rt.overwrite` (which deletes `$rc`), so any `GetMut`/`MakeMut` disqualifies intrusive `$rc`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum IntrusivePayloadSupport {
+    None,
+    Full,
+}
+
+/// Determines whether `payload_ty` can safely embed `$rc` directly on the JS object
+/// (`{ $rc: 1, ...fields }`) under `RcTier::Counted` instead of allocating a `{ $rc: 1, v: payload }`
+/// wrapper cell.
+///
+/// Fails closed unless `payload_ty` is a sized, non-ZST, uniquely-owned (`needs_clone`) plain JS
+/// object `Struct` (1..=12 worst-case property keys, non-`PodFlat`) or an `IntTag` `Enum`
+/// (`IntTagShape::Uniform` or `IntTagShape::CompactPerVariant` within
+/// [`COMPACT_ENUM_MAX_INLINE_OVERWRITE_VARIANTS`] -> [`IntrusivePayloadSupport::Full`], since both
+/// `try_inline_overwrite_compact_enum`, `clone_value`, and `typed_swap` preserve `$rc`),
+/// with no `$rc`/`__proto__` field, no boundary/candidate/iterator representation, and no
+/// box-tracking or raw in-place-overwrite obligations.
+fn intrusive_rc_payload_support(
+    table: &TypeTable,
+    interns: &Interns,
+    payload_ty: TypeId,
+    heap: &crate::analysis::heap::HeapPlan,
+) -> IntrusivePayloadSupport {
+    let Some(raw_desc) = table.get(payload_ty) else {
+        return IntrusivePayloadSupport::None;
+    };
+    if !raw_desc.layout.is_sized()
+        || raw_desc.layout.is_zst()
+        || table.crosses_transparent_union(payload_ty)
+    {
+        return IntrusivePayloadSupport::None;
+    }
+    let peeled = table.peeled(payload_ty);
+    if table.crosses_transparent_union(peeled)
+        || !table.is_indirect(peeled)
+        || table.is_zst(peeled)
+        || !table.needs_clone(peeled)
+        || table.unsized_tail(peeled).is_some()
+        || heap.needs_box_tracking(table, payload_ty)
+        || heap.needs_box_tracking(table, peeled)
+        || heap.needs_in_place_overwrite(table, payload_ty)
+        || heap.needs_in_place_overwrite(table, peeled)
+    {
+        return IntrusivePayloadSupport::None;
+    }
+    let Some(desc) = table.get(peeled) else {
+        return IntrusivePayloadSupport::None;
+    };
+    if !desc.layout.is_sized()
+        || desc.layout.is_zst()
+        || desc.candidate() != RepresentationCandidate::None
+        || desc.boundary() != PinnedBoundary::None
+        || desc.boundary_kind() != BoundaryKind::None
+        || desc.iterator() != IteratorIdentity::None
+        || desc.tag_key().is_some()
+    {
+        return IntrusivePayloadSupport::None;
+    }
+    match &desc.kind {
+        TypeKind::Adt {
+            kind: AdtKind::Struct { fields, .. },
+            ..
+        } => {
+            if fields.is_empty() || fields.len() > 12 || is_potential_pod_flat_struct(table, peeled)
+            {
+                return IntrusivePayloadSupport::None;
+            }
+            let mut worst_case_keys = 0usize;
+            let mut seen_keys: BTreeSet<String> = BTreeSet::new();
+            for field in fields {
+                let Some(key) = crate::lower::js::value::key_name(interns, field.key) else {
+                    return IntrusivePayloadSupport::None;
+                };
+                if key == "$rc"
+                    || mires_jsast::jsast::PropName::try_new(key.clone()).is_none()
+                    || !seen_keys.insert(key)
+                {
+                    return IntrusivePayloadSupport::None;
+                }
+                // `SplitI64Fields` runs after `rc_cell` and can split a 64-bit integer field into
+                // two JS properties (`<k>$lo` / `<k>$hi`), so budget 2 keys per W64 field to ensure
+                // `try_inline_overwrite_struct`'s 12-key cap is never exceeded.
+                let key_budget = if matches!(
+                    table.get(table.peeled(field.ty)).map(|d| &d.kind),
+                    Some(TypeKind::Integer {
+                        width: IntWidth::W64,
+                        ..
+                    })
+                ) {
+                    2
+                } else {
+                    1
+                };
+                worst_case_keys += key_budget;
+                if worst_case_keys > 12 {
+                    return IntrusivePayloadSupport::None;
+                }
+            }
+            IntrusivePayloadSupport::Full
+        }
+        TypeKind::Adt {
+            kind: AdtKind::Enum { variants, .. },
+            ..
+        } => {
+            let Some(shape) = crate::lower::js::value::int_tag_shape(table, interns, peeled) else {
+                return IntrusivePayloadSupport::None;
+            };
+            let (union_keys, support) = match &shape {
+                crate::lower::js::value::IntTagShape::Uniform(keys) => {
+                    (keys.as_slice(), IntrusivePayloadSupport::Full)
+                }
+                crate::lower::js::value::IntTagShape::CompactPerVariant {
+                    variants: compact_variants,
+                    union_keys,
+                } => {
+                    if compact_variants.len()
+                        > crate::lower::js::value::COMPACT_ENUM_MAX_INLINE_OVERWRITE_VARIANTS
+                    {
+                        return IntrusivePayloadSupport::None;
+                    }
+                    (union_keys.as_slice(), IntrusivePayloadSupport::Full)
+                }
+            };
+            if union_keys
+                .iter()
+                .any(|k| k == "$rc" || mires_jsast::jsast::PropName::try_new(k.clone()).is_none())
+            {
+                return IntrusivePayloadSupport::None;
+            }
+            for variant in variants {
+                for field in &variant.fields {
+                    if matches!(field.key, FieldKey::Transparent) {
+                        continue;
+                    }
+                    if matches!(
+                        crate::lower::js::value::key_name(interns, field.key).as_deref(),
+                        Some("$rc" | "__proto__")
+                    ) {
+                        return IntrusivePayloadSupport::None;
+                    }
+                }
+            }
+            support
+        }
+        TypeKind::Adt {
+            kind: AdtKind::Union { .. } | AdtKind::Opaque,
+            ..
+        }
+        | TypeKind::Bool
+        | TypeKind::Char
+        | TypeKind::Integer { .. }
+        | TypeKind::Float(_)
+        | TypeKind::Str
+        | TypeKind::Never
+        | TypeKind::Tuple(_)
+        | TypeKind::Array { .. }
+        | TypeKind::Slice(_)
+        | TypeKind::Reference { .. }
+        | TypeKind::RawPointer { .. }
+        | TypeKind::Pattern(_)
+        | TypeKind::Opaque
+        | TypeKind::FnDef { .. }
+        | TypeKind::FnPtr { .. }
+        | TypeKind::Dynamic { .. }
+        | TypeKind::Closure { .. }
+        | TypeKind::Coroutine(_)
+        | TypeKind::CoroutineClosure { .. }
+        | TypeKind::Foreign(_) => IntrusivePayloadSupport::None,
+    }
+}
+
+fn is_intrusive_disqualifying_rc_op(op: RcOpKind, support: IntrusivePayloadSupport) -> bool {
+    match support {
+        IntrusivePayloadSupport::None => true,
+        IntrusivePayloadSupport::Full => matches!(
+            op,
+            RcOpKind::TryUnwrap
+                | RcOpKind::FromBox
+                | RcOpKind::FromVec
+                | RcOpKind::FromSliceCopy
+                | RcOpKind::FromStr
+                | RcOpKind::FromString
+        ),
+    }
+}
+
 fn valid_rc_ty(
     table: &TypeTable,
     interns: &Interns,
     ty: TypeId,
     fat_str: bool,
     utf16_str_enabled: bool,
-) -> Option<(bool, bool, TypeId, RcPayloadKind)> {
+) -> Option<(bool, bool, TypeId, RcPayloadKind, bool)> {
     let desc = table.get(ty)?;
     let is_arc = match desc.candidate() {
         RepresentationCandidate::Rc => false,
@@ -160,8 +454,15 @@ fn valid_rc_ty(
     }
     let rc_direct = !table.is_indirect(ty);
     let payload_ty = adt_first_arg(table, ty)?;
+    let payload_needs_drop = table.get(payload_ty)?.layout.needs_drop();
     let payload_kind = rc_payload_kind(table, interns, payload_ty, fat_str, utf16_str_enabled)?;
-    Some((is_arc, rc_direct, payload_ty, payload_kind))
+    Some((
+        is_arc,
+        rc_direct,
+        payload_ty,
+        payload_kind,
+        payload_needs_drop,
+    ))
 }
 
 fn valid_cell_ty(
@@ -241,6 +542,303 @@ fn guard_cell_kind(candidate: RepresentationCandidate) -> Option<CellKind> {
         | RepresentationCandidate::RefCell
         | RepresentationCandidate::Mutex
         | RepresentationCandidate::RwLock => None,
+    }
+}
+
+fn field_key_is_underscore(interns: &Interns, key: FieldKey) -> Option<bool> {
+    match key {
+        FieldKey::Name(id) => match interns.str(id) {
+            Some("_0") => Some(true),
+            Some("0") => Some(false),
+            _ => None,
+        },
+        FieldKey::Index(0) => Some(false),
+        FieldKey::Index(_) | FieldKey::Transparent => None,
+    }
+}
+
+fn classify_rc_option_repr(
+    types: &TypeTable,
+    interns: &Interns,
+    option_ty: TypeId,
+    payload_ty: TypeId,
+) -> Option<RcOptionRepr> {
+    use mires_object::jir::types::{FieldIdx, SpecializedEnumRepr, WireEnumRepr};
+    let peeled = types.peeled(option_ty);
+    let desc = types.get(peeled)?;
+    if desc.tag_key().is_some() {
+        return None;
+    }
+    let TypeKind::Adt {
+        kind: AdtKind::Enum { variants, .. },
+        ..
+    } = &desc.kind
+    else {
+        return None;
+    };
+    if variants.len() != 2 {
+        return None;
+    }
+    let mut none_idx = None;
+    let mut some_idx = None;
+    let mut some_field = None;
+    for (idx, v) in variants.iter_enumerated() {
+        match interns.str(v.name) {
+            Some("None") if v.fields.is_empty() => none_idx = Some(idx),
+            Some("Some") if v.fields.len() == 1 => {
+                let f = &v.fields[FieldIdx(0)];
+                let is_mut_ref_payload = matches!(
+                    types.get(types.peeled(f.ty)).map(|d| &d.kind),
+                    Some(TypeKind::Reference {
+                        pointee,
+                        mutable: true,
+                    }) if types.peeled(*pointee) == types.peeled(payload_ty)
+                );
+                if !is_mut_ref_payload {
+                    return None;
+                }
+                some_idx = Some(idx);
+                some_field = Some(f.clone());
+            }
+            _ => return None,
+        }
+    }
+    let (none_idx, some_idx, some_field) = (none_idx?, some_idx?, some_field?);
+    let repr = types.enum_repr(peeled)?;
+    match repr {
+        EnumRepr::Specialized(SpecializedEnumRepr::NullNiche {
+            none_variant,
+            some_variant,
+        }) if none_variant == none_idx && some_variant == some_idx => Some(RcOptionRepr::NullNiche),
+        EnumRepr::Specialized(SpecializedEnumRepr::SentinelNiche {
+            none_variant,
+            some_variant,
+            some_field: FieldIdx(0),
+        }) if none_variant == none_idx && some_variant == some_idx => {
+            Some(RcOptionRepr::SentinelNiche {
+                sentinel: types.sentinel_none()?.to_owned(),
+            })
+        }
+        EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: false }) => {
+            Some(RcOptionRepr::IntTag {
+                none_tag: none_idx.as_u32(),
+                some_tag: some_idx.as_u32(),
+                key_is_underscore: field_key_is_underscore(interns, some_field.key)?,
+            })
+        }
+        EnumRepr::Wire(WireEnumRepr::Tag { fieldless: false }) => Some(RcOptionRepr::Tag {
+            key_is_underscore: field_key_is_underscore(interns, some_field.key)?,
+        }),
+        EnumRepr::Specialized(
+            SpecializedEnumRepr::NullNiche { .. }
+            | SpecializedEnumRepr::SentinelNiche { .. }
+            | SpecializedEnumRepr::ZeroNicheU32 { .. }
+            | SpecializedEnumRepr::ErrBox { .. }
+            | SpecializedEnumRepr::TypeofUnion(_)
+            | SpecializedEnumRepr::TaggedInt(_)
+            | SpecializedEnumRepr::IntTag { fieldless: true },
+        )
+        | EnumRepr::Wire(
+            WireEnumRepr::Tag { fieldless: true }
+            | WireEnumRepr::Number { .. }
+            | WireEnumRepr::State,
+        ) => None,
+    }
+}
+
+fn classify_rc_result_repr(
+    types: &TypeTable,
+    interns: &Interns,
+    result_ty: TypeId,
+    payload_ty: TypeId,
+    rc_ty: TypeId,
+) -> Option<RcResultRepr> {
+    use mires_object::jir::types::{FieldIdx, SpecializedEnumRepr, VariantIdx, WireEnumRepr};
+    let peeled = types.peeled(result_ty);
+    let desc = types.get(peeled)?;
+    if desc.tag_key().is_some() {
+        return None;
+    }
+    let TypeKind::Adt {
+        kind:
+            AdtKind::Enum {
+                variants,
+                result_ok_variant,
+                ..
+            },
+        ..
+    } = &desc.kind
+    else {
+        return None;
+    };
+    if *result_ok_variant != Some(VariantIdx(0)) || variants.len() != 2 {
+        return None;
+    }
+    if interns.str(variants[VariantIdx(0)].name) != Some("Ok")
+        || interns.str(variants[VariantIdx(1)].name) != Some("Err")
+    {
+        return None;
+    }
+    let [ok_field] = variants[VariantIdx(0)].fields.as_slice() else {
+        return None;
+    };
+    let [err_field] = variants[VariantIdx(1)].fields.as_slice() else {
+        return None;
+    };
+    if types.peeled(ok_field.ty) != types.peeled(payload_ty)
+        || (err_field.ty != rc_ty && types.peeled(err_field.ty) != types.peeled(rc_ty))
+    {
+        return None;
+    }
+    let ok_zst = types.is_zst(ok_field.ty) || matches!(ok_field.key, FieldKey::Transparent);
+    let repr = types.enum_repr(peeled)?;
+    match repr {
+        EnumRepr::Specialized(SpecializedEnumRepr::NullNiche {
+            none_variant: VariantIdx(0),
+            some_variant: VariantIdx(1),
+        }) if ok_zst => Some(RcResultRepr::NullNicheOkNone),
+        EnumRepr::Specialized(SpecializedEnumRepr::SentinelNiche {
+            none_variant: VariantIdx(0),
+            some_variant: VariantIdx(1),
+            some_field: FieldIdx(0),
+        }) if ok_zst => Some(RcResultRepr::SentinelNicheOkNone {
+            sentinel: types.sentinel_none()?.to_owned(),
+        }),
+        EnumRepr::Specialized(SpecializedEnumRepr::ErrBox {
+            ok_variant: VariantIdx(0),
+            ok_field: FieldIdx(0),
+            err_variant: VariantIdx(1),
+            err_field: FieldIdx(0),
+        }) => Some(RcResultRepr::ErrBox {
+            ctor: types.err_box_ctor()?.to_owned(),
+        }),
+        EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: false }) => {
+            Some(RcResultRepr::IntTag {
+                ok_zst,
+                ok_key_is_underscore: if ok_zst {
+                    true
+                } else {
+                    field_key_is_underscore(interns, ok_field.key)?
+                },
+                err_key_is_underscore: field_key_is_underscore(interns, err_field.key)?,
+            })
+        }
+        EnumRepr::Wire(WireEnumRepr::Tag { fieldless: false }) => Some(RcResultRepr::Tag {
+            ok_zst,
+            ok_key_is_underscore: if ok_zst {
+                true
+            } else {
+                field_key_is_underscore(interns, ok_field.key)?
+            },
+            err_key_is_underscore: field_key_is_underscore(interns, err_field.key)?,
+        }),
+        EnumRepr::Specialized(
+            SpecializedEnumRepr::NullNiche { .. }
+            | SpecializedEnumRepr::SentinelNiche { .. }
+            | SpecializedEnumRepr::ZeroNicheU32 { .. }
+            | SpecializedEnumRepr::ErrBox { .. }
+            | SpecializedEnumRepr::TypeofUnion(_)
+            | SpecializedEnumRepr::TaggedInt(_)
+            | SpecializedEnumRepr::IntTag { fieldless: true },
+        )
+        | EnumRepr::Wire(
+            WireEnumRepr::Tag { fieldless: true }
+            | WireEnumRepr::Number { .. }
+            | WireEnumRepr::State,
+        ) => None,
+    }
+}
+
+/// Resolves how `Rc::make_mut` / `Arc::make_mut` clones `payload_ty` when `$rc !== 1` (fail-closed).
+///
+/// Unpeeled primitive scalars (`bool`, `char`, integers, floats) always have pure bitwise-copy
+/// `Clone` in `core`. Every other type (including ZST structs and transparent newtypes, which may
+/// carry a custom side-effecting `impl Clone`) MUST have a unique direct `(&T) -> T` callee
+/// inside `make_mut`'s original JIR body.
+fn resolve_rc_make_mut_clone<F: Borrow<Func>>(
+    name: &JsName,
+    payload_ty: TypeId,
+    types: &TypeTable,
+    interns: &Interns,
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
+    live: &BTreeSet<JsName>,
+) -> Option<RcMakeMutClone> {
+    if matches!(
+        types.get(payload_ty).map(|d| &d.kind),
+        Some(TypeKind::Bool | TypeKind::Char | TypeKind::Integer { .. } | TypeKind::Float(_))
+    ) {
+        return Some(RcMakeMutClone::CopyScalar);
+    }
+    let func = funcs.get(name)?.as_ref().ok()?.borrow();
+    let mut matched: BTreeSet<JsName> = BTreeSet::new();
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            let OpKind::Call {
+                callee: RCallee::Direct { link_name, .. },
+                args,
+                semantic,
+                ..
+            } = &op.kind
+            else {
+                continue;
+            };
+            if semantic.is_host() || args.len() != 1 {
+                continue;
+            }
+            let arg_ok = func
+                .ty(args[0])
+                .and_then(|t| types.get(t).map(|d| &d.kind))
+                .is_some_and(|k| {
+                    matches!(k, TypeKind::Reference { pointee, mutable: false } if *pointee == payload_ty)
+                });
+            let ret_ok = op.result.and_then(|r| func.ty(r)) == Some(payload_ty);
+            if !arg_ok || !ret_ok {
+                continue;
+            }
+            let Some(callee_str) = interns.str(*link_name) else {
+                continue;
+            };
+            let Some(callee_name) = live.get(callee_str) else {
+                continue;
+            };
+            let Some(callee_item) = table.get(callee_name) else {
+                continue;
+            };
+            let (Some(callee_sig), Some(callee_interns)) =
+                (callee_item.jir.fn_signature(), callee_item.jir.interns())
+            else {
+                continue;
+            };
+            if callee_sig.abi.caller_location
+                || callee_sig.abi.spread.is_some()
+                || callee_sig.arguments.len() != 1
+                || callee_sig.abi.parameters != 1
+                || callee_sig.result != payload_ty
+            {
+                continue;
+            }
+            let callee_arg_ok = callee_interns
+                .types
+                .get(callee_sig.arguments[0])
+                .is_some_and(|d| {
+                    matches!(
+                        d.kind,
+                        TypeKind::Reference {
+                            pointee,
+                            mutable: false,
+                        } if pointee == payload_ty
+                    )
+                });
+            if callee_arg_ok {
+                matched.insert(callee_name.clone());
+            }
+        }
+    }
+    if matched.len() == 1 {
+        Some(RcMakeMutClone::Call(matched.into_iter().next()?))
+    } else {
+        None
     }
 }
 
@@ -342,7 +940,10 @@ fn classify_lock_ok_repr(
         | EnumRepr::Specialized(
             SpecializedEnumRepr::NullNiche { .. }
             | SpecializedEnumRepr::SentinelNiche { .. }
-            | SpecializedEnumRepr::ErrBox { .. },
+            | SpecializedEnumRepr::ZeroNicheU32 { .. }
+            | SpecializedEnumRepr::ErrBox { .. }
+            | SpecializedEnumRepr::TypeofUnion(_)
+            | SpecializedEnumRepr::TaggedInt(_),
         ) => None,
     }
 }
@@ -411,10 +1012,18 @@ pub(super) struct Discovery {
 }
 
 #[derive(Clone, Copy)]
+enum RcTypeSource {
+    Result,
+    ArgDeref,
+    ArgValue,
+    TwoArgDeref,
+}
+
+#[derive(Clone, Copy)]
 struct RcStdOpSpec {
     op: RcOpKind,
     expected_args: usize,
-    from_result: bool,
+    rc_source: RcTypeSource,
 }
 
 #[derive(Clone, Copy)]
@@ -455,52 +1064,77 @@ fn classify_rc_cell_std_op(op: StandardOperation) -> Option<RcCellStdOp> {
         S::RcNew => Some(RcCellStdOp::Rc(RcStdOpSpec {
             op: RcOpKind::New,
             expected_args: 1,
-            from_result: true,
+            rc_source: RcTypeSource::Result,
         })),
         S::RcClone => Some(RcCellStdOp::Rc(RcStdOpSpec {
             op: RcOpKind::Clone,
             expected_args: 1,
-            from_result: false,
+            rc_source: RcTypeSource::ArgDeref,
         })),
         S::RcDeref => Some(RcCellStdOp::Rc(RcStdOpSpec {
             op: RcOpKind::Deref,
             expected_args: 1,
-            from_result: false,
+            rc_source: RcTypeSource::ArgDeref,
         })),
         S::RcDrop => Some(RcCellStdOp::Rc(RcStdOpSpec {
             op: RcOpKind::Drop,
             expected_args: 1,
-            from_result: false,
+            rc_source: RcTypeSource::ArgDeref,
         })),
         S::RcFromVec => Some(RcCellStdOp::Rc(RcStdOpSpec {
             op: RcOpKind::FromVec,
             expected_args: 1,
-            from_result: true,
+            rc_source: RcTypeSource::Result,
         })),
         S::RcFromSliceCopy => Some(RcCellStdOp::Rc(RcStdOpSpec {
             op: RcOpKind::FromSliceCopy,
             expected_args: 1,
-            from_result: true,
+            rc_source: RcTypeSource::Result,
         })),
         S::RcFromBox => Some(RcCellStdOp::Rc(RcStdOpSpec {
             op: RcOpKind::FromBox,
             expected_args: 1,
-            from_result: true,
+            rc_source: RcTypeSource::Result,
         })),
         S::RcFromStr => Some(RcCellStdOp::Rc(RcStdOpSpec {
             op: RcOpKind::FromStr,
             expected_args: 1,
-            from_result: true,
+            rc_source: RcTypeSource::Result,
         })),
         S::RcFromString => Some(RcCellStdOp::Rc(RcStdOpSpec {
             op: RcOpKind::FromString,
             expected_args: 1,
-            from_result: true,
+            rc_source: RcTypeSource::Result,
         })),
         S::RcSameAlloc => Some(RcCellStdOp::Rc(RcStdOpSpec {
             op: RcOpKind::SameAlloc,
             expected_args: 2,
-            from_result: false,
+            rc_source: RcTypeSource::TwoArgDeref,
+        })),
+        S::RcPtrEq => Some(RcCellStdOp::Rc(RcStdOpSpec {
+            op: RcOpKind::PtrEq,
+            expected_args: 2,
+            rc_source: RcTypeSource::TwoArgDeref,
+        })),
+        S::RcStrongCount => Some(RcCellStdOp::Rc(RcStdOpSpec {
+            op: RcOpKind::StrongCount,
+            expected_args: 1,
+            rc_source: RcTypeSource::ArgDeref,
+        })),
+        S::RcGetMut => Some(RcCellStdOp::Rc(RcStdOpSpec {
+            op: RcOpKind::GetMut,
+            expected_args: 1,
+            rc_source: RcTypeSource::ArgDeref,
+        })),
+        S::RcMakeMut => Some(RcCellStdOp::Rc(RcStdOpSpec {
+            op: RcOpKind::MakeMut,
+            expected_args: 1,
+            rc_source: RcTypeSource::ArgDeref,
+        })),
+        S::RcTryUnwrap => Some(RcCellStdOp::Rc(RcStdOpSpec {
+            op: RcOpKind::TryUnwrap,
+            expected_args: 1,
+            rc_source: RcTypeSource::ArgValue,
         })),
         S::RefCellNew | S::MutexNew | S::RwLockNew => Some(RcCellStdOp::Cell(CellStdOpSpec {
             op: CellOpKind::New,
@@ -607,6 +1241,11 @@ fn classify_rc_cell_std_op(op: StandardOperation) -> Option<RcCellStdOp> {
         | S::VecPop
         | S::VecIsEmpty
         | S::VecRemove
+        | S::VecInsert
+        | S::VecSplitOff
+        | S::VecAppend
+        | S::CellSwap
+        | S::SliceCopyFromSlice
         | S::VecIndex
         | S::VecIndexMut
         | S::VecDrop
@@ -829,9 +1468,21 @@ struct PendingGuardItem {
     guard_direct: bool,
 }
 
+enum RcOpValidation {
+    AllowFreeOrCounted,
+    RequireFree,
+    RequireCounted {
+        option_repr: Option<RcOptionRepr>,
+        result_repr: Option<RcResultRepr>,
+        make_mut_clone: Option<RcMakeMutClone>,
+    },
+    Decline(&'static str),
+}
+
 /// Stateful two-pass candidate discovery builder for `Rc`/`Arc` and `RefCell`/`Mutex`/`RwLock`.
-struct DiscoveryBuilder<'a> {
+struct DiscoveryBuilder<'a, F> {
     table: &'a BTreeMap<JsName, LinkItem>,
+    funcs: &'a BTreeMap<JsName, Result<F, Decline>>,
     live: &'a BTreeSet<JsName>,
     cx: &'a ReprCx<'a>,
     default_allocator: bool,
@@ -849,9 +1500,10 @@ struct DiscoveryBuilder<'a> {
     pending_other_drop_glues: Vec<(JsName, TypeId)>,
 }
 
-impl<'a> DiscoveryBuilder<'a> {
+impl<'a, F: Borrow<Func>> DiscoveryBuilder<'a, F> {
     fn new(
         table: &'a BTreeMap<JsName, LinkItem>,
+        funcs: &'a BTreeMap<JsName, Result<F, Decline>>,
         live: &'a BTreeSet<JsName>,
         cx: &'a ReprCx<'a>,
         default_allocator: bool,
@@ -860,6 +1512,7 @@ impl<'a> DiscoveryBuilder<'a> {
     ) -> Self {
         Self {
             table,
+            funcs,
             live,
             cx,
             default_allocator,
@@ -912,26 +1565,38 @@ impl<'a> DiscoveryBuilder<'a> {
 
     fn validate_rc_std_op(
         &self,
-        types: &TypeTable,
+        name: &JsName,
+        rc_ty: TypeId,
+        interns: &Interns,
         sig: &Signature,
         kind: RcOpKind,
-        payload_ty: TypeId,
-        payload_kind: RcPayloadKind,
-    ) -> Option<&'static str> {
+        payload: (TypeId, &RcPayloadKind),
+    ) -> RcOpValidation {
+        let (payload_ty, payload_kind) = payload;
+        let types = &interns.types;
         match kind {
-            RcOpKind::New => (!matches!(payload_kind, RcPayloadKind::Sized { .. }))
-                .then_some("legality.rc-new requires sized payload"),
+            RcOpKind::New => {
+                if matches!(payload_kind, RcPayloadKind::Sized { indirect, zst } if !(*indirect && *zst))
+                {
+                    RcOpValidation::AllowFreeOrCounted
+                } else {
+                    RcOpValidation::Decline("legality.rc-new requires sized payload")
+                }
+            }
             RcOpKind::FromVec => match payload_kind {
                 RcPayloadKind::Slice { elem_ty, .. }
                     if self.cx.heap.is_native_vec_ty(types, sig.arguments[0])
                         && crate::analysis::heap::global_vec_elem_ty(types, sig.arguments[0])
-                            .is_some_and(|e| types.peeled(e) == types.peeled(elem_ty)) =>
+                            .is_some_and(|e| types.peeled(e) == types.peeled(*elem_ty)) =>
                 {
-                    None
+                    RcOpValidation::RequireFree
                 }
-                RcPayloadKind::Sized { .. } | RcPayloadKind::Slice { .. } | RcPayloadKind::Str => {
-                    Some("legality.rc-from-vec requires native_vec_enabled and matching Vec<T>")
-                }
+                RcPayloadKind::Sized { .. }
+                | RcPayloadKind::Slice { .. }
+                | RcPayloadKind::Str
+                | RcPayloadKind::Counted { .. } => RcOpValidation::Decline(
+                    "legality.rc-from-vec requires native_vec_enabled and matching Vec<T>",
+                ),
             },
             RcOpKind::FromSliceCopy => match payload_kind {
                 RcPayloadKind::Slice {
@@ -942,18 +1607,24 @@ impl<'a> DiscoveryBuilder<'a> {
                     let src_matches = matches!(
                         types.get(deref_peeled(types, sig.arguments[0])).map(|d| &d.kind),
                         Some(TypeKind::Slice(src_elem))
-                            if types.peeled(*src_elem) == types.peeled(elem_ty)
+                            if types.peeled(*src_elem) == types.peeled(*elem_ty)
                     );
                     if !src_matches {
-                        Some("legality.rc-from-slice-copy mismatched slice argument")
-                    } else if elem_indirect {
-                        Some("legality.rc-from-slice-copy indirect slice element")
+                        RcOpValidation::Decline(
+                            "legality.rc-from-slice-copy mismatched slice argument",
+                        )
+                    } else if *elem_indirect {
+                        RcOpValidation::Decline(
+                            "legality.rc-from-slice-copy indirect slice element",
+                        )
                     } else {
-                        None
+                        RcOpValidation::RequireFree
                     }
                 }
-                RcPayloadKind::Sized { .. } | RcPayloadKind::Str => {
-                    Some("legality.rc-from-slice-copy requires slice payload")
+                RcPayloadKind::Sized { .. }
+                | RcPayloadKind::Str
+                | RcPayloadKind::Counted { .. } => {
+                    RcOpValidation::Decline("legality.rc-from-slice-copy requires slice payload")
                 }
             },
             RcOpKind::FromBox => {
@@ -964,23 +1635,31 @@ impl<'a> DiscoveryBuilder<'a> {
                         && adt_first_arg(types, sig.arguments[0]) == Some(payload_ty)
                 });
                 if !box_matches {
-                    Some("legality.rc-from-box requires matching global Box<T>")
+                    RcOpValidation::Decline("legality.rc-from-box requires matching global Box<T>")
                 } else {
                     match payload_kind {
-                        RcPayloadKind::Slice { .. } | RcPayloadKind::Str => None,
-                        RcPayloadKind::Sized { .. } => {
+                        RcPayloadKind::Slice { .. } | RcPayloadKind::Str => {
+                            RcOpValidation::RequireFree
+                        }
+                        RcPayloadKind::Sized { indirect, zst } => {
                             let is_array = matches!(
                                 types.get(types.peeled(payload_ty)).map(|d| &d.kind),
                                 Some(TypeKind::Array { .. })
                             );
-                            if self.cx.heap.typed_heap_enabled()
+                            if !(*indirect && *zst)
+                                && self.cx.heap.typed_heap_enabled()
                                 && !self.cx.heap.non_rc_raw_alloc_reachable()
                                 && !is_array
                             {
-                                None
+                                RcOpValidation::AllowFreeOrCounted
                             } else {
-                                Some("legality.rc-from-box unsupported sized Box target")
+                                RcOpValidation::Decline(
+                                    "legality.rc-from-box unsupported sized Box target",
+                                )
                             }
+                        }
+                        RcPayloadKind::Counted { .. } => {
+                            RcOpValidation::Decline("legality.rc-from-box invalid payload kind")
                         }
                     }
                 }
@@ -995,10 +1674,10 @@ impl<'a> DiscoveryBuilder<'a> {
                         .get(types.peeled(*pointee))
                         .is_some_and(|p| p.kind == TypeKind::Str)
                 );
-                if payload_kind == RcPayloadKind::Str && is_shared_str_arg {
-                    None
+                if *payload_kind == RcPayloadKind::Str && is_shared_str_arg {
+                    RcOpValidation::RequireFree
                 } else {
-                    Some("legality.rc-from-str requires non-fat &str")
+                    RcOpValidation::Decline("legality.rc-from-str requires non-fat &str")
                 }
             }
             RcOpKind::FromString => {
@@ -1006,20 +1685,197 @@ impl<'a> DiscoveryBuilder<'a> {
                     d.candidate() == RepresentationCandidate::String
                         && d.allocator() == AllocatorIdentity::Global
                 });
-                if payload_kind == RcPayloadKind::Str
+                if *payload_kind == RcPayloadKind::Str
                     && self.cx.heap.native_string_enabled()
                     && is_global_string
                 {
-                    None
+                    RcOpValidation::RequireFree
                 } else {
-                    Some("legality.rc-from-string requires native_string_enabled and global String")
+                    RcOpValidation::Decline(
+                        "legality.rc-from-string requires native_string_enabled and global String",
+                    )
                 }
+            }
+            RcOpKind::PtrEq => match payload_kind {
+                // `Rc::ptr_eq(a, b)` must return `false` for two distinct allocations even when
+                // their values are equal. JS strings compare by value, and empty/ZST/UTF-16 slices
+                // can share backing buffers or string values.
+                RcPayloadKind::Str
+                | RcPayloadKind::Slice { .. }
+                | RcPayloadKind::Counted { .. } => RcOpValidation::Decline(
+                    "legality.rc-ptr-eq requires sized payload with unique object identity",
+                ),
+                // Direct scalars and ZSTs allocate a fresh 1-element JS array slot
+                // `{ $b: [v], $o: 0 }` on every `Rc::new` (or fresh `{ $rc, v }` in `rc_counted`).
+                RcPayloadKind::Sized {
+                    indirect: false, ..
+                } => RcOpValidation::AllowFreeOrCounted,
+                // Indirect payloads preserve exact allocation identity in `rcfree` iff every
+                // construction and `Copy` produces a fresh JS object; otherwise `rc_counted`
+                // (`GcBox1`) still guarantees unique per-allocation `{ $rc, v }` identity.
+                RcPayloadKind::Sized {
+                    indirect: true,
+                    zst: false,
+                } => {
+                    let peeled = types.peeled(payload_ty);
+                    let unique_obj = types.needs_clone(peeled)
+                        && matches!(
+                            types.get(peeled).map(|d| &d.kind),
+                            Some(
+                                TypeKind::Adt {
+                                    kind: AdtKind::Struct { .. } | AdtKind::Enum { .. },
+                                    ..
+                                } | TypeKind::Tuple(_)
+                            )
+                        );
+                    if unique_obj {
+                        RcOpValidation::AllowFreeOrCounted
+                    } else {
+                        RcOpValidation::RequireCounted {
+                            option_repr: None,
+                            result_repr: None,
+                            make_mut_clone: None,
+                        }
+                    }
+                }
+                RcPayloadKind::Sized {
+                    indirect: true,
+                    zst: true,
+                } => RcOpValidation::Decline("legality.rc-ptr-eq unexpected indirect zst payload"),
+            },
+            RcOpKind::StrongCount | RcOpKind::GetMut | RcOpKind::MakeMut | RcOpKind::TryUnwrap => {
+                self.validate_rc_counted_op(name, rc_ty, interns, sig, kind, payload)
             }
             RcOpKind::Clone
             | RcOpKind::Deref
             | RcOpKind::Drop
             | RcOpKind::DropGlue
-            | RcOpKind::SameAlloc => None,
+            | RcOpKind::SameAlloc => RcOpValidation::AllowFreeOrCounted,
+        }
+    }
+
+    fn validate_rc_counted_op(
+        &self,
+        name: &JsName,
+        rc_ty: TypeId,
+        interns: &Interns,
+        sig: &Signature,
+        kind: RcOpKind,
+        (payload_ty, payload_kind): (TypeId, &RcPayloadKind),
+    ) -> RcOpValidation {
+        let types = &interns.types;
+        let valid_sized =
+            matches!(payload_kind, RcPayloadKind::Sized { indirect, zst } if !(*indirect && *zst));
+        match kind {
+            RcOpKind::StrongCount => {
+                let arg_is_shared_ref = matches!(
+                    types.get(sig.arguments[0]).map(|d| &d.kind),
+                    Some(TypeKind::Reference { mutable: false, .. })
+                );
+                let ret_is_uint = matches!(
+                    types.get(types.peeled(sig.result)).map(|d| &d.kind),
+                    Some(TypeKind::Integer { signed: false, .. })
+                );
+                if valid_sized && arg_is_shared_ref && ret_is_uint {
+                    RcOpValidation::RequireCounted {
+                        option_repr: None,
+                        result_repr: None,
+                        make_mut_clone: None,
+                    }
+                } else {
+                    RcOpValidation::Decline(
+                        "legality.rc-strong-count requires sized Rc payload and (&Rc<T>) -> usize",
+                    )
+                }
+            }
+            RcOpKind::GetMut => {
+                let arg_is_mut_ref = matches!(
+                    types.get(sig.arguments[0]).map(|d| &d.kind),
+                    Some(TypeKind::Reference { mutable: true, .. })
+                );
+                if !valid_sized || !arg_is_mut_ref {
+                    return RcOpValidation::Decline(
+                        "legality.rc-get-mut requires sized Rc payload and &mut Rc<T>",
+                    );
+                }
+                let Some(option_repr) =
+                    classify_rc_option_repr(types, interns, sig.result, payload_ty)
+                else {
+                    return RcOpValidation::Decline(
+                        "legality.rc-get-mut unsupported Option<&mut T> enum representation",
+                    );
+                };
+                RcOpValidation::RequireCounted {
+                    option_repr: Some(option_repr),
+                    result_repr: None,
+                    make_mut_clone: None,
+                }
+            }
+            RcOpKind::MakeMut => {
+                let arg_is_mut_ref = matches!(
+                    types.get(sig.arguments[0]).map(|d| &d.kind),
+                    Some(TypeKind::Reference { mutable: true, .. })
+                );
+                let ret_is_mut_payload = matches!(
+                    types.get(types.peeled(sig.result)).map(|d| &d.kind),
+                    Some(TypeKind::Reference {
+                        pointee,
+                        mutable: true,
+                    }) if types.peeled(*pointee) == types.peeled(payload_ty)
+                );
+                if !valid_sized || !arg_is_mut_ref || !ret_is_mut_payload {
+                    return RcOpValidation::Decline(
+                        "legality.rc-make-mut requires sized Rc payload and (&mut Rc<T>) -> &mut T",
+                    );
+                }
+                let Some(clone_mode) = resolve_rc_make_mut_clone(
+                    name, payload_ty, types, interns, self.table, self.funcs, self.live,
+                ) else {
+                    return RcOpValidation::Decline(
+                        "legality.rc-make-mut cannot resolve T::clone callee from make_mut body",
+                    );
+                };
+                RcOpValidation::RequireCounted {
+                    option_repr: None,
+                    result_repr: None,
+                    make_mut_clone: Some(clone_mode),
+                }
+            }
+            RcOpKind::TryUnwrap => {
+                let arg_is_owned = !matches!(
+                    types.get(sig.arguments[0]).map(|d| &d.kind),
+                    Some(TypeKind::Reference { .. } | TypeKind::RawPointer { .. })
+                );
+                if !valid_sized || !arg_is_owned {
+                    return RcOpValidation::Decline(
+                        "legality.rc-try-unwrap requires sized Rc payload and owned Rc<T>",
+                    );
+                }
+                let Some(result_repr) =
+                    classify_rc_result_repr(types, interns, sig.result, payload_ty, rc_ty)
+                else {
+                    return RcOpValidation::Decline(
+                        "legality.rc-try-unwrap unsupported Result<T, Rc<T>> enum representation",
+                    );
+                };
+                RcOpValidation::RequireCounted {
+                    option_repr: None,
+                    result_repr: Some(result_repr),
+                    make_mut_clone: None,
+                }
+            }
+            RcOpKind::New
+            | RcOpKind::Clone
+            | RcOpKind::Deref
+            | RcOpKind::Drop
+            | RcOpKind::DropGlue
+            | RcOpKind::FromVec
+            | RcOpKind::FromSliceCopy
+            | RcOpKind::FromBox
+            | RcOpKind::FromStr
+            | RcOpKind::FromString
+            | RcOpKind::SameAlloc
+            | RcOpKind::PtrEq => unreachable!("only counted-only Rc ops route here"),
         }
     }
 
@@ -1038,23 +1894,24 @@ impl<'a> DiscoveryBuilder<'a> {
         {
             return;
         }
-        let rc_ty = if spec.from_result {
-            sig.result
-        } else if spec.op == RcOpKind::SameAlloc {
-            let rc0 = deref_unpeeled(types, sig.arguments[0]);
-            let rc1 = deref_unpeeled(types, sig.arguments[1]);
-            if rc0 != rc1
-                || !types
-                    .get(types.peeled(sig.result))
-                    .is_some_and(|d| d.kind == TypeKind::Bool)
-            {
-                return;
+        let rc_ty = match spec.rc_source {
+            RcTypeSource::Result => sig.result,
+            RcTypeSource::ArgValue => sig.arguments[0],
+            RcTypeSource::TwoArgDeref => {
+                let rc0 = deref_unpeeled(types, sig.arguments[0]);
+                let rc1 = deref_unpeeled(types, sig.arguments[1]);
+                if rc0 != rc1
+                    || !types
+                        .get(types.peeled(sig.result))
+                        .is_some_and(|d| d.kind == TypeKind::Bool)
+                {
+                    return;
+                }
+                rc0
             }
-            rc0
-        } else {
-            deref_unpeeled(types, sig.arguments[0])
+            RcTypeSource::ArgDeref => deref_unpeeled(types, sig.arguments[0]),
         };
-        let Some((is_arc, rc_direct, payload_ty, payload_kind)) = valid_rc_ty(
+        let Some((is_arc, rc_direct, payload_ty, payload_kind, payload_needs_drop)) = valid_rc_ty(
             types,
             interns,
             rc_ty,
@@ -1063,33 +1920,129 @@ impl<'a> DiscoveryBuilder<'a> {
         ) else {
             return;
         };
-        if let Some(reason) = self.validate_rc_std_op(types, sig, spec.op, payload_ty, payload_kind)
-        {
-            self.rc_candidates
-                .entry(rc_ty)
-                .and_modify(|c| {
-                    if c.state.is_active() {
-                        c.state = PlanState::Declined(reason);
-                    }
-                })
-                .or_insert(RcCandidate {
+        let peeled_payload = types.peeled(payload_ty);
+        let elem_drop_glue =
+            self.resolve_elem_drop_glue(payload_ty, peeled_payload, payload_needs_drop);
+        let payload_support =
+            intrusive_rc_payload_support(types, interns, payload_ty, self.cx.heap);
+        let intrusive_eligible = !is_intrusive_disqualifying_rc_op(spec.op, payload_support);
+        match self.validate_rc_std_op(
+            name,
+            rc_ty,
+            interns,
+            sig,
+            spec.op,
+            (payload_ty, &payload_kind),
+        ) {
+            RcOpValidation::Decline(reason) => {
+                self.rc_candidates
+                    .entry(rc_ty)
+                    .and_modify(|c| {
+                        c.intrusive = RcIntrusiveMode::Disqualified;
+                        if c.state.is_active() {
+                            c.state = RcPlanState::Declined(reason);
+                        }
+                    })
+                    .or_insert(RcCandidate {
+                        is_arc,
+                        rc_direct,
+                        payload_ty,
+                        payload_kind,
+                        payload_needs_drop,
+                        elem_drop_glue,
+                        intrusive: RcIntrusiveMode::Disqualified,
+                        state: RcPlanState::Declined(reason),
+                    });
+            }
+            RcOpValidation::AllowFreeOrCounted => {
+                let entry = self.rc_candidates.entry(rc_ty).or_insert(RcCandidate {
                     is_arc,
                     rc_direct,
                     payload_ty,
                     payload_kind,
-                    state: PlanState::Declined(reason),
+                    payload_needs_drop,
+                    elem_drop_glue,
+                    intrusive: RcIntrusiveMode::from_bool(intrusive_eligible),
+                    state: RcPlanState::Active(RcTier::Free),
                 });
-            return;
+                if !intrusive_eligible {
+                    entry.intrusive = RcIntrusiveMode::Disqualified;
+                }
+                self.supported_rc_items.insert(
+                    name.clone(),
+                    SupportedRcItem {
+                        rc_ty,
+                        op: spec.op,
+                        option_repr: None,
+                        result_repr: None,
+                        make_mut_clone: None,
+                    },
+                );
+            }
+            RcOpValidation::RequireFree => {
+                let entry = self.rc_candidates.entry(rc_ty).or_insert(RcCandidate {
+                    is_arc,
+                    rc_direct,
+                    payload_ty,
+                    payload_kind,
+                    payload_needs_drop,
+                    elem_drop_glue,
+                    intrusive: RcIntrusiveMode::Disqualified,
+                    state: RcPlanState::Active(RcTier::Free),
+                });
+                entry.intrusive = RcIntrusiveMode::Disqualified;
+                if entry.state == RcPlanState::Active(RcTier::Counted) {
+                    entry.state = RcPlanState::Declined(
+                        "legality.rc-tier-conflict unsized op incompatible with rc_counted",
+                    );
+                    return;
+                }
+                self.supported_rc_items.insert(
+                    name.clone(),
+                    SupportedRcItem {
+                        rc_ty,
+                        op: spec.op,
+                        option_repr: None,
+                        result_repr: None,
+                        make_mut_clone: None,
+                    },
+                );
+            }
+            RcOpValidation::RequireCounted {
+                option_repr,
+                result_repr,
+                make_mut_clone,
+            } => {
+                let intrusive_ok = intrusive_eligible
+                    && !matches!(make_mut_clone, Some(RcMakeMutClone::CopyScalar));
+                let entry = self.rc_candidates.entry(rc_ty).or_insert(RcCandidate {
+                    is_arc,
+                    rc_direct,
+                    payload_ty,
+                    payload_kind,
+                    payload_needs_drop,
+                    elem_drop_glue,
+                    intrusive: RcIntrusiveMode::from_bool(intrusive_ok),
+                    state: RcPlanState::Active(RcTier::Counted),
+                });
+                if !intrusive_ok {
+                    entry.intrusive = RcIntrusiveMode::Disqualified;
+                }
+                if entry.state == RcPlanState::Active(RcTier::Free) {
+                    entry.state = RcPlanState::Active(RcTier::Counted);
+                }
+                self.supported_rc_items.insert(
+                    name.clone(),
+                    SupportedRcItem {
+                        rc_ty,
+                        op: spec.op,
+                        option_repr,
+                        result_repr,
+                        make_mut_clone,
+                    },
+                );
+            }
         }
-        self.rc_candidates.entry(rc_ty).or_insert(RcCandidate {
-            is_arc,
-            rc_direct,
-            payload_ty,
-            payload_kind,
-            state: PlanState::Active,
-        });
-        self.supported_rc_items
-            .insert(name.clone(), SupportedRcItem { rc_ty, op: spec.op });
     }
 
     fn register_cell_std_op(
@@ -1248,25 +2201,42 @@ impl<'a> DiscoveryBuilder<'a> {
             RepresentationCandidate::Rc | RepresentationCandidate::Arc
                 if self.default_allocator =>
             {
-                if let Some((is_arc, rc_direct, payload_ty, payload_kind)) = valid_rc_ty(
-                    types,
-                    interns,
-                    ty,
-                    self.cx.heap.fat_str(),
-                    self.cx.heap.utf16_str_enabled(),
-                ) {
-                    self.rc_candidates.entry(ty).or_insert(RcCandidate {
+                if let Some((is_arc, rc_direct, payload_ty, payload_kind, payload_needs_drop)) =
+                    valid_rc_ty(
+                        types,
+                        interns,
+                        ty,
+                        self.cx.heap.fat_str(),
+                        self.cx.heap.utf16_str_enabled(),
+                    )
+                {
+                    let peeled_payload = types.peeled(payload_ty);
+                    let elem_drop_glue =
+                        self.resolve_elem_drop_glue(payload_ty, peeled_payload, payload_needs_drop);
+                    let intrusive_eligible =
+                        intrusive_rc_payload_support(types, interns, payload_ty, self.cx.heap)
+                            != IntrusivePayloadSupport::None;
+                    let entry = self.rc_candidates.entry(ty).or_insert(RcCandidate {
                         is_arc,
                         rc_direct,
                         payload_ty,
                         payload_kind,
-                        state: PlanState::Active,
+                        payload_needs_drop,
+                        elem_drop_glue,
+                        intrusive: RcIntrusiveMode::from_bool(intrusive_eligible),
+                        state: RcPlanState::Active(RcTier::Free),
                     });
+                    if !intrusive_eligible {
+                        entry.intrusive = RcIntrusiveMode::Disqualified;
+                    }
                     self.supported_rc_items.insert(
                         name.clone(),
                         SupportedRcItem {
                             rc_ty: ty,
                             op: RcOpKind::DropGlue,
+                            option_repr: None,
+                            result_repr: None,
+                            make_mut_clone: None,
                         },
                     );
                 }
@@ -1493,8 +2463,9 @@ impl<'a> DiscoveryBuilder<'a> {
     }
 }
 
-pub(super) fn discover_candidates(
+pub(super) fn discover_candidates<F: Borrow<Func>>(
     table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<F, Decline>>,
     live: &BTreeSet<JsName>,
     cx: &ReprCx<'_>,
     default_allocator: bool,
@@ -1503,6 +2474,7 @@ pub(super) fn discover_candidates(
 ) -> Discovery {
     let mut builder = DiscoveryBuilder::new(
         table,
+        funcs,
         live,
         cx,
         default_allocator,
@@ -1776,4 +2748,199 @@ pub(super) fn payload_is_drop_free(
         }
     }
     true
+}
+
+#[cfg(test)]
+mod intrusive_compact_enum_tests {
+    use super::*;
+    use mires_object::index_vec::IndexVec;
+    use mires_object::jir::types::{
+        EnumMeta, EnumTagLayout, FieldDescriptor, JsFacts, JsShape, LayoutFacts, NominalAbi,
+        SpecializedEnumRepr, TypeDescriptor, VariantDescriptor, WireEnumRepr,
+    };
+
+    fn mk_u32(table: &mut TypeTable, id: TypeId) {
+        let mut d = TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                byte_element: false,
+                shape: JsShape::Plain,
+            },
+        };
+        d.js.shape = JsShape::Int(mires_object::jir::types::IntFacts {
+            signed: false,
+            width: IntWidth::W32,
+        });
+        table.insert(d);
+    }
+
+    fn mk_int_tag_enum(
+        interns: &mut Interns,
+        id: TypeId,
+        variants: Vec<(&str, Vec<(&str, TypeId)>)>,
+    ) {
+        let mut vdescs = Vec::with_capacity(variants.len());
+        for (vi, (vname, fields)) in variants.into_iter().enumerate() {
+            let vname = interns.intern_str(vname);
+            let mut fdescs = Vec::with_capacity(fields.len());
+            for (fi, (fname, fty)) in fields.into_iter().enumerate() {
+                let fname = interns.intern_str(fname);
+                fdescs.push(FieldDescriptor {
+                    key: FieldKey::Name(fname),
+                    ty: fty,
+                    offset: (fi as u64 + 1) * 4,
+                });
+            }
+            vdescs.push(VariantDescriptor {
+                name: vname,
+                fields: IndexVec::from(fdescs),
+                logical_discr: vi as i128,
+            });
+        }
+        let desc = TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: mires_object::jir::semantic::DefinitionId {
+                    crate_id: 7,
+                    local_hash: id.0 as u64,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vdescs),
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(16, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                byte_element: false,
+                shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+            },
+        };
+        interns.types.insert(desc);
+        interns
+            .types
+            .set_specialized_enum_repr(id, SpecializedEnumRepr::IntTag { fieldless: false });
+    }
+
+    #[test]
+    fn intrusive_rc_compact_per_variant_enum_is_readonly_and_fails_closed_on_mut_ops_or_rc_key() {
+        let mut interns = Interns::new();
+        let t_u32 = TypeId(1);
+        let t_compact = TypeId(2);
+        let t_uniform = TypeId(3);
+        let t_bad_rc_key = TypeId(4);
+        mk_u32(&mut interns.types, t_u32);
+
+        // 5-variant compact per-variant enum (6 union keys, max 2 per variant).
+        mk_int_tag_enum(
+            &mut interns,
+            t_compact,
+            vec![
+                ("Empty", vec![]),
+                ("Value", vec![("key_hash", t_u32), ("entry", t_u32)]),
+                ("Bitmap", vec![("bitmap", t_u32), ("nodes", t_u32)]),
+                ("Array", vec![("count", t_u32), ("nodes", t_u32)]),
+                ("Collision", vec![("key_hash", t_u32), ("entries", t_u32)]),
+            ],
+        );
+        // 2-variant uniform enum.
+        mk_int_tag_enum(
+            &mut interns,
+            t_uniform,
+            vec![("A", vec![("x", t_u32)]), ("B", vec![("y", t_u32)])],
+        );
+        // 5-variant compact enum containing a literal `$rc` field -> must fail closed (`None`).
+        mk_int_tag_enum(
+            &mut interns,
+            t_bad_rc_key,
+            vec![
+                ("Empty", vec![]),
+                ("Value", vec![("$rc", t_u32), ("entry", t_u32)]),
+                ("Bitmap", vec![("bitmap", t_u32), ("nodes", t_u32)]),
+                ("Array", vec![("count", t_u32), ("nodes", t_u32)]),
+                ("Collision", vec![("key_hash", t_u32), ("entries", t_u32)]),
+            ],
+        );
+
+        let heap = crate::analysis::heap::HeapPlan::test_unregistered();
+        assert!(matches!(
+            crate::lower::js::value::int_tag_shape(&interns.types, &interns, t_compact),
+            Some(crate::lower::js::value::IntTagShape::CompactPerVariant { .. })
+        ));
+        assert!(matches!(
+            crate::lower::js::value::int_tag_shape(&interns.types, &interns, t_uniform),
+            Some(crate::lower::js::value::IntTagShape::Uniform(_))
+        ));
+
+        let compact_support =
+            intrusive_rc_payload_support(&interns.types, &interns, t_compact, &heap);
+        assert_eq!(compact_support, IntrusivePayloadSupport::Full);
+        for allowed_op in [
+            RcOpKind::New,
+            RcOpKind::Clone,
+            RcOpKind::Deref,
+            RcOpKind::GetMut,
+            RcOpKind::MakeMut,
+            RcOpKind::Drop,
+            RcOpKind::DropGlue,
+            RcOpKind::SameAlloc,
+            RcOpKind::PtrEq,
+            RcOpKind::StrongCount,
+        ] {
+            assert!(
+                !is_intrusive_disqualifying_rc_op(allowed_op, compact_support),
+                "compact per-variant Rc<{allowed_op:?}> must allow intrusive $rc"
+            );
+        }
+        for blocked_op in [RcOpKind::TryUnwrap, RcOpKind::FromBox] {
+            assert!(
+                is_intrusive_disqualifying_rc_op(blocked_op, compact_support),
+                "compact per-variant Rc<{blocked_op:?}> must fail closed (disqualify intrusive $rc)"
+            );
+        }
+
+        let uniform_support =
+            intrusive_rc_payload_support(&interns.types, &interns, t_uniform, &heap);
+        assert_eq!(uniform_support, IntrusivePayloadSupport::Full);
+        assert!(!is_intrusive_disqualifying_rc_op(
+            RcOpKind::GetMut,
+            uniform_support
+        ));
+        assert!(!is_intrusive_disqualifying_rc_op(
+            RcOpKind::MakeMut,
+            uniform_support
+        ));
+        assert!(is_intrusive_disqualifying_rc_op(
+            RcOpKind::TryUnwrap,
+            uniform_support
+        ));
+
+        assert_eq!(
+            intrusive_rc_payload_support(&interns.types, &interns, t_bad_rc_key, &heap),
+            IntrusivePayloadSupport::None,
+            "compact enum with literal $rc field must fail closed"
+        );
+    }
 }

@@ -235,6 +235,184 @@ impl<'a> JsCx<'a> {
         }
     }
 
+    fn lazy_bstr_cache_temp(&mut self, base: ValueId) -> String {
+        if let Some((val_tmp, _)) = self.state.lazy_bstr_temps.get(&base) {
+            return val_tmp.clone();
+        }
+        let val_tmp = self.alloc_temp();
+        self.state
+            .lazy_bstr_temps
+            .insert(base, (val_tmp.clone(), None));
+        val_tmp
+    }
+
+    fn lazy_bstr_keyed_temps(&mut self, base: ValueId) -> (String, String) {
+        if let Some((val_tmp, Some(key_tmp))) = self.state.lazy_bstr_temps.get(&base) {
+            return (key_tmp.clone(), val_tmp.clone());
+        }
+        let val_tmp = if let Some((existing, _)) = self.state.lazy_bstr_temps.get(&base) {
+            existing.clone()
+        } else {
+            self.alloc_temp()
+        };
+        let key_tmp = self.alloc_temp();
+        self.state
+            .lazy_bstr_temps
+            .insert(base, (val_tmp.clone(), Some(key_tmp.clone())));
+        (key_tmp, val_tmp)
+    }
+
+    fn lazy_bstr_root_mat_expr(&mut self, mat: super::super::LazyByteViewMat) -> Res<Expr> {
+        let base_str = self.byte_view_base_value_expr(mat.base)?;
+        match mat.strategy {
+            super::super::LazyMatStrategy::Direct => Ok(self.str_to_bytes(base_str)),
+            super::super::LazyMatStrategy::CachedOnce => {
+                let t = self.lazy_bstr_cache_temp(mat.base.value);
+                let call = self.str_to_bytes(base_str);
+                Ok(jsast::binary(
+                    BinOp::Or,
+                    jsast::id(t.clone()),
+                    jsast::assign(jsast::AssignTarget::ident(t), call),
+                ))
+            }
+            super::super::LazyMatStrategy::CachedByKey => {
+                let (tk, tv) = self.lazy_bstr_keyed_temps(mat.base.value);
+                let (pre, s_atom) = if matches!(base_str, Expr::Ident(_) | Expr::Str(_)) {
+                    (None, base_str)
+                } else {
+                    let ts = self.alloc_temp();
+                    (
+                        Some(jsast::assign(
+                            jsast::AssignTarget::ident(ts.clone()),
+                            base_str,
+                        )),
+                        jsast::id(ts),
+                    )
+                };
+                let call = self.str_to_bytes(s_atom.clone());
+                let update = jsast::seq(vec![
+                    jsast::assign(jsast::AssignTarget::ident(tk.clone()), s_atom.clone()),
+                    jsast::assign(jsast::AssignTarget::ident(tv.clone()), call),
+                ]);
+                let cond = jsast::cond(
+                    jsast::binary(BinOp::StrictEq, jsast::id(tk), s_atom),
+                    jsast::id(tv),
+                    update,
+                );
+                Ok(match pre {
+                    Some(assign) => jsast::seq(vec![assign, cond]),
+                    None => cond,
+                })
+            }
+        }
+    }
+
+    fn lazy_bstr_root_mat_into_id(
+        &mut self,
+        mat: super::super::LazyByteViewMat,
+    ) -> Res<(Expr, Expr)> {
+        let base_str = self.byte_view_base_value_expr(mat.base)?;
+        match mat.strategy {
+            super::super::LazyMatStrategy::Direct => {
+                let t = self.alloc_temp();
+                let setup = jsast::assign(
+                    jsast::AssignTarget::ident(t.clone()),
+                    self.str_to_bytes(base_str),
+                );
+                Ok((setup, jsast::id(t)))
+            }
+            super::super::LazyMatStrategy::CachedOnce => {
+                let t = self.lazy_bstr_cache_temp(mat.base.value);
+                let call = self.str_to_bytes(base_str);
+                let setup = jsast::binary(
+                    BinOp::Or,
+                    jsast::id(t.clone()),
+                    jsast::assign(jsast::AssignTarget::ident(t.clone()), call),
+                );
+                Ok((setup, jsast::id(t)))
+            }
+            super::super::LazyMatStrategy::CachedByKey => {
+                let (tk, tv) = self.lazy_bstr_keyed_temps(mat.base.value);
+                let (pre, s_atom) = if matches!(base_str, Expr::Ident(_) | Expr::Str(_)) {
+                    (None, base_str)
+                } else {
+                    let ts = self.alloc_temp();
+                    (
+                        Some(jsast::assign(
+                            jsast::AssignTarget::ident(ts.clone()),
+                            base_str,
+                        )),
+                        jsast::id(ts),
+                    )
+                };
+                let call = self.str_to_bytes(s_atom.clone());
+                let update = jsast::seq(vec![
+                    jsast::assign(jsast::AssignTarget::ident(tk.clone()), s_atom.clone()),
+                    jsast::assign(jsast::AssignTarget::ident(tv.clone()), call),
+                ]);
+                let cond = jsast::cond(
+                    jsast::binary(BinOp::StrictEq, jsast::id(tk), s_atom),
+                    jsast::id(tv.clone()),
+                    update,
+                );
+                let setup = match pre {
+                    Some(assign) => jsast::seq(vec![assign, cond]),
+                    None => cond,
+                };
+                Ok((setup, jsast::id(tv)))
+            }
+        }
+    }
+
+    /// Materializes a lazily-escaped [`ByteView`] value (`FullSlice`, `VarSlice`, or `ThinPtr`)
+    /// into a real `{ $b, $o, $l }` fat slice or `{ $b, $o }` slot at an escaping call site,
+    /// preserving the backing `bstr_bytes(s).$o` base offset (which may be non-zero for sliced
+    /// long strings cached in `_bsub_*`).
+    pub(in crate::lower::js) fn byte_view_materialize_expr(
+        &mut self,
+        v: ValueId,
+        bv: super::super::ByteView,
+        mat: super::super::LazyByteViewMat,
+    ) -> Res<Expr> {
+        use mires_jsast::ptr;
+        match bv {
+            super::super::ByteView::FullSlice { .. } => self.lazy_bstr_root_mat_expr(mat),
+            super::super::ByteView::VarSlice { .. } => {
+                let raw = self.expr_of(v)?;
+                let (slice_setup, slice_ref) = self.reread(raw, &[ptr::OFF, ptr::LEN]);
+                let off = Self::member_or_field(slice_ref.clone(), ptr::OFF);
+                let len = Self::member_or_field(slice_ref, ptr::LEN);
+                let (mat_setup, m_id) = self.lazy_bstr_root_mat_into_id(mat)?;
+                let base_off = ptr::slot_off(m_id.clone());
+                let new_off = if matches!(off, Expr::Num(n) if n == 0.0) {
+                    base_off
+                } else {
+                    Self::unsigned_add(base_off, off)
+                };
+                let fat = ptr::fat_slice(ptr::slot_buf(m_id), new_off, len);
+                let mut seq = Vec::with_capacity(3);
+                if let Some(setup) = slice_setup {
+                    seq.push(setup);
+                }
+                seq.push(mat_setup);
+                seq.push(fat);
+                Ok(jsast::seq(seq))
+            }
+            super::super::ByteView::ThinPtr { .. } => {
+                let off = self.byte_view_off_expr(v)?;
+                let (mat_setup, m_id) = self.lazy_bstr_root_mat_into_id(mat)?;
+                let base_off = ptr::slot_off(m_id.clone());
+                let new_off = if matches!(off, Expr::Num(n) if n == 0.0) {
+                    base_off
+                } else {
+                    Self::unsigned_add(base_off, off)
+                };
+                let slot = ptr::slot(ptr::slot_buf(m_id), new_off);
+                Ok(jsast::seq(vec![mat_setup, slot]))
+            }
+        }
+    }
+
     fn byte_view_deref_expr(&mut self, bv: super::super::ByteView, ptr: ValueId) -> Res<Expr> {
         let base = if let Some(slice_id) = bv.borrow_slice() {
             if self
@@ -770,7 +948,7 @@ impl<'a> JsCx<'a> {
                     let len = self.byte_view_len_expr(src)?;
                     Ok(mires_jsast::ptr::fat_slice(base, jsast::num(0), len))
                 } else {
-                    let base = if base.is_some() {
+                    let base = if base.is_some_and(|b| b.value != result) {
                         self.byte_view_base_expr(res_bv, result)?
                     } else {
                         self.expr_of(src)?

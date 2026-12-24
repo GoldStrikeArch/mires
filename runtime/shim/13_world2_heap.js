@@ -21,6 +21,7 @@ globalThis.__rt._w2_enable = (() => {
   const STACK_TOP = 65536; // 64 KiB shadow stack at [64, 65536), multiple of 4096
   const STACK_MIN = 64;
   const HDR_MAGIC = 0x57320000 | 0; // "W2" tag in high 16 bits; low 16 bits hold backPad (0, 8, or 16)
+  const STATIC_MAGIC = 0x53540000 | 0; // "ST" tag for permanent non-freeable static blocks (fails validateLiveHeader)
   const HDR_MASK = -65536; // 0xFFFF0000 | 0
   const MIN_BLK = 24; // Minimum physical block size (multiple of 8: hdr + prev + next + footer)
   const FL_COUNT = 25; // fl = 0 (<128B exact 8B steps) + fl = 1..24 (128B .. 1GiB)
@@ -350,6 +351,57 @@ globalThis.__rt._w2_enable = (() => {
     return (W2_BASE + aligned) >>> 0;
   };
 
+  // Allocates a permanent, non-freeable immutable byte range inside World-2 linear memory.
+  // Uses `STATIC_MAGIC` (distinct from `HDR_MAGIC`) so `w2_dealloc`/`w2_realloc` deterministically
+  // fail closed, while keeping the header's allocated bit set (`| 1`) so adjacent frees never
+  // coalesce into the static region.
+  const staticAlloc = (bytes, align) => {
+    ensureInit();
+    const a = align > 8 ? align : 8;
+    if ((a & (a - 1)) !== 0 || a > 268435456) {
+      throw globalThis.__rt.abort_error(
+        new Error("mires: World-2 static alignment must be a power of two <= 256 MiB"),
+      );
+    }
+    const len = bytes !== null && bytes !== undefined && typeof bytes.length === "number"
+      ? bytes.length >>> 0
+      : 0;
+    const sz = len > 0 ? len : 1;
+    const pay = sz <= 16 ? 16 : (sz + 7) & ~7;
+    const mask = a - 1;
+    const oldTop = top;
+    const aligned = a === 8 ? oldTop + 8 : (oldTop + 8 + mask) & ~mask;
+    const lead = aligned - 8 - oldTop;
+    const end = aligned + pay;
+    grow(end);
+    top = end;
+    let blk = oldTop;
+    let backPad = 0;
+    let prevFreeBit = 0;
+    if (lead >= MIN_BLK) {
+      tlsfInsert(oldTop, lead);
+      blk = aligned - 8;
+      prevFreeBit = 2;
+    } else if (lead > 0) {
+      backPad = lead;
+    }
+    if (aligned < dirtyTop) {
+      u8.fill(0, aligned, end < dirtyTop ? end : dirtyTop);
+    }
+    if (len > 0) u8.set(bytes, aligned);
+    if (end > dirtyTop) dirtyTop = end;
+    const total = end - blk;
+    i32[blk >>> 2] = total | 1 | prevFreeBit;
+    i32[(aligned - 4) >>> 2] = STATIC_MAGIC | backPad;
+    setLive(aligned, end);
+    return (W2_BASE + aligned) >>> 0;
+  };
+
+  let vhOff = 0;
+  let vhBackPad = 0;
+  let vhBlk = 0;
+  let vhTotal = 0;
+
   const validateLiveHeader = (addr, opName) => {
     const off = addr & W2_MASK;
     if (ab === null || off < STACK_TOP + 8 || off >= top || (off & 7) !== 0) {
@@ -380,12 +432,18 @@ globalThis.__rt._w2_enable = (() => {
         new Error("mires: World-2 " + opName + " of a pointer that does not name a live allocation"),
       );
     }
-    return { off, backPad, blk, hdr0, total };
+    vhOff = off;
+    vhBackPad = backPad;
+    vhBlk = blk;
+    vhTotal = total;
+    return hdr0;
   };
 
   const deallocRaw = (addr, _size, _align) => {
-    const info = validateLiveHeader(addr, "dealloc");
-    const { off, blk, hdr0, total } = info;
+    const hdr0 = validateLiveHeader(addr, "dealloc");
+    const off = vhOff;
+    const blk = vhBlk;
+    const total = vhTotal;
     i32[(off - 4) >>> 2] = 0;
     i32[blk >>> 2] = 0;
     clearLive(off, blk + total);
@@ -393,8 +451,11 @@ globalThis.__rt._w2_enable = (() => {
   };
 
   const reallocRaw = (addr, oldSize, align, newSize) => {
-    const info = validateLiveHeader(addr, "realloc");
-    const { off, backPad, blk, hdr0, total } = info;
+    const hdr0 = validateLiveHeader(addr, "realloc");
+    const off = vhOff;
+    const backPad = vhBackPad;
+    const blk = vhBlk;
+    const total = vhTotal;
     const prevFreeBit = hdr0 & 2;
     const avail = total - 8 - backPad;
     const req = newSize > 0 ? newSize : 1;
@@ -471,7 +532,11 @@ globalThis.__rt._w2_enable = (() => {
       const soff = src.$o;
       if (es === 1) {
         if (sb instanceof Uint8Array && src.$s === undefined) {
-          u8.set(sb.subarray(soff, soff + bytes), doff);
+          if (bytes <= 32) {
+            for (let i = 0; i < bytes; i++) u8[doff + i] = sb[soff + i];
+          } else {
+            u8.set(soff === 0 && bytes === sb.length ? sb : sb.subarray(soff, soff + bytes), doff);
+          }
           return;
         }
         for (let i = 0; i < bytes; i++) u8[doff + i] = sb[soff + i] & 255;
@@ -509,7 +574,11 @@ globalThis.__rt._w2_enable = (() => {
       const doff = dst.$o;
       if (es === 1) {
         if (db instanceof Uint8Array && dst.$s === undefined) {
-          db.set(u8.subarray(soff, soff + bytes), doff);
+          if (bytes <= 32) {
+            for (let i = 0; i < bytes; i++) db[doff + i] = u8[soff + i];
+          } else {
+            db.set(u8.subarray(soff, soff + bytes), doff);
+          }
           return;
         }
         for (let i = 0; i < bytes; i++) db[doff + i] = u8[soff + i];
@@ -556,6 +625,25 @@ globalThis.__rt._w2_enable = (() => {
     if (count === 0) return 0;
     const aW2 = typeof a === "number" && (a | 0) < 0;
     const bW2 = typeof b === "number" && (b | 0) < 0;
+    if (aW2 && bW2) {
+      const aOff = a & W2_MASK;
+      const bOff = b & W2_MASK;
+      if (aOff === bOff) return 0;
+      let i = 0;
+      if (count >= 8 && ((aOff | bOff) & 3) === 0) {
+        const words = count >>> 2;
+        const ai = aOff >>> 2;
+        const bi = bOff >>> 2;
+        let w = 0;
+        while (w < words && u32[ai + w] === u32[bi + w]) w++;
+        i = w << 2;
+      }
+      for (; i < count; i++) {
+        const d = u8[aOff + i] - u8[bOff + i];
+        if (d !== 0) return d < 0 ? -1 : 1;
+      }
+      return 0;
+    }
     const aOff = aW2 ? a & W2_MASK : a.$o;
     const bOff = bW2 ? b & W2_MASK : b.$o;
     const aBuf = aW2 ? u8 : a.$b;
@@ -582,28 +670,41 @@ globalThis.__rt._w2_enable = (() => {
     return { $b: u8, $o: off, $l: len };
   };
 
+  let big32 = null;
+  let big2_32 = null;
+
   const loadI64 = (addr, signed) => {
+    if (big2_32 === null) {
+      big32 = BigInt(32);
+      big2_32 = BigInt(4294967296);
+    }
     const off = addr & W2_MASK;
-    const lo = (off & 3) === 0 ? u32[off >>> 2] : dv.getUint32(off, true);
-    const hi =
-      (off & 3) === 0
-        ? signed
-          ? i32[(off >>> 2) + 1]
-          : u32[(off >>> 2) + 1]
-        : signed
-          ? dv.getInt32(off + 4, true)
-          : dv.getUint32(off + 4, true);
-    return BigInt(hi) * BigInt(4294967296) + BigInt(lo);
+    let lo;
+    let hi;
+    if ((off & 3) === 0) {
+      const w = off >>> 2;
+      lo = u32[w];
+      hi = signed ? i32[w + 1] : u32[w + 1];
+    } else {
+      lo = dv.getUint32(off, true);
+      hi = signed ? dv.getInt32(off + 4, true) : dv.getUint32(off + 4, true);
+    }
+    return BigInt(hi) * big2_32 + BigInt(lo);
   };
 
   const storeI64 = (addr, val) => {
+    if (big32 === null) {
+      big32 = BigInt(32);
+      big2_32 = BigInt(4294967296);
+    }
     const off = addr & W2_MASK;
     const u = BigInt.asUintN(64, val);
     const lo = Number(BigInt.asUintN(32, u));
-    const hi = Number(BigInt.asUintN(32, u >> BigInt(32)));
+    const hi = Number(u >> big32);
     if ((off & 3) === 0) {
-      u32[off >>> 2] = lo;
-      u32[(off >>> 2) + 1] = hi;
+      const w = off >>> 2;
+      u32[w] = lo;
+      u32[w + 1] = hi;
     } else {
       dv.setUint32(off, lo, true);
       dv.setUint32(off + 4, hi, true);
@@ -625,6 +726,7 @@ globalThis.__rt._w2_enable = (() => {
     live: null,
     alloc: (size, align) => allocRaw(size, align, false),
     alloc_zeroed: (size, align) => allocRaw(size, align, true),
+    static_alloc: staticAlloc,
     realloc: reallocRaw,
     dealloc: deallocRaw,
     check_live: checkLive,
@@ -740,6 +842,7 @@ globalThis.__rt._w2_dv = globalThis.__rt._w2_enable.dv;
 globalThis.__rt._w2_live = globalThis.__rt._w2_enable.live;
 globalThis.__rt.w2_alloc = (size, align) => globalThis.__rt._w2_enable.alloc(size, align);
 globalThis.__rt.w2_alloc_zeroed = (size, align) => globalThis.__rt._w2_enable.alloc_zeroed(size, align);
+globalThis.__rt.w2_static = (bytes, align) => globalThis.__rt._w2_enable.static_alloc(bytes, align);
 globalThis.__rt.w2_realloc = (p, oldSize, align, newSize) =>
   globalThis.__rt._w2_enable.realloc(p, oldSize, align, newSize);
 globalThis.__rt.w2_dealloc = (p, size, align) => globalThis.__rt._w2_enable.dealloc(p, size, align);

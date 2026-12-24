@@ -1,10 +1,12 @@
 //! Core JS pointer cast lowering: slice/array/scalar pointer casts, nested array reshape,
 //! byte-pointer unscaling, and identity-free `raw_array_to_ref` emission.
 
+use std::collections::BTreeSet;
+
 use mires_jir_ssa::repr::ValueId;
-use mires_jsast::jsast::{self, BinOp, Expr, Stmt, UnOp};
+use mires_jsast::jsast::{self, AssignTarget, BinOp, Expr, Stmt, UnOp};
 use mires_jsast::ptr::{self, BUF, OFF, PTR};
-use mires_object::jir::types::{IntWidth, TypeId, TypeKind};
+use mires_object::jir::types::{AdtKind, IntWidth, TypeId, TypeKind};
 use mires_runtime::rt_helper::ShimHelper;
 
 use super::super::super::value::{self, is_slot_pointee, size_of, CLONE_PARAM};
@@ -89,6 +91,16 @@ impl<'a> JsCx<'a> {
                 && !table.crosses_transparent_union(to_pointee)
                 && self.pod_flat_layout(to).is_none()
             {
+                if self.type_contains_flat_fields(to) {
+                    if let Some(init_val) = self.flat_fields_init_slot_value(to, 0) {
+                        return Ok(self.emit_flat_fields_init_slot_guarded(
+                            value,
+                            init_val,
+                            materialization,
+                        ));
+                    }
+                    return Ok(value);
+                }
                 if let Some((pod_codec::PodByteKind::HomogeneousBytes, _, dag)) =
                     self.classify_pod_byte_dag(to)
                 {
@@ -400,6 +412,28 @@ impl<'a> JsCx<'a> {
                 );
             }
             (Some(TypeKind::Slice(element)), _) => {
+                if self.cast_expr_is_world2_linear(&cast.value)
+                    && crate::analysis::ptr_world::is_byte_scalar_ty(table, *element)
+                {
+                    let extracted = self.extract_world2_byte_slice_addr(cast.value);
+                    let to_size = size_of(table, to).unwrap_or(0);
+                    let to_is_w2_arr =
+                        crate::analysis::ptr_world::w2_byte_array_shape(table, to).is_some();
+                    if table.peeled(*element) == to
+                        || to_is_w2_arr
+                        || (!table.is_indirect(to)
+                            && (to_size == 1 || self.scalar_view_kind(to_pointee).is_some()))
+                    {
+                        return Ok(extracted);
+                    }
+                    return self.cast_pointer_at(
+                        *element,
+                        to,
+                        extracted,
+                        depth + 1,
+                        materialization.nested(),
+                    );
+                }
                 return self.cast_pointer_at(
                     *element,
                     to,
@@ -428,12 +462,15 @@ impl<'a> JsCx<'a> {
         if same_array_repr(table, self.plans.pod_flat, from, to, 0) {
             return Ok(cast.value);
         }
-        if self.ptr_world_of_expr(&cast.value).is_world2_linear()
-            && !table.is_indirect(from)
-            && !table.is_indirect(to)
-            && (from_size == 1 || self.scalar_view_kind(from_pointee).is_some())
-            && (to_size == 1 || self.scalar_view_kind(to_pointee).is_some())
-        {
+        let from_is_w2_arr = crate::analysis::ptr_world::w2_byte_array_shape(table, from).is_some();
+        let to_is_w2_arr = crate::analysis::ptr_world::w2_byte_array_shape(table, to).is_some();
+        let from_w2_ok = from_is_w2_arr
+            || (!table.is_indirect(from)
+                && (from_size == 1 || self.scalar_view_kind(from_pointee).is_some()));
+        let to_w2_ok = to_is_w2_arr
+            || (!table.is_indirect(to)
+                && (to_size == 1 || self.scalar_view_kind(to_pointee).is_some()));
+        if self.cast_expr_is_world2_linear(&cast.value) && from_w2_ok && to_w2_ok {
             return Ok(cast.value);
         }
         if let Some(reshaped) =
@@ -1326,6 +1363,366 @@ impl<'a> JsCx<'a> {
             let clone_arg = self.non_scalar_clone_arg(to_pointee);
             value.unscale(to_size, mk, clone_arg, fp)
         }
+    }
+
+    /// Returns `true` when `root` or any by-value child struct/array/tuple/enum of `root`
+    /// is committed by `FlatFieldsPlan` (so `*mut MaybeUninit<T> -> *mut T` must initialize
+    /// empty slots using `uninit_value(to)` instead of an unflattened `pod_init_slot` DAG).
+    fn type_contains_flat_fields(&self, root: TypeId) -> bool {
+        let Some(ff) = self.flat_fields_plan() else {
+            return false;
+        };
+        let table = self.table;
+        let mut stack = vec![root];
+        let mut seen = BTreeSet::new();
+        while let Some(cur) = stack.pop() {
+            let p = table.peeled(cur);
+            if !seen.insert(p) {
+                continue;
+            }
+            if ff.get(table, p).is_some() {
+                return true;
+            }
+            match table.get(p).map(|d| &d.kind) {
+                Some(TypeKind::Adt { kind, .. }) => match kind {
+                    AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                        for f in fields {
+                            stack.push(f.ty);
+                        }
+                    }
+                    AdtKind::Enum { variants, .. } => {
+                        for v in variants {
+                            for f in &v.fields {
+                                stack.push(f.ty);
+                            }
+                        }
+                    }
+                    AdtKind::Opaque => {}
+                },
+                Some(TypeKind::Tuple(elems)) => stack.extend(elems.iter().copied()),
+                Some(TypeKind::Array { element, .. }) => stack.push(*element),
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Synthesizes a fresh JS container matching the lowered layout of `ty` (including nested
+    /// `FlatFields` structs/arrays) for `*mut MaybeUninit<T> -> *mut T` slot initialization,
+    /// returning `None` for enums/unions/opaque types where empty slots stay `undefined`.
+    fn flat_fields_init_slot_value(&self, ty: TypeId, depth: u32) -> Option<Expr> {
+        if depth >= 16 {
+            return None;
+        }
+        let table = self.table;
+        let peeled = table.peeled(ty);
+        let direct = self.uninit_value(peeled);
+        if direct != jsast::undefined() {
+            return Some(direct);
+        }
+        match table.get(peeled).map(|d| &d.kind) {
+            Some(TypeKind::Adt {
+                kind: AdtKind::Struct { fields, .. },
+                ..
+            }) => {
+                let mut entries = Vec::with_capacity(fields.len());
+                for f in fields {
+                    if table.is_zst(f.ty) {
+                        continue;
+                    }
+                    let key = value::field_key_name(self.interns, f.key)?;
+                    let val = self
+                        .flat_fields_init_slot_value(f.ty, depth + 1)
+                        .unwrap_or_else(jsast::undefined);
+                    entries.push((key, val));
+                }
+                Some(jsast::object(entries))
+            }
+            Some(TypeKind::Tuple(elems)) => {
+                let mut items = Vec::with_capacity(elems.len());
+                for &el in elems {
+                    let val = if table.is_zst(el) {
+                        jsast::undefined()
+                    } else {
+                        self.flat_fields_init_slot_value(el, depth + 1)
+                            .unwrap_or_else(jsast::undefined)
+                    };
+                    items.push(val);
+                }
+                Some(jsast::array(items))
+            }
+            _ => None,
+        }
+    }
+
+    fn emit_flat_fields_init_slot_guarded(
+        &mut self,
+        value: Expr,
+        init_val: Expr,
+        materialization: CastMaterialization,
+    ) -> Expr {
+        let build_guard = |p: Expr, init_val: Expr| -> Expr {
+            let is_obj = jsast::binary(
+                BinOp::And,
+                jsast::binary(BinOp::StrictNe, p.clone(), jsast::null()),
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::unary(UnOp::TypeOf, p.clone()),
+                    jsast::string("object"),
+                ),
+            );
+            let has_buf = jsast::binary(
+                BinOp::StrictNe,
+                ptr::slot_buf(p.clone()),
+                jsast::undefined(),
+            );
+            let off = ptr::slot_off(p.clone());
+            let slot_val = jsast::index(ptr::slot_buf(p.clone()), off.clone());
+            let is_str_off = jsast::binary(
+                BinOp::StrictEq,
+                jsast::unary(UnOp::TypeOf, off.clone()),
+                jsast::string("string"),
+            );
+            let has_own = jsast::method_call(
+                jsast::member(
+                    jsast::member(jsast::id("Object"), "prototype"),
+                    "hasOwnProperty",
+                ),
+                "call",
+                vec![ptr::slot_buf(p.clone()), off.clone()],
+            );
+            let undef_check = jsast::cond(
+                is_str_off,
+                jsast::binary(
+                    BinOp::Or,
+                    jsast::not(has_own),
+                    jsast::binary(BinOp::StrictEq, slot_val.clone(), jsast::undefined()),
+                ),
+                jsast::binary(BinOp::StrictEq, slot_val, jsast::undefined()),
+            );
+            let cond = jsast::binary(
+                BinOp::And,
+                jsast::binary(BinOp::And, is_obj, has_buf),
+                undef_check,
+            );
+            let set = jsast::assign(AssignTarget::index(ptr::slot_buf(p.clone()), off), init_val);
+            jsast::seq(vec![jsast::binary(BinOp::And, cond, set), p])
+        };
+        if materialization == CastMaterialization::Callback {
+            let param = "$p".to_owned();
+            let body = build_guard(jsast::id(param.clone()), init_val);
+            return jsast::call(jsast::arrow(vec![param], body), vec![value]);
+        }
+        let (setup, p) = if super::super::duplicable(&value, &[]) {
+            (None, value)
+        } else {
+            self.reread(value, &[])
+        };
+        sequenced(setup, build_guard(p, init_val))
+    }
+
+    /// Determines whether `expr` evaluates to a `World2Linear` pointer, peeling inlined World-2
+    /// arithmetic (`(p + off) >>> 0`), conditionals (`off === 0 ? p : ...`), sequences, slice
+    /// wrappers, and struct field accesses (`self.ctrl`) whose [`PtrNode::AdtField`] solved to
+    /// `World2Linear`.
+    fn cast_expr_is_world2_linear(&self, expr: &Expr) -> bool {
+        self.cast_expr_is_world2_linear_at(expr, 0)
+    }
+
+    fn cast_expr_is_world2_linear_at(&self, expr: &Expr, depth: u8) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        if self
+            .ptr_summary_of_val_or_expr(None, expr)
+            .world
+            .is_world2_linear()
+        {
+            return true;
+        }
+        match expr {
+            Expr::Seq(items) => items
+                .last()
+                .is_some_and(|last| self.cast_expr_is_world2_linear_at(last, depth + 1)),
+            Expr::Assign(_, rhs) => self.cast_expr_is_world2_linear_at(rhs, depth + 1),
+            Expr::Cond(_, then_e, else_e) => {
+                let t = self.cast_expr_is_world2_linear_at(then_e, depth + 1);
+                let f = self.cast_expr_is_world2_linear_at(else_e, depth + 1);
+                (t && f)
+                    || (t && matches!(else_e.as_ref(), Expr::Num(_)))
+                    || (f && matches!(then_e.as_ref(), Expr::Num(_)))
+            }
+            Expr::Binary(BinOp::UShr, lhs, rhs) if matches!(rhs.as_ref(), Expr::Num(n) if *n == 0.0) => {
+                match lhs.as_ref() {
+                    Expr::Binary(BinOp::Add | BinOp::BitAnd | BinOp::BitOr, base, _) => {
+                        self.cast_expr_is_world2_linear_at(base, depth + 1)
+                    }
+                    other => self.cast_expr_is_world2_linear_at(other, depth + 1),
+                }
+            }
+            Expr::Call(callee, args) => match super::super::super::match_shim_member(callee) {
+                Some(
+                    ShimHelper::W2Alloc
+                    | ShimHelper::W2AllocZeroed
+                    | ShimHelper::W2Realloc
+                    | ShimHelper::W2Static,
+                ) => true,
+                Some(
+                    ShimHelper::SliceFromParts
+                    | ShimHelper::Sfp
+                    | ShimHelper::W2Slice
+                    | ShimHelper::ByteSliceRef
+                    | ShimHelper::UnwindowSlice
+                    | ShimHelper::ByteSign
+                    | ShimHelper::PodFieldByte
+                    | ShimHelper::PodInitRef
+                    | ShimHelper::PodInitSlot,
+                ) => args
+                    .first()
+                    .is_some_and(|arg0| self.cast_expr_is_world2_linear_at(arg0.expr(), depth + 1)),
+                _ => false,
+            },
+            Expr::Object(entries) => entries.iter().any(|(k, v)| {
+                k == BUF
+                    && matches!(
+                        super::super::super::match_shim_member(v),
+                        Some(ShimHelper::W2U8 | ShimHelper::W2I8)
+                    )
+            }),
+            Expr::Member(obj, prop) => self.member_expr_is_world2_linear(obj, prop, depth + 1),
+            _ => false,
+        }
+    }
+
+    fn member_expr_is_world2_linear(&self, obj: &Expr, prop: &str, depth: u8) -> bool {
+        let Some(plan) = self.plans.ptr_world() else {
+            return false;
+        };
+        let Some(obj_ty) = self.resolve_expr_type_for_w2(obj, depth) else {
+            return false;
+        };
+        let mut peeled = self.table.peeled(obj_ty);
+        if let Some(pt) = value::pointee_of(self.table, peeled) {
+            peeled = self.table.peeled(pt);
+        }
+        let Some(TypeKind::Adt {
+            kind: AdtKind::Struct { fields, .. },
+            ..
+        }) = self.table.get(peeled).map(|d| &d.kind)
+        else {
+            return false;
+        };
+        for (idx, f) in fields.iter().enumerate() {
+            let matches = match f.key {
+                mires_object::jir::types::FieldKey::Name(id) => self.interns.str(id) == Some(prop),
+                mires_object::jir::types::FieldKey::Index(i) => {
+                    prop.strip_prefix('_').and_then(|s| s.parse::<u32>().ok()) == Some(i)
+                }
+                mires_object::jir::types::FieldKey::Transparent => false,
+            };
+            if matches {
+                return crate::analysis::ptr_world::field_node_for_type(
+                    self.table, peeled, None, idx as u32,
+                )
+                .and_then(|node| plan.node_summary(&node))
+                .is_some_and(|s| s.world.is_world2_linear());
+            }
+        }
+        false
+    }
+
+    fn resolve_expr_type_for_w2(&self, expr: &Expr, depth: u8) -> Option<TypeId> {
+        if depth > 8 {
+            return None;
+        }
+        match expr {
+            Expr::Ident(name) => {
+                for (vid, def) in self.func.values.iter_enumerated() {
+                    if self.name_of(vid) == Some(name.as_str()) {
+                        return Some(def.ty);
+                    }
+                }
+                None
+            }
+            Expr::Member(obj, prop) => {
+                let obj_ty = self.resolve_expr_type_for_w2(obj, depth + 1)?;
+                let mut peeled = self.table.peeled(obj_ty);
+                if let Some(pt) = value::pointee_of(self.table, peeled) {
+                    peeled = self.table.peeled(pt);
+                }
+                let TypeKind::Adt {
+                    kind: AdtKind::Struct { fields, .. },
+                    ..
+                } = &self.table.get(peeled)?.kind
+                else {
+                    return None;
+                };
+                for f in fields {
+                    let matches = match f.key {
+                        mires_object::jir::types::FieldKey::Name(id) => {
+                            self.interns.str(id) == Some(prop.as_str())
+                        }
+                        mires_object::jir::types::FieldKey::Index(i) => {
+                            prop.strip_prefix('_').and_then(|s| s.parse::<u32>().ok()) == Some(i)
+                        }
+                        mires_object::jir::types::FieldKey::Transparent => false,
+                    };
+                    if matches {
+                        return Some(f.ty);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Extracts the numeric World-2 linear address from a World-2 byte slice (`*mut [u8]` /
+    /// `*const [u8]` / `NonNull<[u8]>`, represented as `{ $b: _w2_u8|_w2_i8, $o: off, $l: len }`),
+    /// preserving numeric passthrough, post-`grow()` invariance (`(s.$o | -2147483648) >>> 0`),
+    /// numeric-buf slices, and zero-size dangling slices (`__rt.addr(s, 1) >>> 0`).
+    fn extract_world2_byte_slice_addr(&mut self, slice: Expr) -> Expr {
+        let (setup, s) = if super::super::duplicable(&slice, &[]) {
+            (None, slice)
+        } else {
+            self.reread(slice, &[])
+        };
+        let is_num = jsast::binary(
+            BinOp::StrictEq,
+            jsast::unary(UnOp::TypeOf, s.clone()),
+            jsast::string("number"),
+        );
+        let is_view = jsast::method_call(
+            jsast::id("ArrayBuffer"),
+            "isView",
+            vec![ptr::slot_buf(s.clone())],
+        );
+        let w2_addr = jsast::u32_wrap(jsast::binary(
+            BinOp::BitOr,
+            ptr::slot_off(s.clone()),
+            jsast::num(-2_147_483_648.0),
+        ));
+        let buf_is_num = jsast::binary(
+            BinOp::StrictEq,
+            jsast::unary(UnOp::TypeOf, ptr::slot_buf(s.clone())),
+            jsast::string("number"),
+        );
+        let num_buf_addr = jsast::u32_wrap(jsast::binary(
+            BinOp::Add,
+            ptr::slot_buf(s.clone()),
+            ptr::slot_off(s.clone()),
+        ));
+        let fallback = jsast::u32_wrap(shim_call(ShimHelper::Addr, vec![s.clone(), jsast::num(1)]));
+        let extracted = jsast::cond(
+            is_num,
+            s,
+            jsast::cond(
+                is_view,
+                w2_addr,
+                jsast::cond(buf_is_num, num_buf_addr, fallback),
+            ),
+        );
+        sequenced(setup, extracted)
     }
 
     /// The optional clone argument handed to `__rt.scale` / `__rt.unscale` / `__rt.unscale_uninit`

@@ -354,6 +354,7 @@ impl PropShape {
     }
 
     /// Returns the underlying value type (`T` for `T`, `Option<T>`, or defaulted `T`).
+    #[cfg(feature = "ssr")]
     pub(crate) fn value_type(&self) -> &Type {
         match self {
             Self::Required(ty) | Self::Defaulted { ty, .. } => ty,

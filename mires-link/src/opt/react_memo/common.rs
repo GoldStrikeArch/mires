@@ -9,7 +9,7 @@ use mires_marker_abi::host::{HostIntrinsic, MapIntrinsic};
 use mires_object::index_vec::IndexVec;
 use mires_object::jir::{BytesId, StrId};
 
-use crate::analysis::heap::is_unsafe_cell_descriptor;
+use crate::analysis::heap::{is_unsafe_cell_descriptor, HeapPlan};
 use crate::item::JsName;
 use crate::jir::decline::Decline;
 use crate::jir::interns::Interns;
@@ -23,9 +23,9 @@ use crate::jir::semantic::{
 };
 use crate::jir::types::{
     AdtKind, BoundaryKind, EnumRepr, FieldDescriptor, FieldIdx, FieldKey, IntFacts, IntWidth,
-    JsFacts, JsShape, LayoutFacts, NominalAbi, PinnedBoundary, RepresentationCandidate,
-    SpecializedEnumRepr, StructMeta, TransparentField, TypeDescriptor, TypeKind, TypeTable,
-    WireEnumRepr,
+    JsFacts, JsShape, LayoutFacts, NominalAbi, PinnedBoundary, PointerForm,
+    RepresentationCandidate, SpecializedEnumRepr, StructMeta, TransparentField, TypeDescriptor,
+    TypeKind, TypeTable, WireEnumRepr,
 };
 use crate::lower::js::host::ItemIndex;
 use crate::opt::memo_slots::{call_host_intrinsic, is_memo_cache_alloc};
@@ -532,6 +532,8 @@ fn host_handle_may_be_js_float_rec(table: &TypeTable, ty: TypeId, depth: u8) -> 
             .iter()
             .any(|&a| type_peels_to_float_or_float_handle(table, a, depth - 1));
     }
+    // `BoundaryKind::None` wrapper (`State<T>`, `Memo<T>`, `StateSetter<T>`, `Callback<T>`,
+    // `ReactNode`, etc.): check whether the wrapped field is a typed non-float handle first.
     let inner_ty = desc
         .js
         .transparent
@@ -900,6 +902,118 @@ pub(super) fn contains_mut_ref_or_mut_ptr(table: &TypeTable, ty: TypeId, depth: 
     }
 }
 
+/// Whether `ty` is or transitively contains a Rust interior-mutability wrapper (`UnsafeCell` /
+/// `SyncUnsafeCell` / `RefCell` / `Mutex` / `RwLock`).
+pub(super) fn contains_rust_interior_mutability(interns: &Interns, ty: TypeId, depth: u8) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    let table = &interns.types;
+    let Some(desc) = table.get(ty) else {
+        return false;
+    };
+    if crate::analysis::heap::is_unsafe_cell_descriptor(desc, interns) {
+        return true;
+    }
+    if matches!(
+        desc.candidate(),
+        RepresentationCandidate::RefCell
+            | RepresentationCandidate::Mutex
+            | RepresentationCandidate::RwLock
+    ) {
+        return true;
+    }
+    if let Some(tf) = desc.js.transparent {
+        if tf.ty != ty && contains_rust_interior_mutability(interns, tf.ty, depth - 1) {
+            return true;
+        }
+    }
+    match &desc.kind {
+        TypeKind::Pattern(inner)
+        | TypeKind::Array { element: inner, .. }
+        | TypeKind::Slice(inner)
+        | TypeKind::Reference {
+            pointee: inner,
+            mutable: false,
+        } => contains_rust_interior_mutability(interns, *inner, depth - 1),
+        TypeKind::Tuple(elems) => elems
+            .iter()
+            .any(|&e| contains_rust_interior_mutability(interns, e, depth - 1)),
+        TypeKind::Closure { upvars, .. } => upvars
+            .iter()
+            .any(|&u| contains_rust_interior_mutability(interns, u, depth - 1)),
+        TypeKind::Adt { args, kind, .. } => {
+            if matches!(
+                desc.candidate(),
+                RepresentationCandidate::Vec | RepresentationCandidate::Box
+            ) && !args.is_empty()
+            {
+                return args
+                    .iter()
+                    .any(|&a| contains_rust_interior_mutability(interns, a, depth - 1));
+            }
+            match kind {
+                AdtKind::Struct { fields, .. } => fields
+                    .iter()
+                    .any(|f| contains_rust_interior_mutability(interns, f.ty, depth - 1)),
+                AdtKind::Enum { variants, .. } => variants.iter().any(|v| {
+                    v.fields
+                        .iter()
+                        .any(|f| contains_rust_interior_mutability(interns, f.ty, depth - 1))
+                }),
+                AdtKind::Union { .. } | AdtKind::Opaque => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Whether `ty` is or transitively contains a `&mut` / `*mut` pointer OR a shared `&` / `*const`
+/// reference to a type with Rust interior mutability (`UnsafeCell` / `Cell` / `RefCell` / etc.).
+pub(super) fn contains_mut_or_interior_mut_ref(interns: &Interns, ty: TypeId, depth: u8) -> bool {
+    let table = &interns.types;
+    if is_mut_ref_or_mut_ptr(table, ty) {
+        return true;
+    }
+    if depth == 0 {
+        return false;
+    }
+    let Some(desc) = table.get(table.peeled(ty)) else {
+        return false;
+    };
+    match &desc.kind {
+        TypeKind::Reference {
+            pointee,
+            mutable: false,
+        }
+        | TypeKind::RawPointer {
+            pointee,
+            mutable: false,
+        } => contains_rust_interior_mutability(interns, *pointee, 6),
+        TypeKind::Closure { upvars, .. } => upvars
+            .iter()
+            .any(|&u| contains_mut_or_interior_mut_ref(interns, u, depth - 1)),
+        TypeKind::Tuple(elems) => elems
+            .iter()
+            .any(|&e| contains_mut_or_interior_mut_ref(interns, e, depth - 1)),
+        TypeKind::Adt {
+            kind: AdtKind::Struct { fields, .. },
+            ..
+        } => fields
+            .iter()
+            .any(|f| contains_mut_or_interior_mut_ref(interns, f.ty, depth - 1)),
+        TypeKind::Adt {
+            kind: AdtKind::Enum { variants, .. },
+            ..
+        } => variants.iter().any(|v| {
+            v.fields
+                .iter()
+                .any(|f| contains_mut_or_interior_mut_ref(interns, f.ty, depth - 1))
+        }),
+        _ => false,
+    }
+}
+
 pub(super) fn contains_reference(table: &TypeTable, ty: TypeId, depth: u8) -> bool {
     let Some(desc) = table.get(table.peeled(ty)) else {
         return true;
@@ -1031,6 +1145,20 @@ pub(super) fn is_freeze_box_payload(interns: &Interns, ty: TypeId, depth: u8) ->
         return false;
     };
     if is_unsafe_cell_descriptor(desc, interns) {
+        return false;
+    }
+    if matches!(
+        desc.candidate(),
+        RepresentationCandidate::RefCell
+            | RepresentationCandidate::RefCellRef
+            | RepresentationCandidate::RefCellRefMut
+            | RepresentationCandidate::Mutex
+            | RepresentationCandidate::MutexGuard
+            | RepresentationCandidate::RwLock
+            | RepresentationCandidate::RwLockReadGuard
+            | RepresentationCandidate::RwLockWriteGuard
+    ) || desc.js.crosses_transparent_union
+    {
         return false;
     }
     if matches!(
@@ -1329,8 +1457,6 @@ pub(super) fn is_deeply_freeze_for_memo_elision(table: &TypeTable, ty: TypeId, d
                 }
                 return false;
             }
-            // Reject transparent wrappers (including `UnsafeCell<T>` / `Cell<T>` / atomics) unless
-            // classified as a host handle or `Vec`/`Box`/`String` above.
             if desc.js.transparent.is_some() {
                 return false;
             }
@@ -1348,6 +1474,210 @@ pub(super) fn is_deeply_freeze_for_memo_elision(table: &TypeTable, ty: TypeId, d
             }
         }
         TypeKind::Pattern(inner) => is_deeply_freeze_for_memo_elision(table, *inner, depth - 1),
+        TypeKind::Reference { .. }
+        | TypeKind::RawPointer { .. }
+        | TypeKind::FnDef { .. }
+        | TypeKind::FnPtr { .. }
+        | TypeKind::Closure { .. }
+        | TypeKind::Dynamic { .. }
+        | TypeKind::Opaque
+        | TypeKind::Coroutine(_)
+        | TypeKind::CoroutineClosure { .. }
+        | TypeKind::Foreign(_) => false,
+    }
+}
+
+/// Returns `true` when `ty` is a shared immutable `&str` represented as a bare JS string primitive
+/// (both `StrWireRepr::Bytes` and `StrWireRepr::HostUtf16`), never a `{ $b, $o, $l }` fat slice
+/// (`!heap.fat_str()`, never `&mut str` or raw `*const/mut str`).
+pub(super) fn is_thin_str_ref(table: &TypeTable, heap: &HeapPlan, ty: TypeId) -> bool {
+    if heap.fat_str() {
+        return false;
+    }
+    let Some(desc) = table.get(ty) else {
+        return false;
+    };
+    if !desc.layout.is_sized() || !matches!(desc.js.pointer_form(), None | Some(PointerForm::Str)) {
+        return false;
+    }
+    matches!(
+        desc.kind,
+        TypeKind::Reference {
+            mutable: false,
+            pointee,
+        } if matches!(
+            table.get(table.peeled(pointee)).map(|d| &d.kind),
+            Some(TypeKind::Str)
+        )
+    )
+}
+
+pub(super) fn is_deeply_freeze_with_rcfree(
+    interns: &Interns,
+    heap: &HeapPlan,
+    ty: TypeId,
+    committed_rcfree: &BTreeSet<TypeId>,
+    depth: u8,
+) -> bool {
+    let table = &interns.types;
+    let Some(desc) = table.get(ty) else {
+        return false;
+    };
+    if is_unsafe_cell_descriptor(desc, interns) {
+        return false;
+    }
+    if matches!(
+        desc.candidate(),
+        RepresentationCandidate::RefCell
+            | RepresentationCandidate::RefCellRef
+            | RepresentationCandidate::RefCellRefMut
+            | RepresentationCandidate::Mutex
+            | RepresentationCandidate::MutexGuard
+            | RepresentationCandidate::RwLock
+            | RepresentationCandidate::RwLockReadGuard
+            | RepresentationCandidate::RwLockWriteGuard
+    ) || desc.js.crosses_transparent_union
+    {
+        return false;
+    }
+    if !desc.layout.is_sized() || desc.layout.is_zst() {
+        return false;
+    }
+    if is_host_handle_like(table, ty) {
+        return true;
+    }
+    if depth == 0 {
+        return false;
+    }
+    if is_thin_str_ref(table, heap, ty) {
+        return true;
+    }
+    if matches!(
+        desc.candidate(),
+        RepresentationCandidate::Rc | RepresentationCandidate::Arc
+    ) && (committed_rcfree.contains(&ty) || committed_rcfree.contains(&table.peeled(ty)))
+    {
+        let TypeKind::Adt { args, .. } = &desc.kind else {
+            return false;
+        };
+        let Some(&payload_ty) = args.first() else {
+            return false;
+        };
+        if table.is_zst(payload_ty) {
+            return true;
+        }
+        return match table.get(payload_ty).map(|d| &d.kind) {
+            Some(TypeKind::Str) => true,
+            Some(TypeKind::Slice(elem)) => {
+                table.is_zst(*elem)
+                    || is_deeply_freeze_with_rcfree(
+                        interns,
+                        heap,
+                        *elem,
+                        committed_rcfree,
+                        depth - 1,
+                    )
+            }
+            _ => {
+                is_deeply_freeze_with_rcfree(interns, heap, payload_ty, committed_rcfree, depth - 1)
+            }
+        };
+    }
+    match &desc.kind {
+        TypeKind::Bool
+        | TypeKind::Char
+        | TypeKind::Integer { .. }
+        | TypeKind::Float(_)
+        | TypeKind::Never
+        | TypeKind::Str => true,
+        TypeKind::Array { element, .. } | TypeKind::Slice(element) => {
+            table.is_zst(*element)
+                || is_deeply_freeze_with_rcfree(
+                    interns,
+                    heap,
+                    *element,
+                    committed_rcfree,
+                    depth - 1,
+                )
+        }
+        TypeKind::Tuple(elems) => elems.iter().all(|&e| {
+            table.is_zst(e)
+                || is_deeply_freeze_with_rcfree(interns, heap, e, committed_rcfree, depth - 1)
+        }),
+        TypeKind::Adt { args, kind, .. } => {
+            if desc.candidate() == RepresentationCandidate::String {
+                return true;
+            }
+            if matches!(
+                desc.candidate(),
+                RepresentationCandidate::Vec | RepresentationCandidate::Box
+            ) {
+                if !args.is_empty() {
+                    return args.iter().all(|&a| {
+                        table.is_zst(a)
+                            || is_deeply_freeze_with_rcfree(
+                                interns,
+                                heap,
+                                a,
+                                committed_rcfree,
+                                depth - 1,
+                            )
+                    });
+                }
+                if let AdtKind::Struct { fields, .. } = kind {
+                    return fields.iter().all(|f| {
+                        table.is_zst(f.ty)
+                            || is_deeply_freeze_with_rcfree(
+                                interns,
+                                heap,
+                                f.ty,
+                                committed_rcfree,
+                                depth - 1,
+                            )
+                    });
+                }
+                return false;
+            }
+            // Fail closed on unannotated transparent wrappers whose `needs_clone` exceeds their
+            // peeled inner type (synthetic `UnsafeCell` test descriptors). Ordinary single-field
+            // structs erased to `js.transparent` by `enum_repr` (e.g. `struct Wrapper(String)` or
+            // `struct Shared<T>(Rc<Record<T>>)`) have already been checked against
+            // `is_unsafe_cell_descriptor`, `RefCell`/`Mutex`/`RwLock`, and
+            // `crosses_transparent_union` above and are recursively validated via their fields.
+            if let Some(tf) = desc.js.transparent {
+                if desc.js.needs_clone && !table.get(tf.ty).is_some_and(|d| d.js.needs_clone) {
+                    return false;
+                }
+            }
+            match kind {
+                AdtKind::Struct { fields, .. } => fields.iter().all(|f| {
+                    table.is_zst(f.ty)
+                        || is_deeply_freeze_with_rcfree(
+                            interns,
+                            heap,
+                            f.ty,
+                            committed_rcfree,
+                            depth - 1,
+                        )
+                }),
+                AdtKind::Enum { variants, .. } => variants.iter().all(|v| {
+                    v.fields.iter().all(|f| {
+                        table.is_zst(f.ty)
+                            || is_deeply_freeze_with_rcfree(
+                                interns,
+                                heap,
+                                f.ty,
+                                committed_rcfree,
+                                depth - 1,
+                            )
+                    })
+                }),
+                AdtKind::Union { .. } | AdtKind::Opaque => false,
+            }
+        }
+        TypeKind::Pattern(inner) => {
+            is_deeply_freeze_with_rcfree(interns, heap, *inner, committed_rcfree, depth - 1)
+        }
         TypeKind::Reference { .. }
         | TypeKind::RawPointer { .. }
         | TypeKind::Closure { .. }
@@ -2120,6 +2450,8 @@ fn classify_call_host_mutation(
             | HostIntrinsic::BoxAlive
             | HostIntrinsic::RawToJs
             | HostIntrinsic::RawFromJs
+            | HostIntrinsic::OpaqueToJs
+            | HostIntrinsic::OpaqueFromJs
             | HostIntrinsic::Init
             | HostIntrinsic::Once
             | HostIntrinsic::Callback0
@@ -2510,6 +2842,8 @@ impl HostMutationGraph {
                 | HostIntrinsic::Read
                 | HostIntrinsic::RawToJs
                 | HostIntrinsic::RawFromJs
+                | HostIntrinsic::OpaqueToJs
+                | HostIntrinsic::OpaqueFromJs
                     if args.len() == 1 =>
                 {
                     self.add_dir(HostAliasNode::Val(args[0]), HostAliasNode::Val(r));

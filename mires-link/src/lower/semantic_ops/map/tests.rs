@@ -3259,3 +3259,2070 @@ fn host_hashmap_keys_values_iter_mut_unboxed_next_and_preserve_key_soundness() {
         program
     );
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end Node.js test exercising Tier1I64 u64/i64 maps, sets, entries, and iterators"
+)]
+fn tier1_split_u32x2_u64_and_i64_execute_in_node() {
+    let mut interns = Interns::new();
+    let unit = TypeId(1);
+    let usize_ty = TypeId(2);
+    let bool_ty = TypeId(3);
+    let u32_ty = TypeId(4);
+    let u64_ty = TypeId(5);
+    let i64_ty = TypeId(6);
+    let std_crate = 1u64;
+    let rs_name = interns.intern_str("RandomState");
+    let hm_name = interns.intern_str("HashMap");
+    let hs_name = interns.intern_str("HashSet");
+    let vac_name = interns.intern_str("VacantEntry");
+    let occ_name = interns.intern_str("OccupiedEntry");
+    let v_occ = interns.intern_str("Occupied");
+    let v_vac = interns.intern_str("Vacant");
+    let iter_name = interns.intern_str("Iter");
+
+    interns
+        .types
+        .insert(mk_desc(1, TypeKind::Tuple(Vec::new()), 0, false));
+    interns.types.insert(mk_desc(
+        2,
+        TypeKind::Integer {
+            signed: false,
+            width: mires_object::jir::types::IntWidth::W32,
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(mk_desc(3, TypeKind::Bool, 1, false));
+    interns.types.insert(mk_desc(
+        4,
+        TypeKind::Integer {
+            signed: false,
+            width: mires_object::jir::types::IntWidth::W32,
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(mk_desc(
+        5,
+        TypeKind::Integer {
+            signed: false,
+            width: mires_object::jir::types::IntWidth::W64,
+        },
+        8,
+        false,
+    ));
+    interns.types.insert(mk_desc(
+        6,
+        TypeKind::Integer {
+            signed: true,
+            width: mires_object::jir::types::IntWidth::W64,
+        },
+        8,
+        false,
+    ));
+
+    let rs_ty = TypeId(10);
+    interns.types.insert(mk_desc(
+        10,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: std_crate,
+                local_hash: 10,
+            },
+            args: vec![],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: mires_object::jir::types::AdtKind::Struct {
+                name: rs_name,
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
+            },
+        },
+        16,
+        true,
+    ));
+
+    let mk_std_map = |interns: &mut Interns, id: u128, k: TypeId, v: TypeId| -> TypeId {
+        let mut d = mk_desc(
+            id,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: std_crate,
+                    local_hash: id as u64,
+                },
+                args: vec![k, v, rs_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
+                    name: hm_name,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        boundary_kind: StructBoundaryKind::StdHashMap,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            24,
+            true,
+        );
+        d.js.needs_clone = true;
+        interns.types.insert(d);
+        TypeId(id)
+    };
+
+    let map_u64 = mk_std_map(&mut interns, 20, u64_ty, u32_ty);
+    let map_u64_ref = mk_ref_desc(&mut interns, 21, map_u64, false);
+    let map_u64_mut = mk_ref_desc(&mut interns, 22, map_u64, true);
+    let u64_ref = mk_ref_desc(&mut interns, 23, u64_ty, false);
+    let u32_ref = mk_ref_desc(&mut interns, 24, u32_ty, false);
+    let u32_mut = mk_ref_desc(&mut interns, 25, u32_ty, true);
+
+    let map_i64 = mk_std_map(&mut interns, 30, i64_ty, u64_ty);
+    let map_i64_ref = mk_ref_desc(&mut interns, 31, map_i64, false);
+    let map_i64_mut = mk_ref_desc(&mut interns, 32, map_i64, true);
+    let i64_ref = mk_ref_desc(&mut interns, 33, i64_ty, false);
+    let u64_val_ref = mk_ref_desc(&mut interns, 34, u64_ty, false);
+
+    let mut set_u64_d = mk_desc(
+        35,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: std_crate,
+                local_hash: 35,
+            },
+            args: vec![u64_ty, rs_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: mires_object::jir::types::AdtKind::Struct {
+                name: hs_name,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    boundary_kind: StructBoundaryKind::StdHashSet,
+                    ..StructMeta::default()
+                },
+            },
+        },
+        24,
+        true,
+    );
+    set_u64_d.js.needs_clone = true;
+    interns.types.insert(set_u64_d);
+    let set_u64 = TypeId(35);
+    let set_u64_ref = mk_ref_desc(&mut interns, 36, set_u64, false);
+    let set_u64_mut = mk_ref_desc(&mut interns, 37, set_u64, true);
+
+    let tag_repr = EnumRepr::Wire(WireEnumRepr::Tag { fieldless: false });
+    let opt_u32 = mk_option(&mut interns, 40, u32_ty, tag_repr);
+    let opt_u32_ref = mk_option(&mut interns, 41, u32_ref, tag_repr);
+    let opt_u32_mut = mk_option(&mut interns, 42, u32_mut, tag_repr);
+    let opt_u64 = mk_option(&mut interns, 43, u64_ty, tag_repr);
+    let opt_u64_ref = mk_option(&mut interns, 44, u64_val_ref, tag_repr);
+    let kv_u64_ref_tuple = TypeId(45);
+    interns.types.insert(mk_desc(
+        45,
+        TypeKind::Tuple(vec![u64_ref, u32_ref]),
+        8,
+        true,
+    ));
+    let opt_kv_u64_ref = mk_option(&mut interns, 46, kv_u64_ref_tuple, tag_repr);
+    let opt_usize = mk_option(&mut interns, 47, usize_ty, tag_repr);
+    let size_hint_ty = TypeId(48);
+    interns.types.insert(mk_desc(
+        48,
+        TypeKind::Tuple(vec![usize_ty, opt_usize]),
+        8,
+        true,
+    ));
+
+    let iter_u64 = mk_iter_struct(&mut interns, 50, 50, u64_ty, u32_ty);
+    let iter_u64_ref = mk_ref_desc(&mut interns, 51, iter_u64, false);
+    let iter_u64_mut = mk_ref_desc(&mut interns, 52, iter_u64, true);
+
+    let occ_ty = TypeId(55);
+    let vac_ty = TypeId(56);
+    for (tid, name) in [(occ_ty, occ_name), (vac_ty, vac_name)] {
+        interns.types.insert(mk_desc(
+            tid.0,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: std_crate,
+                    local_hash: tid.0 as u64,
+                },
+                args: vec![u64_ty, u32_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
+                    name,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            16,
+            true,
+        ));
+    }
+    let occ_mut = mk_ref_desc(&mut interns, 57, occ_ty, true);
+    let entry_ty = TypeId(58);
+    let mut entry_d = mk_desc(
+        58,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: std_crate,
+                local_hash: 58,
+            },
+            args: vec![u64_ty, u32_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: mires_object::jir::types::AdtKind::Enum {
+                variants: IndexVec::from(vec![
+                    VariantDescriptor {
+                        name: v_occ,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: occ_ty,
+                            offset: 0,
+                        }]),
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: v_vac,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: vac_ty,
+                            offset: 0,
+                        }]),
+                        logical_discr: 1,
+                    },
+                ]),
+                tag_layout: mires_object::jir::types::EnumTagLayout::None,
+                result_ok_variant: None,
+                tag_key: None,
+                meta: EnumMeta::default(),
+            },
+        },
+        24,
+        true,
+    );
+    entry_d.js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+    interns.types.insert(entry_d);
+    let _ = iter_name;
+
+    assert_eq!(
+        classify_tier1_i64_layout(
+            &interns.types,
+            &interns,
+            NativeCollectionKind::StdHashMap,
+            map_u64,
+            false,
+            &MapProofs::default(),
+        ),
+        Some((Tier1ValKind::Typed(TypedArrayKind::U32), false))
+    );
+    assert_eq!(
+        classify_tier1_i64_layout(
+            &interns.types,
+            &interns,
+            NativeCollectionKind::StdHashMap,
+            map_i64,
+            false,
+            &MapProofs::default(),
+        ),
+        Some((Tier1ValKind::JsArray, true))
+    );
+    assert_eq!(
+        classify_tier1_i64_layout(
+            &interns.types,
+            &interns,
+            NativeCollectionKind::StdHashSet,
+            set_u64,
+            false,
+            &MapProofs::default(),
+        ),
+        Some((Tier1ValKind::None, false))
+    );
+
+    let storage_u64 = MapStorage::Tier1I64 {
+        val: Tier1ValKind::Typed(TypedArrayKind::U32),
+        signed: false,
+    };
+    let storage_i64 = MapStorage::Tier1I64 {
+        val: Tier1ValKind::JsArray,
+        signed: true,
+    };
+    let storage_set = MapStorage::Tier1I64 {
+        val: Tier1ValKind::None,
+        signed: false,
+    };
+
+    let emit_col = |name: &str,
+                    kind: NativeCollectionKind,
+                    op: MapOp,
+                    storage: MapStorage,
+                    args: Vec<TypeId>,
+                    ret: TypeId|
+     -> String {
+        let sig = mk_sig(args, ret);
+        let cx = LowerCx {
+            semantic: BodySemantic::Ordinary,
+            sig: &sig,
+            table: &interns.types,
+            interns: &interns,
+            element_glue: None,
+            native_string_enabled: true,
+            native_vec_enabled: true,
+            str_repr: crate::lower::StrWireRepr::Bytes,
+            utf16_str_enabled: false,
+        };
+        let rw = rewrite_collection_with_config(&cx, kind, op, storage, MapLowerConfig::default())
+            .unwrap_or_else(|e| panic!("{name} ({op:?}) failed: {e:?}"));
+        let js = jsast::stmt_to_string(&jsast::function(name, rw.parameters, rw.statements));
+        assert!(
+            !js.contains("BigUint64Array") && !js.contains("BigInt64Array"),
+            "Tier1I64 must NEVER emit BigUint64Array/BigInt64Array:\n{js}"
+        );
+        js
+    };
+    let emit_aux = |name: &str,
+                    map_ty: TypeId,
+                    aux_op: HashAuxOp,
+                    storage: MapStorage,
+                    args: Vec<TypeId>,
+                    ret: TypeId|
+     -> String {
+        let sig = mk_sig(args, ret);
+        let cx = LowerCx {
+            semantic: BodySemantic::Ordinary,
+            sig: &sig,
+            table: &interns.types,
+            interns: &interns,
+            element_glue: None,
+            native_string_enabled: true,
+            native_vec_enabled: true,
+            str_repr: crate::lower::StrWireRepr::Bytes,
+            utf16_str_enabled: false,
+        };
+        let rw = rewrite_hash_aux(
+            &cx,
+            NativeCollectionKind::StdHashMap,
+            map_ty,
+            aux_op,
+            storage,
+            MapLowerConfig::default(),
+        )
+        .unwrap_or_else(|e| panic!("{name} ({aux_op:?}) failed: {e:?}"));
+        let js = jsast::stmt_to_string(&jsast::function(name, rw.parameters, rw.statements));
+        assert!(
+            !js.contains("BigUint64Array") && !js.contains("BigInt64Array"),
+            "Tier1I64 aux must NEVER emit BigUint64Array/BigInt64Array:\n{js}"
+        );
+        js
+    };
+
+    let fns = vec![
+        emit_col(
+            "u64_new",
+            NativeCollectionKind::StdHashMap,
+            MapOp::New,
+            storage_u64,
+            vec![],
+            map_u64,
+        ),
+        emit_col(
+            "u64_len",
+            NativeCollectionKind::StdHashMap,
+            MapOp::Len,
+            storage_u64,
+            vec![map_u64_ref],
+            usize_ty,
+        ),
+        emit_col(
+            "u64_empty",
+            NativeCollectionKind::StdHashMap,
+            MapOp::IsEmpty,
+            storage_u64,
+            vec![map_u64_ref],
+            bool_ty,
+        ),
+        emit_col(
+            "u64_ins",
+            NativeCollectionKind::StdHashMap,
+            MapOp::Insert,
+            storage_u64,
+            vec![map_u64_mut, u64_ty, u32_ty],
+            opt_u32,
+        ),
+        emit_col(
+            "u64_get",
+            NativeCollectionKind::StdHashMap,
+            MapOp::Get,
+            storage_u64,
+            vec![map_u64_ref, u64_ref],
+            opt_u32_ref,
+        ),
+        emit_col(
+            "u64_get_mut",
+            NativeCollectionKind::StdHashMap,
+            MapOp::GetMut,
+            storage_u64,
+            vec![map_u64_mut, u64_ref],
+            opt_u32_mut,
+        ),
+        emit_col(
+            "u64_has",
+            NativeCollectionKind::StdHashMap,
+            MapOp::ContainsKey,
+            storage_u64,
+            vec![map_u64_ref, u64_ref],
+            bool_ty,
+        ),
+        emit_col(
+            "u64_rem",
+            NativeCollectionKind::StdHashMap,
+            MapOp::Remove,
+            storage_u64,
+            vec![map_u64_mut, u64_ref],
+            opt_u32,
+        ),
+        emit_col(
+            "u64_clear",
+            NativeCollectionKind::StdHashMap,
+            MapOp::Clear,
+            storage_u64,
+            vec![map_u64_mut],
+            unit,
+        ),
+        emit_col(
+            "u64_clone",
+            NativeCollectionKind::StdHashMap,
+            MapOp::Clone,
+            storage_u64,
+            vec![map_u64_ref],
+            map_u64,
+        ),
+        emit_col(
+            "u64_entry",
+            NativeCollectionKind::StdHashMap,
+            MapOp::Entry,
+            storage_u64,
+            vec![map_u64_mut, u64_ty],
+            entry_ty,
+        ),
+        emit_aux(
+            "u64_vac_ins",
+            map_u64,
+            HashAuxOp::VacantInsert,
+            storage_u64,
+            vec![vac_ty, u32_ty],
+            u32_mut,
+        ),
+        emit_aux(
+            "u64_occ_gm",
+            map_u64,
+            HashAuxOp::OccupiedGetMut,
+            storage_u64,
+            vec![occ_mut],
+            u32_mut,
+        ),
+        emit_col(
+            "u64_iter",
+            NativeCollectionKind::StdHashMap,
+            MapOp::Iter,
+            storage_u64,
+            vec![map_u64_ref],
+            iter_u64,
+        ),
+        emit_aux(
+            "u64_iter_next",
+            map_u64,
+            HashAuxOp::IterNext(HashIterFamily::MapIter),
+            storage_u64,
+            vec![iter_u64_mut],
+            opt_kv_u64_ref,
+        ),
+        emit_aux(
+            "u64_iter_len",
+            map_u64,
+            HashAuxOp::IterLen(HashIterFamily::MapIter),
+            storage_u64,
+            vec![iter_u64_ref],
+            usize_ty,
+        ),
+        emit_aux(
+            "u64_iter_sh",
+            map_u64,
+            HashAuxOp::IterSizeHint(HashIterFamily::MapIter),
+            storage_u64,
+            vec![iter_u64_ref],
+            size_hint_ty,
+        ),
+        emit_col(
+            "i64_new",
+            NativeCollectionKind::StdHashMap,
+            MapOp::New,
+            storage_i64,
+            vec![],
+            map_i64,
+        ),
+        emit_col(
+            "i64_ins",
+            NativeCollectionKind::StdHashMap,
+            MapOp::Insert,
+            storage_i64,
+            vec![map_i64_mut, i64_ty, u64_ty],
+            opt_u64,
+        ),
+        emit_col(
+            "i64_get",
+            NativeCollectionKind::StdHashMap,
+            MapOp::Get,
+            storage_i64,
+            vec![map_i64_ref, i64_ref],
+            opt_u64_ref,
+        ),
+        emit_col(
+            "i64_rem",
+            NativeCollectionKind::StdHashMap,
+            MapOp::Remove,
+            storage_i64,
+            vec![map_i64_mut, i64_ref],
+            opt_u64,
+        ),
+        emit_col(
+            "set_new",
+            NativeCollectionKind::StdHashSet,
+            MapOp::New,
+            storage_set,
+            vec![],
+            set_u64,
+        ),
+        emit_col(
+            "set_ins",
+            NativeCollectionKind::StdHashSet,
+            MapOp::Insert,
+            storage_set,
+            vec![set_u64_mut, u64_ty],
+            bool_ty,
+        ),
+        emit_col(
+            "set_has",
+            NativeCollectionKind::StdHashSet,
+            MapOp::ContainsKey,
+            storage_set,
+            vec![set_u64_ref, u64_ref],
+            bool_ty,
+        ),
+        emit_col(
+            "set_rem",
+            NativeCollectionKind::StdHashSet,
+            MapOp::Remove,
+            storage_set,
+            vec![set_u64_mut, u64_ref],
+            bool_ty,
+        ),
+    ];
+
+    assert!(
+        fns[0].contains("Uint32Array"),
+        "u64 Tier1I64 new must allocate split Uint32Array lanes:\n{}",
+        fns[0]
+    );
+
+    let harness = r#"
+const assert = require("assert");
+const slot = (v) => ({ $b: [v], $o: 0 });
+const rd = (s) => s.$b[s.$o];
+
+const m = u64_new();
+assert.equal(u64_empty(m), true);
+assert.equal(u64_len(m), 0);
+
+// Edge u64 keys: 0, 1, 2^32-1, 2^32, >2^53, u64::MAX
+const edgeKeys = [
+  0n,
+  1n,
+  0xffffffffn,
+  0x100000000n,
+  (1n << 53n) + 7n,
+  0xffffffffffffffffn,
+  0xdeadbeefcafebaben,
+];
+for (let i = 0; i < edgeKeys.length; i++) {
+  assert.deepEqual(u64_ins(m, edgeKeys[i], 100 + i), { TAG: "None" });
+}
+assert.equal(u64_len(m), edgeKeys.length);
+for (let i = 0; i < edgeKeys.length; i++) {
+  const g = u64_get(m, slot(edgeKeys[i]));
+  assert.equal(g.TAG, "Some");
+  assert.equal(rd(g._0), 100 + i);
+  assert.equal(u64_has(m, slot(edgeKeys[i])), true);
+}
+assert.equal(u64_has(m, slot(0x100000001n)), false);
+
+// Overwrite returns previous value.
+const prev = u64_ins(m, 0xffffffffffffffffn, 999);
+assert.deepEqual(prev, { TAG: "Some", _0: 105 });
+assert.equal(rd(u64_get(m, slot(0xffffffffffffffffn))._0), 999);
+
+// get_mut in-place update.
+const gm = u64_get_mut(m, slot(0n));
+assert.equal(gm.TAG, "Some");
+gm._0.$b[gm._0.$o] = 777;
+assert.equal(rd(u64_get(m, slot(0n))._0), 777);
+
+// Heavy insert + grow/rehash + delete tombstones + re-insert across 300 keys.
+for (let i = 10; i < 310; i++) {
+  const k = (BigInt(i) << 33n) | BigInt(i * 2654435761 >>> 0);
+  assert.deepEqual(u64_ins(m, k, i), { TAG: "None" });
+}
+assert.equal(u64_len(m), edgeKeys.length + 300);
+for (let i = 10; i < 160; i++) {
+  const k = (BigInt(i) << 33n) | BigInt(i * 2654435761 >>> 0);
+  assert.deepEqual(u64_rem(m, slot(k)), { TAG: "Some", _0: i });
+  assert.equal(u64_has(m, slot(k)), false);
+}
+assert.equal(u64_len(m), edgeKeys.length + 150);
+// Re-insert into tombstones.
+for (let i = 10; i < 60; i++) {
+  const k = (BigInt(i) << 33n) | BigInt(i * 2654435761 >>> 0);
+  assert.deepEqual(u64_ins(m, k, i + 1000), { TAG: "None" });
+}
+assert.equal(u64_len(m), edgeKeys.length + 200);
+
+// Clone independence.
+const c = u64_clone(m);
+assert.equal(u64_len(c), u64_len(m));
+u64_ins(c, 0n, 12345);
+assert.equal(rd(u64_get(m, slot(0n))._0), 777);
+assert.equal(rd(u64_get(c, slot(0n))._0), 12345);
+
+// Entry Vacant + Occupied.
+const eVac = u64_entry(m, 0xabcdef0123456789n);
+assert.equal(eVac.TAG, "Vacant");
+const vSlot = u64_vac_ins(eVac._0, 55);
+assert.equal(rd(vSlot), 55);
+const eOcc = u64_entry(m, 0xabcdef0123456789n);
+assert.equal(eOcc.TAG, "Occupied");
+const oSlot = u64_occ_gm(eOcc._0);
+oSlot.$b[oSlot.$o] = 88;
+assert.equal(rd(u64_get(m, slot(0xabcdef0123456789n))._0), 88);
+
+// Iter + exact len/size_hint + full 64-bit key reconstruction.
+const it = u64_iter(m);
+const expectedLen = u64_len(m);
+assert.equal(u64_iter_len(it), expectedLen);
+let count = 0;
+let sawMax = false;
+for (;;) {
+  const rem = u64_iter_len(it);
+  const sh = u64_iter_sh(it);
+  assert.equal(sh[0], rem);
+  assert.deepEqual(sh[1], { TAG: "Some", _0: rem });
+  const nxt = u64_iter_next(it);
+  if (nxt.TAG === "None") break;
+  const k = rd(nxt._0[0]);
+  const v = rd(nxt._0[1]);
+  if (k === 0xffffffffffffffffn) {
+    assert.equal(v, 999);
+    sawMax = true;
+  }
+  count++;
+}
+assert.equal(count, expectedLen);
+assert.equal(sawMax, true);
+assert.equal(u64_iter_len(it), 0);
+
+u64_clear(m);
+assert.equal(u64_len(m), 0);
+assert.equal(u64_empty(m), true);
+
+// Signed i64 keys with negative values, i64::MIN, i64::MAX and u64 values > 2^53.
+const sm = i64_new();
+const i64Min = -0x8000000000000000n;
+const i64Max = 0x7fffffffffffffffn;
+assert.deepEqual(i64_ins(sm, i64Min, 0xfedcba9876543210n), { TAG: "None" });
+assert.deepEqual(i64_ins(sm, -1n, 42n), { TAG: "None" });
+assert.deepEqual(i64_ins(sm, 0n, 0n), { TAG: "None" });
+assert.deepEqual(i64_ins(sm, i64Max, 0x123456789abcdef0n), { TAG: "None" });
+assert.equal(rd(i64_get(sm, slot(i64Min))._0), 0xfedcba9876543210n);
+assert.equal(rd(i64_get(sm, slot(-1n))._0), 42n);
+assert.equal(rd(i64_get(sm, slot(i64Max))._0), 0x123456789abcdef0n);
+assert.deepEqual(i64_rem(sm, slot(-1n)), { TAG: "Some", _0: 42n });
+assert.equal(i64_get(sm, slot(-1n)).TAG, "None");
+
+// StdHashSet<u64>.
+const s = set_new();
+assert.equal(set_ins(s, 0xffffffffffffffffn), true);
+assert.equal(set_ins(s, 0xffffffffffffffffn), false);
+assert.equal(set_has(s, slot(0xffffffffffffffffn)), true);
+assert.equal(set_rem(s, slot(0xffffffffffffffffn)), true);
+assert.equal(set_has(s, slot(0xffffffffffffffffn)), false);
+"#;
+    run_js_in_node(&fns, harness);
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end Node.js test exercising NestedStrMap map/set and live JS MapIterator cursors"
+)]
+fn nested_str_pair_map_and_set_and_live_iter_execute_in_node() {
+    let mut interns = Interns::new();
+    let unit = TypeId(1);
+    let usize_ty = TypeId(2);
+    let bool_ty = TypeId(3);
+    let u32_ty = TypeId(4);
+    let std_crate = 1u64;
+    let rs_name = interns.intern_str("RandomState");
+    let hm_name = interns.intern_str("HashMap");
+    let hs_name = interns.intern_str("HashSet");
+    let str_struct_name = interns.intern_str("String");
+    let vac_name = interns.intern_str("VacantEntry");
+    let occ_name = interns.intern_str("OccupiedEntry");
+    let v_occ = interns.intern_str("Occupied");
+    let v_vac = interns.intern_str("Vacant");
+
+    interns
+        .types
+        .insert(mk_desc(1, TypeKind::Tuple(Vec::new()), 0, false));
+    interns.types.insert(mk_desc(
+        2,
+        TypeKind::Integer {
+            signed: false,
+            width: mires_object::jir::types::IntWidth::W32,
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(mk_desc(3, TypeKind::Bool, 1, false));
+    interns.types.insert(mk_desc(
+        4,
+        TypeKind::Integer {
+            signed: false,
+            width: mires_object::jir::types::IntWidth::W32,
+        },
+        4,
+        false,
+    ));
+
+    let string_ty = TypeId(8);
+    let mut str_d = mk_desc(
+        8,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 8,
+            },
+            args: vec![],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: mires_object::jir::types::AdtKind::Struct {
+                name: str_struct_name,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    candidate: StructCandidate::String,
+                    ..StructMeta::default()
+                },
+            },
+        },
+        12,
+        true,
+    );
+    str_d.js.needs_clone = true;
+    interns.types.insert(str_d);
+
+    let pair_ty = TypeId(9);
+    let mut pair_d = mk_desc(9, TypeKind::Tuple(vec![string_ty, string_ty]), 24, true);
+    pair_d.js.needs_clone = true;
+    interns.types.insert(pair_d);
+    let pair_ref = mk_ref_desc(&mut interns, 11, pair_ty, false);
+
+    let rs_ty = TypeId(10);
+    interns.types.insert(mk_desc(
+        10,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: std_crate,
+                local_hash: 10,
+            },
+            args: vec![],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: mires_object::jir::types::AdtKind::Struct {
+                name: rs_name,
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
+            },
+        },
+        16,
+        true,
+    ));
+
+    let map_ty = TypeId(20);
+    let mut map_d = mk_desc(
+        20,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: std_crate,
+                local_hash: 20,
+            },
+            args: vec![pair_ty, u32_ty, rs_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: mires_object::jir::types::AdtKind::Struct {
+                name: hm_name,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    boundary_kind: StructBoundaryKind::StdHashMap,
+                    ..StructMeta::default()
+                },
+            },
+        },
+        24,
+        true,
+    );
+    map_d.js.needs_clone = true;
+    interns.types.insert(map_d);
+    let map_ref = mk_ref_desc(&mut interns, 21, map_ty, false);
+    let map_mut = mk_ref_desc(&mut interns, 22, map_ty, true);
+
+    let set_ty = TypeId(25);
+    let mut set_d = mk_desc(
+        25,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: std_crate,
+                local_hash: 25,
+            },
+            args: vec![pair_ty, rs_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: mires_object::jir::types::AdtKind::Struct {
+                name: hs_name,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    boundary_kind: StructBoundaryKind::StdHashSet,
+                    ..StructMeta::default()
+                },
+            },
+        },
+        24,
+        true,
+    );
+    set_d.js.needs_clone = true;
+    interns.types.insert(set_d);
+    let set_ref = mk_ref_desc(&mut interns, 26, set_ty, false);
+    let set_mut = mk_ref_desc(&mut interns, 27, set_ty, true);
+
+    let flat_str_map_ty = TypeId(28);
+    let mut flat_d = mk_desc(
+        28,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: std_crate,
+                local_hash: 28,
+            },
+            args: vec![string_ty, u32_ty, rs_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: mires_object::jir::types::AdtKind::Struct {
+                name: hm_name,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    boundary_kind: StructBoundaryKind::StdHashMap,
+                    ..StructMeta::default()
+                },
+            },
+        },
+        24,
+        true,
+    );
+    flat_d.js.needs_clone = true;
+    interns.types.insert(flat_d);
+    let flat_map_ref = mk_ref_desc(&mut interns, 29, flat_str_map_ty, false);
+    let string_ref = mk_ref_desc(&mut interns, 30, string_ty, false);
+
+    let u32_ref = mk_ref_desc(&mut interns, 31, u32_ty, false);
+    let u32_mut = mk_ref_desc(&mut interns, 32, u32_ty, true);
+    let tag_repr = EnumRepr::Wire(WireEnumRepr::Tag { fieldless: false });
+    let opt_u32 = mk_option(&mut interns, 40, u32_ty, tag_repr);
+    let opt_u32_ref = mk_option(&mut interns, 41, u32_ref, tag_repr);
+    let opt_u32_mut = mk_option(&mut interns, 42, u32_mut, tag_repr);
+    let kv_pair_ref = TypeId(43);
+    interns.types.insert(mk_desc(
+        43,
+        TypeKind::Tuple(vec![pair_ref, u32_ref]),
+        8,
+        true,
+    ));
+    let opt_kv_pair_ref = mk_option(&mut interns, 44, kv_pair_ref, tag_repr);
+    let flat_kv_ref = TypeId(45);
+    interns.types.insert(mk_desc(
+        45,
+        TypeKind::Tuple(vec![string_ref, u32_ref]),
+        8,
+        true,
+    ));
+    let opt_flat_kv_ref = mk_option(&mut interns, 46, flat_kv_ref, tag_repr);
+    let opt_usize = mk_option(&mut interns, 47, usize_ty, tag_repr);
+    let size_hint_ty = TypeId(48);
+    interns.types.insert(mk_desc(
+        48,
+        TypeKind::Tuple(vec![usize_ty, opt_usize]),
+        8,
+        true,
+    ));
+
+    let iter_ty = mk_iter_struct(&mut interns, 50, 50, pair_ty, u32_ty);
+    let iter_ref = mk_ref_desc(&mut interns, 51, iter_ty, false);
+    let iter_mut = mk_ref_desc(&mut interns, 52, iter_ty, true);
+    let flat_iter_ty = mk_iter_struct(&mut interns, 53, 53, string_ty, u32_ty);
+    let flat_iter_ref = mk_ref_desc(&mut interns, 54, flat_iter_ty, false);
+    let flat_iter_mut = mk_ref_desc(&mut interns, 55, flat_iter_ty, true);
+
+    let occ_ty = TypeId(56);
+    let vac_ty = TypeId(57);
+    for (tid, name) in [(occ_ty, occ_name), (vac_ty, vac_name)] {
+        interns.types.insert(mk_desc(
+            tid.0,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: std_crate,
+                    local_hash: tid.0 as u64,
+                },
+                args: vec![pair_ty, u32_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
+                    name,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            16,
+            true,
+        ));
+    }
+    let occ_mut = mk_ref_desc(&mut interns, 58, occ_ty, true);
+    let entry_ty = TypeId(59);
+    let mut entry_d = mk_desc(
+        59,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: std_crate,
+                local_hash: 59,
+            },
+            args: vec![pair_ty, u32_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: mires_object::jir::types::AdtKind::Enum {
+                variants: IndexVec::from(vec![
+                    VariantDescriptor {
+                        name: v_occ,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: occ_ty,
+                            offset: 0,
+                        }]),
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: v_vac,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: vac_ty,
+                            offset: 0,
+                        }]),
+                        logical_discr: 1,
+                    },
+                ]),
+                tag_layout: mires_object::jir::types::EnumTagLayout::None,
+                result_ok_variant: None,
+                tag_key: None,
+                meta: EnumMeta::default(),
+            },
+        },
+        24,
+        true,
+    );
+    entry_d.js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+    interns.types.insert(entry_d);
+
+    assert!(is_str_pair_key_map(
+        &interns.types,
+        NativeCollectionKind::StdHashMap,
+        map_ty
+    ));
+    assert!(is_str_pair_key_map(
+        &interns.types,
+        NativeCollectionKind::StdHashSet,
+        set_ty
+    ));
+
+    let nested_storage = MapStorage::NestedStrMap {
+        values: JsMapValueMode::BoxedSlot,
+        iter: JsMapIterMode::Live,
+    };
+    let live_js_storage = MapStorage::JsMap {
+        values: JsMapValueMode::BoxedSlot,
+        iter: JsMapIterMode::Live,
+    };
+    let preserve_cfg = MapLowerConfig {
+        str_repr: crate::lower::StrWireRepr::Bytes,
+        preserve_key: true,
+    };
+
+    let emit_col = |name: &str,
+                    kind: NativeCollectionKind,
+                    op: MapOp,
+                    storage: MapStorage,
+                    cfg: MapLowerConfig,
+                    args: Vec<TypeId>,
+                    ret: TypeId|
+     -> String {
+        let sig = mk_sig(args, ret);
+        let cx = LowerCx {
+            semantic: BodySemantic::Ordinary,
+            sig: &sig,
+            table: &interns.types,
+            interns: &interns,
+            element_glue: None,
+            native_string_enabled: true,
+            native_vec_enabled: true,
+            str_repr: cfg.str_repr,
+            utf16_str_enabled: false,
+        };
+        let rw = rewrite_collection_with_config(&cx, kind, op, storage, cfg)
+            .unwrap_or_else(|e| panic!("{name} ({op:?}) failed: {e:?}"));
+        jsast::stmt_to_string(&jsast::function(name, rw.parameters, rw.statements))
+    };
+    let emit_aux = |name: &str,
+                    map_ty: TypeId,
+                    aux_op: HashAuxOp,
+                    storage: MapStorage,
+                    cfg: MapLowerConfig,
+                    args: Vec<TypeId>,
+                    ret: TypeId|
+     -> String {
+        let sig = mk_sig(args, ret);
+        let cx = LowerCx {
+            semantic: BodySemantic::Ordinary,
+            sig: &sig,
+            table: &interns.types,
+            interns: &interns,
+            element_glue: None,
+            native_string_enabled: true,
+            native_vec_enabled: true,
+            str_repr: cfg.str_repr,
+            utf16_str_enabled: false,
+        };
+        let rw = rewrite_hash_aux(
+            &cx,
+            NativeCollectionKind::StdHashMap,
+            map_ty,
+            aux_op,
+            storage,
+            cfg,
+        )
+        .unwrap_or_else(|e| panic!("{name} ({aux_op:?}) failed: {e:?}"));
+        jsast::stmt_to_string(&jsast::function(name, rw.parameters, rw.statements))
+    };
+
+    let nm_iter_js = emit_col(
+        "nm_iter",
+        NativeCollectionKind::StdHashMap,
+        MapOp::Iter,
+        nested_storage,
+        preserve_cfg,
+        vec![map_ref],
+        iter_ty,
+    );
+    let flat_iter_js = emit_col(
+        "flat_iter",
+        NativeCollectionKind::StdHashMap,
+        MapOp::Iter,
+        live_js_storage,
+        preserve_cfg,
+        vec![flat_map_ref],
+        flat_iter_ty,
+    );
+    assert!(
+        !nm_iter_js.contains("Array.from"),
+        "Live NestedStrMap::iter must NOT use Array.from:\n{nm_iter_js}"
+    );
+    assert!(
+        !flat_iter_js.contains("Array.from")
+            && (flat_iter_js.contains(".entries()") || flat_iter_js.contains(".values()")),
+        "Live JsMap::iter must use zero-Array.from native MapIterator cursor:\n{flat_iter_js}"
+    );
+
+    let fns = vec![
+        emit_col(
+            "nm_new",
+            NativeCollectionKind::StdHashMap,
+            MapOp::New,
+            nested_storage,
+            preserve_cfg,
+            vec![],
+            map_ty,
+        ),
+        emit_col(
+            "nm_len",
+            NativeCollectionKind::StdHashMap,
+            MapOp::Len,
+            nested_storage,
+            preserve_cfg,
+            vec![map_ref],
+            usize_ty,
+        ),
+        emit_col(
+            "nm_empty",
+            NativeCollectionKind::StdHashMap,
+            MapOp::IsEmpty,
+            nested_storage,
+            preserve_cfg,
+            vec![map_ref],
+            bool_ty,
+        ),
+        emit_col(
+            "nm_ins",
+            NativeCollectionKind::StdHashMap,
+            MapOp::Insert,
+            nested_storage,
+            preserve_cfg,
+            vec![map_mut, pair_ty, u32_ty],
+            opt_u32,
+        ),
+        emit_col(
+            "nm_get",
+            NativeCollectionKind::StdHashMap,
+            MapOp::Get,
+            nested_storage,
+            preserve_cfg,
+            vec![map_ref, pair_ref],
+            opt_u32_ref,
+        ),
+        emit_col(
+            "nm_get_mut",
+            NativeCollectionKind::StdHashMap,
+            MapOp::GetMut,
+            nested_storage,
+            preserve_cfg,
+            vec![map_mut, pair_ref],
+            opt_u32_mut,
+        ),
+        emit_col(
+            "nm_has",
+            NativeCollectionKind::StdHashMap,
+            MapOp::ContainsKey,
+            nested_storage,
+            preserve_cfg,
+            vec![map_ref, pair_ref],
+            bool_ty,
+        ),
+        emit_col(
+            "nm_rem",
+            NativeCollectionKind::StdHashMap,
+            MapOp::Remove,
+            nested_storage,
+            preserve_cfg,
+            vec![map_mut, pair_ref],
+            opt_u32,
+        ),
+        emit_col(
+            "nm_clear",
+            NativeCollectionKind::StdHashMap,
+            MapOp::Clear,
+            nested_storage,
+            preserve_cfg,
+            vec![map_mut],
+            unit,
+        ),
+        emit_col(
+            "nm_clone",
+            NativeCollectionKind::StdHashMap,
+            MapOp::Clone,
+            nested_storage,
+            preserve_cfg,
+            vec![map_ref],
+            map_ty,
+        ),
+        emit_col(
+            "nm_entry",
+            NativeCollectionKind::StdHashMap,
+            MapOp::Entry,
+            nested_storage,
+            preserve_cfg,
+            vec![map_mut, pair_ty],
+            entry_ty,
+        ),
+        emit_aux(
+            "nm_vac_ins",
+            map_ty,
+            HashAuxOp::VacantInsert,
+            nested_storage,
+            preserve_cfg,
+            vec![vac_ty, u32_ty],
+            u32_mut,
+        ),
+        emit_aux(
+            "nm_occ_gm",
+            map_ty,
+            HashAuxOp::OccupiedGetMut,
+            nested_storage,
+            preserve_cfg,
+            vec![occ_mut],
+            u32_mut,
+        ),
+        nm_iter_js,
+        emit_aux(
+            "nm_iter_next",
+            map_ty,
+            HashAuxOp::IterNext(HashIterFamily::MapIter),
+            nested_storage,
+            preserve_cfg,
+            vec![iter_mut],
+            opt_kv_pair_ref,
+        ),
+        emit_aux(
+            "nm_iter_len",
+            map_ty,
+            HashAuxOp::IterLen(HashIterFamily::MapIter),
+            nested_storage,
+            preserve_cfg,
+            vec![iter_ref],
+            usize_ty,
+        ),
+        emit_aux(
+            "nm_iter_sh",
+            map_ty,
+            HashAuxOp::IterSizeHint(HashIterFamily::MapIter),
+            nested_storage,
+            preserve_cfg,
+            vec![iter_ref],
+            size_hint_ty,
+        ),
+        emit_col(
+            "ns_new",
+            NativeCollectionKind::StdHashSet,
+            MapOp::New,
+            nested_storage,
+            MapLowerConfig::default(),
+            vec![],
+            set_ty,
+        ),
+        emit_col(
+            "ns_ins",
+            NativeCollectionKind::StdHashSet,
+            MapOp::Insert,
+            nested_storage,
+            MapLowerConfig::default(),
+            vec![set_mut, pair_ty],
+            bool_ty,
+        ),
+        emit_col(
+            "ns_has",
+            NativeCollectionKind::StdHashSet,
+            MapOp::ContainsKey,
+            nested_storage,
+            MapLowerConfig::default(),
+            vec![set_ref, pair_ref],
+            bool_ty,
+        ),
+        emit_col(
+            "ns_rem",
+            NativeCollectionKind::StdHashSet,
+            MapOp::Remove,
+            nested_storage,
+            MapLowerConfig::default(),
+            vec![set_mut, pair_ref],
+            bool_ty,
+        ),
+        emit_col(
+            "ns_len",
+            NativeCollectionKind::StdHashSet,
+            MapOp::Len,
+            nested_storage,
+            MapLowerConfig::default(),
+            vec![set_ref],
+            usize_ty,
+        ),
+        flat_iter_js,
+        emit_aux(
+            "flat_iter_next",
+            flat_str_map_ty,
+            HashAuxOp::IterNext(HashIterFamily::MapIter),
+            live_js_storage,
+            preserve_cfg,
+            vec![flat_iter_mut],
+            opt_flat_kv_ref,
+        ),
+        emit_aux(
+            "flat_iter_len",
+            flat_str_map_ty,
+            HashAuxOp::IterLen(HashIterFamily::MapIter),
+            live_js_storage,
+            preserve_cfg,
+            vec![flat_iter_ref],
+            usize_ty,
+        ),
+        emit_aux(
+            "flat_iter_sh",
+            flat_str_map_ty,
+            HashAuxOp::IterSizeHint(HashIterFamily::MapIter),
+            live_js_storage,
+            preserve_cfg,
+            vec![flat_iter_ref],
+            size_hint_ty,
+        ),
+    ];
+
+    let harness = r#"
+const assert = require("assert");
+const mkS = (s, cap = s.length) => ({ s, cap });
+const mkP = (a, b, capA = a.length) => [mkS(a, capA), mkS(b)];
+const rd = (s) => s.$b[s.$o];
+
+// 1. NestedStrMap<(String, String), u32> with preserve_key=true + prototype keys.
+const m = nm_new();
+assert.equal(nm_empty(m), true);
+assert.equal(nm_len(m), 0);
+
+assert.deepEqual(nm_ins(m, mkP("ns", "a", 99), 1), { TAG: "None" });
+assert.deepEqual(nm_ins(m, mkP("ns", "b"), 2), { TAG: "None" });
+assert.deepEqual(nm_ins(m, mkP("__proto__", "constructor"), 3), { TAG: "None" });
+assert.equal(nm_len(m), 3);
+
+// Overwrite preserves original String key capacity (99) when preserve_key=true.
+assert.deepEqual(nm_ins(m, mkP("ns", "a", 2), 10), { TAG: "Some", _0: 1 });
+assert.equal(rd(nm_get(m, mkP("ns", "a"))._0), 10);
+
+// get_mut updates value in place.
+const gm = nm_get_mut(m, mkP("ns", "b"));
+assert.equal(gm.TAG, "Some");
+gm._0.$b[gm._0.$o] = 20;
+assert.equal(rd(nm_get(m, mkP("ns", "b"))._0), 20);
+
+// Entry Vacant + Occupied.
+const ev = nm_entry(m, mkP("other", "x"));
+assert.equal(ev.TAG, "Vacant");
+const evSlot = nm_vac_ins(ev._0, 40);
+assert.equal(rd(evSlot), 40);
+assert.equal(nm_len(m), 4);
+const eo = nm_entry(m, mkP("other", "x"));
+assert.equal(eo.TAG, "Occupied");
+const eoSlot = nm_occ_gm(eo._0);
+eoSlot.$b[eoSlot.$o] = 44;
+assert.equal(rd(nm_get(m, mkP("other", "x"))._0), 44);
+
+// Live zero-Array.from 2-level iterator + exact len/size_hint + preserved key cap.
+const it = nm_iter(m);
+assert.equal(nm_iter_len(it), 4);
+const seen = [];
+for (let step = 4; step >= 0; step--) {
+  assert.equal(nm_iter_len(it), step);
+  const sh = nm_iter_sh(it);
+  assert.equal(sh[0], step);
+  assert.deepEqual(sh[1], { TAG: "Some", _0: step });
+  const nxt = nm_iter_next(it);
+  if (step === 0) {
+    assert.equal(nxt.TAG, "None");
+    assert.equal(nm_iter_len(it), 0);
+  } else {
+    assert.equal(nxt.TAG, "Some");
+    const kp = nxt._0[0];
+    const v = rd(nxt._0[1]);
+    if (kp[0].s === "ns" && kp[1].s === "a") assert.equal(kp[0].cap, 99);
+    seen.push(kp[0].s + ":" + kp[1].s + "=" + v);
+  }
+}
+assert.deepEqual(seen.sort(), ["__proto__:constructor=3", "ns:a=10", "ns:b=20", "other:x=44"]);
+
+// Clone independence.
+const c = nm_clone(m);
+nm_ins(c, mkP("ns", "a"), 999);
+assert.equal(rd(nm_get(m, mkP("ns", "a"))._0), 10);
+
+// Remove cleans up empty inner maps so m.m.size drops to 0.
+assert.deepEqual(nm_rem(m, mkP("ns", "a")), { TAG: "Some", _0: 10 });
+assert.equal(m.m.has("ns"), true);
+assert.deepEqual(nm_rem(m, mkP("ns", "b")), { TAG: "Some", _0: 20 });
+assert.equal(m.m.has("ns"), false);
+assert.deepEqual(nm_rem(m, mkP("__proto__", "constructor")), { TAG: "Some", _0: 3 });
+assert.deepEqual(nm_rem(m, mkP("other", "x")), { TAG: "Some", _0: 44 });
+assert.equal(nm_len(m), 0);
+assert.equal(m.m.size, 0);
+
+// Clear resets both outer map and size.
+assert.equal(nm_len(c), 4);
+nm_clear(c);
+assert.equal(nm_len(c), 0);
+assert.equal(c.m.size, 0);
+
+// 2. NestedStrMap Set<(String, String)>.
+const s = ns_new();
+assert.equal(ns_ins(s, mkP("k0", "k1")), true);
+assert.equal(ns_ins(s, mkP("k0", "k1")), false);
+assert.equal(ns_has(s, mkP("k0", "k1")), true);
+assert.equal(ns_len(s), 1);
+assert.equal(ns_rem(s, mkP("k0", "k1")), true);
+assert.equal(ns_len(s), 0);
+assert.equal(s.m.size, 0);
+
+// 3. Direct Live JS MapIterator `{ it, n }` exact len/size_hint (preserve_key=true stores [v, orig_k]).
+const fm = new Map([
+  ["a", [[1], mkS("a", 11)]],
+  ["b", [[2], mkS("b", 22)]],
+  ["c", [[3], mkS("c", 33)]],
+]);
+const fit = flat_iter(fm);
+const gotFlat = [];
+for (let rem = 3; rem >= 0; rem--) {
+  assert.equal(flat_iter_len(fit), rem);
+  const sh = flat_iter_sh(fit);
+  assert.equal(sh[0], rem);
+  assert.deepEqual(sh[1], { TAG: "Some", _0: rem });
+  const nxt = flat_iter_next(fit);
+  if (rem === 0) {
+    assert.equal(nxt.TAG, "None");
+    assert.equal(flat_iter_len(fit), 0);
+  } else {
+    assert.equal(nxt.TAG, "Some");
+    gotFlat.push(nxt._0[0].s + ":" + nxt._0[0].cap + "=" + rd(nxt._0[1]));
+  }
+}
+assert.deepEqual(gotFlat, ["a:11=1", "b:22=2", "c:33=3"]);
+"#;
+    run_js_in_node(&fns, harness);
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "covers positive UnsafeCell<HashMap> / UnsafeCell<HostHashMap> DropGlue lowering and negative ManuallyDrop/CustomGuard/ZstDrop/MaybeUninit checks"
+)]
+fn unsafe_cell_drop_glue_peels_transparent_wrapper_and_fails_closed_on_custom_or_manually_drop() {
+    use mires_object::jir::semantic::DropGlueLoop;
+    use mires_object::jir::types::{AdtKind, DropKind, FieldIdx, FloatWidth, TransparentField};
+
+    let mut interns = Interns::new();
+    let std_crate = 1u64;
+    let mires_crate = 2u64;
+    let user_crate = 3u64;
+
+    let s_rs = interns.intern_str("RandomState");
+    let s_hm = interns.intern_str("HashMap");
+    let s_uc = interns.intern_str("UnsafeCell");
+    let s_md = interns.intern_str("ManuallyDrop");
+    let s_guard = interns.intern_str("CustomGuard");
+    let s_zst_drop = interns.intern_str("ZstDrop");
+    let s_zst_guard = interns.intern_str("ZstDropGuard");
+    let s_mu = interns.intern_str("MaybeUninit");
+    let s_drop_val = interns.intern_str("DropVal");
+    let s_host_hm = interns.intern_str("HostHashMap");
+    let s_inner = interns.intern_str("RawInner");
+    let s_val = interns.intern_str("value");
+
+    let unit = TypeId(1);
+    let usize_ty = TypeId(2);
+    let f64_ty = TypeId(3);
+    let u32_ty = TypeId(4);
+    let rs_ty = TypeId(5);
+    let hm_ty = TypeId(6);
+    let uc_hm_ty = TypeId(7);
+    let mut_uc_hm_ty = TypeId(8);
+    let drop_val_ty = TypeId(9);
+    let hm_drop_val_ty = TypeId(10);
+    let uc_hm_drop_val_ty = TypeId(11);
+    let mut_uc_hm_drop_val_ty = TypeId(12);
+    let md_hm_ty = TypeId(13);
+    let mut_md_hm_ty = TypeId(14);
+    let custom_guard_ty = TypeId(15);
+    let mut_custom_guard_ty = TypeId(16);
+    let zst_drop_ty = TypeId(17);
+    let zst_guard_ty = TypeId(18);
+    let mut_zst_guard_ty = TypeId(19);
+    let mu_hm_ty = TypeId(20);
+    let mut_mu_hm_ty = TypeId(21);
+    let raw_inner_ty = TypeId(22);
+    let host_hm_ty = TypeId(23);
+    let uc_host_hm_ty = TypeId(24);
+    let mut_uc_host_hm_ty = TypeId(25);
+
+    interns
+        .types
+        .insert(mk_desc(1, TypeKind::Tuple(Vec::new()), 0, false));
+    interns.types.insert(mk_desc(
+        2,
+        TypeKind::Integer {
+            signed: false,
+            width: mires_object::jir::types::IntWidth::W32,
+        },
+        4,
+        false,
+    ));
+    interns
+        .types
+        .insert(mk_desc(3, TypeKind::Float(FloatWidth::F64), 8, false));
+    interns.types.insert(mk_desc(
+        4,
+        TypeKind::Integer {
+            signed: false,
+            width: mires_object::jir::types::IntWidth::W32,
+        },
+        4,
+        false,
+    ));
+    interns.types.insert(mk_desc(
+        5,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: std_crate,
+                local_hash: 1,
+            },
+            args: vec![],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_rs,
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
+            },
+        },
+        16,
+        true,
+    ));
+
+    let mk_std_hm = |id: u128, v_ty: TypeId| {
+        let mut d = mk_desc(
+            id,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: std_crate,
+                    local_hash: 2,
+                },
+                args: vec![usize_ty, v_ty, rs_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_hm,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        boundary_kind: StructBoundaryKind::StdHashMap,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            24,
+            true,
+        );
+        d.layout.drop = DropKind::Own;
+        d
+    };
+    interns.types.insert(mk_std_hm(6, f64_ty));
+
+    let mk_transparent_wrap = |id: u128,
+                               name: mires_object::jir::interns::StrId,
+                               crate_id: u64,
+                               local_hash: u64,
+                               inner_ty: TypeId,
+                               peeled_ty: TypeId,
+                               drop: DropKind,
+                               extra_fields: Vec<FieldDescriptor>| {
+        let mut fields = vec![FieldDescriptor {
+            key: FieldKey::Transparent,
+            ty: inner_ty,
+            offset: 0,
+        }];
+        fields.extend(extra_fields);
+        let mut d = mk_desc(
+            id,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id,
+                    local_hash,
+                },
+                args: vec![inner_ty],
+                abi: NominalAbi::Transparent,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name,
+                    fields: IndexVec::from(fields),
+                    meta: StructMeta::default(),
+                },
+            },
+            24,
+            true,
+        );
+        d.layout.drop = drop;
+        d.js.transparent = Some(TransparentField {
+            field: FieldIdx(0),
+            ty: inner_ty,
+        });
+        d.js.peeled = peeled_ty;
+        d
+    };
+
+    // UnsafeCell<HashMap<usize, f64>> (drop-transparent: Structural drop, no own Drop).
+    interns.types.insert(mk_transparent_wrap(
+        7,
+        s_uc,
+        0,
+        10,
+        hm_ty,
+        hm_ty,
+        DropKind::Structural,
+        vec![],
+    ));
+    interns.types.insert(mk_desc(
+        8,
+        TypeKind::Reference {
+            pointee: uc_hm_ty,
+            mutable: true,
+        },
+        4,
+        false,
+    ));
+
+    // DropVal + HashMap<usize, DropVal> + UnsafeCell<HashMap<usize, DropVal>>.
+    let mut dv = mk_desc(
+        9,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: user_crate,
+                local_hash: 20,
+            },
+            args: vec![],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_drop_val,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(s_val),
+                    ty: u32_ty,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        4,
+        true,
+    );
+    dv.layout.drop = DropKind::Own;
+    interns.types.insert(dv);
+    interns.types.insert(mk_std_hm(10, drop_val_ty));
+    interns.types.insert(mk_transparent_wrap(
+        11,
+        s_uc,
+        0,
+        10,
+        hm_drop_val_ty,
+        hm_drop_val_ty,
+        DropKind::Structural,
+        vec![],
+    ));
+    interns.types.insert(mk_desc(
+        12,
+        TypeKind::Reference {
+            pointee: uc_hm_drop_val_ty,
+            mutable: true,
+        },
+        4,
+        false,
+    ));
+
+    // ManuallyDrop<HashMap<usize, DropVal>> (DropKind::None — suppresses inner Drop!).
+    interns.types.insert(mk_transparent_wrap(
+        13,
+        s_md,
+        0,
+        11,
+        hm_drop_val_ty,
+        hm_drop_val_ty,
+        DropKind::None,
+        vec![],
+    ));
+    interns.types.insert(mk_desc(
+        14,
+        TypeKind::Reference {
+            pointee: md_hm_ty,
+            mutable: true,
+        },
+        4,
+        false,
+    ));
+
+    // #[repr(transparent)] struct CustomGuard(HashMap<usize, f64>) with DropKind::Own.
+    interns.types.insert(mk_transparent_wrap(
+        15,
+        s_guard,
+        user_crate,
+        21,
+        hm_ty,
+        hm_ty,
+        DropKind::Own,
+        vec![],
+    ));
+    interns.types.insert(mk_desc(
+        16,
+        TypeKind::Reference {
+            pointee: custom_guard_ty,
+            mutable: true,
+        },
+        4,
+        false,
+    ));
+
+    // #[repr(transparent)] struct ZstDropGuard(HashMap<usize, f64>, ZstDrop) where ZstDrop has Drop.
+    let mut zst_d = mk_desc(
+        17,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: user_crate,
+                local_hash: 22,
+            },
+            args: vec![],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_zst_drop,
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
+            },
+        },
+        0,
+        false,
+    );
+    zst_d.layout = LayoutFacts::zst();
+    zst_d.layout.drop = DropKind::Own;
+    interns.types.insert(zst_d);
+    interns.types.insert(mk_transparent_wrap(
+        18,
+        s_zst_guard,
+        user_crate,
+        23,
+        hm_ty,
+        hm_ty,
+        DropKind::Structural,
+        vec![FieldDescriptor {
+            key: FieldKey::Index(1),
+            ty: zst_drop_ty,
+            offset: 0,
+        }],
+    ));
+    interns.types.insert(mk_desc(
+        19,
+        TypeKind::Reference {
+            pointee: zst_guard_ty,
+            mutable: true,
+        },
+        4,
+        false,
+    ));
+
+    // MaybeUninit<HashMap<usize, f64>> (transparent union — must NOT drop inner).
+    let mut mu_d = mk_desc(
+        20,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 0,
+                local_hash: 12,
+            },
+            args: vec![hm_ty],
+            abi: NominalAbi::Transparent,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Union {
+                name: s_mu,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: unit,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Transparent,
+                        ty: hm_ty,
+                        offset: 0,
+                    },
+                ]),
+                opaque: false,
+            },
+        },
+        24,
+        false,
+    );
+    mu_d.layout.drop = DropKind::None;
+    mu_d.js.transparent = Some(TransparentField {
+        field: FieldIdx(1),
+        ty: hm_ty,
+    });
+    mu_d.js.peeled = hm_ty;
+    mu_d.js.crosses_transparent_union = true;
+    interns.types.insert(mu_d);
+    interns.types.insert(mk_desc(
+        21,
+        TypeKind::Reference {
+            pointee: mu_hm_ty,
+            mutable: true,
+        },
+        4,
+        false,
+    ));
+
+    // UnsafeCell<HostHashMap<u32, u32>> (transparent wrapper over transparent HostHashMap).
+    interns.types.insert(mk_desc(
+        22,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: mires_crate,
+                local_hash: 1,
+            },
+            args: vec![],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::Host,
+            kind: AdtKind::Struct {
+                name: s_inner,
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
+            },
+        },
+        4,
+        true,
+    ));
+    let mut host_hm = mk_desc(
+        23,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: mires_crate,
+                local_hash: 2,
+            },
+            args: vec![u32_ty, u32_ty],
+            abi: NominalAbi::Transparent,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_host_hm,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Transparent,
+                    ty: raw_inner_ty,
+                    offset: 0,
+                }]),
+                meta: StructMeta {
+                    boundary_kind: StructBoundaryKind::HostHashMap,
+                    ..StructMeta::default()
+                },
+            },
+        },
+        4,
+        true,
+    );
+    host_hm.layout.drop = DropKind::Own;
+    host_hm.js.transparent = Some(TransparentField {
+        field: FieldIdx(0),
+        ty: raw_inner_ty,
+    });
+    host_hm.js.peeled = raw_inner_ty;
+    interns.types.insert(host_hm);
+    interns.types.insert(mk_transparent_wrap(
+        24,
+        s_uc,
+        0,
+        10,
+        host_hm_ty,
+        raw_inner_ty,
+        DropKind::Structural,
+        vec![],
+    ));
+    interns.types.insert(mk_desc(
+        25,
+        TypeKind::Reference {
+            pointee: uc_host_hm_ty,
+            mutable: true,
+        },
+        4,
+        false,
+    ));
+
+    let tier1_f64 = MapStorage::Tier1(
+        classify_tier1_layout(
+            &interns.types,
+            &interns,
+            NativeCollectionKind::StdHashMap,
+            hm_ty,
+            false,
+        )
+        .expect("HashMap<usize, f64> must classify as Tier1"),
+    );
+
+    let mk_drop_sig = |arg_ty: TypeId| Signature {
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+        arguments: vec![arg_ty],
+        result: unit,
+    };
+
+    // 1. Positive: UnsafeCell<HashMap<usize, f64>> DropGlue lowers cleanly under Tier1 and SSA.
+    assert_eq!(
+        collection_kind_of(&interns.types, uc_hm_ty),
+        Some((NativeCollectionKind::StdHashMap, hm_ty))
+    );
+    let uc_sig = mk_drop_sig(mut_uc_hm_ty);
+    let uc_cx = LowerCx {
+        semantic: BodySemantic::DropGlue {
+            ty: uc_hm_ty,
+            loop_bound: DropGlueLoop::General,
+        },
+        sig: &uc_sig,
+        table: &interns.types,
+        interns: &interns,
+        element_glue: None,
+        native_string_enabled: false,
+        native_vec_enabled: false,
+        str_repr: crate::lower::StrWireRepr::default(),
+        utf16_str_enabled: false,
+    };
+    let uc_rewrite = rewrite_collection_with_config(
+        &uc_cx,
+        NativeCollectionKind::StdHashMap,
+        MapOp::Drop,
+        tier1_f64,
+        MapLowerConfig::default(),
+    )
+    .expect("UnsafeCell<HashMap<usize, f64>> DropGlue must lower under Tier1");
+    assert_eq!(
+        uc_rewrite.statements.len(),
+        1,
+        "trivial f64 value DropGlue must lower to a no-op return"
+    );
+    let ssa_drop = try_build_ssa_op(
+        mires_object::jir::semantic::ItemId {
+            definition: DefinitionId {
+                crate_id: std_crate,
+                local_hash: 99,
+            },
+            instantiation: 99,
+        },
+        &uc_cx,
+        NativeCollectionKind::StdHashMap,
+        MapOp::Drop,
+        tier1_f64,
+        MapLowerConfig::default(),
+    );
+    assert!(
+        ssa_drop.is_some(),
+        "UnsafeCell<HashMap<usize, f64>> DropGlue must also lower to SSA no-op"
+    );
+
+    // 2. Positive: UnsafeCell<HashMap<usize, DropVal>> DropGlue lowers to element drop loop.
+    let elem_glue = crate::item::JsName::new("drop_val_glue".to_owned());
+    let uc_dv_sig = mk_drop_sig(mut_uc_hm_drop_val_ty);
+    let uc_dv_cx = LowerCx {
+        semantic: BodySemantic::DropGlue {
+            ty: uc_hm_drop_val_ty,
+            loop_bound: DropGlueLoop::General,
+        },
+        sig: &uc_dv_sig,
+        table: &interns.types,
+        interns: &interns,
+        element_glue: Some(&elem_glue),
+        native_string_enabled: false,
+        native_vec_enabled: false,
+        str_repr: crate::lower::StrWireRepr::default(),
+        utf16_str_enabled: false,
+    };
+    let uc_dv_rewrite = rewrite_collection_with_config(
+        &uc_dv_cx,
+        NativeCollectionKind::StdHashMap,
+        MapOp::Drop,
+        MapStorage::default(),
+        MapLowerConfig::default(),
+    )
+    .expect("UnsafeCell<HashMap<usize, DropVal>> DropGlue must lower with element drop loop");
+    assert!(
+        uc_dv_rewrite.item_references.contains(&elem_glue),
+        "UnsafeCell<HashMap<usize, DropVal>> DropGlue must invoke element drop glue"
+    );
+
+    // 3. Positive: UnsafeCell<HostHashMap<u32, u32>> preserves HostHashMap identity and lowers.
+    assert_eq!(
+        collection_kind_of(&interns.types, uc_host_hm_ty),
+        Some((NativeCollectionKind::HostHashMap, host_hm_ty))
+    );
+    let uc_host_sig = mk_drop_sig(mut_uc_host_hm_ty);
+    let uc_host_cx = LowerCx {
+        semantic: BodySemantic::DropGlue {
+            ty: uc_host_hm_ty,
+            loop_bound: DropGlueLoop::General,
+        },
+        sig: &uc_host_sig,
+        table: &interns.types,
+        interns: &interns,
+        element_glue: None,
+        native_string_enabled: false,
+        native_vec_enabled: false,
+        str_repr: crate::lower::StrWireRepr::default(),
+        utf16_str_enabled: false,
+    };
+    rewrite_collection_with_config(
+        &uc_host_cx,
+        NativeCollectionKind::HostHashMap,
+        MapOp::Drop,
+        MapStorage::default(),
+        MapLowerConfig::default(),
+    )
+    .expect("UnsafeCell<HostHashMap<u32, u32>> DropGlue must lower cleanly");
+
+    // 4. Negative (fail-closed): ManuallyDrop, CustomGuard (DropKind::Own), ZstDropGuard, and
+    //    MaybeUninit MUST NOT be peeled as MapOp::Drop!
+    for (label, dropped, arg_ty, glue) in [
+        (
+            "ManuallyDrop<HashMap>",
+            md_hm_ty,
+            mut_md_hm_ty,
+            Some(&elem_glue),
+        ),
+        (
+            "CustomGuard(HashMap)",
+            custom_guard_ty,
+            mut_custom_guard_ty,
+            None,
+        ),
+        (
+            "ZstDropGuard(HashMap, ZstDrop)",
+            zst_guard_ty,
+            mut_zst_guard_ty,
+            None,
+        ),
+        ("MaybeUninit<HashMap>", mu_hm_ty, mut_mu_hm_ty, None),
+    ] {
+        let sig = mk_drop_sig(arg_ty);
+        let cx = LowerCx {
+            semantic: BodySemantic::DropGlue {
+                ty: dropped,
+                loop_bound: DropGlueLoop::General,
+            },
+            sig: &sig,
+            table: &interns.types,
+            interns: &interns,
+            element_glue: glue,
+            native_string_enabled: false,
+            native_vec_enabled: false,
+            str_repr: crate::lower::StrWireRepr::default(),
+            utf16_str_enabled: false,
+        };
+        let res = rewrite_collection_with_config(
+            &cx,
+            NativeCollectionKind::StdHashMap,
+            MapOp::Drop,
+            MapStorage::default(),
+            MapLowerConfig::default(),
+        );
+        assert!(
+            res.is_err(),
+            "{label} DropGlue MUST decline rather than skipping/forging drop semantics"
+        );
+    }
+}

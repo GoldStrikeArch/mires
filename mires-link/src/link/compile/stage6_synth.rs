@@ -11,6 +11,7 @@ use crate::lower::LoweredItem;
 use crate::opt::OptStats;
 use crate::opts::Opts;
 use crate::plan::enum_repr::EnumReprPlan;
+use crate::plan::flat_fields::FlatFieldsPlan;
 use crate::plan::flat_i64_array::FlatI64ArrayPlan;
 use crate::plan::pod_flat::PodFlatPlan;
 use crate::plan::soa_vec::SoaPlan;
@@ -56,9 +57,11 @@ pub(super) fn make_generated_link_item(
 pub(super) struct EnumClonePlans<'a> {
     pub(super) pod_flat: Option<&'a PodFlatPlan>,
     pub(super) flat_i64_array: Option<&'a FlatI64ArrayPlan>,
+    pub(super) flat_fields: Option<&'a FlatFieldsPlan>,
     pub(super) split_i64_fields: Option<&'a BTreeSet<(mires_object::jir::TypeId, u32)>>,
     pub(super) soa: Option<&'a SoaPlan>,
     pub(super) native_map_iters: Option<&'a BTreeSet<mires_object::jir::TypeId>>,
+    pub(super) string_capacity_observed: Option<bool>,
 }
 
 pub(super) struct SynthWorldMut<'a> {
@@ -87,9 +90,11 @@ pub(super) fn install_enum_clone_helpers<'a>(
             crate::lower::js::value::FlatPlans {
                 pod_flat: plans.pod_flat,
                 flat_i64_array: plans.flat_i64_array,
+                flat_fields: plans.flat_fields,
                 split_i64_fields: plans.split_i64_fields,
                 soa: plans.soa,
                 native_map_iters: plans.native_map_iters,
+                string_capacity_observed: plans.string_capacity_observed,
             },
         )
     {

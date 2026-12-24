@@ -37,6 +37,7 @@ use wire::{encode_float_width, encode_int_width};
 
 use super::addr_free::AddrFreeUnsizeDep;
 use super::boxes::{BoxScanAcc, BoxedSet, FieldSlotKey};
+use super::unboxed_box::UnboxedBoxMeta;
 use super::{HeapAnalysis, NonAdtBoxKey, NonAdtElemKey, TrackedSet, ZstKey};
 
 pub(crate) use hash::hash_partition_heap_slice;
@@ -141,41 +142,44 @@ fn try_map_vec<T, U>(src: Vec<T>, mut f: impl FnMut(T) -> Option<U>) -> Option<V
 }
 
 /// Wire schema version embedded in [`PartitionHeapFacts::to_wire_bytes`].
-pub const PARTITION_HEAP_FACTS_SCHEMA: u32 = 12;
+pub const PARTITION_HEAP_FACTS_SCHEMA: u32 = 16;
 
 // Bitflags packed into `ItemHeapFact::flags`.
-const FLAG_IS_ROOT: u32 = 1 << 0;
-const FLAG_HAS_FUNC_ENTRY: u32 = 1 << 1;
-const FLAG_IS_JIR_FUNC: u32 = 1 << 2;
-const FLAG_IS_RC_OR_SYNC: u32 = 1 << 3;
-const FLAG_IS_GLOBAL_ALLOC_IMPL: u32 = 1 << 4;
-const FLAG_IS_DROP_GLUE: u32 = 1 << 5;
-const FLAG_IS_STRING_DROP_GLUE: u32 = 1 << 6;
-const FLAG_IS_GLOBAL_VEC_DROP_GLUE: u32 = 1 << 7;
-const FLAG_IS_RAW_VEC_DROP_GLUE: u32 = 1 << 8;
-const FLAG_IS_NOOP_VEC_DROP_NSTR_FALSE: u32 = 1 << 9;
-const FLAG_IS_NOOP_VEC_DROP_NSTR_TRUE: u32 = 1 << 10;
-const FLAG_BV_RAW_BYTE_DEREFS: u32 = 1 << 11;
-const FLAG_BV_SCALAR_BYTE_VIEWS: u32 = 1 << 12;
-const FLAG_HAS_INT_TO_PTR: u32 = 1 << 13;
-const FLAG_USES_STRING_INTERNALS: u32 = 1 << 14;
-const FLAG_USES_VEC_INTERNALS: u32 = 1 << 15;
-const FLAG_HAS_BYTE_RETYPE_CANDIDATE: u32 = 1 << 16;
-const FLAG_NATIVE_VEC_FROM_RAW_PARTS: u32 = 1 << 17;
-const FLAG_NATIVE_STR_INTO_BYTES: u32 = 1 << 18;
-const FLAG_NATIVE_STR_FROM_VEC: u32 = 1 << 19;
-const FLAG_FB_BYTE_RETYPE: u32 = 1 << 20;
-const FLAG_FB_RAW_ALLOC: u32 = 1 << 21;
-const FLAG_FB_BOXES: u32 = 1 << 22;
-const FLAG_FB_SATURATE_PACKED_ARR: u32 = 1 << 23;
-const FLAG_NATIVE_STR_CAPACITY: u32 = 1 << 24;
-const FLAG_HAS_RC_RETYPE: u32 = 1 << 25;
-const FLAG_BV_RAW_ALLOC_CANDIDATE: u32 = 1 << 26;
-const FLAG_HAS_PTR_MASK_OR_BITOP: u32 = 1 << 27;
-const FLAG_HAS_OVER_ALIGNED: u32 = 1 << 28;
-const FLAG_HAS_MIXED_SCALAR_RETYPE: u32 = 1 << 29;
-const FLAG_BV_CATCH_UNWIND_CHECKS: u32 = 1 << 30;
-const ALL_VALID_FLAGS: u32 = (1 << 31) - 1;
+const FLAG_IS_ROOT: u64 = 1 << 0;
+const FLAG_HAS_FUNC_ENTRY: u64 = 1 << 1;
+const FLAG_IS_JIR_FUNC: u64 = 1 << 2;
+const FLAG_IS_RC_OR_SYNC: u64 = 1 << 3;
+const FLAG_IS_GLOBAL_ALLOC_IMPL: u64 = 1 << 4;
+const FLAG_IS_DROP_GLUE: u64 = 1 << 5;
+const FLAG_IS_STRING_DROP_GLUE: u64 = 1 << 6;
+const FLAG_IS_GLOBAL_VEC_DROP_GLUE: u64 = 1 << 7;
+const FLAG_IS_RAW_VEC_DROP_GLUE: u64 = 1 << 8;
+const FLAG_IS_NOOP_VEC_DROP_NSTR_FALSE: u64 = 1 << 9;
+const FLAG_IS_NOOP_VEC_DROP_NSTR_TRUE: u64 = 1 << 10;
+const FLAG_BV_RAW_BYTE_DEREFS: u64 = 1 << 11;
+const FLAG_BV_SCALAR_BYTE_VIEWS: u64 = 1 << 12;
+const FLAG_HAS_INT_TO_PTR: u64 = 1 << 13;
+const FLAG_USES_STRING_INTERNALS: u64 = 1 << 14;
+const FLAG_USES_VEC_INTERNALS: u64 = 1 << 15;
+const FLAG_HAS_BYTE_RETYPE_CANDIDATE: u64 = 1 << 16;
+const FLAG_NATIVE_VEC_FROM_RAW_PARTS: u64 = 1 << 17;
+const FLAG_NATIVE_STR_INTO_BYTES: u64 = 1 << 18;
+const FLAG_NATIVE_STR_FROM_VEC: u64 = 1 << 19;
+const FLAG_FB_BYTE_RETYPE: u64 = 1 << 20;
+const FLAG_FB_RAW_ALLOC: u64 = 1 << 21;
+const FLAG_FB_BOXES: u64 = 1 << 22;
+const FLAG_FB_SATURATE_PACKED_ARR: u64 = 1 << 23;
+const FLAG_NATIVE_STR_CAPACITY: u64 = 1 << 24;
+const FLAG_HAS_RC_RETYPE: u64 = 1 << 25;
+const FLAG_BV_RAW_ALLOC_CANDIDATE: u64 = 1 << 26;
+const FLAG_HAS_PTR_MASK_OR_BITOP: u64 = 1 << 27;
+const FLAG_HAS_OVER_ALIGNED: u64 = 1 << 28;
+const FLAG_HAS_MIXED_SCALAR_RETYPE: u64 = 1 << 29;
+const FLAG_BV_CATCH_UNWIND_CHECKS: u64 = 1 << 30;
+const FLAG_WEAK_GETRANDOM_FALLBACK: u64 = 1 << 31;
+const FLAG_FB_SATURATE_UNBOXED_BOX: u64 = 1 << 32;
+const FLAG_HAS_REACT_MEMO_ANCHOR: u64 = 1 << 33;
+const ALL_VALID_FLAGS: u64 = (1u64 << 34) - 1;
 
 const DROP_SKIP_NSTR: u8 = 1 << 0;
 const DROP_SKIP_NVEC: u8 = 1 << 1;
@@ -479,7 +483,7 @@ impl PartRawAllocSummary {
 struct ItemHeapFact {
     name: u32,
     kind: ItemKind,
-    flags: u32,
+    flags: u64,
     std_op: Option<StandardOperation>,
     item_refs: Vec<u32>,
     dead_intrinsic_fallbacks: Vec<u32>,
@@ -497,7 +501,7 @@ struct ItemHeapFact {
 
 impl ItemHeapFact {
     #[inline]
-    const fn has_flag(&self, bit: u32) -> bool {
+    const fn has_flag(&self, bit: u64) -> bool {
         (self.flags & bit) != 0
     }
 
@@ -603,6 +607,8 @@ pub struct PartitionHeapFacts {
     pub referenced_non_adt_keys: Vec<NonAdtBoxKey>,
     pub referenced_zst_keys: Vec<ZstKey>,
     pub referenced_arr_vec_types: Vec<TypeId>,
+    pub referenced_smi_vec_types: Vec<TypeId>,
+    pub referenced_unboxed_box_types: Vec<TypeId>,
     /// Per-item `(specific Vec<T, Global> types, all_vecs_flag)` whose internals are accessed.
     vec_int_types: BTreeMap<u32, (Vec<TypeId>, bool)>,
     /// Per-item peeled `RcInner<[T]>`/`[T]`/`str` types targeted by `retype_rc`.
@@ -620,6 +626,19 @@ pub struct PartitionHeapFacts {
     offset0_only_params: BTreeMap<u32, Vec<PartOffset0ParamSummary>>,
     /// Discovered stdlib (`core`/`alloc`/`std`) crate IDs for `core::fmt::rt::ArgumentType`.
     std_crate_ids: Vec<u64>,
+    /// Per-item `Vec<i32>`/`Vec<u32>` types contained in recursive or `Rc`/`Arc`-shared ADTs
+    /// discovered in the item's `TypeTable`.
+    smi_arr_adt_contained: BTreeMap<u32, Vec<TypeId>>,
+    /// Per-item `Vec<i32>`/`Vec<u32>` types cloned via `Vec::clone`/`[T]::to_vec`.
+    smi_arr_cloned: BTreeMap<u32, Vec<TypeId>>,
+    /// Per-item `Vec<i32>`/`Vec<u32>` types disqualified from `PACKED_SMI` JS `Array` storage.
+    smi_arr_disqualified: BTreeMap<u32, Vec<TypeId>>,
+    /// Per-item eligible unboxed `Box<T, Global>` candidates and static drop/pointee metadata.
+    unboxed_box_candidates: BTreeMap<u32, Vec<(TypeId, UnboxedBoxMeta)>>,
+    /// Per-item `Box<T, Global>` types disqualified from unboxed bare-object lowering.
+    unboxed_box_disqualified: BTreeMap<u32, Vec<TypeId>>,
+    /// Per-item `Vec<T, Global>` types disqualified from bare JS `Array` erasure.
+    bare_arr_disqualified: BTreeMap<u32, Vec<TypeId>>,
 }
 
 /// Result of whole-program [`ByteViewPlan`] and [`HeapAnalysis`] solving from merged

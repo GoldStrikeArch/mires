@@ -22,6 +22,7 @@ pub use crate::events::{
 };
 pub use crate::hooks::{make_state_init_thunk, use_state_with_thunk, StateInitThunk};
 pub use crate::memo_cache::{memo_sentinel, MemoCache};
+#[cfg(feature = "ssr")]
 pub use crate::ssr::{
     escape_html_str, ssr_add, ssr_attr_bool, ssr_attr_data_aria, ssr_attr_normal, ssr_attr_style,
     ssr_child, ssr_html_element, ssr_html_from_str, ssr_html_node, ssr_join_child,
@@ -30,6 +31,7 @@ pub use crate::ssr::{
 pub use crate::style::{IntoStyle, Style};
 
 /// Immediately aborts an active compiled SSR pass and falls back to `react-dom/server`.
+#[cfg(feature = "ssr")]
 #[inline(always)]
 pub fn ssr_bailout() -> ! {
     crate::ssr::bailout_to_react_ssr()
@@ -52,7 +54,7 @@ mires::js_bindings! {
     fn js_object_assign(target: mires::JsValue, source: mires::JsValue) -> mires::JsValue;
 }
 
-#[cfg(mires)]
+#[cfg(all(mires, feature = "ssr"))]
 mires::js_bindings! {
     #[js(new = "Map", global)]
     pub(crate) fn js_map_new() -> mires::JsValue;
@@ -121,10 +123,11 @@ mod jsx_impl {
     }
 
     #[inline(always)]
-    fn direct_element(
+    fn direct_element_with_ref(
         el_type: mires::JsValue,
         props: mires::JsObject,
         key: mires::JsValue,
+        el_ref: mires::JsValue,
     ) -> Element {
         Element::from_value_unchecked(
             mires::js_obj5(
@@ -135,12 +138,21 @@ mod jsx_impl {
                 "key",
                 key,
                 "ref",
-                mires::JsValue::null(),
+                el_ref,
                 "props",
                 props.as_value(),
             )
             .as_value(),
         )
+    }
+
+    #[inline(always)]
+    fn direct_element(
+        el_type: mires::JsValue,
+        props: mires::JsObject,
+        key: mires::JsValue,
+    ) -> Element {
+        direct_element_with_ref(el_type, props, key, mires::JsValue::null())
     }
 
     #[inline(always)]
@@ -167,20 +179,90 @@ mod jsx_impl {
         jsx_type_keyed(mires::JsValue::erase(tag), props, key)
     }
 
+    #[inline(always)]
+    pub(super) fn jsx_tag_with_ref_direct(
+        tag: &str,
+        props: mires::JsObject,
+        el_ref: mires::JsValue,
+    ) -> Element {
+        direct_element_with_ref(
+            mires::JsValue::erase(tag),
+            props,
+            mires::JsValue::null(),
+            el_ref,
+        )
+    }
+
+    #[inline(always)]
+    pub(super) fn jsx_tag_with_ref_direct_keyed(
+        tag: &str,
+        props: mires::JsObject,
+        key: mires::JsValue,
+        el_ref: mires::JsValue,
+    ) -> Element {
+        direct_element_with_ref(
+            mires::JsValue::erase(tag),
+            props,
+            coerce_element_key(key),
+            el_ref,
+        )
+    }
+
     pub(super) use jsx_tag as jsxs_tag;
     pub(super) use jsx_tag_keyed as jsxs_tag_keyed;
+    pub(super) use jsx_tag_with_ref_direct as jsxs_tag_with_ref_direct;
+    pub(super) use jsx_tag_with_ref_direct_keyed as jsxs_tag_with_ref_direct_keyed;
     pub(super) use jsx_type as jsxs_type;
     pub(super) use jsx_type_keyed as jsxs_type_keyed;
 }
 
 #[cfg(not(all(mires, not(debug_assertions))))]
 mod jsx_impl {
+    use super::Element;
     pub(super) use crate::element::{
         raw_fragment as fragment_type, raw_jsx_tag as jsx_tag, raw_jsx_tag_keyed as jsx_tag_keyed,
         raw_jsx_type as jsx_type, raw_jsx_type_keyed as jsx_type_keyed, raw_jsxs_tag as jsxs_tag,
         raw_jsxs_tag_keyed as jsxs_tag_keyed, raw_jsxs_type as jsxs_type,
         raw_jsxs_type_keyed as jsxs_type_keyed,
     };
+
+    #[inline(always)]
+    pub(super) fn jsx_tag_with_ref_direct(
+        tag: &str,
+        props: mires::JsObject,
+        _el_ref: mires::JsValue,
+    ) -> Element {
+        jsx_tag(tag, props)
+    }
+
+    #[inline(always)]
+    pub(super) fn jsx_tag_with_ref_direct_keyed(
+        tag: &str,
+        props: mires::JsObject,
+        key: mires::JsValue,
+        _el_ref: mires::JsValue,
+    ) -> Element {
+        jsx_tag_keyed(tag, props, key)
+    }
+
+    #[inline(always)]
+    pub(super) fn jsxs_tag_with_ref_direct(
+        tag: &str,
+        props: mires::JsObject,
+        _el_ref: mires::JsValue,
+    ) -> Element {
+        jsxs_tag(tag, props)
+    }
+
+    #[inline(always)]
+    pub(super) fn jsxs_tag_with_ref_direct_keyed(
+        tag: &str,
+        props: mires::JsObject,
+        key: mires::JsValue,
+        _el_ref: mires::JsValue,
+    ) -> Element {
+        jsxs_tag_keyed(tag, props, key)
+    }
 }
 
 /// Allocates a fresh empty JavaScript props object (`{}`).
@@ -223,6 +305,7 @@ pub fn text_part_js<T: IntoTextPart + ?Sized>(value: &T) -> mires::JsValue {
 }
 
 /// Converts a borrowed interpolated expression into an escaped SSR fragment for `rsx!` text literals.
+#[cfg(feature = "ssr")]
 #[inline(always)]
 #[must_use]
 pub fn text_part_ssr<T: IntoTextPart + ?Sized>(value: &T) -> SsrHtml {
@@ -650,6 +733,56 @@ impl<T> IntoOptionalProp<T> for Option<T> {
     }
 }
 
+/// Fallback tier for `rsx!` direct `ref` lowering: converts any [`IntoPropValue`] to
+/// `(props.ref, element.ref)` matching React 19's `ref !== undefined ? ref : null` rule.
+#[repr(transparent)]
+pub struct RefPropFallback<T>(core::marker::PhantomData<fn() -> T>);
+
+/// 2-tier Deref-chain probe for `rsx!` single-`ref` intrinsic elements: [`crate::hooks::NodeRef`]
+/// is always a React ref object (`{ current: ... }`, never `undefined`) so `(raw, raw)` stays
+/// branchless and render-invariant, while general `IntoPropValue` (including `Option<NodeRef>` and
+/// `JsValue`) falls back to checking `is_undefined()`.
+#[repr(transparent)]
+pub struct RefPropProbe<T>(RefPropFallback<T>);
+
+impl<T> core::ops::Deref for RefPropProbe<T> {
+    type Target = RefPropFallback<T>;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[inline(always)]
+#[must_use]
+pub fn ref_prop_probe<T>(_: &T) -> RefPropProbe<T> {
+    RefPropProbe(RefPropFallback(core::marker::PhantomData))
+}
+
+impl<T> RefPropProbe<crate::hooks::NodeRef<T>> {
+    #[inline(always)]
+    #[must_use]
+    pub fn into_ref_pair(&self, val: crate::hooks::NodeRef<T>) -> (mires::JsValue, mires::JsValue) {
+        let raw = val.as_value();
+        (raw, raw)
+    }
+}
+
+impl<T: IntoPropValue> RefPropFallback<T> {
+    #[inline(always)]
+    #[must_use]
+    pub fn into_ref_pair(&self, val: T) -> (mires::JsValue, mires::JsValue) {
+        let raw = val.into_prop_value();
+        let el_ref = if raw.is_undefined() {
+            mires::JsValue::null()
+        } else {
+            raw
+        };
+        (raw, el_ref)
+    }
+}
+
 /// Converts any [`IntoPropValue`] into a raw [`mires::JsValue`] for direct `objN` literal args.
 #[inline(always)]
 #[must_use]
@@ -814,6 +947,54 @@ pub fn jsxs_tag_with_ref_keyed(tag: &str, props: mires::JsObject, key: mires::Js
     raw_jsxs_tag_keyed(tag, props, key)
 }
 
+/// Creates an unkeyed single-ref non-spread intrinsic element (direct React 19 literal in release
+/// `mires` builds, `react/jsx-runtime`'s `jsx` in debug/native builds).
+#[inline(always)]
+#[must_use]
+pub fn jsx_tag_with_ref_direct_unkeyed(
+    tag: &str,
+    props: mires::JsObject,
+    el_ref: mires::JsValue,
+) -> Element {
+    jsx_impl::jsx_tag_with_ref_direct(tag, props, el_ref)
+}
+
+/// Creates a keyed single-ref non-spread intrinsic element (direct React 19 literal in release
+/// `mires` builds, `react/jsx-runtime`'s `jsx` in debug/native builds).
+#[inline(always)]
+#[must_use]
+pub fn jsx_tag_with_ref_direct_keyed(
+    tag: &str,
+    props: mires::JsObject,
+    key: mires::JsValue,
+    el_ref: mires::JsValue,
+) -> Element {
+    jsx_impl::jsx_tag_with_ref_direct_keyed(tag, props, key, el_ref)
+}
+
+/// Creates an unkeyed multi-child single-ref non-spread intrinsic element.
+#[inline(always)]
+#[must_use]
+pub fn jsxs_tag_with_ref_direct_unkeyed(
+    tag: &str,
+    props: mires::JsObject,
+    el_ref: mires::JsValue,
+) -> Element {
+    jsx_impl::jsxs_tag_with_ref_direct(tag, props, el_ref)
+}
+
+/// Creates a keyed multi-child single-ref non-spread intrinsic element.
+#[inline(always)]
+#[must_use]
+pub fn jsxs_tag_with_ref_direct_keyed(
+    tag: &str,
+    props: mires::JsObject,
+    key: mires::JsValue,
+    el_ref: mires::JsValue,
+) -> Element {
+    jsx_impl::jsxs_tag_with_ref_direct_keyed(tag, props, key, el_ref)
+}
+
 /// Creates an unkeyed React element for an arbitrary dynamic element type (e.g. Context provider).
 #[inline(always)]
 #[must_use]
@@ -960,7 +1141,7 @@ pub fn pack_rust_props<P: 'static>(props: P) -> mires::JsObject {
         core::mem::forget(props);
         mires::js_obj0()
     } else {
-        mires::js_obj1("__p", mires::raw_into_js(props))
+        mires::js_obj1("__p", mires::opaque_into_js(props))
     }
 }
 
@@ -969,9 +1150,9 @@ pub fn pack_rust_props<P: 'static>(props: P) -> mires::JsObject {
 #[inline(always)]
 pub fn unpack_rust_props<P: 'static, R>(raw: mires::JsValue, mut f: impl FnMut(&P) -> R) -> R {
     let val: core::mem::ManuallyDrop<P> = if core::mem::size_of::<P>() == 0 {
-        mires::raw_from_js(mires::JsValue::undefined())
+        mires::opaque_from_js(mires::JsValue::undefined())
     } else {
-        mires::raw_from_js(mires::js_prop_get(raw, "__p"))
+        mires::opaque_from_js(mires::js_prop_get(raw, "__p"))
     };
     f(&val)
 }
@@ -1034,6 +1215,7 @@ pub fn register_component_react<P>(
 
 /// Like [`register_component`], also registering the compiled direct-to-HTML SSR renderer in
 /// the module `WeakMap` registry invoked by `mires_react::server::render_to_string`.
+#[cfg(feature = "ssr")]
 #[must_use]
 pub fn register_component_with_ssr<P>(
     func: mires::JsFn<(mires::JsValue,), Element>,
@@ -1048,6 +1230,7 @@ pub fn register_component_with_ssr<P>(
 
 /// Like [`register_component_with_ssr`], opting the component out of Direct-DOM child
 /// reconciliation (`#[component(render = "react")]`).
+#[cfg(feature = "ssr")]
 #[must_use]
 pub fn register_component_react_with_ssr<P>(
     func: mires::JsFn<(mires::JsValue,), Element>,

@@ -83,6 +83,96 @@ pub(super) fn is_pure_char_callee(callee: &Expr) -> bool {
     )
 }
 
+/// Pure, non-mutating `Math.*` callees extending `ast_util::is_pure_math_callee` with standard
+/// IEEE-754 rounding/root intrinsics (`ceil`, `floor`, `trunc`, `round`, `sqrt`, `fround`,
+/// `sign`) when `Math` is not shadowed by a local binding.
+pub(super) fn is_pure_math_callee_ext(callee: &Expr, local_names: &HashSet<String>) -> bool {
+    if is_pure_math_callee(callee) {
+        return true;
+    }
+    if local_names.contains("Math") {
+        return false;
+    }
+    matches!(
+        callee,
+        Expr::Member(obj, prop)
+            if matches!(obj.as_ref(), Expr::Ident(base) if base == "Math")
+                && matches!(
+                    prop.as_str(),
+                    "ceil" | "floor" | "trunc" | "round" | "sqrt" | "fround" | "sign"
+                )
+    )
+}
+
+/// Read-only, non-throwing, non-diverging `__rt.*` helpers (derived from the single typed
+/// [`ShimHelper::effects`] registry plus window/fn-addr helpers).
+pub(super) fn is_readonly_shim_helper(helper: ShimHelper) -> bool {
+    if matches!(
+        helper,
+        ShimHelper::Unwindow | ShimHelper::ArrayRef | ShimHelper::ResolveFnAddr
+    ) {
+        return true;
+    }
+    let eff = helper.effects();
+    helper.is_callable() && !eff.writes_heap() && !eff.may_throw() && !eff.diverges()
+}
+
+/// `NativeVec` buffer growth/reservation helpers whose sole observable heap effect (outside
+/// OOM/overflow aborts) is replacing or extending `arg0.buf`.
+pub(super) fn is_nv_buf_realloc_helper(helper: ShimHelper) -> bool {
+    matches!(
+        helper,
+        ShimHelper::NvGrowOneArr
+            | ShimHelper::NvGrowU8
+            | ShimHelper::NvGrowI8
+            | ShimHelper::NvGrowU16
+            | ShimHelper::NvGrowI16
+            | ShimHelper::NvGrowU32
+            | ShimHelper::NvGrowI32
+            | ShimHelper::NvGrowF32
+            | ShimHelper::NvGrowF64
+            | ShimHelper::NvReserveArr
+            | ShimHelper::NvReserveU8
+            | ShimHelper::NvReserveI8
+            | ShimHelper::NvReserveU16
+            | ShimHelper::NvReserveI16
+            | ShimHelper::NvReserveU32
+            | ShimHelper::NvReserveI32
+            | ShimHelper::NvReserveF32
+            | ShimHelper::NvReserveF64
+    )
+}
+
+/// Returns `true` iff `expr` is guaranteed to evaluate to a finite 32-bit JS integer (so using it
+/// as a bracket key `arr[expr] = v` converts to digits / leading `-` and can NEVER equal any
+/// identifier property name such as `.buf`, `.len`, `.value`, `.x`).
+pub(super) fn expr_is_proven_int32_or_u32(expr: &Expr, int_idents: &HashSet<&str>) -> bool {
+    match expr {
+        Expr::Num(n) => {
+            n.is_finite() && n.fract() == 0.0 && *n >= -2_147_483_648.0 && *n <= 4_294_967_295.0
+        }
+        Expr::Ident(id) => int_idents.contains(id.as_str()),
+        Expr::Binary(
+            BinOp::BitOr | BinOp::BitAnd | BinOp::BitXor | BinOp::Shl | BinOp::Shr | BinOp::UShr,
+            _,
+            _,
+        ) => true,
+        Expr::Binary(BinOp::Add, l, r) => {
+            (matches!(l.as_ref(), Expr::Num(n) if *n == 0.0)
+                && expr_is_proven_int32_or_u32(r, int_idents))
+                || (matches!(r.as_ref(), Expr::Num(n) if *n == 0.0)
+                    && expr_is_proven_int32_or_u32(l, int_idents))
+        }
+        Expr::Unary(mires_jsast::jsast::UnOp::BitNot, _) => true,
+        Expr::Call(callee, _) => matches!(
+            callee.as_ref(),
+            Expr::Member(obj, prop)
+                if prop == "imul" && matches!(obj.as_ref(), Expr::Ident(base) if base == "Math")
+        ),
+        _ => false,
+    }
+}
+
 /// Sentinel inserted into `any_prop_name_written` sets whenever a dynamic `obj[key] = ...`
 /// assignment (where `key` is not a string literal) could mutate any named property.
 pub(super) const DYNAMIC_PROP_WRITE_WILDCARD: &str = "*";

@@ -2109,7 +2109,7 @@ crate-type = ["rlib"]
 
 [dependencies]
 mires = { path = "$root/mires" }
-mires-react = { path = "$root/ecosystem/mires-react" }
+mires-react = { path = "$root/ecosystem/mires-react", features = ["ssr"] }
 mires-web = { path = "$root/ecosystem/mires-web" }
 EOF
 cp "$root/Cargo.lock" "$interop_dir/Cargo.lock"

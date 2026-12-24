@@ -743,16 +743,7 @@ globalThis.__rt.slice_sort_str = (buf, off, len, isNativeString) => {
 
 // Host-delegated Unicode case mapping for `alloc::str::{to_lowercase,to_uppercase}`.
 // `host_str_to_*` is called via `extern "C"` from `alloc/src/str.rs` (arguments and
-// returns cross `bstr_out`/`bstr_in`); `bstr_to_*` is used directly by native String
-// lowering with an ASCII fast path.
+// returns cross `bstr_out`/`bstr_in`); `bstr_to_*` lives in `06_utf8_bstr.js`.
 globalThis.__rt.host_str_to_lowercase = (s) => s.toLowerCase();
 globalThis.__rt.host_str_to_uppercase = (s) => s.toUpperCase();
-globalThis.__rt.bstr_to_lowercase = (s) =>
-  globalThis.__rt._bstr_is_ascii(s)
-    ? s.toLowerCase()
-    : globalThis.__rt.bstr_in(globalThis.__rt.bstr_out(s).toLowerCase());
-globalThis.__rt.bstr_to_uppercase = (s) =>
-  globalThis.__rt._bstr_is_ascii(s)
-    ? s.toUpperCase()
-    : globalThis.__rt.bstr_in(globalThis.__rt.bstr_out(s).toUpperCase());
 

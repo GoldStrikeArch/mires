@@ -1,6 +1,6 @@
 //! Fail-closed intra-function and constant-tree SoA escape/operation auditor.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::analysis::reach::{self, InterceptedOpPolicy};
 use crate::analysis::type_escape::body_mentioned_types;
@@ -11,16 +11,28 @@ use crate::jir::semantic::{
     CallSemantic, CastKind, ConstTree, DropGlue, GlobalReference, StandardOperation,
 };
 use crate::jir::types::{
-    AdtKind, AllocatorIdentity, FieldKey, RepresentationCandidate, TypeId, TypeKind, TypeTable,
+    AdtKind, AllocatorIdentity, EnumRepr, FieldIdx, FieldKey, RepresentationCandidate,
+    SpecializedEnumRepr, TypeDescriptor, TypeId, TypeKind, TypeTable, VariantIdx,
 };
 use crate::lower::js::value;
 
 use super::discover::{
     call_vec_ty, collect_any_soa_mentions, collect_soa_container_or_ptr_mentions,
     for_each_func_referenced_type, is_soa_array, is_soa_array_ptr, is_soa_elem, is_soa_elem_ptr,
-    is_soa_global_boxed_slice, is_soa_slice, is_soa_slice_ptr, is_soa_vec, place_final_ty,
+    is_soa_global_boxed_slice, is_soa_intercepted_vec_method_op, is_soa_slice, is_soa_slice_ptr,
+    is_soa_vec, place_final_ty,
 };
-use super::{soa_debug, CandidateShape, SoaChildKind};
+use super::{soa_debug, CandidateShape, SoaChildKind, SoaColIdx};
+
+/// Per-function audit outcome returned by [`SoaFuncAuditor::audit`].
+#[derive(Default)]
+pub(super) struct SoaFuncAuditOutcome {
+    pub(super) disqualified: BTreeSet<TypeId>,
+    pub(super) non_from_array_arr_cands: BTreeSet<TypeId>,
+    pub(super) const_array_cands: BTreeSet<TypeId>,
+    pub(super) zero_niche_col_view_blocked: BTreeSet<(TypeId, SoaColIdx)>,
+    pub(super) zero_niche_raw_view_blocked: BTreeSet<(TypeId, SoaColIdx)>,
+}
 
 /// Fail-closed intra-function SoA auditor for one JIR-R [`Func`].
 pub(super) struct SoaFuncAuditor<'a> {
@@ -30,6 +42,7 @@ pub(super) struct SoaFuncAuditor<'a> {
     pub(super) interns: &'a Interns,
     pub(super) table: &'a BTreeMap<JsName, LinkItem>,
     pub(super) direct_ok_fns: &'a HashSet<&'a str>,
+    pub(super) repr_opaque_ok_fns: &'a HashMap<&'a str, BTreeSet<TypeId>>,
     pub(super) op_policy: InterceptedOpPolicy,
     pub(super) candidates: &'a BTreeMap<TypeId, CandidateShape>,
     pub(super) touching_types: &'a HashSet<TypeId>,
@@ -41,6 +54,7 @@ pub(super) struct PlaceViewAuditSite<'a> {
     pub(super) root: Root,
     pub(super) path: &'a [Proj],
     pub(super) result: Option<ValueId>,
+    pub(super) is_raw: bool,
 }
 
 struct FuncViewIndex<'a> {
@@ -48,6 +62,8 @@ struct FuncViewIndex<'a> {
     soa_boxed_roots: &'a BTreeSet<(bool, u32)>,
     sub_views: &'a BTreeMap<ValueId, (TypeId, Vec<u32>)>,
 }
+
+type ZeroNicheViewRecord = (TypeId, SoaColIdx, Option<ValueId>);
 
 impl SoaFuncAuditor<'_> {
     #[inline]
@@ -64,20 +80,21 @@ impl SoaFuncAuditor<'_> {
         }
     }
 
-    pub(super) fn audit(&self) -> BTreeSet<TypeId> {
-        let mut to_disqualify: BTreeSet<TypeId> = BTreeSet::new();
-        self.audit_forbidden_containers(&mut to_disqualify);
-        if to_disqualify.len() == self.candidates.len() {
-            return to_disqualify;
+    pub(super) fn audit(&self) -> SoaFuncAuditOutcome {
+        let mut outcome = SoaFuncAuditOutcome::default();
+        self.audit_forbidden_containers(&mut outcome.disqualified);
+        if outcome.disqualified.len() == self.candidates.len() {
+            return outcome;
         }
-        self.audit_non_baseline_carriers(&mut to_disqualify);
-        if to_disqualify.len() == self.candidates.len() {
-            return to_disqualify;
+        self.audit_non_baseline_carriers(&mut outcome.disqualified);
+        if outcome.disqualified.len() == self.candidates.len() {
+            return outcome;
         }
 
-        // Pre-index value uses and terminator uses in dense Vecs indexed by `ValueId.0`.
+        // Pre-index value defs, uses, and terminator uses in dense Vecs indexed by `ValueId.0`.
         let n_vals = self.func.values.len();
         let mut value_uses: Vec<Vec<(RBlockId, usize)>> = vec![Vec::new(); n_vals];
+        let mut value_defs: Vec<Option<(RBlockId, usize)>> = vec![None; n_vals];
         let mut term_uses: Vec<bool> = vec![false; n_vals];
         let mut const_scalars: Vec<bool> = vec![false; n_vals];
         let mut soa_boxed_roots: BTreeSet<(bool, u32)> = BTreeSet::new();
@@ -92,6 +109,11 @@ impl SoaFuncAuditor<'_> {
                 }
             });
             for (oi, op) in block.all_ops().enumerate() {
+                if let Some(res) = op.result {
+                    if let Some(slot) = value_defs.get_mut(res.0 as usize) {
+                        *slot = Some((bi, oi));
+                    }
+                }
                 if let (
                     Some(res),
                     OpKind::Const(ConstTree::Scalar { .. } | ConstTree::Address(_)),
@@ -120,12 +142,22 @@ impl SoaFuncAuditor<'_> {
             }
         }
 
+        // 2. Audit `[T; N]` (`N > 0`) values: for `JsRef` candidates, only single-use
+        //    `OpKind::Aggregate -> optional Move -> NativeVecFromArray` is permitted (never
+        //    reaching unowned `value/zero.rs`, `value/clone.rs`, or `typed_heap.rs`). Also record
+        //    `non_from_array_arr_cands` for `ZeroNicheU32` demotion checks.
+        self.audit_fixed_arrays(&value_defs, &value_uses, &term_uses, &mut outcome);
+        if outcome.disqualified.len() == self.candidates.len() {
+            return outcome;
+        }
+
         // 3a. Discover every local BorrowView/RawView landing on a nested flattened SoA
         //     sub-aggregate (e.g. `&tokens[i].span`), closing over chained projections.
         let sub_views = self.discover_sub_views(&value_uses, &soa_boxed_roots);
 
         // 3b. Audit every op in every block (fail-closed).
         let mut bool_views: Vec<(TypeId, Option<ValueId>)> = Vec::new();
+        let mut zero_niche_views: Vec<ZeroNicheViewRecord> = Vec::new();
         let debug = soa_debug();
         let views = FuncViewIndex {
             const_scalars: &const_scalars,
@@ -135,16 +167,22 @@ impl SoaFuncAuditor<'_> {
 
         for block in &self.func.blocks {
             for op in block.all_ops() {
-                if to_disqualify.len() == self.candidates.len() {
-                    return to_disqualify;
+                if outcome.disqualified.len() == self.candidates.len() {
+                    return outcome;
                 }
-                let before_len = to_disqualify.len();
-                self.audit_op(op, &views, &mut to_disqualify, &mut bool_views);
-                if debug && to_disqualify.len() > before_len {
+                let before_len = outcome.disqualified.len();
+                self.audit_op(
+                    op,
+                    &views,
+                    &mut outcome,
+                    &mut bool_views,
+                    &mut zero_niche_views,
+                );
+                if debug && outcome.disqualified.len() > before_len {
                     let extra = self.format_debug_op_extra(op);
                     eprintln!(
                         "[soa] op in {} flagged {:?}: {:?}{}",
-                        self.fn_name, to_disqualify, op.kind, extra
+                        self.fn_name, outcome.disqualified, op.kind, extra
                     );
                 }
             }
@@ -156,7 +194,16 @@ impl SoaFuncAuditor<'_> {
             &value_uses,
             &term_uses,
             debug,
-            &mut to_disqualify,
+            &mut outcome.disqualified,
+        );
+
+        // 4a.5. Validate every SoA `ZeroNicheU32` (`Option<NonZeroU32>`) field borrow.
+        self.validate_zero_niche_views(
+            &zero_niche_views,
+            &value_uses,
+            &term_uses,
+            debug,
+            &mut outcome.zero_niche_col_view_blocked,
         );
 
         // 4b. Validate every nested flattened SoA sub-aggregate borrow (`&elem.sub` / `&mut elem.sub`).
@@ -165,42 +212,179 @@ impl SoaFuncAuditor<'_> {
             &value_uses,
             &term_uses,
             debug,
-            &mut to_disqualify,
+            &mut outcome.disqualified,
         );
 
-        to_disqualify
+        outcome
+    }
+
+    fn is_from_array_only_chain(
+        &self,
+        start_v: ValueId,
+        value_defs: &[Option<(RBlockId, usize)>],
+        value_uses: &[Vec<(RBlockId, usize)>],
+        term_uses: &[bool],
+    ) -> bool {
+        let Some((def_bi, def_oi)) = value_defs.get(start_v.0 as usize).copied().flatten() else {
+            return false;
+        };
+        let Some(def_op) = self.func.blocks[def_bi].op(def_oi) else {
+            return false;
+        };
+        let valid_def = matches!(
+            &def_op.kind,
+            OpKind::Aggregate {
+                variant: 0,
+                active_field: None,
+                ..
+            } | OpKind::Move(_)
+        );
+        if !valid_def {
+            return false;
+        }
+        let mut cur = start_v;
+        for _ in 0..8 {
+            if term_uses.get(cur.0 as usize).copied().unwrap_or(true) {
+                return false;
+            }
+            let Some(uses) = value_uses.get(cur.0 as usize) else {
+                return false;
+            };
+            let [(use_bi, use_oi)] = uses.as_slice() else {
+                return false;
+            };
+            let Some(use_op) = self.func.blocks[*use_bi].op(*use_oi) else {
+                return false;
+            };
+            match &use_op.kind {
+                OpKind::Call {
+                    semantic: CallSemantic::Standard(StandardOperation::NativeVecFromArray),
+                    args,
+                    ..
+                } if args.as_slice() == [cur] => return true,
+                OpKind::Move(inner) if *inner == cur => {
+                    let Some(next) = use_op.result else {
+                        return false;
+                    };
+                    cur = next;
+                }
+                OpKind::Const(_)
+                | OpKind::Copy(_)
+                | OpKind::Move(_)
+                | OpKind::Aggregate { .. }
+                | OpKind::Repeat { .. }
+                | OpKind::Field { .. }
+                | OpKind::SetField { .. }
+                | OpKind::Discriminant(_)
+                | OpKind::SetDiscriminant { .. }
+                | OpKind::CellAlloc(_)
+                | OpKind::CellLoad(_)
+                | OpKind::CellStore { .. }
+                | OpKind::BorrowView { .. }
+                | OpKind::RawView { .. }
+                | OpKind::SliceView { .. }
+                | OpKind::Deref(_)
+                | OpKind::StoreThrough { .. }
+                | OpKind::Binary { .. }
+                | OpKind::Unary { .. }
+                | OpKind::Cast { .. }
+                | OpKind::Call { .. }
+                | OpKind::Intrinsic { .. }
+                | OpKind::Host { .. }
+                | OpKind::Drop { .. }
+                | OpKind::Assert { .. }
+                | OpKind::SpillRead(_)
+                | OpKind::SpillWrite { .. }
+                | OpKind::NativeMap(_)
+                | OpKind::VtableEq { .. } => return false,
+            }
+        }
+        false
+    }
+
+    fn audit_fixed_arrays(
+        &self,
+        value_defs: &[Option<(RBlockId, usize)>],
+        value_uses: &[Vec<(RBlockId, usize)>],
+        term_uses: &[bool],
+        outcome: &mut SoaFuncAuditOutcome,
+    ) {
+        let mut mark_arr_cand = |ty: TypeId| {
+            if let Some((t, _)) = is_soa_array(self.types, ty, self.candidates)
+                .or_else(|| is_soa_array_ptr(self.types, ty, self.candidates))
+            {
+                outcome.non_from_array_arr_cands.insert(t);
+                if self.candidates[&t].has_js_ref_cols() {
+                    outcome.disqualified.insert(t);
+                }
+            }
+        };
+        for &arg in &self.func.sig.arguments {
+            mark_arr_cand(arg);
+        }
+        mark_arr_cand(self.func.sig.result);
+        for c in &self.func.cells {
+            mark_arr_cand(c.ty);
+        }
+        for (vi, vdef) in self.func.values.iter_enumerated() {
+            if !self.touching_types.contains(&vdef.ty) {
+                continue;
+            }
+            if let Some((t, _)) = is_soa_array_ptr(self.types, vdef.ty, self.candidates) {
+                outcome.non_from_array_arr_cands.insert(t);
+                if self.candidates[&t].has_js_ref_cols() {
+                    outcome.disqualified.insert(t);
+                }
+                continue;
+            }
+            if let Some((t, _)) = is_soa_array(self.types, vdef.ty, self.candidates) {
+                if !self.is_from_array_only_chain(vi, value_defs, value_uses, term_uses) {
+                    outcome.non_from_array_arr_cands.insert(t);
+                    if self.candidates[&t].has_js_ref_cols() {
+                        outcome.disqualified.insert(t);
+                    }
+                }
+            }
+        }
     }
 
     fn audit_op(
         &self,
         op: &Op,
         views: &FuncViewIndex<'_>,
-        to_disqualify: &mut BTreeSet<TypeId>,
+        outcome: &mut SoaFuncAuditOutcome,
         bool_views: &mut Vec<(TypeId, Option<ValueId>)>,
+        zero_niche_views: &mut Vec<ZeroNicheViewRecord>,
     ) {
+        if let OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. } = &op.kind
+        {
+            self.audit_place_view(
+                PlaceViewAuditSite {
+                    root: *root,
+                    path,
+                    result: op.result,
+                    is_raw: matches!(op.kind, OpKind::RawView { .. }),
+                },
+                views,
+                outcome,
+                bool_views,
+                zero_niche_views,
+            );
+            return;
+        }
+        let to_disqualify = &mut outcome.disqualified;
         match &op.kind {
-            OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. } => {
-                self.audit_place_view(
-                    PlaceViewAuditSite {
-                        root: *root,
-                        path,
-                        result: op.result,
-                    },
-                    views.soa_boxed_roots,
-                    views.sub_views,
-                    to_disqualify,
-                    bool_views,
-                );
-            }
+            OpKind::BorrowView { .. } | OpKind::RawView { .. } => unreachable!("handled above"),
             OpKind::Field { base, field, .. } | OpKind::SetField { base, field, .. } => {
-                if *field == 0 {
-                    if let Some(base_def) = self.func.values.get(*base) {
+                if let Some(base_def) = self.func.values.get(*base) {
+                    if *field == 0 {
                         if let Some(t) = is_soa_vec(self.types, base_def.ty, self.candidates) {
                             to_disqualify.insert(t);
                         }
                     }
                 }
             }
+            OpKind::Deref(_) | OpKind::StoreThrough { .. } => {}
             OpKind::Aggregate { ty, .. } => {
                 if let Some(t) = is_soa_vec(self.types, *ty, self.candidates)
                     .or_else(|| is_soa_global_boxed_slice(self.types, *ty, self.candidates))
@@ -211,7 +395,13 @@ impl SoaFuncAuditor<'_> {
             OpKind::Const(tree) => {
                 if let Some(res) = op.result {
                     if let Some(res_def) = self.func.values.get(res) {
-                        self.audit_const_tree(tree, res_def.ty, 0, to_disqualify);
+                        self.audit_const_tree(
+                            tree,
+                            res_def.ty,
+                            0,
+                            to_disqualify,
+                            &mut outcome.const_array_cands,
+                        );
                     }
                 }
             }
@@ -282,8 +472,6 @@ impl SoaFuncAuditor<'_> {
             | OpKind::CellAlloc(_)
             | OpKind::CellLoad(_)
             | OpKind::CellStore { .. }
-            | OpKind::Deref(_)
-            | OpKind::StoreThrough { .. }
             | OpKind::Binary { .. }
             | OpKind::Unary { .. }
             | OpKind::Assert { .. }
@@ -383,6 +571,77 @@ impl SoaFuncAuditor<'_> {
                     );
                 }
                 to_disqualify.insert(elem_ty);
+            }
+        }
+    }
+
+    pub(super) fn validate_zero_niche_views(
+        &self,
+        zero_niche_views: &[ZeroNicheViewRecord],
+        value_uses: &[Vec<(RBlockId, usize)>],
+        term_uses: &[bool],
+        debug: bool,
+        blocked: &mut BTreeSet<(TypeId, SoaColIdx)>,
+    ) {
+        for &(elem_ty, col_idx, view_opt) in zero_niche_views {
+            if blocked.contains(&(elem_ty, col_idx)) {
+                continue;
+            }
+            let Some(view_v) = view_opt else {
+                blocked.insert((elem_ty, col_idx));
+                continue;
+            };
+            if term_uses.get(view_v.0 as usize).copied().unwrap_or(false) {
+                blocked.insert((elem_ty, col_idx));
+                continue;
+            }
+            let Some(uses) = value_uses.get(view_v.0 as usize) else {
+                continue;
+            };
+            let all_direct = uses.iter().all(|&(bi, oi)| {
+                let Some(use_op) = self.func.blocks[bi].op(oi) else {
+                    return false;
+                };
+                match &use_op.kind {
+                    OpKind::Deref(p) => *p == view_v,
+                    OpKind::StoreThrough { ptr, v } => *ptr == view_v && *v != view_v,
+                    OpKind::Drop { glue, .. } => matches!(glue, DropGlue::None),
+                    OpKind::Const(_)
+                    | OpKind::Copy(_)
+                    | OpKind::Move(_)
+                    | OpKind::Aggregate { .. }
+                    | OpKind::Repeat { .. }
+                    | OpKind::Field { .. }
+                    | OpKind::SetField { .. }
+                    | OpKind::Discriminant(_)
+                    | OpKind::SetDiscriminant { .. }
+                    | OpKind::CellAlloc(_)
+                    | OpKind::CellLoad(_)
+                    | OpKind::CellStore { .. }
+                    | OpKind::BorrowView { .. }
+                    | OpKind::RawView { .. }
+                    | OpKind::SliceView { .. }
+                    | OpKind::Binary { .. }
+                    | OpKind::Unary { .. }
+                    | OpKind::Cast { .. }
+                    | OpKind::Call { .. }
+                    | OpKind::Intrinsic { .. }
+                    | OpKind::Host { .. }
+                    | OpKind::Assert { .. }
+                    | OpKind::SpillRead(_)
+                    | OpKind::SpillWrite { .. }
+                    | OpKind::NativeMap(_)
+                    | OpKind::VtableEq { .. } => false,
+                }
+            });
+            if !all_direct {
+                if debug {
+                    eprintln!(
+                        "[soa] ZeroNicheU32 field view escaped in {} for {:?} col {:?}",
+                        self.fn_name, elem_ty, col_idx
+                    );
+                }
+                blocked.insert((elem_ty, col_idx));
             }
         }
     }
@@ -704,15 +963,23 @@ impl SoaFuncAuditor<'_> {
         from_soa_elem
     }
 
-    pub(super) fn audit_place_view(
+    fn audit_place_view(
         &self,
         site: PlaceViewAuditSite<'_>,
-        soa_boxed_roots: &BTreeSet<(bool, u32)>,
-        sub_views: &BTreeMap<ValueId, (TypeId, Vec<u32>)>,
-        to_disqualify: &mut BTreeSet<TypeId>,
+        views: &FuncViewIndex<'_>,
+        outcome: &mut SoaFuncAuditOutcome,
         bool_views: &mut Vec<(TypeId, Option<ValueId>)>,
+        zero_niche_views: &mut Vec<ZeroNicheViewRecord>,
     ) {
-        let PlaceViewAuditSite { root, path, result } = site;
+        let soa_boxed_roots = views.soa_boxed_roots;
+        let sub_views = views.sub_views;
+        let to_disqualify = &mut outcome.disqualified;
+        let PlaceViewAuditSite {
+            root,
+            path,
+            result,
+            is_raw,
+        } = site;
         let Some(mut cur_ty) = self.func.root_ty(root) else {
             return;
         };
@@ -727,6 +994,7 @@ impl SoaFuncAuditor<'_> {
                 None
             };
         let mut from_soa_slice: Option<TypeId> = None;
+        let mut from_zero_niche: Option<(TypeId, SoaColIdx, bool, Option<u32>)> = None;
         let mut step_iter = path.iter();
         if let Root::Value(r) = root {
             if let Some((elem_t, base_path)) = sub_views.get(&r) {
@@ -742,6 +1010,53 @@ impl SoaFuncAuditor<'_> {
         }
 
         for step in step_iter {
+            if let Some((zn_elem, zn_col, ref mut zn_bad, ref mut zn_variant)) = from_zero_niche {
+                match step {
+                    Proj::Downcast { variant } => {
+                        let valid_some = matches!(
+                            self.types.enum_repr(self.types.peeled(cur_ty)),
+                            Some(EnumRepr::Specialized(SpecializedEnumRepr::NullNiche {
+                                some_variant,
+                                ..
+                            })) if some_variant.as_u32() == *variant
+                        );
+                        if valid_some && zn_variant.is_none() {
+                            *zn_variant = Some(*variant);
+                        } else {
+                            *zn_bad = true;
+                        }
+                    }
+                    Proj::Field {
+                        field,
+                        ty: field_ty,
+                    } => {
+                        let transparent_ok = !self.types.is_zst(*field_ty)
+                            && self
+                                .types
+                                .field(cur_ty, zn_variant.map(VariantIdx), FieldIdx(*field))
+                                .is_some_and(|fd| matches!(fd.key, FieldKey::Transparent));
+                        if transparent_ok {
+                            *zn_variant = None;
+                        } else {
+                            *zn_bad = true;
+                        }
+                        cur_ty = *field_ty;
+                    }
+                    Proj::Deref
+                    | Proj::Index(_)
+                    | Proj::ConstantIndex { .. }
+                    | Proj::Subslice { .. } => {
+                        *zn_bad = true;
+                        outcome
+                            .zero_niche_col_view_blocked
+                            .insert((zn_elem, zn_col));
+                        from_zero_niche = None;
+                    }
+                }
+                if from_zero_niche.is_some() {
+                    continue;
+                }
+            }
             match step {
                 Proj::Deref => {
                     let Some(pointee) = value::pointee_of(self.types, cur_ty) else {
@@ -809,7 +1124,7 @@ impl SoaFuncAuditor<'_> {
                         if !self.types.is_zst(*field_ty) {
                             if self
                                 .types
-                                .field(cur_ty, None, mires_object::jir::types::FieldIdx(*field))
+                                .field(cur_ty, None, FieldIdx(*field))
                                 .is_some_and(|fd| matches!(fd.key, FieldKey::Transparent))
                             {
                                 from_soa_elem = Some((elem_t, sub_path));
@@ -821,8 +1136,14 @@ impl SoaFuncAuditor<'_> {
                                 {
                                     Some(child) => match child.kind.leaf_col() {
                                         Some(col_idx) => {
-                                            if shape.fields[col_idx].scalar.is_bool() {
+                                            let scalar = shape.fields[col_idx].scalar;
+                                            if scalar.is_bool() {
                                                 bool_views.push((elem_t, result));
+                                            } else if scalar.is_zero_niche_u32() {
+                                                from_zero_niche =
+                                                    Some((elem_t, col_idx, false, None));
+                                            } else if scalar.is_js_ref() && is_raw {
+                                                to_disqualify.insert(elem_t);
                                             }
                                         }
                                         None => {
@@ -840,6 +1161,23 @@ impl SoaFuncAuditor<'_> {
                     from_soa_slice = None;
                     cur_ty = *field_ty;
                 }
+            }
+        }
+
+        if let Some((zn_elem, zn_col, zn_bad, zn_variant)) = from_zero_niche {
+            if is_raw {
+                outcome
+                    .zero_niche_col_view_blocked
+                    .insert((zn_elem, zn_col));
+                outcome
+                    .zero_niche_raw_view_blocked
+                    .insert((zn_elem, zn_col));
+            } else if zn_bad || zn_variant.is_some() {
+                outcome
+                    .zero_niche_col_view_blocked
+                    .insert((zn_elem, zn_col));
+            } else {
+                zero_niche_views.push((zn_elem, zn_col, result));
             }
         }
 
@@ -867,8 +1205,9 @@ impl SoaFuncAuditor<'_> {
         ty: TypeId,
         depth: u32,
         to_disqualify: &mut BTreeSet<TypeId>,
+        const_array_cands: &mut BTreeSet<TypeId>,
     ) {
-        audit_const_tree_with(
+        audit_const_tree_with_arrays(
             ConstTreeAuditCx {
                 table: self.table,
                 types: self.types,
@@ -881,6 +1220,7 @@ impl SoaFuncAuditor<'_> {
             ty,
             depth,
             to_disqualify,
+            Some(const_array_cands),
         );
     }
 
@@ -916,24 +1256,53 @@ impl SoaFuncAuditor<'_> {
                 if same_peeled_pointee {
                     return;
                 }
-                // `&[T; N] -> &[T]` and `&mut [T; N] -> &mut [T]` array-to-slice unsizing:
-                // - `N == 0` lowers directly to `soa::empty_slice_expr(layout)`.
-                // - `N > 0` lowers directly to `{ $b: arr, $o: 0, $l: N }` because `[T; N]` uses
-                //   `SoaCols` storage (`{ f0: TA0(N), f1: TA1(N), ... }`).
-                if let (
-                    Some(TypeKind::Reference {
-                        pointee: src_pt,
-                        mutable: src_mut,
-                    }),
-                    Some(TypeKind::Reference {
-                        pointee: dst_pt,
-                        mutable: dst_mut,
-                    }),
-                ) = (
+                // Array-to-slice unsizing (`&[E; N] -> &[E]`, `&mut [E; N] -> &mut [E]`):
+                // - When `E` is an SoA element `T`: `N == 0` lowers to `soa::empty_slice_expr`,
+                //   and `N > 0` lowers to `{ $b: arr, $o: 0, $l: N }` because `[T; N]` uses
+                //   `SoaCols` storage.
+                // - When `E` is NOT an SoA element (e.g. `Option<&T>`, `&T`, `Vec<T>`, or an outer
+                //   struct containing `T`): `[E; N]` is an ordinary JS `Array` of canonical `E`
+                //   values and unsizing never touches any SoA element buffer.
+                // Same applies to raw-pointer array-to-slice unsizing (`*const/mut [E; N] ->
+                // *const/mut [E]`) when `E` is NOT an SoA element.
+                match (
                     value::kind(self.types, self.types.peeled(from)),
                     value::kind(self.types, self.types.peeled(to)),
                 ) {
-                    if src_mut == dst_mut {
+                    (
+                        Some(TypeKind::Reference {
+                            pointee: src_pt,
+                            mutable: src_mut,
+                        }),
+                        Some(TypeKind::Reference {
+                            pointee: dst_pt,
+                            mutable: dst_mut,
+                        }),
+                    ) if src_mut == dst_mut => {
+                        if let (
+                            Some(TypeKind::Array {
+                                element: src_el, ..
+                            }),
+                            Some(TypeKind::Slice(dst_el)),
+                        ) = (
+                            value::kind(self.types, self.types.peeled(*src_pt)),
+                            value::kind(self.types, self.types.peeled(*dst_pt)),
+                        ) {
+                            if self.types.peeled(*src_el) == self.types.peeled(*dst_el) {
+                                return;
+                            }
+                        }
+                    }
+                    (
+                        Some(TypeKind::RawPointer {
+                            pointee: src_pt,
+                            mutable: src_mut,
+                        }),
+                        Some(TypeKind::RawPointer {
+                            pointee: dst_pt,
+                            mutable: dst_mut,
+                        }),
+                    ) if src_mut == dst_mut => {
                         if let (
                             Some(TypeKind::Array {
                                 element: src_el, ..
@@ -944,12 +1313,13 @@ impl SoaFuncAuditor<'_> {
                             value::kind(self.types, self.types.peeled(*dst_pt)),
                         ) {
                             if self.types.peeled(*src_el) == self.types.peeled(*dst_el)
-                                && is_soa_elem(self.types, *src_el, self.candidates).is_some()
+                                && is_soa_elem(self.types, *src_el, self.candidates).is_none()
                             {
                                 return;
                             }
                         }
                     }
+                    _ => {}
                 }
                 // Unsizing an outer struct (e.g. `&Radix4<f64>`, `Box<Radix4<f64>>`,
                 // `Arc<Radix4<f64>>`) that merely *contains* SoA fields to `dyn Trait` is sound
@@ -1081,9 +1451,22 @@ impl SoaFuncAuditor<'_> {
             match classify_audit_std_op(*std_op) {
                 SoaStdOpAudit::NativeVecOrResize => {
                     if let Some(vt) = call_vec_ty(self.func, self.types, op, *std_op, args) {
-                        if is_soa_vec(self.types, vt, self.candidates).is_some()
-                            || crate::analysis::heap::is_direct_global_vec_ty(self.types, vt)
-                        {
+                        if let Some(elem_ty) = is_soa_vec(self.types, vt, self.candidates) {
+                            if *std_op == StandardOperation::NativeVecFromElemZeroed
+                                && !self.candidates[&elem_ty].supports_zeroed()
+                            {
+                                to_disqualify.insert(elem_ty);
+                                return;
+                            }
+                            if *std_op == StandardOperation::VecResize
+                                && !self.candidates[&elem_ty].supports_soa_vec_resize(self.types)
+                            {
+                                to_disqualify.insert(elem_ty);
+                                return;
+                            }
+                            return;
+                        }
+                        if crate::analysis::heap::is_direct_global_vec_ty(self.types, vt) {
                             return;
                         }
                     }
@@ -1164,6 +1547,9 @@ impl SoaFuncAuditor<'_> {
                     // un-inlined `VecWithCapacity`, `VecPush`, `VecRangeIndex`) lower as ordinary
                     // direct Rust calls to their JIR bodies; fall through to the `direct_ok_fns`
                     // + Phase 2 body-audit check below.
+                    // Intercepted `repr_bodies` operations (e.g. `BTreeMap::get`, `HashMap::get`)
+                    // whose emitted `NativeBody` was proven opaque-safe for `t` in
+                    // `repr_opaque_ok_fns` likewise leave `t` eligible.
                     if self.op_policy.is_intercepted_call_site(*std_op) {
                         let mut touched = BTreeSet::new();
                         for &arg in args {
@@ -1177,7 +1563,22 @@ impl SoaFuncAuditor<'_> {
                             }
                         }
                         if !touched.is_empty() {
-                            to_disqualify.extend(touched);
+                            let opaque_ok = match callee {
+                                RCallee::Direct { link_name, .. } => self
+                                    .interns
+                                    .str(*link_name)
+                                    .and_then(|s| self.repr_opaque_ok_fns.get(s)),
+                                RCallee::Nop
+                                | RCallee::Virtual { .. }
+                                | RCallee::Runtime { .. }
+                                | RCallee::Foreign { .. }
+                                | RCallee::Indirect { .. } => None,
+                            };
+                            for t in touched {
+                                if !opaque_ok.is_some_and(|set| set.contains(&t)) {
+                                    to_disqualify.insert(t);
+                                }
+                            }
                             return;
                         }
                     }
@@ -1207,7 +1608,12 @@ impl SoaFuncAuditor<'_> {
                     return;
                 };
                 if !self.direct_ok_fns.contains(name_str) {
-                    to_disqualify.extend(touched);
+                    let opaque_ok = self.repr_opaque_ok_fns.get(name_str);
+                    for t in touched {
+                        if !opaque_ok.is_some_and(|set| set.contains(&t)) {
+                            to_disqualify.insert(t);
+                        }
+                    }
                 }
             }
             RCallee::Nop | RCallee::Virtual { .. } => {}
@@ -1398,6 +1804,9 @@ fn classify_audit_std_op(std_op: StandardOperation) -> SoaStdOpAudit {
         | S::NativeVecPop
         | S::NativeVecIntoBoxedSlice
         | S::VecAsSlice
+        | S::VecClear
+        | S::VecTruncate
+        | S::VecSwapRemove
         | S::VecResize => SoaStdOpAudit::NativeVecOrResize,
         S::BoxNew => SoaStdOpAudit::BoxNew,
         S::RcFromBox => SoaStdOpAudit::RcFromBox,
@@ -1418,12 +1827,20 @@ fn classify_audit_std_op(std_op: StandardOperation) -> SoaStdOpAudit {
         | S::VecLen
         | S::VecCapacity
         | S::VecPush
-        | S::VecClear
         | S::VecReserve
         | S::VecAsMutSlice
         | S::VecPop
         | S::VecIsEmpty
         | S::VecRemove
+        | S::VecInsert
+        | S::VecSplitOff
+        | S::VecAppend
+        | S::CellSwap
+        | S::SliceCopyFromSlice
+        | S::RcStrongCount
+        | S::RcGetMut
+        | S::RcMakeMut
+        | S::RcTryUnwrap
         | S::VecIndex
         | S::VecIndexMut
         | S::VecDrop
@@ -1477,8 +1894,6 @@ fn classify_audit_std_op(std_op: StandardOperation) -> SoaStdOpAudit {
         | S::VecPushMut
         | S::VecReserveExact
         | S::VecShrinkToFit
-        | S::VecTruncate
-        | S::VecSwapRemove
         | S::VecFromElem
         | S::VecExtendFromSlice
         | S::VecClone
@@ -1623,6 +2038,7 @@ fn classify_audit_std_op(std_op: StandardOperation) -> SoaStdOpAudit {
         | S::RcFromStr
         | S::RcFromString
         | S::RcSameAlloc
+        | S::RcPtrEq
         | S::NativeStrPop
         | S::SliceReverse
         | S::SliceStartsWithU16
@@ -1723,6 +2139,138 @@ pub(super) fn audit_const_tree_with(
     depth: u32,
     to_disqualify: &mut BTreeSet<TypeId>,
 ) {
+    audit_const_tree_with_arrays(cx, tree, ty, depth, to_disqualify, None);
+}
+
+fn audit_const_aggregate(
+    cx: ConstTreeAuditCx<'_>,
+    desc: &TypeDescriptor,
+    fields: &[ConstTree],
+    ty: TypeId,
+    depth: u32,
+    to_disqualify: &mut BTreeSet<TypeId>,
+    mut const_array_cands: Option<&mut BTreeSet<TypeId>>,
+) {
+    let ConstTreeAuditCx {
+        types, candidates, ..
+    } = cx;
+    match &desc.kind {
+        TypeKind::Adt {
+            kind: AdtKind::Struct {
+                fields: sfields, ..
+            },
+            ..
+        } => {
+            for (field, sub) in sfields.iter().zip(fields) {
+                audit_const_tree_with_arrays(
+                    cx,
+                    sub,
+                    field.ty,
+                    depth + 1,
+                    to_disqualify,
+                    const_array_cands.as_deref_mut(),
+                );
+            }
+        }
+        TypeKind::Adt {
+            kind: AdtKind::Union { .. },
+            ..
+        } => {
+            if !fields.is_empty() {
+                cx.collect_container_or_ptr_mentions(ty, to_disqualify);
+            }
+        }
+        TypeKind::Tuple(elems) => {
+            for (&elem, sub) in elems.iter().zip(fields) {
+                audit_const_tree_with_arrays(
+                    cx,
+                    sub,
+                    elem,
+                    depth + 1,
+                    to_disqualify,
+                    const_array_cands.as_deref_mut(),
+                );
+            }
+        }
+        TypeKind::Array { element, length } => {
+            if *length > 0 {
+                if let Some(t) = is_soa_elem(types, *element, candidates) {
+                    if candidates[&t].has_js_ref_cols()
+                        || fields.len() as u64 != *length
+                        || !fields.iter().all(|sub| {
+                            const_tree_matches_soa_shape(
+                                types,
+                                sub,
+                                &candidates[&t].root,
+                                &candidates[&t],
+                            )
+                        })
+                    {
+                        to_disqualify.insert(t);
+                        return;
+                    }
+                    if let Some(arr_set) = const_array_cands.as_deref_mut() {
+                        arr_set.insert(t);
+                    }
+                }
+            }
+            for sub in fields {
+                audit_const_tree_with_arrays(
+                    cx,
+                    sub,
+                    *element,
+                    depth + 1,
+                    to_disqualify,
+                    const_array_cands.as_deref_mut(),
+                );
+            }
+        }
+        TypeKind::Closure { upvars, .. } => {
+            for (&upvar, sub) in upvars.iter().zip(fields) {
+                audit_const_tree_with_arrays(
+                    cx,
+                    sub,
+                    upvar,
+                    depth + 1,
+                    to_disqualify,
+                    const_array_cands.as_deref_mut(),
+                );
+            }
+        }
+        TypeKind::Adt {
+            kind: AdtKind::Enum { .. } | AdtKind::Opaque,
+            ..
+        }
+        | TypeKind::Bool
+        | TypeKind::Char
+        | TypeKind::Integer { .. }
+        | TypeKind::Float(_)
+        | TypeKind::Str
+        | TypeKind::Never
+        | TypeKind::Slice(_)
+        | TypeKind::Reference { .. }
+        | TypeKind::RawPointer { .. }
+        | TypeKind::Pattern(_)
+        | TypeKind::Opaque
+        | TypeKind::FnDef { .. }
+        | TypeKind::FnPtr { .. }
+        | TypeKind::Dynamic { .. }
+        | TypeKind::Coroutine(_)
+        | TypeKind::CoroutineClosure { .. }
+        | TypeKind::Foreign(_) => {
+            cx.collect_container_or_ptr_mentions(ty, to_disqualify);
+        }
+    }
+}
+
+fn audit_const_tree_with_arrays(
+    cx: ConstTreeAuditCx<'_>,
+    tree: &ConstTree,
+    ty: TypeId,
+    depth: u32,
+    to_disqualify: &mut BTreeSet<TypeId>,
+    mut const_array_cands: Option<&mut BTreeSet<TypeId>>,
+) {
     let ConstTreeAuditCx {
         table,
         types,
@@ -1785,105 +2333,69 @@ pub(super) fn audit_const_tree_with(
     };
 
     match tree {
-        ConstTree::Aggregate(fields) => match &desc.kind {
-            TypeKind::Adt {
-                kind: AdtKind::Struct {
-                    fields: sfields, ..
-                },
-                ..
-            } => {
-                for (field, sub) in sfields.iter().zip(fields) {
-                    audit_const_tree_with(cx, sub, field.ty, depth + 1, to_disqualify);
-                }
-            }
-            TypeKind::Adt {
-                kind: AdtKind::Union { .. },
-                ..
-            } => {
-                if !fields.is_empty() {
-                    cx.collect_container_or_ptr_mentions(ty, to_disqualify);
-                }
-            }
-            TypeKind::Tuple(elems) => {
-                for (&elem, sub) in elems.iter().zip(fields) {
-                    audit_const_tree_with(cx, sub, elem, depth + 1, to_disqualify);
-                }
-            }
-            TypeKind::Array { element, length } => {
-                if *length > 0 {
-                    if let Some(t) = is_soa_elem(types, *element, candidates) {
-                        if fields.len() as u64 != *length
-                            || !fields.iter().all(|sub| {
-                                const_tree_matches_soa_shape(
-                                    types,
-                                    sub,
-                                    &candidates[&t].root,
-                                    &candidates[&t],
-                                )
-                            })
-                        {
-                            to_disqualify.insert(t);
-                            return;
-                        }
-                    }
-                }
-                for sub in fields {
-                    audit_const_tree_with(cx, sub, *element, depth + 1, to_disqualify);
-                }
-            }
-            TypeKind::Closure { upvars, .. } => {
-                for (&upvar, sub) in upvars.iter().zip(fields) {
-                    audit_const_tree_with(cx, sub, upvar, depth + 1, to_disqualify);
-                }
-            }
-            TypeKind::Adt {
-                kind: AdtKind::Enum { .. } | AdtKind::Opaque,
-                ..
-            }
-            | TypeKind::Bool
-            | TypeKind::Char
-            | TypeKind::Integer { .. }
-            | TypeKind::Float(_)
-            | TypeKind::Str
-            | TypeKind::Never
-            | TypeKind::Slice(_)
-            | TypeKind::Reference { .. }
-            | TypeKind::RawPointer { .. }
-            | TypeKind::Pattern(_)
-            | TypeKind::Opaque
-            | TypeKind::FnDef { .. }
-            | TypeKind::FnPtr { .. }
-            | TypeKind::Dynamic { .. }
-            | TypeKind::Coroutine(_)
-            | TypeKind::CoroutineClosure { .. }
-            | TypeKind::Foreign(_) => {
-                cx.collect_container_or_ptr_mentions(ty, to_disqualify);
-            }
-        },
+        ConstTree::Aggregate(fields) => {
+            audit_const_aggregate(
+                cx,
+                desc,
+                fields,
+                ty,
+                depth,
+                to_disqualify,
+                const_array_cands,
+            );
+        }
         ConstTree::ConstSlot { elements, .. } => {
             if let Some(pointee) = value::pointee_of(types, peeled) {
                 for sub in elements {
-                    audit_const_tree_with(cx, sub, pointee, depth + 1, to_disqualify);
+                    audit_const_tree_with_arrays(
+                        cx,
+                        sub,
+                        pointee,
+                        depth + 1,
+                        to_disqualify,
+                        const_array_cands.as_deref_mut(),
+                    );
                 }
             }
         }
         ConstTree::Variant { variant, fields } => {
             if let Some(vdesc) = types.variant(peeled, *variant) {
                 for (field, sub) in vdesc.fields.iter().zip(fields) {
-                    audit_const_tree_with(cx, sub, field.ty, depth + 1, to_disqualify);
+                    audit_const_tree_with_arrays(
+                        cx,
+                        sub,
+                        field.ty,
+                        depth + 1,
+                        to_disqualify,
+                        const_array_cands.as_deref_mut(),
+                    );
                 }
             }
         }
         ConstTree::Reference(inner) => {
             if let Some(pointee) = value::pointee_of(types, peeled) {
-                audit_const_tree_with(cx, inner, pointee, depth + 1, to_disqualify);
+                audit_const_tree_with_arrays(
+                    cx,
+                    inner,
+                    pointee,
+                    depth + 1,
+                    to_disqualify,
+                    const_array_cands.as_deref_mut(),
+                );
             }
         }
         ConstTree::Slice(elems) => {
             if let Some(pointee) = value::pointee_of(types, peeled) {
                 if let Some(TypeKind::Slice(elem)) = value::kind(types, types.peeled(pointee)) {
                     for sub in elems {
-                        audit_const_tree_with(cx, sub, *elem, depth + 1, to_disqualify);
+                        audit_const_tree_with_arrays(
+                            cx,
+                            sub,
+                            *elem,
+                            depth + 1,
+                            to_disqualify,
+                            const_array_cands.as_deref_mut(),
+                        );
                     }
                 }
             }
@@ -1892,9 +2404,10 @@ pub(super) fn audit_const_tree_with(
             if let GlobalReference::Function(target) = target {
                 if let Some(s) = interns.str(target.link_name) {
                     if let Some(ti) = table.get(s) {
-                        if reach::item_standard_op(ti)
-                            .is_some_and(|op| op_policy.is_intercepted_native_vec(op))
-                        {
+                        if reach::item_standard_op(ti).is_some_and(|op| {
+                            op_policy.is_intercepted_native_vec(op)
+                                || is_soa_intercepted_vec_method_op(op)
+                        }) {
                             if let (Some(ti_body), Some(ti_interns)) =
                                 (ti.jir.body(), ti.jir.interns())
                             {
@@ -1930,6 +2443,19 @@ pub(super) fn audit_const_tree_with(
     }
 }
 
+fn peel_single_non_unit_const(items: &[ConstTree]) -> Option<Option<&ConstTree>> {
+    let mut found = None;
+    for item in items {
+        if !matches!(item, ConstTree::Unit) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(item);
+        }
+    }
+    Some(found)
+}
+
 fn const_tree_matches_soa_shape(
     types: &TypeTable,
     tree: &ConstTree,
@@ -1946,23 +2472,39 @@ fn const_tree_matches_soa_shape(
         match &child.kind {
             super::SoaChildKind::Leaf { col_idx } => {
                 let mut cur = sub;
+                let scalar = shape.fields[*col_idx].scalar;
                 while let ConstTree::Aggregate(inner) = cur {
-                    let mut found = None;
-                    for item in inner {
-                        if !matches!(item, ConstTree::Unit) {
-                            if found.is_some() {
-                                return false;
-                            }
-                            found = Some(item);
-                        }
-                    }
-                    let Some(next) = found else {
+                    let Some(Some(next)) = peel_single_non_unit_const(inner) else {
                         return false;
                     };
                     cur = next;
                 }
+                if scalar.is_zero_niche_u32() {
+                    if let ConstTree::Variant {
+                        fields: vfields, ..
+                    } = cur
+                    {
+                        match peel_single_non_unit_const(vfields) {
+                            Some(None) => continue,
+                            Some(Some(mut inner)) => {
+                                while let ConstTree::Aggregate(subs) = inner {
+                                    let Some(Some(next)) = peel_single_non_unit_const(subs) else {
+                                        return false;
+                                    };
+                                    inner = next;
+                                }
+                                if !matches!(inner, ConstTree::Scalar { .. }) {
+                                    return false;
+                                }
+                                continue;
+                            }
+                            None => return false,
+                        }
+                    }
+                    return false;
+                }
                 if !matches!(cur, ConstTree::Scalar { .. }) {
-                    let _ = (&shape.fields[*col_idx], types);
+                    let _ = types;
                     return false;
                 }
             }

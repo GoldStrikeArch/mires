@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use mires_jir_ssa::repr::{Func, OpKind, RCallee, ValueId};
 use mires_object::jir::interns::Interns;
 use mires_object::jir::semantic::{
-    Body, BodySemantic, CallSemantic, CastKind, DefinitionId, DropGlue, VtableMethod,
+    Body, BodySemantic, CallSemantic, CastKind, DefinitionId, DropGlue, StandardOperation,
+    VtableMethod,
 };
 use mires_object::jir::types::TypeId;
 use mires_object::object::ItemKind;
@@ -100,7 +101,14 @@ pub(in crate::analysis::heap) fn extract_func_addr_free_ref_param_summaries(
         return Vec::new();
     }
     if let Some(BodySemantic::Standard(op)) = item.jir.semantic() {
-        if is_ever_intercepted_std_op(op) || is_rc_cell_std_op(op) {
+        // `SliceSortCmp` is NOT replaced by a synthetic runtime body: `lower/js/slice_sort.rs`
+        // lowers and calls its real JIR body directly (passing `&T` / `&T` comparator arguments).
+        // Analyze its real body just like an ordinary function so address-free comparators prove
+        // `NoAddrNoRet` on `(a, b)` and unlock direct Tier-1 `.sort()`, while keeping `SliceSort`
+        // (whose body IS replaced by the generated sorter) short-circuited.
+        if (is_ever_intercepted_std_op(op) && op != StandardOperation::SliceSortCmp)
+            || is_rc_cell_std_op(op)
+        {
             let mut out = Vec::new();
             for i in 0..func.params().len().min(DEEP_PARAM0_SLOT) {
                 match std_op_addr_free_arg_mode(op, i) {
@@ -401,7 +409,9 @@ pub(in crate::analysis::heap) fn extract_func_offset0_only_param_summaries(
         return Vec::new();
     }
     if let Some(BodySemantic::Standard(op)) = item.jir.semantic() {
-        if is_ever_intercepted_std_op(op) || is_rc_cell_std_op(op) {
+        if (is_ever_intercepted_std_op(op) && op != StandardOperation::SliceSortCmp)
+            || is_rc_cell_std_op(op)
+        {
             return Vec::new();
         }
     }
@@ -752,4 +762,232 @@ pub(in crate::analysis::heap) fn compute_addr_free_ref_params(
     jir_items: &[(&JsName, &LinkItem, &Func, &Interns)],
 ) -> AddrFreeRefParams {
     compute_addr_free_ref_params_with_vtables(jir_items, &[], &BTreeSet::new()).params
+}
+
+#[cfg(test)]
+mod slice_sort_cmp_tests {
+    use super::*;
+    use crate::item::LinkJir;
+    use mires_jir_ssa::repr::{FuncBuilder, RTerm};
+    use mires_object::index_vec::IndexVec;
+    use mires_object::item::AllocatorProvider;
+    use mires_object::jir::origin::OriginId;
+    use mires_object::jir::semantic::{AbiSignature, BinaryOp, FnBody, ItemId, Signature};
+    use mires_object::jir::types::{
+        IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts, TypeDescriptor, TypeKind,
+    };
+    use mires_object::object::Linkage;
+    use std::num::NonZeroU64;
+    use std::sync::Arc;
+
+    fn mk_cmp_fixture(
+        name: &str,
+        semantic: BodySemantic,
+        expose_addr: bool,
+    ) -> (JsName, LinkItem, Func, Interns) {
+        const T_I32: TypeId = TypeId(1);
+        const T_REF_I32: TypeId = TypeId(2);
+        const T_USIZE: TypeId = TypeId(3);
+        const T_ORD: TypeId = TypeId(4);
+        const T_RAW_I32: TypeId = TypeId(5);
+
+        let mut interns = Interns::new();
+        let mk_int = |id, signed, width, bytes| TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Integer { signed, width },
+            layout: LayoutFacts::sized(bytes, NonZeroU64::new(bytes).expect("non-zero")),
+            js: JsFacts {
+                is_indirect: false,
+                needs_clone: false,
+                shape: JsShape::Int(IntFacts { signed, width }),
+                ..JsFacts::plain(id)
+            },
+        };
+        interns.intern_type(mk_int(T_I32, true, IntWidth::W32, 4));
+        interns.intern_type(TypeDescriptor {
+            id: T_REF_I32,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: T_I32,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).expect("non-zero")),
+            js: JsFacts::plain(T_REF_I32),
+        });
+        interns.intern_type(mk_int(T_USIZE, false, IntWidth::W32, 4));
+        interns.intern_type(mk_int(T_ORD, true, IntWidth::W8, 1));
+        interns.intern_type(TypeDescriptor {
+            id: T_RAW_I32,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: T_I32,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).expect("non-zero")),
+            js: JsFacts::plain(T_RAW_I32),
+        });
+
+        let item_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 7,
+                local_hash: 77,
+            },
+            instantiation: 0,
+        };
+        let sig = Signature {
+            arguments: vec![T_USIZE, T_REF_I32, T_REF_I32],
+            result: T_ORD,
+            abi: AbiSignature {
+                parameters: 3,
+                ..AbiSignature::default()
+            },
+        };
+        let mut b = FuncBuilder::new(item_id, sig.clone());
+        let entry = FuncBuilder::ENTRY;
+        let _cap = b.param(T_USIZE, OriginId(0));
+        let pa = b.param(T_REF_I32, OriginId(0));
+        let pb = b.param(T_REF_I32, OriginId(0));
+        let ord = if expose_addr {
+            let raw_a = b.op(
+                entry,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: pa,
+                    from: T_REF_I32,
+                    to: T_RAW_I32,
+                },
+                T_RAW_I32,
+                OriginId(0),
+            );
+            let addr_a = b.op(
+                entry,
+                OpKind::Cast {
+                    kind: CastKind::PointerExposeProvenance,
+                    v: raw_a,
+                    from: T_RAW_I32,
+                    to: T_USIZE,
+                },
+                T_USIZE,
+                OriginId(0),
+            );
+            let vb = b.op(entry, OpKind::Deref(pb), T_I32, OriginId(0));
+            let vb_u = b.op(
+                entry,
+                OpKind::Cast {
+                    kind: CastKind::IntToInt,
+                    v: vb,
+                    from: T_I32,
+                    to: T_USIZE,
+                },
+                T_USIZE,
+                OriginId(0),
+            );
+            b.op(
+                entry,
+                OpKind::Binary {
+                    op: BinaryOp::Cmp,
+                    l: addr_a,
+                    r: vb_u,
+                    ty: T_USIZE,
+                },
+                T_ORD,
+                OriginId(0),
+            )
+        } else {
+            let va = b.op(entry, OpKind::Deref(pa), T_I32, OriginId(0));
+            let vb = b.op(entry, OpKind::Deref(pb), T_I32, OriginId(0));
+            b.op(
+                entry,
+                OpKind::Binary {
+                    op: BinaryOp::Cmp,
+                    l: va,
+                    r: vb,
+                    ty: T_I32,
+                },
+                T_ORD,
+                OriginId(0),
+            )
+        };
+        b.terminate(entry, RTerm::Return(Some(ord)));
+        let func = b.finish();
+
+        let body = Body::Function(FnBody {
+            item: item_id,
+            signature: sig,
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
+            semantic,
+        });
+        let js_name = JsName::new(name.to_owned());
+        let linkage = Linkage::rooted(name.into());
+        let summary =
+            crate::jir::summary::ItemSummary::synthetic_available(js_name.clone(), Some(item_id))
+                .with_kind(ItemKind::Fn)
+                .with_linkage(linkage.clone());
+        let jir = LinkJir::from_decoded(
+            summary,
+            body,
+            crate::jir::origin::OriginTable::empty(crate::jir::interns::StrId(0)),
+            Arc::new(interns.clone()),
+        );
+        let link_item = LinkItem {
+            name: js_name.clone(),
+            kind: ItemKind::Fn,
+            crate_name: "test".to_owned(),
+            debug_path: name.to_owned(),
+            js: String::new(),
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage,
+            synthesized: None,
+            map: Default::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: AllocatorProvider::Default,
+            jir,
+        };
+        (js_name, link_item, func, interns)
+    }
+
+    #[test]
+    fn slice_sort_cmp_body_is_analyzed_while_slice_sort_stays_short_circuited() {
+        let (clean_name, clean_item, clean_func, clean_interns) = mk_cmp_fixture(
+            "mires_sort_cmp_clean",
+            BodySemantic::Standard(StandardOperation::SliceSortCmp),
+            false,
+        );
+        let (addr_name, addr_item, addr_func, addr_interns) = mk_cmp_fixture(
+            "mires_sort_cmp_addr",
+            BodySemantic::Standard(StandardOperation::SliceSortCmp),
+            true,
+        );
+        let (sort_name, sort_item, sort_func, sort_interns) = mk_cmp_fixture(
+            "mires_slice_sort_body",
+            BodySemantic::Standard(StandardOperation::SliceSort),
+            false,
+        );
+
+        let solved = compute_addr_free_ref_params(&[
+            (&clean_name, &clean_item, &clean_func, &clean_interns),
+            (&addr_name, &addr_item, &addr_func, &addr_interns),
+            (&sort_name, &sort_item, &sort_func, &sort_interns),
+        ]);
+
+        assert!(
+            solved.lookup(clean_name.as_str(), 1) == StdOpArgAddrMode::NoAddrNoRet
+                && solved.lookup(clean_name.as_str(), 2) == StdOpArgAddrMode::NoAddrNoRet,
+            "clean SliceSortCmp body must prove NoAddrNoRet on both (&T, &T) params"
+        );
+        assert!(
+            solved.lookup(addr_name.as_str(), 1) != StdOpArgAddrMode::NoAddrNoRet
+                && solved.lookup(addr_name.as_str(), 2) == StdOpArgAddrMode::NoAddrNoRet,
+            "SliceSortCmp observing param 1 address must fail closed on param 1 while keeping clean param 2"
+        );
+        assert!(
+            solved.lookup(sort_name.as_str(), 1) != StdOpArgAddrMode::NoAddrNoRet
+                && solved.lookup(sort_name.as_str(), 2) != StdOpArgAddrMode::NoAddrNoRet,
+            "SliceSort itself must remain short-circuited conservatively"
+        );
+    }
 }

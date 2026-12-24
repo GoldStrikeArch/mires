@@ -14,8 +14,11 @@ use mires_jir_ssa::repr::{
 };
 use mires_object::index_vec::Idx;
 use mires_object::jir::interns::{Interns, StrId};
-use mires_object::jir::semantic::{BinaryOp, CallSemantic, CastKind, ConstTree, ItemId};
-use mires_object::jir::types::{AdtKind, TypeId, TypeKind, TypeTable};
+use mires_object::jir::semantic::{
+    BinaryOp, Body, CallSemantic, CastKind, ConstTree, GlobalReference, ItemId,
+};
+use mires_object::jir::types::{AdtKind, FieldIdx, TypeId, TypeKind, TypeTable, VariantIdx};
+use mires_object::object::ItemKind;
 
 use crate::analysis::byte_views::reachable_blocks;
 use crate::analysis::heap::HeapPlan;
@@ -24,9 +27,13 @@ use crate::jir::decline::Decline;
 use crate::lower::js::value;
 
 use super::graph::{
-    classify_raw_alloc_call, const_tree_is_pure_scalar, field_node_for_type, is_direct_ptr_or_ref,
-    single_ptr_field_tuple, ty_is_linear_storable_pointee, ty_is_numeric_raw_u8_pointee,
-    ty_is_thin_raw_ptr, ty_may_carry_ptr, PtrItemLookup, PtrSkipContext, RawAllocOpKind,
+    classify_raw_alloc_call, const_slot_static_hash, const_tree_is_pure_scalar,
+    deref_view_is_numeric_raw_u8_safe, encode_w2_static_bytes, field_node_for_type,
+    is_byte_scalar_ty, is_direct_ptr_or_ref, is_w2_direct_scalar_ref,
+    is_w2_metadata_or_addr_only_byte_slice_ref, single_ptr_field_enum, single_ptr_field_tuple,
+    static_name_hash, static_path_w2_byte_offset, ty_is_linear_storable_pointee,
+    ty_is_numeric_raw_u8_pointee, ty_is_thin_raw_ptr, ty_is_w2_byte_slice_raw_ptr,
+    ty_may_carry_ptr, PtrItemLookup, PtrSkipContext, RawAllocOpKind,
 };
 use super::{ComponentSummary, FnPtrWorld, PtrNode, PtrWorldKind, PtrWorldPlan};
 
@@ -75,6 +82,32 @@ pub fn verify_ptr_world_plan<F: Borrow<Func>>(
             continue;
         };
         if heap.skips_hook(Some(item)) {
+            continue;
+        }
+        if item.kind == ItemKind::Static {
+            let snode = PtrNode::Static {
+                name_hash: static_name_hash(name.as_str()),
+            };
+            if plan
+                .node_summary(&snode)
+                .is_some_and(|s| s.world.is_world2_linear())
+            {
+                let valid = match (item.jir.body(), item.jir.interns()) {
+                    (Some(Body::Static(sb)), Some(interns)) => {
+                        !sb.mutable
+                            && interns.types.is_indirect(sb.ty)
+                            && encode_w2_static_bytes(&interns.types, &sb.init, sb.ty).is_some()
+                    }
+                    _ => false,
+                };
+                if !valid {
+                    return Err(PtrWorldVerifyError {
+                        item: item.jir.body_item_id(),
+                        function: Some(name.as_str().to_owned()),
+                        detail: "ineligible Static item classified as World2Linear".to_owned(),
+                    });
+                }
+            }
             continue;
         }
         let func_opt = funcs
@@ -399,11 +432,237 @@ impl<'a, I: PtrItemLookup> PtrWorldVerifier<'a, I> {
         result: Option<ValueId>,
     ) -> Result<(), PtrWorldVerifyError> {
         let Some(res) = result else { return Ok(()) };
-        if self.value_carries_ptr(res)
-            && !const_tree_is_pure_scalar(tree)
-            && self.fn_world.summary_of(res).world.is_world2_linear()
-        {
-            return Err(self.err("non-scalar pointer Const classified as World2Linear"));
+        if !self.value_carries_ptr(res) || const_tree_is_pure_scalar(tree) {
+            return Ok(());
+        }
+        let Some(root_ty) = self.func.ty(res) else {
+            if self.fn_world.summary_of(res).world.is_world2_linear() {
+                return Err(
+                    self.err("non-scalar pointer Const without type classified World2Linear")
+                );
+            }
+            return Ok(());
+        };
+        let table = self.table();
+        let root_sum = self.fn_world.summary_of(res);
+        let mut stack: Vec<(&ConstTree, TypeId, ComponentSummary, u8)> =
+            vec![(tree, root_ty, root_sum, 0)];
+        while let Some((cur_tree, cur_ty, sum, depth)) = stack.pop() {
+            if !ty_may_carry_ptr(table, cur_ty, &mut self.memo)
+                || const_tree_is_pure_scalar(cur_tree)
+            {
+                continue;
+            }
+            if depth > 24 {
+                if sum.world.is_world2_linear() {
+                    return Err(self.err("deep Const classified as World2Linear"));
+                }
+                continue;
+            }
+            let peeled = table.peeled(cur_ty);
+            match cur_tree {
+                ConstTree::ConstSlot { index, elements } => {
+                    if sum.world.is_world2_linear() {
+                        let ok = ty_is_thin_raw_ptr(table, cur_ty)
+                            && value::pointee_of(table, cur_ty)
+                                .and_then(|pt| {
+                                    let (h, _, _) = const_slot_static_hash(table, pt, elements)?;
+                                    if usize::try_from(*index).ok()? > elements.len() {
+                                        return None;
+                                    }
+                                    let snode = PtrNode::Static { name_hash: h };
+                                    self.plan
+                                        .node_summary(&snode)
+                                        .filter(|s| s.world.is_world2_linear())
+                                })
+                                .is_some();
+                        if !ok {
+                            return Err(self.err("ineligible ConstSlot classified as World2Linear"));
+                        }
+                    }
+                }
+                ConstTree::Global {
+                    target: GlobalReference::Static(sref),
+                    offset,
+                } => {
+                    if sum.world.is_world2_linear() {
+                        let ok = *offset == 0
+                            && ty_is_thin_raw_ptr(table, cur_ty)
+                            && self.interns.str(sref.link_name).is_some_and(|sname| {
+                                let snode = PtrNode::Static {
+                                    name_hash: static_name_hash(sname),
+                                };
+                                self.plan
+                                    .node_summary(&snode)
+                                    .is_some_and(|s| s.world.is_world2_linear())
+                            });
+                        if !ok {
+                            return Err(
+                                self.err("ineligible Static Const classified as World2Linear")
+                            );
+                        }
+                    }
+                }
+                ConstTree::StaticField { target: sref, path } => {
+                    if sum.world.is_world2_linear() {
+                        let ok = static_path_w2_byte_offset(table, cur_ty, path).is_some()
+                            && self.interns.str(sref.link_name).is_some_and(|sname| {
+                                let snode = PtrNode::Static {
+                                    name_hash: static_name_hash(sname),
+                                };
+                                self.plan
+                                    .node_summary(&snode)
+                                    .is_some_and(|s| s.world.is_world2_linear())
+                            });
+                        if !ok {
+                            return Err(
+                                self.err("ineligible StaticField Const classified as World2Linear")
+                            );
+                        }
+                    }
+                }
+                ConstTree::Aggregate(fields) => {
+                    if let Some(desc) = table.get(cur_ty) {
+                        if let Some(inner) = desc.js.transparent {
+                            if let TypeKind::Adt {
+                                kind:
+                                    AdtKind::Struct {
+                                        fields: sfields, ..
+                                    },
+                                ..
+                            } = &desc.kind
+                            {
+                                if fields.len() == sfields.len() {
+                                    if let Some(sub) = fields.get(inner.field.as_usize()) {
+                                        stack.push((sub, inner.ty, sum, depth + 1));
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(pf) = single_ptr_field_tuple(table, peeled, &mut self.memo) {
+                        if let Some(TypeKind::Tuple(elems)) = table.get(peeled).map(|d| &d.kind) {
+                            if let (Some(ftree), Some(&fty)) =
+                                (fields.get(pf as usize), elems.get(pf as usize))
+                            {
+                                stack.push((ftree, fty, sum, depth + 1));
+                                continue;
+                            }
+                        }
+                    }
+                    match table.get(peeled).map(|d| &d.kind) {
+                        Some(TypeKind::Adt {
+                            kind:
+                                AdtKind::Struct {
+                                    fields: sfields, ..
+                                },
+                            ..
+                        }) if fields.len() == sfields.len() => {
+                            for (fi, (ftree, sf)) in fields.iter().zip(sfields).enumerate() {
+                                if !ty_may_carry_ptr(table, sf.ty, &mut self.memo) {
+                                    continue;
+                                }
+                                let fsum = field_node_for_type(table, peeled, None, fi as u32)
+                                    .and_then(|n| self.plan.node_summary(&n))
+                                    .unwrap_or(sum);
+                                stack.push((ftree, sf.ty, fsum, depth + 1));
+                            }
+                        }
+                        Some(TypeKind::Tuple(elems)) if fields.len() == elems.len() => {
+                            for (fi, (ftree, &fty)) in fields.iter().zip(elems).enumerate() {
+                                if !ty_may_carry_ptr(table, fty, &mut self.memo) {
+                                    continue;
+                                }
+                                let fsum = field_node_for_type(table, peeled, None, fi as u32)
+                                    .and_then(|n| self.plan.node_summary(&n))
+                                    .unwrap_or(sum);
+                                stack.push((ftree, fty, fsum, depth + 1));
+                            }
+                        }
+                        Some(TypeKind::Array { element, .. }) => {
+                            if ty_may_carry_ptr(table, *element, &mut self.memo) {
+                                let fsum = field_node_for_type(table, peeled, None, 0)
+                                    .and_then(|n| self.plan.node_summary(&n))
+                                    .unwrap_or(sum);
+                                for ftree in fields {
+                                    stack.push((ftree, *element, fsum, depth + 1));
+                                }
+                            }
+                        }
+                        _ => {
+                            if sum.world.is_world2_linear() {
+                                return Err(
+                                    self.err("non-scalar pointer Const classified as World2Linear")
+                                );
+                            }
+                        }
+                    }
+                }
+                ConstTree::Variant { variant, fields } => {
+                    let var_idx = variant.as_u32();
+                    if let Some(TypeKind::Adt {
+                        kind: AdtKind::Enum { variants, .. },
+                        ..
+                    }) = table.get(peeled).map(|d| &d.kind)
+                    {
+                        if let Some(vdesc) = variants.get(VariantIdx(var_idx)) {
+                            if fields.len() == vdesc.fields.len() {
+                                if let Some((pv, pf)) =
+                                    single_ptr_field_enum(table, peeled, &mut self.memo)
+                                {
+                                    if pv == var_idx {
+                                        if let (Some(ftree), Some(sf)) = (
+                                            fields.get(pf as usize),
+                                            vdesc.fields.get(FieldIdx(pf)),
+                                        ) {
+                                            stack.push((ftree, sf.ty, sum, depth + 1));
+                                        }
+                                    }
+                                    continue;
+                                }
+                                for (fi, (ftree, sf)) in
+                                    fields.iter().zip(&vdesc.fields).enumerate()
+                                {
+                                    if !ty_may_carry_ptr(table, sf.ty, &mut self.memo) {
+                                        continue;
+                                    }
+                                    let fsum = field_node_for_type(
+                                        table,
+                                        peeled,
+                                        Some(var_idx),
+                                        fi as u32,
+                                    )
+                                    .and_then(|n| self.plan.node_summary(&n))
+                                    .unwrap_or(sum);
+                                    stack.push((ftree, sf.ty, fsum, depth + 1));
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    if sum.world.is_world2_linear() {
+                        return Err(self.err("non-scalar pointer Const classified as World2Linear"));
+                    }
+                }
+                ConstTree::Unit
+                | ConstTree::Scalar { .. }
+                | ConstTree::Address(_)
+                | ConstTree::Str(_)
+                | ConstTree::Reference(_)
+                | ConstTree::Slice(_)
+                | ConstTree::SliceAddress { .. }
+                | ConstTree::Dyn { .. }
+                | ConstTree::StaticSlice { .. }
+                | ConstTree::Global {
+                    target: GlobalReference::Function(_) | GlobalReference::Type(_),
+                    ..
+                } => {
+                    if sum.world.is_world2_linear() {
+                        return Err(self.err("non-scalar pointer Const classified as World2Linear"));
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -417,19 +676,42 @@ impl<'a, I: PtrItemLookup> PtrWorldVerifier<'a, I> {
     ) -> Result<(), PtrWorldVerifyError> {
         let table = self.table();
         let peeled = table.peeled(ty);
-        let is_raw_ptr_agg = matches!(
+        let is_ptr_or_ref_agg = matches!(
             table.get(peeled).map(|d| &d.kind),
-            Some(TypeKind::RawPointer { .. })
+            Some(TypeKind::RawPointer { .. } | TypeKind::Reference { .. })
         );
-        if is_raw_ptr_agg {
-            if let (Some(&first), Some(res)) = (fields.first(), result) {
+        if is_ptr_or_ref_agg {
+            if let Some(res) = result {
                 let rs = self.fn_world.summary_of(res);
-                self.check_edge(self.fn_world.summary_of(first), rs, "RawPointer Aggregate")?;
-                if let Some(rty) = self.func.ty(res) {
-                    if rs.world.is_world2_linear() && !ty_is_thin_raw_ptr(table, rty) {
-                        return Err(self.err("World2Linear fat RawPointer Aggregate"));
+                let mut checked = false;
+                for &fv in fields {
+                    if self.value_carries_ptr(fv) {
+                        self.check_edge(self.fn_world.summary_of(fv), rs, "RawPointer Aggregate")?;
+                        checked = true;
                     }
-                    self.check_scalar_only_pointee(rs, rty, "RawPointer Aggregate")?;
+                }
+                if !checked {
+                    if let Some(&first) = fields.first() {
+                        self.check_edge(
+                            self.fn_world.summary_of(first),
+                            rs,
+                            "RawPointer Aggregate",
+                        )?;
+                    }
+                }
+                if matches!(
+                    table.get(peeled).map(|d| &d.kind),
+                    Some(TypeKind::RawPointer { .. })
+                ) {
+                    if let Some(rty) = self.func.ty(res) {
+                        if rs.world.is_world2_linear()
+                            && !ty_is_thin_raw_ptr(table, rty)
+                            && !ty_is_w2_byte_slice_raw_ptr(table, rty)
+                        {
+                            return Err(self.err("World2Linear fat RawPointer Aggregate"));
+                        }
+                        self.check_scalar_only_pointee(rs, rty, "RawPointer Aggregate")?;
+                    }
                 }
             }
             return Ok(());
@@ -442,6 +724,19 @@ impl<'a, I: PtrItemLookup> PtrWorldVerifier<'a, I> {
                     self.fn_world.summary_of(res),
                     "single-ptr Tuple Aggregate",
                 )?;
+            }
+            return Ok(());
+        }
+
+        if let Some((ptr_var, ptr_field)) = single_ptr_field_enum(table, peeled, &mut self.memo) {
+            if variant == ptr_var {
+                if let (Some(&fv), Some(res)) = (fields.get(ptr_field as usize), result) {
+                    self.check_edge(
+                        self.fn_world.summary_of(fv),
+                        self.fn_world.summary_of(res),
+                        "single-ptr Enum Aggregate",
+                    )?;
+                }
             }
             return Ok(());
         }
@@ -481,7 +776,25 @@ impl<'a, I: PtrItemLookup> PtrWorldVerifier<'a, I> {
             return Ok(());
         };
         let table = self.table();
-        if single_ptr_field_tuple(table, bty, &mut self.memo) == Some(field) {
+        let peeled_bty = table.peeled(bty);
+        if matches!(
+            table.get(peeled_bty).map(|d| &d.kind),
+            Some(TypeKind::RawPointer { .. } | TypeKind::Reference { .. })
+        ) {
+            if is_store {
+                self.check_edge(
+                    self.fn_world.summary_of(val),
+                    self.fn_world.summary_of(base),
+                    "transparent pointer SetField",
+                )?;
+            } else {
+                self.check_edge(
+                    self.fn_world.summary_of(base),
+                    self.fn_world.summary_of(val),
+                    "transparent pointer Field",
+                )?;
+            }
+        } else if single_ptr_field_tuple(table, bty, &mut self.memo) == Some(field) {
             if is_store {
                 self.check_edge(
                     self.fn_world.summary_of(val),
@@ -494,6 +807,22 @@ impl<'a, I: PtrItemLookup> PtrWorldVerifier<'a, I> {
                     self.fn_world.summary_of(val),
                     "single-ptr Tuple Field",
                 )?;
+            }
+        } else if let Some((pv, pf)) = single_ptr_field_enum(table, bty, &mut self.memo) {
+            if variant == Some(pv) && field == pf {
+                if is_store {
+                    self.check_edge(
+                        self.fn_world.summary_of(val),
+                        self.fn_world.summary_of(base),
+                        "single-ptr Enum SetField",
+                    )?;
+                } else {
+                    self.check_edge(
+                        self.fn_world.summary_of(base),
+                        self.fn_world.summary_of(val),
+                        "single-ptr Enum Field",
+                    )?;
+                }
             }
         } else if let Some(fnode) = field_node_for_type(table, bty, variant, field) {
             if let Some(fs) = self.plan.node_summary(&fnode) {
@@ -521,13 +850,33 @@ impl<'a, I: PtrItemLookup> PtrWorldVerifier<'a, I> {
             if let Root::Value(v) = root {
                 self.check_edge(self.fn_world.summary_of(*v), rs, "Borrow/RawView deref")?;
             }
-            if is_borrow && rs.world.is_world2_linear() {
+            let w2_scalar_borrow = is_borrow
+                && path == [Proj::Deref]
+                && (self
+                    .func
+                    .ty(res)
+                    .is_some_and(|rty| is_w2_direct_scalar_ref(self.table(), rty))
+                    || is_w2_metadata_or_addr_only_byte_slice_ref(
+                        self.func,
+                        self.interns,
+                        self.table(),
+                        res,
+                    ));
+            if is_borrow && !w2_scalar_borrow && rs.world.is_world2_linear() {
                 return Err(self.err("BorrowView on deref classified as World2Linear"));
             }
             if path.len() > 1 && rs.scalar_only_raw_alloc {
-                return Err(self.err(
-                    "scalar_only_raw_alloc Borrow/RawView with nested field/index projection",
-                ));
+                let root_ty = match root {
+                    Root::Value(v) => self.func.ty(*v),
+                    Root::Cell(c) => self.func.cells.get(*c).map(|cd| cd.ty),
+                };
+                if !root_ty.is_some_and(|rt| {
+                    deref_view_is_numeric_raw_u8_safe(self.table(), rt, path, self.func.ty(res))
+                }) {
+                    return Err(self.err(
+                        "scalar_only_raw_alloc Borrow/RawView with nested field/index projection",
+                    ));
+                }
             }
         } else if rs.world.is_world2_linear() {
             return Err(self.err("stack Borrow/RawView source classified as World2Linear"));
@@ -544,8 +893,13 @@ impl<'a, I: PtrItemLookup> PtrWorldVerifier<'a, I> {
         let ps = self.fn_world.summary_of(ptr);
         let rs = self.fn_world.summary_of(res);
         self.check_edge(ps, rs, "SliceView")?;
-        if rs.world.is_world2_linear() {
-            return Err(self.err("SliceView classified as World2Linear"));
+        if rs.world.is_world2_linear()
+            && !self
+                .func
+                .ty(res)
+                .is_some_and(|rty| ty_is_w2_byte_slice_raw_ptr(self.table(), rty))
+        {
+            return Err(self.err("non-byte-raw SliceView classified as World2Linear"));
         }
         if let Some(rty) = self.func.ty(res) {
             self.check_scalar_only_pointee(rs, rty, "SliceView")?;
@@ -822,6 +1176,27 @@ impl<'a, I: PtrItemLookup> PtrWorldVerifier<'a, I> {
                     )?;
                 }
             }
+            "copy" | "copy_nonoverlapping" => {
+                if let (Some(&src), Some(&dst)) = (args.first(), args.get(1)) {
+                    let ss = self.fn_world.summary_of(src);
+                    let ds = self.fn_world.summary_of(dst);
+                    self.check_edge(ss, ds, iname)?;
+                    self.check_edge(ds, ss, iname)?;
+                    if ss.world.is_world2_linear() || ds.world.is_world2_linear() {
+                        if let Some(pt) = self
+                            .func
+                            .ty(src)
+                            .and_then(|t| value::pointee_of(self.table(), t))
+                        {
+                            if !ty_is_linear_storable_pointee(self.table(), pt) {
+                                return Err(self.err(format!(
+                                    "World2Linear {iname} of non-linear pointee {pt:?}"
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
             "typed_swap_nonoverlapping" => {
                 if let (Some(&src), Some(&dst)) = (args.first(), args.get(1)) {
                     let ss = self.fn_world.summary_of(src);
@@ -829,9 +1204,18 @@ impl<'a, I: PtrItemLookup> PtrWorldVerifier<'a, I> {
                     self.check_edge(ss, ds, "typed_swap_nonoverlapping")?;
                     self.check_edge(ds, ss, "typed_swap_nonoverlapping")?;
                     if ss.world.is_world2_linear() || ds.world.is_world2_linear() {
-                        return Err(
-                            self.err("World2Linear pointer passed to typed_swap_nonoverlapping")
-                        );
+                        match self
+                            .func
+                            .ty(src)
+                            .and_then(|t| value::pointee_of(self.table(), t))
+                        {
+                            Some(pt) if ty_is_linear_storable_pointee(self.table(), pt) => {}
+                            other => {
+                                return Err(self.err(format!(
+                                    "World2Linear typed_swap_nonoverlapping of non-linear pointee {other:?}"
+                                )));
+                            }
+                        }
                     }
                     if ss.scalar_only_raw_alloc || ds.scalar_only_raw_alloc {
                         if let Some(pt) = self
@@ -848,11 +1232,42 @@ impl<'a, I: PtrItemLookup> PtrWorldVerifier<'a, I> {
                     }
                 }
             }
+            "ptr_metadata" | "size_of_val" | "align_of_val" | "min_align_of_val" => {
+                if let Some(&p) = args.first() {
+                    let ps = self.fn_world.summary_of(p);
+                    if ps.world.is_world2_linear() {
+                        let w2_ok = self.func.ty(p).is_some_and(|pty| {
+                            let tp = self.table().peeled(pty);
+                            ty_is_thin_raw_ptr(self.table(), tp)
+                                || ty_is_w2_byte_slice_raw_ptr(self.table(), tp)
+                                || matches!(
+                                    self.table().get(tp).map(|d| &d.kind),
+                                    Some(TypeKind::Reference { pointee, .. })
+                                        if matches!(
+                                            self.table().get(self.table().peeled(*pointee)).map(|d| &d.kind),
+                                            Some(TypeKind::Slice(elem)) if is_byte_scalar_ty(self.table(), *elem)
+                                        )
+                                )
+                        });
+                        if !w2_ok {
+                            return Err(
+                                self.err("World2Linear ptr_metadata on unsupported pointer type")
+                            );
+                        }
+                    }
+                }
+            }
             "aggregate_raw_ptr" => {
                 if let (Some(&data), Some(res)) = (args.first(), result) {
                     let rs = self.fn_world.summary_of(res);
                     self.check_edge(self.fn_world.summary_of(data), rs, "aggregate_raw_ptr")?;
                     if let Some(rty) = self.func.ty(res) {
+                        if rs.world.is_world2_linear()
+                            && !ty_is_thin_raw_ptr(self.table(), rty)
+                            && !ty_is_w2_byte_slice_raw_ptr(self.table(), rty)
+                        {
+                            return Err(self.err("World2Linear fat non-byte aggregate_raw_ptr"));
+                        }
                         self.check_scalar_only_pointee(rs, rty, "aggregate_raw_ptr")?;
                     }
                 }

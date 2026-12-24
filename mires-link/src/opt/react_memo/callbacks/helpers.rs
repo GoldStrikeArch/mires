@@ -20,7 +20,7 @@ use super::super::common::*;
 
 /// Returns `true` iff `ty` is a callable `HostBox` payload (`Closure`, `FnPtr`, or `Box<dyn Fn*>` /
 /// `FatDyn` trait object wrapper). Never matches plain data structs/collections like `Vec<T>`.
-pub(super) fn is_callable_box_payload(table: &TypeTable, ty: TypeId) -> bool {
+pub(in super::super) fn is_callable_box_payload(table: &TypeTable, ty: TypeId) -> bool {
     let mut cur = ty;
     for _ in 0..8 {
         let Some(desc) = table.get(cur) else {

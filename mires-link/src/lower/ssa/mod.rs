@@ -1989,64 +1989,154 @@ impl<'a> Builder<'a> {
             self.write_bare_local(place.local, value);
             return Ok(());
         }
-        // Writing the sole non-ZST payload field of an `ErrBox` enum (`((p as Ok).ok_f) = v` or
-        // `((p as Err).err_f) = v`, e.g. from `Result::clone` or MIR enum assembly) replaces the
-        // whole `ErrBox` parent place with the constructed variant (`v` or `new $er(v)`).
+        // Writing the sole non-ZST payload field (optionally through trailing transparent
+        // single-field newtypes) of an `ErrBox`, `TypeofUnion`, or `TaggedInt` enum
+        // (`((p as V).f) = v`, e.g. from `Result::clone` or MIR enum assembly) replaces the
+        // whole parent place with the constructed variant so indirect/packed payloads inside
+        // direct enums never try to overwrite an uninitialized or differently-tagged slot in place.
         if place.projection.len() >= 2 {
-            let n = place.projection.len();
-            if let (Projection::Downcast { variant: dv }, Projection::Field { field: df, .. }) =
-                (&place.projection[n - 2], &place.projection[n - 1])
-            {
-                let prefix = &place.projection[..n - 2];
-                if let Some(parent_ty) = self.projection_prefix_ty(place.local, prefix) {
-                    let parent_peeled = self.table.peeled(parent_ty);
-                    if let Some(EnumRepr::Specialized(SpecializedEnumRepr::ErrBox {
-                        ok_variant,
-                        ok_field,
-                        err_variant,
-                        err_field,
-                    })) = self.table.enum_repr(parent_peeled)
-                    {
-                        let target_field = if *dv == ok_variant && *df == ok_field {
-                            Some(ok_field)
-                        } else if *dv == err_variant && *df == err_field {
-                            Some(err_field)
-                        } else {
-                            None
+            // Walk back across any trailing non-ZST single-field transparent wrapper projections
+            // (e.g. `(((p as Signal).0).0) = nz`) so we locate the `(Downcast, Field)` pair on the
+            // enclosing specialized enum.
+            let mut split = place.projection.len();
+            let mut trailing_wrappers: Vec<(TypeId, FieldIdx)> = Vec::new();
+            while split >= 3 {
+                let Projection::Field { field: tf_idx, .. } = place.projection[split - 1] else {
+                    break;
+                };
+                let Some(wrapper_ty) =
+                    self.projection_prefix_ty(place.local, &place.projection[..split - 1])
+                else {
+                    break;
+                };
+                let Some(tf) = self.table.transparent_field(wrapper_ty) else {
+                    break;
+                };
+                if tf.field != tf_idx {
+                    break;
+                }
+                trailing_wrappers.push((wrapper_ty, tf_idx));
+                split -= 1;
+            }
+            if split >= 2 {
+                if let (Projection::Downcast { variant: dv }, Projection::Field { field: df, .. }) =
+                    (&place.projection[split - 2], &place.projection[split - 1])
+                {
+                    let prefix = &place.projection[..split - 2];
+                    if let Some(parent_ty) = self.projection_prefix_ty(place.local, prefix) {
+                        let parent_peeled = self.table.peeled(parent_ty);
+                        let target_field = match self.table.enum_repr(parent_peeled) {
+                            Some(EnumRepr::Specialized(SpecializedEnumRepr::ErrBox {
+                                ok_variant,
+                                ok_field,
+                                err_variant,
+                                err_field,
+                            })) => {
+                                if *dv == ok_variant && *df == ok_field {
+                                    Some(ok_field)
+                                } else if *dv == err_variant && *df == err_field {
+                                    Some(err_field)
+                                } else {
+                                    None
+                                }
+                            }
+                            Some(EnumRepr::Specialized(SpecializedEnumRepr::TypeofUnion(tu))) => tu
+                                .variant(*dv)
+                                .and_then(mires_object::jir::types::TypeofVariant::field_idx)
+                                .filter(|&f| f == *df),
+                            Some(EnumRepr::Specialized(SpecializedEnumRepr::TaggedInt(ti))) => ti
+                                .variant(*dv)
+                                .and_then(mires_object::jir::types::TaggedIntVariant::field_idx)
+                                .filter(|&f| f == *df),
+                            _ => None,
                         };
                         if let Some(target_field) = target_field {
-                            let variant_fields: Vec<TypeId> = self
-                                .table
-                                .variant(parent_peeled, *dv)
-                                .map(|v| v.fields.iter().map(|f| f.ty).collect())
-                                .unwrap_or_default();
-                            if target_field.as_usize() < variant_fields.len() {
-                                let fields: Vec<ValueId> = variant_fields
-                                    .into_iter()
-                                    .enumerate()
-                                    .map(|(i, fty)| {
-                                        if i == target_field.as_usize() {
-                                            value
-                                        } else {
-                                            self.op(OpKind::Const(ConstTree::Unit), fty)
-                                        }
+                            let mut wrapped_val = value;
+                            let mut wrappers_ok = true;
+                            for (wrapper_ty, tf_idx) in trailing_wrappers {
+                                let w_fields: Vec<TypeId> = self
+                                    .table
+                                    .get(wrapper_ty)
+                                    .and_then(|d| match &d.kind {
+                                        TypeKind::Adt {
+                                            kind:
+                                                AdtKind::Struct { fields, .. }
+                                                | AdtKind::Union { fields, .. },
+                                            ..
+                                        } => Some(fields.iter().map(|f| f.ty).collect()),
+                                        _ => None,
                                     })
-                                    .collect();
-                                let whole = self.op(
-                                    OpKind::Aggregate {
-                                        ty: parent_ty,
-                                        variant: dv.as_u32(),
-                                        active_field: None,
-                                        fields,
-                                    },
-                                    parent_ty,
+                                    .unwrap_or_default();
+                                if tf_idx.as_usize() >= w_fields.len() {
+                                    wrappers_ok = false;
+                                    break;
+                                }
+                                let is_union = matches!(
+                                    self.table.get(wrapper_ty).map(|d| &d.kind),
+                                    Some(TypeKind::Adt {
+                                        kind: AdtKind::Union { .. },
+                                        ..
+                                    })
                                 );
-                                let parent_place = Place {
-                                    local: place.local,
-                                    projection: prefix.to_vec(),
-                                    ty: parent_ty,
+                                let agg_fields: Vec<ValueId> = if is_union {
+                                    vec![wrapped_val]
+                                } else {
+                                    w_fields
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(i, fty)| {
+                                            if i == tf_idx.as_usize() {
+                                                wrapped_val
+                                            } else {
+                                                self.op(OpKind::Const(ConstTree::Unit), fty)
+                                            }
+                                        })
+                                        .collect()
                                 };
-                                return self.write_place(&parent_place, whole);
+                                wrapped_val = self.op(
+                                    OpKind::Aggregate {
+                                        ty: wrapper_ty,
+                                        variant: 0,
+                                        active_field: is_union.then_some(tf_idx.as_u32()),
+                                        fields: agg_fields,
+                                    },
+                                    wrapper_ty,
+                                );
+                            }
+                            if wrappers_ok {
+                                let variant_fields: Vec<TypeId> = self
+                                    .table
+                                    .variant(parent_peeled, *dv)
+                                    .map(|v| v.fields.iter().map(|f| f.ty).collect())
+                                    .unwrap_or_default();
+                                if target_field.as_usize() < variant_fields.len() {
+                                    let fields: Vec<ValueId> = variant_fields
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(i, fty)| {
+                                            if i == target_field.as_usize() {
+                                                wrapped_val
+                                            } else {
+                                                self.op(OpKind::Const(ConstTree::Unit), fty)
+                                            }
+                                        })
+                                        .collect();
+                                    let whole = self.op(
+                                        OpKind::Aggregate {
+                                            ty: parent_ty,
+                                            variant: dv.as_u32(),
+                                            active_field: None,
+                                            fields,
+                                        },
+                                        parent_ty,
+                                    );
+                                    let parent_place = Place {
+                                        local: place.local,
+                                        projection: prefix.to_vec(),
+                                        ty: parent_ty,
+                                    };
+                                    return self.write_place(&parent_place, whole);
+                                }
                             }
                         }
                     }
@@ -2559,6 +2649,54 @@ impl<'a> Builder<'a> {
                 // complete `ErrBox` value (`v` or `new $er(e)`) to `place`.
                 return Ok(());
             }
+        }
+        if let Some(tu) = repr.typeof_union() {
+            let Some(tv) = tu.variant(variant) else {
+                return Err(decline(
+                    OpClass::Statement,
+                    "SetDiscriminant of an out-of-range TypeofUnion enum variant",
+                ));
+            };
+            if tv.tag == mires_object::jir::types::TypeofTag::Null {
+                let null_fields = self
+                    .table
+                    .variant(self.table.peeled(place.ty), variant)
+                    .map_or(0, |v| v.fields.len());
+                let tag = self.op(
+                    OpKind::Const(ConstTree::Variant {
+                        variant,
+                        fields: vec![ConstTree::Unit; null_fields],
+                    }),
+                    place.ty,
+                );
+                return self.write_place(place, tag);
+            }
+            // Writing `((p as V).f) = payload` already wrote the complete unboxed value to `place`.
+            return Ok(());
+        }
+        if let Some(ti) = repr.tagged_int() {
+            let Some(tv) = ti.variant(variant) else {
+                return Err(decline(
+                    OpClass::Statement,
+                    "SetDiscriminant of an out-of-range TaggedInt enum variant",
+                ));
+            };
+            if tv.is_unit() {
+                let unit_fields = self
+                    .table
+                    .variant(self.table.peeled(place.ty), variant)
+                    .map_or(0, |v| v.fields.len());
+                let tag = self.op(
+                    OpKind::Const(ConstTree::Variant {
+                        variant,
+                        fields: vec![ConstTree::Unit; unit_fields],
+                    }),
+                    place.ty,
+                );
+                return self.write_place(place, tag);
+            }
+            // Writing `((p as V).f) = payload` already wrote the complete packed numeric value.
+            return Ok(());
         }
         let object_form = matches!(
             repr,

@@ -168,6 +168,10 @@ fn known_type_prevents_mir_inline(known: jir::classify::KnownType, method: &str)
                 | "from_box_in"
                 | "eq"
                 | "ne"
+                | "strong_count"
+                | "get_mut"
+                | "make_mut"
+                | "try_unwrap"
         ),
         jir::classify::KnownType::StdRandomState => matches!(method, "new" | "default"),
         jir::classify::KnownType::RefCell => matches!(
@@ -199,10 +203,57 @@ fn known_type_prevents_mir_inline(known: jir::classify::KnownType, method: &str)
         }
         jir::classify::KnownType::Vec => matches!(
             method,
-            "truncate" | "clear" | "extend_from_slice" | "clone" | "extend"
+            "truncate"
+                | "clear"
+                | "remove"
+                | "swap_remove"
+                | "insert"
+                | "split_off"
+                | "resize"
+                | "extend_from_slice"
+                | "clone"
+                | "extend"
+                | "repeat"
+                | "append"
         ),
         _ => false,
     }
+}
+
+fn is_primitive_to_string_impl(tcx: TyCtxt<'_>, def_id: DefId, self_ty: ty::Ty<'_>) -> bool {
+    // Blanket `impl<T: Display + ?Sized> SpecToString for T` handles `f64` (and `optimize_for_size`
+    // integer impls), which have no concrete `impl SpecToString` of their own.
+    if tcx
+        .get_diagnostic_name(def_id)
+        .is_some_and(|diag| diag.as_str() == "mires_spec_to_string")
+    {
+        return true;
+    }
+    if !matches!(
+        self_ty.kind(),
+        ty::Int(_) | ty::Uint(_) | ty::Bool | ty::Char | ty::Float(ty::FloatTy::F64)
+    ) {
+        return false;
+    }
+    let Some(assoc) = tcx.opt_associated_item(def_id) else {
+        return false;
+    };
+    let ty::AssocContainer::TraitImpl(Ok(trait_item)) = assoc.container else {
+        return false;
+    };
+    if tcx
+        .get_diagnostic_name(trait_item)
+        .is_some_and(|diag| diag.as_str() == "to_string_method")
+    {
+        return true;
+    }
+    let trait_id = tcx.parent(trait_item);
+    tcx.crate_name(trait_id.krate).as_str() == "alloc"
+        && tcx.item_name(trait_id).as_str() == "SpecToString"
+        && tcx
+            .opt_parent(trait_id)
+            .and_then(|m| tcx.opt_item_name(m))
+            .is_some_and(|s| s.as_str() == "string")
 }
 
 pub(crate) fn should_prevent_mir_inline(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
@@ -212,6 +263,22 @@ pub(crate) fn should_prevent_mir_inline(tcx: TyCtxt<'_>, def_id: DefId) -> bool 
         crate_name,
         "core" | "alloc" | "mires_std" | "std" | "mires" | "mires_js"
     ) {
+        return false;
+    }
+    if tcx.def_kind(def_id) == DefKind::Fn {
+        if crate_name == "alloc" {
+            let is_from_elem_diag = tcx
+                .get_diagnostic_name(def_id)
+                .is_some_and(|d| d.as_str() == "vec_from_elem");
+            let is_from_elem_fn = tcx
+                .opt_item_name(def_id)
+                .is_some_and(|s| s.as_str() == "from_elem")
+                && tcx
+                    .opt_parent(def_id)
+                    .and_then(|m| tcx.opt_item_name(m))
+                    .is_some_and(|s| s.as_str() == "vec");
+            return is_from_elem_diag || is_from_elem_fn;
+        }
         return false;
     }
     if tcx.def_kind(def_id) != DefKind::AssocFn {
@@ -227,7 +294,24 @@ pub(crate) fn should_prevent_mir_inline(tcx: TyCtxt<'_>, def_id: DefId) -> bool 
     if !matches!(tcx.def_kind(parent), DefKind::Impl { .. }) {
         return false;
     }
+    if crate_name == "alloc"
+        && method == "from_elem_global"
+        && tcx
+            .opt_associated_item(def_id)
+            .and_then(|assoc| assoc.trait_item_def_id())
+            .and_then(|tid| tcx.opt_parent(tid))
+            .and_then(|tr| tcx.opt_item_name(tr))
+            .is_some_and(|s| s.as_str() == "SpecFromElemGlobal")
+    {
+        return true;
+    }
     let self_ty = tcx.type_of(parent).skip_binder();
+    if crate_name == "alloc"
+        && matches!(method, "spec_to_string" | "to_string")
+        && is_primitive_to_string_impl(tcx, def_id, self_ty)
+    {
+        return true;
+    }
     let owner_ty = match self_ty.kind() {
         ty::Ref(_, inner, _) => inner,
         _ => self_ty,
@@ -240,7 +324,7 @@ pub(crate) fn should_prevent_mir_inline(tcx: TyCtxt<'_>, def_id: DefId) -> bool 
             || (crate_name == "core"
                 && matches!(
                     method,
-                    "reverse" | "starts_with" | "ends_with" | "eq" | "cmp"
+                    "reverse" | "starts_with" | "ends_with" | "eq" | "cmp" | "copy_from_slice"
                 ));
     }
     let ty::Adt(adt_def, _) = owner_ty.kind() else {
@@ -261,10 +345,7 @@ pub(crate) fn should_prevent_mir_inline(tcx: TyCtxt<'_>, def_id: DefId) -> bool 
             return true;
         }
         if tcx.is_diagnostic_item(sym::Vec, adt_did)
-            && matches!(
-                method,
-                "truncate" | "clear" | "extend_from_slice" | "clone" | "extend"
-            )
+            && known_type_prevents_mir_inline(jir::classify::KnownType::Vec, method)
         {
             return true;
         }
@@ -282,6 +363,17 @@ pub(crate) fn should_prevent_mir_inline(tcx: TyCtxt<'_>, def_id: DefId) -> bool 
                 "default" | "next" | "size_hint" | "next_back" | "len" | "clone"
             );
         }
+    }
+
+    if crate_name == "core"
+        && tcx.item_name(adt_did).as_str() == "Cell"
+        && tcx.opt_parent(adt_did).is_some_and(|m| {
+            tcx.opt_item_name(m).is_some_and(|s| s.as_str() == "cell")
+                && tcx.opt_parent(m).is_some_and(DefId::is_crate_root)
+        })
+        && method == "swap"
+    {
+        return true;
     }
 
     if crate_name == "core"
@@ -346,11 +438,21 @@ pub(crate) fn should_prevent_mir_inline(tcx: TyCtxt<'_>, def_id: DefId) -> bool 
                         | "get_mut"
                         | "remove"
                         | "contains_key"
+                        | "entry"
                         | "iter"
+                        | "iter_mut"
+                        | "keys"
+                        | "values"
+                        | "values_mut"
                         | "into_iter"
                         | "drop"
                 ),
-                "Iter" => matches!(method, "next" | "size_hint"),
+                "OccupiedEntry" => matches!(
+                    method,
+                    "key" | "get" | "get_mut" | "into_mut" | "insert" | "remove" | "remove_entry"
+                ),
+                "VacantEntry" => matches!(method, "key" | "into_key" | "insert"),
+                "Iter" | "IterMut" => matches!(method, "next" | "size_hint"),
                 _ => false,
             };
         }

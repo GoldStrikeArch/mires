@@ -392,3 +392,316 @@ test('realloc unwraps _pod_unbyte_of view pointer back to live heap block', () =
   assert.equal(grown.$b[1], 0x22)
   rt.dealloc(grown, 16, 2)
 })
+
+test('World-2 aligned/unaligned i64/u64, word-scanned compare_bytes, self/overlap copy, and zero-alloc header validation', () => {
+  const { rt } = createRuntime()
+
+  // 1. Aligned + unaligned i64/u64 loads/stores (including negative i64 and max u64).
+  const buf = rt.w2_alloc(128, 16)
+  const cases = [
+    [0, 0x0123456789abcdefn, 0x0123456789abcdefn],
+    [1, 0xfedcba9876543210n, -0x0123456789abcdefn - 1n],
+    [2, 0xffffffffffffffffn, -1n],
+    [3, 0x8000000000000000n, -0x8000000000000000n],
+    [8, 0x00000000ffffffffn, 0x00000000ffffffffn],
+  ]
+  for (const [delta, uval, ival] of cases) {
+    const p = (buf + delta) >>> 0
+    rt.w2_store_i64(p, uval)
+    assert.equal(rt.w2_load_u64(p), uval, `u64 at +${delta}`)
+    assert.equal(rt.w2_load_i64(p), ival, `i64 at +${delta}`)
+  }
+
+  // 2. compare_bytes: equal-offset early exit, aligned >= 8 word scan, tail diffs, unaligned, unsigned high byte, mixed W1/W2.
+  const a = rt.w2_alloc(64, 8)
+  const b = rt.w2_alloc(64, 8)
+  rt.write_bytes(a, 0x42, 64)
+  rt.write_bytes(b, 0x42, 64)
+  assert.equal(rt.compare_bytes(a, a, 64), 0, 'equal offset early exit')
+  assert.equal(rt.compare_bytes(a, b, 64), 0, 'equal aligned 64-byte word scan')
+  // Diff in tail byte after aligned words (byte 13 of 15-byte compare)
+  rt.w2_store_i8((b + 13) >>> 0, 0x43)
+  assert.equal(rt.compare_bytes(a, b, 15), -1, 'diff in tail byte')
+  assert.equal(rt.compare_bytes(b, a, 15), 1, 'reverse diff in tail byte')
+  // Diff in middle word (byte 9 of 32-byte compare)
+  rt.w2_store_i8((b + 13) >>> 0, 0x42)
+  rt.w2_store_i8((b + 9) >>> 0, 0x41)
+  assert.equal(rt.compare_bytes(a, b, 32), 1, 'diff in aligned middle word')
+  // Unsigned byte order: 0x80 > 0x7f
+  rt.w2_store_i8((a + 4) >>> 0, 0x80)
+  rt.w2_store_i8((b + 4) >>> 0, 0x7f)
+  assert.equal(rt.compare_bytes(a, b, 16), 1, '0x80 must sort > 0x7f unsigned')
+  // Unaligned W2 compare
+  assert.equal(rt.compare_bytes((a + 1) >>> 0, (b + 1) >>> 0, 12), 1, 'unaligned W2 compare')
+  // Mixed W2 <-> W1 compare
+  const w1 = new Uint8Array(16).fill(0x42)
+  w1[4] = 0x80
+  assert.equal(rt.compare_bytes(a, { $b: w1, $o: 0 }, 8), 0, 'mixed W2/W1 equal')
+  w1[7] = 0x99
+  assert.equal(rt.compare_bytes(a, { $b: w1, $o: 0 }, 8), -1, 'mixed W2/W1 less')
+
+  // 3. Self-copy, backward overlap copy, and small/large mixed W2<->W1 byte copy.
+  for (let i = 0; i < 40; i++) rt.w2_store_i8((a + i) >>> 0, i + 1)
+  rt.copy(a, a, 40) // self-copy no-op
+  assert.equal(rt.w2_load_u8(a), 1)
+  rt.copy(a, (a + 4) >>> 0, 16) // backward overlap
+  assert.equal(rt.w2_load_u8(a), 5)
+  assert.equal(rt.w2_load_u8((a + 15) >>> 0), 20)
+  const w1Small = new Uint8Array(12)
+  rt.copy_nonoverlapping({ $b: w1Small, $o: 0 }, a, 12)
+  assert.deepEqual(Array.from(w1Small), [5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+  const w1Big = new Uint8Array(40)
+  rt.copy_nonoverlapping({ $b: w1Big, $o: 0 }, a, 40)
+  assert.equal(w1Big[0], 5)
+  assert.equal(w1Big[39], 40)
+  rt.copy_nonoverlapping(b, { $b: w1Small, $o: 0 }, 12)
+  assert.equal(rt.compare_bytes(a, b, 12), 0)
+
+  // 4. Zero-alloc validateLiveHeader: realloc shrink/grow + double-free & bad-pointer aborts.
+  const r1 = rt.w2_alloc(32, 8)
+  rt.w2_store_i32(r1, 0x13572468)
+  const r2 = rt.w2_realloc(r1, 32, 8, 128)
+  assert.equal(rt.w2_load_i32(r2), 0x13572468)
+  const r3 = rt.w2_realloc(r2, 128, 8, 16)
+  assert.equal(rt.w2_load_i32(r3), 0x13572468)
+  rt.w2_dealloc(r3, 16, 8)
+  assert.throws(() => rt.w2_dealloc(r3, 16, 8), 'double-free must abort')
+  assert.throws(() => rt.w2_check_live(r3), 'UAF check_live must abort')
+  assert.throws(() => rt.w2_dealloc((a + 3) >>> 0, 64, 8), 'misaligned dealloc must abort')
+
+  rt.w2_dealloc(a, 64, 8)
+  rt.w2_dealloc(b, 64, 8)
+  rt.w2_dealloc(buf, 128, 16)
+})
+
+test('05_pod_views.js Symbol-backed _field_view, field_ptr reuse, zero-alloc unproject_field_or, and edge cases', () => {
+  for (const polluteProto of [false, true]) {
+    for (const fastSym of [false, true]) {
+      const { rt } = createRuntime({ polluteProto })
+      rt._fast_sym = fastSym
+
+      // 1. Single-key inline cache + metadata update + multi-key Map promotion.
+      const obj = { a: 10, b: 20 }
+      const fvA1 = rt._field_view(obj, 'a', 4, false, 8)
+      const fvA2 = rt._field_view(obj, 'a', 99, true, 16)
+      assert.equal(fvA1, fvA2, 'single-key cache must return identical view')
+      assert.equal(fvA1[0], 10)
+      fvA1[0] = 11
+      assert.equal(obj.a, 11)
+      const infoA = rt._field_view_of.get(fvA1)
+      assert.equal(infoA.obj, obj)
+      assert.equal(infoA.key, 'a')
+      assert.equal(infoA.bo, 4, 'first bo preserved')
+      assert.equal(infoA.f, true, 'f flag promoted')
+      assert.equal(infoA.ps, 16, 'ps takes max')
+
+      const fvB = rt._field_view(obj, 'b', 8, false)
+      assert.notEqual(fvB, fvA1)
+      assert.equal(rt._field_view(obj, 'a'), fvA1, 'key a retained after multi-key Map promotion')
+      assert.equal(rt._field_view(obj, 'b'), fvB, 'key b cached in promoted Map')
+      fvB[0] = 22
+      assert.equal(obj.b, 22)
+
+      // 2. Prototype child isolation: child must NOT inherit parent's _field_view or _field_view_of.
+      const child = Object.create(obj)
+      child.a = 77
+      const fvChild = rt._field_view(child, 'a', 4, false)
+      assert.notEqual(fvChild, fvA1, 'prototype child must get its own field view')
+      assert.equal(fvChild[0], 77)
+      assert.equal(rt._field_view_of.get(Object.create(fvA1)), undefined, 'child of view must not inherit _field_view_of')
+
+      // 3. Frozen/sealed objects fall back cleanly to WeakMap.
+      const frozen = Object.freeze({ x: 42, y: 99 })
+      const fvFx1 = rt._field_view(frozen, 'x', 0, false)
+      const fvFx2 = rt._field_view(frozen, 'x', 0, false)
+      assert.equal(fvFx1, fvFx2)
+      assert.equal(fvFx1[0], 42)
+      const fvFy = rt._field_view(frozen, 'y', 4, false)
+      assert.equal(fvFy[0], 99)
+      assert.equal(rt._field_view(frozen, 'x'), fvFx1)
+
+      // 4. field_ptr mode 1 slot reuse + unproject_field / unproject_field_or container_of recovery.
+      const arcInner = { strong: 1, weak: 1, data: { v: 123 } }
+      const arcSlot = rt.box(arcInner)
+      const fp1 = rt.field_ptr(arcSlot, 'data', 1, 8)
+      const fp2 = rt.field_ptr(arcSlot, 'data', 1, 8)
+      assert.equal(fp1, fp2, 'mode-1 field_ptr must reuse identical slot')
+      const backed = rt.offset(rt.thin(fp1, 1), -8, 1)
+      assert.equal(rt.unproject_field(backed, ['data', 8, 16]), arcSlot)
+      let fallbackRan = false
+      assert.equal(
+        rt.unproject_field_or(backed, ['data', 8, 16], () => {
+          fallbackRan = true
+          return null
+        }),
+        arcSlot,
+      )
+      assert.equal(fallbackRan, false)
+      const fbRes = rt.unproject_field_or(backed, ['other', 8, 16], (q) => ({ fellBack: q }))
+      assert.equal(fbRes.fellBack, backed)
+
+      // 5. Out-of-bounds copy (>1 element) on plain-object _field_view must still abort in _run.
+      assert.throws(
+        () => rt.copy({ $b: fvA1, $o: 0 }, { $b: [1, 2], $o: 0 }, 2),
+        'copy of 2 elements into 1-element _field_view must abort',
+      )
+
+      // 6. imbl hot path: bare erased field data -> thin(data, 1) -> inline -8 offset -> unproject_field_or,
+      //    plus direct [0]/.length/addr/ptr_eq/ptr_cmp and frozen/prototype-child slot safety.
+      const dataObj = arcInner.data
+      const tBare1 = rt.thin(dataObj, 1)
+      const tBare2 = rt.thin(dataObj, 1)
+      const tSlot = rt.thin(fp1, 1)
+      assert.equal(tBare1.$o, 0)
+      assert.equal(tBare1.$b, tBare2.$b, 'repeat thin(bareData, 1) must reuse cached _FieldView')
+      assert.equal(tBare1.$b, tSlot.$b, 'thin(fieldSlot, 1) must match thin(bareData, 1) view')
+      assert.equal(tBare1.$b.length, 1)
+      assert.equal(tBare1.$b[0], dataObj)
+      const replacedData = { v: 456 }
+      tBare1.$b[0] = replacedData
+      assert.equal(arcInner.data, replacedData)
+      tBare1.$b[0] = dataObj
+      const inlineBacked = { $b: tBare1.$b, $o: tBare1.$o + -8, $s: tBare1.$s }
+      assert.equal(rt.unproject_field(inlineBacked, ['data', 8, 16]), arcSlot)
+      assert.equal(rt.unproject_field_or(inlineBacked, ['data', 8, 16], () => null), arcSlot)
+      assert.equal(rt.ptr_eq(tBare1, tSlot), true)
+      assert.equal(rt.ptr_cmp(tBare1, inlineBacked, 1) > 0, true)
+      assert.ok(rt.addr(tBare1, 1) >= 4096)
+
+      const frozenSlot = Object.freeze({ $b: obj, $o: 'a', $f: 1, $bo: 4 })
+      const tFrozen1 = rt.thin(frozenSlot, 1)
+      const tFrozen2 = rt.thin(frozenSlot, 1)
+      assert.equal(tFrozen1.$b, tFrozen2.$b, 'frozen slot must still hit object _field_view cache')
+      const childSlot = Object.create(fp1)
+      childSlot.$o = 'strong'
+      const tChildSlot = rt.thin(childSlot, 1)
+      assert.notEqual(tChildSlot.$b, tSlot.$b, 'prototype-child slot with different key must not reuse parent view')
+      assert.equal(tChildSlot.$b[0], 1)
+
+      // 7. _pod_byte_view single-entry Symbol cache + shared Proxy handler + lazy byte paths + fallback.
+      const byteDag = [0, ['s', [], [0, 'a', 0, 1], [1, 'b', 0, 1], [2, 'c', 0, 1], [3, 'd', 0, 1]]]
+      const byteDagEq = [0, ['s', [], [0, 'a', 0, 1], [1, 'b', 0, 1], [2, 'c', 0, 1], [3, 'd', 0, 1]]]
+      const u32Dag = ['u32', ['s', [], [0, 'w', 0, 4]]]
+      const podInner = { strong: 1, data: { a: 0x11, b: 0x22, c: 0x80, d: 0xff } }
+      const podSlot = rt.box(podInner)
+      const podFp = rt.field_ptr(podSlot, 'data', 1, 8)
+      const pbv1 = rt.pod_byte_view(podFp, 4, byteDag, false)
+      const pbv2 = rt.pod_byte_view(podFp, 4, byteDag, false)
+      const pbvEq = rt.pod_byte_view(podFp, 4, byteDagEq, false)
+      assert.equal(pbv1.$b, pbv2.$b, 'repeat pod_byte_view with same DAG must hit inline cache')
+      assert.equal(pbv1.$b, pbvEq.$b, 'structurally equal DAG must return identical pod_byte_view')
+      const pbvBack = { $b: pbv1.$b, $o: pbv1.$o + -8 }
+      assert.equal(rt.unproject_field_or(pbvBack, ['data', 8, 16], () => null), podSlot)
+      assert.equal(pbv1.$b.length, 4)
+      assert.equal(0 in pbv1.$b, true)
+      assert.equal(4 in pbv1.$b, false)
+      assert.equal(pbv1.$b[0], 0x11)
+      assert.equal(pbv1.$b[2], 0x80)
+      pbv1.$b[1] = 0x7f
+      assert.equal(podInner.data.b, 0x7f)
+      assert.throws(() => pbv1.$b[4], 'OOB read on pod_byte_view must abort')
+      const pbvSigned = rt.pod_byte_view(podFp, 4, byteDag, true)
+      assert.notEqual(pbvSigned.$b, pbv1.$b)
+      assert.equal(pbvSigned.$b[2], -128)
+      assert.equal(rt.pod_byte_view(podFp, 4, byteDag, false).$b, pbv1.$b)
+      assert.equal(rt.pod_byte_view(podFp, 4, byteDag, true).$b, pbvSigned.$b)
+      const unb1 = rt.pod_unbyte_view(pbv1, 4, byteDag)
+      assert.equal(unb1.$b, podInner)
+      assert.equal(unb1.$o, 'data')
+      const unbEq = rt.pod_unbyte_view(pbv1, 4, byteDagEq)
+      assert.equal(unbEq.$b, podInner)
+      assert.equal(unbEq.$o, 'data')
+
+      // General u32 DAG read/write through shared Proxy handler.
+      const u32Arr = [{ w: 0x12345678 }]
+      const pbvU32 = rt.pod_byte_view({ $b: u32Arr, $o: 0 }, 4, u32Dag, false)
+      assert.equal(pbvU32.$b[0], 0x78)
+      assert.equal(pbvU32.$b[3], 0x12)
+      pbvU32.$b[0] = 0xab
+      assert.equal(u32Arr[0].w, 0x123456ab)
+
+      // Prototype-child & frozen object isolation for _pod_byte_view.
+      const podChild = Object.create(podInner)
+      podChild.data = { a: 1, b: 2, c: 3, d: 4 }
+      const pbvChild = rt._pod_byte_view(podChild, 4, byteDag, false, 'data')
+      assert.notEqual(pbvChild, pbv1.$b, 'prototype child must get its own _pod_byte_view')
+      assert.equal(pbvChild[0], 1)
+      assert.equal(pbv1.$b[0], 0x11)
+      const podFrozen = Object.freeze({ data: { a: 9, b: 8, c: 7, d: 6 } })
+      const pbvFz1 = rt._pod_byte_view(podFrozen, 4, byteDag, false, 'data')
+      const pbvFz2 = rt._pod_byte_view(podFrozen, 4, byteDag, false, 'data')
+      assert.equal(pbvFz1, pbvFz2, 'frozen buf must reuse WeakMap-cached _pod_byte_view')
+      assert.equal(pbvFz1[0], 9)
+    }
+  }
+})
+
+test('w2_static allocates permanently-live aligned bytes and rejects dealloc/realloc across heap growth', () => {
+  for (const polluteProto of [false, true]) {
+  const { rt } = createRuntime({ polluteProto })
+  const emptyBytes = new Uint8Array([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff])
+  const pStatic = rt.w2_static(emptyBytes, 16)
+  assert.ok(pStatic >= 0x80000000, 'w2_static must return a World-2 linear address')
+  assert.equal(pStatic & 15, 0, 'w2_static must respect 16-byte alignment')
+  assert.equal(rt.w2_check_live(pStatic), pStatic)
+  assert.equal(rt.w2_check_live((pStatic + 8) >>> 0), (pStatic + 8) >>> 0)
+  assert.equal(rt.w2_load_u32(pStatic), 0xffffffff)
+  assert.equal(rt.w2_load_u32((pStatic + 4) >>> 0), 0xffffffff)
+  assert.equal(rt.w2_load_u32((pStatic + 12) >>> 0), 0xffffffff)
+
+  // Dealloc and realloc must fail closed on a static block.
+  assert.throws(() => rt.w2_dealloc(pStatic, 16, 16), /does not name a live allocation/)
+  assert.throws(() => rt.w2_realloc(pStatic, 16, 16, 32), /does not name a live allocation/)
+  assert.equal(rt.w2_check_live(pStatic), pStatic, 'failed dealloc must leave static block live')
+
+  // Over-aligned static (> MIN_BLK lead) must keep TLSF coalescing sound with surrounding allocs.
+  const pre = rt.w2_alloc(24, 8)
+  const pAligned64 = rt.w2_static(new Uint8Array([0x11, 0x22, 0x33, 0x44]), 64)
+  assert.equal(pAligned64 & 63, 0, 'w2_static must respect 64-byte alignment')
+  const post = rt.w2_alloc(24, 8)
+  rt.w2_dealloc(pre, 24, 8)
+  rt.w2_dealloc(post, 24, 8)
+  assert.equal(rt.w2_load_u32(pAligned64), 0x44332211)
+  assert.throws(() => rt.w2_dealloc(pAligned64, 4, 64), /does not name a live allocation/)
+
+  // Simulate hashbrown EMPTY_GROUP + Global::allocate + slice_from_parts + as_mut_ptr + write_bytes + Group::load + dealloc,
+  // including forcing a linear heap growth (>128 KiB) while the static block stays intact.
+  const big = rt.w2_alloc(200 * 1024, 16)
+  assert.equal(rt.w2_load_u32(pStatic), 0xffffffff, 'w2_static bytes must survive heap growth')
+  assert.equal(rt.w2_load_u32(pAligned64), 0x44332211, 'second w2_static must survive heap growth')
+  rt.w2_dealloc(big, 200 * 1024, 16)
+
+  // Hashbrown-shaped flow: allocate table (buckets + ctrl), wrap via slice_from_parts, extract raw ptr,
+  // fill ctrl with 0xFF (EMPTY), load Group u64 via _w2_u32, store a bucket u32, and dealloc.
+  const tableBytes = 64 + 16 // 16 u32 buckets (64B) + 16 ctrl bytes (16B)
+  const rawAlloc = rt.w2_alloc(tableBytes, 8)
+  const slice = rt.slice_from_parts(rt.pod_field_byte(rawAlloc, tableBytes), tableBytes, 1)
+  assert.equal(slice.$l, tableBytes)
+  assert.equal(ArrayBuffer.isView(slice.$b), true)
+  const basePtr = (slice.$o | -2147483648) >>> 0
+  assert.equal(basePtr, rawAlloc)
+  const ctrlPtr = (basePtr + 64) >>> 0
+  const ctrlOff = ctrlPtr & 0x7fffffff
+  rt._w2_u8.fill(0xff, ctrlOff, ctrlOff + 16)
+  // Mark slot 3 occupied with tag 0x5a and store bucket index 42 at ctrl - 4*(3+1)
+  rt._w2_u8[ctrlOff + 3] = 0x5a
+  const bucketPtr = (ctrlPtr - 16) >>> 0
+  rt.w2_store_i32(bucketPtr, 42)
+  assert.equal(rt.w2_load_u32(ctrlPtr), 0x5affffff)
+  assert.equal(rt.w2_load_u32((ctrlPtr + 4) >>> 0), 0xffffffff)
+  assert.equal(rt.w2_load_u32(bucketPtr), 42)
+  rt.w2_dealloc(basePtr, tableBytes, 8)
+  assert.throws(() => rt.w2_check_live(ctrlPtr), /freed/)
+  assert.equal(rt.w2_check_live(pStatic), pStatic, 'EMPTY_GROUP static must stay live after table dealloc')
+  }
+})
+
+test('runtime/shim.js preserves ES2018 syntax compatibility (no BigInt literals)', () => {
+  for (const part of ['03_ptr_ops.js', '05_pod_views.js', '13_world2_heap.js']) {
+    const idx = manifest.indexOf(part)
+    assert.ok(idx >= 0, `${part} must be in manifest`)
+    const src = parts[idx]
+    const stripped = src.replace(/\/\/[^\n]*/g, '').replace(/\/\*[\s\S]*?\*\//g, '').replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, '')
+    assert.equal(/\b(?:0x[0-9a-fA-F]+|\d+)n\b/.test(stripped), false, `${part} must not use ES2020 BigInt literals`)
+  }
+})

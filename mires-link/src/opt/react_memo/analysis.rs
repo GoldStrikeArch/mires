@@ -18,8 +18,8 @@ use mires_object::index_vec::IndexVec;
 
 use crate::analysis::callgraph::{self, Callgraph};
 use crate::analysis::heap::{
-    global_vec_elem_ty, is_global_vec_ty, is_unsafe_cell_descriptor, ty_effectively_needs_drop,
-    HeapPlan,
+    global_vec_elem_ty, is_global_vec_ty, is_unsafe_cell_descriptor,
+    ty_effectively_needs_drop_for_heap, HeapPlan,
 };
 use crate::item::{ItemKind, JsName, LinkItem};
 use crate::jir::decline::Decline;
@@ -28,7 +28,9 @@ use crate::jir::repr::{
     CellId, Dominators, Func, Op, OpKind, PreAbi, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
     VerifiedFunc,
 };
-use crate::jir::semantic::{BodySemantic, CallSemantic, ConstTree, StandardOperation, TypeId};
+use crate::jir::semantic::{
+    BodySemantic, CallSemantic, ConstTree, DropGlue, StandardOperation, TypeId,
+};
 use crate::jir::types::{AdtKind, RepresentationCandidate, TypeKind, TypeTable};
 use crate::lower::js::host::ItemIndex;
 use crate::opt::memo_slots::{call_host_intrinsic, is_memo_cache_alloc};
@@ -37,9 +39,9 @@ use super::callbacks::static_str_of;
 use super::common::{
     blocks_in_loops, build_defs_and_uses, calls_hook_unconditionally, can_reach_return,
     collect_host_mutations, const_u32_val, decode_extern_desc, is_any_ref_or_ptr,
-    is_cacheable_result_ty, is_deeply_freeze_for_memo_elision, is_fieldless_comparable_enum,
-    is_host_handle_like, is_jsx_element_creation_call, single_non_zst_field, DefsAndUses,
-    SmallFieldPath,
+    is_cacheable_result_ty, is_deeply_freeze_for_memo_elision, is_deeply_freeze_with_rcfree,
+    is_fieldless_comparable_enum, is_host_handle_like, is_jsx_element_creation_call,
+    is_thin_str_ref, single_non_zst_field, DefsAndUses, SmallFieldPath,
 };
 use super::mutable_box::{
     analyze_mutable_boxes_program, BoxReadCheckCtx, MutableBoxAnalysis, MutableBoxProgramFacts,
@@ -49,7 +51,7 @@ use super::purity::{
     check_returns_fresh_host_obj, HostPurityFacts, LocalPurityInfo, ParamHostMask,
 };
 
-const MAX_EQ_DEPTH: u8 = 8;
+const MAX_EQ_DEPTH: u8 = 16;
 
 /// Unconditional `react/compiler-runtime::c(0)` placeholder anchor emitted by `#[component]`
 /// under SSA memoization mode.
@@ -68,6 +70,18 @@ pub(super) struct ReactElementObjLit {
     pub(super) props: ValueId,
 }
 
+/// Summary of a pure direct helper function whose body constructs and returns a React element
+/// (`{ $$typeof, type, key, ref, props }` `ObjLit`, `react/jsx-runtime::{jsx,jsxs,jsxDEV}`,
+/// `react::createElement`, or another `ElementCtorHelper`) from its parameters with no hooks or
+/// side effects (e.g., uninlined `direct_element_with_ref`, `direct_element`, `jsx_tag`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ElementCtorHelper {
+    pub(super) type_param: usize,
+    pub(super) props_param: Option<usize>,
+    pub(super) key_param: Option<usize>,
+    pub(super) ref_param: Option<usize>,
+}
+
 /// Type-level structural equality strategy for dependency comparison and value-equality retention.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum EqClass {
@@ -81,6 +95,13 @@ pub(super) enum EqClass {
     /// Opaque JS handle (`JsValue`, `HostHandle`, `HostBox`, `Callback`, `State`, `Element`, etc.)
     /// — compared via `HostIntrinsic::StrictEq` (`===`).
     HandleStrictEq,
+    /// Committed `rcfree` `Rc<T>` / `Arc<T>` whose payload `T` is deeply-`Freeze` and needs no
+    /// effective drop — compared in O(1) via JS strict reference identity (`RawToJs(a) === RawToJs(b)`).
+    RcFreeStrictEq,
+    /// Shared immutable `&str` when `!heap.fat_str()` (represented as a bare JS string primitive in
+    /// both `StrWireRepr::Bytes` and `StrWireRepr::HostUtf16`) — compared in O(1) via JS strict
+    /// string equality (`RawToJs(a) === RawToJs(b)`).
+    StrStrictEq,
     /// `alloc::string::String` under `heap.native_string_enabled` — compared via `.s === .s`.
     NativeString,
     /// `alloc::vec::Vec<T>` under `heap.native_vec_enabled` whose element type `T` is recursively
@@ -143,8 +164,12 @@ pub(super) struct ProgramReactFacts {
     pub(super) host_args_readonly: BTreeSet<JsName>,
     pub(super) nontrivial_fn: BTreeSet<JsName>,
     pub(super) produces_jsx: BTreeSet<JsName>,
+    pub(super) trivial_once_wrappers: BTreeSet<JsName>,
+    pub(super) element_ctors: BTreeMap<JsName, ElementCtorHelper>,
+    pub(super) returns_fresh_host_obj: BTreeSet<JsName>,
     pub(super) reads_capacity: BTreeSet<JsName>,
     pub(super) boxref_field_reads: BTreeMap<JsName, BoxRefReadSummary>,
+    pub(super) committed_rcfree: BTreeSet<TypeId>,
     pub(super) mutable_box: MutableBoxProgramFacts,
 }
 
@@ -202,19 +227,319 @@ pub(super) fn match_react_element_objlit(
     }
 }
 
-fn ty_needs_effective_drop(types: &TypeTable, heap: &HeapPlan, ty: TypeId) -> bool {
-    ty_effectively_needs_drop(
-        types,
-        ty,
-        heap.native_string_enabled(),
-        heap.native_vec_enabled() && !heap.non_rc_raw_alloc_reachable(),
-    )
+/// Returns `true` iff `op` is a direct call to a pure React-element constructor helper in
+/// `element_ctors` (e.g., `direct_element_with_ref` when not inlined before `react_memo`).
+pub(super) fn is_react_element_ctor_call(
+    op: &Op,
+    interns: &Interns,
+    element_ctors: &BTreeMap<JsName, ElementCtorHelper>,
+) -> bool {
+    let OpKind::Call {
+        callee: RCallee::Direct { link_name, .. },
+        semantic: CallSemantic::Ordinary,
+        ..
+    } = &op.kind
+    else {
+        return false;
+    };
+    interns
+        .str(*link_name)
+        .is_some_and(|cname| element_ctors.contains_key(cname))
+}
+
+fn peel_ctor_value(
+    func: &Func,
+    interns: &Interns,
+    defs: &IndexVec<ValueId, Option<(RBlockId, usize)>>,
+    mut v: ValueId,
+) -> ValueId {
+    let types = &interns.types;
+    for _ in 0..16 {
+        let Some((bi, oi)) = defs[v] else {
+            break;
+        };
+        let Some(op) = func.blocks[bi].op(oi) else {
+            break;
+        };
+        match &op.kind {
+            OpKind::Copy(s) | OpKind::Move(s) | OpKind::Cast { v: s, .. } => v = *s,
+            OpKind::Aggregate { fields, .. } => {
+                if let Some((fi, _)) = single_non_zst_field(types, func.values[v].ty) {
+                    if let Some(&fv) = fields.get(fi as usize) {
+                        v = fv;
+                        continue;
+                    }
+                }
+                break;
+            }
+            OpKind::Field {
+                base,
+                variant: None,
+                field,
+            } if single_non_zst_field(types, func.values[*base].ty).map(|(f, _)| f)
+                == Some(*field) =>
+            {
+                v = *base;
+            }
+            OpKind::Call { args, .. }
+                if args.len() == 1
+                    && matches!(
+                        call_host_intrinsic(op, interns),
+                        Some(
+                            HostIntrinsic::Erase
+                                | HostIntrinsic::Read
+                                | HostIntrinsic::OpaqueToJs
+                                | HostIntrinsic::OpaqueFromJs
+                                | HostIntrinsic::RawToJs
+                                | HostIntrinsic::RawFromJs
+                        )
+                    ) =>
+            {
+                v = args[0];
+            }
+            _ => break,
+        }
+    }
+    v
+}
+
+fn react_element_objlit_ref(
+    op: &Op,
+    func: &Func,
+    interns: &Interns,
+    defs: &IndexVec<ValueId, Option<(RBlockId, usize)>>,
+) -> Option<ValueId> {
+    let OpKind::Call { args, .. } = &op.kind else {
+        return None;
+    };
+    if args.len() != 10 {
+        return None;
+    }
+    for pair in args.as_chunks::<2>().0 {
+        if static_str_of(func, interns, defs, pair[0]).as_deref() == Some("ref") {
+            return Some(pair[1]);
+        }
+    }
+    None
+}
+
+fn try_summarize_element_ctor_helper(
+    func: &Func,
+    interns: &Interns,
+    ctors: &BTreeMap<JsName, ElementCtorHelper>,
+) -> Option<ElementCtorHelper> {
+    let params = &func.blocks[RBlockId(0)].params;
+    if params.is_empty() {
+        return None;
+    }
+    let doms = Dominators::of(func);
+    let mut ret_vals = Vec::new();
+    for (bi, blk) in func.blocks.iter_enumerated() {
+        if !doms.is_reachable(bi) {
+            continue;
+        }
+        match blk.term {
+            RTerm::Return(Some(v)) => ret_vals.push(v),
+            RTerm::Return(None) => return None,
+            _ => {}
+        }
+    }
+    let [ret_v] = ret_vals.as_slice() else {
+        return None;
+    };
+    let du = build_defs_and_uses(func);
+    let peeled_ret = peel_ctor_value(func, interns, &du.defs, *ret_v);
+    let (rbi, roi) = du.defs[peeled_ret]?;
+    let ret_op = func.blocks[rbi].op(roi)?;
+
+    let mut elem_ops = 0usize;
+    for (bi, blk) in func.blocks.iter_enumerated() {
+        if !doms.is_reachable(bi) {
+            continue;
+        }
+        for (oi, op) in blk.all_ops().enumerate() {
+            if super::common::is_direct_react_hook_call(op, interns)
+                || is_memo_cache_alloc(op, interns).is_some()
+            {
+                return None;
+            }
+            if is_jsx_element_creation_call(op, interns)
+                || match_react_element_objlit(op, func, interns, &du.defs).is_some()
+                || is_react_element_ctor_call(op, interns, ctors)
+            {
+                elem_ops += 1;
+                if (bi, oi) != (rbi, roi) {
+                    return None;
+                }
+            }
+        }
+    }
+    if elem_ops != 1 {
+        return None;
+    }
+
+    let param_idx_of = |v: ValueId| -> Option<usize> {
+        let p = peel_ctor_value(func, interns, &du.defs, v);
+        params.iter().position(|&ep| ep == p)
+    };
+
+    if let Some(rel) = match_react_element_objlit(ret_op, func, interns, &du.defs) {
+        let type_param = param_idx_of(rel.tag_or_comp)?;
+        let props_param = param_idx_of(rel.props);
+        let key_param = param_idx_of(rel.key);
+        let ref_param =
+            react_element_objlit_ref(ret_op, func, interns, &du.defs).and_then(param_idx_of);
+        return Some(ElementCtorHelper {
+            type_param,
+            props_param,
+            key_param,
+            ref_param,
+        });
+    }
+    if is_jsx_element_creation_call(ret_op, interns) {
+        let OpKind::Call { args, .. } = &ret_op.kind else {
+            return None;
+        };
+        let type_param = param_idx_of(*args.first()?)?;
+        let props_param = args.get(1).and_then(|&a1| param_idx_of(a1));
+        let key_param = args.get(2).and_then(|&a2| param_idx_of(a2));
+        return Some(ElementCtorHelper {
+            type_param,
+            props_param,
+            key_param,
+            ref_param: None,
+        });
+    }
+    if let OpKind::Call {
+        callee: RCallee::Direct { link_name, .. },
+        args,
+        semantic: CallSemantic::Ordinary,
+        ..
+    } = &ret_op.kind
+    {
+        let inner = interns.str(*link_name).and_then(|s| ctors.get(s))?;
+        let type_param = param_idx_of(*args.get(inner.type_param)?)?;
+        let props_param = inner
+            .props_param
+            .and_then(|ip| args.get(ip))
+            .and_then(|&ap| param_idx_of(ap));
+        let key_param = inner
+            .key_param
+            .and_then(|ik| args.get(ik))
+            .and_then(|&ak| param_idx_of(ak));
+        let ref_param = inner
+            .ref_param
+            .and_then(|ir| args.get(ir))
+            .and_then(|&ar| param_idx_of(ar));
+        return Some(ElementCtorHelper {
+            type_param,
+            props_param,
+            key_param,
+            ref_param,
+        });
+    }
+    None
+}
+
+struct ElementCtorQuery<'a> {
+    funcs: &'a BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    interns_map: &'a BTreeMap<JsName, &'a Interns>,
+    live: &'a BTreeSet<JsName>,
+    graph: &'a Callgraph,
+    render_pure: &'a BTreeSet<JsName>,
+    calls_react_hook: &'a BTreeSet<JsName>,
+    c0_anchors: &'a BTreeMap<JsName, C0Anchor>,
+    has_nonzero_cache: &'a BTreeSet<JsName>,
+}
+
+fn discover_element_ctor_helpers(q: &ElementCtorQuery<'_>) -> BTreeMap<JsName, ElementCtorHelper> {
+    let mut ctors: BTreeMap<JsName, ElementCtorHelper> = BTreeMap::new();
+    for _ in 0..4 {
+        let mut changed = false;
+        for name in q.live {
+            if ctors.contains_key(name)
+                || q.graph.recursive(name)
+                || !q.render_pure.contains(name)
+                || q.calls_react_hook.contains(name)
+                || q.c0_anchors.contains_key(name)
+                || q.has_nonzero_cache.contains(name)
+            {
+                continue;
+            }
+            let (Some(Ok(func)), Some(&interns)) = (q.funcs.get(name), q.interns_map.get(name))
+            else {
+                continue;
+            };
+            if let Some(summary) = try_summarize_element_ctor_helper(func, interns, &ctors) {
+                ctors.insert(name.clone(), summary);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    ctors
+}
+
+fn collect_boxref_field_read_summaries(
+    extra_callees: &BTreeMap<JsName, Vec<JsName>>,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    interns_map: &BTreeMap<JsName, &Interns>,
+    arg_mut_pure: &BTreeSet<JsName>,
+) -> BTreeMap<JsName, BoxRefReadSummary> {
+    let mut boxref_candidates: BTreeSet<JsName> = BTreeSet::new();
+    for extras in extra_callees.values() {
+        for cfn in extras {
+            if arg_mut_pure.contains(cfn) {
+                boxref_candidates.insert(cfn.clone());
+            }
+        }
+    }
+    let mut boxref_field_reads: BTreeMap<JsName, BoxRefReadSummary> = BTreeMap::new();
+    for name in boxref_candidates {
+        let (Some(Ok(func)), Some(&interns)) = (funcs.get(&name), interns_map.get(&name)) else {
+            continue;
+        };
+        let summary =
+            compute_boxref_read_summary_interproc(func, interns, funcs, interns_map, arg_mut_pure);
+        boxref_field_reads.insert(name, summary);
+    }
+    boxref_field_reads
+}
+
+pub(super) fn ty_needs_effective_drop(
+    types: &TypeTable,
+    heap: &HeapPlan,
+    committed_rcfree: &BTreeSet<TypeId>,
+    ty: TypeId,
+) -> bool {
+    let no_vec_heap;
+    let eff_heap = if heap.non_rc_raw_alloc_reachable() && heap.native_vec_enabled() {
+        no_vec_heap = heap.without_native_vec();
+        &no_vec_heap
+    } else {
+        heap
+    };
+    ty_effectively_needs_drop_for_heap(types, ty, eff_heap, committed_rcfree)
 }
 
 /// Classifies `ty` into its structural-equality strategy under `heap`.
 pub(super) fn classify_eq_class(
     interns: &Interns,
     heap: &HeapPlan,
+    ty: TypeId,
+    depth: u8,
+) -> EqClass {
+    let empty = BTreeSet::new();
+    classify_eq_class_with_rcfree(interns, heap, &empty, ty, depth)
+}
+
+/// Classifies `ty` into its structural-equality strategy under `heap` and committed `rcfree` types.
+pub(super) fn classify_eq_class_with_rcfree(
+    interns: &Interns,
+    heap: &HeapPlan,
+    committed_rcfree: &BTreeSet<TypeId>,
     ty: TypeId,
     depth: u8,
 ) -> EqClass {
@@ -234,8 +559,57 @@ pub(super) fn classify_eq_class(
     if depth == 0 {
         return EqClass::Opaque;
     }
+    // Check committed `rcfree` `Rc<T>` / `Arc<T>` BEFORE peeling `desc.js.transparent`, because
+    // single-field newtype erasure peels `Rc<T>` down to its inner `NonNull<RcInner<T>>` raw pointer.
+    if matches!(
+        desc.candidate(),
+        RepresentationCandidate::Rc | RepresentationCandidate::Arc
+    ) && (committed_rcfree.contains(&ty) || committed_rcfree.contains(&types.peeled(ty)))
+    {
+        if let TypeKind::Adt { args, .. } = &desc.kind {
+            if let Some(&payload_ty) = args.first() {
+                let payload_freeze = types.is_zst(payload_ty)
+                    || match types.get(payload_ty).map(|d| &d.kind) {
+                        Some(TypeKind::Str) => true,
+                        Some(TypeKind::Slice(elem)) => {
+                            types.is_zst(*elem)
+                                || is_deeply_freeze_with_rcfree(
+                                    interns,
+                                    heap,
+                                    *elem,
+                                    committed_rcfree,
+                                    depth - 1,
+                                )
+                        }
+                        _ => is_deeply_freeze_with_rcfree(
+                            interns,
+                            heap,
+                            payload_ty,
+                            committed_rcfree,
+                            depth - 1,
+                        ),
+                    };
+                let payload_no_drop =
+                    !ty_needs_effective_drop(types, heap, committed_rcfree, payload_ty);
+                if payload_freeze && payload_no_drop {
+                    let payload_peeled = types.peeled(payload_ty);
+                    if matches!(
+                        types.get(payload_peeled).map(|d| &d.kind),
+                        Some(TypeKind::Float(_))
+                    ) {
+                        return EqClass::FloatEq;
+                    }
+                    return EqClass::RcFreeStrictEq;
+                }
+            }
+        }
+        return EqClass::Opaque;
+    }
     if let Some(tf) = desc.js.transparent {
-        return classify_eq_class(interns, heap, tf.ty, depth - 1);
+        return classify_eq_class_with_rcfree(interns, heap, committed_rcfree, tf.ty, depth - 1);
+    }
+    if is_thin_str_ref(types, heap, ty) {
+        return EqClass::StrStrictEq;
     }
     if !desc.layout.is_sized() || desc.js.pointer_form().is_some() {
         return EqClass::Opaque;
@@ -249,27 +623,29 @@ pub(super) fn classify_eq_class(
         | TypeKind::FnPtr { .. }
         | TypeKind::Closure { .. } => EqClass::Opaque,
         TypeKind::Tuple(elems) => {
-            if !is_deeply_freeze_for_memo_elision(types, ty, depth)
-                || ty_needs_effective_drop(types, heap, ty)
+            if !is_deeply_freeze_with_rcfree(interns, heap, ty, committed_rcfree, depth)
+                || ty_needs_effective_drop(types, heap, committed_rcfree, ty)
             {
                 return EqClass::Opaque;
             }
-            if elems
-                .iter()
-                .all(|&e| classify_eq_class(interns, heap, e, depth - 1).is_comparable())
-            {
+            if elems.iter().all(|&e| {
+                classify_eq_class_with_rcfree(interns, heap, committed_rcfree, e, depth - 1)
+                    .is_comparable()
+            }) {
                 EqClass::Structural
             } else {
                 EqClass::Opaque
             }
         }
         TypeKind::Array { element, .. } => {
-            if !is_deeply_freeze_for_memo_elision(types, ty, depth)
-                || ty_needs_effective_drop(types, heap, ty)
+            if !is_deeply_freeze_with_rcfree(interns, heap, ty, committed_rcfree, depth)
+                || ty_needs_effective_drop(types, heap, committed_rcfree, ty)
             {
                 return EqClass::Opaque;
             }
-            if classify_eq_class(interns, heap, *element, depth - 1).is_comparable() {
+            if classify_eq_class_with_rcfree(interns, heap, committed_rcfree, *element, depth - 1)
+                .is_comparable()
+            {
                 EqClass::Structural
             } else {
                 EqClass::Opaque
@@ -291,12 +667,26 @@ pub(super) fn classify_eq_class(
                     return EqClass::Opaque;
                 };
                 if (!types.is_zst(elem_ty)
-                    && !is_deeply_freeze_for_memo_elision(types, elem_ty, depth - 1))
-                    || ty_needs_effective_drop(types, heap, elem_ty)
+                    && !is_deeply_freeze_with_rcfree(
+                        interns,
+                        heap,
+                        elem_ty,
+                        committed_rcfree,
+                        depth - 1,
+                    ))
+                    || ty_needs_effective_drop(types, heap, committed_rcfree, elem_ty)
                 {
                     return EqClass::Opaque;
                 }
-                return if classify_eq_class(interns, heap, elem_ty, depth - 1).is_comparable() {
+                return if classify_eq_class_with_rcfree(
+                    interns,
+                    heap,
+                    committed_rcfree,
+                    elem_ty,
+                    depth - 1,
+                )
+                .is_comparable()
+                {
                     EqClass::NativeVec(elem_ty)
                 } else {
                     EqClass::Opaque
@@ -305,17 +695,23 @@ pub(super) fn classify_eq_class(
             if is_fieldless_comparable_enum(types, ty) {
                 return EqClass::ScalarEq;
             }
-            if !is_deeply_freeze_for_memo_elision(types, ty, depth)
-                || ty_needs_effective_drop(types, heap, ty)
+            if !is_deeply_freeze_with_rcfree(interns, heap, ty, committed_rcfree, depth)
+                || ty_needs_effective_drop(types, heap, committed_rcfree, ty)
             {
                 return EqClass::Opaque;
             }
             match kind {
                 AdtKind::Struct { fields, .. } => {
-                    if fields
-                        .iter()
-                        .all(|f| classify_eq_class(interns, heap, f.ty, depth - 1).is_comparable())
-                    {
+                    if fields.iter().all(|f| {
+                        classify_eq_class_with_rcfree(
+                            interns,
+                            heap,
+                            committed_rcfree,
+                            f.ty,
+                            depth - 1,
+                        )
+                        .is_comparable()
+                    }) {
                         EqClass::Structural
                     } else {
                         EqClass::Opaque
@@ -324,7 +720,14 @@ pub(super) fn classify_eq_class(
                 AdtKind::Enum { variants, .. } => {
                     if variants.iter().all(|v| {
                         v.fields.iter().all(|f| {
-                            classify_eq_class(interns, heap, f.ty, depth - 1).is_comparable()
+                            classify_eq_class_with_rcfree(
+                                interns,
+                                heap,
+                                committed_rcfree,
+                                f.ty,
+                                depth - 1,
+                            )
+                            .is_comparable()
                         })
                     }) {
                         EqClass::Structural
@@ -600,16 +1003,20 @@ fn collect_sync_and_boxref_callees(
                 continue;
             }
             for op in block.all_ops() {
-                if call_host_intrinsic(op, interns) == Some(HostIntrinsic::BoxRef) {
+                let sync_intr = call_host_intrinsic(op, interns);
+                if matches!(sync_intr, Some(HostIntrinsic::BoxRef | HostIntrinsic::Try)) {
+                    let clos_idx = usize::from(sync_intr == Some(HostIntrinsic::BoxRef));
                     if let OpKind::Call { args, .. } = &op.kind {
-                        if let Some(&clos) = args.get(1) {
+                        if let Some(&clos) = args.get(clos_idx) {
                             if let Some(cfn) = super::common::resolve_closure_fn_name(
                                 func.values[clos].ty,
                                 interns,
                                 items,
                             ) {
                                 sync_c.push(cfn.clone());
-                                extra.push(cfn);
+                                if sync_intr == Some(HostIntrinsic::BoxRef) {
+                                    extra.push(cfn);
+                                }
                             }
                         }
                     }
@@ -826,11 +1233,33 @@ fn propagate_render_purity(
 }
 
 /// Computes whole-program React SSA facts over `live` functions.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "convenience wrapper without heap/rcfree retained for unit tests"
+    )
+)]
 pub(super) fn analyze_program(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     live: &BTreeSet<JsName>,
     items: &ItemIndex,
+) -> ProgramReactFacts {
+    let empty = BTreeSet::new();
+    analyze_program_with_rcfree(table, funcs, live, items, None, &empty)
+}
+
+/// Computes whole-program React SSA facts over `live` functions, consulting `heap` and committed
+/// `rcfree` types so effectively no-op drops (including `NativeBody`-replaced `rcfree` drop glues)
+/// do not falsely disqualify pure helpers.
+pub(super) fn analyze_program_with_rcfree(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    live: &BTreeSet<JsName>,
+    items: &ItemIndex,
+    heap: Option<&HeapPlan>,
+    committed_rcfree: &BTreeSet<TypeId>,
 ) -> ProgramReactFacts {
     let interns_map: BTreeMap<JsName, &Interns> = live
         .iter()
@@ -943,6 +1372,9 @@ pub(super) fn analyze_program(
         let host_facts = HostPurityFacts {
             returns_fresh_host_obj: Some(&returns_fresh_host_obj),
             host_param_mutators: (!host_param_mutators.is_empty()).then_some(&host_param_mutators),
+            heap,
+            committed_rcfree: (!committed_rcfree.is_empty()).then_some(committed_rcfree),
+            table: Some(table),
         };
         let local_pure = classify_local_render_purity(
             table,
@@ -983,6 +1415,9 @@ pub(super) fn analyze_program(
     let host_facts = HostPurityFacts {
         returns_fresh_host_obj: Some(&returns_fresh_host_obj),
         host_param_mutators: (!host_param_mutators.is_empty()).then_some(&host_param_mutators),
+        heap,
+        committed_rcfree: (!committed_rcfree.is_empty()).then_some(committed_rcfree),
+        table: Some(table),
     };
     let mut local_host_ro: BTreeMap<JsName, Vec<JsName>> = BTreeMap::new();
     for name in live {
@@ -1075,28 +1510,21 @@ pub(super) fn analyze_program(
     }
 
     // 5. Compute field-precise read summaries for 2-arg `arg_mut_pure` `BoxRef` closures.
-    let mut boxref_candidates: BTreeSet<JsName> = BTreeSet::new();
-    for extras in extra_callees.values() {
-        for cfn in extras {
-            if arg_mut_pure.contains(cfn) {
-                boxref_candidates.insert(cfn.clone());
-            }
-        }
-    }
-    let mut boxref_field_reads: BTreeMap<JsName, BoxRefReadSummary> = BTreeMap::new();
-    for name in boxref_candidates {
-        let (Some(Ok(func)), Some(&interns)) = (funcs.get(&name), interns_map.get(&name)) else {
-            continue;
-        };
-        let summary = compute_boxref_read_summary_interproc(
-            func,
-            interns,
-            funcs,
-            &interns_map,
-            &arg_mut_pure,
-        );
-        boxref_field_reads.insert(name, summary);
-    }
+    let boxref_field_reads =
+        collect_boxref_field_read_summaries(&extra_callees, funcs, &interns_map, &arg_mut_pure);
+
+    let element_ctors = discover_element_ctor_helpers(&ElementCtorQuery {
+        funcs,
+        interns_map: &interns_map,
+        live,
+        graph: &graph,
+        render_pure: &render_pure,
+        calls_react_hook: &calls_react_hook,
+        c0_anchors: &c0_anchors,
+        has_nonzero_cache: &has_nonzero_cache,
+    });
+
+    let trivial_once_wrappers = collect_trivial_once_wrappers(funcs, &interns_map, live);
 
     ProgramReactFacts {
         graph,
@@ -1110,10 +1538,80 @@ pub(super) fn analyze_program(
         host_args_readonly,
         nontrivial_fn,
         produces_jsx,
+        trivial_once_wrappers,
+        element_ctors,
+        returns_fresh_host_obj,
         reads_capacity,
         boxref_field_reads,
+        committed_rcfree: committed_rcfree.clone(),
         mutable_box,
     }
+}
+
+/// Returns `true` when `func` is a loop-free, branch-free wrapper around a module-level
+/// `HostIntrinsic::Once` or `HostIntrinsic::Init` lookup (e.g. `Child::__mires_component()`).
+/// Such functions are already cached once at module scope and must not consume a per-instance
+/// React `c(N)` cache slot (nor be misclassified as JSX-producing via `Once`'s closure ref).
+fn collect_trivial_once_wrappers(
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    interns_map: &BTreeMap<JsName, &Interns>,
+    live: &BTreeSet<JsName>,
+) -> BTreeSet<JsName> {
+    let mut trivial_once_wrappers = BTreeSet::new();
+    for name in live {
+        let (Some(Ok(func)), Some(&interns)) = (funcs.get(name), interns_map.get(name)) else {
+            continue;
+        };
+        if func_is_trivial_once_or_init_wrapper(func, interns) {
+            trivial_once_wrappers.insert(name.clone());
+        }
+    }
+    trivial_once_wrappers
+}
+
+fn func_is_trivial_once_or_init_wrapper(func: &Func, interns: &Interns) -> bool {
+    let doms = Dominators::of(func);
+    let in_loop = blocks_in_loops(func);
+    let mut saw_once_or_init = false;
+    for (bi, blk) in func.blocks.iter_enumerated() {
+        if !doms.is_reachable(bi) {
+            continue;
+        }
+        if in_loop[bi.0 as usize] || matches!(blk.term, RTerm::Switch { .. }) {
+            return false;
+        }
+        for op in blk.all_ops() {
+            match &op.kind {
+                OpKind::Const(_)
+                | OpKind::Copy(_)
+                | OpKind::Move(_)
+                | OpKind::Cast { .. }
+                | OpKind::Aggregate { .. }
+                | OpKind::Field { .. }
+                | OpKind::CellAlloc(_)
+                | OpKind::CellLoad(_)
+                | OpKind::CellStore { .. }
+                | OpKind::Drop {
+                    glue: DropGlue::None,
+                    ..
+                } => {}
+                OpKind::Call { .. } => match call_host_intrinsic(op, interns) {
+                    Some(HostIntrinsic::Once | HostIntrinsic::Init) => {
+                        saw_once_or_init = true;
+                    }
+                    Some(
+                        HostIntrinsic::Erase
+                        | HostIntrinsic::Read
+                        | HostIntrinsic::OpaqueToJs
+                        | HostIntrinsic::OpaqueFromJs,
+                    ) => {}
+                    _ => return false,
+                },
+                _ => return false,
+            }
+        }
+    }
+    saw_once_or_init
 }
 
 fn op_directly_reads_capacity(op: &Op, func: &Func, interns: &Interns) -> bool {
@@ -1415,6 +1913,8 @@ impl<'a> StabilityState<'a> {
                 | HostIntrinsic::Read
                 | HostIntrinsic::RawToJs
                 | HostIntrinsic::RawFromJs
+                | HostIntrinsic::OpaqueToJs
+                | HostIntrinsic::OpaqueFromJs
                 | HostIntrinsic::ObjLit
                 | HostIntrinsic::StrictEq
                 | HostIntrinsic::Add => args.iter().all(|&a| self.stable[a]),
@@ -1483,6 +1983,8 @@ impl<'a> StabilityState<'a> {
                 | HostIntrinsic::Read
                 | HostIntrinsic::RawToJs
                 | HostIntrinsic::RawFromJs
+                | HostIntrinsic::OpaqueToJs
+                | HostIntrinsic::OpaqueFromJs
                 | HostIntrinsic::ObjLit
                 | HostIntrinsic::StrictEq
                 | HostIntrinsic::Add
@@ -1497,6 +1999,7 @@ impl<'a> StabilityState<'a> {
         } else if let Some(summary) = direct_react_hook_return_summary(op, self.interns) {
             self.apply_hook_return_summary(res, &summary, mut_fields, changed)
         } else if is_jsx_element_creation_call(op, self.interns)
+            || is_react_element_ctor_call(op, self.interns, &facts.element_ctors)
             || matches!(semantic, CallSemantic::GlobalAllocator)
         {
             args.iter().all(|&a| self.stable[a])
@@ -2418,14 +2921,18 @@ pub(super) fn op_produces_jsx(
 ) -> bool {
     if is_jsx_element_creation_call(op, interns)
         || match_react_element_objlit(op, func, interns, defs).is_some()
+        || is_react_element_ctor_call(op, interns, &facts.element_ctors)
     {
         return true;
     }
     let OpKind::Call { callee, args, .. } = &op.kind else {
         return false;
     };
-    let jsx_without_hooks =
-        |name: &JsName| facts.produces_jsx.contains(name) && !facts.calls_react_hook.contains(name);
+    let jsx_without_hooks = |name: &JsName| {
+        facts.produces_jsx.contains(name)
+            && !facts.calls_react_hook.contains(name)
+            && !facts.trivial_once_wrappers.contains(name)
+    };
     if call_host_intrinsic(op, interns) == Some(HostIntrinsic::BoxRef) {
         if let Some(&clos) = args.get(1) {
             if let Some(cfn) =
@@ -2445,16 +2952,48 @@ pub(super) fn op_produces_jsx(
 }
 
 /// Convenience wrapper for `classify_eq_class` at default max depth.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "convenience wrapper without rcfree set used by unit tests"
+    )
+)]
 pub(super) fn eq_class_of(interns: &Interns, heap: &HeapPlan, ty: TypeId) -> EqClass {
     classify_eq_class(interns, heap, ty, MAX_EQ_DEPTH)
+}
+
+/// Convenience wrapper for `classify_eq_class_with_rcfree` at default max depth.
+pub(super) fn eq_class_of_with_rcfree(
+    interns: &Interns,
+    heap: &HeapPlan,
+    committed_rcfree: &BTreeSet<TypeId>,
+    ty: TypeId,
+) -> EqClass {
+    classify_eq_class_with_rcfree(interns, heap, committed_rcfree, ty, MAX_EQ_DEPTH)
 }
 
 /// Returns `true` if `ty` can be stored directly in a `c(K)` cache slot without `HostBox` via
 /// `RawToJs`/`RawFromJs` (deeply-`Freeze`, effectively no-op drop under GC `HeapPlan`, not a
 /// ref/ptr or top-level host handle).
+#[cfg(test)]
 pub(super) fn is_raw_js_slot_storable(types: &TypeTable, heap: &HeapPlan, ty: TypeId) -> bool {
+    let empty = BTreeSet::new();
     !is_any_ref_or_ptr(types, ty)
         && !is_host_handle_like(types, ty)
         && is_deeply_freeze_for_memo_elision(types, ty, MAX_EQ_DEPTH)
-        && !ty_needs_effective_drop(types, heap, ty)
+        && !ty_needs_effective_drop(types, heap, &empty, ty)
+}
+
+pub(super) fn is_raw_js_slot_storable_with_rcfree(
+    interns: &Interns,
+    heap: &HeapPlan,
+    committed_rcfree: &BTreeSet<TypeId>,
+    ty: TypeId,
+) -> bool {
+    let types = &interns.types;
+    (!is_any_ref_or_ptr(types, ty) || is_thin_str_ref(types, heap, ty))
+        && !is_host_handle_like(types, ty)
+        && is_deeply_freeze_with_rcfree(interns, heap, ty, committed_rcfree, MAX_EQ_DEPTH)
+        && !ty_needs_effective_drop(types, heap, committed_rcfree, ty)
 }

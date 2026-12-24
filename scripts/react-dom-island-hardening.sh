@@ -64,7 +64,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 mires = { path = "$root/mires" }
-mires-react = { path = "$root/ecosystem/mires-react" }
+mires-react = { path = "$root/ecosystem/mires-react", features = ["ssr"] }
 mires-web = { path = "$root/ecosystem/mires-web" }
 EOF
 cp "$root/Cargo.lock" "$crate_dir/Cargo.lock"
@@ -899,11 +899,13 @@ EOF
 
 echo "==> Step 4: Verifying browser-dom-only feature compiles cleanly and eliminates VDOM fallbacks"
 node --input-type=module - "$crate_dir/Cargo.toml" <<'EOF'
+import assert from "node:assert/strict";
 import fs from "node:fs";
 const p = process.argv[2];
-let s = fs.readFileSync(p, "utf8");
-s = s.replace(/mires-react = \{([^}]*)\}/, "mires-react = {$1, features = [\"browser-dom-only\"]}");
-fs.writeFileSync(p, s);
+const s = fs.readFileSync(p, "utf8");
+const updated = s.replace('features = ["ssr"]', 'features = ["ssr", "browser-dom-only"]');
+assert.notEqual(updated, s, "failed to enable browser-dom-only in temp Cargo.toml");
+fs.writeFileSync(p, updated);
 EOF
 "$cargo_mires" build \
 	--release \

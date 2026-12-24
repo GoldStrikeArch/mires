@@ -400,13 +400,15 @@ fn witness_vec_ctor_len_arg(cx: &WitnessCheckCx<'_>, v: ValueId) -> Option<Value
     let p = cx.peel(v);
     match cx.def_kind(p) {
         Some(OpKind::Call {
-            semantic:
-                CallSemantic::Standard(
-                    StandardOperation::VecWithCapacity | StandardOperation::VecFromElem,
-                ),
+            semantic: CallSemantic::Standard(StandardOperation::VecWithCapacity),
             args,
             ..
         }) => args.last().copied(),
+        Some(OpKind::Call {
+            semantic: CallSemantic::Standard(StandardOperation::VecFromElem),
+            args,
+            ..
+        }) => args.get(1).copied(),
         Some(OpKind::Call {
             semantic: CallSemantic::Standard(StandardOperation::NativeVecFromElemZeroed),
             args,
@@ -471,13 +473,66 @@ pub(super) fn witness_aggregate_field_is_mutated(
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum VecContainerRoot {
+enum VecContainerStep {
+    Deref,
+    Field(u32),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum VecContainerBase {
     Value(ValueId),
     Cell(CellId),
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct VecContainerRoot {
+    base: VecContainerBase,
+    steps: Vec<VecContainerStep>,
+}
+
+fn strip_final_vec_field_proj<'a>(
+    cx: &WitnessCheckCx<'_>,
+    root: Root,
+    path: &'a [Proj],
+) -> Option<&'a [Proj]> {
+    let last_idx = path.len().checked_sub(1)?;
+    let mut cur = match root {
+        Root::Cell(c) => cx.func.cells.get(c)?.ty,
+        Root::Value(v) => cx.func.values.get(v)?.ty,
+    };
+    for (idx, step) in path.iter().enumerate() {
+        if idx == last_idx {
+            return (matches!(step, Proj::Field { .. }) && is_global_vec_ty(cx.table, cur))
+                .then_some(&path[..last_idx]);
+        }
+        match step {
+            Proj::Deref => {
+                cur = match cx.table.get(cx.table.peeled(cur)).map(|d| &d.kind) {
+                    Some(
+                        TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. },
+                    ) => *pointee,
+                    _ => return None,
+                };
+            }
+            Proj::Field { ty, .. } => cur = *ty,
+            _ => return None,
+        }
+    }
+    None
+}
+
 fn vec_container_root(cx: &WitnessCheckCx<'_>, v: ValueId) -> Option<VecContainerRoot> {
+    let is_ref = |val: ValueId| {
+        cx.func.values.get(val).is_some_and(|d| {
+            matches!(
+                cx.table.get(cx.table.peeled(d.ty)).map(|td| &td.kind),
+                Some(TypeKind::Reference { .. } | TypeKind::RawPointer { .. })
+            )
+        })
+    };
     let mut cur = cx.peel(v);
+    let mut strip_trailing_vec_field = false;
+    // Phase 1: peel length/slice wrappers to reach the `Vec` value or `&[mut] Vec` reference.
     for _ in 0..8 {
         match cx.def_kind(cur) {
             Some(OpKind::Unary {
@@ -517,65 +572,165 @@ fn vec_container_root(cx: &WitnessCheckCx<'_>, v: ValueId) -> Option<VecContaine
                 cur = cx.peel(*base);
                 continue;
             }
-            Some(OpKind::CellLoad(c)) => return Some(VecContainerRoot::Cell(*c)),
-            Some(OpKind::BorrowView {
-                root: Root::Cell(c),
-                path,
-                ..
-            }) if path.is_empty() || matches!(path.as_slice(), [Proj::Field { .. }]) => {
-                return Some(VecContainerRoot::Cell(*c));
-            }
-            Some(OpKind::BorrowView {
-                root: Root::Value(inner),
-                path,
-                ..
-            }) if matches!(
-                path.as_slice(),
-                [] | [Proj::Deref] | [Proj::Deref, Proj::Field { .. }]
-            ) =>
-            {
-                cur = cx.peel(*inner);
-                continue;
-            }
-            Some(OpKind::Deref(ptr)) => {
+            Some(OpKind::Deref(ptr)) if !is_ref(cur) => {
                 cur = cx.peel(*ptr);
-                continue;
+                strip_trailing_vec_field = true;
+                break;
             }
             Some(OpKind::Cast {
                 kind:
-                    CastKind::PointerCoercion
+                    kind @ (CastKind::PointerCoercion
                     | CastKind::PtrToPtr
                     | CastKind::Subtype
-                    | CastKind::Transmute,
+                    | CastKind::Transmute),
                 v: inner,
                 from,
                 to,
             }) if range::same_slice_or_str_pointer(cx.table, *to, *from)
-                || matches!(
-                    cx.def_kind(cur),
-                    Some(OpKind::Cast {
-                        kind: CastKind::PointerCoercion,
-                        ..
-                    })
-                ) =>
+                || *kind == CastKind::PointerCoercion =>
             {
                 cur = cx.peel(*inner);
                 continue;
             }
-            _ => return Some(VecContainerRoot::Value(cur)),
+            _ => break,
         }
     }
-    Some(VecContainerRoot::Value(cur))
+    // Phase 2: canonicalize flat and chained `BorrowView`/`Deref`/`Field`/`CellLoad` paths
+    // with exact field indices preserved.
+    let mut expect_ref = strip_trailing_vec_field || is_ref(cur);
+    let mut rev_steps: Vec<VecContainerStep> = Vec::new();
+    for _ in 0..16 {
+        match cx.def_kind(cur) {
+            Some(OpKind::BorrowView { root, path, .. }) if expect_ref => {
+                let eff_path = if strip_trailing_vec_field {
+                    let Some(trimmed) = strip_final_vec_field_proj(cx, *root, path) else {
+                        break;
+                    };
+                    strip_trailing_vec_field = false;
+                    trimmed
+                } else {
+                    path.as_slice()
+                };
+                if !eff_path
+                    .iter()
+                    .all(|p| matches!(p, Proj::Deref | Proj::Field { .. }))
+                {
+                    break;
+                }
+                match *root {
+                    Root::Cell(c) => {
+                        for p in eff_path.iter().rev() {
+                            match p {
+                                Proj::Deref => rev_steps.push(VecContainerStep::Deref),
+                                Proj::Field { field, .. } => {
+                                    rev_steps.push(VecContainerStep::Field(*field));
+                                }
+                                _ => break,
+                            }
+                        }
+                        rev_steps.reverse();
+                        return Some(VecContainerRoot {
+                            base: VecContainerBase::Cell(c),
+                            steps: rev_steps,
+                        });
+                    }
+                    Root::Value(inner) => {
+                        if matches!(eff_path.first(), Some(Proj::Deref)) {
+                            for p in eff_path[1..].iter().rev() {
+                                match p {
+                                    Proj::Deref => rev_steps.push(VecContainerStep::Deref),
+                                    Proj::Field { field, .. } => {
+                                        rev_steps.push(VecContainerStep::Field(*field));
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            cur = cx.peel(inner);
+                            expect_ref = true;
+                        } else {
+                            for p in eff_path.iter().rev() {
+                                match p {
+                                    Proj::Deref => rev_steps.push(VecContainerStep::Deref),
+                                    Proj::Field { field, .. } => {
+                                        rev_steps.push(VecContainerStep::Field(*field));
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            cur = cx.peel(inner);
+                            expect_ref = false;
+                        }
+                        continue;
+                    }
+                }
+            }
+            Some(OpKind::Deref(ptr)) if !strip_trailing_vec_field => {
+                if expect_ref {
+                    rev_steps.push(VecContainerStep::Deref);
+                }
+                cur = cx.peel(*ptr);
+                expect_ref = true;
+                continue;
+            }
+            Some(OpKind::Field {
+                base,
+                variant: None,
+                field,
+            }) if !expect_ref && !strip_trailing_vec_field => {
+                rev_steps.push(VecContainerStep::Field(*field));
+                cur = cx.peel(*base);
+                continue;
+            }
+            Some(OpKind::CellLoad(c)) if !strip_trailing_vec_field => {
+                if expect_ref {
+                    rev_steps.push(VecContainerStep::Deref);
+                }
+                rev_steps.reverse();
+                return Some(VecContainerRoot {
+                    base: VecContainerBase::Cell(*c),
+                    steps: rev_steps,
+                });
+            }
+            Some(OpKind::Cast {
+                kind:
+                    kind @ (CastKind::PointerCoercion
+                    | CastKind::PtrToPtr
+                    | CastKind::Subtype
+                    | CastKind::Transmute),
+                v: inner,
+                from,
+                to,
+            }) if !strip_trailing_vec_field
+                && (range::same_slice_or_str_pointer(cx.table, *to, *from)
+                    || *kind == CastKind::PointerCoercion) =>
+            {
+                cur = cx.peel(*inner);
+                continue;
+            }
+            _ => break,
+        }
+    }
+    if expect_ref {
+        rev_steps.push(VecContainerStep::Deref);
+    }
+    rev_steps.reverse();
+    Some(VecContainerRoot {
+        base: VecContainerBase::Value(cur),
+        steps: rev_steps,
+    })
 }
 
 fn same_vec_container_root(
     cx: &WitnessCheckCx<'_>,
-    a: VecContainerRoot,
-    b: VecContainerRoot,
+    a: &VecContainerRoot,
+    b: &VecContainerRoot,
 ) -> bool {
-    match (a, b) {
-        (VecContainerRoot::Cell(ca), VecContainerRoot::Cell(cb)) => ca == cb,
-        (VecContainerRoot::Value(va), VecContainerRoot::Value(vb)) => same_ssa_value(cx, va, vb, 0),
+    if a.steps != b.steps {
+        return false;
+    }
+    match (a.base, b.base) {
+        (VecContainerBase::Cell(ca), VecContainerBase::Cell(cb)) => ca == cb,
+        (VecContainerBase::Value(va), VecContainerBase::Value(vb)) => same_ssa_value(cx, va, vb, 0),
         _ => false,
     }
 }
@@ -773,11 +928,15 @@ pub(super) fn same_length_value(
     }
     if is_length_like_expr(cx, ra) && is_length_like_expr(cx, rb) {
         if let (Some(ca), Some(cb)) = (vec_container_root(cx, ra), vec_container_root(cx, rb)) {
-            if same_vec_container_root(cx, ca, cb) {
+            if same_vec_container_root(cx, &ca, &cb) {
                 return true;
             }
             // Also check `ParamSliceEqLen` whole-program facts (e.g. `a.len() == b.len()`).
-            if let (VecContainerRoot::Value(ca), VecContainerRoot::Value(cb)) = (ca, cb) {
+            let direct_param_val = |r: &VecContainerRoot| match (r.base, r.steps.as_slice()) {
+                (VecContainerBase::Value(v), [] | [VecContainerStep::Deref]) => Some(v),
+                _ => None,
+            };
+            if let (Some(ca), Some(cb)) = (direct_param_val(&ca), direct_param_val(&cb)) {
                 if let Some(facts) = arena_facts {
                     if let Some(eqs) = facts.param_slice_eq_len.get(&cx.func.item) {
                         let params = cx.func.params();
@@ -808,16 +967,18 @@ pub(super) fn same_length_value(
         let Some(root) = vec_container_root(cx, len_op) else {
             return false;
         };
-        if let VecContainerRoot::Value(v) = root {
-            if let Some(len_arg) = witness_vec_ctor_len_arg(cx, v) {
-                if same_ssa_value(cx, len_arg, other, 0) {
-                    return true;
+        if root.steps.is_empty() {
+            if let VecContainerBase::Value(v) = root.base {
+                if let Some(len_arg) = witness_vec_ctor_len_arg(cx, v) {
+                    if same_ssa_value(cx, len_arg, other, 0) {
+                        return true;
+                    }
                 }
             }
         }
-        let cell_id = match root {
-            VecContainerRoot::Cell(c) => Some(c),
-            VecContainerRoot::Value(v) => match cx.def_kind(v) {
+        let cell_id = match (root.base, root.steps.as_slice()) {
+            (VecContainerBase::Cell(c), []) => Some(c),
+            (VecContainerBase::Value(v), [] | [VecContainerStep::Deref]) => match cx.def_kind(v) {
                 Some(OpKind::BorrowView {
                     root: Root::Cell(c),
                     path,
@@ -826,6 +987,7 @@ pub(super) fn same_length_value(
                 Some(OpKind::CellLoad(c)) => Some(*c),
                 _ => None,
             },
+            _ => None,
         };
         if let Some(cid) = cell_id {
             for blk in &cx.func.blocks {
@@ -851,9 +1013,9 @@ pub(super) fn same_length_value(
     // matches the other side, or a counted push loop whose bound matches the other side.
     if is_length_like_expr(cx, ra) || is_length_like_expr(cx, rb) {
         let has_vec_init_call = |v: ValueId| {
-            vec_container_root(cx, v).is_some_and(|root| match root {
-                VecContainerRoot::Cell(_) => true,
-                VecContainerRoot::Value(rv) => matches!(
+            vec_container_root(cx, v).is_some_and(|root| match root.base {
+                VecContainerBase::Cell(_) => true,
+                VecContainerBase::Value(rv) => matches!(
                     cx.def_kind(rv),
                     Some(
                         OpKind::Call { .. }
@@ -873,9 +1035,9 @@ pub(super) fn same_length_value(
             // Two distinct container lengths: check if a dominating equality or arena/return_len
             // fact relates them; do NOT blindly assume unrelated slices have equal length!
             let is_local_vec_cell = |v: ValueId| {
-                vec_container_root(cx, v).is_some_and(|root| match root {
-                    VecContainerRoot::Cell(_) => true,
-                    VecContainerRoot::Value(rv) => matches!(
+                vec_container_root(cx, v).is_some_and(|root| match root.base {
+                    VecContainerBase::Cell(_) => true,
+                    VecContainerBase::Value(rv) => matches!(
                         cx.def_kind(rv),
                         Some(
                             OpKind::BorrowView {

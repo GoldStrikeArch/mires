@@ -1407,14 +1407,104 @@ fn host_call_may_expose_box_sym_allows_primitive_host_block_and_rejects_agg() {
         semantic: CallSemantic::Host(HostPayload::Block(mires_object::jir::interns::BytesId(0))),
         track_caller: mires_object::jir::origin::CallerLocation::None,
     };
+    let h_u8 = TypeId(4);
+    let h_mut_u8_ptr = TypeId(5);
+    let h_getrandom = host_interns.intern_str("js_getrandom_bytes");
+    let h_other_ext = host_interns.intern_str("user_ext_fn");
+    let nz1 = std::num::NonZeroU64::new(1).unwrap();
+    host_interns.types.insert(TypeDescriptor {
+        id: h_u8,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W8,
+        },
+        layout: LayoutFacts::sized(1, nz1),
+        js: JsFacts {
+            byte_element: true,
+            ..mk_js(h_u8, false)
+        },
+    });
+    host_interns.types.insert(TypeDescriptor {
+        id: h_mut_u8_ptr,
+        name: None,
+        kind: TypeKind::RawPointer {
+            pointee: h_u8,
+            mutable: true,
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: mk_js(h_mut_u8_ptr, false),
+    });
+    let mk_extern_call =
+        |sym, arg0_ty: TypeId, arg1_ty: TypeId| mires_object::jir::semantic::Call {
+            callee: mires_object::jir::semantic::Callee::Runtime {
+                member: sym,
+                sysroot: true,
+            },
+            arguments: vec![
+                mires_object::jir::semantic::Operand {
+                    kind: mires_object::jir::semantic::OperandKind::Copy(
+                        mires_object::jir::semantic::Place {
+                            local: mires_object::jir::semantic::LocalId(0),
+                            projection: Vec::new(),
+                            ty: arg0_ty,
+                        },
+                    ),
+                    ty: arg0_ty,
+                },
+                mires_object::jir::semantic::Operand {
+                    kind: mires_object::jir::semantic::OperandKind::Copy(
+                        mires_object::jir::semantic::Place {
+                            local: mires_object::jir::semantic::LocalId(1),
+                            projection: Vec::new(),
+                            ty: arg1_ty,
+                        },
+                    ),
+                    ty: arg1_ty,
+                },
+            ],
+            destination: mires_object::jir::semantic::Place {
+                local: mires_object::jir::semantic::LocalId(0),
+                projection: Vec::new(),
+                ty: h_u32,
+            },
+            target: None,
+            unwind: mires_object::jir::semantic::Unwind::Continue,
+            semantic: CallSemantic::Host(HostPayload::Extern(mires_object::jir::interns::BytesId(
+                0,
+            ))),
+            track_caller: mires_object::jir::origin::CallerLocation::None,
+        };
+
     assert!(!host_call_may_expose_box_sym(
-        Some(&host_interns.types),
+        Some(&host_interns),
         &mk_host_call(h_u32)
     ));
     assert!(host_call_may_expose_box_sym(
-        Some(&host_interns.types),
+        Some(&host_interns),
         &mk_host_call(h_ref_struct)
     ));
+    assert!(
+        !host_call_may_expose_box_sym(
+            Some(&host_interns),
+            &mk_extern_call(h_getrandom, h_mut_u8_ptr, h_u32)
+        ),
+        "js_getrandom_bytes(*mut u8, usize) -> u32 must not disable FastDirect"
+    );
+    assert!(
+        host_call_may_expose_box_sym(
+            Some(&host_interns),
+            &mk_extern_call(h_other_ext, h_mut_u8_ptr, h_u32)
+        ),
+        "arbitrary Host(Extern) taking *mut u8 must still fail closed to NonEnumerable"
+    );
+    assert!(
+        host_call_may_expose_box_sym(
+            Some(&host_interns),
+            &mk_extern_call(h_getrandom, h_ref_struct, h_u32)
+        ),
+        "js_getrandom_bytes with non-byte-pointer arg must still fail closed"
+    );
 }
 
 #[test]

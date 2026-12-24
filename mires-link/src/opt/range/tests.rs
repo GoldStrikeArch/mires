@@ -6545,3 +6545,2981 @@ fn mutated_const_aggregate_struct_field_does_not_prove_smi_i31() {
         "unmutated ConstTree::Aggregate with b=0, a=1 should remain SmiI31"
     );
 }
+
+struct NestedArenaTypes {
+    table: TypeTable,
+    interns: Interns,
+    bool_ty: TypeId,
+    tup_u32_bool: TypeId,
+    ref_mut_u32: TypeId,
+    node: TypeId,
+    ref_slice_node: TypeId,
+    ref_mut_slice_node: TypeId,
+    vec_node: TypeId,
+    ref_vec_node: TypeId,
+    ref_mut_vec_node: TypeId,
+    arena: TypeId,
+    ref_mut_arena: TypeId,
+    graph: TypeId,
+    ref_mut_graph: TypeId,
+    ref_mut_runtime: TypeId,
+    nonzero_u32: TypeId,
+    opt_nonzero_u32: TypeId,
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "test helper assembling nested arena/graph/NonZeroU32 TypeTable descriptors"
+)]
+fn nested_arena_types() -> NestedArenaTypes {
+    use crate::jir::types::{
+        AdtKind, EnumMeta, EnumTagLayout, FieldDescriptor, FieldIdx, FieldKey, Niche,
+        TransparentField, VariantDescriptor, VariantIdx,
+    };
+    let mut table = table();
+    let mut interns = Interns::default();
+    let s_flags = interns.intern_str("flags");
+    let s_next = interns.intern_str("next");
+    let s_slots = interns.intern_str("slots");
+    let s_nodes = interns.intern_str("nodes");
+    let s_links = interns.intern_str("links");
+    let s_graph = interns.intern_str("graph");
+    let s_node = interns.intern_str("Node");
+    let s_vec = interns.intern_str("Vec");
+    let s_arena = interns.intern_str("Arena");
+    let s_graph_ty = interns.intern_str("Graph");
+    let s_runtime = interns.intern_str("Runtime");
+    let s_nz = interns.intern_str("core::num::nonzero::NonZero<u32>");
+    let s_nz_short = interns.intern_str("NonZero");
+    let s_none = interns.intern_str("None");
+    let s_some = interns.intern_str("Some");
+
+    let align4 = std::num::NonZeroU64::new(4).unwrap();
+    let align8 = std::num::NonZeroU64::new(8).unwrap();
+    let sized8 = LayoutFacts::sized(8, align8);
+
+    const BOOL_TY: TypeId = TypeId(20);
+    const TUP_U32_BOOL: TypeId = TypeId(21);
+    const REF_MUT_U32: TypeId = TypeId(22);
+    const NODE: TypeId = TypeId(23);
+    const REF_MUT_NODE: TypeId = TypeId(24);
+    const SLICE_NODE: TypeId = TypeId(25);
+    const REF_SLICE_NODE: TypeId = TypeId(26);
+    const REF_MUT_SLICE_NODE: TypeId = TypeId(27);
+    const VEC_NODE: TypeId = TypeId(28);
+    const REF_VEC_NODE: TypeId = TypeId(29);
+    const REF_MUT_VEC_NODE: TypeId = TypeId(30);
+    const ARENA: TypeId = TypeId(31);
+    const REF_MUT_ARENA: TypeId = TypeId(32);
+    const GRAPH: TypeId = TypeId(33);
+    const REF_MUT_GRAPH: TypeId = TypeId(34);
+    const RUNTIME: TypeId = TypeId(35);
+    const REF_MUT_RUNTIME: TypeId = TypeId(36);
+    const NONZERO_U32: TypeId = TypeId(37);
+    const OPT_NONZERO_U32: TypeId = TypeId(38);
+
+    table.insert(TypeDescriptor {
+        id: BOOL_TY,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+        js: JsFacts::plain(BOOL_TY),
+    });
+    table.insert(TypeDescriptor {
+        id: TUP_U32_BOOL,
+        name: None,
+        kind: TypeKind::Tuple(vec![U32, BOOL_TY]),
+        layout: LayoutFacts::sized(8, align4),
+        js: JsFacts::plain(TUP_U32_BOOL),
+    });
+    let mut ref_u32_js = JsFacts::plain(REF_MUT_U32);
+    ref_u32_js.shape = JsShape::Pointer(PointerForm::Slot);
+    table.insert(TypeDescriptor {
+        id: REF_MUT_U32,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: U32,
+            mutable: true,
+        },
+        layout: sized8,
+        js: ref_u32_js,
+    });
+    table.insert(TypeDescriptor {
+        id: NODE,
+        name: Some(s_node),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 9,
+                local_hash: 1,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_node,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_flags),
+                        ty: U32,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_next),
+                        ty: U32,
+                        offset: 4,
+                    },
+                ]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(8, align4),
+        js: JsFacts::plain(NODE),
+    });
+    let mut ref_mut_node_js = JsFacts::plain(REF_MUT_NODE);
+    ref_mut_node_js.shape = JsShape::Pointer(PointerForm::Thin);
+    table.insert(TypeDescriptor {
+        id: REF_MUT_NODE,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: NODE,
+            mutable: true,
+        },
+        layout: sized8,
+        js: ref_mut_node_js,
+    });
+    table.insert(TypeDescriptor {
+        id: SLICE_NODE,
+        name: None,
+        kind: TypeKind::Slice(NODE),
+        layout: LayoutFacts::default(),
+        js: JsFacts::plain(SLICE_NODE),
+    });
+    for (id, mutable) in [(REF_SLICE_NODE, false), (REF_MUT_SLICE_NODE, true)] {
+        let mut sjs = JsFacts::plain(id);
+        sjs.shape = JsShape::Pointer(PointerForm::FatSlice);
+        table.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: SLICE_NODE,
+                mutable,
+            },
+            layout: LayoutFacts::sized(16, align8),
+            js: sjs,
+        });
+    }
+    table.insert(TypeDescriptor {
+        id: VEC_NODE,
+        name: Some(s_vec),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 9,
+                local_hash: 2,
+            },
+            args: vec![NODE],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_vec,
+                fields: IndexVec::new(),
+                meta: StructMeta {
+                    candidate: StructCandidate::Vec(HeapAllocator::Global),
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(12, align4),
+        js: JsFacts::plain(VEC_NODE),
+    });
+    for (id, pointee, mutable) in [
+        (REF_VEC_NODE, VEC_NODE, false),
+        (REF_MUT_VEC_NODE, VEC_NODE, true),
+        (REF_MUT_ARENA, ARENA, true),
+        (REF_MUT_GRAPH, GRAPH, true),
+        (REF_MUT_RUNTIME, RUNTIME, true),
+    ] {
+        let mut rjs = JsFacts::plain(id);
+        rjs.shape = JsShape::Pointer(PointerForm::Thin);
+        table.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Reference { pointee, mutable },
+            layout: sized8,
+            js: rjs,
+        });
+    }
+    table.insert(TypeDescriptor {
+        id: ARENA,
+        name: Some(s_arena),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 9,
+                local_hash: 3,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_arena,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(s_slots),
+                    ty: VEC_NODE,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(12, align4),
+        js: JsFacts::plain(ARENA),
+    });
+    table.insert(TypeDescriptor {
+        id: GRAPH,
+        name: Some(s_graph_ty),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 9,
+                local_hash: 4,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_graph_ty,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_nodes),
+                        ty: ARENA,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_links),
+                        ty: ARENA,
+                        offset: 12,
+                    },
+                ]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(24, align4),
+        js: JsFacts::plain(GRAPH),
+    });
+    table.insert(TypeDescriptor {
+        id: RUNTIME,
+        name: Some(s_runtime),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 9,
+                local_hash: 5,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_runtime,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(s_graph),
+                    ty: GRAPH,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(24, align4),
+        js: JsFacts::plain(RUNTIME),
+    });
+    let mut nz_js = JsFacts::plain(U32);
+    nz_js.shape = JsShape::Int(IntFacts {
+        signed: false,
+        width: IntWidth::W32,
+    });
+    nz_js.transparent = Some(TransparentField {
+        field: FieldIdx(0),
+        ty: U32,
+    });
+    table.insert(TypeDescriptor {
+        id: NONZERO_U32,
+        name: Some(s_nz),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 9,
+                local_hash: 6,
+            },
+            args: vec![U32],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_nz_short,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: U32,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(4, align4),
+        js: nz_js,
+    });
+    table.insert(TypeDescriptor {
+        id: OPT_NONZERO_U32,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 9,
+                local_hash: 7,
+            },
+            args: vec![NONZERO_U32],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Enum {
+                variants: IndexVec::from(vec![
+                    VariantDescriptor {
+                        name: s_none,
+                        fields: IndexVec::new(),
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: s_some,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: NONZERO_U32,
+                            offset: 0,
+                        }]),
+                        logical_discr: 1,
+                    },
+                ]),
+                tag_layout: EnumTagLayout::Niche(Niche {
+                    untagged_variant: VariantIdx(1),
+                    niche_field: vec![FieldIdx(0), FieldIdx(0)],
+                    niche_start: 0,
+                    valid_range: (1, u128::from(u32::MAX)),
+                }),
+                result_ok_variant: None,
+                tag_key: None,
+                meta: EnumMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(4, align4),
+        js: JsFacts::plain(OPT_NONZERO_U32),
+    });
+
+    NestedArenaTypes {
+        table,
+        interns,
+        bool_ty: BOOL_TY,
+        tup_u32_bool: TUP_U32_BOOL,
+        ref_mut_u32: REF_MUT_U32,
+        node: NODE,
+        ref_slice_node: REF_SLICE_NODE,
+        ref_mut_slice_node: REF_MUT_SLICE_NODE,
+        vec_node: VEC_NODE,
+        ref_vec_node: REF_VEC_NODE,
+        ref_mut_vec_node: REF_MUT_VEC_NODE,
+        arena: ARENA,
+        ref_mut_arena: REF_MUT_ARENA,
+        graph: GRAPH,
+        ref_mut_graph: REF_MUT_GRAPH,
+        ref_mut_runtime: REF_MUT_RUNTIME,
+        nonzero_u32: NONZERO_U32,
+        opt_nonzero_u32: OPT_NONZERO_U32,
+    }
+}
+
+fn borrow_nested_slots(
+    b: &mut FuncBuilder,
+    blk: RBlockId,
+    rt: ValueId,
+    t: &NestedArenaTypes,
+    arena_field: u32,
+    mutable: bool,
+    chained: bool,
+) -> ValueId {
+    let vec_ref_ty = if mutable {
+        t.ref_mut_vec_node
+    } else {
+        t.ref_vec_node
+    };
+    if chained {
+        let g = b.op(
+            blk,
+            OpKind::BorrowView {
+                root: Root::Value(rt),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: t.graph,
+                    },
+                ],
+                mutable,
+            },
+            t.ref_mut_graph,
+            NO_ORIGIN,
+        );
+        let a = b.op(
+            blk,
+            OpKind::BorrowView {
+                root: Root::Value(g),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: arena_field,
+                        ty: t.arena,
+                    },
+                ],
+                mutable,
+            },
+            t.ref_mut_arena,
+            NO_ORIGIN,
+        );
+        b.op(
+            blk,
+            OpKind::BorrowView {
+                root: Root::Value(a),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: t.vec_node,
+                    },
+                ],
+                mutable,
+            },
+            vec_ref_ty,
+            NO_ORIGIN,
+        )
+    } else {
+        b.op(
+            blk,
+            OpKind::BorrowView {
+                root: Root::Value(rt),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: t.graph,
+                    },
+                    Proj::Field {
+                        field: arena_field,
+                        ty: t.arena,
+                    },
+                    Proj::Field {
+                        field: 0,
+                        ty: t.vec_node,
+                    },
+                ],
+                mutable,
+            },
+            vec_ref_ty,
+            NO_ORIGIN,
+        )
+    }
+}
+
+fn vec_slice_and_len(
+    b: &mut FuncBuilder,
+    blk: RBlockId,
+    vec_ref: ValueId,
+    t: &NestedArenaTypes,
+    mutable: bool,
+) -> (ValueId, ValueId) {
+    let (sem, sl_ty) = if mutable {
+        (StandardOperation::NativeVecAsMutSlice, t.ref_mut_slice_node)
+    } else {
+        (StandardOperation::NativeVecAsSlice, t.ref_slice_node)
+    };
+    let slice = b.op(
+        blk,
+        OpKind::Call {
+            callee: RCallee::Nop,
+            args: vec![vec_ref],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Standard(sem),
+        },
+        sl_ty,
+        NO_ORIGIN,
+    );
+    let len = b.op(
+        blk,
+        OpKind::Unary {
+            op: UnaryOp::PtrMetadata,
+            v: slice,
+            ty: sl_ty,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    (slice, len)
+}
+
+fn emit_bounds_assert(
+    b: &mut FuncBuilder,
+    blk: RBlockId,
+    idx: ValueId,
+    len: ValueId,
+    bool_ty: TypeId,
+) {
+    let cond = b.op(
+        blk,
+        OpKind::Binary {
+            op: BinaryOp::Lt,
+            l: idx,
+            r: len,
+            ty: U32,
+        },
+        bool_ty,
+        NO_ORIGIN,
+    );
+    b.effect(
+        blk,
+        OpKind::Assert {
+            cond,
+            expected: true,
+            msg: RAssertMessage::BoundsCheck {
+                index: idx,
+                length: len,
+            },
+            track_caller: CallerLocation::None,
+        },
+        NO_ORIGIN,
+    );
+}
+
+#[test]
+fn multi_level_vec_root_preserves_len_across_element_writes_and_eliminates_redundant_checks() {
+    let t = nested_arena_types();
+    for chained in [false, true] {
+        let mut b = builder();
+        let entry = FuncBuilder::ENTRY;
+        let rt = b.param(t.ref_mut_runtime, NO_ORIGIN);
+        let idx = b.param(U32, NO_ORIGIN);
+        let c7 = constant(&mut b, entry, 7);
+
+        let v1 = borrow_nested_slots(&mut b, entry, rt, &t, 0, true, chained);
+        let (s1, len1) = vec_slice_and_len(&mut b, entry, v1, &t, true);
+        emit_bounds_assert(&mut b, entry, idx, len1, t.bool_ty);
+
+        // Element mutation: `a.graph.nodes.slots[idx].flags = 7` must preserve `slots.len`.
+        let p_elem = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(s1),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Index(idx),
+                    Proj::Field { field: 0, ty: U32 },
+                ],
+                mutable: true,
+            },
+            t.ref_mut_u32,
+            NO_ORIGIN,
+        );
+        b.effect(
+            entry,
+            OpKind::StoreThrough { ptr: p_elem, v: c7 },
+            NO_ORIGIN,
+        );
+
+        let v2 = borrow_nested_slots(&mut b, entry, rt, &t, 0, false, chained);
+        let (_, len2) = vec_slice_and_len(&mut b, entry, v2, &t, false);
+        emit_bounds_assert(&mut b, entry, idx, len2, t.bool_ty);
+
+        let v3 = borrow_nested_slots(&mut b, entry, rt, &t, 0, true, chained);
+        let (_, len3) = vec_slice_and_len(&mut b, entry, v3, &t, true);
+        emit_bounds_assert(&mut b, entry, idx, len3, t.bool_ty);
+
+        b.terminate(entry, RTerm::Return(Some(idx)));
+        let mut func = finished(b);
+        func.verify(&t.table).expect("pre-range verifies");
+
+        let mut witnesses = WitnessBatch::new();
+        let stats =
+            run_with_interns_and_facts(&mut func, &t.table, &t.interns, None, &mut witnesses);
+        func.verify(&t.table).expect("post-range verifies");
+        witnesses
+            .check_with_interns(&func, &t.table, Some(&t.interns), None)
+            .expect("witnesses verify");
+        assert_eq!(
+            stats.asserts_removed, 2,
+            "chained={chained}: 2nd and 3rd bounds checks must be eliminated across element write"
+        );
+    }
+}
+
+#[test]
+fn cross_arena_disjoint_vec_mutation_preserves_other_arena_bce() {
+    let t = nested_arena_types();
+    let mut b = builder();
+    let entry = FuncBuilder::ENTRY;
+    let rt = b.param(t.ref_mut_runtime, NO_ORIGIN);
+    let idx = b.param(U32, NO_ORIGIN);
+    let dummy_node = b.param(t.node, NO_ORIGIN);
+
+    let nodes_v1 = borrow_nested_slots(&mut b, entry, rt, &t, 0, false, false);
+    let (_, nodes_len1) = vec_slice_and_len(&mut b, entry, nodes_v1, &t, false);
+    emit_bounds_assert(&mut b, entry, idx, nodes_len1, t.bool_ty);
+
+    // Mutate sibling arena `a.graph.links.slots` with push + pop.
+    let links_v1 = borrow_nested_slots(&mut b, entry, rt, &t, 1, true, false);
+    b.effect(
+        entry,
+        OpKind::Call {
+            callee: RCallee::Nop,
+            args: vec![links_v1, dummy_node],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Standard(StandardOperation::NativeVecPush),
+        },
+        NO_ORIGIN,
+    );
+    let links_v2 = borrow_nested_slots(&mut b, entry, rt, &t, 1, true, false);
+    b.effect(
+        entry,
+        OpKind::Call {
+            callee: RCallee::Nop,
+            args: vec![links_v2],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Standard(StandardOperation::NativeVecPop),
+        },
+        NO_ORIGIN,
+    );
+
+    // Re-check `a.graph.nodes.slots`: disjoint from `links.slots`, so 2nd check is redundant.
+    let nodes_v2 = borrow_nested_slots(&mut b, entry, rt, &t, 0, false, false);
+    let (_, nodes_len2) = vec_slice_and_len(&mut b, entry, nodes_v2, &t, false);
+    emit_bounds_assert(&mut b, entry, idx, nodes_len2, t.bool_ty);
+
+    b.terminate(entry, RTerm::Return(Some(idx)));
+    let mut func = finished(b);
+    func.verify(&t.table).expect("pre-range verifies");
+
+    let mut witnesses = WitnessBatch::new();
+    let stats = run_with_interns_and_facts(&mut func, &t.table, &t.interns, None, &mut witnesses);
+    func.verify(&t.table).expect("post-range verifies");
+    witnesses
+        .check_with_interns(&func, &t.table, Some(&t.interns), None)
+        .expect("witnesses verify");
+    assert_eq!(
+        stats.asserts_removed, 1,
+        "mutating disjoint sibling arena `links.slots` must not invalidate `nodes.slots` BCE"
+    );
+}
+
+#[test]
+fn dominating_cross_block_same_key_bce_across_cold_mutation_and_monotone_push() {
+    let t = nested_arena_types();
+    let mut b = builder();
+    let entry = FuncBuilder::ENTRY;
+    let hot = b.block();
+    let cold = b.block();
+    let rt = b.param(t.ref_mut_runtime, NO_ORIGIN);
+    let idx = b.param(U32, NO_ORIGIN);
+    let flag = b.param(t.bool_ty, NO_ORIGIN);
+    let dummy_node = b.param(t.node, NO_ORIGIN);
+
+    let v1 = borrow_nested_slots(&mut b, entry, rt, &t, 0, false, false);
+    let (_, len1) = vec_slice_and_len(&mut b, entry, v1, &t, false);
+    emit_bounds_assert(&mut b, entry, idx, len1, t.bool_ty);
+    b.terminate(
+        entry,
+        RTerm::Switch {
+            scrut: flag,
+            scrut_ty: t.bool_ty,
+            cases: vec![SwitchCase::bare(0, cold)],
+            default: BlockTarget::bare(hot),
+        },
+    );
+
+    // Cold path shrinks `nodes.slots` via `VecPop` so `nodes.slots` is in function-wide
+    // `root_len_mutated`.
+    let v_cold = borrow_nested_slots(&mut b, cold, rt, &t, 0, true, false);
+    b.effect(
+        cold,
+        OpKind::Call {
+            callee: RCallee::Nop,
+            args: vec![v_cold],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Standard(StandardOperation::NativeVecPop),
+        },
+        NO_ORIGIN,
+    );
+    b.terminate(cold, RTerm::Return(Some(idx)));
+
+    // Hot path does a monotone `NativeVecPush` (`len2 == len1 + 1 >= len1`), then re-checks
+    // `idx < len2` (MUST elide!) and also checks `len1 == len2` (MUST NOT fold to `true`!).
+    let v_push = borrow_nested_slots(&mut b, hot, rt, &t, 0, true, false);
+    b.effect(
+        hot,
+        OpKind::Call {
+            callee: RCallee::Nop,
+            args: vec![v_push, dummy_node],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Standard(StandardOperation::NativeVecPush),
+        },
+        NO_ORIGIN,
+    );
+    let v2 = borrow_nested_slots(&mut b, hot, rt, &t, 0, false, false);
+    let (_, len2) = vec_slice_and_len(&mut b, hot, v2, &t, false);
+    emit_bounds_assert(&mut b, hot, idx, len2, t.bool_ty);
+    let eq_lens = b.op(
+        hot,
+        OpKind::Binary {
+            op: BinaryOp::Eq,
+            l: len1,
+            r: len2,
+            ty: U32,
+        },
+        t.bool_ty,
+        NO_ORIGIN,
+    );
+    let eq_u32 = b.op(
+        hot,
+        OpKind::Cast {
+            kind: CastKind::IntToInt,
+            v: eq_lens,
+            from: t.bool_ty,
+            to: U32,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    b.terminate(hot, RTerm::Return(Some(eq_u32)));
+
+    let mut func = finished(b);
+    func.verify(&t.table).expect("pre-range verifies");
+
+    let mut witnesses = WitnessBatch::new();
+    let stats = run_with_interns_and_facts(&mut func, &t.table, &t.interns, None, &mut witnesses);
+    func.verify(&t.table).expect("post-range verifies");
+    witnesses
+        .check_with_interns(&func, &t.table, Some(&t.interns), None)
+        .expect("witnesses verify");
+    assert_eq!(
+        stats.asserts_removed, 1,
+        "monotone push on hot path must keep dominating `idx < len` valid even when cold path pops"
+    );
+    assert_eq!(
+        stats.comparisons_folded, 0,
+        "`len1 == len2` across `VecPush` must NEVER be falsely folded to `true`"
+    );
+}
+
+#[test]
+fn vec_pop_clear_prefix_overwrite_and_opaque_call_invalidate_vec_len() {
+    #[derive(Clone, Copy, Debug)]
+    enum Intervening {
+        VecPop,
+        VecClear,
+        PrefixOverwrite,
+        OpaqueCallOnEnclosingGraph,
+    }
+    let t = nested_arena_types();
+    for kind in [
+        Intervening::VecPop,
+        Intervening::VecClear,
+        Intervening::PrefixOverwrite,
+        Intervening::OpaqueCallOnEnclosingGraph,
+    ] {
+        let mut b = builder();
+        let entry = FuncBuilder::ENTRY;
+        let rt = b.param(t.ref_mut_runtime, NO_ORIGIN);
+        let idx = b.param(U32, NO_ORIGIN);
+        let replacement_arena = b.param(t.arena, NO_ORIGIN);
+
+        let v1 = borrow_nested_slots(&mut b, entry, rt, &t, 0, false, false);
+        let (_, len1) = vec_slice_and_len(&mut b, entry, v1, &t, false);
+        emit_bounds_assert(&mut b, entry, idx, len1, t.bool_ty);
+
+        match kind {
+            Intervening::VecPop => {
+                let vm = borrow_nested_slots(&mut b, entry, rt, &t, 0, true, false);
+                b.effect(
+                    entry,
+                    OpKind::Call {
+                        callee: RCallee::Nop,
+                        args: vec![vm],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Standard(StandardOperation::VecPop),
+                    },
+                    NO_ORIGIN,
+                );
+            }
+            Intervening::VecClear => {
+                let vm = borrow_nested_slots(&mut b, entry, rt, &t, 0, true, false);
+                b.effect(
+                    entry,
+                    OpKind::Call {
+                        callee: RCallee::Nop,
+                        args: vec![vm],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Standard(StandardOperation::VecClear),
+                    },
+                    NO_ORIGIN,
+                );
+            }
+            Intervening::PrefixOverwrite => {
+                let p_arena = b.op(
+                    entry,
+                    OpKind::BorrowView {
+                        root: Root::Value(rt),
+                        path: vec![
+                            Proj::Deref,
+                            Proj::Field {
+                                field: 0,
+                                ty: t.graph,
+                            },
+                            Proj::Field {
+                                field: 0,
+                                ty: t.arena,
+                            },
+                        ],
+                        mutable: true,
+                    },
+                    t.ref_mut_arena,
+                    NO_ORIGIN,
+                );
+                b.effect(
+                    entry,
+                    OpKind::StoreThrough {
+                        ptr: p_arena,
+                        v: replacement_arena,
+                    },
+                    NO_ORIGIN,
+                );
+            }
+            Intervening::OpaqueCallOnEnclosingGraph => {
+                let p_graph = b.op(
+                    entry,
+                    OpKind::BorrowView {
+                        root: Root::Value(rt),
+                        path: vec![
+                            Proj::Deref,
+                            Proj::Field {
+                                field: 0,
+                                ty: t.graph,
+                            },
+                        ],
+                        mutable: true,
+                    },
+                    t.ref_mut_graph,
+                    NO_ORIGIN,
+                );
+                b.effect(
+                    entry,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: ItemId {
+                                definition: DefinitionId {
+                                    crate_id: 9,
+                                    local_hash: 99,
+                                },
+                                instantiation: 0,
+                            },
+                            link_name: StrId(0),
+                        },
+                        args: vec![p_graph],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    NO_ORIGIN,
+                );
+            }
+        }
+
+        let v2 = borrow_nested_slots(&mut b, entry, rt, &t, 0, false, false);
+        let (_, len2) = vec_slice_and_len(&mut b, entry, v2, &t, false);
+        emit_bounds_assert(&mut b, entry, idx, len2, t.bool_ty);
+        b.terminate(entry, RTerm::Return(Some(idx)));
+
+        let mut func = finished(b);
+        func.verify(&t.table).expect("pre-range verifies");
+
+        let mut witnesses = WitnessBatch::new();
+        let stats =
+            run_with_interns_and_facts(&mut func, &t.table, &t.interns, None, &mut witnesses);
+        func.verify(&t.table).expect("post-range verifies");
+        assert_eq!(
+            stats.asserts_removed, 0,
+            "{kind:?} MUST invalidate `vec.len` and keep the second bounds check"
+        );
+    }
+}
+
+#[test]
+fn nonzero_u32_and_niche_option_fold_sub_overflow_and_unify_duplicate_checks() {
+    let t = nested_arena_types();
+
+    // Positive: `Option<NonZeroU32>` niche payload guarantees `>= 1`, folding `SubWithOverflow(id.get(), 1).1`
+    // to `Const(false)` and unifying two separately computed `(id.get() - 1) < len` bounds checks.
+    {
+        let mut b = builder();
+        let entry = FuncBuilder::ENTRY;
+        let rt = b.param(t.ref_mut_runtime, NO_ORIGIN);
+        let opt_id = b.param(t.opt_nonzero_u32, NO_ORIGIN);
+        let c1 = constant(&mut b, entry, 1);
+
+        let nz = b.op(
+            entry,
+            OpKind::Field {
+                base: opt_id,
+                variant: Some(1),
+                field: 0,
+            },
+            t.nonzero_u32,
+            NO_ORIGIN,
+        );
+        let raw1 = b.op(
+            entry,
+            OpKind::Field {
+                base: nz,
+                variant: None,
+                field: 0,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let sub1_pair = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::SubWithOverflow,
+                l: raw1,
+                r: c1,
+                ty: U32,
+            },
+            t.tup_u32_bool,
+            NO_ORIGIN,
+        );
+        let idx1 = b.op(
+            entry,
+            OpKind::Field {
+                base: sub1_pair,
+                variant: None,
+                field: 0,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let ovf1 = b.op(
+            entry,
+            OpKind::Field {
+                base: sub1_pair,
+                variant: None,
+                field: 1,
+            },
+            t.bool_ty,
+            NO_ORIGIN,
+        );
+        let v1 = borrow_nested_slots(&mut b, entry, rt, &t, 0, true, false);
+        let (s1, len1) = vec_slice_and_len(&mut b, entry, v1, &t, true);
+        emit_bounds_assert(&mut b, entry, idx1, len1, t.bool_ty);
+
+        // Intervening element write.
+        let p_elem = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(s1),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Index(idx1),
+                    Proj::Field { field: 0, ty: U32 },
+                ],
+                mutable: true,
+            },
+            t.ref_mut_u32,
+            NO_ORIGIN,
+        );
+        b.effect(
+            entry,
+            OpKind::StoreThrough { ptr: p_elem, v: c1 },
+            NO_ORIGIN,
+        );
+
+        // Separately computed `raw2 = id.get(); idx2 = raw2 - 1` (plain `BinaryOp::Sub`).
+        let raw2 = b.op(
+            entry,
+            OpKind::Field {
+                base: nz,
+                variant: None,
+                field: 0,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let idx2 = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Sub,
+                l: raw2,
+                r: c1,
+                ty: U32,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let v2 = borrow_nested_slots(&mut b, entry, rt, &t, 0, false, false);
+        let (_, len2) = vec_slice_and_len(&mut b, entry, v2, &t, false);
+        emit_bounds_assert(&mut b, entry, idx2, len2, t.bool_ty);
+
+        let ovf_u32 = b.op(
+            entry,
+            OpKind::Cast {
+                kind: CastKind::IntToInt,
+                v: ovf1,
+                from: t.bool_ty,
+                to: U32,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        b.terminate(entry, RTerm::Return(Some(ovf_u32)));
+
+        let mut func = finished(b);
+        func.verify(&t.table).expect("pre-range verifies");
+
+        let mut witnesses = WitnessBatch::new();
+        let stats =
+            run_with_interns_and_facts(&mut func, &t.table, &t.interns, None, &mut witnesses);
+        func.verify(&t.table).expect("post-range verifies");
+        witnesses
+            .check_with_interns(&func, &t.table, Some(&t.interns), None)
+            .expect("witnesses verify");
+        assert_eq!(
+            stats.asserts_removed, 1,
+            "second `(id.get() - 1) < slots.len` check must be eliminated"
+        );
+        assert!(
+            func.blocks[entry].plain_ops.iter().any(|op| {
+                op.result == Some(ovf1)
+                    && matches!(op.kind, OpKind::Const(ConstTree::Scalar { bits: 0, .. }))
+            }),
+            "`SubWithOverflow(NonZeroU32::get(), 1).1` must fold to `Const(false)`"
+        );
+    }
+
+    // Fail-closed negative: plain `u32` (may be 0) must NOT fold `SubWithOverflow(x, 1).1`.
+    {
+        let mut b = builder();
+        let entry = FuncBuilder::ENTRY;
+        let x = b.param(U32, NO_ORIGIN);
+        let c1 = constant(&mut b, entry, 1);
+        let sub_pair = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::SubWithOverflow,
+                l: x,
+                r: c1,
+                ty: U32,
+            },
+            t.tup_u32_bool,
+            NO_ORIGIN,
+        );
+        let ovf = b.op(
+            entry,
+            OpKind::Field {
+                base: sub_pair,
+                variant: None,
+                field: 1,
+            },
+            t.bool_ty,
+            NO_ORIGIN,
+        );
+        let ovf_u32 = b.op(
+            entry,
+            OpKind::Cast {
+                kind: CastKind::IntToInt,
+                v: ovf,
+                from: t.bool_ty,
+                to: U32,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        b.terminate(entry, RTerm::Return(Some(ovf_u32)));
+
+        let mut func = finished(b);
+        func.verify(&t.table).expect("pre-range verifies");
+        let mut witnesses = WitnessBatch::new();
+        let stats =
+            run_with_interns_and_facts(&mut func, &t.table, &t.interns, None, &mut witnesses);
+        assert_eq!(
+            stats.comparisons_folded, 0,
+            "plain `u32` may be 0, so `SubWithOverflow(x, 1).1` must NOT fold"
+        );
+    }
+}
+
+#[test]
+fn transmute_two_layer_newtype_and_mixed_flat_chained_multilevel_bce_verify() {
+    use crate::jir::types::{AdtKind, FieldDescriptor, FieldIdx, FieldKey, TransparentField};
+    let mut t = nested_arena_types();
+    let align4 = std::num::NonZeroU64::new(4).unwrap();
+    let s_node_id = t.interns.intern_str("NodeId");
+    const NODE_ID: TypeId = TypeId(499);
+    const REF_MUT_NODE: TypeId = TypeId(498);
+    let mut node_id_js = JsFacts::plain(U32);
+    node_id_js.shape = JsShape::Int(IntFacts {
+        signed: false,
+        width: IntWidth::W32,
+    });
+    node_id_js.transparent = Some(TransparentField {
+        field: FieldIdx(0),
+        ty: t.nonzero_u32,
+    });
+    t.table.insert(TypeDescriptor {
+        id: NODE_ID,
+        name: Some(s_node_id),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 9,
+                local_hash: 99,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_node_id,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: t.nonzero_u32,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(4, align4),
+        js: node_id_js,
+    });
+    t.table.insert(TypeDescriptor {
+        id: REF_MUT_NODE,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: t.node,
+            mutable: true,
+        },
+        layout: LayoutFacts::sized(4, align4),
+        js: JsFacts::plain(REF_MUT_NODE),
+    });
+
+    // Dominating check uses flat `&a.graph.nodes.slots` (`&Vec`) and computes
+    // `Field(id, 0) -> Cast(Transmute, NonZeroU32 -> u32) -> Sub(_, 1)`.
+    // Dominated check in a successor block recomputes the ENTIRE 2-layer newtype + transmute + sub
+    // chain AND borrows `a.graph.nodes.slots` via chained `&mut` `BorrowView`s (`&mut Vec`)!
+    let mut b = builder();
+    let entry = FuncBuilder::ENTRY;
+    let body = b.block();
+    let rt = b.param(t.ref_mut_runtime, NO_ORIGIN);
+    let id = b.param(NODE_ID, NO_ORIGIN);
+    let c1 = constant(&mut b, entry, 1);
+
+    let nz1 = b.op(
+        entry,
+        OpKind::Field {
+            base: id,
+            variant: None,
+            field: 0,
+        },
+        t.nonzero_u32,
+        NO_ORIGIN,
+    );
+    let raw1 = b.op(
+        entry,
+        OpKind::Cast {
+            kind: CastKind::Transmute,
+            v: nz1,
+            from: t.nonzero_u32,
+            to: U32,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    let idx1 = b.op(
+        entry,
+        OpKind::Binary {
+            op: BinaryOp::Sub,
+            l: raw1,
+            r: c1,
+            ty: U32,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    let v1 = borrow_nested_slots(&mut b, entry, rt, &t, 0, true, false);
+    let (sl1, len1) = vec_slice_and_len(&mut b, entry, v1, &t, true);
+    emit_bounds_assert(&mut b, entry, idx1, len1, t.bool_ty);
+    // Element field store using JIR-R's direct-typed `BorrowView` (`ty == U32`, not `&mut u32`):
+    // must NOT invalidate the dominating length check for `a.graph.nodes.slots`.
+    let elem_ptr = b.op(
+        entry,
+        OpKind::BorrowView {
+            root: Root::Value(sl1),
+            path: vec![Proj::Deref, Proj::Index(idx1)],
+            mutable: true,
+        },
+        REF_MUT_NODE,
+        NO_ORIGIN,
+    );
+    let direct_field_ptr = b.op(
+        entry,
+        OpKind::BorrowView {
+            root: Root::Value(elem_ptr),
+            path: vec![Proj::Deref, Proj::Field { field: 0, ty: U32 }],
+            mutable: true,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    b.effect(
+        entry,
+        OpKind::StoreThrough {
+            ptr: direct_field_ptr,
+            v: c1,
+        },
+        NO_ORIGIN,
+    );
+    b.terminate(entry, RTerm::Goto(BlockTarget::bare(body)));
+
+    let nz2 = b.op(
+        body,
+        OpKind::Field {
+            base: id,
+            variant: None,
+            field: 0,
+        },
+        t.nonzero_u32,
+        NO_ORIGIN,
+    );
+    let raw2 = b.op(
+        body,
+        OpKind::Cast {
+            kind: CastKind::Transmute,
+            v: nz2,
+            from: t.nonzero_u32,
+            to: U32,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    let idx2 = b.op(
+        body,
+        OpKind::Binary {
+            op: BinaryOp::Sub,
+            l: raw2,
+            r: c1,
+            ty: U32,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    let v2 = borrow_nested_slots(&mut b, body, rt, &t, 0, true, true);
+    let (_, len2) = vec_slice_and_len(&mut b, body, v2, &t, true);
+    emit_bounds_assert(&mut b, body, idx2, len2, t.bool_ty);
+    b.terminate(body, RTerm::Return(Some(idx2)));
+
+    let mut func = finished(b);
+    func.verify(&t.table).expect("pre-range verifies");
+    let mut witnesses = WitnessBatch::new();
+    let stats = run_with_interns_and_facts(&mut func, &t.table, &t.interns, None, &mut witnesses);
+    func.verify(&t.table).expect("post-range verifies");
+    witnesses
+        .check_with_interns(&func, &t.table, Some(&t.interns), None)
+        .expect("mixed flat/chained multi-level Transmute newtype witness must verify");
+    assert_eq!(
+        stats.asserts_removed, 1,
+        "recomputed 2-layer newtype Transmute + mixed flat/chained multi-level check must elide"
+    );
+}
+
+#[test]
+fn whole_program_monotone_len_vec_bce_across_calls_and_fail_closed_controls() {
+    use crate::jir::types::{AdtKind, FieldDescriptor, FieldKey};
+    let mut t = nested_arena_types();
+    let node_def = match t.table.get(t.node).map(|d| &d.kind) {
+        Some(TypeKind::Adt { def, .. }) => *def,
+        other => panic!("expected Node ADT, got {other:?}"),
+    };
+    let mut monotone_facts = ProgramBoundsFacts::default();
+    monotone_facts.monotone_len_vecs.insert(node_def);
+    let empty_facts = ProgramBoundsFacts::default();
+
+    // Helper building:
+    //   assert!(idx < a.graph.nodes.slots.len());
+    //   opaque_internal_call(a);
+    //   assert!(idx < a.graph.nodes.slots.len());   // check #2 (same arena)
+    //   assert!(idx < a.graph.links.slots.len());   // check #3 (SIBLING field — MUST NOT elide!)
+    //   let eq = len1 == len2;                      // MUST NOT fold to true!
+    let build_across_call = |t: &NestedArenaTypes| {
+        let mut b = builder();
+        let entry = FuncBuilder::ENTRY;
+        let rt = b.param(t.ref_mut_runtime, NO_ORIGIN);
+        let idx = b.param(U32, NO_ORIGIN);
+
+        let v1 = borrow_nested_slots(&mut b, entry, rt, t, 0, false, false);
+        let (_, len1) = vec_slice_and_len(&mut b, entry, v1, t, false);
+        emit_bounds_assert(&mut b, entry, idx, len1, t.bool_ty);
+
+        // Opaque internal direct call taking `&mut Runtime`.
+        b.effect(
+            entry,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 9,
+                            local_hash: 777,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: StrId(0),
+                },
+                args: vec![rt],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            NO_ORIGIN,
+        );
+
+        // Post-call check #2 on SAME multi-level Vec (`arena_field = 0`, chained `&mut`).
+        let v2 = borrow_nested_slots(&mut b, entry, rt, t, 0, true, true);
+        let (_, len2) = vec_slice_and_len(&mut b, entry, v2, t, true);
+        emit_bounds_assert(&mut b, entry, idx, len2, t.bool_ty);
+
+        // Post-call check #3 on SIBLING arena field (`arena_field = 1`): distinct Vec, must stay!
+        let v3 = borrow_nested_slots(&mut b, entry, rt, t, 1, false, false);
+        let (_, len3) = vec_slice_and_len(&mut b, entry, v3, t, false);
+        emit_bounds_assert(&mut b, entry, idx, len3, t.bool_ty);
+
+        // Exact equality `len1 == len2` must NEVER fold across a call even when monotone!
+        let eq = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: len1,
+                r: len2,
+                ty: U32,
+            },
+            t.bool_ty,
+            NO_ORIGIN,
+        );
+        let eq_u32 = b.op(
+            entry,
+            OpKind::Cast {
+                kind: CastKind::IntToInt,
+                v: eq,
+                from: t.bool_ty,
+                to: U32,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        b.terminate(entry, RTerm::Return(Some(eq_u32)));
+        (finished(b), eq)
+    };
+
+    // 1. Positive: with `node_def` in `monotone_len_vecs`, check #2 elides cleanly across the
+    //    intervening call, sibling check #3 stays, and `len1 == len2` does NOT fold!
+    {
+        let (mut func, eq) = build_across_call(&t);
+        func.verify(&t.table).expect("pre-range verifies");
+        let mut witnesses = WitnessBatch::new();
+        let stats = run_with_interns_and_facts(
+            &mut func,
+            &t.table,
+            &t.interns,
+            Some(&monotone_facts),
+            &mut witnesses,
+        );
+        func.verify(&t.table).expect("post-range verifies");
+        witnesses
+            .check_with_interns(&func, &t.table, Some(&t.interns), Some(&monotone_facts))
+            .expect("monotone-length BCE witness must verify under strict mode");
+        assert_eq!(
+            stats.asserts_removed, 1,
+            "check #2 on monotone Vec<Node> must elide across call while sibling check #3 stays"
+        );
+        assert_eq!(asserts(&func), 2);
+        assert!(
+            !func.blocks[FuncBuilder::ENTRY]
+                .plain_ops
+                .iter()
+                .any(|op| { op.result == Some(eq) && matches!(op.kind, OpKind::Const(_)) }),
+            "monotone-length Vec must NEVER equate pre-call len1 with post-call len2"
+        );
+    }
+
+    // 2. Fail-closed negative 1: WITHOUT `monotone_len_vecs`, check #2 MUST stay!
+    {
+        let (mut func, _) = build_across_call(&t);
+        let mut witnesses = WitnessBatch::new();
+        let stats = run_with_interns_and_facts(
+            &mut func,
+            &t.table,
+            &t.interns,
+            Some(&empty_facts),
+            &mut witnesses,
+        );
+        assert_eq!(
+            stats.asserts_removed, 0,
+            "without monotone_len_vecs, post-call check must NOT elide"
+        );
+        assert_eq!(asserts(&func), 3);
+    }
+
+    // 3. Fail-closed negative 2: `RefHolder { v: &mut Vec<Node> }` (`has_inner_deref() == true`):
+    //    a callee taking `&mut RefHolder` could retarget `holder.v` to a shorter `Vec<Node>`, so
+    //    even with `node_def` in `monotone_len_vecs`, post-call BCE MUST fail closed!
+    {
+        let align4 = std::num::NonZeroU64::new(4).unwrap();
+        let s_holder = t.interns.intern_str("RefHolder");
+        let s_v = t.interns.intern_str("v");
+        const REF_HOLDER: TypeId = TypeId(496);
+        const REF_MUT_HOLDER: TypeId = TypeId(497);
+        const REF_REF_MUT_VEC: TypeId = TypeId(498);
+        t.table.insert(TypeDescriptor {
+            id: REF_HOLDER,
+            name: Some(s_holder),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 98,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_holder,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_v),
+                        ty: t.ref_mut_vec_node,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: JsFacts::plain(REF_HOLDER),
+        });
+        for (id, pointee, mutable) in [
+            (REF_MUT_HOLDER, REF_HOLDER, true),
+            (REF_REF_MUT_VEC, t.ref_mut_vec_node, false),
+        ] {
+            let mut rjs = JsFacts::plain(id);
+            rjs.shape = JsShape::Pointer(PointerForm::Thin);
+            t.table.insert(TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Reference { pointee, mutable },
+                layout: LayoutFacts::sized(4, align4),
+                js: rjs,
+            });
+        }
+
+        let mut b = builder();
+        let entry = FuncBuilder::ENTRY;
+        let holder = b.param(REF_MUT_HOLDER, NO_ORIGIN);
+        let idx = b.param(U32, NO_ORIGIN);
+
+        let p1 = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(holder),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: t.ref_mut_vec_node,
+                    },
+                ],
+                mutable: false,
+            },
+            REF_REF_MUT_VEC,
+            NO_ORIGIN,
+        );
+        let v1 = b.op(entry, OpKind::Deref(p1), t.ref_mut_vec_node, NO_ORIGIN);
+        let (_, len1) = vec_slice_and_len(&mut b, entry, v1, &t, false);
+        emit_bounds_assert(&mut b, entry, idx, len1, t.bool_ty);
+
+        b.effect(
+            entry,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 9,
+                            local_hash: 778,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: StrId(0),
+                },
+                args: vec![holder],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            NO_ORIGIN,
+        );
+
+        let p2 = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(holder),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: t.ref_mut_vec_node,
+                    },
+                ],
+                mutable: false,
+            },
+            REF_REF_MUT_VEC,
+            NO_ORIGIN,
+        );
+        let v2 = b.op(entry, OpKind::Deref(p2), t.ref_mut_vec_node, NO_ORIGIN);
+        let (_, len2) = vec_slice_and_len(&mut b, entry, v2, &t, false);
+        emit_bounds_assert(&mut b, entry, idx, len2, t.bool_ty);
+        b.terminate(entry, RTerm::Return(Some(idx)));
+
+        let mut func = finished(b);
+        func.verify(&t.table).expect("pre-range verifies");
+        let mut witnesses = WitnessBatch::new();
+        let stats = run_with_interns_and_facts(
+            &mut func,
+            &t.table,
+            &t.interns,
+            Some(&monotone_facts),
+            &mut witnesses,
+        );
+        assert_eq!(
+            stats.asserts_removed, 0,
+            "inner-deref `holder.v` may be retargeted by callee and MUST NOT elide across call"
+        );
+    }
+}
+
+#[test]
+fn yjs_loop_downcast_vec_and_diamond_phi_bounds_elide_with_strict_witness() {
+    use crate::jir::types::{
+        AdtKind, EnumMeta, EnumTagLayout, FieldDescriptor, FieldKey, VariantDescriptor, VariantIdx,
+    };
+
+    let mut t = nested_arena_types();
+    let align4 = std::num::NonZeroU64::new(4).unwrap();
+    const OPT_REF_MUT_VEC: TypeId = TypeId(90);
+    const REF_OPT_REF_MUT_VEC: TypeId = TypeId(91);
+    const REF_REF_MUT_VEC: TypeId = TypeId(92);
+
+    let s_none = t.interns.intern_str("None");
+    let s_some = t.interns.intern_str("Some");
+    let opt_desc = TypeDescriptor {
+        id: OPT_REF_MUT_VEC,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 9,
+                local_hash: 90,
+            },
+            args: vec![t.ref_mut_vec_node],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Enum {
+                variants: IndexVec::from(vec![
+                    VariantDescriptor {
+                        name: s_none,
+                        fields: IndexVec::new(),
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: s_some,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: t.ref_mut_vec_node,
+                            offset: 0,
+                        }]),
+                        logical_discr: 1,
+                    },
+                ]),
+                tag_layout: EnumTagLayout::Direct(IntWidth::W32),
+                result_ok_variant: None,
+                tag_key: None,
+                meta: EnumMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(8, align4),
+        js: JsFacts::plain(OPT_REF_MUT_VEC),
+    };
+    t.table.insert(opt_desc.clone());
+    t.interns.types.insert(opt_desc);
+    for (id, pointee, form) in [
+        (REF_OPT_REF_MUT_VEC, OPT_REF_MUT_VEC, PointerForm::Thin),
+        (REF_REF_MUT_VEC, t.ref_mut_vec_node, PointerForm::Slot),
+    ] {
+        let mut js = JsFacts::plain(id);
+        js.shape = JsShape::Pointer(form);
+        let desc = TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js,
+        };
+        t.table.insert(desc.clone());
+        t.interns.types.insert(desc);
+    }
+
+    let build_yjs_loop = |t: &NestedArenaTypes, poison_then_branch: bool| {
+        let mut b = builder();
+        let entry = FuncBuilder::ENTRY;
+        let opt_ref = b.param(REF_OPT_REF_MUT_VEC, NO_ORIGIN);
+        let cond_flag = b.param(t.bool_ty, NO_ORIGIN);
+        let unknown_idx = b.param(U32, NO_ORIGIN);
+
+        let p_e = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(opt_ref),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Downcast {
+                        variant: VariantIdx(1).0,
+                    },
+                    Proj::Field {
+                        field: 0,
+                        ty: t.ref_mut_vec_node,
+                    },
+                ],
+                mutable: false,
+            },
+            REF_REF_MUT_VEC,
+            NO_ORIGIN,
+        );
+        let e = b.op(entry, OpKind::Deref(p_e), t.ref_mut_vec_node, NO_ORIGIN);
+        let (_, o) = vec_slice_and_len(&mut b, entry, e, t, false);
+        let c0 = constant(&mut b, entry, 0);
+        let c1 = constant(&mut b, entry, 1);
+        let o_ne_0 = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Ne,
+                l: o,
+                r: c0,
+                ty: U32,
+            },
+            t.bool_ty,
+            NO_ORIGIN,
+        );
+
+        let preheader = b.block();
+        let header = b.block();
+        let body = b.block();
+        let then_blk = b.block();
+        let else_blk = b.block();
+        let latch = b.block();
+        let exit = b.block();
+        let empty_ret = b.block();
+
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: o_ne_0,
+                scrut_ty: t.bool_ty,
+                cases: vec![SwitchCase::bare(1, preheader)],
+                default: BlockTarget::bare(empty_ret),
+            },
+        );
+        b.terminate(
+            preheader,
+            RTerm::Goto(BlockTarget::new(header, vec![c1, c0])),
+        );
+        b.terminate(empty_ret, RTerm::Return(Some(c0)));
+
+        let q = b.block_param(header, U32, NO_ORIGIN);
+        let n = b.block_param(header, U32, NO_ORIGIN);
+        let loop_cond = b.op(
+            header,
+            OpKind::Binary {
+                op: BinaryOp::Gt,
+                l: o,
+                r: q,
+                ty: U32,
+            },
+            t.bool_ty,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            header,
+            RTerm::Switch {
+                scrut: loop_cond,
+                scrut_ty: t.bool_ty,
+                cases: vec![SwitchCase::bare(1, body)],
+                default: BlockTarget::bare(exit),
+            },
+        );
+
+        // Inside loop body: both `n < h1` and `q < h2` are redundant!
+        let (_, h1) = vec_slice_and_len(&mut b, body, e, t, false);
+        emit_bounds_assert(&mut b, body, n, h1, t.bool_ty);
+        let (_, h2) = vec_slice_and_len(&mut b, body, e, t, false);
+        emit_bounds_assert(&mut b, body, q, h2, t.bool_ty);
+        let v_next = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: q,
+                r: c1,
+                ty: U32,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            body,
+            RTerm::Switch {
+                scrut: cond_flag,
+                scrut_ty: t.bool_ty,
+                cases: vec![SwitchCase::bare(1, then_blk)],
+                default: BlockTarget::bare(else_blk),
+            },
+        );
+
+        let n_then = if poison_then_branch { unknown_idx } else { q };
+        b.terminate(then_blk, RTerm::Goto(BlockTarget::new(latch, vec![n_then])));
+        b.terminate(else_blk, RTerm::Goto(BlockTarget::new(latch, vec![n])));
+        let n_next = b.block_param(latch, U32, NO_ORIGIN);
+        b.terminate(
+            latch,
+            RTerm::Goto(BlockTarget::new(header, vec![v_next, n_next])),
+        );
+
+        // Post-loop exit: `n < f` is STILL guaranteed before any subsequent mutation!
+        let (_, f) = vec_slice_and_len(&mut b, exit, e, t, false);
+        emit_bounds_assert(&mut b, exit, n, f, t.bool_ty);
+        // Post-assert mutating call (must NOT retroactively block the loop or exit assert!).
+        b.effect(
+            exit,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 9,
+                            local_hash: 999,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: StrId(0),
+                },
+                args: vec![e],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            NO_ORIGIN,
+        );
+        b.terminate(exit, RTerm::Return(Some(n)));
+        finished(b)
+    };
+
+    // Positive: all 3 bounds asserts (`n < h1`, `q < h2`, post-loop `n < f`) elide and verify!
+    {
+        let mut func = build_yjs_loop(&t, false);
+        func.verify(&t.table).expect("pre-range verifies");
+        let mut witnesses = WitnessBatch::new();
+        let stats =
+            run_with_interns_and_facts(&mut func, &t.table, &t.interns, None, &mut witnesses);
+        func.verify(&t.table).expect("post-range verifies");
+        witnesses
+            .check_with_interns(&func, &t.table, Some(&t.interns), None)
+            .expect("yjs loop BCE witnesses must verify under strict mode");
+        assert_eq!(
+            stats.asserts_removed, 3,
+            "all 3 bounds checks (`n < h1`, `q < h2`, post-loop `n < f`) must elide"
+        );
+        assert_eq!(asserts(&func), 0);
+    }
+
+    // Fail-closed negative: unbounded update `n = unknown_idx` on one diamond arm keeps both `n` checks!
+    {
+        let mut func = build_yjs_loop(&t, true);
+        func.verify(&t.table).expect("pre-range verifies");
+        let mut witnesses = WitnessBatch::new();
+        let stats =
+            run_with_interns_and_facts(&mut func, &t.table, &t.interns, None, &mut witnesses);
+        func.verify(&t.table).expect("post-range verifies");
+        witnesses
+            .check_with_interns(&func, &t.table, Some(&t.interns), None)
+            .expect("partial BCE witness must verify under strict mode");
+        assert_eq!(
+            stats.asserts_removed, 1,
+            "only `q < h2` may elide when `n` receives an unbounded update"
+        );
+        assert_eq!(asserts(&func), 2);
+    }
+}
+
+#[test]
+fn field_effects_preserves_vec_bce_across_non_resizing_call_and_fails_closed() {
+    use crate::analysis::field_effects::{FieldEffects, FnEffectSummary, VecResizeEffect};
+
+    let mut t = nested_arena_types();
+    let s_other = t.interns.intern_str("callee_resizes_other");
+    let s_nodes = t.interns.intern_str("callee_resizes_nodes");
+    let s_ext = t.interns.intern_str("callee_external");
+
+    let mut fe = FieldEffects::default();
+    fe.closed_world = true;
+    fe.has_custom_allocator = false;
+    let mut eff_other = FnEffectSummary::empty();
+    eff_other.vec_resize = VecResizeEffect::Known(BTreeSet::from([TypeId(999)]));
+    fe.fn_effects
+        .insert("callee_resizes_other".to_owned().into(), eff_other);
+    let mut eff_nodes = FnEffectSummary::empty();
+    eff_nodes.vec_resize = VecResizeEffect::Known(BTreeSet::from([t.vec_node]));
+    fe.fn_effects
+        .insert("callee_resizes_nodes".to_owned().into(), eff_nodes);
+    fe.fn_effects.insert(
+        "callee_external".to_owned().into(),
+        FnEffectSummary::default(),
+    );
+
+    let build_fn = |t: &NestedArenaTypes, callee_name: StrId| {
+        let mut b = builder();
+        let entry = FuncBuilder::ENTRY;
+        let rt = b.param(t.ref_mut_runtime, NO_ORIGIN);
+        let idx = b.param(U32, NO_ORIGIN);
+
+        let v1 = borrow_nested_slots(&mut b, entry, rt, t, 0, false, false);
+        let (_, len1) = vec_slice_and_len(&mut b, entry, v1, t, false);
+        emit_bounds_assert(&mut b, entry, idx, len1, t.bool_ty);
+
+        b.effect(
+            entry,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 9,
+                            local_hash: 888,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: callee_name,
+                },
+                args: vec![rt],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            NO_ORIGIN,
+        );
+
+        let v2 = borrow_nested_slots(&mut b, entry, rt, t, 0, true, true);
+        let (_, len2) = vec_slice_and_len(&mut b, entry, v2, t, true);
+        emit_bounds_assert(&mut b, entry, idx, len2, t.bool_ty);
+
+        // Sibling `links` Vec check MUST stay!
+        let v3 = borrow_nested_slots(&mut b, entry, rt, t, 1, false, false);
+        let (_, len3) = vec_slice_and_len(&mut b, entry, v3, t, false);
+        emit_bounds_assert(&mut b, entry, idx, len3, t.bool_ty);
+
+        b.terminate(entry, RTerm::Return(Some(idx)));
+        finished(b)
+    };
+
+    // Positive: callee only resizes unrelated `TypeId(999)` -> check #2 on `nodes` elides!
+    {
+        let mut func = build_fn(&t, s_other);
+        func.verify(&t.table).expect("pre-range verifies");
+        let mut witnesses = WitnessBatch::new();
+        let stats = run_with_field_effects(&mut func, &t.table, &t.interns, &fe, &mut witnesses);
+        func.verify(&t.table).expect("post-range verifies");
+        witnesses
+            .check_with_interns(&func, &t.table, Some(&t.interns), None)
+            .expect("FieldEffects cross-call BCE witness must verify under strict mode");
+        assert_eq!(
+            stats.asserts_removed, 1,
+            "2nd check on unaffected Vec<Node> must elide across callee_resizes_other"
+        );
+        assert_eq!(asserts(&func), 2);
+    }
+
+    // Fail-closed negative 1: callee resizes `t.vec_node` -> check #2 MUST stay!
+    {
+        let mut func = build_fn(&t, s_nodes);
+        let mut witnesses = WitnessBatch::new();
+        let stats = run_with_field_effects(&mut func, &t.table, &t.interns, &fe, &mut witnesses);
+        assert_eq!(
+            stats.asserts_removed, 0,
+            "callee resizing Vec<Node> MUST block cross-call BCE"
+        );
+    }
+
+    // Fail-closed negative 2: callee has `may_call_external = true` -> check #2 MUST stay!
+    {
+        let mut func = build_fn(&t, s_ext);
+        let mut witnesses = WitnessBatch::new();
+        let stats = run_with_field_effects(&mut func, &t.table, &t.interns, &fe, &mut witnesses);
+        assert_eq!(
+            stats.asserts_removed, 0,
+            "external-calling callee MUST block cross-call BCE"
+        );
+    }
+}
+
+/// End-to-end GVN + Range test for the argmin scan over a `&mut Vec<T>` guarded by `len != 0`
+/// with a `len > idx` loop header, inner diamond merge updating `best`, post-loop indexing of
+/// `best`, and a post-loop mutating call (`yjs` `find_marker` shape): GVN unifies every
+/// `PtrMetadata(NativeVecAs[Mut]Slice)` with the entry `Field(Deref(vec_ref), len)` across the
+/// read-only loop, and Range eliminates ALL 3 bounds checks with strict-verifying witnesses.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end GVN+Range+strict-witness regression test modeling full argmin search loop"
+)]
+fn gvn_plus_range_elides_all_argmin_loop_and_post_loop_bounds_checks_with_witness() {
+    use crate::jir::types::{
+        AdtKind, EnumMeta, EnumTagLayout, FieldDescriptor, FieldKey, HeapAllocator,
+        StructCandidate, StructMeta, VariantDescriptor, WireEnumRepr,
+    };
+    use mires_object::jir::semantic::StandardOperation;
+
+    const OPT_VEC: TypeId = TypeId(80);
+    const DOC: TypeId = TypeId(81);
+    const REF_MUT_DOC: TypeId = TypeId(82);
+    const VEC_ITEM: TypeId = TypeId(83);
+    const REF_VEC_ITEM: TypeId = TypeId(84);
+    const REF_MUT_VEC_ITEM: TypeId = TypeId(85);
+    const SLICE_ITEM: TypeId = TypeId(86);
+    const REF_SLICE_ITEM: TypeId = TypeId(87);
+    const REF_MUT_SLICE_ITEM: TypeId = TypeId(88);
+    const BOOL_TY: TypeId = TypeId(89);
+
+    let mut tbl = table();
+    let mut interns = Interns::default();
+    let s_buf = interns.intern_str("buf");
+    let s_len = interns.intern_str("len");
+    let s_none = interns.intern_str("None");
+    let s_some = interns.intern_str("Some");
+    let s_markers = interns.intern_str("markers");
+    let s_doc = interns.intern_str("Doc");
+    let s_vec = interns.intern_str("Vec");
+    let align4 = std::num::NonZeroU64::new(4).unwrap();
+    let align8 = std::num::NonZeroU64::new(8).unwrap();
+
+    tbl.insert(TypeDescriptor {
+        id: BOOL_TY,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+        js: JsFacts::plain(BOOL_TY),
+    });
+    tbl.insert(TypeDescriptor {
+        id: VEC_ITEM,
+        name: Some(s_vec),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 11,
+                local_hash: 1,
+            },
+            args: vec![U32],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_vec,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_buf),
+                        ty: U32,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_len),
+                        ty: U32,
+                        offset: 4,
+                    },
+                ]),
+                meta: StructMeta {
+                    candidate: StructCandidate::Vec(HeapAllocator::Global),
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(12, align4),
+        js: JsFacts {
+            is_indirect: true,
+            needs_clone: true,
+            ..JsFacts::plain(VEC_ITEM)
+        },
+    });
+    tbl.insert(TypeDescriptor {
+        id: OPT_VEC,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 11,
+                local_hash: 2,
+            },
+            args: vec![VEC_ITEM],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Enum {
+                variants: IndexVec::from(vec![
+                    VariantDescriptor {
+                        name: s_none,
+                        fields: IndexVec::new(),
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: s_some,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: VEC_ITEM,
+                            offset: 0,
+                        }]),
+                        logical_discr: 1,
+                    },
+                ]),
+                tag_layout: EnumTagLayout::Direct(mires_object::jir::types::IntWidth::W8),
+                result_ok_variant: None,
+                tag_key: None,
+                meta: EnumMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(16, align4),
+        js: JsFacts {
+            is_indirect: true,
+            needs_clone: true,
+            shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+            ..JsFacts::plain(OPT_VEC)
+        },
+    });
+    tbl.insert(TypeDescriptor {
+        id: DOC,
+        name: Some(s_doc),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 11,
+                local_hash: 3,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_doc,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(s_markers),
+                    ty: OPT_VEC,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(16, align4),
+        js: JsFacts {
+            is_indirect: true,
+            needs_clone: true,
+            ..JsFacts::plain(DOC)
+        },
+    });
+    for (id, pointee, mutable) in [
+        (REF_MUT_DOC, DOC, true),
+        (REF_VEC_ITEM, VEC_ITEM, false),
+        (REF_MUT_VEC_ITEM, VEC_ITEM, true),
+    ] {
+        tbl.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Reference { pointee, mutable },
+            layout: LayoutFacts::sized(8, align8),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Thin),
+                ..JsFacts::plain(id)
+            },
+        });
+    }
+    tbl.insert(TypeDescriptor {
+        id: SLICE_ITEM,
+        name: None,
+        kind: TypeKind::Slice(U32),
+        layout: LayoutFacts::default(),
+        js: JsFacts::plain(SLICE_ITEM),
+    });
+    for (id, mutable) in [(REF_SLICE_ITEM, false), (REF_MUT_SLICE_ITEM, true)] {
+        tbl.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: SLICE_ITEM,
+                mutable,
+            },
+            layout: LayoutFacts::sized(16, align8),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::FatSlice),
+                ..JsFacts::plain(id)
+            },
+        });
+    }
+
+    let mut b = builder();
+    let bb0 = FuncBuilder::ENTRY;
+    let doc = b.param(REF_MUT_DOC, NO_ORIGIN);
+    let cond_param = b.param(U32, NO_ORIGIN);
+
+    let bb_init = b.block();
+    let bb_hdr = b.block();
+    let bb_body1 = b.block();
+    let bb_body2 = b.block();
+    let bb_take_o = b.block();
+    let bb_keep_m = b.block();
+    let bb_latch = b.block();
+    let bb_post = b.block();
+    let bb_empty = b.block();
+
+    let o = b.block_param(bb_hdr, U32, NO_ORIGIN);
+    let m = b.block_param(bb_hdr, U32, NO_ORIGIN);
+    let next_m = b.block_param(bb_latch, U32, NO_ORIGIN);
+
+    // `v_mut = &mut doc.markers.Some.0` (`&mut Vec<u32>` through `Downcast(1)`).
+    let v_mut = b.op(
+        bb0,
+        OpKind::BorrowView {
+            root: Root::Value(doc),
+            path: vec![
+                Proj::Deref,
+                Proj::Field {
+                    field: 0,
+                    ty: OPT_VEC,
+                },
+                Proj::Downcast { variant: 1 },
+                Proj::Field {
+                    field: 0,
+                    ty: VEC_ITEM,
+                },
+            ],
+            mutable: true,
+        },
+        REF_MUT_VEC_ITEM,
+        NO_ORIGIN,
+    );
+    let v_deref = b.op(bb0, OpKind::Deref(v_mut), VEC_ITEM, NO_ORIGIN);
+    let n = b.op(
+        bb0,
+        OpKind::Field {
+            base: v_deref,
+            variant: None,
+            field: 1,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    let c0 = constant(&mut b, bb0, 0);
+    let is_empty = b.op(
+        bb0,
+        OpKind::Binary {
+            op: BinaryOp::Eq,
+            l: n,
+            r: c0,
+            ty: U32,
+        },
+        BOOL_TY,
+        NO_ORIGIN,
+    );
+    b.terminate(
+        bb0,
+        RTerm::Switch {
+            scrut: is_empty,
+            scrut_ty: BOOL_TY,
+            cases: vec![SwitchCase::bare(0, bb_init)],
+            default: BlockTarget::bare(bb_empty),
+        },
+    );
+
+    let init_o = constant(&mut b, bb_init, 1);
+    let init_m = constant(&mut b, bb_init, 0);
+    b.terminate(
+        bb_init,
+        RTerm::Goto(BlockTarget::new(bb_hdr, vec![init_o, init_m])),
+    );
+
+    let keep_going = b.op(
+        bb_hdr,
+        OpKind::Binary {
+            op: BinaryOp::Gt,
+            l: n,
+            r: o,
+            ty: U32,
+        },
+        BOOL_TY,
+        NO_ORIGIN,
+    );
+    b.terminate(
+        bb_hdr,
+        RTerm::Switch {
+            scrut: keep_going,
+            scrut_ty: BOOL_TY,
+            cases: vec![SwitchCase::bare(0, bb_post)],
+            default: BlockTarget::bare(bb_body1),
+        },
+    );
+
+    let c1 = constant(&mut b, bb_body1, 1);
+    let next_o = b.op(
+        bb_body1,
+        OpKind::Binary {
+            op: BinaryOp::AddUnchecked,
+            l: o,
+            r: c1,
+            ty: U32,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    let rb1 = b.op(
+        bb_body1,
+        OpKind::BorrowView {
+            root: Root::Value(v_mut),
+            path: vec![Proj::Deref],
+            mutable: false,
+        },
+        REF_VEC_ITEM,
+        NO_ORIGIN,
+    );
+    let sl1 = b.op(
+        bb_body1,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 11,
+                        local_hash: 10,
+                    },
+                    instantiation: 0,
+                },
+                link_name: StrId(0),
+            },
+            args: vec![rb1],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Standard(StandardOperation::NativeVecAsSlice),
+        },
+        REF_SLICE_ITEM,
+        NO_ORIGIN,
+    );
+    let len1 = b.op(
+        bb_body1,
+        OpKind::Unary {
+            op: UnaryOp::PtrMetadata,
+            v: sl1,
+            ty: REF_SLICE_ITEM,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    emit_bounds_assert(&mut b, bb_body1, m, len1, BOOL_TY);
+    b.terminate(bb_body1, RTerm::Goto(BlockTarget::bare(bb_body2)));
+
+    let rb2 = b.op(
+        bb_body2,
+        OpKind::BorrowView {
+            root: Root::Value(v_mut),
+            path: vec![Proj::Deref],
+            mutable: false,
+        },
+        REF_VEC_ITEM,
+        NO_ORIGIN,
+    );
+    let sl2 = b.op(
+        bb_body2,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 11,
+                        local_hash: 10,
+                    },
+                    instantiation: 0,
+                },
+                link_name: StrId(0),
+            },
+            args: vec![rb2],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Standard(StandardOperation::NativeVecAsSlice),
+        },
+        REF_SLICE_ITEM,
+        NO_ORIGIN,
+    );
+    let len2 = b.op(
+        bb_body2,
+        OpKind::Unary {
+            op: UnaryOp::PtrMetadata,
+            v: sl2,
+            ty: REF_SLICE_ITEM,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    emit_bounds_assert(&mut b, bb_body2, o, len2, BOOL_TY);
+    b.terminate(
+        bb_body2,
+        RTerm::Switch {
+            scrut: cond_param,
+            scrut_ty: U32,
+            cases: vec![SwitchCase::bare(0, bb_keep_m)],
+            default: BlockTarget::bare(bb_take_o),
+        },
+    );
+    b.terminate(bb_take_o, RTerm::Goto(BlockTarget::new(bb_latch, vec![o])));
+    b.terminate(bb_keep_m, RTerm::Goto(BlockTarget::new(bb_latch, vec![m])));
+    b.terminate(
+        bb_latch,
+        RTerm::Goto(BlockTarget::new(bb_hdr, vec![next_o, next_m])),
+    );
+
+    // Post-loop `NativeVecAsMutSlice(v_mut)` bounds check + subsequent mutating call on `&mut Doc`.
+    let sl_mut = b.op(
+        bb_post,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 11,
+                        local_hash: 11,
+                    },
+                    instantiation: 0,
+                },
+                link_name: StrId(0),
+            },
+            args: vec![v_mut],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Standard(StandardOperation::NativeVecAsMutSlice),
+        },
+        REF_MUT_SLICE_ITEM,
+        NO_ORIGIN,
+    );
+    let len3 = b.op(
+        bb_post,
+        OpKind::Unary {
+            op: UnaryOp::PtrMetadata,
+            v: sl_mut,
+            ty: REF_MUT_SLICE_ITEM,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    emit_bounds_assert(&mut b, bb_post, m, len3, BOOL_TY);
+    b.effect(
+        bb_post,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 11,
+                        local_hash: 99,
+                    },
+                    instantiation: 0,
+                },
+                link_name: StrId(0),
+            },
+            args: vec![doc],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+        },
+        NO_ORIGIN,
+    );
+    b.terminate(bb_post, RTerm::Return(Some(m)));
+    b.terminate(bb_empty, RTerm::Return(Some(c0)));
+
+    let mut func = finished(b);
+    func.verify(&tbl).expect("pre-opt verifies");
+
+    let mut closed_witnesses = Vec::new();
+    assert!(crate::opt::gvn::run_with_interns_and_effects(
+        &mut func,
+        &tbl,
+        Some(&interns),
+        None,
+        &mut closed_witnesses,
+    ));
+    func.verify(&tbl).expect("post-GVN verifies");
+
+    let mut witnesses = WitnessBatch::new();
+    let stats = run_with_interns_and_facts(&mut func, &tbl, &interns, None, &mut witnesses);
+    func.verify(&tbl).expect("post-range verifies");
+    witnesses
+        .check_with_interns(&func, &tbl, Some(&interns), None)
+        .expect("all 3 argmin-loop BCE witnesses must verify under strict mode");
+    assert_eq!(
+        stats.asserts_removed, 3,
+        "both in-loop checks (m < len, o < len) and post-loop check (m < len) must be eliminated: {stats:?}"
+    );
+    assert_eq!(asserts(&func), 0);
+}
+
+#[test]
+fn downward_loop_one_based_newtype_indices_elide_with_strict_witness() {
+    use crate::jir::types::{AdtKind, FieldDescriptor, FieldIdx, FieldKey, TransparentField};
+
+    const BOOL_TY: TypeId = TypeId(90);
+    const NZ_U32: TypeId = TypeId(91);
+    const NODE_ID: TypeId = TypeId(92);
+
+    let mut tbl = table();
+    let sized4 = LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap());
+    let sized1 = LayoutFacts::sized(1, std::num::NonZeroU64::MIN);
+    tbl.insert(TypeDescriptor {
+        id: BOOL_TY,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: sized1,
+        js: JsFacts::plain(BOOL_TY),
+    });
+
+    let mut nz_js = JsFacts::plain(U32);
+    nz_js.transparent = Some(TransparentField {
+        field: FieldIdx(0),
+        ty: U32,
+    });
+    nz_js.shape = JsShape::Int(IntFacts {
+        signed: false,
+        width: IntWidth::W32,
+    });
+    tbl.insert(TypeDescriptor {
+        id: NZ_U32,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 40,
+                local_hash: 1,
+            },
+            args: vec![U32],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: StrId(1),
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: U32,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: sized4,
+        js: nz_js,
+    });
+
+    let mut nid_js = JsFacts::plain(U32);
+    nid_js.transparent = Some(TransparentField {
+        field: FieldIdx(0),
+        ty: NZ_U32,
+    });
+    nid_js.shape = JsShape::Int(IntFacts {
+        signed: false,
+        width: IntWidth::W32,
+    });
+    tbl.insert(TypeDescriptor {
+        id: NODE_ID,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 40,
+                local_hash: 2,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: StrId(2),
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: NZ_U32,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: sized4,
+        js: nid_js,
+    });
+
+    let node_id_sub1 = |b: &mut FuncBuilder, blk: RBlockId, id: ValueId| -> ValueId {
+        let nz = b.op(
+            blk,
+            OpKind::Field {
+                base: id,
+                variant: None,
+                field: 0,
+            },
+            NZ_U32,
+            NO_ORIGIN,
+        );
+        let raw = b.op(
+            blk,
+            OpKind::Field {
+                base: nz,
+                variant: None,
+                field: 0,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let one = constant(b, blk, 1);
+        b.op(
+            blk,
+            OpKind::Binary {
+                op: BinaryOp::Sub,
+                l: raw,
+                r: one,
+                ty: U32,
+            },
+            U32,
+            NO_ORIGIN,
+        )
+    };
+
+    // 1. Positive: entry asserts `(r - 1) < len`, loop body has sibling-walk unchanged backedge
+    //    `Goto(hdr, [h])` AND checked-next backedge `Goto(hdr, [h_next])`, plus in-loop & post-loop
+    //    `(h - 1) < len` checks. All 3 redundant checks on `h` must elide with verified
+    //    `DownwardLoop { sub_offset: 1, strict: true }` witnesses!
+    // 2. Negative: omit the `(h_next - 1) < len` check on the backedge -> ZERO checks may elide!
+    for check_backedge_next in [true, false] {
+        let mut b = builder();
+        let entry = FuncBuilder::ENTRY;
+        let slice = b.param(REF_SLICE, NO_ORIGIN);
+        let r_init = b.param(NODE_ID, NO_ORIGIN);
+        let next_param = b.param(NODE_ID, NO_ORIGIN);
+        let mode = b.param(U32, NO_ORIGIN);
+
+        let hdr = b.block();
+        let arm_keep = b.block();
+        let arm_next = b.block();
+        let exit = b.block();
+        let h = b.block_param(hdr, NODE_ID, NO_ORIGIN);
+
+        let len = b.op(
+            entry,
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: slice,
+                ty: REF_SLICE,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let r_idx = node_id_sub1(&mut b, entry, r_init);
+        emit_bounds_assert(&mut b, entry, r_idx, len, BOOL_TY);
+        b.terminate(entry, RTerm::Goto(BlockTarget::new(hdr, vec![r_init])));
+
+        b.terminate(
+            hdr,
+            RTerm::Switch {
+                scrut: mode,
+                scrut_ty: U32,
+                cases: vec![SwitchCase::bare(0, exit), SwitchCase::bare(1, arm_keep)],
+                default: BlockTarget::bare(arm_next),
+            },
+        );
+
+        // Arm A (sibling walk): checks `(h - 1) < len`, loops with `h` unchanged.
+        let h_idx_keep = node_id_sub1(&mut b, arm_keep, h);
+        emit_bounds_assert(&mut b, arm_keep, h_idx_keep, len, BOOL_TY);
+        b.terminate(arm_keep, RTerm::Goto(BlockTarget::new(hdr, vec![h])));
+
+        // Arm B (pop/descend): checks `(h - 1) < len`, optionally checks `(next_param - 1) < len`,
+        // then loops with `next_param`.
+        let h_idx_next = node_id_sub1(&mut b, arm_next, h);
+        emit_bounds_assert(&mut b, arm_next, h_idx_next, len, BOOL_TY);
+        if check_backedge_next {
+            let np_idx = node_id_sub1(&mut b, arm_next, next_param);
+            emit_bounds_assert(&mut b, arm_next, np_idx, len, BOOL_TY);
+        }
+        b.terminate(
+            arm_next,
+            RTerm::Goto(BlockTarget::new(hdr, vec![next_param])),
+        );
+
+        // Post-loop exit: checks `(h - 1) < len`.
+        let h_idx_exit = node_id_sub1(&mut b, exit, h);
+        emit_bounds_assert(&mut b, exit, h_idx_exit, len, BOOL_TY);
+        b.terminate(exit, RTerm::Return(Some(h_idx_exit)));
+
+        let mut func = finished(b);
+        func.verify(&tbl).expect("pre-range verifies");
+        let mut witnesses = WitnessBatch::new();
+        let stats = run(&mut func, &tbl, &mut witnesses);
+        func.verify(&tbl).expect("post-range verifies");
+        witnesses
+            .check(&func, &tbl)
+            .expect("1-based DownwardLoop witnesses must verify under strict mode");
+
+        if check_backedge_next {
+            assert_eq!(
+                stats.asserts_removed, 3,
+                "both in-loop and post-loop `(h - 1) < len` checks must elide: {stats:?}"
+            );
+            assert_eq!(
+                asserts(&func),
+                2,
+                "entry and backedge-next checks must stay"
+            );
+            assert!(
+                witnesses.anchored.iter().all(|w| matches!(
+                    w,
+                    AnchoredWitness::BoundsRemoved {
+                        fact: BoundsFact::DownwardLoop {
+                            sub_offset: 1,
+                            strict: true,
+                            ..
+                        },
+                        ..
+                    }
+                )),
+                "all removed checks must produce DownwardLoop(sub_offset=1, strict=true): {witnesses:?}"
+            );
+        } else {
+            assert_eq!(
+                stats.asserts_removed, 0,
+                "SOUNDNESS: unchecked backedge `next_param` must fail closed"
+            );
+            assert_eq!(asserts(&func), 4);
+        }
+    }
+}
+
+#[test]
+fn downward_loop_one_based_step_guards_underflow_with_strict_witness() {
+    const BOOL_TY: TypeId = TypeId(93);
+
+    let mut tbl = table();
+    tbl.insert(TypeDescriptor {
+        id: BOOL_TY,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+        js: JsFacts::plain(BOOL_TY),
+    });
+
+    // Downward step soundness for `sub_k = 1`:
+    // `h_dec = h - 1` can wrap `(h_dec - 1)` to `u32::MAX` if only `h >= 1` is guarded, so
+    // ONLY `h >= 2` (i.e. `h >= sub_k + step_k`) may prove `(h - 1) < len` across `h -= 1`!
+    for min_guard in [1u128, 2u128] {
+        let mut b = builder();
+        let entry = FuncBuilder::ENTRY;
+        let slice = b.param(REF_SLICE, NO_ORIGIN);
+        let start = b.param(U32, NO_ORIGIN);
+
+        let hdr = b.block();
+        let body = b.block();
+        let exit = b.block();
+        let h = b.block_param(hdr, U32, NO_ORIGIN);
+
+        let len = b.op(
+            entry,
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: slice,
+                ty: REF_SLICE,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        let one_e = constant(&mut b, entry, 1);
+        let s1 = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Sub,
+                l: start,
+                r: one_e,
+                ty: U32,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        emit_bounds_assert(&mut b, entry, s1, len, BOOL_TY);
+        b.terminate(entry, RTerm::Goto(BlockTarget::new(hdr, vec![start])));
+
+        let guard_k = constant(&mut b, hdr, min_guard);
+        let can_step = b.op(
+            hdr,
+            OpKind::Binary {
+                op: BinaryOp::Ge,
+                l: h,
+                r: guard_k,
+                ty: U32,
+            },
+            BOOL_TY,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            hdr,
+            RTerm::Switch {
+                scrut: can_step,
+                scrut_ty: BOOL_TY,
+                cases: vec![SwitchCase::bare(0, exit)],
+                default: BlockTarget::bare(body),
+            },
+        );
+
+        let one_b = constant(&mut b, body, 1);
+        let h_sub1 = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Sub,
+                l: h,
+                r: one_b,
+                ty: U32,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        emit_bounds_assert(&mut b, body, h_sub1, len, BOOL_TY);
+        b.terminate(body, RTerm::Goto(BlockTarget::new(hdr, vec![h_sub1])));
+
+        let one_x = constant(&mut b, exit, 1);
+        let hx = b.op(
+            exit,
+            OpKind::Binary {
+                op: BinaryOp::Sub,
+                l: h,
+                r: one_x,
+                ty: U32,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        emit_bounds_assert(&mut b, exit, hx, len, BOOL_TY);
+        b.terminate(exit, RTerm::Return(Some(hx)));
+
+        let mut func = finished(b);
+        func.verify(&tbl).expect("pre-range verifies");
+        let mut witnesses = WitnessBatch::new();
+        let stats = run(&mut func, &tbl, &mut witnesses);
+        func.verify(&tbl).expect("post-range verifies");
+        witnesses
+            .check(&func, &tbl)
+            .expect("1-based downward step witnesses must verify");
+
+        if min_guard == 1 {
+            assert_eq!(
+                stats.asserts_removed, 0,
+                "SOUNDNESS: `h >= 1` allows `h_next = 0`, wrapping `(h_next - 1)` to u32::MAX!"
+            );
+        } else {
+            assert_eq!(
+                stats.asserts_removed, 2,
+                "`h >= 2` guarantees `h_next >= 1` so both body and exit `(h - 1) < len` elide"
+            );
+        }
+    }
+}
+
+#[test]
+fn check_dirty_inlined_dominated_sub1_bounds_elides_across_element_write_intrinsic_and_merge() {
+    use crate::analysis::field_effects::{FieldEffects, FnEffectSummary, VecResizeEffect};
+
+    let mut t = nested_arena_types();
+    let s_likely = t.interns.intern_str("likely");
+    let s_other_drop = t.interns.intern_str("drop_other_container");
+    let sub_tuple_ty = TypeId(195);
+    t.table.insert(TypeDescriptor {
+        id: sub_tuple_ty,
+        name: None,
+        kind: TypeKind::Tuple(vec![U32, t.bool_ty]),
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts::plain(sub_tuple_ty),
+    });
+    let ref_mut_u32_ty = TypeId(196);
+    let mut rmu_js = JsFacts::plain(ref_mut_u32_ty);
+    rmu_js.shape = JsShape::Pointer(PointerForm::Thin);
+    t.table.insert(TypeDescriptor {
+        id: ref_mut_u32_ty,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: U32,
+            mutable: true,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: rmu_js,
+    });
+
+    let mut fe = FieldEffects::default();
+    fe.closed_world = true;
+    fe.has_custom_allocator = false;
+    let mut eff_other = FnEffectSummary::empty();
+    eff_other.vec_resize = VecResizeEffect::Known(BTreeSet::from([TypeId(999)]));
+    fe.fn_effects
+        .insert("drop_other_container".to_owned().into(), eff_other);
+
+    let build_fn = |with_pop: bool| {
+        let mut b = builder();
+        let entry = FuncBuilder::ENTRY;
+        let merge = b.block();
+        let rt = b.param(t.ref_mut_runtime, NO_ORIGIN);
+        let node_id = b.param(U32, NO_ORIGIN);
+        let flag = b.param(t.bool_ty, NO_ORIGIN);
+        let other_cell = b.cell(U32, false, NO_ORIGIN);
+
+        // Dominating check in `check_dirty`: `r = SubWithOverflow(node_id, 1).0; Assert(r < e)`.
+        let v1 = borrow_nested_slots(&mut b, entry, rt, &t, 0, false, false);
+        let (s1, e_len) = vec_slice_and_len(&mut b, entry, v1, &t, false);
+        let _ = s1;
+        let one1 = constant(&mut b, entry, 1);
+        let sub1_ov = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::SubWithOverflow,
+                l: node_id,
+                r: one1,
+                ty: U32,
+            },
+            sub_tuple_ty,
+            NO_ORIGIN,
+        );
+        let r_idx = b.op(
+            entry,
+            OpKind::Field {
+                base: sub1_ov,
+                variant: None,
+                field: 0,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        emit_bounds_assert(&mut b, entry, r_idx, e_len, t.bool_ty);
+
+        // Intervening element write + pure hint intrinsic `likely` + unrelated non-resizing `Drop`.
+        let v_mut = borrow_nested_slots(&mut b, entry, rt, &t, 0, true, true);
+        let (s_mut, _m_len) = vec_slice_and_len(&mut b, entry, v_mut, &t, true);
+        let elem_ptr = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(s_mut),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Index(r_idx),
+                    Proj::Field { field: 0, ty: U32 },
+                ],
+                mutable: true,
+            },
+            ref_mut_u32_ty,
+            NO_ORIGIN,
+        );
+        b.effect(
+            entry,
+            OpKind::StoreThrough {
+                ptr: elem_ptr,
+                v: one1,
+            },
+            NO_ORIGIN,
+        );
+        let _hint = b.op(
+            entry,
+            OpKind::Intrinsic {
+                name: s_likely,
+                types: Vec::new(),
+                fallback: None,
+                args: vec![flag],
+                track_caller: CallerLocation::None,
+            },
+            t.bool_ty,
+            NO_ORIGIN,
+        );
+        b.effect(entry, OpKind::CellAlloc(other_cell), NO_ORIGIN);
+        b.effect(
+            entry,
+            OpKind::Drop {
+                root: Root::Cell(other_cell),
+                path: Vec::new(),
+                glue: crate::jir::semantic::DropGlue::Direct(
+                    mires_object::jir::semantic::DirectItemRef {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 9,
+                                local_hash: 991,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: s_other_drop,
+                    },
+                ),
+            },
+            NO_ORIGIN,
+        );
+
+        if with_pop {
+            let v_pop = borrow_nested_slots(&mut b, entry, rt, &t, 0, true, true);
+            b.effect(
+                entry,
+                OpKind::Call {
+                    callee: RCallee::Nop,
+                    args: vec![v_pop],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::VecPop),
+                },
+                NO_ORIGIN,
+            );
+        }
+
+        // Jump through a single-value merge block param `b_phi` carrying `node_id` (matching
+        // inlined helper entry block parameters!).
+        b.terminate(entry, RTerm::Goto(BlockTarget::new(merge, vec![node_id])));
+        let b_phi = b.block_param(merge, U32, NO_ORIGIN);
+
+        // Dominated check from inlined helper: `c = SubWithOverflow(b_phi, 1).0; Assert(c < n)`.
+        let v2 = borrow_nested_slots(&mut b, merge, rt, &t, 0, true, true);
+        let (_, n_len) = vec_slice_and_len(&mut b, merge, v2, &t, true);
+        let one2 = constant(&mut b, merge, 1);
+        let sub2_ov = b.op(
+            merge,
+            OpKind::Binary {
+                op: BinaryOp::SubWithOverflow,
+                l: b_phi,
+                r: one2,
+                ty: U32,
+            },
+            sub_tuple_ty,
+            NO_ORIGIN,
+        );
+        let c_idx = b.op(
+            merge,
+            OpKind::Field {
+                base: sub2_ov,
+                variant: None,
+                field: 0,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        emit_bounds_assert(&mut b, merge, c_idx, n_len, t.bool_ty);
+        b.terminate(merge, RTerm::Return(Some(c_idx)));
+        finished(b)
+    };
+
+    // Positive: dominated `c < n` check MUST elide with a valid strict witness!
+    {
+        let mut func = build_fn(false);
+        func.verify(&t.table).expect("pre-range verifies");
+        let mut witnesses = WitnessBatch::new();
+        let stats = run_with_field_effects(&mut func, &t.table, &t.interns, &fe, &mut witnesses);
+        func.verify(&t.table).expect("post-range verifies");
+        witnesses
+            .check_with_interns(&func, &t.table, Some(&t.interns), None)
+            .expect("check_dirty dominated sub1 BCE witness must verify under strict mode");
+        assert_eq!(
+            stats.asserts_removed, 1,
+            "dominated `SubWithOverflow(b_phi, 1).0 < n` must elide across elem write + likely + unrelated drop"
+        );
+        assert_eq!(asserts(&func), 1);
+    }
+
+    // Negative soundness control: intervening `VecPop` MUST keep both checks!
+    {
+        let mut func = build_fn(true);
+        func.verify(&t.table).expect("pre-range verifies");
+        let mut witnesses = WitnessBatch::new();
+        let stats = run_with_field_effects(&mut func, &t.table, &t.interns, &fe, &mut witnesses);
+        func.verify(&t.table).expect("post-range verifies");
+        assert_eq!(
+            stats.asserts_removed, 0,
+            "SOUNDNESS: intervening VecPop must NOT eliminate the dominated bounds check"
+        );
+        assert_eq!(asserts(&func), 2);
+    }
+}

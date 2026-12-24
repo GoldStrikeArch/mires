@@ -457,6 +457,9 @@ pub(super) fn memoize_custom_hooks_with_stats(
         else {
             continue;
         };
+        if func_has_memo_cache(func, interns) || facts.produces_jsx.contains(&hook_name) {
+            continue;
+        }
         let types = &interns.types;
         let an = FunctionReactAnalysis::analyze(func, interns, items, facts);
         let in_loop = &an.in_loop;
@@ -492,6 +495,7 @@ pub(super) fn memoize_custom_hooks_with_stats(
             items,
             render_pure,
             heap: Some(heap),
+            committed_rcfree: &facts.committed_rcfree,
         };
 
         let mut sites: Vec<CustomHookMemoSite> = Vec::new();

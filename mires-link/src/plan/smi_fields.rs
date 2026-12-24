@@ -14,8 +14,9 @@ use mires_object::jir::semantic::{
     Projection, TypeId,
 };
 use mires_object::jir::types::{
-    AdtKind, BoundaryKind, FieldKey, IntWidth, NominalAbi, PinnedBoundary, TypeDescriptor,
-    TypeKind, TypeTable, WireEnumRepr,
+    AdtKind, BoundaryKind, FieldKey, FloatWidth, IntWidth, IteratorIdentity, NominalAbi,
+    PinnedBoundary, PointerForm, RepresentationCandidate, TypeDescriptor, TypeKind, TypeTable,
+    WireEnumRepr,
 };
 
 /// Maximum JS object own properties allowed on a struct after splitting `i64`/`u64` fields into
@@ -269,15 +270,22 @@ impl SmiScanState {
     }
 
     /// Selects internal multi-field struct `u32` fields eligible for signed-`Int32` Smi storage.
+    ///
+    /// Yields priority to [`crate::plan::flat_fields::FlatFieldsPlan`] for small plain-leaf child
+    /// structs embedded by value in another flattenable Rust struct: flattening the child directly
+    /// into its parent eliminates a nested object allocation and property indirection on every
+    /// access while preserving exact unsigned `u32` semantics everywhere.
     pub(crate) fn select(
         &self,
         global_types: &BTreeMap<TypeId, TypeDescriptor>,
         audit: &TypeEscapeAudit,
     ) -> BTreeSet<(TypeId, u32)> {
+        let flat_embeddable_children = collect_flat_embeddable_children(global_types, audit);
         let mut out = BTreeSet::new();
         for (&id, desc) in global_types {
             if desc.js.peeled != id
                 || !self.high_bit_structs.contains(&id)
+                || flat_embeddable_children.contains(&id)
                 || audit.is_smi_disqualified(id)
                 || desc.abi() == NominalAbi::C
                 || desc.boundary() != PinnedBoundary::None
@@ -606,7 +614,7 @@ impl SmiFuncScanner<'_> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SmiCastSafety {
+pub(crate) enum SmiCastSafety {
     Safe,
     Unsafe,
     MissingDescriptor,
@@ -647,7 +655,7 @@ fn peel_local_or_global(
     (ty, true)
 }
 
-fn check_smi_cast_safety(
+pub(crate) fn check_smi_cast_safety(
     is_transmute: bool,
     from_ty: TypeId,
     to_ty: TypeId,
@@ -810,6 +818,173 @@ fn check_harmless_ptr_to_ptr(
     } else {
         SmiCastSafety::Unsafe
     }
+}
+
+fn is_flat_struct_candidate_for_smi_yield(
+    id: TypeId,
+    desc: &TypeDescriptor,
+    audit: &TypeEscapeAudit,
+) -> bool {
+    let flat_escape_mask = TypeEscapeFlags::BOUNDARY_WALK
+        .union(TypeEscapeFlags::REPR_C)
+        .union(TypeEscapeFlags::STATIC_INIT)
+        .union(TypeEscapeFlags::UNSAFE_CELL);
+    desc.js.peeled == id
+        && desc.abi() == NominalAbi::Rust
+        && desc.boundary() == PinnedBoundary::None
+        && desc.boundary_kind() == BoundaryKind::None
+        && !desc.candidate().is_special_repr()
+        && desc.iterator() == IteratorIdentity::None
+        && desc.js.transparent.is_none()
+        && !desc.js.crosses_transparent_union
+        && desc.js.unsized_tail().is_none()
+        && desc.js.is_indirect
+        && desc.layout.is_sized()
+        && !desc.layout.is_zst()
+        && !desc.layout.has_own_drop()
+        && !audit.intersects(id, flat_escape_mask)
+}
+
+fn is_plain_flat_leaf_for_smi_yield(
+    ty: TypeId,
+    global_types: &BTreeMap<TypeId, TypeDescriptor>,
+    audit: &TypeEscapeAudit,
+) -> bool {
+    let Some(raw) = global_types.get(&ty) else {
+        return false;
+    };
+    if raw.layout.is_zst()
+        || !raw.layout.is_sized()
+        || raw.js.is_indirect
+        || raw.js.crosses_transparent_union
+        || raw.boundary() != PinnedBoundary::None
+        || raw.boundary_kind() != BoundaryKind::None
+        || audit.intersects(ty, TypeEscapeFlags::UNSAFE_CELL)
+    {
+        return false;
+    }
+    if raw.candidate() == RepresentationCandidate::Box
+        && raw.js.pointer_form() == Some(PointerForm::Thin)
+        && !raw.layout.has_own_drop()
+    {
+        return true;
+    }
+    let peeled = peel_global(ty, global_types);
+    let Some(desc) = global_types.get(&peeled) else {
+        return false;
+    };
+    if desc.layout.is_zst()
+        || !desc.layout.is_sized()
+        || desc.js.is_indirect
+        || desc.js.crosses_transparent_union
+        || desc.boundary() != PinnedBoundary::None
+        || desc.boundary_kind() != BoundaryKind::None
+        || audit.intersects(peeled, TypeEscapeFlags::UNSAFE_CELL)
+    {
+        return false;
+    }
+    match &desc.kind {
+        TypeKind::Float(FloatWidth::F64 | FloatWidth::F32)
+        | TypeKind::Integer {
+            width: IntWidth::W32,
+            ..
+        }
+        | TypeKind::Bool => !desc.layout.needs_drop() && !desc.layout.has_own_drop(),
+        TypeKind::Reference { .. } => desc.js.pointer_form() == Some(PointerForm::Thin),
+        _ => false,
+    }
+}
+
+/// Identifies small plain-leaf internal Rust structs (`1..=MAX_EMBEDDED_CHILD_LEAVES` direct leaf
+/// fields) that appear directly by value as a field of another flattenable Rust struct whose
+/// expanded property count fits within `MAX_FLAT_STRUCT_KEYS`.
+fn collect_flat_embeddable_children(
+    global_types: &BTreeMap<TypeId, TypeDescriptor>,
+    audit: &TypeEscapeAudit,
+) -> BTreeSet<TypeId> {
+    let mut plain_child_leaf_counts: BTreeMap<TypeId, usize> = BTreeMap::new();
+    for (&id, desc) in global_types {
+        if !is_flat_struct_candidate_for_smi_yield(id, desc, audit) {
+            continue;
+        }
+        let TypeKind::Adt {
+            kind: AdtKind::Struct { fields, .. },
+            ..
+        } = &desc.kind
+        else {
+            continue;
+        };
+        let mut leaves = 0usize;
+        let mut all_plain = true;
+        for f in fields {
+            let Some(fdesc) = global_types.get(&f.ty) else {
+                all_plain = false;
+                break;
+            };
+            if fdesc.layout.is_zst() {
+                continue;
+            }
+            if matches!(f.key, FieldKey::Transparent)
+                || !is_plain_flat_leaf_for_smi_yield(f.ty, global_types, audit)
+            {
+                all_plain = false;
+                break;
+            }
+            leaves += 1;
+        }
+        if all_plain && (1..=crate::plan::flat_fields::MAX_EMBEDDED_CHILD_LEAVES).contains(&leaves)
+        {
+            plain_child_leaf_counts.insert(id, leaves);
+        }
+    }
+    if plain_child_leaf_counts.is_empty() {
+        return BTreeSet::new();
+    }
+
+    let mut embeddable = BTreeSet::new();
+    for (&parent_id, pdesc) in global_types {
+        if !is_flat_struct_candidate_for_smi_yield(parent_id, pdesc, audit) {
+            continue;
+        }
+        let TypeKind::Adt {
+            kind: AdtKind::Struct { fields, .. },
+            ..
+        } = &pdesc.kind
+        else {
+            continue;
+        };
+        let mut non_zst_count = 0usize;
+        let mut all_sized = true;
+        for f in fields {
+            let Some(fdesc) = global_types.get(&f.ty) else {
+                all_sized = false;
+                break;
+            };
+            if !fdesc.layout.is_sized() {
+                all_sized = false;
+                break;
+            }
+            if !fdesc.layout.is_zst() {
+                non_zst_count += 1;
+            }
+        }
+        if !all_sized || non_zst_count == 0 {
+            continue;
+        }
+        for f in fields {
+            if matches!(f.key, FieldKey::Transparent) || f.ty == parent_id {
+                continue;
+            }
+            if let Some(&child_leaves) = plain_child_leaf_counts.get(&f.ty) {
+                if non_zst_count.saturating_add(child_leaves).saturating_sub(1)
+                    <= crate::plan::flat_fields::MAX_FLAT_STRUCT_KEYS
+                {
+                    embeddable.insert(f.ty);
+                }
+            }
+        }
+    }
+    embeddable
 }
 
 fn is_u32_ty(
@@ -1265,6 +1440,149 @@ mod tests {
             bit31_state.select(&global, &TypeEscapeAudit::default()),
             BTreeSet::from([(NODE, 0), (NODE, 1)]),
             "bit-31-producing u32 op stored in struct should select smi_u32_fields"
+        );
+    }
+
+    #[test]
+    fn embedded_plain_leaf_child_yields_to_flat_fields_while_standalone_and_pinned_keep_smi() {
+        const ID_TY: TypeId = TypeId(10);
+        const ITEM_TY: TypeId = TypeId(11);
+        const EXPORTED_CHILD: TypeId = TypeId(12);
+        const EXPORTED_PARENT: TypeId = TypeId(13);
+        const REPRC_CHILD: TypeId = TypeId(14);
+        const REPRC_PARENT: TypeId = TypeId(15);
+
+        let (mut local, mut global) = make_types();
+        let make_u32_pair = |id: TypeId, hash: u64| TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: hash,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: StrId(0),
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(StrId(1)),
+                            ty: U32,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(StrId(2)),
+                            ty: U32,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(id)
+            },
+        };
+        let make_parent = |id: TypeId, hash: u64, child: TypeId, abi: NominalAbi| TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: hash,
+                },
+                args: Vec::new(),
+                abi,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: StrId(0),
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(StrId(1)),
+                            ty: child,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(StrId(2)),
+                            ty: U32,
+                            offset: 8,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(id)
+            },
+        };
+
+        for desc in [
+            make_u32_pair(ID_TY, 100),
+            make_parent(ITEM_TY, 101, ID_TY, NominalAbi::Rust),
+            make_u32_pair(EXPORTED_CHILD, 102),
+            make_parent(EXPORTED_PARENT, 103, EXPORTED_CHILD, NominalAbi::Rust),
+            make_u32_pair(REPRC_CHILD, 104),
+            make_parent(REPRC_PARENT, 105, REPRC_CHILD, NominalAbi::C),
+        ] {
+            local.insert(desc.clone());
+            global.insert(desc.id, desc);
+        }
+
+        let locals = vec![
+            Local {
+                role: LocalRole::Return,
+                ty: NODE,
+            },
+            Local {
+                role: LocalRole::Temporary,
+                ty: U32,
+            },
+        ];
+        let mut state = SmiScanState::default();
+        {
+            let mut scanner = state.for_function(&local, &locals);
+            scanner.record_bit31_assign(&local_place(1, U32), true, &global);
+            for ty in [NODE, ID_TY, ITEM_TY, EXPORTED_CHILD, REPRC_CHILD] {
+                scanner.record_aggregate_operand(
+                    ty,
+                    &Operand {
+                        ty: U32,
+                        kind: OperandKind::Copy(local_place(1, U32)),
+                    },
+                    &global,
+                );
+            }
+        }
+
+        let mut audit = TypeEscapeAudit::default();
+        audit.mark_direct(EXPORTED_PARENT, TypeEscapeFlags::EXPORTED);
+        let selected = state.select(&global, &audit);
+
+        assert!(
+            !selected.contains(&(ID_TY, 0)) && !selected.contains(&(ID_TY, 1)),
+            "plain-leaf child ID_TY embedded in flattenable ITEM_TY must yield to FlatFieldsPlan: {selected:?}"
+        );
+        assert!(
+            selected.contains(&(ITEM_TY, 1)),
+            "direct u32 field on outer parent ITEM_TY can still use smi_u32_fields: {selected:?}"
+        );
+        assert!(
+            selected.contains(&(NODE, 0)) && selected.contains(&(NODE, 1)),
+            "standalone NODE must stay selected for smi_u32_fields: {selected:?}"
+        );
+        assert!(
+            selected.contains(&(EXPORTED_CHILD, 0)) && selected.contains(&(EXPORTED_CHILD, 1)),
+            "child embedded only in an EXPORTED parent must keep smi_u32_fields: {selected:?}"
+        );
+        assert!(
+            selected.contains(&(REPRC_CHILD, 0)) && selected.contains(&(REPRC_CHILD, 1)),
+            "child embedded only in a #[repr(C)] parent must keep smi_u32_fields: {selected:?}"
         );
     }
 }

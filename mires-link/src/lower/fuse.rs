@@ -2099,6 +2099,8 @@ impl<'a> Inliner<'a> {
                     | HostIntrinsic::PropSet
                     | HostIntrinsic::RawToJs
                     | HostIntrinsic::RawFromJs
+                    | HostIntrinsic::OpaqueToJs
+                    | HostIntrinsic::OpaqueFromJs
                     | HostIntrinsic::BoxVal
                     | HostIntrinsic::VecArr => OperandEvaluation::EagerOnce,
                     HostIntrinsic::Map(_) => OperandEvaluation::Materialize,
@@ -3007,7 +3009,10 @@ impl<'a> NameAllocator<'a> {
                             SpecializedEnumRepr::IntTag { .. }
                                 | SpecializedEnumRepr::NullNiche { .. }
                                 | SpecializedEnumRepr::SentinelNiche { .. }
+                                | SpecializedEnumRepr::ZeroNicheU32 { .. }
                                 | SpecializedEnumRepr::ErrBox { .. }
+                                | SpecializedEnumRepr::TypeofUnion(_)
+                                | SpecializedEnumRepr::TaggedInt(_)
                         )
                 )
             ) {

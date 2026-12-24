@@ -1917,7 +1917,8 @@ fn elide_redundant_copies_turns_fresh_chain_to_move_and_preserves_aliases() {
         );
     }
 
-    // Negative: param copy, 2-use copy, cross-block copy must stay Copy.
+    // Negative + cross-block check: param copy, 2-use copy, and loop-body cross-block copy must
+    // stay Copy, while a single-exec cross-block `entry -> next` fresh copy promotes to Move.
     {
         let mut b = FuncBuilder::new(
             ItemId {
@@ -1937,7 +1938,8 @@ fn elide_redundant_copies_turns_fresh_chain_to_move_and_preserves_aliases() {
             },
         );
         let entry = FuncBuilder::ENTRY;
-        let next = b.block();
+        let lp = b.block();
+        let exit = b.block();
         let x = b.param(I32, NO_ORIGIN);
         let p_struct = b.param(STRUCT, NO_ORIGIN);
         let copy_param = b.op(entry, OpKind::Copy(p_struct), STRUCT, NO_ORIGIN);
@@ -1954,7 +1956,7 @@ fn elide_redundant_copies_turns_fresh_chain_to_move_and_preserves_aliases() {
         );
         let u1 = b.op(entry, OpKind::Copy(two_use_agg), STRUCT, NO_ORIGIN);
         let u2 = b.op(entry, OpKind::Copy(two_use_agg), STRUCT, NO_ORIGIN);
-        let cross_agg = b.op(
+        let loop_agg = b.op(
             entry,
             OpKind::Aggregate {
                 ty: STRUCT,
@@ -1965,20 +1967,30 @@ fn elide_redundant_copies_turns_fresh_chain_to_move_and_preserves_aliases() {
             STRUCT,
             NO_ORIGIN,
         );
-        b.terminate(entry, RTerm::Goto(BlockTarget::bare(next)));
-        let cross_copy = b.op(next, OpKind::Copy(cross_agg), STRUCT, NO_ORIGIN);
+        b.terminate(entry, RTerm::Goto(BlockTarget::bare(lp)));
+        let loop_copy = b.op(lp, OpKind::Copy(loop_agg), STRUCT, NO_ORIGIN);
+        b.terminate(
+            lp,
+            RTerm::Switch {
+                scrut: x,
+                scrut_ty: I32,
+                cases: vec![SwitchCase::bare(0, lp)],
+                default: BlockTarget::new(exit, vec![loop_copy]),
+            },
+        );
+        let loop_out = b.block_param(exit, STRUCT, NO_ORIGIN);
         let out = b.op(
-            next,
+            exit,
             OpKind::Aggregate {
                 ty: FOUR_STRUCT,
                 variant: 0,
                 active_field: None,
-                fields: vec![copy_param, u1, u2, cross_copy],
+                fields: vec![copy_param, u1, u2, loop_out],
             },
             FOUR_STRUCT,
             NO_ORIGIN,
         );
-        b.terminate(next, RTerm::Return(Some(out)));
+        b.terminate(exit, RTerm::Return(Some(out)));
 
         let mut func = b.finish();
         func.verify(&tbl).expect("pre-dce Func::verify");
@@ -1991,7 +2003,7 @@ fn elide_redundant_copies_turns_fresh_chain_to_move_and_preserves_aliases() {
             .count();
         assert_eq!(
             remaining_copies, 4,
-            "param, 2-use, and cross-block Copy must remain Copy"
+            "param, 2-use, and loop-body cross-block Copy must remain Copy"
         );
     }
 }
@@ -8698,5 +8710,322 @@ fn cross_block_owned_vec_and_native_map_copy_elision_and_loop_soundness() {
             .filter(|op| matches!(op.kind, OpKind::Copy(_)))
             .count();
         assert_eq!(copies, 2, "two-use Vec Copies MUST remain Copy");
+    }
+}
+
+#[test]
+fn pure_typed_array_slice_copy_dce_and_cfg_merge_sweep() {
+    use mires_object::jir::types::{FloatWidth, PointerForm};
+
+    const BOOL_T: TypeId = TypeId(700);
+    const F64_T: TypeId = TypeId(701);
+    const ARR2: TypeId = TypeId(702);
+    const REF_F64: TypeId = TypeId(703);
+    const MUT_REF_ARR2: TypeId = TypeId(704);
+
+    let mut tbl = TypeTable::new();
+    tbl.insert(TypeDescriptor {
+        id: BOOL_T,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: LayoutFacts::sized(1, std::num::NonZeroU64::new(1).unwrap()),
+        js: JsFacts::plain(BOOL_T),
+    });
+    tbl.insert(TypeDescriptor {
+        id: F64_T,
+        name: None,
+        kind: TypeKind::Float(FloatWidth::F64),
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(8).unwrap()),
+        js: JsFacts::plain(F64_T),
+    });
+    let mut arr_js = JsFacts::plain(ARR2);
+    arr_js.is_indirect = true;
+    arr_js.needs_clone = true;
+    tbl.insert(TypeDescriptor {
+        id: ARR2,
+        name: None,
+        kind: TypeKind::Array {
+            element: F64_T,
+            length: 2,
+        },
+        layout: LayoutFacts::sized(16, std::num::NonZeroU64::new(8).unwrap()),
+        js: arr_js,
+    });
+    let mut ref_f64_js = JsFacts::plain(REF_F64);
+    ref_f64_js.shape = JsShape::Pointer(PointerForm::Slot);
+    tbl.insert(TypeDescriptor {
+        id: REF_F64,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: F64_T,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: ref_f64_js,
+    });
+    let mut mut_ref_js = JsFacts::plain(MUT_REF_ARR2);
+    mut_ref_js.shape = JsShape::Pointer(PointerForm::Thin);
+    tbl.insert(TypeDescriptor {
+        id: MUT_REF_ARR2,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: ARR2,
+            mutable: true,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: mut_ref_js,
+    });
+
+    // Positive: diamond merge of `[f64; 2]` `Copy` ops read via `BorrowView(ConstantIndex(0)) ->
+    // Deref` must forward both copies and sweep BOTH `.slice()` `Copy` ops in full DCE.
+    {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 10_720,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![BOOL_T, ARR2, ARR2],
+                result: F64_T,
+                abi: AbiSignature {
+                    parameters: 3,
+                    ..Default::default()
+                },
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let left = b.block();
+        let right = b.block();
+        let merge = b.block();
+        let cond = b.param(BOOL_T, NO_ORIGIN);
+        let a1 = b.param(ARR2, NO_ORIGIN);
+        let a2 = b.param(ARR2, NO_ORIGIN);
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: BOOL_T,
+                cases: vec![SwitchCase::bare(1, left)],
+                default: BlockTarget::bare(right),
+            },
+        );
+        let c1 = b.op(left, OpKind::Copy(a1), ARR2, NO_ORIGIN);
+        b.terminate(left, RTerm::Goto(BlockTarget::new(merge, vec![c1])));
+        let c2 = b.op(right, OpKind::Copy(a2), ARR2, NO_ORIGIN);
+        b.terminate(right, RTerm::Goto(BlockTarget::new(merge, vec![c2])));
+        let p = b.block_param(merge, ARR2, NO_ORIGIN);
+        let elem_ref = b.op(
+            merge,
+            OpKind::BorrowView {
+                root: Root::Value(p),
+                path: vec![Proj::ConstantIndex {
+                    offset: 0,
+                    min_length: 2,
+                    from_end: false,
+                }],
+                mutable: false,
+            },
+            REF_F64,
+            NO_ORIGIN,
+        );
+        let x = b.op(merge, OpKind::Deref(elem_ref), F64_T, NO_ORIGIN);
+        b.terminate(merge, RTerm::Return(Some(x)));
+        let mut func = b.finish();
+        func.verify(&tbl).expect("pre-dce verifies");
+        assert!(run(&mut func, &tbl));
+        func.verify(&tbl).expect("post-dce verifies");
+        let copies: usize = func
+            .blocks
+            .iter()
+            .flat_map(|blk| blk.all_ops())
+            .filter(|op| matches!(op.kind, OpKind::Copy(_)))
+            .count();
+        assert_eq!(
+            copies, 0,
+            "all redundant [f64; 2] Copy (.slice()) ops feeding read-only BorrowView -> Deref across CFG merge must be eliminated"
+        );
+    }
+
+    // Negative: intervening `StoreThrough` before `Deref` MUST preserve `Copy`.
+    {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 10_721,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![ARR2, MUT_REF_ARR2],
+                result: F64_T,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..Default::default()
+                },
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let a = b.param(ARR2, NO_ORIGIN);
+        let mptr = b.param(MUT_REF_ARR2, NO_ORIGIN);
+        let c = b.op(entry, OpKind::Copy(a), ARR2, NO_ORIGIN);
+        b.effect(entry, OpKind::StoreThrough { ptr: mptr, v: a }, NO_ORIGIN);
+        let elem_ref = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(c),
+                path: vec![Proj::ConstantIndex {
+                    offset: 0,
+                    min_length: 2,
+                    from_end: false,
+                }],
+                mutable: false,
+            },
+            REF_F64,
+            NO_ORIGIN,
+        );
+        let x = b.op(entry, OpKind::Deref(elem_ref), F64_T, NO_ORIGIN);
+        b.terminate(entry, RTerm::Return(Some(x)));
+        let mut func = b.finish();
+        func.verify(&tbl).expect("pre-dce verifies");
+        let _ = run(&mut func, &tbl);
+        func.verify(&tbl).expect("post-dce verifies");
+        let copies: usize = func
+            .blocks
+            .iter()
+            .flat_map(|blk| blk.all_ops())
+            .filter(|op| matches!(op.kind, OpKind::Copy(_)))
+            .count();
+        assert_eq!(
+            copies, 1,
+            "Copy before intervening StoreThrough mutation MUST survive"
+        );
+    }
+}
+
+#[test]
+fn unused_pure_standard_ops_are_swept_while_mutating_or_panicking_stay() {
+    use crate::jir::semantic::StandardOperation;
+
+    let std_call = |std_op: StandardOperation, args: Vec<ValueId>| OpKind::Call {
+        callee: RCallee::Direct {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 1,
+                },
+                instantiation: 0,
+            },
+            link_name: StrId(0),
+        },
+        args,
+        track_caller: CallerLocation::None,
+        semantic: CallSemantic::Standard(std_op),
+    };
+
+    const REF_I32: TypeId = TypeId(3);
+    let mut tbl = table();
+    tbl.insert(TypeDescriptor {
+        id: REF_I32,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: I32,
+            mutable: false,
+        },
+        layout: LayoutFacts::unknown(true),
+        js: JsFacts::plain(REF_I32),
+    });
+
+    let one_arg_builder = || {
+        FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 42,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![REF_I32],
+                result: I32,
+                abi: AbiSignature {
+                    parameters: 1,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+            },
+        )
+    };
+
+    // Dead read-only StandardOperations (and dead BorrowViews feeding them) are swept without an oracle.
+    for std_op in [
+        StandardOperation::NativeVecAsSlice,
+        StandardOperation::NativeVecAsMutSlice,
+        StandardOperation::VecAsSlice,
+        StandardOperation::VecAsMutSlice,
+        StandardOperation::VecLen,
+        StandardOperation::VecCapacity,
+        StandardOperation::NativeVecCapacity,
+        StandardOperation::NativeVecAsPtr,
+        StandardOperation::NativeVecAsMutPtr,
+        StandardOperation::NativeStrAsStr,
+        StandardOperation::NativeStrLen,
+        StandardOperation::StrLen,
+        StandardOperation::BTreeMapLen,
+    ] {
+        let mut b = one_arg_builder();
+        let entry = FuncBuilder::ENTRY;
+        let arg = b.param(REF_I32, NO_ORIGIN);
+        let dead_view = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(arg),
+                path: vec![Proj::Deref],
+                mutable: false,
+            },
+            REF_I32,
+            NO_ORIGIN,
+        );
+        let _dead_call = b.op(entry, std_call(std_op, vec![dead_view]), I32, NO_ORIGIN);
+        b.effect(entry, std_call(std_op, vec![dead_view]), NO_ORIGIN);
+        let kept = b.op(entry, constant(7), I32, NO_ORIGIN);
+        b.terminate(entry, RTerm::Return(Some(kept)));
+        let mut func = b.finish();
+        func.verify(&tbl).expect("pre-dce verifies");
+        assert!(run(&mut func, &tbl), "dead {std_op:?} should be removed");
+        func.verify(&tbl).expect("post-dce verifies");
+        assert_eq!(
+            func.blocks[RBlockId(0)].plain_ops.len(),
+            1,
+            "dead {std_op:?} and its dead BorrowView must be swept"
+        );
+        assert!(matches!(
+            func.blocks[RBlockId(0)].plain_ops[0].kind,
+            OpKind::Const(_)
+        ));
+    }
+
+    // Mutating or panicking StandardOperations MUST stay even when their result is unused.
+    for std_op in [
+        StandardOperation::VecPush,
+        StandardOperation::NativeVecPush,
+        StandardOperation::VecIndex,
+        StandardOperation::VecWithCapacity,
+        StandardOperation::VecReserve,
+    ] {
+        let mut b = one_arg_builder();
+        let entry = FuncBuilder::ENTRY;
+        let arg = b.param(REF_I32, NO_ORIGIN);
+        let _unused = b.op(entry, std_call(std_op, vec![arg]), I32, NO_ORIGIN);
+        let kept = b.op(entry, constant(7), I32, NO_ORIGIN);
+        b.terminate(entry, RTerm::Return(Some(kept)));
+        let mut func = b.finish();
+        func.verify(&tbl).expect("pre-dce verifies");
+        assert!(!run(&mut func, &tbl), "{std_op:?} must not be deleted");
+        assert_eq!(func.blocks[RBlockId(0)].plain_ops.len(), 2);
     }
 }

@@ -470,6 +470,15 @@ fn is_tier_a_ptr_producer(op: StandardOperation, policy: InterceptedOpPolicy) ->
         | S::VecPop
         | S::VecIsEmpty
         | S::VecRemove
+        | S::VecInsert
+        | S::VecSplitOff
+        | S::VecAppend
+        | S::CellSwap
+        | S::SliceCopyFromSlice
+        | S::RcStrongCount
+        | S::RcGetMut
+        | S::RcMakeMut
+        | S::RcTryUnwrap
         | S::VecIndex
         | S::VecIndexMut
         | S::VecDrop
@@ -680,6 +689,7 @@ fn is_tier_a_ptr_producer(op: StandardOperation, policy: InterceptedOpPolicy) ->
         | S::RcFromStr
         | S::RcFromString
         | S::RcSameAlloc
+        | S::RcPtrEq
         | S::NativeStrPop
         | S::SliceReverse
         | S::SliceStartsWithU16

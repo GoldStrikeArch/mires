@@ -12,7 +12,8 @@ use mires_object::index_vec::IndexVec;
 use mires_object::jir::semantic::TypeId;
 use mires_object::jir::types::{
     AdtKind, EnumRepr, FieldDescriptor, FieldIdx, FieldKey, IntFacts, JsShape, PointerForm,
-    SpecializedEnumRepr, TransparentField, TypeDescriptor, TypeKind, VariantIdx, WireEnumRepr,
+    SpecializedEnumRepr, TransparentField, TypeDescriptor, TypeKind, WireEnumRepr,
+    MAX_TAGGED_INT_VARIANTS,
 };
 
 use crate::analysis::type_escape::{
@@ -126,40 +127,45 @@ pub(super) trait TypeLookup {
         }
     }
 
-    /// Counts transparent + single-field-enum nesting depth so `Option<T>` is decided before
-    /// `Option<Option<T>>` / `Option<ManuallyDrop<Option<T>>>`.
-    fn transparent_enum_depth(&self, mut ty: TypeId) -> u32 {
-        let mut depth = 0u32;
-        let mut seen = TypeCycleGuard::default();
-        while seen.insert(ty) {
-            let Some(desc) = self.get(ty) else {
-                break;
-            };
-            if let Some(next) = transparent_step(desc) {
-                depth += 1;
-                ty = next;
-                continue;
-            }
-            if let TypeKind::Adt {
-                kind: AdtKind::Enum { variants, .. },
-                ..
-            } = &desc.kind
-            {
-                if variants.len() == 2 {
-                    let next = self
-                        .single_non_zst_field(&variants[VariantIdx(0)].fields)
-                        .or_else(|| self.single_non_zst_field(&variants[VariantIdx(1)].fields))
-                        .map(|(_, inner)| inner);
-                    if let Some(inner) = next {
-                        depth += 1;
-                        ty = inner;
-                        continue;
+    /// Counts transparent + single-field-enum nesting depth across `2..=MAX_TAGGED_INT_VARIANTS`
+    /// enums so inner enums (`Option<T>`, `Result<T, E>`, `TypeofUnion`, `TaggedInt`) are always
+    /// decided strictly before any outer enum wrapping them (directly or through transparent
+    /// wrappers).
+    fn transparent_enum_depth(&self, ty: TypeId) -> u32 {
+        let mut path = [TypeId(0); 16];
+        self.transparent_enum_depth_at(ty, &mut path, 0)
+    }
+
+    fn transparent_enum_depth_at(&self, ty: TypeId, path: &mut [TypeId; 16], depth: usize) -> u32 {
+        if depth >= path.len() || path[..depth].contains(&ty) {
+            return 0;
+        }
+        let Some(desc) = self.get(ty) else {
+            return 0;
+        };
+        path[depth] = ty;
+        if let Some(next) = transparent_step(desc) {
+            return 1 + self.transparent_enum_depth_at(next, path, depth + 1);
+        }
+        if let TypeKind::Adt {
+            kind: AdtKind::Enum { variants, .. },
+            ..
+        } = &desc.kind
+        {
+            if (2..=MAX_TAGGED_INT_VARIANTS).contains(&variants.len()) {
+                let mut max_child: Option<u32> = None;
+                for v in variants {
+                    if let Some((_, inner)) = self.single_non_zst_field(&v.fields) {
+                        let child_d = self.transparent_enum_depth_at(inner, path, depth + 1);
+                        max_child = Some(max_child.map_or(child_d, |prev| prev.max(child_d)));
                     }
                 }
+                if let Some(child_d) = max_child {
+                    return 1 + child_d;
+                }
             }
-            break;
         }
-        depth
+        0
     }
 }
 
@@ -179,6 +185,8 @@ pub(super) trait TypeUniverse: TypeLookup {
     fn is_host_boundary(&self, key: Self::Key) -> bool;
     fn is_mutated(&self, key: Self::Key) -> bool;
     fn is_unsafe_cell(&self, key: Self::Key) -> bool;
+    fn is_static_init(&self, key: Self::Key) -> bool;
+    fn is_tagged_int_disqualified(&self, key: Self::Key) -> bool;
 
     fn new_decisions(&self) -> Self::DecisionMap;
     fn decision_by_key(
@@ -311,6 +319,17 @@ impl TypeUniverse for GlobalTypeUniverse<'_> {
     #[inline]
     fn is_unsafe_cell(&self, key: TypeId) -> bool {
         self.audit.has(key, TypeEscapeFlags::UNSAFE_CELL)
+    }
+
+    #[inline]
+    fn is_static_init(&self, key: TypeId) -> bool {
+        self.audit.has(key, TypeEscapeFlags::STATIC_INIT)
+    }
+
+    #[inline]
+    fn is_tagged_int_disqualified(&self, key: TypeId) -> bool {
+        self.audit
+            .has(key, TypeEscapeFlags::TAGGED_INT_DISQUALIFIED)
     }
 
     fn new_decisions(&self) -> Self::DecisionMap {

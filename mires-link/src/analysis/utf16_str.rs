@@ -502,12 +502,17 @@ fn classify_utf16_std_op(op: StandardOperation) -> Utf16StdOpClass {
         | S::VecPushMut
         | S::VecRemove
         | S::VecSwapRemove
+        | S::VecInsert
+        | S::VecSplitOff
+        | S::VecAppend
         | S::VecIterMut
         | S::VecIndexMut
         | S::VecRangeIndexMut
         | S::VecAsMutSlice => C::ForbidArg0VecRef,
         S::NativeVecFromRawParts => C::ForbidResVec,
-        S::SliceSwap | S::SliceSort | S::SliceSortCmp => C::ForbidArg0MutSlice,
+        S::SliceSwap | S::SliceCopyFromSlice | S::SliceSort | S::SliceSortCmp => {
+            C::ForbidArg0MutSlice
+        }
         S::TypedAlloc | S::TypedRealloc | S::RcAllocSlice | S::ArcAllocSlice => {
             C::ForbidResContainer
         }
@@ -515,7 +520,8 @@ fn classify_utf16_std_op(op: StandardOperation) -> Utf16StdOpClass {
         S::VecNew | S::VecWithCapacity | S::VecPush | S::VecReserve | S::VecPop => C::Other,
         S::VecIndex | S::VecDrop | S::VecReserveExact | S::VecShrinkToFit => C::Other,
         S::VecFromElem | S::VecRangeIndex | S::VecFromBoxArray | S::VecIter => C::Other,
-        S::VecReplace | S::VecMemSwap | S::BoxNew | S::BoxDrop => C::Other,
+        S::VecReplace | S::VecMemSwap | S::CellSwap | S::BoxNew | S::BoxDrop => C::Other,
+        S::RcStrongCount | S::RcGetMut | S::RcMakeMut | S::RcTryUnwrap => C::Other,
         S::TypedDealloc | S::TypedDeallocRaw | S::TypeIdEq => C::Other,
         S::TypeIdPartialEq | S::TypeIdPartialNe => C::Other,
         S::StringNew | S::StringWithCapacity | S::StringLen | S::StringCapacity => C::Other,
@@ -581,7 +587,8 @@ fn classify_utf16_std_op(op: StandardOperation) -> Utf16StdOpClass {
         | S::SliceCmp
         | S::PtrSwapNonOverlapping
         | S::PartialOrdLt
-        | S::ZipNew => C::Other,
+        | S::ZipNew
+        | S::RcPtrEq => C::Other,
     }
 }
 

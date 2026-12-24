@@ -21,5 +21,6 @@ pub use crate::hooks::{
     Memo, NodeRef, Ref, State, StateSetter, TransitionStarter,
 };
 pub use crate::primitives::{suspense, ErrorBoundary, IntoErrorFallback, Suspense};
+#[cfg(feature = "ssr")]
 pub use crate::server::{render_to_static_markup, render_to_string, SsrHtml};
 pub use crate::style::{Classes, IntoClassPart, IntoStyle, Style};

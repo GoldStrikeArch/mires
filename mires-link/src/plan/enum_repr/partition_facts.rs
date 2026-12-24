@@ -51,15 +51,18 @@ use super::analyze::{
 };
 use super::apply::rewrite_subset_interns;
 use super::scan::{
-    bits_to_flags, classify_opaque_host_intrinsic, collect_interns_enum_key_shapes,
-    collect_interns_map_entry_options, flags_to_bits, is_representation_opaque_runtime,
-    reachable_mir_blocks, OpaqueHostMarker,
+    bits_to_flags, classify_opaque_host_intrinsic, collect_identity_mutated_local_types,
+    collect_interns_enum_key_shapes, collect_interns_map_entry_options, compute_local_only_deref,
+    flags_to_bits, is_host_opaque_boundary, is_offered_typed_alloc_hook, is_offered_vec_drop_item,
+    is_representation_opaque_runtime, reachable_mir_blocks, scan_tagged_int_call_intrinsic,
+    scan_tagged_int_cast, scan_tagged_int_ref_place, OpaqueHostMarker, RefPlaceMode,
+    TaggedIntScanSink,
 };
 use super::universe::{apply_newtype_erasures_in, TypeLookup, TypeLookupMut, TypeUniverse};
 use super::EnumReprPlan;
 
 /// Wire schema version embedded in [`PartitionReprFacts::to_wire_bytes`].
-pub const PARTITION_REPR_FACTS_SCHEMA: u32 = 3;
+pub const PARTITION_REPR_FACTS_SCHEMA: u32 = 7;
 
 /// One step of a `ConstTree::StaticField` / `StaticSlice` path with crate-local `StrId`s resolved
 /// to plain field names.
@@ -144,6 +147,12 @@ pub struct PartitionReprFacts {
     /// `(from_ty, to_ty)` cast pairs from `PointerCoercion` / `DynUpcast` / `Transmute` for
     /// lockstep newtype erasure.
     pub cast_pairs: Vec<(TypeId, TypeId)>,
+    /// `(owner_ty, field_ty)` field-reborrow edges through dereferenced references (`&(*r).field`)
+    /// for backwards `REF_ADDR_OBSERVED` propagation.
+    pub ref_field_edges: Vec<(TypeId, TypeId)>,
+    /// `(enum_ty, ref_ty)` non-local shared payload borrows (`&((*e as Variant).field)`) checked
+    /// against `REF_ADDR_OBSERVED` / boundary flags before selecting `TaggedInt`.
+    pub tagged_int_payload_refs: Vec<(TypeId, TypeId)>,
     /// Struct `TypeId`s observed receiving a high-bit `u32` constant (`>= 0x8000_0000`).
     pub smi_high_bit_structs: Vec<TypeId>,
     /// `(struct_ty, field_idx)` pairs whose address was taken via ref/reborrow/raw-pointer.
@@ -214,6 +223,8 @@ type WireEnumBlock = (
     Vec<(u32, u32)>,
     Vec<(u32, u32)>,
     Vec<(u32, Vec<u32>)>,
+    Vec<(u32, u32)>,
+    Vec<(u32, u32)>,
     Vec<(u32, u32)>,
     Vec<(u32, u32)>,
 );
@@ -373,6 +384,16 @@ impl PartitionReprFacts {
             .iter()
             .map(|&(v, o)| (pool.intern(v), pool.intern(o)))
             .collect();
+        let ref_field_edges: Vec<(u32, u32)> = self
+            .ref_field_edges
+            .iter()
+            .map(|&(o, f)| (pool.intern(o), pool.intern(f)))
+            .collect();
+        let tagged_int_payload_refs: Vec<(u32, u32)> = self
+            .tagged_int_payload_refs
+            .iter()
+            .map(|&(e, r)| (pool.intern(e), pool.intern(r)))
+            .collect();
 
         let smi_high_bit: Vec<u32> = self
             .smi_high_bit_structs
@@ -522,6 +543,8 @@ impl PartitionReprFacts {
                 fn_sig_edges,
                 cast_pairs,
                 map_entry_options,
+                ref_field_edges,
+                tagged_int_payload_refs,
             ),
             (
                 smi_high_bit,
@@ -565,7 +588,16 @@ impl PartitionReprFacts {
             (
                 schema,
                 (descriptors, extra_types, referenced_raw),
-                (direct_raw, peeled_direct_raw, closure_raw, fn_sig_raw, cast_raw, map_entry_raw),
+                (
+                    direct_raw,
+                    peeled_direct_raw,
+                    closure_raw,
+                    fn_sig_raw,
+                    cast_raw,
+                    map_entry_raw,
+                    ref_field_raw,
+                    tagged_int_ref_raw,
+                ),
                 (smi_high_raw, smi_bad_raw, deferred_smi_raw, deferred_agg_raw, map_dest_raw),
                 (
                     static_paths_raw,
@@ -604,6 +636,12 @@ impl PartitionReprFacts {
         })?;
         let map_entry_options = try_map_vec(map_entry_raw, |(v, o)| {
             Some((resolver.resolve(v)?, resolver.resolve(o)?))
+        })?;
+        let ref_field_edges = try_map_vec(ref_field_raw, |(o, f)| {
+            Some((resolver.resolve(o)?, resolver.resolve(f)?))
+        })?;
+        let tagged_int_payload_refs = try_map_vec(tagged_int_ref_raw, |(e, r)| {
+            Some((resolver.resolve(e)?, resolver.resolve(r)?))
         })?;
 
         let smi_high_bit_structs = try_map_vec(smi_high_raw, |i| resolver.resolve(i))?;
@@ -677,6 +715,8 @@ impl PartitionReprFacts {
             closure_seeds,
             fn_sig_edges,
             cast_pairs,
+            ref_field_edges,
+            tagged_int_payload_refs,
             smi_high_bit_structs,
             smi_bad_fields,
             deferred_smi_casts,
@@ -742,22 +782,46 @@ pub fn build_items_by_id(table: &BTreeMap<JsName, LinkItem>) -> BTreeMap<ItemId,
 
 /// Builds `dropped_ty -> drop_glue name` directly from S2 `ThinSummary::drop_glue_ty` (falling
 /// back to decoded `BodySemantic::DropGlue`).
-pub fn build_drop_glue_by_ty(table: &BTreeMap<JsName, LinkItem>) -> BTreeMap<TypeId, &str> {
-    table
-        .values()
-        .filter_map(|item| {
-            let ty = item
-                .jir
-                .summary()
-                .and_then(|s| s.thin())
-                .and_then(|t| t.drop_glue_ty())
-                .or_else(|| match item.jir.body()?.semantic() {
-                    Some(BodySemantic::DropGlue { ty, .. }) => Some(ty),
-                    _ => None,
-                })?;
-            Some((ty, item.name.as_str()))
-        })
-        .collect()
+///
+/// Prefers body-bearing items so a body-less stub never shadows an offered drop glue, and also
+/// indexes locally peeled type IDs when available.
+pub fn build_drop_glue_by_ty<'a>(
+    table: &'a BTreeMap<JsName, LinkItem>,
+) -> BTreeMap<TypeId, &'a str> {
+    let mut out: BTreeMap<TypeId, &'a str> = BTreeMap::new();
+    for item in table.values() {
+        let Some(ty) = item
+            .jir
+            .summary()
+            .and_then(|s| s.thin())
+            .and_then(|t| t.drop_glue_ty())
+            .or_else(|| match item.jir.body()?.semantic() {
+                Some(BodySemantic::DropGlue { ty, .. }) => Some(ty),
+                _ => None,
+            })
+        else {
+            continue;
+        };
+        let name = item.name.as_str();
+        let has_body = item.jir.has_body();
+        let mut insert_one = |key: TypeId| {
+            let prev_has_body = out
+                .get(&key)
+                .and_then(|&prev| table.get(prev))
+                .is_some_and(|it| it.jir.has_body());
+            if !prev_has_body || has_body {
+                out.insert(key, name);
+            }
+        };
+        insert_one(ty);
+        if let Some(interns) = item.jir.interns() {
+            let peeled = interns.types.peeled(ty);
+            if peeled != ty {
+                insert_one(peeled);
+            }
+        }
+    }
+    out
 }
 
 fn name_hash(name: &str) -> Hash128 {
@@ -860,6 +924,7 @@ impl SmiEscapeSink for PartitionSmiSink<'_> {
 
 enum LocalClosureLookup<'a> {
     Resolved(&'a mires_object::jir::semantic::FnBody, &'a Interns),
+    ResolvedFnDef(Vec<TypeId>, TypeId, &'a Interns),
     Deferred(Hash128),
     Rejected,
 }
@@ -883,6 +948,8 @@ struct PartitionScanner<'a, S, I, D> {
     closure_seeds: BTreeMap<TypeId, TypeEscapeFlags>,
     fn_sig_edges: BTreeMap<TypeId, BTreeSet<TypeId>>,
     cast_pairs: BTreeSet<(TypeId, TypeId)>,
+    ref_field_edges: BTreeSet<(TypeId, TypeId)>,
+    tagged_int_payload_refs: BTreeSet<(TypeId, TypeId)>,
     deferred_smi_casts: BTreeSet<(bool, TypeId, TypeId)>,
     deferred_const_aggregates: BTreeSet<(TypeId, u32)>,
     map_entry_options: BTreeSet<(TypeId, TypeId)>,
@@ -903,11 +970,54 @@ struct PartitionScanner<'a, S, I, D> {
 
 struct MirBodyScanCx<'a, 'b, 'c> {
     item_is_offered: bool,
+    is_typed_alloc_hook: bool,
+    is_vec_drop: bool,
     locals: &'b [Local],
+    local_only_deref: &'b [bool],
     local: &'b TypeTable,
     interns: &'a Interns,
     smi: &'b mut SmiFuncScanner<'c>,
     ref_roots: &'b mut BTreeSet<TypeId>,
+}
+
+struct PartitionTaggedIntSink<'a> {
+    peeled_direct_flags: &'a mut BTreeMap<TypeId, TypeEscapeFlags>,
+    closure_seeds: &'a mut BTreeMap<TypeId, TypeEscapeFlags>,
+    ref_field_edges: &'a mut BTreeSet<(TypeId, TypeId)>,
+    tagged_int_payload_refs: &'a mut BTreeSet<(TypeId, TypeId)>,
+}
+
+impl TaggedIntScanSink for PartitionTaggedIntSink<'_> {
+    fn mark_tagged_int_disqualified(&mut self, ty: TypeId) {
+        self.peeled_direct_flags
+            .entry(ty)
+            .or_default()
+            .insert(TypeEscapeFlags::TAGGED_INT_DISQUALIFIED);
+    }
+
+    fn seed_tagged_int_disqualified_closure(&mut self, ty: TypeId) {
+        self.closure_seeds
+            .entry(ty)
+            .or_default()
+            .insert(TypeEscapeFlags::TAGGED_INT_DISQUALIFIED);
+    }
+
+    fn seed_ref_addr_observed(&mut self, ty: TypeId) {
+        self.closure_seeds
+            .entry(ty)
+            .or_default()
+            .insert(TypeEscapeFlags::REF_ADDR_OBSERVED);
+    }
+
+    fn record_ref_field_edge(&mut self, owner: TypeId, field: TypeId) {
+        if owner != field {
+            self.ref_field_edges.insert((owner, field));
+        }
+    }
+
+    fn record_tagged_int_payload_ref(&mut self, enum_ty: TypeId, ref_ty: TypeId) {
+        self.tagged_int_payload_refs.insert((enum_ty, ref_ty));
+    }
 }
 
 impl<'a, S, I, D> PartitionScanner<'a, S, I, D>
@@ -942,6 +1052,8 @@ where
             closure_seeds: BTreeMap::new(),
             fn_sig_edges: BTreeMap::new(),
             cast_pairs: BTreeSet::new(),
+            ref_field_edges: BTreeSet::new(),
+            tagged_int_payload_refs: BTreeSet::new(),
             deferred_smi_casts: BTreeSet::new(),
             deferred_const_aggregates: BTreeSet::new(),
             map_entry_options: BTreeSet::new(),
@@ -1263,12 +1375,21 @@ where
             item_is_offered && PassConfig::from_opts(self.opts).fold_runtime_checks(),
         );
         if let Some(fn_body) = body.as_fn() {
+            for ty in collect_identity_mutated_local_types(fn_body) {
+                self.seed_closure(ty, TypeEscapeFlags::MUTATED, interns);
+            }
             let locals = &fn_body.locals;
             let blocks = &fn_body.blocks;
+            let is_typed_alloc_hook = is_offered_typed_alloc_hook(item, item_is_offered);
+            let is_vec_drop = is_offered_vec_drop_item(item, item_is_offered);
+            let local_only_deref = compute_local_only_deref(fn_body);
             let mut smi_fn = smi.for_function(local, locals.as_slice());
             let mut scan_cx = MirBodyScanCx {
                 item_is_offered,
+                is_typed_alloc_hook,
+                is_vec_drop,
                 locals: locals.as_slice(),
+                local_only_deref: &local_only_deref,
                 local,
                 interns,
                 smi: &mut smi_fn,
@@ -1305,9 +1426,16 @@ where
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single-pass MIR statement scanner for enum, newtype, TaggedInt, SMI, and POD partition facts"
+    )]
     fn scan_stmt(&mut self, stmt: &Statement, cx: &mut MirBodyScanCx<'a, '_, '_>) {
         let item_is_offered = cx.item_is_offered;
+        let is_typed_alloc_hook = cx.is_typed_alloc_hook;
+        let is_vec_drop = cx.is_vec_drop;
         let locals = cx.locals;
+        let local_only_deref = cx.local_only_deref;
         let local = cx.local;
         let interns = cx.interns;
         let smi: &mut SmiFuncScanner<'_> = cx.smi;
@@ -1356,10 +1484,31 @@ where
                         }
                         if matches!(
                             kind,
-                            CastKind::Transmute | CastKind::PtrToPtr | CastKind::PointerCoercion
+                            CastKind::Transmute
+                                | CastKind::PtrToPtr
+                                | CastKind::PointerCoercion
+                                | CastKind::PointerWithExposedProvenance
                         ) {
                             self.seed_closure(op.ty, TypeEscapeFlags::MUTATED, interns);
                             self.seed_closure(*result, TypeEscapeFlags::MUTATED, interns);
+                        }
+                        {
+                            self.record_sig_edges(interns);
+                            let mut ti_sink = PartitionTaggedIntSink {
+                                peeled_direct_flags: &mut self.peeled_direct_flags,
+                                closure_seeds: &mut self.closure_seeds,
+                                ref_field_edges: &mut self.ref_field_edges,
+                                tagged_int_payload_refs: &mut self.tagged_int_payload_refs,
+                            };
+                            scan_tagged_int_cast(
+                                *kind,
+                                op.ty,
+                                *result,
+                                is_typed_alloc_hook,
+                                local,
+                                &self.empty_global,
+                                &mut ti_sink,
+                            );
                         }
                         if item_is_offered
                             && op.ty != *result
@@ -1455,10 +1604,11 @@ where
                         place: ref_place,
                         kind,
                     } => {
-                        if !matches!(
+                        let is_shared = matches!(
                             kind,
                             BorrowKind::Shared | BorrowKind::FakeShallow | BorrowKind::FakeDeep
-                        ) {
+                        );
+                        if !is_shared {
                             self.mark_place_mutated(ref_place, locals, interns);
                         }
                         let mut sink = PartitionSmiSink {
@@ -1467,6 +1617,28 @@ where
                             deferred_smi_casts: &mut self.deferred_smi_casts,
                         };
                         smi.record_ref_place(ref_place, &self.empty_global, &mut sink);
+                        self.record_sig_edges(interns);
+                        let mut ti_sink = PartitionTaggedIntSink {
+                            peeled_direct_flags: &mut self.peeled_direct_flags,
+                            closure_seeds: &mut self.closure_seeds,
+                            ref_field_edges: &mut self.ref_field_edges,
+                            tagged_int_payload_refs: &mut self.tagged_int_payload_refs,
+                        };
+                        scan_tagged_int_ref_place(
+                            place,
+                            ref_place,
+                            if is_shared {
+                                RefPlaceMode::SharedRef
+                            } else {
+                                RefPlaceMode::MutRef
+                            },
+                            false,
+                            local_only_deref,
+                            locals,
+                            local,
+                            &self.empty_global,
+                            &mut ti_sink,
+                        );
                     }
                     Rvalue::Reborrow {
                         place: ref_place,
@@ -1481,6 +1653,28 @@ where
                             deferred_smi_casts: &mut self.deferred_smi_casts,
                         };
                         smi.record_ref_place(ref_place, &self.empty_global, &mut sink);
+                        self.record_sig_edges(interns);
+                        let mut ti_sink = PartitionTaggedIntSink {
+                            peeled_direct_flags: &mut self.peeled_direct_flags,
+                            closure_seeds: &mut self.closure_seeds,
+                            ref_field_edges: &mut self.ref_field_edges,
+                            tagged_int_payload_refs: &mut self.tagged_int_payload_refs,
+                        };
+                        scan_tagged_int_ref_place(
+                            place,
+                            ref_place,
+                            if *mutable {
+                                RefPlaceMode::MutRef
+                            } else {
+                                RefPlaceMode::SharedRef
+                            },
+                            false,
+                            local_only_deref,
+                            locals,
+                            local,
+                            &self.empty_global,
+                            &mut ti_sink,
+                        );
                     }
                     Rvalue::RawPointer {
                         place: ref_place, ..
@@ -1492,6 +1686,24 @@ where
                             deferred_smi_casts: &mut self.deferred_smi_casts,
                         };
                         smi.record_ref_place(ref_place, &self.empty_global, &mut sink);
+                        self.record_sig_edges(interns);
+                        let mut ti_sink = PartitionTaggedIntSink {
+                            peeled_direct_flags: &mut self.peeled_direct_flags,
+                            closure_seeds: &mut self.closure_seeds,
+                            ref_field_edges: &mut self.ref_field_edges,
+                            tagged_int_payload_refs: &mut self.tagged_int_payload_refs,
+                        };
+                        scan_tagged_int_ref_place(
+                            place,
+                            ref_place,
+                            RefPlaceMode::RawPointer,
+                            is_vec_drop,
+                            local_only_deref,
+                            locals,
+                            local,
+                            &self.empty_global,
+                            &mut ti_sink,
+                        );
                     }
                     Rvalue::Discriminant(_) | Rvalue::CopyForDeref(_) => {}
                 }
@@ -1617,6 +1829,31 @@ where
                     }
                 }
             }
+        }
+
+        if let Callee::Intrinsic { name, types, .. } = &call.callee {
+            if matches!(
+                interns.str(*name),
+                Some("transmute" | "transmute_unchecked")
+            ) {
+                for &ty in types {
+                    self.seed_closure(ty, TypeEscapeFlags::MUTATED, interns);
+                }
+                for arg in &call.arguments {
+                    self.seed_closure(arg.ty, TypeEscapeFlags::MUTATED, interns);
+                }
+                self.seed_closure(call.destination.ty, TypeEscapeFlags::MUTATED, interns);
+            }
+        }
+        {
+            self.record_sig_edges(interns);
+            let mut ti_sink = PartitionTaggedIntSink {
+                peeled_direct_flags: &mut self.peeled_direct_flags,
+                closure_seeds: &mut self.closure_seeds,
+                ref_field_edges: &mut self.ref_field_edges,
+                tagged_int_payload_refs: &mut self.tagged_int_payload_refs,
+            };
+            scan_tagged_int_call_intrinsic(call, local, &self.empty_global, interns, &mut ti_sink);
         }
 
         let host_payload = call.semantic.host_payload();
@@ -1752,50 +1989,108 @@ where
         &self,
         ty: TypeId,
         local: &TypeTable,
+        interns: &'a Interns,
         check_drop: bool,
     ) -> LocalClosureLookup<'a> {
-        let (closure_peeled, complete) = peel_local_complete(ty, local);
+        let (callable_peeled, complete) = peel_local_complete(ty, local);
         if !complete {
             return LocalClosureLookup::Rejected;
         }
-        let Some(closure_desc) = local.get(closure_peeled) else {
+        let Some(callable_desc) = local.get(callable_peeled) else {
             return LocalClosureLookup::Rejected;
         };
-        let TypeKind::Closure { def, .. } = closure_desc.kind else {
-            return LocalClosureLookup::Rejected;
-        };
-        let closure_item_id = ItemId {
-            definition: def,
-            instantiation: closure_peeled.0,
-        };
-        let Some(closure_name) = self.item_name_by_id(&closure_item_id) else {
-            return LocalClosureLookup::Rejected;
-        };
-        if !self.is_offered(closure_name) {
-            return LocalClosureLookup::Rejected;
-        }
-        if check_drop && closure_desc.layout.needs_drop() {
-            let Some(glue_name) = self.drop_glue_name_for(ty, closure_peeled) else {
-                return LocalClosureLookup::Rejected;
-            };
-            if !self.is_offered(glue_name) {
-                return LocalClosureLookup::Rejected;
+        match &callable_desc.kind {
+            TypeKind::Closure { def, .. } => {
+                let closure_item_id = ItemId {
+                    definition: *def,
+                    instantiation: callable_peeled.0,
+                };
+                let Some(closure_name) = self.item_name_by_id(&closure_item_id) else {
+                    return LocalClosureLookup::Rejected;
+                };
+                if !self.is_offered(closure_name) {
+                    return LocalClosureLookup::Rejected;
+                }
+                if check_drop && callable_desc.layout.needs_drop() {
+                    let Some(glue_name) = self.drop_glue_name_for(ty, callable_peeled) else {
+                        return LocalClosureLookup::Rejected;
+                    };
+                    if !self.is_offered(glue_name) {
+                        return LocalClosureLookup::Rejected;
+                    }
+                }
+                let Some(closure_item) = self.table.get(closure_name) else {
+                    return LocalClosureLookup::Rejected;
+                };
+                if let (Some(c_body), Some(c_interns)) = (
+                    closure_item.jir.body().and_then(Body::as_fn),
+                    closure_item.jir.interns(),
+                ) {
+                    return LocalClosureLookup::Resolved(c_body, c_interns);
+                }
+                // Body not decoded in `table` yet (lives in another partition): defer to global solve.
+                if closure_item.kind == ItemKind::Fn {
+                    LocalClosureLookup::Deferred(name_hash(closure_name))
+                } else {
+                    LocalClosureLookup::Rejected
+                }
             }
-        }
-        let Some(closure_item) = self.table.get(closure_name) else {
-            return LocalClosureLookup::Rejected;
-        };
-        if let (Some(c_body), Some(c_interns)) = (
-            closure_item.jir.body().and_then(Body::as_fn),
-            closure_item.jir.interns(),
-        ) {
-            return LocalClosureLookup::Resolved(c_body, c_interns);
-        }
-        // Body not decoded in `table` yet (lives in another partition): defer to global solve.
-        if closure_item.kind == ItemKind::Fn {
-            LocalClosureLookup::Deferred(name_hash(closure_name))
-        } else {
-            LocalClosureLookup::Rejected
+            TypeKind::FnDef { def, sig, instance } => {
+                let item_id = instance.map(|direct| direct.item).unwrap_or(ItemId {
+                    definition: *def,
+                    instantiation: callable_peeled.0,
+                });
+                let Some(target_name) = self.item_name_by_id(&item_id).or_else(|| {
+                    let TypeKind::FnDef {
+                        instance: Some(direct),
+                        ..
+                    } = &callable_desc.kind
+                    else {
+                        return None;
+                    };
+                    interns.str(direct.link_name)
+                }) else {
+                    return LocalClosureLookup::Rejected;
+                };
+                if !self.is_offered(target_name) {
+                    return LocalClosureLookup::Rejected;
+                }
+                if let Some(target_item) = self.table.get(target_name) {
+                    if let (Some(fn_body), Some(fn_interns)) = (
+                        target_item.jir.body().and_then(Body::as_fn),
+                        target_item.jir.interns(),
+                    ) {
+                        return LocalClosureLookup::ResolvedFnDef(
+                            fn_body.signature.arguments.clone(),
+                            fn_body.signature.result,
+                            fn_interns,
+                        );
+                    }
+                }
+                let Some(fn_sig) = interns.sig(*sig) else {
+                    return LocalClosureLookup::Rejected;
+                };
+                LocalClosureLookup::ResolvedFnDef(fn_sig.inputs.clone(), fn_sig.output, interns)
+            }
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Str
+            | TypeKind::Never
+            | TypeKind::Tuple(_)
+            | TypeKind::Array { .. }
+            | TypeKind::Slice(_)
+            | TypeKind::Reference { .. }
+            | TypeKind::RawPointer { .. }
+            | TypeKind::Adt { .. }
+            | TypeKind::Pattern(_)
+            | TypeKind::Opaque
+            | TypeKind::FnPtr { .. }
+            | TypeKind::Dynamic { .. }
+            | TypeKind::Coroutine(_)
+            | TypeKind::CoroutineClosure { .. }
+            | TypeKind::Foreign(_) => LocalClosureLookup::Rejected,
         }
     }
 
@@ -1803,7 +2098,7 @@ where
         &mut self,
         call: &Call,
         local: &TypeTable,
-        interns: &Interns,
+        interns: &'a Interns,
     ) -> bool {
         let fallback_types = || {
             let mut tys: Vec<TypeId> = call.arguments.iter().map(|a| a.ty).collect();
@@ -1832,8 +2127,9 @@ where
                 if !all_zst {
                     return false;
                 }
-                match self.lookup_offered_closure(ty, local, false) {
-                    LocalClosureLookup::Resolved(_, _) => true,
+                match self.lookup_offered_closure(ty, local, interns, false) {
+                    LocalClosureLookup::Resolved(_, _)
+                    | LocalClosureLookup::ResolvedFnDef(_, _, _) => true,
                     LocalClosureLookup::Deferred(h) => {
                         self.deferred_opaque_markers.insert(
                             DeferredOpaqueMarker::ModuleInitClosure {
@@ -1915,7 +2211,7 @@ where
         &mut self,
         call: &Call,
         local: &TypeTable,
-        interns: &Interns,
+        interns: &'a Interns,
     ) -> bool {
         let f_ty = call.arguments[1].ty;
         let (peeled, complete) = peel_local_complete(f_ty, local);
@@ -1926,22 +2222,26 @@ where
             return false;
         };
         match &desc.kind {
-            TypeKind::Closure { .. } => match self.lookup_offered_closure(f_ty, local, false) {
-                LocalClosureLookup::Resolved(_, _) => true,
-                LocalClosureLookup::Deferred(h) => {
-                    let mut fallback_types: Vec<TypeId> =
-                        call.arguments.iter().map(|a| a.ty).collect();
-                    fallback_types.push(call.destination.ty);
-                    self.deferred_opaque_markers
-                        .insert(DeferredOpaqueMarker::ModuleInitClosure {
-                            closure_name_hash: Some(h),
-                            fallback_types,
-                            fallback_helper_hashes: self.collect_host_helper_hashes(call),
-                        });
-                    true
+            TypeKind::Closure { .. } => {
+                match self.lookup_offered_closure(f_ty, local, interns, false) {
+                    LocalClosureLookup::Resolved(_, _)
+                    | LocalClosureLookup::ResolvedFnDef(_, _, _) => true,
+                    LocalClosureLookup::Deferred(h) => {
+                        let mut fallback_types: Vec<TypeId> =
+                            call.arguments.iter().map(|a| a.ty).collect();
+                        fallback_types.push(call.destination.ty);
+                        self.deferred_opaque_markers.insert(
+                            DeferredOpaqueMarker::ModuleInitClosure {
+                                closure_name_hash: Some(h),
+                                fallback_types,
+                                fallback_helper_hashes: self.collect_host_helper_hashes(call),
+                            },
+                        );
+                        true
+                    }
+                    LocalClosureLookup::Rejected => false,
                 }
-                LocalClosureLookup::Rejected => false,
-            },
+            }
             TypeKind::FnDef { def, instance, .. } => {
                 let item_id = instance.map(|direct| direct.item).unwrap_or(ItemId {
                     definition: *def,
@@ -1995,6 +2295,33 @@ where
         true
     }
 
+    fn handle_host_try_marker(
+        &mut self,
+        call: &Call,
+        local: &TypeTable,
+        interns: &'a Interns,
+    ) -> bool {
+        match self.lookup_offered_closure(call.arguments[0].ty, local, interns, true) {
+            LocalClosureLookup::Resolved(_, _) | LocalClosureLookup::ResolvedFnDef(_, _, _) => {
+                self.mark_peeled_direct(call.destination.ty, TypeEscapeFlags::HOST_BOUNDARY);
+                true
+            }
+            LocalClosureLookup::Deferred(h) => {
+                self.mark_peeled_direct(call.destination.ty, TypeEscapeFlags::HOST_BOUNDARY);
+                let mut fallback_types: Vec<TypeId> = call.arguments.iter().map(|a| a.ty).collect();
+                fallback_types.push(call.destination.ty);
+                self.deferred_opaque_markers
+                    .insert(DeferredOpaqueMarker::ModuleInitClosure {
+                        closure_name_hash: Some(h),
+                        fallback_types,
+                        fallback_helper_hashes: self.collect_host_helper_hashes(call),
+                    });
+                true
+            }
+            LocalClosureLookup::Rejected => false,
+        }
+    }
+
     fn handle_single_closure_marker(
         &mut self,
         call: &Call,
@@ -2003,7 +2330,12 @@ where
         local: &TypeTable,
         interns: &'a Interns,
     ) -> bool {
-        match self.lookup_offered_closure(call.arguments[closure_idx].ty, local, check_drop) {
+        match self.lookup_offered_closure(
+            call.arguments[closure_idx].ty,
+            local,
+            interns,
+            check_drop,
+        ) {
             LocalClosureLookup::Resolved(c_body, c_interns) => {
                 for (i, arg) in call.arguments.iter().enumerate() {
                     if i != closure_idx {
@@ -2019,6 +2351,19 @@ where
                     TypeEscapeFlags::HOST_BOUNDARY,
                     c_interns,
                 );
+                true
+            }
+            LocalClosureLookup::ResolvedFnDef(c_args, c_res, c_interns) => {
+                for (i, arg) in call.arguments.iter().enumerate() {
+                    if i != closure_idx {
+                        self.seed_closure(arg.ty, TypeEscapeFlags::HOST_BOUNDARY, interns);
+                    }
+                }
+                self.seed_closure(call.destination.ty, TypeEscapeFlags::HOST_BOUNDARY, interns);
+                for inp in c_args {
+                    self.seed_closure(inp, TypeEscapeFlags::HOST_BOUNDARY, c_interns);
+                }
+                self.seed_closure(c_res, TypeEscapeFlags::HOST_BOUNDARY, c_interns);
                 true
             }
             LocalClosureLookup::Deferred(target_name_hash) => {
@@ -2081,8 +2426,13 @@ where
                 call.arguments.len() == 1 && self.handle_host_box_val(call, interns)
             }
             OpaqueHostMarker::BoxUnary => call.arguments.len() == 1,
+            OpaqueHostMarker::OpaqueCarrier => call.arguments.len() == 1,
+            OpaqueHostMarker::HostTry => {
+                call.arguments.len() == 1 && self.handle_host_try_marker(call, local, interns)
+            }
             OpaqueHostMarker::CallbackScoped => {
-                call.arguments.len() == 2 && self.handle_scoped_two_closure_marker(call, local)
+                call.arguments.len() == 2
+                    && self.handle_scoped_two_closure_marker(call, local, interns)
             }
             OpaqueHostMarker::SingleClosure {
                 closure_idx,
@@ -2104,9 +2454,14 @@ where
         }
     }
 
-    fn handle_scoped_two_closure_marker(&mut self, call: &Call, local: &TypeTable) -> bool {
-        let f_res = self.lookup_offered_closure(call.arguments[0].ty, local, false);
-        let s_res = self.lookup_offered_closure(call.arguments[1].ty, local, false);
+    fn handle_scoped_two_closure_marker(
+        &mut self,
+        call: &Call,
+        local: &TypeTable,
+        interns: &'a Interns,
+    ) -> bool {
+        let f_res = self.lookup_offered_closure(call.arguments[0].ty, local, interns, false);
+        let s_res = self.lookup_offered_closure(call.arguments[1].ty, local, interns, false);
         match (f_res, s_res) {
             (
                 LocalClosureLookup::Resolved(f_body, f_interns),
@@ -2125,7 +2480,72 @@ where
                 }
                 true
             }
-            (LocalClosureLookup::Rejected, _) | (_, LocalClosureLookup::Rejected) => false,
+            (
+                LocalClosureLookup::ResolvedFnDef(f_args, f_ret, f_interns),
+                LocalClosureLookup::Resolved(s_body, s_interns),
+            ) => {
+                for inp in f_args {
+                    self.seed_closure(inp, TypeEscapeFlags::HOST_BOUNDARY, f_interns);
+                }
+                self.seed_closure(f_ret, TypeEscapeFlags::HOST_BOUNDARY, f_interns);
+                for &inp in s_body.signature.arguments.iter().skip(1) {
+                    self.seed_closure(inp, TypeEscapeFlags::HOST_BOUNDARY, s_interns);
+                }
+                true
+            }
+            (
+                LocalClosureLookup::Resolved(f_body, f_interns),
+                LocalClosureLookup::ResolvedFnDef(s_args, _, s_interns),
+            ) => {
+                for &inp in f_body.signature.arguments.iter().skip(1) {
+                    self.seed_closure(inp, TypeEscapeFlags::HOST_BOUNDARY, f_interns);
+                }
+                self.seed_closure(
+                    f_body.signature.result,
+                    TypeEscapeFlags::HOST_BOUNDARY,
+                    f_interns,
+                );
+                for inp in s_args {
+                    self.seed_closure(inp, TypeEscapeFlags::HOST_BOUNDARY, s_interns);
+                }
+                true
+            }
+            (
+                LocalClosureLookup::ResolvedFnDef(f_args, f_ret, f_interns),
+                LocalClosureLookup::ResolvedFnDef(s_args, _, s_interns),
+            ) => {
+                for inp in f_args {
+                    self.seed_closure(inp, TypeEscapeFlags::HOST_BOUNDARY, f_interns);
+                }
+                self.seed_closure(f_ret, TypeEscapeFlags::HOST_BOUNDARY, f_interns);
+                for inp in s_args {
+                    self.seed_closure(inp, TypeEscapeFlags::HOST_BOUNDARY, s_interns);
+                }
+                true
+            }
+            (
+                LocalClosureLookup::Deferred(f_hash),
+                LocalClosureLookup::ResolvedFnDef(s_args, _, s_interns),
+            ) => {
+                for inp in s_args {
+                    self.seed_closure(inp, TypeEscapeFlags::HOST_BOUNDARY, s_interns);
+                }
+                let mut fallback_types: Vec<TypeId> = call.arguments.iter().map(|a| a.ty).collect();
+                fallback_types.push(call.destination.ty);
+                self.deferred_opaque_markers
+                    .insert(DeferredOpaqueMarker::SingleTarget {
+                        target_name_hash: f_hash,
+                        direct_boundary_types: Vec::new(),
+                        fallback_types,
+                        fallback_helper_hashes: self.collect_host_helper_hashes(call),
+                    });
+                true
+            }
+            (LocalClosureLookup::Rejected, _)
+            | (_, LocalClosureLookup::Rejected)
+            | (LocalClosureLookup::ResolvedFnDef(_, _, _), LocalClosureLookup::Deferred(_)) => {
+                false
+            }
             (f_l, s_l) => {
                 let mut resolve_or_hash = |lookup: LocalClosureLookup<'a>| -> Option<Hash128> {
                     match lookup {
@@ -2143,7 +2563,8 @@ where
                                 });
                             Some(h)
                         }
-                        LocalClosureLookup::Rejected => None,
+                        LocalClosureLookup::ResolvedFnDef(_, _, _)
+                        | LocalClosureLookup::Rejected => None,
                     }
                 };
                 let (Some(f_name_hash), Some(s_name_hash)) =
@@ -2655,6 +3076,14 @@ where
             worklist.push(a);
             worklist.push(b);
         }
+        for &(owner, field) in &self.ref_field_edges {
+            worklist.push(owner);
+            worklist.push(field);
+        }
+        for &(enum_ty, ref_ty) in &self.tagged_int_payload_refs {
+            worklist.push(enum_ty);
+            worklist.push(ref_ty);
+        }
         for marker in &self.deferred_opaque_markers {
             match marker {
                 DeferredOpaqueMarker::ModuleInitClosure { fallback_types, .. }
@@ -2881,6 +3310,8 @@ where
                 .map(|(ty, cs)| (ty, cs.into_iter().collect()))
                 .collect(),
             cast_pairs: self.cast_pairs.into_iter().collect(),
+            ref_field_edges: self.ref_field_edges.into_iter().collect(),
+            tagged_int_payload_refs: self.tagged_int_payload_refs.into_iter().collect(),
             smi_high_bit_structs: smi_high_bit_structs.into_iter().collect(),
             smi_bad_fields: smi_bad_fields.into_iter().collect(),
             deferred_smi_casts: self.deferred_smi_casts.into_iter().collect(),
@@ -3137,10 +3568,14 @@ const BIT_STATIC_INIT: u16 = 1 << 7;
 const BIT_UNLOWERED_REF: u16 = 1 << 8;
 const BIT_MUTATED: u16 = 1 << 9;
 const BIT_NEWTYPE_PINNED: u16 = 1 << 10;
-const BITS_ALL_VALID: u16 = (1 << 11) - 1;
+const BIT_TAGGED_INT_DISQUALIFIED: u16 = 1 << 11;
+const BIT_REF_ADDR_OBSERVED: u16 = 1 << 12;
+const BITS_ALL_VALID: u16 = (1 << 13) - 1;
 const BITS_ENUM_PINNED: u16 = BIT_EXPORTED | BIT_HOST_BOUNDARY | BIT_REPR_C | BIT_UNLOWERED_REF;
 const BITS_BOUNDARY_WALK: u16 = BIT_EXPORTED | BIT_HOST_BOUNDARY | BIT_UNLOWERED_REF;
 const BITS_SMI_DISQUALIFIED: u16 = BITS_ENUM_PINNED | BIT_STATIC_INIT | BIT_TRANSMUTED;
+const BITS_REF_ADDR_BAD: u16 =
+    BIT_REF_ADDR_OBSERVED | BIT_EXPORTED | BIT_HOST_BOUNDARY | BIT_UNLOWERED_REF;
 
 #[inline]
 const fn wire_bits_to_u16(bits: u32) -> u16 {
@@ -3192,6 +3627,14 @@ fn debug_assert_flag_bits_match() {
     debug_assert_eq!(
         u32::from(BIT_NEWTYPE_PINNED),
         flags_to_bits(TypeEscapeFlags::NEWTYPE_PINNED)
+    );
+    debug_assert_eq!(
+        u32::from(BIT_TAGGED_INT_DISQUALIFIED),
+        flags_to_bits(TypeEscapeFlags::TAGGED_INT_DISQUALIFIED)
+    );
+    debug_assert_eq!(
+        u32::from(BIT_REF_ADDR_OBSERVED),
+        flags_to_bits(TypeEscapeFlags::REF_ADDR_OBSERVED)
     );
 }
 
@@ -3580,6 +4023,8 @@ struct MergedReprFacts<'a> {
     closure_seeds: LookupMap<TypeId, u32>,
     fn_sig_edges: LookupMap<TypeId, LookupSet<TypeId>>,
     cast_pairs: LookupSet<(TypeId, TypeId)>,
+    ref_field_edges: LookupSet<(TypeId, TypeId)>,
+    tagged_int_payload_refs: LookupSet<(TypeId, TypeId)>,
     smi_high_bit_structs: LookupSet<TypeId>,
     smi_bad_fields: LookupSet<(TypeId, u32)>,
     deferred_smi_casts: LookupSet<(bool, TypeId, TypeId)>,
@@ -3619,6 +4064,8 @@ impl<'a> MergedReprFacts<'a> {
             closure_seeds: LookupMap::with_capacity(closure_cap),
             fn_sig_edges: LookupMap::with_capacity(fn_sig_cap),
             cast_pairs: LookupSet::new(),
+            ref_field_edges: LookupSet::new(),
+            tagged_int_payload_refs: LookupSet::new(),
             smi_high_bit_structs: LookupSet::new(),
             smi_bad_fields: LookupSet::new(),
             deferred_smi_casts: LookupSet::new(),
@@ -3679,6 +4126,10 @@ impl<'a> MergedReprFacts<'a> {
                 .extend(children.iter().copied());
         }
         self.cast_pairs.extend(part.cast_pairs.iter().copied());
+        self.ref_field_edges
+            .extend(part.ref_field_edges.iter().copied());
+        self.tagged_int_payload_refs
+            .extend(part.tagged_int_payload_refs.iter().copied());
         self.smi_high_bit_structs
             .extend(part.smi_high_bit_structs.iter().copied());
         self.smi_bad_fields
@@ -3770,6 +4221,9 @@ impl<'a> MergedReprFacts<'a> {
                 dst.extend_from_set(children);
             });
         self.cast_pairs.extend_from_set(other.cast_pairs);
+        self.ref_field_edges.extend_from_set(other.ref_field_edges);
+        self.tagged_int_payload_refs
+            .extend_from_set(other.tagged_int_payload_refs);
         self.smi_high_bit_structs
             .extend_from_set(other.smi_high_bit_structs);
         self.smi_bad_fields.extend_from_set(other.smi_bad_fields);
@@ -3956,7 +4410,7 @@ fn propagate_closure_seeds_dense(
             *done |= new_bits;
             audit.flags[idx as usize] |= new_bits;
             let desc = graph.desc(idx);
-            let child_bits = if desc.boundary_kind() == BoundaryKind::HostBox {
+            let child_bits = if is_host_opaque_boundary(desc) {
                 new_bits & !(BIT_EXPORTED | BIT_HOST_BOUNDARY)
             } else {
                 new_bits
@@ -4074,6 +4528,45 @@ fn exclude_boundary_host_hashmap_entry_options_dense(
     }
 }
 
+fn resolve_tagged_int_payload_ref_disqualifications_dense(
+    graph: &DenseTypeGraph<'_>,
+    ref_field_edges: &LookupSet<(TypeId, TypeId)>,
+    tagged_int_payload_refs: &LookupSet<(TypeId, TypeId)>,
+    audit: &mut DenseAudit,
+) {
+    if tagged_int_payload_refs.is_empty() {
+        return;
+    }
+    let mut rev_edges: LookupMap<TypeId, Vec<TypeId>> = LookupMap::new();
+    let mut work: Vec<TypeId> = Vec::new();
+    let mut observed: LookupSet<TypeId> = LookupSet::new();
+    for &(owner, field) in ref_field_edges.sorted_refs() {
+        rev_edges.entry(field).or_default().push(owner);
+        if (audit.flags_of(graph, field) & BITS_REF_ADDR_BAD) != 0 && observed.insert(field) {
+            work.push(field);
+        }
+    }
+    while let Some(child) = work.pop() {
+        if let Some(owners) = rev_edges.get(&child) {
+            for &owner in owners {
+                if observed.insert(owner) {
+                    audit.mark_direct(graph, owner, BIT_REF_ADDR_OBSERVED);
+                    work.push(owner);
+                }
+            }
+        }
+    }
+    for &(enum_ty, ref_ty) in tagged_int_payload_refs.sorted_refs() {
+        if observed.contains(&ref_ty) || (audit.flags_of(graph, ref_ty) & BITS_REF_ADDR_BAD) != 0 {
+            audit.mark_direct(graph, enum_ty, BIT_TAGGED_INT_DISQUALIFIED);
+            let peeled = graph.peel(enum_ty);
+            if peeled != enum_ty {
+                audit.mark_direct(graph, peeled, BIT_TAGGED_INT_DISQUALIFIED);
+            }
+        }
+    }
+}
+
 fn select_smi_fields_via_subset(
     graph: &DenseTypeGraph<'_>,
     audit: &DenseAudit,
@@ -4085,11 +4578,30 @@ fn select_smi_fields_via_subset(
     }
     let high_bit_sorted = high_bit_structs.into_sorted_vec();
     let bad_fields_sorted = bad_fields.into_sorted_vec();
+    // Include enclosing parent structs that embed a `high_bit_structs` candidate by value so
+    // `SmiScanState::select`'s `collect_flat_embeddable_children` yield check matches monolithic
+    // whole-program selection even when the parent struct itself has no high-bit `u32` ops.
+    let high_bit_peeled: LookupSet<TypeId> =
+        high_bit_sorted.iter().map(|&ty| graph.peel(ty)).collect();
+    let mut embed_parents: Vec<TypeId> = Vec::new();
+    for idx in 0..graph.len() {
+        let desc = graph.desc(idx as u32);
+        if let TypeKind::Adt {
+            kind: AdtKind::Struct { fields, .. },
+            ..
+        } = &desc.kind
+        {
+            if fields.iter().any(|f| high_bit_peeled.contains(&f.ty)) {
+                embed_parents.push(graph.ids[idx]);
+            }
+        }
+    }
     let subset_types = graph.collect_subset_btree(
         high_bit_sorted
             .iter()
             .copied()
-            .chain(bad_fields_sorted.iter().map(|&(ty, _)| ty)),
+            .chain(bad_fields_sorted.iter().map(|&(ty, _)| ty))
+            .chain(embed_parents),
     );
     let mut subset_audit = TypeEscapeAudit::default();
     for &ty in subset_types.keys() {
@@ -4266,6 +4778,16 @@ impl TypeUniverse for DenseTypeUniverse<'_, '_> {
         self.audit.has_idx(key, BIT_UNSAFE_CELL)
     }
 
+    #[inline]
+    fn is_static_init(&self, key: u32) -> bool {
+        self.audit.has_idx(key, BIT_STATIC_INIT)
+    }
+
+    #[inline]
+    fn is_tagged_int_disqualified(&self, key: u32) -> bool {
+        self.audit.has_idx(key, BIT_TAGGED_INT_DISQUALIFIED)
+    }
+
     fn new_decisions(&self) -> Self::DecisionMap {
         vec![None; self.graph.len()]
     }
@@ -4316,6 +4838,8 @@ pub fn solve_repr_plans_from_partition_facts(
         merged_closure_seeds,
         fn_sig_edges,
         cast_pairs,
+        ref_field_edges,
+        tagged_int_payload_refs,
         smi_high_bit_structs,
         smi_bad_fields,
         deferred_smi_casts,
@@ -4347,6 +4871,8 @@ pub fn solve_repr_plans_from_partition_facts(
             merged.closure_seeds,
             fn_sig_edges,
             merged.cast_pairs,
+            merged.ref_field_edges,
+            merged.tagged_int_payload_refs,
             merged.smi_high_bit_structs,
             merged.smi_bad_fields,
             merged.deferred_smi_casts,
@@ -4407,8 +4933,10 @@ pub fn solve_repr_plans_from_partition_facts(
             );
             for (is_transmute, from_ty, to_ty) in deferred_smi_casts_sorted {
                 if is_bad_smi_cast_global(is_transmute, from_ty, to_ty, &smi_cast_types) {
-                    *closure_seeds.entry(from_ty).or_insert(0) |= BIT_TRANSMUTED;
-                    *closure_seeds.entry(to_ty).or_insert(0) |= BIT_TRANSMUTED;
+                    *closure_seeds.entry(from_ty).or_insert(0) |=
+                        BIT_TRANSMUTED | BIT_TAGGED_INT_DISQUALIFIED;
+                    *closure_seeds.entry(to_ty).or_insert(0) |=
+                        BIT_TRANSMUTED | BIT_TAGGED_INT_DISQUALIFIED;
                 }
             }
         }
@@ -4462,6 +4990,12 @@ pub fn solve_repr_plans_from_partition_facts(
         }
         propagate_closure_seeds_dense(&graph, &fn_sig_edges, &closure_seeds, &mut audit);
         exclude_boundary_host_hashmap_entry_options_dense(&graph, &map_entry_options, &mut audit);
+        resolve_tagged_int_payload_ref_disqualifications_dense(
+            &graph,
+            &ref_field_edges,
+            &tagged_int_payload_refs,
+            &mut audit,
+        );
         (audit, static_defs, static_field_names)
     });
 
@@ -5171,7 +5705,7 @@ pub fn hash_partition_repr_slice(
     enum_plan: &EnumReprPlan,
     pod_plan: &PodFlatPlan,
 ) {
-    hasher.write(b"mires.repr_slice.v1\0");
+    hasher.write(b"mires.repr_slice.v4\0");
 
     let pod_layouts = pod_plan.layouts();
     let dec_bounds = enum_plan
@@ -5188,6 +5722,11 @@ pub fn hash_partition_repr_slice(
         .immutable_int_tag_enums
         .first()
         .zip(enum_plan.immutable_int_tag_enums.last())
+        .map(|(&lo, &hi)| (lo, hi));
+    let imm_struct_bounds = enum_plan
+        .immutable_structs
+        .first()
+        .zip(enum_plan.immutable_structs.last())
         .map(|(&lo, &hi)| (lo, hi));
     let smi_bounds = enum_plan
         .smi_u32_fields
@@ -5207,11 +5746,12 @@ pub fn hash_partition_repr_slice(
     if dec_bounds.is_none()
         && nt_bounds.is_none()
         && imm_bounds.is_none()
+        && imm_struct_bounds.is_none()
         && smi_bounds.is_none()
         && split_i64_bounds.is_none()
         && pod_bounds.is_none()
     {
-        hasher.write(&[6, 0, 8, 0, 9, 0]);
+        hasher.write(&[6, 0, 8, 0]);
         return;
     }
 
@@ -5272,6 +5812,30 @@ pub fn hash_partition_repr_slice(
                             hasher.write(&err_variant.as_u32().to_le_bytes());
                             hasher.write(&err_field.as_u32().to_le_bytes());
                         }
+                        SpecializedEnumRepr::TypeofUnion(tu) => {
+                            hasher.write(&[5, tu.len() as u8]);
+                            for tv in tu.variants() {
+                                hasher.write(&[tv.tag.to_u8()]);
+                                hasher.write(&tv.raw_field().to_le_bytes());
+                            }
+                        }
+                        SpecializedEnumRepr::ZeroNicheU32 {
+                            none_variant,
+                            some_variant,
+                            some_field,
+                        } => {
+                            hasher.write(&[6]);
+                            hasher.write(&none_variant.as_u32().to_le_bytes());
+                            hasher.write(&some_variant.as_u32().to_le_bytes());
+                            hasher.write(&some_field.as_u32().to_le_bytes());
+                        }
+                        SpecializedEnumRepr::TaggedInt(ti) => {
+                            hasher.write(&[7, ti.len() as u8, u8::from(ti.is_wide32())]);
+                            for tv in ti.variants() {
+                                hasher.write(&[tv.kind.to_u8()]);
+                                hasher.write(&tv.raw_field().to_le_bytes());
+                            }
+                        }
                     }
                 }
             }
@@ -5291,6 +5855,13 @@ pub fn hash_partition_repr_slice(
         if let Some((lo, hi)) = imm_bounds {
             if ty >= lo && ty <= hi && enum_plan.immutable_int_tag_enums.contains(&ty) {
                 hasher.write(&[3]);
+                hasher.write(&ty.0.to_le_bytes());
+            }
+        }
+
+        if let Some((lo, hi)) = imm_struct_bounds {
+            if ty >= lo && ty <= hi && enum_plan.immutable_structs.contains(&ty) {
+                hasher.write(&[10]);
                 hasher.write(&ty.0.to_le_bytes());
             }
         }
@@ -5643,6 +6214,68 @@ mod tests {
         }
     }
 
+    fn two_pair_payload_enum_desc(
+        id: TypeId,
+        def_hash: u64,
+        v0_name: StrId,
+        v1_name: StrId,
+        f0_name: StrId,
+        f1_name: StrId,
+        payload_ty: TypeId,
+    ) -> TypeDescriptor {
+        let mut js = base_js(id, true);
+        js.needs_clone = true;
+        js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+        TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: def_hash,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: v0_name,
+                            fields: IndexVec::from(vec![
+                                FieldDescriptor {
+                                    key: FieldKey::Name(f0_name),
+                                    ty: payload_ty,
+                                    offset: 4,
+                                },
+                                FieldDescriptor {
+                                    key: FieldKey::Name(f1_name),
+                                    ty: payload_ty,
+                                    offset: 8,
+                                },
+                            ]),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: v1_name,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(f0_name),
+                                ty: payload_ty,
+                                offset: 4,
+                            }]),
+                            logical_discr: 1,
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(12, NonZeroU64::new(4).unwrap()),
+            js,
+        }
+    }
+
     fn struct_desc(
         id: TypeId,
         def_hash: u64,
@@ -5964,8 +6597,24 @@ mod tests {
                 s_f0,
                 BoundaryKind::Option,
             ),
-            two_payload_enum_desc(ParityIds::IMM_ENUM, 104, s_v0, s_v1, s_f0, ParityIds::U32),
-            two_payload_enum_desc(ParityIds::MUT_ENUM, 105, s_v0, s_v1, s_f0, ParityIds::U32),
+            two_pair_payload_enum_desc(
+                ParityIds::IMM_ENUM,
+                104,
+                s_v0,
+                s_v1,
+                s_f0,
+                s_b,
+                ParityIds::U32,
+            ),
+            two_pair_payload_enum_desc(
+                ParityIds::MUT_ENUM,
+                105,
+                s_v0,
+                s_v1,
+                s_f0,
+                s_b,
+                ParityIds::U32,
+            ),
             ref_desc(
                 ParityIds::REF_MUT_ENUM,
                 ParityIds::MUT_ENUM,
@@ -7004,6 +7653,8 @@ mod tests {
             closure_seeds: vec![(TypeId(2), flags_to_bits(TypeEscapeFlags::EXPORTED))],
             fn_sig_edges: vec![(TypeId(99), vec![TypeId(1), TypeId(2)])],
             cast_pairs: vec![(TypeId(1), TypeId(2))],
+            ref_field_edges: vec![(TypeId(2), TypeId(99))],
+            tagged_int_payload_refs: vec![(TypeId(1), TypeId(2))],
             smi_high_bit_structs: vec![TypeId(99)],
             smi_bad_fields: vec![(TypeId(99), 1)],
             deferred_smi_casts: vec![(true, TypeId(1), TypeId(2))],
@@ -7463,8 +8114,8 @@ mod tests {
                 s_f0,
                 BoundaryKind::Option,
             ),
-            two_payload_enum_desc(t_imm, 602, s_v0, s_v1, s_f0, t_u32),
-            two_payload_enum_desc(t_mut, 603, s_v0, s_v1, s_f0, t_u32),
+            two_pair_payload_enum_desc(t_imm, 602, s_v0, s_v1, s_f0, s_some, t_u32),
+            two_pair_payload_enum_desc(t_mut, 603, s_v0, s_v1, s_f0, s_some, t_u32),
             ref_desc(t_ref_mut, t_mut, true, PointerForm::Thin),
             option_desc(
                 t_exp,
@@ -8319,6 +8970,8 @@ mod tests {
         const CB_OK_ENUM: TypeId = TypeId(14);
         const CB_BAD_ENUM: TypeId = TypeId(15);
         const RAW_ENUM: TypeId = TypeId(16);
+        const OPAQUE_TO_ENUM: TypeId = TypeId(17);
+        const OPAQUE_FROM_ENUM: TypeId = TypeId(18);
         const HOSTBOX_BOX: TypeId = TypeId(20);
         const HOSTBOX_EXP: TypeId = TypeId(21);
         const HOSTBOX_UNOFF: TypeId = TypeId(22);
@@ -8334,6 +8987,8 @@ mod tests {
         boxref: StrId,
         cb1: StrId,
         rawtojs: StrId,
+        opaquetojs: StrId,
+        opaquefromjs: StrId,
     }
 
     fn build_host_box_interns() -> (Arc<Interns>, HostBoxMarkerStrs) {
@@ -8351,6 +9006,8 @@ mod tests {
             boxref: interns.intern_str("mires.host.boxref"),
             cb1: interns.intern_str("mires.host.callback1"),
             rawtojs: interns.intern_str("mires.host.rawtojs"),
+            opaquetojs: interns.intern_str("mires.host.opaquetojs"),
+            opaquefromjs: interns.intern_str("mires.host.opaquefromjs"),
         };
 
         let mut d_handle = struct_desc(
@@ -8462,6 +9119,22 @@ mod tests {
                 HostBoxIds::U32,
             ),
             two_payload_enum_desc(HostBoxIds::RAW_ENUM, 916, s_v0, s_v1, s_f0, HostBoxIds::U32),
+            two_payload_enum_desc(
+                HostBoxIds::OPAQUE_TO_ENUM,
+                917,
+                s_v0,
+                s_v1,
+                s_f0,
+                HostBoxIds::U32,
+            ),
+            two_payload_enum_desc(
+                HostBoxIds::OPAQUE_FROM_ENUM,
+                918,
+                s_v0,
+                s_v1,
+                s_f0,
+                HostBoxIds::U32,
+            ),
             struct_desc(
                 HostBoxIds::PHANTOM_EXP,
                 923,
@@ -8624,6 +9297,18 @@ mod tests {
                     vec![HostBoxIds::RAW_ENUM],
                     HostBoxIds::JS,
                 ),
+                mk_marker(
+                    6,
+                    markers.opaquetojs,
+                    vec![HostBoxIds::OPAQUE_TO_ENUM],
+                    HostBoxIds::JS,
+                ),
+                mk_marker(
+                    7,
+                    markers.opaquefromjs,
+                    vec![HostBoxIds::JS],
+                    HostBoxIds::OPAQUE_FROM_ENUM,
+                ),
                 BasicBlock {
                     cleanup: false,
                     statements: Vec::new(),
@@ -8755,26 +9440,37 @@ mod tests {
 
         assert_eq!(part_plan, whole_plan);
 
-        let int_tag = Some(&SpecializedEnumRepr::IntTag { fieldless: false });
-        assert_eq!(
-            part_plan.decisions.get(&HostBoxIds::BOX_ENUM),
-            int_tag,
-            "HostBox::new boxed enum must retain IntTag"
+        assert!(
+            matches!(
+                part_plan.decisions.get(&HostBoxIds::BOX_ENUM),
+                Some(SpecializedEnumRepr::TaggedInt(_))
+            ),
+            "HostBox::new boxed enum must specialize to TaggedInt, got {:?}",
+            part_plan.decisions.get(&HostBoxIds::BOX_ENUM)
         );
-        assert_eq!(
-            part_plan.decisions.get(&HostBoxIds::CAP_ENUM),
-            int_tag,
-            "HostBox::with_ref_fn closure-captured enum must retain IntTag"
+        assert!(
+            matches!(
+                part_plan.decisions.get(&HostBoxIds::CAP_ENUM),
+                Some(SpecializedEnumRepr::TaggedInt(_))
+            ),
+            "HostBox::with_ref_fn closure-captured enum must specialize to TaggedInt, got {:?}",
+            part_plan.decisions.get(&HostBoxIds::CAP_ENUM)
         );
-        assert_eq!(
-            part_plan.decisions.get(&HostBoxIds::EXP_ENUM),
-            int_tag,
-            "exported HostBox<T> must not transitively taint T with EXPORTED/HOST_BOUNDARY"
+        assert!(
+            matches!(
+                part_plan.decisions.get(&HostBoxIds::EXP_ENUM),
+                Some(SpecializedEnumRepr::TaggedInt(_))
+            ),
+            "exported HostBox<T> must not transitively taint T with EXPORTED/HOST_BOUNDARY, got {:?}",
+            part_plan.decisions.get(&HostBoxIds::EXP_ENUM)
         );
-        assert_eq!(
-            part_plan.decisions.get(&HostBoxIds::CB_OK_ENUM),
-            int_tag,
-            "Callback1 closure with offered drop glue must keep captured enum IntTag"
+        assert!(
+            matches!(
+                part_plan.decisions.get(&HostBoxIds::CB_OK_ENUM),
+                Some(SpecializedEnumRepr::TaggedInt(_))
+            ),
+            "Callback1 closure with offered drop glue must keep captured enum specialized, got {:?}",
+            part_plan.decisions.get(&HostBoxIds::CB_OK_ENUM)
         );
         assert!(
             !part_plan
@@ -8790,5 +9486,2247 @@ mod tests {
             !part_plan.decisions.contains_key(&HostBoxIds::RAW_ENUM),
             "mires.host.rawtojs must NOT be treated as repr-opaque and must pin its argument"
         );
+        assert!(
+            matches!(
+                part_plan.decisions.get(&HostBoxIds::OPAQUE_TO_ENUM),
+                Some(SpecializedEnumRepr::TaggedInt(_))
+            ),
+            "mires.host.opaquetojs must be repr-opaque and preserve specialization on its argument, got {:?}",
+            part_plan.decisions.get(&HostBoxIds::OPAQUE_TO_ENUM)
+        );
+        assert!(
+            matches!(
+                part_plan.decisions.get(&HostBoxIds::OPAQUE_FROM_ENUM),
+                Some(SpecializedEnumRepr::TaggedInt(_))
+            ),
+            "mires.host.opaquefromjs must be repr-opaque and preserve specialization on its return type, got {:?}",
+            part_plan.decisions.get(&HostBoxIds::OPAQUE_FROM_ENUM)
+        );
+    }
+
+    #[test]
+    fn weak_getrandom_foreign_call_still_pins_result_enum_to_tag() {
+        let mut interns = Interns::new();
+        let s_ok = interns.intern_str("Ok");
+        let s_err = interns.intern_str("Err");
+        let s_f0 = interns.intern_str("_0");
+        let s_sym = interns.intern_str("__getrandom_v03_custom");
+
+        const T_UNIT: TypeId = TypeId(1);
+        const T_U32: TypeId = TypeId(2);
+        const T_RES: TypeId = TypeId(3);
+
+        for d in [
+            unit_desc(T_UNIT),
+            int_desc(T_U32, false, IntWidth::W32),
+            two_payload_enum_desc(T_RES, 960, s_ok, s_err, s_f0, T_U32),
+        ] {
+            interns.types.insert(d);
+        }
+        let shared = Arc::new(interns);
+
+        let caller = make_fn_item(TestFnSpec {
+            name: "caller_getrandom",
+            item_hash: 961,
+            interns: shared,
+            args: Vec::new(),
+            result: T_UNIT,
+            locals: vec![Local {
+                role: LocalRole::Return,
+                ty: T_UNIT,
+            }],
+            blocks: vec![
+                BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Call(Call {
+                        callee: Callee::Foreign {
+                            definition: DefinitionId {
+                                crate_id: 2,
+                                local_hash: 962,
+                            },
+                            symbol: s_sym,
+                        },
+                        arguments: vec![
+                            Operand {
+                                ty: T_U32,
+                                kind: OperandKind::Move(Place {
+                                    local: LocalId(0),
+                                    projection: Vec::new(),
+                                    ty: T_U32,
+                                }),
+                            },
+                            Operand {
+                                ty: T_U32,
+                                kind: OperandKind::Move(Place {
+                                    local: LocalId(0),
+                                    projection: Vec::new(),
+                                    ty: T_U32,
+                                }),
+                            },
+                        ],
+                        destination: Place {
+                            local: LocalId(0),
+                            projection: Vec::new(),
+                            ty: T_RES,
+                        },
+                        target: Some(BlockId(1)),
+                        unwind: mires_object::jir::semantic::Unwind::Continue,
+                        semantic: CallSemantic::Ordinary,
+                        track_caller: mires_object::jir::origin::CallerLocation::None,
+                    }),
+                },
+                BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Return,
+                },
+            ],
+            exported: false,
+        });
+
+        let weak_stub = LinkItem {
+            name: JsName::new("__getrandom_v03_custom".to_owned()),
+            kind: ItemKind::Fn,
+            js: "function __getrandom_v03_custom(a,b){const c=__rt.js_getrandom_bytes(a,b);return c===0?{TAG:\"Ok\",_0:void 0}:{TAG:\"Err\",_0:{_0:c}}}\n".to_owned(),
+            refs: BTreeSet::from([JsName::new(crate::link::SHIM_NAMESPACE.to_owned())]),
+            zombies: Vec::new(),
+            linkage: Linkage::internal(),
+            debug_path: "mires weak fallback for `__getrandom_v03_custom`".to_owned(),
+            crate_name: "generated".to_owned(),
+            synthesized: None,
+            map: Default::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: Default::default(),
+            jir: Default::default(),
+        };
+
+        let mut table = BTreeMap::new();
+        table.insert(JsName::new("caller_getrandom".to_owned()), caller);
+        table.insert(weak_stub.name.clone(), weak_stub);
+        let reachable = vec![
+            JsName::new("caller_getrandom".to_owned()),
+            JsName::new("__getrandom_v03_custom".to_owned()),
+        ];
+        // Weak fallback stub has no JIR body and is NOT offered to the JIR lane.
+        let offered = vec![JsName::new("caller_getrandom".to_owned())];
+        let offered_set: BTreeSet<&str> = offered.iter().map(JsName::as_str).collect();
+        let opts = speed_opts();
+
+        let whole_plan = specialize_table(
+            &mut table.clone(),
+            &reachable,
+            &offered,
+            &BTreeSet::new(),
+            &opts,
+        );
+        let ids = build_items_by_id(&table);
+        let dg = build_drop_glue_by_ty(&table);
+        let facts = scan_partition_repr_facts(&table, &reachable, &offered_set, &ids, &dg, &opts);
+        let rt = PartitionReprFacts::from_wire_bytes(&facts.to_wire_bytes()).unwrap();
+        let (part_plan, _) = solve_repr_plans_from_partition_facts(&[&rt], &BTreeSet::new(), &opts);
+
+        assert_eq!(part_plan, whole_plan);
+        assert!(
+            !part_plan.decisions.contains_key(&T_RES),
+            "Callee::Foreign to weak __getrandom_v03_custom must pin Result<(), Error> to EnumRepr::Tag"
+        );
+    }
+
+    struct ImmutStructParityIds;
+    impl ImmutStructParityIds {
+        const UNIT: TypeId = TypeId(1);
+        const U32: TypeId = TypeId(2);
+        const IMMUT: TypeId = TypeId(3);
+        const TUP: TypeId = TypeId(4);
+        const OUTER: TypeId = TypeId(5);
+        const OPT_IMMUT: TypeId = TypeId(6);
+        const MUT: TypeId = TypeId(7);
+        const REF_MUT: TypeId = TypeId(8);
+        const ID_MUT: TypeId = TypeId(9);
+        const REF_ID_MUT: TypeId = TypeId(10);
+    }
+
+    fn build_immutable_struct_parity_table() -> (BTreeMap<JsName, LinkItem>, JsName, JsName) {
+        type I = ImmutStructParityIds;
+        let mut interns = Interns::new();
+        let s_immut = interns.intern_str("ImmutPair");
+        let s_outer = interns.intern_str("OuterImmut");
+        let s_mut = interns.intern_str("MutPair");
+        let s_id_mut = interns.intern_str("IdMutPair");
+        let s_a = interns.intern_str("a");
+        let s_b = interns.intern_str("b");
+        let s_none = interns.intern_str("None");
+        let s_some = interns.intern_str("Some");
+        let s_f0 = interns.intern_str("_0");
+
+        let mk_pair = |id: TypeId, hash: u64, name: StrId, f0: TypeId, f1: TypeId| {
+            let mut d = struct_desc(
+                id,
+                hash,
+                name,
+                Vec::new(),
+                vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_a),
+                        ty: f0,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_b),
+                        ty: f1,
+                        offset: 4,
+                    },
+                ],
+                8,
+                TestStructAttrs::default(),
+            );
+            d.js.needs_clone = true;
+            d
+        };
+        let mut d_tup = TypeDescriptor {
+            id: I::TUP,
+            name: None,
+            kind: TypeKind::Tuple(vec![I::U32, I::IMMUT]),
+            layout: LayoutFacts::sized(12, NonZeroU64::new(4).unwrap()),
+            js: base_js(I::TUP, true),
+        };
+        d_tup.js.needs_clone = true;
+
+        let mut opt_js = base_js(I::OPT_IMMUT, true);
+        opt_js.needs_clone = true;
+        opt_js.shape =
+            JsShape::Enum(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false });
+        let d_opt = TypeDescriptor {
+            id: I::OPT_IMMUT,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 970,
+                },
+                args: vec![I::IMMUT],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            fields: IndexVec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(s_f0),
+                                ty: I::IMMUT,
+                                offset: 0,
+                            }]),
+                            logical_discr: 1,
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta {
+                        boundary_kind: EnumBoundaryKind::Option,
+                        ..EnumMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(12, NonZeroU64::new(4).unwrap()),
+            js: opt_js,
+        };
+
+        for d in [
+            unit_desc(I::UNIT),
+            int_desc(I::U32, false, IntWidth::W32),
+            mk_pair(I::IMMUT, 971, s_immut, I::U32, I::U32),
+            d_tup,
+            mk_pair(I::OUTER, 972, s_outer, I::IMMUT, I::TUP),
+            d_opt,
+            mk_pair(I::MUT, 973, s_mut, I::U32, I::U32),
+            ref_desc(I::REF_MUT, I::MUT, true, PointerForm::Thin),
+            mk_pair(I::ID_MUT, 974, s_id_mut, I::U32, I::U32),
+            ref_desc(I::REF_ID_MUT, I::ID_MUT, false, PointerForm::Thin),
+        ] {
+            interns.types.insert(d);
+        }
+        let shared = Arc::new(interns);
+        let u32_zero = Operand {
+            ty: I::U32,
+            kind: OperandKind::Constant(Constant::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+        };
+        let bare = |l: u32, ty: TypeId| Place {
+            local: LocalId(l),
+            projection: Vec::new(),
+            ty,
+        };
+        let mk_stmt = |kind: StatementKind| Statement { kind };
+
+        let p1_fn = make_fn_item(TestFnSpec {
+            name: "part1_reader",
+            item_hash: 975,
+            interns: shared.clone(),
+            args: vec![I::OUTER, I::OPT_IMMUT],
+            result: I::UNIT,
+            locals: vec![
+                Local {
+                    role: LocalRole::Return,
+                    ty: I::UNIT,
+                },
+                Local {
+                    role: LocalRole::Argument,
+                    ty: I::OUTER,
+                },
+                Local {
+                    role: LocalRole::Argument,
+                    ty: I::OPT_IMMUT,
+                },
+            ],
+            blocks: vec![BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Return,
+            }],
+            exported: false,
+        });
+        let p2_fn = make_fn_item(TestFnSpec {
+            name: "part2_mutator",
+            item_hash: 976,
+            interns: shared,
+            args: Vec::new(),
+            result: I::UNIT,
+            locals: vec![
+                Local {
+                    role: LocalRole::Return,
+                    ty: I::UNIT,
+                },
+                Local {
+                    role: LocalRole::Temporary,
+                    ty: I::MUT,
+                },
+                Local {
+                    role: LocalRole::Temporary,
+                    ty: I::REF_MUT,
+                },
+                Local {
+                    role: LocalRole::Temporary,
+                    ty: I::ID_MUT,
+                },
+                Local {
+                    role: LocalRole::Temporary,
+                    ty: I::REF_ID_MUT,
+                },
+            ],
+            blocks: vec![BasicBlock {
+                cleanup: false,
+                statements: vec![
+                    mk_stmt(StatementKind::Assign {
+                        destination: bare(2, I::REF_MUT),
+                        value: Rvalue::Reference {
+                            place: bare(1, I::MUT),
+                            kind: BorrowKind::Mutable,
+                        },
+                    }),
+                    mk_stmt(StatementKind::Assign {
+                        destination: bare(3, I::ID_MUT),
+                        value: Rvalue::Aggregate {
+                            kind: AggregateKind::Adt {
+                                definition: DefinitionId {
+                                    crate_id: 1,
+                                    local_hash: 974,
+                                },
+                                variant: VariantIdx(0),
+                                active_field: None,
+                            },
+                            result: I::ID_MUT,
+                            operands: vec![u32_zero.clone(), u32_zero.clone()],
+                        },
+                    }),
+                    mk_stmt(StatementKind::Assign {
+                        destination: bare(4, I::REF_ID_MUT),
+                        value: Rvalue::Reference {
+                            place: bare(3, I::ID_MUT),
+                            kind: BorrowKind::Shared,
+                        },
+                    }),
+                    mk_stmt(StatementKind::Assign {
+                        destination: bare(3, I::ID_MUT),
+                        value: Rvalue::Aggregate {
+                            kind: AggregateKind::Adt {
+                                definition: DefinitionId {
+                                    crate_id: 1,
+                                    local_hash: 974,
+                                },
+                                variant: VariantIdx(0),
+                                active_field: None,
+                            },
+                            result: I::ID_MUT,
+                            operands: vec![u32_zero.clone(), u32_zero],
+                        },
+                    }),
+                ],
+                terminator: Terminator::Return,
+            }],
+            exported: false,
+        });
+
+        let n1 = JsName::new("part1_reader".to_owned());
+        let n2 = JsName::new("part2_mutator".to_owned());
+        let mut table = BTreeMap::new();
+        table.insert(n1.clone(), p1_fn);
+        table.insert(n2.clone(), p2_fn);
+        (table, n1, n2)
+    }
+
+    #[test]
+    fn immutable_structs_thin_lto_parity_and_slice_hash_sensitivity() {
+        type I = ImmutStructParityIds;
+        let (table, n1, n2) = build_immutable_struct_parity_table();
+        let reachable = vec![n1.clone(), n2.clone()];
+        let offered_set: BTreeSet<&str> = reachable.iter().map(JsName::as_str).collect();
+        let opts = speed_opts();
+
+        let mut mono_table = table.clone();
+        let whole_plan = specialize_table(
+            &mut mono_table,
+            &reachable,
+            &reachable,
+            &BTreeSet::new(),
+            &opts,
+        );
+
+        let ids = build_items_by_id(&table);
+        let dg = build_drop_glue_by_ty(&table);
+        let f1 = scan_partition_repr_facts(
+            &table,
+            std::slice::from_ref(&n1),
+            &offered_set,
+            &ids,
+            &dg,
+            &opts,
+        );
+        let f2 = scan_partition_repr_facts(
+            &table,
+            std::slice::from_ref(&n2),
+            &offered_set,
+            &ids,
+            &dg,
+            &opts,
+        );
+        let rt1 = PartitionReprFacts::from_wire_bytes(&f1.to_wire_bytes()).unwrap();
+        let rt2 = PartitionReprFacts::from_wire_bytes(&f2.to_wire_bytes()).unwrap();
+        let (part_plan, pod_plan) =
+            solve_repr_plans_from_partition_facts(&[&rt1, &rt2], &BTreeSet::new(), &opts);
+
+        assert_eq!(part_plan, whole_plan);
+        assert!(part_plan.immutable_structs.contains(&I::IMMUT));
+        assert!(part_plan.immutable_structs.contains(&I::TUP));
+        assert!(part_plan.immutable_structs.contains(&I::OUTER));
+        assert!(!part_plan.immutable_structs.contains(&I::MUT));
+        assert!(!part_plan.immutable_structs.contains(&I::ID_MUT));
+
+        let mut subset_table = table.clone();
+        apply_enum_plan_to_subset(&mut subset_table, std::slice::from_ref(&n1), &part_plan);
+        let p1_types = &subset_table[&n1].jir.interns().unwrap().types;
+        assert!(!p1_types.needs_clone(I::IMMUT));
+        assert!(!p1_types.needs_clone(I::TUP));
+        assert!(!p1_types.needs_clone(I::OUTER));
+        assert!(!p1_types.needs_clone(I::OPT_IMMUT));
+        assert!(p1_types.needs_clone(I::MUT));
+        assert!(p1_types.needs_clone(I::ID_MUT));
+
+        // Cache-slice hash must change when a referenced struct joins/leaves `immutable_structs`,
+        // and stay unchanged when an unreferenced struct is inserted.
+        let slice_hash = |facts: &PartitionReprFacts, ep: &EnumReprPlan| {
+            let mut h = Hasher128::new();
+            hash_partition_repr_slice(&mut h, facts, ep, &pod_plan);
+            h.finish()
+        };
+        let h_base = slice_hash(&rt1, &part_plan);
+        let mut plan_without_immut = part_plan.clone();
+        plan_without_immut.immutable_structs.remove(&I::IMMUT);
+        assert_ne!(
+            h_base,
+            slice_hash(&rt1, &plan_without_immut),
+            "hash_partition_repr_slice must depend on referenced immutable_structs"
+        );
+        let mut plan_with_unrelated = part_plan;
+        plan_with_unrelated.immutable_structs.insert(TypeId(99_999));
+        assert_eq!(
+            h_base,
+            slice_hash(&rt1, &plan_with_unrelated),
+            "unreferenced immutable_structs must not perturb partition slice hash"
+        );
+        let empty_plan = EnumReprPlan::default();
+        let mut unrelated_only = EnumReprPlan::default();
+        unrelated_only.immutable_structs.insert(TypeId(99_999));
+        assert_eq!(
+            slice_hash(&rt1, &empty_plan),
+            slice_hash(&rt1, &unrelated_only),
+            "empty plan and unrelated-only plan must hash identically"
+        );
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "multi-partition ThinLTO parity fixture builds interns and items inline"
+    )]
+    #[test]
+    fn opaque_handle_host_try_and_fndef_callback_thin_lto_parity() {
+        use mires_object::jir::types::{
+            DropKind, HeapAllocator, SigAbi, SigDescriptor, StructCandidate,
+        };
+
+        let mut interns = Interns::new();
+        let s_ptr = interns.intern_str("ptr");
+        let s_ph = interns.intern_str("phantom");
+        let s_rc = interns.intern_str("Rc");
+        let s_props = interns.intern_str("Props");
+        let s_handle = interns.intern_str("HostHandle");
+        let s_comp = interns.intern_str("Component");
+        let s_bad_op = interns.intern_str("BadOpaque");
+        let s_ok = interns.intern_str("Ok");
+        let s_err = interns.intern_str("Err");
+        let s_f0 = interns.intern_str("_0");
+        let s_try = interns.intern_str("mires.host.try");
+        let s_cb1 = interns.intern_str("mires.host.callback1");
+        let s_fn_try_ok = interns.intern_str("p_fndef_try_ok");
+        let s_fn_try_bad = interns.intern_str("p_fndef_try_bad");
+        let s_fn_cb_ok = interns.intern_str("p_fndef_cb_ok");
+
+        const UNIT: TypeId = TypeId(1);
+        const U32: TypeId = TypeId(2);
+        const RAW_PTR: TypeId = TypeId(3);
+        const HANDLE: TypeId = TypeId(4);
+        const RC_COMP: TypeId = TypeId(5);
+        const RC_BAD_OP: TypeId = TypeId(6);
+        const RC_TRY_DEF: TypeId = TypeId(7);
+        const RC_TRY_FN: TypeId = TypeId(8);
+        const RC_TRY_BAD: TypeId = TypeId(9);
+        const PROPS: TypeId = TypeId(10);
+        const COMP: TypeId = TypeId(11);
+        const BAD_OP: TypeId = TypeId(12);
+        const RES_TRY_DEF: TypeId = TypeId(13);
+        const RES_TRY_FN: TypeId = TypeId(14);
+        const RES_TRY_BAD: TypeId = TypeId(15);
+        const CL_TRY_DEF: TypeId = TypeId(16);
+        const FN_TRY_OK: TypeId = TypeId(17);
+        const FN_TRY_BAD: TypeId = TypeId(18);
+        const FN_CB_OK: TypeId = TypeId(19);
+
+        let sig_try_ok = interns.intern_sig(SigDescriptor {
+            inputs: Vec::new(),
+            output: RC_TRY_FN,
+            abi: SigAbi::Rust,
+            track_caller: false,
+            unwind: false,
+        });
+        let sig_try_bad = interns.intern_sig(SigDescriptor {
+            inputs: Vec::new(),
+            output: RC_TRY_BAD,
+            abi: SigAbi::Rust,
+            track_caller: false,
+            unwind: false,
+        });
+        let sig_cb_ok = interns.intern_sig(SigDescriptor {
+            inputs: vec![HANDLE],
+            output: UNIT,
+            abi: SigAbi::Rust,
+            track_caller: false,
+            unwind: false,
+        });
+
+        let mut raw_ptr_js = base_js(RAW_PTR, false);
+        raw_ptr_js.shape = JsShape::Pointer(PointerForm::Thin);
+        let d_raw_ptr = TypeDescriptor {
+            id: RAW_PTR,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: U32,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: raw_ptr_js,
+        };
+        let mut d_handle = struct_desc(
+            HANDLE,
+            1100,
+            s_handle,
+            Vec::new(),
+            vec![FieldDescriptor {
+                key: FieldKey::Index(0),
+                ty: U32,
+                offset: 0,
+            }],
+            4,
+            TestStructAttrs {
+                boundary: PinnedBoundary::Host,
+                ..TestStructAttrs::default()
+            },
+        );
+        d_handle.js.is_indirect = false;
+
+        let mk_rc = |id: TypeId, hash: u64| {
+            let mut d = struct_desc(
+                id,
+                hash,
+                s_rc,
+                vec![U32],
+                vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_ptr),
+                        ty: RAW_PTR,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_ph),
+                        ty: UNIT,
+                        offset: 4,
+                    },
+                ],
+                4,
+                TestStructAttrs::default(),
+            );
+            d.layout.drop = DropKind::Own;
+            if let TypeKind::Adt {
+                kind: AdtKind::Struct { meta, .. },
+                ..
+            } = &mut d.kind
+            {
+                meta.candidate = StructCandidate::Rc(HeapAllocator::Global);
+            }
+            d
+        };
+
+        let d_props = struct_desc(
+            PROPS,
+            1110,
+            s_props,
+            Vec::new(),
+            vec![
+                FieldDescriptor {
+                    key: FieldKey::Name(s_ptr),
+                    ty: RC_COMP,
+                    offset: 0,
+                },
+                FieldDescriptor {
+                    key: FieldKey::Name(s_f0),
+                    ty: U32,
+                    offset: 4,
+                },
+            ],
+            8,
+            TestStructAttrs::default(),
+        );
+        let mut d_comp = struct_desc(
+            COMP,
+            1111,
+            s_comp,
+            vec![PROPS],
+            vec![
+                FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: HANDLE,
+                    offset: 0,
+                },
+                FieldDescriptor {
+                    key: FieldKey::Index(1),
+                    ty: UNIT,
+                    offset: 4,
+                },
+            ],
+            4,
+            TestStructAttrs {
+                abi: NominalAbi::Transparent,
+                boundary: PinnedBoundary::Host,
+                boundary_kind: StructBoundaryKind::Opaque,
+            },
+        );
+        d_comp.js.transparent = Some(TransparentField {
+            field: FieldIdx(0),
+            ty: HANDLE,
+        });
+        d_comp.js.peeled = HANDLE;
+        d_comp.js.is_indirect = false;
+
+        let d_bad_op = struct_desc(
+            BAD_OP,
+            1112,
+            s_bad_op,
+            vec![RC_BAD_OP],
+            vec![
+                FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: HANDLE,
+                    offset: 0,
+                },
+                FieldDescriptor {
+                    key: FieldKey::Index(1),
+                    ty: RC_BAD_OP,
+                    offset: 4,
+                },
+            ],
+            8,
+            TestStructAttrs {
+                boundary: PinnedBoundary::Host,
+                boundary_kind: StructBoundaryKind::Opaque,
+                ..TestStructAttrs::default()
+            },
+        );
+
+        let mk_res = |id: TypeId, hash: u64, ok_ty: TypeId| {
+            let mut d = two_payload_enum_desc(id, hash, s_ok, s_err, s_f0, ok_ty);
+            if let TypeKind::Adt {
+                args,
+                kind:
+                    AdtKind::Enum {
+                        variants,
+                        result_ok_variant,
+                        meta,
+                        ..
+                    },
+                ..
+            } = &mut d.kind
+            {
+                *args = vec![ok_ty, HANDLE];
+                variants[VariantIdx(1)].fields[FieldIdx(0)].ty = HANDLE;
+                *result_ok_variant = Some(VariantIdx(0));
+                meta.boundary_kind = EnumBoundaryKind::Result;
+            }
+            d
+        };
+
+        let id_fn_try_ok = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 1120,
+            },
+            instantiation: 0,
+        };
+        let id_fn_try_bad = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 1121,
+            },
+            instantiation: 0,
+        };
+        let id_fn_cb_ok = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 1122,
+            },
+            instantiation: 0,
+        };
+        let cl_def = DefinitionId {
+            crate_id: 1,
+            local_hash: 1123,
+        };
+        let mut cl_layout = LayoutFacts::sized(4, NonZeroU64::new(4).unwrap());
+        cl_layout.drop = DropKind::Structural;
+        let d_cl_try_def = TypeDescriptor {
+            id: CL_TRY_DEF,
+            name: None,
+            kind: TypeKind::Closure {
+                def: cl_def,
+                upvars: vec![RC_TRY_DEF],
+                fn_pointer_shim: None,
+            },
+            layout: cl_layout,
+            js: base_js(CL_TRY_DEF, true),
+        };
+
+        for d in [
+            unit_desc(UNIT),
+            int_desc(U32, false, IntWidth::W32),
+            d_raw_ptr,
+            d_handle,
+            mk_rc(RC_COMP, 1101),
+            mk_rc(RC_BAD_OP, 1102),
+            mk_rc(RC_TRY_DEF, 1103),
+            mk_rc(RC_TRY_FN, 1104),
+            mk_rc(RC_TRY_BAD, 1105),
+            d_props,
+            d_comp,
+            d_bad_op,
+            mk_res(RES_TRY_DEF, 1113, RC_TRY_DEF),
+            mk_res(RES_TRY_FN, 1114, RC_TRY_FN),
+            mk_res(RES_TRY_BAD, 1115, RC_TRY_BAD),
+            d_cl_try_def,
+            TypeDescriptor {
+                id: FN_TRY_OK,
+                name: None,
+                kind: TypeKind::FnDef {
+                    def: id_fn_try_ok.definition,
+                    sig: sig_try_ok,
+                    instance: Some(DirectItemRef {
+                        item: id_fn_try_ok,
+                        link_name: s_fn_try_ok,
+                    }),
+                },
+                layout: LayoutFacts::zst(),
+                js: base_js(FN_TRY_OK, false),
+            },
+            TypeDescriptor {
+                id: FN_TRY_BAD,
+                name: None,
+                kind: TypeKind::FnDef {
+                    def: id_fn_try_bad.definition,
+                    sig: sig_try_bad,
+                    instance: Some(DirectItemRef {
+                        item: id_fn_try_bad,
+                        link_name: s_fn_try_bad,
+                    }),
+                },
+                layout: LayoutFacts::zst(),
+                js: base_js(FN_TRY_BAD, false),
+            },
+            TypeDescriptor {
+                id: FN_CB_OK,
+                name: None,
+                kind: TypeKind::FnDef {
+                    def: id_fn_cb_ok.definition,
+                    sig: sig_cb_ok,
+                    instance: Some(DirectItemRef {
+                        item: id_fn_cb_ok,
+                        link_name: s_fn_cb_ok,
+                    }),
+                },
+                layout: LayoutFacts::zst(),
+                js: base_js(FN_CB_OK, false),
+            },
+        ] {
+            interns.types.insert(d);
+        }
+        let shared = Arc::new(interns);
+
+        let host_call =
+            |section: StrId, local_idx: u32, arg_ty: TypeId, dst_ty: TypeId, next: u32| {
+                Terminator::Call(Call {
+                    callee: Callee::Direct(DirectItemRef {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 9,
+                                local_hash: next as u64,
+                            },
+                            instantiation: 0,
+                        },
+                        link_name: section,
+                    }),
+                    arguments: vec![Operand {
+                        ty: arg_ty,
+                        kind: OperandKind::Move(Place {
+                            local: LocalId(local_idx),
+                            projection: Vec::new(),
+                            ty: arg_ty,
+                        }),
+                    }],
+                    destination: Place {
+                        local: LocalId(0),
+                        projection: Vec::new(),
+                        ty: dst_ty,
+                    },
+                    target: Some(BlockId(next)),
+                    unwind: mires_object::jir::semantic::Unwind::Continue,
+                    semantic: CallSemantic::Host(HostPayload::Marker {
+                        def: DefinitionId {
+                            crate_id: 9,
+                            local_hash: next as u64,
+                        },
+                        section,
+                        helpers: Vec::new(),
+                    }),
+                    track_caller: mires_object::jir::origin::CallerLocation::None,
+                })
+            };
+
+        let exp_item = make_fn_item(TestFnSpec {
+            name: "p1_export",
+            item_hash: 1130,
+            interns: shared.clone(),
+            args: vec![COMP, BAD_OP],
+            result: UNIT,
+            locals: vec![Local {
+                role: LocalRole::Return,
+                ty: UNIT,
+            }],
+            blocks: vec![BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Return,
+            }],
+            exported: true,
+        });
+        let driver_item = make_fn_item(TestFnSpec {
+            name: "p1_driver",
+            item_hash: 1131,
+            interns: shared.clone(),
+            args: Vec::new(),
+            result: UNIT,
+            locals: vec![
+                Local {
+                    role: LocalRole::Return,
+                    ty: UNIT,
+                },
+                Local {
+                    role: LocalRole::Temporary,
+                    ty: CL_TRY_DEF,
+                },
+                Local {
+                    role: LocalRole::Temporary,
+                    ty: FN_TRY_OK,
+                },
+                Local {
+                    role: LocalRole::Temporary,
+                    ty: FN_TRY_BAD,
+                },
+                Local {
+                    role: LocalRole::Temporary,
+                    ty: FN_CB_OK,
+                },
+            ],
+            blocks: vec![
+                BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: host_call(s_try, 1, CL_TRY_DEF, RES_TRY_DEF, 1),
+                },
+                BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: host_call(s_try, 2, FN_TRY_OK, RES_TRY_FN, 2),
+                },
+                BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: host_call(s_try, 3, FN_TRY_BAD, RES_TRY_BAD, 3),
+                },
+                BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: host_call(s_cb1, 4, FN_CB_OK, HANDLE, 4),
+                },
+                BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Return,
+                },
+            ],
+            exported: false,
+        });
+        let mk_inst =
+            |name: &str, item: ItemId, args: Vec<TypeId>, result: TypeId, sem: BodySemantic| {
+                let js_name = JsName::new(name.to_owned());
+                let body = Body::Function(FnBody {
+                    item,
+                    locals: IndexVec::from(vec![Local {
+                        role: LocalRole::Return,
+                        ty: result,
+                    }]),
+                    blocks: IndexVec::from(vec![BasicBlock {
+                        cleanup: false,
+                        statements: Vec::new(),
+                        terminator: Terminator::Return,
+                    }]),
+                    semantic: sem,
+                    signature: Signature {
+                        arguments: args,
+                        result,
+                        abi: AbiSignature::default(),
+                    },
+                });
+                LinkItem {
+                    js: String::new(),
+                    name: js_name.clone(),
+                    kind: ItemKind::Fn,
+                    refs: BTreeSet::new(),
+                    zombies: Vec::new(),
+                    linkage: Linkage::internal(),
+                    debug_path: String::new(),
+                    crate_name: "test".to_owned(),
+                    synthesized: None,
+                    map: ItemMap::default(),
+                    dts: None,
+                    optimization: Default::default(),
+                    allocator_provider: Default::default(),
+                    jir: LinkJir::from_decoded(
+                        ItemSummary::synthetic_available(js_name, Some(item)),
+                        body,
+                        crate::jir::origin::OriginTable::empty(StrId(0)),
+                        shared.clone(),
+                    ),
+                }
+            };
+
+        let cl_item = mk_inst(
+            "p2_cl_try_def",
+            ItemId {
+                definition: cl_def,
+                instantiation: CL_TRY_DEF.0,
+            },
+            vec![CL_TRY_DEF],
+            RC_TRY_DEF,
+            BodySemantic::Ordinary,
+        );
+        let cl_drop = mk_inst(
+            "p2_cl_try_drop",
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 1132,
+                },
+                instantiation: 0,
+            },
+            vec![CL_TRY_DEF],
+            UNIT,
+            BodySemantic::DropGlue {
+                ty: CL_TRY_DEF,
+                loop_bound: mires_object::jir::semantic::DropGlueLoop::General,
+            },
+        );
+        let fn_try_ok_item = mk_inst(
+            "p_fndef_try_ok",
+            id_fn_try_ok,
+            Vec::new(),
+            RC_TRY_FN,
+            BodySemantic::Ordinary,
+        );
+        let fn_try_bad_item = mk_inst(
+            "p_fndef_try_bad",
+            id_fn_try_bad,
+            Vec::new(),
+            RC_TRY_BAD,
+            BodySemantic::Ordinary,
+        );
+        let fn_cb_ok_item = mk_inst(
+            "p_fndef_cb_ok",
+            id_fn_cb_ok,
+            vec![HANDLE],
+            UNIT,
+            BodySemantic::Ordinary,
+        );
+
+        let mut table = BTreeMap::new();
+        for item in [
+            exp_item,
+            driver_item,
+            cl_item,
+            cl_drop,
+            fn_try_ok_item,
+            fn_try_bad_item,
+            fn_cb_ok_item,
+        ] {
+            table.insert(item.name.clone(), item);
+        }
+        let p1 = vec![
+            JsName::new("p1_export".to_owned()),
+            JsName::new("p1_driver".to_owned()),
+            JsName::new("p_fndef_try_ok".to_owned()),
+            JsName::new("p_fndef_cb_ok".to_owned()),
+        ];
+        let p2 = vec![
+            JsName::new("p2_cl_try_def".to_owned()),
+            JsName::new("p2_cl_try_drop".to_owned()),
+        ];
+        let mut reachable = p1.clone();
+        reachable.extend(p2.iter().cloned());
+        let offered_set: BTreeSet<&str> = reachable.iter().map(JsName::as_str).collect();
+        let opts = speed_opts();
+
+        let whole_plan = specialize_table(
+            &mut table.clone(),
+            &reachable,
+            &reachable,
+            &BTreeSet::new(),
+            &opts,
+        );
+
+        // Simulate ThinLTO partition 1 where `p2_cl_try_def`'s body is NOT decoded yet so
+        // `handle_host_try_marker` exercises the `LocalClosureLookup::Deferred` path!
+        let mut p1_table = table.clone();
+        let cl_name = JsName::new("p2_cl_try_def".to_owned());
+        let cl_summary = p1_table[&cl_name].jir.summary().unwrap().clone();
+        p1_table.get_mut(&cl_name).unwrap().jir = LinkJir::from_summary(cl_summary);
+
+        let ids = build_items_by_id(&table);
+        let dg = build_drop_glue_by_ty(&table);
+        let f1 = scan_partition_repr_facts(&p1_table, &p1, &offered_set, &ids, &dg, &opts);
+        let f2 = scan_partition_repr_facts(&table, &p2, &offered_set, &ids, &dg, &opts);
+        let rt1 = PartitionReprFacts::from_wire_bytes(&f1.to_wire_bytes()).unwrap();
+        let rt2 = PartitionReprFacts::from_wire_bytes(&f2.to_wire_bytes()).unwrap();
+        let (part_plan, _) =
+            solve_repr_plans_from_partition_facts(&[&rt1, &rt2], &BTreeSet::new(), &opts);
+
+        assert_eq!(part_plan, whole_plan);
+        assert!(part_plan.newtype_erasures.contains_key(&RC_COMP));
+        assert!(!part_plan.newtype_erasures.contains_key(&RC_BAD_OP));
+        assert!(part_plan.newtype_erasures.contains_key(&RC_TRY_DEF));
+        assert!(part_plan.newtype_erasures.contains_key(&RC_TRY_FN));
+        assert!(!part_plan.newtype_erasures.contains_key(&RC_TRY_BAD));
+        assert!(!part_plan.decisions.contains_key(&RES_TRY_DEF));
+        assert!(!part_plan.decisions.contains_key(&RES_TRY_FN));
+    }
+
+    fn build_typeof_union_thin_lto_table(
+    ) -> (BTreeMap<JsName, LinkItem>, [TypeId; 5], JsName, JsName) {
+        use mires_object::jir::types::{FloatWidth, StructBoundaryKind, StructCandidate};
+
+        let mut interns = Interns::default();
+        let s_null = interns.intern_str("Null");
+        let s_text = interns.intern_str("Text");
+        let s_num = interns.intern_str("Number");
+        let s_bool = interns.intern_str("Bool");
+        let s_none = interns.intern_str("None");
+        let s_some = interns.intern_str("Some");
+        let s_f0 = interns.intern_str("_0");
+        let s_s = interns.intern_str("s");
+
+        const UNIT: TypeId = TypeId(1);
+        const U32: TypeId = TypeId(2);
+        const F64: TypeId = TypeId(3);
+        const BOOL: TypeId = TypeId(4);
+        const STRING: TypeId = TypeId(5);
+        const VALUE: TypeId = TypeId(6);
+        const OPT_VALUE: TypeId = TypeId(7);
+        const STR_OR_NUM: TypeId = TypeId(8);
+        const OPT_STR_OR_NUM: TypeId = TypeId(9);
+        const TWO_NUMS: TypeId = TypeId(10);
+
+        let mut d_string = TypeDescriptor {
+            id: STRING,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 400,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_text,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_s),
+                        ty: U32,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta {
+                        candidate: StructCandidate::String,
+                        boundary_kind: StructBoundaryKind::String,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap())
+                .with_drop(mires_object::jir::types::DropKind::Own),
+            js: base_js(STRING, true),
+        };
+        d_string.js.needs_clone = false;
+
+        let mk_enum = |id: TypeId, hash: u64, variants: Vec<(StrId, Option<TypeId>)>| {
+            let mut js = base_js(id, true);
+            js.needs_clone = true;
+            js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+            TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: hash,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Enum {
+                        variants: IndexVec::from(
+                            variants
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, (name, field_ty))| VariantDescriptor {
+                                    name,
+                                    fields: match field_ty {
+                                        Some(ty) => IndexVec::from(vec![FieldDescriptor {
+                                            key: FieldKey::Name(s_f0),
+                                            ty,
+                                            offset: 8,
+                                        }]),
+                                        None => IndexVec::new(),
+                                    },
+                                    logical_discr: i as i128,
+                                })
+                                .collect::<Vec<_>>(),
+                        ),
+                        tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                        result_ok_variant: None,
+                        tag_key: None,
+                        meta: EnumMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(16, std::num::NonZeroU64::new(8).unwrap()),
+                js,
+            }
+        };
+
+        for d in [
+            TypeDescriptor {
+                id: UNIT,
+                name: None,
+                kind: TypeKind::Tuple(Vec::new()),
+                layout: LayoutFacts::zst(),
+                js: base_js(UNIT, false),
+            },
+            {
+                let mut js = base_js(U32, false);
+                js.shape = JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                });
+                TypeDescriptor {
+                    id: U32,
+                    name: None,
+                    kind: TypeKind::Integer {
+                        signed: false,
+                        width: IntWidth::W32,
+                    },
+                    layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+                    js,
+                }
+            },
+            TypeDescriptor {
+                id: F64,
+                name: None,
+                kind: TypeKind::Float(FloatWidth::F64),
+                layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(8).unwrap()),
+                js: base_js(F64, false),
+            },
+            TypeDescriptor {
+                id: BOOL,
+                name: None,
+                kind: TypeKind::Bool,
+                layout: LayoutFacts::sized(1, std::num::NonZeroU64::new(1).unwrap()),
+                js: base_js(BOOL, false),
+            },
+            d_string,
+            mk_enum(
+                VALUE,
+                410,
+                vec![
+                    (s_null, None),
+                    (s_text, Some(STRING)),
+                    (s_num, Some(F64)),
+                    (s_bool, Some(BOOL)),
+                ],
+            ),
+            mk_enum(OPT_VALUE, 411, vec![(s_none, None), (s_some, Some(VALUE))]),
+            mk_enum(
+                STR_OR_NUM,
+                412,
+                vec![(s_text, Some(STRING)), (s_num, Some(F64))],
+            ),
+            mk_enum(
+                OPT_STR_OR_NUM,
+                413,
+                vec![(s_none, None), (s_some, Some(STR_OR_NUM))],
+            ),
+            mk_enum(TWO_NUMS, 414, vec![(s_text, Some(U32)), (s_num, Some(F64))]),
+        ] {
+            interns.types.insert(d);
+        }
+        let shared = Arc::new(interns);
+
+        let mk_fn = |name: &str, hash: u64, args: Vec<TypeId>| {
+            let js_name = JsName::new(name.to_owned());
+            let item_id = ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: hash,
+                },
+                instantiation: 0,
+            };
+            let mut locals = vec![Local {
+                role: LocalRole::Return,
+                ty: UNIT,
+            }];
+            for &ty in &args {
+                locals.push(Local {
+                    role: LocalRole::Argument,
+                    ty,
+                });
+            }
+            let body = Body::Function(FnBody {
+                item: item_id,
+                locals: IndexVec::from(locals),
+                blocks: IndexVec::from(vec![BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Return,
+                }]),
+                semantic: BodySemantic::Ordinary,
+                signature: Signature {
+                    arguments: args,
+                    result: UNIT,
+                    abi: AbiSignature::default(),
+                },
+            });
+            LinkItem {
+                name: js_name.clone(),
+                kind: ItemKind::Fn,
+                js: String::new(),
+                refs: BTreeSet::new(),
+                zombies: Vec::new(),
+                linkage: Linkage::internal(),
+                debug_path: name.to_owned(),
+                crate_name: "test".to_owned(),
+                synthesized: None,
+                map: ItemMap::default(),
+                dts: None,
+                optimization: Default::default(),
+                allocator_provider: Default::default(),
+                jir: LinkJir::from_decoded(
+                    ItemSummary::synthetic_available(js_name, Some(item_id)),
+                    body,
+                    crate::jir::origin::OriginTable::empty(StrId(0)),
+                    shared.clone(),
+                ),
+            }
+        };
+
+        let mut table = BTreeMap::new();
+        let n1 = JsName::new("part1_fn".to_owned());
+        let n2 = JsName::new("part2_fn".to_owned());
+        table.insert(
+            n1.clone(),
+            mk_fn("part1_fn", 501, vec![OPT_VALUE, TWO_NUMS]),
+        );
+        table.insert(n2.clone(), mk_fn("part2_fn", 502, vec![OPT_STR_OR_NUM]));
+        (
+            table,
+            [VALUE, OPT_VALUE, STR_OR_NUM, OPT_STR_OR_NUM, TWO_NUMS],
+            n1,
+            n2,
+        )
+    }
+
+    #[test]
+    fn thin_lto_typeof_union_parity_wire_roundtrip_and_slice_hash() {
+        use mires_object::jir::types::{TypeofTag, TypeofUnionRepr, TypeofVariant};
+
+        let (
+            table,
+            [value_ty, opt_value_ty, str_or_num_ty, opt_str_or_num_ty, two_nums_ty],
+            n1,
+            n2,
+        ) = build_typeof_union_thin_lto_table();
+        let p1 = vec![n1.clone()];
+        let p2 = vec![n2.clone()];
+        let reachable = vec![n1, n2];
+        let offered: BTreeSet<&str> = reachable.iter().map(JsName::as_str).collect();
+        let opts = speed_opts();
+
+        let whole_plan = specialize_table(
+            &mut table.clone(),
+            &reachable,
+            &reachable,
+            &BTreeSet::new(),
+            &opts,
+        );
+
+        let ids = build_items_by_id(&table);
+        let dg = build_drop_glue_by_ty(&table);
+        let f1 = scan_partition_repr_facts(&table, &p1, &offered, &ids, &dg, &opts);
+        let f2 = scan_partition_repr_facts(&table, &p2, &offered, &ids, &dg, &opts);
+        let rt1 = PartitionReprFacts::from_wire_bytes(&f1.to_wire_bytes()).unwrap();
+        let rt2 = PartitionReprFacts::from_wire_bytes(&f2.to_wire_bytes()).unwrap();
+        let (part_plan, pod_plan) =
+            solve_repr_plans_from_partition_facts(&[&rt1, &rt2], &BTreeSet::new(), &opts);
+
+        assert_eq!(part_plan, whole_plan);
+        let exp_val = TypeofUnionRepr::try_new(&[
+            TypeofVariant::null(),
+            TypeofVariant::payload(TypeofTag::Object, FieldIdx(0)).unwrap(),
+            TypeofVariant::payload(TypeofTag::Number, FieldIdx(0)).unwrap(),
+            TypeofVariant::payload(TypeofTag::Boolean, FieldIdx(0)).unwrap(),
+        ])
+        .unwrap();
+        assert_eq!(
+            part_plan.decisions.get(&value_ty),
+            Some(&SpecializedEnumRepr::TypeofUnion(exp_val))
+        );
+        assert!(matches!(
+            part_plan.decisions.get(&opt_value_ty),
+            Some(SpecializedEnumRepr::SentinelNiche { .. })
+        ));
+        assert!(matches!(
+            part_plan.decisions.get(&str_or_num_ty),
+            Some(SpecializedEnumRepr::TypeofUnion(_))
+        ));
+        assert!(matches!(
+            part_plan.decisions.get(&opt_str_or_num_ty),
+            Some(SpecializedEnumRepr::NullNiche { .. })
+        ));
+        assert_eq!(
+            part_plan.decisions.get(&two_nums_ty),
+            Some(&SpecializedEnumRepr::IntTag { fieldless: false })
+        );
+
+        // Verify `hash_partition_repr_slice` distinguishes `TypeofUnion` from `IntTag`.
+        let mut h_tu = Hasher128::new();
+        hash_partition_repr_slice(&mut h_tu, &rt1, &part_plan, &pod_plan);
+        let mut alt_plan = part_plan.clone();
+        alt_plan
+            .decisions
+            .insert(value_ty, SpecializedEnumRepr::IntTag { fieldless: false });
+        let mut h_int = Hasher128::new();
+        hash_partition_repr_slice(&mut h_int, &rt1, &alt_plan, &pod_plan);
+        assert_ne!(
+            h_tu.finish(),
+            h_int.finish(),
+            "partition repr slice hash must be sensitive to SpecializedEnumRepr::TypeofUnion"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "cross-partition ThinLTO parity and repr-slice hash verification for ZeroNicheU32 and TaggedInt"
+    )]
+    fn thin_lto_zero_niche_u32_and_tagged_int_parity_and_slice_hash() {
+        use mires_object::jir::semantic::{Local, LocalRole, Projection};
+        use mires_object::jir::types::{
+            EnumBoundaryKind, EnumMeta, EnumTagLayout, Niche, StructMeta, TaggedIntPayloadKind,
+            TaggedIntRepr, TaggedIntVariant, TransparentField, VariantDescriptor, VariantIdx,
+        };
+
+        let mut interns = Interns::default();
+        let s_none = interns.intern_str("None");
+        let s_some = interns.intern_str("Some");
+        let s_sig = interns.intern_str("Signal");
+        let s_comp = interns.intern_str("Computed");
+        let s_f0 = interns.intern_str("_0");
+        let s_nz = interns.intern_str("NonZeroU32");
+        let s_node_id = interns.intern_str("NodeId");
+        let s_bad_id = interns.intern_str("BadId");
+        let s_outer_id = interns.intern_str("OuterId");
+
+        const UNIT: TypeId = TypeId(600);
+        const U32: TypeId = TypeId(601);
+        const PAT_U32: TypeId = TypeId(602);
+        const NZ_U32: TypeId = TypeId(603);
+        const NODE_ID: TypeId = TypeId(604);
+        const OPT_NODE_ID: TypeId = TypeId(605);
+        const OPT_OPT_NODE_ID: TypeId = TypeId(606);
+        const SOURCE: TypeId = TypeId(607);
+        const OPT_SOURCE: TypeId = TypeId(608);
+        const BAD_ID: TypeId = TypeId(609);
+        const REF_BAD_ID: TypeId = TypeId(610);
+        const PTR_BAD_ID: TypeId = TypeId(611);
+        const OUTER_ID: TypeId = TypeId(612);
+        const REF_OUTER_ID: TypeId = TypeId(613);
+        const CROSS_PART_DISQ: TypeId = TypeId(614);
+
+        let mut pat_js = JsFacts::plain(PAT_U32);
+        pat_js.peeled = U32;
+        pat_js.shape = JsShape::Int(IntFacts {
+            signed: false,
+            width: IntWidth::W32,
+        });
+        let mut nz_js = JsFacts::plain(NZ_U32);
+        nz_js.peeled = U32;
+        nz_js.transparent = Some(TransparentField {
+            field: FieldIdx(0),
+            ty: PAT_U32,
+        });
+        nz_js.shape = JsShape::Int(IntFacts {
+            signed: false,
+            width: IntWidth::W32,
+        });
+        let mk_nt = |id: TypeId, hash: u64, name: StrId, inner: TypeId| {
+            let mut js = JsFacts::plain(id);
+            js.is_indirect = true;
+            js.needs_clone = true;
+            TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: hash,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: inner,
+                            offset: 0,
+                        }]),
+                        meta: StructMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+                js,
+            }
+        };
+        let mk_ref = |id: TypeId, pointee: TypeId| {
+            let mut js = JsFacts::plain(id);
+            js.shape = JsShape::Pointer(PointerForm::Slot);
+            TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee,
+                    mutable: false,
+                },
+                layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+                js,
+            }
+        };
+        let mut ptr_bad_js = JsFacts::plain(PTR_BAD_ID);
+        ptr_bad_js.shape = JsShape::Pointer(PointerForm::Slot);
+
+        let mut opt_node_js = JsFacts::plain(OPT_NODE_ID);
+        opt_node_js.is_indirect = true;
+        opt_node_js.needs_clone = true;
+        opt_node_js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+
+        let mk_2var =
+            |id: TypeId, hash: u64, v0: Option<TypeId>, v1: Option<TypeId>, is_opt: bool| {
+                let mut js = JsFacts::plain(id);
+                js.is_indirect = true;
+                js.needs_clone = true;
+                js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+                let mk_v = |name: StrId, p: Option<TypeId>, d: i128| VariantDescriptor {
+                    name,
+                    fields: match p {
+                        None => IndexVec::new(),
+                        Some(ty) => IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty,
+                            offset: 4,
+                        }]),
+                    },
+                    logical_discr: d,
+                };
+                TypeDescriptor {
+                    id,
+                    name: None,
+                    kind: TypeKind::Adt {
+                        def: DefinitionId {
+                            crate_id: 1,
+                            local_hash: hash,
+                        },
+                        args: Vec::new(),
+                        abi: NominalAbi::Rust,
+                        boundary: PinnedBoundary::None,
+                        kind: AdtKind::Enum {
+                            variants: IndexVec::from(vec![
+                                mk_v(if is_opt { s_none } else { s_sig }, v0, 0),
+                                mk_v(if is_opt { s_some } else { s_comp }, v1, 1),
+                            ]),
+                            tag_layout: EnumTagLayout::Direct(IntWidth::W32),
+                            result_ok_variant: None,
+                            tag_key: None,
+                            meta: EnumMeta {
+                                boundary_kind: if is_opt {
+                                    EnumBoundaryKind::Option
+                                } else {
+                                    EnumBoundaryKind::None
+                                },
+                                ..EnumMeta::default()
+                            },
+                        },
+                    },
+                    layout: LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
+                    js,
+                }
+            };
+
+        for d in [
+            unit_desc(UNIT),
+            int_desc(U32, false, IntWidth::W32),
+            TypeDescriptor {
+                id: PAT_U32,
+                name: None,
+                kind: TypeKind::Pattern(U32),
+                layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+                js: pat_js,
+            },
+            TypeDescriptor {
+                id: NZ_U32,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 603,
+                    },
+                    args: vec![U32],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_nz,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Transparent,
+                            ty: PAT_U32,
+                            offset: 0,
+                        }]),
+                        meta: StructMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+                js: nz_js,
+            },
+            mk_nt(NODE_ID, 604, s_node_id, NZ_U32),
+            TypeDescriptor {
+                id: OPT_NODE_ID,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 605,
+                    },
+                    args: vec![NODE_ID],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Enum {
+                        variants: IndexVec::from(vec![
+                            VariantDescriptor {
+                                name: s_none,
+                                fields: IndexVec::new(),
+                                logical_discr: 0,
+                            },
+                            VariantDescriptor {
+                                name: s_some,
+                                fields: IndexVec::from(vec![FieldDescriptor {
+                                    key: FieldKey::Name(s_f0),
+                                    ty: NODE_ID,
+                                    offset: 0,
+                                }]),
+                                logical_discr: 1,
+                            },
+                        ]),
+                        tag_layout: EnumTagLayout::Niche(Niche {
+                            untagged_variant: VariantIdx(1),
+                            niche_field: vec![FieldIdx(0), FieldIdx(0)],
+                            niche_start: 0,
+                            valid_range: (0, u128::from(u32::MAX)),
+                        }),
+                        result_ok_variant: None,
+                        tag_key: None,
+                        meta: EnumMeta {
+                            boundary_kind: EnumBoundaryKind::Option,
+                            ..EnumMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+                js: opt_node_js,
+            },
+            mk_2var(OPT_OPT_NODE_ID, 606, None, Some(OPT_NODE_ID), true),
+            mk_2var(SOURCE, 607, Some(NODE_ID), Some(NODE_ID), false),
+            mk_2var(OPT_SOURCE, 608, None, Some(SOURCE), true),
+            mk_nt(BAD_ID, 609, s_bad_id, U32),
+            mk_ref(REF_BAD_ID, BAD_ID),
+            TypeDescriptor {
+                id: PTR_BAD_ID,
+                name: None,
+                kind: TypeKind::RawPointer {
+                    pointee: BAD_ID,
+                    mutable: false,
+                },
+                layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+                js: ptr_bad_js,
+            },
+            mk_nt(OUTER_ID, 612, s_outer_id, BAD_ID),
+            mk_ref(REF_OUTER_ID, OUTER_ID),
+            mk_2var(CROSS_PART_DISQ, 614, Some(OUTER_ID), Some(OUTER_ID), false),
+        ] {
+            interns.types.insert(d);
+        }
+        let shared = Arc::new(interns);
+
+        let mk_item = |name: &str, hash: u64, body: Body| {
+            let js_name = JsName::new(name.to_owned());
+            let item_id = ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: hash,
+                },
+                instantiation: 0,
+            };
+            LinkItem {
+                name: js_name.clone(),
+                kind: ItemKind::Fn,
+                js: String::new(),
+                refs: BTreeSet::new(),
+                zombies: Vec::new(),
+                linkage: Linkage::internal(),
+                debug_path: name.to_owned(),
+                crate_name: "test".to_owned(),
+                synthesized: None,
+                map: ItemMap::default(),
+                dts: None,
+                optimization: Default::default(),
+                allocator_provider: Default::default(),
+                jir: LinkJir::from_decoded(
+                    ItemSummary::synthetic_available(js_name, Some(item_id)),
+                    body,
+                    crate::jir::origin::OriginTable::empty(StrId(0)),
+                    shared.clone(),
+                ),
+            }
+        };
+
+        // Partition 1: uses OPT_OPT_NODE_ID, OPT_SOURCE, and takes a non-local shared borrow of
+        // `CROSS_PART_DISQ`'s `OuterId` payload (stored into Return local).
+        let b1 = Body::Function(FnBody {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 651,
+                },
+                instantiation: 0,
+            },
+            locals: IndexVec::from(vec![
+                Local {
+                    role: LocalRole::Return,
+                    ty: REF_OUTER_ID,
+                },
+                Local {
+                    role: LocalRole::Argument,
+                    ty: OPT_OPT_NODE_ID,
+                },
+                Local {
+                    role: LocalRole::Argument,
+                    ty: OPT_SOURCE,
+                },
+                Local {
+                    role: LocalRole::Argument,
+                    ty: CROSS_PART_DISQ,
+                },
+            ]),
+            blocks: IndexVec::from(vec![BasicBlock {
+                cleanup: false,
+                statements: vec![Statement {
+                    kind: StatementKind::Assign {
+                        destination: Place {
+                            local: LocalId(0),
+                            projection: Vec::new(),
+                            ty: REF_OUTER_ID,
+                        },
+                        value: Rvalue::Reference {
+                            place: Place {
+                                local: LocalId(3),
+                                projection: vec![
+                                    Projection::Downcast {
+                                        variant: VariantIdx(0),
+                                    },
+                                    Projection::Field {
+                                        field: FieldIdx(0),
+                                        ty: OUTER_ID,
+                                    },
+                                ],
+                                ty: OUTER_ID,
+                            },
+                            kind: BorrowKind::Shared,
+                        },
+                    },
+                }],
+                terminator: Terminator::Return,
+            }]),
+            semantic: BodySemantic::Ordinary,
+            signature: Signature {
+                arguments: vec![OPT_OPT_NODE_ID, OPT_SOURCE, CROSS_PART_DISQ],
+                result: REF_OUTER_ID,
+                abi: AbiSignature::default(),
+            },
+        });
+        // Partition 2: reborrows `&((*outer).0)` (`ref_field_edge(OuterId, BadId)`) and casts
+        // `&BadId -> *const BadId` (`REF_ADDR_OBSERVED(BadId)`), disqualifying `CROSS_PART_DISQ`
+        // across partition boundaries!
+        let b2 = Body::Function(FnBody {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 652,
+                },
+                instantiation: 0,
+            },
+            locals: IndexVec::from(vec![
+                Local {
+                    role: LocalRole::Return,
+                    ty: UNIT,
+                },
+                Local {
+                    role: LocalRole::Argument,
+                    ty: REF_OUTER_ID,
+                },
+                Local {
+                    role: LocalRole::Temporary,
+                    ty: REF_BAD_ID,
+                },
+                Local {
+                    role: LocalRole::Temporary,
+                    ty: PTR_BAD_ID,
+                },
+            ]),
+            blocks: IndexVec::from(vec![BasicBlock {
+                cleanup: false,
+                statements: vec![
+                    Statement {
+                        kind: StatementKind::Assign {
+                            destination: Place {
+                                local: LocalId(2),
+                                projection: Vec::new(),
+                                ty: REF_BAD_ID,
+                            },
+                            value: Rvalue::Reference {
+                                place: Place {
+                                    local: LocalId(1),
+                                    projection: vec![
+                                        Projection::Deref,
+                                        Projection::Field {
+                                            field: FieldIdx(0),
+                                            ty: BAD_ID,
+                                        },
+                                    ],
+                                    ty: BAD_ID,
+                                },
+                                kind: BorrowKind::Shared,
+                            },
+                        },
+                    },
+                    Statement {
+                        kind: StatementKind::Assign {
+                            destination: Place {
+                                local: LocalId(3),
+                                projection: Vec::new(),
+                                ty: PTR_BAD_ID,
+                            },
+                            value: Rvalue::Cast {
+                                kind: CastKind::PointerCoercion,
+                                value: Operand {
+                                    ty: REF_BAD_ID,
+                                    kind: OperandKind::Copy(Place {
+                                        local: LocalId(2),
+                                        projection: Vec::new(),
+                                        ty: REF_BAD_ID,
+                                    }),
+                                },
+                                result: PTR_BAD_ID,
+                            },
+                        },
+                    },
+                ],
+                terminator: Terminator::Return,
+            }]),
+            semantic: BodySemantic::Ordinary,
+            signature: Signature {
+                arguments: vec![REF_OUTER_ID],
+                result: UNIT,
+                abi: AbiSignature::default(),
+            },
+        });
+
+        let n1 = JsName::new("p1_znti".to_owned());
+        let n2 = JsName::new("p2_znti".to_owned());
+        let mut table = BTreeMap::new();
+        table.insert(n1.clone(), mk_item("p1_znti", 651, b1));
+        table.insert(n2.clone(), mk_item("p2_znti", 652, b2));
+        let p1 = vec![n1.clone()];
+        let p2 = vec![n2.clone()];
+        let reachable = vec![n1, n2];
+        let offered: BTreeSet<&str> = reachable.iter().map(JsName::as_str).collect();
+        let opts = speed_opts();
+
+        let whole_plan = specialize_table(
+            &mut table.clone(),
+            &reachable,
+            &reachable,
+            &BTreeSet::new(),
+            &opts,
+        );
+        let ids = build_items_by_id(&table);
+        let dg = build_drop_glue_by_ty(&table);
+        let f1 = scan_partition_repr_facts(&table, &p1, &offered, &ids, &dg, &opts);
+        let f2 = scan_partition_repr_facts(&table, &p2, &offered, &ids, &dg, &opts);
+        let rt1 = PartitionReprFacts::from_wire_bytes(&f1.to_wire_bytes()).unwrap();
+        let rt2 = PartitionReprFacts::from_wire_bytes(&f2.to_wire_bytes()).unwrap();
+        let (part_plan, pod_plan) =
+            solve_repr_plans_from_partition_facts(&[&rt1, &rt2], &BTreeSet::new(), &opts);
+
+        assert_eq!(part_plan, whole_plan);
+        assert_eq!(
+            part_plan.decisions.get(&OPT_NODE_ID),
+            Some(&SpecializedEnumRepr::ZeroNicheU32 {
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(1),
+                some_field: FieldIdx(0),
+            })
+        );
+        assert_eq!(
+            part_plan.decisions.get(&OPT_OPT_NODE_ID),
+            Some(&SpecializedEnumRepr::NullNiche {
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(1),
+            })
+        );
+        let exp_source = TaggedIntRepr::try_new(&[
+            TaggedIntVariant::payload(TaggedIntPayloadKind::U32, FieldIdx(0)).unwrap(),
+            TaggedIntVariant::payload(TaggedIntPayloadKind::U32, FieldIdx(0)).unwrap(),
+        ])
+        .unwrap();
+        assert_eq!(
+            part_plan.decisions.get(&SOURCE),
+            Some(&SpecializedEnumRepr::TaggedInt(exp_source))
+        );
+        assert_eq!(
+            part_plan.decisions.get(&OPT_SOURCE),
+            Some(&SpecializedEnumRepr::NullNiche {
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(1),
+            })
+        );
+        assert_eq!(
+            part_plan.decisions.get(&CROSS_PART_DISQ),
+            Some(&SpecializedEnumRepr::IntTag { fieldless: false }),
+            "cross-partition ref_field_edge + REF_ADDR_OBSERVED must disqualify TaggedInt"
+        );
+
+        // Verify `hash_partition_repr_slice` distinguishes BOTH `ZeroNicheU32` and `TaggedInt`.
+        let hash_of = |ep: &EnumReprPlan| {
+            let mut h = Hasher128::new();
+            hash_partition_repr_slice(&mut h, &rt1, ep, &pod_plan);
+            h.finish()
+        };
+        let base_h = hash_of(&part_plan);
+        let mut alt_zn = part_plan.clone();
+        alt_zn.decisions.insert(
+            OPT_NODE_ID,
+            SpecializedEnumRepr::NullNiche {
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(1),
+            },
+        );
+        assert_ne!(
+            base_h,
+            hash_of(&alt_zn),
+            "slice hash must distinguish ZeroNicheU32 from NullNiche"
+        );
+        let mut alt_ti = part_plan;
+        alt_ti
+            .decisions
+            .insert(SOURCE, SpecializedEnumRepr::IntTag { fieldless: false });
+        assert_ne!(
+            base_h,
+            hash_of(&alt_ti),
+            "slice hash must distinguish TaggedInt from IntTag"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "two-partition ThinLTO parity fixture verifying SmiScanState yields embedded children to FlatFields"
+    )]
+    fn thin_lto_smi_yields_to_flat_fields_when_parent_lacks_high_bit_ops() {
+        use mires_object::jir::semantic::{BasicBlock, BlockId, Local, LocalRole};
+        use mires_object::jir::types::{IntFacts, JsFacts, JsShape, LayoutFacts, StructMeta};
+
+        let mut interns1 = Interns::default();
+        let s_child = interns1.intern_str("ChildId");
+        let s_a = interns1.intern_str("client");
+        let s_b = interns1.intern_str("clock");
+        let t_unit = TypeId(1);
+        let t_u32 = TypeId(2);
+        let t_child = TypeId(3);
+        let t_parent = TypeId(4);
+
+        let mk_unit = || TypeDescriptor {
+            id: t_unit,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: JsFacts::plain(t_unit),
+        };
+        let mk_u32 = || TypeDescriptor {
+            id: t_u32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                shape: JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                ..JsFacts::plain(t_u32)
+            },
+        };
+        let mk_child = |s_c: StrId, k0: StrId, k1: StrId| TypeDescriptor {
+            id: t_child,
+            name: None,
+            kind: TypeKind::Adt {
+                def: mires_object::jir::semantic::DefinitionId {
+                    crate_id: 2,
+                    local_hash: 9101,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_c,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(k0),
+                            ty: t_u32,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(k1),
+                            ty: t_u32,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(t_child)
+            },
+        };
+
+        interns1.types.insert(mk_unit());
+        interns1.types.insert(mk_u32());
+        interns1.types.insert(mk_child(s_child, s_a, s_b));
+        let shared1 = Arc::new(interns1);
+
+        // Partition 2 defines `Parent { id: ChildId, tag: u32 }` with NO high-bit ops.
+        let mut interns2 = Interns::default();
+        let s_child2 = interns2.intern_str("ChildId");
+        let s_a2 = interns2.intern_str("client");
+        let s_b2 = interns2.intern_str("clock");
+        let s_parent = interns2.intern_str("ParentStruct");
+        let s_id = interns2.intern_str("id");
+        let s_tag = interns2.intern_str("tag");
+        interns2.types.insert(mk_unit());
+        interns2.types.insert(mk_u32());
+        interns2.types.insert(mk_child(s_child2, s_a2, s_b2));
+        interns2.types.insert(TypeDescriptor {
+            id: t_parent,
+            name: None,
+            kind: TypeKind::Adt {
+                def: mires_object::jir::semantic::DefinitionId {
+                    crate_id: 2,
+                    local_hash: 9102,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_parent,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_id),
+                            ty: t_child,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_tag),
+                            ty: t_u32,
+                            offset: 8,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(t_parent)
+            },
+        });
+        let shared2 = Arc::new(interns2);
+
+        let f1_name = JsName::new("p1_make_child".to_owned());
+        let f1_id = ItemId {
+            definition: mires_object::jir::semantic::DefinitionId {
+                crate_id: 2,
+                local_hash: 9201,
+            },
+            instantiation: 9201,
+        };
+        let f1_body = Body::Function(mires_object::jir::semantic::FnBody {
+            item: f1_id,
+            signature: mires_object::jir::semantic::Signature {
+                arguments: Vec::new(),
+                result: t_child,
+                abi: mires_object::jir::semantic::AbiSignature::default(),
+            },
+            locals: IndexVec::from(vec![Local {
+                role: LocalRole::Return,
+                ty: t_child,
+            }]),
+            blocks: IndexVec::from(vec![BasicBlock {
+                cleanup: false,
+                statements: vec![Statement {
+                    kind: StatementKind::Assign {
+                        destination: Place {
+                            local: mires_object::jir::semantic::LocalId(0),
+                            projection: Vec::new(),
+                            ty: t_child,
+                        },
+                        value: Rvalue::Aggregate {
+                            kind: AggregateKind::Adt {
+                                definition: mires_object::jir::semantic::DefinitionId {
+                                    crate_id: 2,
+                                    local_hash: 9101,
+                                },
+                                variant: VariantIdx(0),
+                                active_field: None,
+                            },
+                            result: t_child,
+                            operands: vec![
+                                Operand {
+                                    ty: t_u32,
+                                    kind: OperandKind::Constant(Constant::Scalar {
+                                        bits: u128::from(u32::MAX),
+                                        width: IntWidth::W32,
+                                    }),
+                                },
+                                Operand {
+                                    ty: t_u32,
+                                    kind: OperandKind::Constant(Constant::Scalar {
+                                        bits: 0,
+                                        width: IntWidth::W32,
+                                    }),
+                                },
+                            ],
+                        },
+                    },
+                }],
+                terminator: Terminator::Return,
+            }]),
+            semantic: BodySemantic::Ordinary,
+        });
+
+        let f2_name = JsName::new("p2_use_parent".to_owned());
+        let f2_id = ItemId {
+            definition: mires_object::jir::semantic::DefinitionId {
+                crate_id: 2,
+                local_hash: 9202,
+            },
+            instantiation: 9202,
+        };
+        let f2_body = Body::Function(mires_object::jir::semantic::FnBody {
+            item: f2_id,
+            signature: mires_object::jir::semantic::Signature {
+                arguments: vec![t_parent],
+                result: t_unit,
+                abi: mires_object::jir::semantic::AbiSignature::default(),
+            },
+            locals: IndexVec::from(vec![
+                Local {
+                    role: LocalRole::Return,
+                    ty: t_unit,
+                },
+                Local {
+                    role: LocalRole::Argument,
+                    ty: t_parent,
+                },
+            ]),
+            blocks: IndexVec::from(vec![BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Return,
+            }]),
+            semantic: BodySemantic::Ordinary,
+        });
+
+        let mk_item = |name: JsName, id: ItemId, body: Body, interns: Arc<Interns>| LinkItem {
+            name: name.clone(),
+            kind: ItemKind::Fn,
+            js: String::new(),
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: crate::item::Linkage::internal(),
+            debug_path: name.as_str().to_owned(),
+            crate_name: "test".to_owned(),
+            synthesized: None,
+            map: crate::item::ItemMap::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: Default::default(),
+            jir: crate::item::LinkJir::from_decoded(
+                mires_object::jir::summary::ItemSummary::synthetic_available(name, Some(id)),
+                body,
+                mires_object::jir::origin::OriginTable::empty(StrId(0)),
+                interns,
+            ),
+        };
+
+        let mut table = BTreeMap::new();
+        table.insert(
+            f1_name.clone(),
+            mk_item(f1_name.clone(), f1_id, f1_body, shared1),
+        );
+        table.insert(
+            f2_name.clone(),
+            mk_item(f2_name.clone(), f2_id, f2_body, shared2),
+        );
+        let reachable = vec![f1_name.clone(), f2_name.clone()];
+        let opts = Opts::default()
+            .with_optimized()
+            .with_profile(Some(crate::opts::Profile::ReleaseSpeed));
+
+        let offered_set: BTreeSet<&str> = reachable.iter().map(JsName::as_str).collect();
+        let items_by_id = super::super::scan::build_items_by_id(&table);
+        let drop_glue_by_ty: BTreeMap<TypeId, &str> = BTreeMap::new();
+        let p1 = scan_partition_repr_facts(
+            &table,
+            std::slice::from_ref(&f1_name),
+            &offered_set,
+            &items_by_id,
+            &drop_glue_by_ty,
+            &opts,
+        );
+        let p2 = scan_partition_repr_facts(
+            &table,
+            std::slice::from_ref(&f2_name),
+            &offered_set,
+            &items_by_id,
+            &drop_glue_by_ty,
+            &opts,
+        );
+        let (thin_plan, _) =
+            solve_repr_plans_from_partition_facts(&[&p1, &p2], &BTreeSet::new(), &opts);
+        let whole_plan = super::super::specialize_table(
+            &mut table,
+            &reachable,
+            &reachable,
+            &BTreeSet::new(),
+            &opts,
+        );
+
+        assert_eq!(thin_plan.smi_u32_fields, whole_plan.smi_u32_fields);
+        assert!(
+            thin_plan.smi_u32_fields.is_empty(),
+            "ThinLTO must yield embeddable ChildId to FlatFieldsPlan even when ParentStruct is in another partition with no high-bit ops: {:?}",
+            thin_plan.smi_u32_fields
+        );
+        let _ = BlockId(0);
     }
 }

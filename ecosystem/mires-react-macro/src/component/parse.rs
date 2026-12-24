@@ -406,6 +406,7 @@ impl ComponentParam {
         }
     }
 
+    #[cfg(feature = "ssr")]
     pub(super) fn value_type(&self) -> &Type {
         match &self.kind {
             ComponentParamKind::Declared { shape, .. } => shape.value_type(),

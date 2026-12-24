@@ -54,6 +54,7 @@ impl ReactNode {
     #[inline(always)]
     #[must_use]
     pub fn text(text: &str) -> Self {
+        #[cfg(feature = "ssr")]
         if crate::ssr::is_ssr_active() {
             return Self::from_value(crate::ssr::escape_html_str(text).as_value());
         }
@@ -211,6 +212,7 @@ pub trait IntoReactNode: Sized {
 }
 
 impl IntoReactNode for ReactNode {
+    #[inline(always)]
     fn into_react_node(self) -> ReactNode {
         self
     }
@@ -222,6 +224,7 @@ impl IntoReactNode for ReactNode {
 }
 
 impl IntoReactNode for Element {
+    #[inline(always)]
     fn into_react_node(self) -> ReactNode {
         self.as_node()
     }
@@ -233,42 +236,49 @@ impl IntoReactNode for Element {
 }
 
 impl IntoReactNode for () {
+    #[inline(always)]
     fn into_react_node(self) -> ReactNode {
         ReactNode::empty()
     }
 }
 
 impl IntoReactNode for bool {
+    #[inline(always)]
     fn into_react_node(self) -> ReactNode {
         ReactNode::from_value(JsValue::erase(self))
     }
 }
 
 impl IntoReactNode for &str {
+    #[inline(always)]
     fn into_react_node(self) -> ReactNode {
         ReactNode::text(self)
     }
 }
 
 impl IntoReactNode for String {
+    #[inline(always)]
     fn into_react_node(self) -> ReactNode {
         ReactNode::text(&self)
     }
 }
 
 impl IntoReactNode for &String {
+    #[inline(always)]
     fn into_react_node(self) -> ReactNode {
         ReactNode::text(self.as_str())
     }
 }
 
 impl IntoReactNode for JsString {
+    #[inline(always)]
     fn into_react_node(self) -> ReactNode {
         ReactNode::from_value(self.as_value())
     }
 }
 
 impl IntoReactNode for JsValue {
+    #[inline(always)]
     fn into_react_node(self) -> ReactNode {
         ReactNode::from_value(self)
     }
@@ -278,6 +288,7 @@ macro_rules! impl_into_react_node_number {
     ($($ty:ty),* $(,)?) => {
         $(
             impl IntoReactNode for $ty {
+                #[inline(always)]
                 fn into_react_node(self) -> ReactNode {
                     ReactNode::from_value(JsValue::erase(self))
                 }
@@ -292,6 +303,7 @@ macro_rules! impl_into_react_node_bigint {
     ($($ty:ty),* $(,)?) => {
         $(
             impl IntoReactNode for $ty {
+                #[inline(always)]
                 fn into_react_node(self) -> ReactNode {
                     ReactNode::from_value(JsString::from_host(self).as_value())
                 }
@@ -303,6 +315,7 @@ macro_rules! impl_into_react_node_bigint {
 impl_into_react_node_bigint!(i64, u64);
 
 impl<T: IntoReactNode> IntoReactNode for Option<T> {
+    #[inline(always)]
     fn into_react_node(self) -> ReactNode {
         match self {
             Some(node) => node.into_react_node(),
@@ -334,6 +347,7 @@ macro_rules! impl_into_prop_value_erase {
     ($($ty:ty),* $(,)?) => {
         $(
             impl IntoPropValue for $ty {
+                #[inline(always)]
                 fn into_prop_value(self) -> JsValue {
                     JsValue::erase(self)
                 }
@@ -347,72 +361,84 @@ impl_into_prop_value_erase!(
 );
 
 impl IntoPropValue for String {
+    #[inline(always)]
     fn into_prop_value(self) -> JsValue {
         JsValue::erase(self.as_str())
     }
 }
 
 impl IntoPropValue for &String {
+    #[inline(always)]
     fn into_prop_value(self) -> JsValue {
         JsValue::erase(self.as_str())
     }
 }
 
 impl IntoPropValue for JsString {
+    #[inline(always)]
     fn into_prop_value(self) -> JsValue {
         self.as_value()
     }
 }
 
 impl IntoPropValue for JsValue {
+    #[inline(always)]
     fn into_prop_value(self) -> JsValue {
         self
     }
 }
 
 impl IntoPropValue for JsObject {
+    #[inline(always)]
     fn into_prop_value(self) -> JsValue {
         self.as_value()
     }
 }
 
 impl<T> IntoPropValue for JsArray<T> {
+    #[inline(always)]
     fn into_prop_value(self) -> JsValue {
         self.as_value()
     }
 }
 
 impl IntoPropValue for Element {
+    #[inline(always)]
     fn into_prop_value(self) -> JsValue {
         self.as_value()
     }
 }
 
 impl IntoPropValue for ReactNode {
+    #[inline(always)]
     fn into_prop_value(self) -> JsValue {
         self.as_value()
     }
 }
 
 impl IntoPropValue for HostHandle {
+    #[inline(always)]
     fn into_prop_value(self) -> JsValue {
         self.as_value()
     }
 }
 
 impl<P> IntoPropValue for Component<P> {
+    #[inline(always)]
     fn into_prop_value(self) -> JsValue {
         self.as_value()
     }
 }
 
 impl<A, R> IntoPropValue for JsFn<A, R> {
+    #[inline(always)]
     fn into_prop_value(self) -> JsValue {
         self.as_value()
     }
 }
 
 impl<T: IntoPropValue> IntoPropValue for Option<T> {
+    #[inline(always)]
     fn into_prop_value(self) -> JsValue {
         match self {
             Some(value) => value.into_prop_value(),
@@ -903,7 +929,8 @@ pub trait IntoTextPart {
     /// Converts `&self` into a JavaScript string [`JsValue`] for React VDOM text nodes.
     fn to_text_js(&self) -> JsValue;
 
-    /// Converts `&self` into an HTML-escaped [`crate::ssr::SsrHtml`] fragment for compiled SSR.
+    /// Converts `&self` into an HTML-escaped [`crate::SsrHtml`] fragment for compiled SSR.
+    #[cfg(feature = "ssr")]
     fn to_text_ssr(&self) -> crate::ssr::SsrHtml;
 }
 
@@ -913,6 +940,7 @@ impl<T: IntoTextPart + ?Sized> IntoTextPart for &T {
         (**self).to_text_js()
     }
 
+    #[cfg(feature = "ssr")]
     #[inline(always)]
     fn to_text_ssr(&self) -> crate::ssr::SsrHtml {
         (**self).to_text_ssr()
@@ -925,6 +953,7 @@ impl<T: IntoTextPart + ?Sized> IntoTextPart for &mut T {
         (**self).to_text_js()
     }
 
+    #[cfg(feature = "ssr")]
     #[inline(always)]
     fn to_text_ssr(&self) -> crate::ssr::SsrHtml {
         (**self).to_text_ssr()
@@ -937,6 +966,7 @@ impl IntoTextPart for str {
         JsValue::erase(self)
     }
 
+    #[cfg(feature = "ssr")]
     #[inline(always)]
     fn to_text_ssr(&self) -> crate::ssr::SsrHtml {
         crate::ssr::ssr_child(self)
@@ -949,6 +979,7 @@ impl IntoTextPart for String {
         JsValue::erase(self.as_str())
     }
 
+    #[cfg(feature = "ssr")]
     #[inline(always)]
     fn to_text_ssr(&self) -> crate::ssr::SsrHtml {
         crate::ssr::ssr_child(self.as_str())
@@ -961,6 +992,7 @@ impl IntoTextPart for JsString {
         self.as_value()
     }
 
+    #[cfg(feature = "ssr")]
     #[inline(always)]
     fn to_text_ssr(&self) -> crate::ssr::SsrHtml {
         crate::ssr::ssr_child(*self)
@@ -973,6 +1005,7 @@ impl IntoTextPart for NumOrStr {
         JsValue::erase("") + self.as_value()
     }
 
+    #[cfg(feature = "ssr")]
     #[inline(always)]
     fn to_text_ssr(&self) -> crate::ssr::SsrHtml {
         crate::ssr::ssr_child(*self)
@@ -985,6 +1018,7 @@ impl IntoTextPart for bool {
         JsValue::erase(if *self { "true" } else { "false" })
     }
 
+    #[cfg(feature = "ssr")]
     #[inline(always)]
     fn to_text_ssr(&self) -> crate::ssr::SsrHtml {
         crate::ssr::ssr_html_from_str(if *self { "true" } else { "false" })
@@ -998,6 +1032,7 @@ impl IntoTextPart for char {
         JsValue::erase(self.encode_utf8(&mut buf) as &str)
     }
 
+    #[cfg(feature = "ssr")]
     #[inline(always)]
     fn to_text_ssr(&self) -> crate::ssr::SsrHtml {
         let mut buf = [0_u8; 4];
@@ -1014,6 +1049,7 @@ macro_rules! impl_into_text_part_number {
                     JsValue::erase("") + JsValue::erase(*self)
                 }
 
+                #[cfg(feature = "ssr")]
                 #[inline(always)]
                 fn to_text_ssr(&self) -> crate::ssr::SsrHtml {
                     crate::ssr::ssr_child(*self)
@@ -1034,6 +1070,7 @@ macro_rules! impl_into_text_part_bigint {
                     JsString::from_host(*self).as_value()
                 }
 
+                #[cfg(feature = "ssr")]
                 #[inline(always)]
                 fn to_text_ssr(&self) -> crate::ssr::SsrHtml {
                     crate::ssr::ssr_child(*self)

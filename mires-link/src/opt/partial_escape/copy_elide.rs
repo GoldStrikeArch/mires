@@ -17,15 +17,16 @@ use mires_jir_ssa::bitset::BitSet;
 use mires_object::index_vec::IndexVec;
 
 use crate::jir::repr::{
-    Carrier, Func, FuncBuilder, FuncMut, OpKind, Proj, RBlockId, RTerm, Root, ValueId,
+    Carrier, Func, FuncBuilder, FuncMut, NativeMapAction, Op, OpKind, Proj, RBlockId, RTerm, Root,
+    ValueId,
 };
-use crate::jir::semantic::{CallSemantic, CastKind, DropGlue, TypeId};
+use crate::jir::semantic::{CallSemantic, CastKind, DropGlue, TypeId, UnaryOp};
 use crate::jir::types::{TypeKind, TypeTable};
 
 use super::super::cfg::{build_use_sites, substitute_chained, Cfg, CfgReach, DefUse, UseLoc};
 use super::super::copy_elide::{
     check_barrier_free_from, collect_family, field_tags_overlap, has_any_clone_copy,
-    is_disjoint_field_aggregate_ty, is_ptr_or_ref, is_pure_op_no_memory_write,
+    is_disjoint_field_aggregate_ty, is_immutable_ref_ty, is_ptr_or_ref, is_pure_op_no_memory_write,
     trace_ownership_root, RefTypeCache,
 };
 use super::{substitute_dense, PeaPresence};
@@ -699,7 +700,15 @@ fn root_has_disjoint_fields(
     } else {
         match du.def_kind(func, root) {
             Some(OpKind::Copy(_)) => true,
+            Some(OpKind::Repeat { v, .. }) => {
+                !table.needs_clone(func.values[*v].ty) || table.is_zst(func.values[*v].ty)
+            }
             Some(OpKind::Move(src)) => root_has_disjoint_fields(ctx, cache, *src, depth - 1),
+            Some(OpKind::Cast {
+                kind: CastKind::Transmute,
+                v,
+                ..
+            }) => root_has_disjoint_fields(ctx, cache, *v, depth - 1),
             Some(OpKind::Field { base, .. }) => {
                 root_has_disjoint_fields(ctx, cache, *base, depth - 1)
             }
@@ -707,6 +716,17 @@ fn root_has_disjoint_fields(
                 semantic: CallSemantic::Ordinary | CallSemantic::Standard(_),
                 ..
             }) => !is_ptr_or_ref(table, func.values[root].ty),
+            Some(OpKind::NativeMap(m))
+                if matches!(
+                    m.action,
+                    NativeMapAction::New
+                        | NativeMapAction::WithCapacity { .. }
+                        | NativeMapAction::Insert { .. }
+                        | NativeMapAction::Remove { .. }
+                ) =>
+            {
+                !is_ptr_or_ref(table, func.values[root].ty)
+            }
             Some(OpKind::Aggregate { fields, .. }) => {
                 let mut seen = BTreeSet::new();
                 fields
@@ -866,14 +886,30 @@ fn is_dead_readonly_borrow_before(
                         stack.push(res);
                     }
                 }
+                OpKind::Unary {
+                    op: UnaryOp::PtrMetadata,
+                    v: x,
+                    ..
+                } if *x == v => {}
                 OpKind::BorrowView {
                     root: Root::Value(r),
                     path,
-                    ..
-                } if *r == v && (path.is_empty() || path.as_slice() == [Proj::Deref]) => {
+                    mutable: false,
+                } if *r == v && !path.iter().any(|p| matches!(p, Proj::Index(i) if *i == v)) => {
                     let Some(res) = u_op.result else {
                         return false;
                     };
+                    if visited.insert(res) {
+                        stack.push(res);
+                    }
+                }
+                OpKind::SliceView { ptr, len } if *ptr == v && *len != v => {
+                    let Some(res) = u_op.result else {
+                        return false;
+                    };
+                    if !is_immutable_ref_ty(table, func.values[res].ty) {
+                        return false;
+                    }
                     if visited.insert(res) {
                         stack.push(res);
                     }
@@ -1158,6 +1194,19 @@ fn is_exclusively_consumed_at(
                     }
                     let is_readonly = match &u_op.kind {
                         OpKind::Discriminant(_) | OpKind::VtableEq { .. } => true,
+                        // A preceding cloning `Copy(member)` creates an independent deep clone
+                        // strictly before `consume_loc`, so promoting the final `Copy` to `Move`
+                        // (e.g. `AABB { lower: p.slice(), upper: p }`) preserves value semantics.
+                        OpKind::Copy(x)
+                            if *x == member
+                                && table.needs_clone(func.values[member].ty)
+                                && u_op.result.is_some_and(|r| {
+                                    func.values[r].carrier == Carrier::Baseline
+                                        && func.values[r].ty == func.values[member].ty
+                                }) =>
+                        {
+                            true
+                        }
                         OpKind::Field { .. } => u_op
                             .result
                             .is_some_and(|r| !table.needs_clone(func.values[r].ty)),
@@ -1317,10 +1366,42 @@ fn compute_fresh_owned(
                     | OpKind::SliceView { .. }
                     | OpKind::BorrowView { .. }
                     | OpKind::RawView { .. } => true,
+                    OpKind::Repeat { v: elem, .. } => {
+                        !is_ptr_or_ref(table, def.ty)
+                            && (!table.needs_clone(func.values[*elem].ty)
+                                || table.is_zst(func.values[*elem].ty))
+                    }
                     OpKind::Call {
                         semantic: CallSemantic::Ordinary | CallSemantic::Standard(_),
                         ..
                     } => !is_ptr_or_ref(table, def.ty),
+                    OpKind::NativeMap(m)
+                        if matches!(
+                            m.action,
+                            NativeMapAction::New
+                                | NativeMapAction::WithCapacity { .. }
+                                | NativeMapAction::Insert { .. }
+                                | NativeMapAction::Remove { .. }
+                        ) =>
+                    {
+                        !is_ptr_or_ref(table, def.ty)
+                    }
+                    OpKind::Cast {
+                        kind: CastKind::Transmute,
+                        v: src,
+                        ..
+                    } => {
+                        !is_ptr_or_ref(table, def.ty)
+                            && is_exclusively_consumed_at(
+                                ctx,
+                                caches,
+                                &fresh,
+                                *src,
+                                UseLoc::Op(bb, oi),
+                                None,
+                            )
+                            .is_some()
+                    }
                     OpKind::Move(src) => {
                         fresh[*src] || is_taken_niche_move(func, table, du, bb, oi)
                     }
@@ -1394,6 +1475,11 @@ fn could_ever_be_fresh_src(func: &Func, table: &TypeTable, du: &DefUse, mut v: V
                 | OpKind::RawView { .. }
                 | OpKind::Move(_),
             ) => return true,
+            Some(OpKind::Repeat { v: elem, .. }) => {
+                return !is_ptr_or_ref(table, def.ty)
+                    && (!table.needs_clone(func.values[*elem].ty)
+                        || table.is_zst(func.values[*elem].ty));
+            }
             Some(
                 OpKind::Call {
                     semantic: CallSemantic::Ordinary | CallSemantic::Standard(_),
@@ -1401,6 +1487,24 @@ fn could_ever_be_fresh_src(func: &Func, table: &TypeTable, du: &DefUse, mut v: V
                 }
                 | OpKind::Aggregate { .. },
             ) => return !is_ptr_or_ref(table, def.ty),
+            Some(OpKind::NativeMap(m))
+                if matches!(
+                    m.action,
+                    NativeMapAction::New
+                        | NativeMapAction::WithCapacity { .. }
+                        | NativeMapAction::Insert { .. }
+                        | NativeMapAction::Remove { .. }
+                ) =>
+            {
+                return !is_ptr_or_ref(table, def.ty);
+            }
+            Some(OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: inner,
+                ..
+            }) if !is_ptr_or_ref(table, def.ty) && *inner != v => {
+                v = *inner;
+            }
             Some(OpKind::Field { base, .. }) if *base != v => {
                 v = *base;
             }
@@ -1410,8 +1514,295 @@ fn could_ever_be_fresh_src(func: &Func, table: &TypeTable, du: &DefUse, mut v: V
     true
 }
 
-/// Forwards read-only `Field`/`Discriminant` chains through `OpKind::Copy(src)` when `src`
-/// cannot be mutated before those reads.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum RoKind {
+    Value,
+    ImmRef,
+}
+
+struct ReadonlyCopyScratch {
+    visited_stamp: IndexVec<ValueId, u32>,
+    visited_kind: IndexVec<ValueId, RoKind>,
+    stamp: u32,
+    queue: VecDeque<(ValueId, RoKind)>,
+    leaf_locs: Vec<UseLoc>,
+    all_op_locs: Vec<(RBlockId, usize)>,
+}
+
+#[derive(Clone, Copy)]
+struct ReadonlyCopyCtx<'a> {
+    func: &'a Func,
+    table: &'a TypeTable,
+    sites: &'a IndexVec<ValueId, Vec<UseLoc>>,
+}
+
+impl ReadonlyCopyScratch {
+    fn new() -> Self {
+        Self {
+            visited_stamp: IndexVec::new(),
+            visited_kind: IndexVec::new(),
+            stamp: 0,
+            queue: VecDeque::new(),
+            leaf_locs: Vec::new(),
+            all_op_locs: Vec::new(),
+        }
+    }
+
+    fn reset(&mut self, value_len: usize, copy_res: ValueId) {
+        if self.visited_stamp.is_empty() {
+            self.visited_stamp.resize(value_len, 0);
+            self.visited_kind.resize(value_len, RoKind::Value);
+        }
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            self.visited_stamp.as_mut_slice().fill(0);
+            self.stamp = 1;
+        }
+        self.queue.clear();
+        self.leaf_locs.clear();
+        self.all_op_locs.clear();
+        self.visited_stamp[copy_res] = self.stamp;
+        self.visited_kind[copy_res] = RoKind::Value;
+        self.queue.push_back((copy_res, RoKind::Value));
+    }
+
+    fn enqueue(&mut self, next_v: ValueId, next_k: RoKind) -> bool {
+        if self.visited_stamp[next_v] == self.stamp {
+            self.visited_kind[next_v] == next_k
+        } else {
+            self.visited_stamp[next_v] = self.stamp;
+            self.visited_kind[next_v] = next_k;
+            self.queue.push_back((next_v, next_k));
+            true
+        }
+    }
+
+    fn step_value_use(
+        &mut self,
+        ctx: ReadonlyCopyCtx<'_>,
+        copy_res: ValueId,
+        cur: ValueId,
+        loc: UseLoc,
+        u_op: &Op,
+    ) -> bool {
+        let ReadonlyCopyCtx { func, table, sites } = ctx;
+        match &u_op.kind {
+            OpKind::Discriminant(x) if *x == cur => {
+                self.leaf_locs.push(loc);
+                true
+            }
+            OpKind::Field { base, .. } if *base == cur => {
+                let Some(f_res) = u_op.result else {
+                    return false;
+                };
+                if !table.needs_clone(func.values[f_res].ty) || sites[f_res].is_empty() {
+                    self.leaf_locs.push(loc);
+                    true
+                } else {
+                    self.enqueue(f_res, RoKind::Value)
+                }
+            }
+            OpKind::Move(x) if *x == cur => {
+                // Never rewrite `OpKind::Move(copy_res)` into `OpKind::Move(src)`,
+                // which would move `src` and break subsequent uses of `src`.
+                if cur == copy_res {
+                    return false;
+                }
+                let Some(m_res) = u_op.result else {
+                    return false;
+                };
+                if sites[m_res].is_empty() {
+                    self.leaf_locs.push(loc);
+                    true
+                } else {
+                    self.enqueue(m_res, RoKind::Value)
+                }
+            }
+            OpKind::BorrowView {
+                root: Root::Value(r),
+                path,
+                mutable: false,
+            } if *r == cur
+                && !path
+                    .iter()
+                    .any(|p| matches!(p, Proj::Index(i) if *i == cur)) =>
+            {
+                let Some(bres) = u_op.result else {
+                    return false;
+                };
+                if func.values[bres].carrier != Carrier::Baseline
+                    || !is_immutable_ref_ty(table, func.values[bres].ty)
+                {
+                    return false;
+                }
+                if sites[bres].is_empty() {
+                    self.leaf_locs.push(loc);
+                    true
+                } else {
+                    self.enqueue(bres, RoKind::ImmRef)
+                }
+            }
+            OpKind::Drop {
+                root: Root::Value(r),
+                path,
+                glue: DropGlue::None,
+            } if *r == cur
+                && !path
+                    .iter()
+                    .any(|p| matches!(p, Proj::Index(i) if *i == cur)) =>
+            {
+                self.leaf_locs.push(loc);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn step_imm_ref_use(
+        &mut self,
+        ctx: ReadonlyCopyCtx<'_>,
+        cur: ValueId,
+        loc: UseLoc,
+        u_op: &Op,
+    ) -> bool {
+        let ReadonlyCopyCtx { func, table, sites } = ctx;
+        match &u_op.kind {
+            OpKind::Deref(x) if *x == cur => {
+                let Some(d_res) = u_op.result else {
+                    return false;
+                };
+                if !table.needs_clone(func.values[d_res].ty) || sites[d_res].is_empty() {
+                    self.leaf_locs.push(loc);
+                    true
+                } else {
+                    self.enqueue(d_res, RoKind::Value)
+                }
+            }
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: x,
+                ..
+            } if *x == cur => {
+                self.leaf_locs.push(loc);
+                true
+            }
+            OpKind::Drop {
+                root: Root::Value(r),
+                path,
+                glue: DropGlue::None,
+            } if *r == cur
+                && !path
+                    .iter()
+                    .any(|p| matches!(p, Proj::Index(i) if *i == cur)) =>
+            {
+                self.leaf_locs.push(loc);
+                true
+            }
+            OpKind::Copy(x) | OpKind::Move(x) if *x == cur => {
+                let Some(m_res) = u_op.result else {
+                    return false;
+                };
+                if func.values[m_res].carrier != Carrier::Baseline {
+                    return false;
+                }
+                if sites[m_res].is_empty() {
+                    self.leaf_locs.push(loc);
+                    true
+                } else {
+                    self.enqueue(m_res, RoKind::ImmRef)
+                }
+            }
+            OpKind::BorrowView {
+                root: Root::Value(r),
+                path,
+                mutable: false,
+            } if *r == cur
+                && !path
+                    .iter()
+                    .any(|p| matches!(p, Proj::Index(i) if *i == cur)) =>
+            {
+                let Some(bres) = u_op.result else {
+                    return false;
+                };
+                if func.values[bres].carrier != Carrier::Baseline
+                    || !is_immutable_ref_ty(table, func.values[bres].ty)
+                {
+                    return false;
+                }
+                if sites[bres].is_empty() {
+                    self.leaf_locs.push(loc);
+                    true
+                } else {
+                    self.enqueue(bres, RoKind::ImmRef)
+                }
+            }
+            OpKind::SliceView { ptr, len } if *ptr == cur && *len != cur => {
+                let Some(sres) = u_op.result else {
+                    return false;
+                };
+                if func.values[sres].carrier != Carrier::Baseline
+                    || !is_immutable_ref_ty(table, func.values[sres].ty)
+                {
+                    return false;
+                }
+                if sites[sres].is_empty() {
+                    self.leaf_locs.push(loc);
+                    true
+                } else {
+                    self.enqueue(sres, RoKind::ImmRef)
+                }
+            }
+            OpKind::Cast {
+                kind: CastKind::PointerCoercion | CastKind::Subtype,
+                v: x,
+                to,
+                ..
+            } if *x == cur => {
+                let Some(cres) = u_op.result else {
+                    return false;
+                };
+                if func.values[cres].carrier != Carrier::Baseline
+                    || !is_immutable_ref_ty(table, *to)
+                {
+                    return false;
+                }
+                if sites[cres].is_empty() {
+                    self.leaf_locs.push(loc);
+                    true
+                } else {
+                    self.enqueue(cres, RoKind::ImmRef)
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn collect_closure(&mut self, ctx: ReadonlyCopyCtx<'_>, copy_res: ValueId) -> bool {
+        self.reset(ctx.func.values.len(), copy_res);
+        while let Some((cur, kind)) = self.queue.pop_front() {
+            for &loc in &ctx.sites[cur] {
+                let UseLoc::Op(u_bb, u_oi) = loc else {
+                    return false;
+                };
+                let Some(u_op) = ctx.func.blocks[u_bb].op(u_oi) else {
+                    return false;
+                };
+                self.all_op_locs.push((u_bb, u_oi));
+                let ok = match kind {
+                    RoKind::Value => self.step_value_use(ctx, copy_res, cur, loc, u_op),
+                    RoKind::ImmRef => self.step_imm_ref_use(ctx, cur, loc, u_op),
+                };
+                if !ok {
+                    return false;
+                }
+            }
+        }
+        !self.leaf_locs.is_empty()
+    }
+}
+
+/// Forwards read-only `Field`/`Discriminant` and immutable `BorrowView` chains through
+/// `OpKind::Copy(src)` when `src` cannot be mutated before those reads.
 fn elide_readonly_copies<'cfg>(
     func: &mut FuncMut<'_>,
     table: &TypeTable,
@@ -1435,11 +1826,7 @@ fn elide_readonly_copies<'cfg>(
         let sites = cache.sites(func);
         let mut rewrites: Vec<(ValueId, ValueId)> = Vec::new();
         let mut pending_fresh: Vec<PendingFreshCopy> = Vec::new();
-        let mut visited_stamp: IndexVec<ValueId, u32> = IndexVec::new();
-        let mut stamp = 0u32;
-        let mut queue: VecDeque<ValueId> = VecDeque::new();
-        let mut leaf_locs: Vec<UseLoc> = Vec::new();
-        let mut all_op_locs: Vec<(RBlockId, usize)> = Vec::new();
+        let mut scratch = ReadonlyCopyScratch::new();
 
         for &bb in &cfg.doms.rpo {
             let plain_len = func.blocks[bb].plain_ops.len();
@@ -1457,86 +1844,12 @@ fn elide_readonly_copies<'cfg>(
                     continue;
                 }
 
-                if visited_stamp.is_empty() {
-                    visited_stamp.resize(func.values.len(), 0);
-                }
-                stamp = stamp.wrapping_add(1);
-                if stamp == 0 {
-                    visited_stamp.as_mut_slice().fill(0);
-                    stamp = 1;
-                }
-                queue.clear();
-                leaf_locs.clear();
-                all_op_locs.clear();
-                visited_stamp[copy_res] = stamp;
-                queue.push_back(copy_res);
-                let mut all_readonly = true;
-
-                while let Some(cur) = queue.pop_front() {
-                    for &loc in &sites[cur] {
-                        let UseLoc::Op(u_bb, u_oi) = loc else {
-                            all_readonly = false;
-                            break;
-                        };
-                        let Some(u_op) = func.blocks[u_bb].op(u_oi) else {
-                            all_readonly = false;
-                            break;
-                        };
-                        all_op_locs.push((u_bb, u_oi));
-                        match &u_op.kind {
-                            OpKind::Discriminant(x) if *x == cur => {
-                                leaf_locs.push(loc);
-                            }
-                            OpKind::Field { base, .. } if *base == cur => {
-                                let Some(f_res) = u_op.result else {
-                                    all_readonly = false;
-                                    break;
-                                };
-                                if !table.needs_clone(func.values[f_res].ty) {
-                                    leaf_locs.push(loc);
-                                } else if visited_stamp[f_res] != stamp {
-                                    visited_stamp[f_res] = stamp;
-                                    queue.push_back(f_res);
-                                }
-                            }
-                            OpKind::Move(x) if *x == cur => {
-                                // Never rewrite `OpKind::Move(copy_res)` into `OpKind::Move(src)`,
-                                // which would move `src` and break subsequent uses of `src`.
-                                if cur == copy_res {
-                                    all_readonly = false;
-                                    break;
-                                }
-                                if let Some(m_res) = u_op.result {
-                                    if visited_stamp[m_res] != stamp {
-                                        visited_stamp[m_res] = stamp;
-                                        queue.push_back(m_res);
-                                    }
-                                } else {
-                                    all_readonly = false;
-                                    break;
-                                }
-                            }
-                            OpKind::Drop {
-                                glue: DropGlue::None,
-                                ..
-                            } => {
-                                leaf_locs.push(loc);
-                            }
-                            _ => {
-                                all_readonly = false;
-                                break;
-                            }
-                        }
-                    }
-                    if !all_readonly {
-                        break;
-                    }
-                }
-                if !all_readonly || leaf_locs.is_empty() {
+                if !scratch.collect_closure(ReadonlyCopyCtx { func, table, sites }, copy_res) {
                     continue;
                 }
 
-                if check_barrier_free_from(func, cfg, bb, oi, *src, &all_op_locs).is_some() {
+                if check_barrier_free_from(func, cfg, bb, oi, *src, &scratch.all_op_locs).is_some()
+                {
                     rewrites.push((copy_res, *src));
                 } else {
                     pending_fresh.push(PendingFreshCopy {
@@ -1544,7 +1857,7 @@ fn elide_readonly_copies<'cfg>(
                         oi,
                         copy_res,
                         src: *src,
-                        leaf_locs: leaf_locs.clone(),
+                        leaf_locs: scratch.leaf_locs.clone(),
                     });
                 }
             }
@@ -2641,6 +2954,307 @@ mod tests {
             assert!(matches!(dom_loop, DomLoopInfo::Acyclic));
             assert!(dom_loop.cannot_self_reach_without(&cfg, merge, entry));
             assert!(dom_loop.cannot_self_reach_without(&cfg, left, entry));
+        }
+    }
+
+    fn typed_array_aabb_test_table(
+        f64_ty: TypeId,
+        arr2_ty: TypeId,
+        aabb_ty: TypeId,
+        ref_f64_ty: TypeId,
+    ) -> TypeTable {
+        use std::num::NonZeroU64;
+
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::interns::StrId;
+        use mires_object::jir::semantic::DefinitionId;
+        use mires_object::jir::types::{
+            AdtKind, FieldDescriptor, FieldKey, FloatWidth, JsFacts, JsShape, LayoutFacts,
+            NominalAbi, PinnedBoundary, PointerForm, StructMeta, TypeDescriptor,
+        };
+
+        let mut table = TypeTable::new();
+        table.insert(TypeDescriptor {
+            id: f64_ty,
+            name: None,
+            kind: TypeKind::Float(FloatWidth::F64),
+            layout: LayoutFacts::sized(8, NonZeroU64::new(8).unwrap()),
+            js: JsFacts::plain(f64_ty),
+        });
+        let mut arr_js = JsFacts::plain(arr2_ty);
+        arr_js.is_indirect = true;
+        arr_js.needs_clone = true;
+        table.insert(TypeDescriptor {
+            id: arr2_ty,
+            name: None,
+            kind: TypeKind::Array {
+                element: f64_ty,
+                length: 2,
+            },
+            layout: LayoutFacts::sized(16, NonZeroU64::new(8).unwrap()),
+            js: arr_js,
+        });
+        let mut aabb_js = JsFacts::plain(aabb_ty);
+        aabb_js.is_indirect = true;
+        aabb_js.needs_clone = true;
+        table.insert(TypeDescriptor {
+            id: aabb_ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 600,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: StrId(0),
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: arr2_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Index(1),
+                            ty: arr2_ty,
+                            offset: 16,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(32, NonZeroU64::new(8).unwrap()),
+            js: aabb_js,
+        });
+        let mut ref_f64_js = JsFacts::plain(ref_f64_ty);
+        ref_f64_js.shape = JsShape::Pointer(PointerForm::Slot);
+        table.insert(TypeDescriptor {
+            id: ref_f64_ty,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: f64_ty,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: ref_f64_js,
+        });
+        table
+    }
+
+    #[test]
+    fn typed_array_repeat_multi_copy_and_readonly_borrow_elision() {
+        use mires_object::jir::origin::OriginId;
+        use mires_object::jir::semantic::{
+            AbiSignature, ConstTree, DefinitionId, ItemId, Signature,
+        };
+
+        const O: OriginId = OriginId(0);
+        const F64: TypeId = TypeId(10);
+        const ARR2: TypeId = TypeId(11);
+        const AABB: TypeId = TypeId(12);
+        const REF_F64: TypeId = TypeId(13);
+
+        let table = typed_array_aabb_test_table(F64, ARR2, AABB, REF_F64);
+
+        // 1. `p = Repeat(0.0, 2); c1 = Copy(p); c2 = Copy(p); aabb = Aggregate(c1, c2)`:
+        //    `c2` (final copy of fresh `Repeat`) must promote to `Move(p)`, leaving only 1 `Copy`.
+        {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 0,
+                        local_hash: 601,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: vec![F64],
+                    result: AABB,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let zero = b.param(F64, O);
+            let p = b.op(entry, OpKind::Repeat { v: zero, count: 2 }, ARR2, O);
+            let c1 = b.op(entry, OpKind::Copy(p), ARR2, O);
+            let c2 = b.op(entry, OpKind::Copy(p), ARR2, O);
+            let aabb = b.op(
+                entry,
+                OpKind::Aggregate {
+                    ty: AABB,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![c1, c2],
+                },
+                AABB,
+                O,
+            );
+            b.terminate(entry, RTerm::Return(Some(aabb)));
+            let mut func = b.finish();
+            func.verify(&table).expect("pre verify");
+            let cfg = Cfg::of(&func);
+            let mut reach = None;
+            let mut ref_cache = RefTypeCache::default();
+            let mut cache = CopyElideCache::new();
+            let (changed, _) = FuncMut::track(&mut func, |fm| {
+                elide_dead_copies_filtered(
+                    fm,
+                    &table,
+                    &cfg,
+                    &mut reach,
+                    &mut ref_cache,
+                    &mut cache,
+                    false,
+                )
+                .0
+            });
+            assert!(
+                changed,
+                "final Copy of Repeat [f64; 2] must promote to Move"
+            );
+            func.verify(&table).expect("post verify");
+            assert!(matches!(func.blocks[entry].plain_ops[1].kind, OpKind::Copy(v) if v == p));
+            assert!(matches!(func.blocks[entry].plain_ops[2].kind, OpKind::Move(v) if v == p));
+        }
+
+        // 2. Projected `BorrowView(Value(p), [ConstantIndex(0)], false) -> Deref` strictly before
+        //    `c = Copy(p)` allows promoting `c` to `Move(p)`, while a borrow used AFTER `c` keeps
+        //    `Copy(p)`.
+        for read_after_copy in [false, true] {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 0,
+                        local_hash: if read_after_copy { 603 } else { 602 },
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: vec![F64],
+                    result: ARR2,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let zero = b.param(F64, O);
+            let p = b.op(entry, OpKind::Repeat { v: zero, count: 2 }, ARR2, O);
+            let r = b.op(
+                entry,
+                OpKind::BorrowView {
+                    root: Root::Value(p),
+                    path: vec![Proj::ConstantIndex {
+                        offset: 0,
+                        min_length: 2,
+                        from_end: false,
+                    }],
+                    mutable: false,
+                },
+                REF_F64,
+                O,
+            );
+            if !read_after_copy {
+                let _d = b.op(entry, OpKind::Deref(r), F64, O);
+            }
+            let c = b.op(entry, OpKind::Copy(p), ARR2, O);
+            if read_after_copy {
+                let _d = b.op(entry, OpKind::Deref(r), F64, O);
+            }
+            b.terminate(entry, RTerm::Return(Some(c)));
+            let mut func = b.finish();
+            func.verify(&table).expect("pre verify");
+            let cfg = Cfg::of(&func);
+            let mut reach = None;
+            let mut ref_cache = RefTypeCache::default();
+            let mut cache = CopyElideCache::new();
+            let (changed, _) = FuncMut::track(&mut func, |fm| {
+                elide_dead_copies_filtered(
+                    fm,
+                    &table,
+                    &cfg,
+                    &mut reach,
+                    &mut ref_cache,
+                    &mut cache,
+                    false,
+                )
+                .0
+            });
+            func.verify(&table).expect("post verify");
+            assert_eq!(
+                changed, !read_after_copy,
+                "read_after_copy={read_after_copy}: Copy promotion mismatch"
+            );
+        }
+
+        // 3. `elide_readonly_copies` forwards `BorrowView(Value(copy), [ConstantIndex(1)], false) ->
+        //    Deref` directly onto `src`.
+        {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 0,
+                        local_hash: 604,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    arguments: vec![ARR2],
+                    result: F64,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let src = b.param(ARR2, O);
+            let _dummy = b.op(entry, OpKind::Const(ConstTree::Unit), F64, O);
+            let copy = b.op(entry, OpKind::Copy(src), ARR2, O);
+            let r = b.op(
+                entry,
+                OpKind::BorrowView {
+                    root: Root::Value(copy),
+                    path: vec![Proj::ConstantIndex {
+                        offset: 1,
+                        min_length: 2,
+                        from_end: false,
+                    }],
+                    mutable: false,
+                },
+                REF_F64,
+                O,
+            );
+            let x = b.op(entry, OpKind::Deref(r), F64, O);
+            b.terminate(entry, RTerm::Return(Some(x)));
+            let mut func = b.finish();
+            func.verify(&table).expect("pre verify");
+            let cfg = Cfg::of(&func);
+            let mut reach = None;
+            let mut ref_cache = RefTypeCache::default();
+            let mut cache = CopyElideCache::new();
+            let (changed, _) = FuncMut::track(&mut func, |fm| {
+                elide_readonly_copies(fm, &table, &cfg, &mut reach, &mut ref_cache, &mut cache)
+            });
+            assert!(
+                changed,
+                "elide_readonly_copies must forward BorrowView -> Deref"
+            );
+            func.verify(&table).expect("post verify");
+            assert!(matches!(
+                func.blocks[entry].plain_ops[2].kind,
+                OpKind::BorrowView {
+                    root: Root::Value(v),
+                    mutable: false,
+                    ..
+                } if v == src
+            ));
         }
     }
 }

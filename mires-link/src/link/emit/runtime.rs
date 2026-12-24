@@ -8,8 +8,8 @@ use mires_jsast::artifact::{Artifact, ArtifactKind};
 
 use crate::diag::Sink;
 use crate::item::{ItemKind, ItemMap, JsName, LinkItem, Linkage};
-use crate::jir::semantic::{BodySemantic, CallSemantic, HostPayload, Terminator};
-use crate::jir::types::{RepresentationCandidate, TypeId, TypeKind, TypeTable};
+use crate::jir::semantic::{BodySemantic, CallSemantic, Callee, HostPayload, Terminator};
+use crate::jir::types::{BoundaryKind, RepresentationCandidate, TypeId, TypeKind, TypeTable};
 use crate::jsast;
 use crate::jslex::TokenKind;
 use crate::opts::Opts;
@@ -159,13 +159,120 @@ fn is_primitive_or_zst(table: &TypeTable, ty: TypeId) -> bool {
     )
 }
 
+fn is_byte_ptr(table: &TypeTable, ty: TypeId) -> bool {
+    let peeled = table.peeled(ty);
+    matches!(
+        table.get(peeled).map(|d| &d.kind),
+        Some(TypeKind::RawPointer { pointee, .. })
+            if table.byte_element(table.peeled(*pointee))
+                || matches!(
+                    table.get(table.peeled(*pointee)).map(|d| &d.kind),
+                    Some(TypeKind::Integer {
+                        signed: false,
+                        width: mires_object::jir::types::IntWidth::W8,
+                    })
+                )
+    )
+}
+
+/// Whether `call` invokes the runtime CSPRNG primitive `js_getrandom_bytes(ptr: *mut u8, len) -> u32`,
+/// which only writes raw bytes into `ptr` and returns a `u32` status code without ever observing
+/// `Symbol("mires.box")` on any Rust aggregate.
+fn is_js_getrandom_bytes_call(
+    interns: &crate::jir::Interns,
+    call: &mires_object::jir::semantic::Call,
+) -> bool {
+    let is_named = match &call.callee {
+        Callee::Runtime { member, .. } => interns.str(*member) == Some("js_getrandom_bytes"),
+        Callee::Foreign { symbol, .. } => interns.str(*symbol) == Some("js_getrandom_bytes"),
+        Callee::Direct(target) => interns.str(target.link_name) == Some("js_getrandom_bytes"),
+        Callee::Indirect { .. }
+        | Callee::Virtual { .. }
+        | Callee::Intrinsic { .. }
+        | Callee::Nop => false,
+    };
+    if !is_named || call.arguments.len() != 2 {
+        return false;
+    }
+    let types = &interns.types;
+    is_primitive_or_zst(types, call.destination.ty)
+        && is_byte_ptr(types, call.arguments[0].ty)
+        && is_primitive_or_zst(types, call.arguments[1].ty)
+}
+
+fn is_opaque_host_handle(table: &TypeTable, ty: TypeId) -> bool {
+    let check = |t: TypeId| {
+        table.get(t).is_some_and(|d| {
+            !d.js.is_indirect
+                && matches!(
+                    d.boundary_kind(),
+                    BoundaryKind::HostAny
+                        | BoundaryKind::JsString
+                        | BoundaryKind::JsObject
+                        | BoundaryKind::JsArray
+                        | BoundaryKind::JsUint8Array
+                        | BoundaryKind::JsFn
+                        | BoundaryKind::Promise
+                        | BoundaryKind::TypedPromise
+                        | BoundaryKind::Opaque
+                        | BoundaryKind::DisposableCallback
+                        | BoundaryKind::JsCallback
+                )
+        })
+    };
+    check(ty) || check(table.peeled(ty))
+}
+
+fn is_box_sym_safe_host_ty(table: &TypeTable, ty: TypeId, depth: u8) -> bool {
+    if is_primitive_or_zst(table, ty) || is_opaque_host_handle(table, ty) {
+        return true;
+    }
+    if depth >= 3 {
+        return false;
+    }
+    let peeled = table.peeled(ty);
+    let Some(desc) = table.get(peeled) else {
+        return false;
+    };
+    match &desc.kind {
+        TypeKind::Reference {
+            pointee,
+            mutable: false,
+        } => {
+            matches!(
+                table.get(table.peeled(*pointee)).map(|d| &d.kind),
+                Some(TypeKind::Str)
+            ) || is_opaque_host_handle(table, *pointee)
+        }
+        TypeKind::Adt {
+            kind: mires_object::jir::types::AdtKind::Enum { variants, .. },
+            ..
+        } if !desc.js.is_indirect
+            && desc.boundary_kind() == BoundaryKind::Option
+            && variants.len() == 2 =>
+        {
+            let non_zst_fields: Vec<TypeId> = variants
+                .iter()
+                .flat_map(|v| v.fields.iter().map(|f| f.ty))
+                .filter(|&fty| !table.is_zst(fty))
+                .collect();
+            non_zst_fields.len() <= 1
+                && non_zst_fields
+                    .into_iter()
+                    .all(|fty| is_box_sym_safe_host_ty(table, fty, depth + 1))
+        }
+        _ => false,
+    }
+}
+
 /// Whether a JIR call is a `Host(Block | Extern)` call whose arguments or return value could pass
-/// or receive a non-primitive JS object (allowing external JS to observe an enumerable
-/// `Symbol("mires.box")` property via `{ ...obj }` or `assert.deepStrictEqual`). Pure
-/// scalar/ZST host calls (such as `RandomState` entropy or `performance.now()`) cannot expose any
-/// boxed Rust aggregate.
+/// or receive a non-primitive Rust aggregate by identity (allowing external JS to observe an
+/// enumerable `Symbol("mires.box")` property via `{ ...obj }` or `assert.deepStrictEqual`). Pure
+/// scalar/ZST/opaque-host-handle calls (such as `RandomState` entropy, `js_getrandom_bytes`,
+/// `performance.now()`, or React/DOM `#[js_extern]` handle calls) cannot expose any boxed Rust
+/// aggregate.
 pub(crate) fn host_call_may_expose_box_sym(
-    types: Option<&TypeTable>,
+    interns: Option<&crate::jir::Interns>,
     call: &mires_object::jir::semantic::Call,
 ) -> bool {
     if !matches!(
@@ -174,19 +281,24 @@ pub(crate) fn host_call_may_expose_box_sym(
     ) {
         return false;
     }
-    let Some(types) = types else {
+    let Some(interns) = interns else {
         return true;
     };
-    !is_primitive_or_zst(types, call.destination.ty)
+    if is_js_getrandom_bytes_call(interns, call) {
+        return false;
+    }
+    let types = &interns.types;
+    !is_box_sym_safe_host_ty(types, call.destination.ty, 0)
         || call
             .arguments
             .iter()
-            .any(|arg| !is_primitive_or_zst(types, arg.ty))
+            .any(|arg| !is_box_sym_safe_host_ty(types, arg.ty, 0))
 }
 
 /// Whether `ty` crossing an external JS↔Rust entry boundary is guaranteed to be a JS primitive,
-/// `undefined`, or a freshly-marshaled JS string/array/null containing only safe values (never a
-/// Rust aggregate/object passed by identity that could enter `_boxes` / `_offset0_of` and have an
+/// `undefined`, an opaque JS host handle (`JsValue`/`JsObject`/`#[js_opaque]`), or a
+/// freshly-marshaled JS string/array/null containing only safe values (never a Rust
+/// aggregate/object passed by identity that could enter `_boxes` / `_offset0_of` and have an
 /// enumerable Symbol property observed via `assert.deepStrictEqual` or `{ ...obj }`).
 fn is_box_sym_safe_boundary_ty(table: &TypeTable, ty: TypeId, is_wrapped_js_export: bool) -> bool {
     is_box_sym_safe_boundary_ty_at(table, ty, is_wrapped_js_export, 0)
@@ -198,7 +310,7 @@ fn is_box_sym_safe_boundary_ty_at(
     is_wrapped_js_export: bool,
     depth: u8,
 ) -> bool {
-    if is_primitive_or_zst(table, ty) {
+    if is_primitive_or_zst(table, ty) || is_opaque_host_handle(table, ty) {
         return true;
     }
     if !is_wrapped_js_export || depth >= 4 {
@@ -298,7 +410,13 @@ pub(in super::super) fn select_box_sym_mode_with_prescan(
     let mut by_name: Option<BTreeMap<&str, &LinkItem>> = None;
     let mut saw_verified_entry = false;
     for &item in items {
-        if item.kind == ItemKind::Import && item.name.as_str() != SHIM_NAMESPACE {
+        if item.kind == ItemKind::Import
+            && item.name.as_str() != SHIM_NAMESPACE
+            && !matches!(
+                item.synthesized,
+                Some(mires_object::item::SynthesizedItem::ExternImport { .. })
+            )
+        {
             return BoxSymMode::NonEnumerable;
         }
         if !skip_body_scan {
@@ -309,14 +427,14 @@ pub(in super::super) fn select_box_sym_mode_with_prescan(
                 ) {
                     return BoxSymMode::NonEnumerable;
                 }
-                let types = item.jir.interns().map(|i| &i.types);
+                let interns = item.jir.interns();
                 let has_host_block_or_extern = match body_ref {
                     crate::item::BodyRef::EvictedFn(header) => header.has_host_block_or_extern,
                     crate::item::BodyRef::Decoded(body) => body.as_fn().is_some_and(|fn_body| {
                         fn_body.blocks.iter().any(|block| {
                             matches!(
                                 &block.terminator,
-                                Terminator::Call(call) if host_call_may_expose_box_sym(types, call)
+                                Terminator::Call(call) if host_call_may_expose_box_sym(interns, call)
                             )
                         })
                     }),
@@ -1207,5 +1325,242 @@ pub(in super::super) fn shim_import(opts: &Opts, shim_module: &str) -> LinkItem 
         optimization: Default::default(),
         allocator_provider: Default::default(),
         jir: Default::default(),
+    }
+}
+
+#[cfg(test)]
+mod box_sym_import_tests {
+    use super::*;
+    use mires_object::index_vec::IndexVec;
+    use mires_object::item::SynthesizedItem;
+    use mires_object::jir::interns::Interns;
+    use mires_object::jir::semantic::{
+        AbiSignature, Body, BodySemantic, CallSemantic, DefinitionId, FnBody, HostPayload, ItemId,
+        Signature,
+    };
+    use mires_object::jir::types::{
+        AdtKind, IntWidth, JsFacts, LayoutFacts, NominalAbi, PinnedBoundary, StructBoundaryKind,
+        StructMeta, TypeDescriptor, TypeId, TypeKind,
+    };
+
+    #[test]
+    fn extern_import_with_opaque_host_handles_allows_fast_direct_and_agg_fails_closed() {
+        let mut interns = Interns::new();
+        let t_u32 = TypeId(1);
+        let t_host_any = TypeId(2);
+        let t_js_obj = TypeId(3);
+        let t_agg = TypeId(4);
+        let t_ref_agg = TypeId(5);
+        let t_ref_js_obj = TypeId(6);
+        let nz4 = std::num::NonZeroU64::new(4).unwrap();
+        let host_name = interns.intern_str("HostAny");
+        let obj_name = interns.intern_str("JsObject");
+        let agg_name = interns.intern_str("RustAgg");
+
+        interns.types.insert(TypeDescriptor {
+            id: t_u32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(t_u32),
+        });
+        for (tid, local_hash, name, boundary_kind, is_indirect) in [
+            (t_host_any, 1, host_name, StructBoundaryKind::HostAny, false),
+            (t_js_obj, 2, obj_name, StructBoundaryKind::JsObject, false),
+            (t_agg, 3, agg_name, StructBoundaryKind::None, true),
+        ] {
+            interns.types.insert(TypeDescriptor {
+                id: tid,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name,
+                        fields: IndexVec::new(),
+                        meta: StructMeta {
+                            boundary_kind,
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(4, nz4),
+                js: JsFacts {
+                    is_indirect,
+                    ..JsFacts::plain(tid)
+                },
+            });
+        }
+        for (tid, pointee) in [(t_ref_agg, t_agg), (t_ref_js_obj, t_js_obj)] {
+            interns.types.insert(TypeDescriptor {
+                id: tid,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee,
+                    mutable: false,
+                },
+                layout: LayoutFacts::sized(4, nz4),
+                js: JsFacts::plain(tid),
+            });
+        }
+
+        let ext_sym = interns.intern_str("react_createElement");
+        let mk_extern_call = |arg_ty: TypeId, ret_ty: TypeId| mires_object::jir::semantic::Call {
+            callee: mires_object::jir::semantic::Callee::Runtime {
+                member: ext_sym,
+                sysroot: false,
+            },
+            arguments: vec![mires_object::jir::semantic::Operand {
+                kind: mires_object::jir::semantic::OperandKind::Copy(
+                    mires_object::jir::semantic::Place {
+                        local: mires_object::jir::semantic::LocalId(1),
+                        projection: Vec::new(),
+                        ty: arg_ty,
+                    },
+                ),
+                ty: arg_ty,
+            }],
+            destination: mires_object::jir::semantic::Place {
+                local: mires_object::jir::semantic::LocalId(0),
+                projection: Vec::new(),
+                ty: ret_ty,
+            },
+            target: None,
+            unwind: mires_object::jir::semantic::Unwind::Continue,
+            semantic: CallSemantic::Host(HostPayload::Extern(mires_object::jir::interns::BytesId(
+                0,
+            ))),
+            track_caller: mires_object::jir::origin::CallerLocation::None,
+        };
+
+        // Opaque host handle (&JsObject -> HostAny) does not expose `_box_sym`.
+        assert!(!host_call_may_expose_box_sym(
+            Some(&interns),
+            &mk_extern_call(t_ref_js_obj, t_host_any)
+        ));
+        // Unmarshaled Rust aggregate (&RustAgg -> HostAny) MUST fail closed.
+        assert!(host_call_may_expose_box_sym(
+            Some(&interns),
+            &mk_extern_call(t_ref_agg, t_host_any)
+        ));
+
+        let interns_arc = std::sync::Arc::new(interns);
+        let mk_entry = |arg_ty: TypeId, ret_ty: TypeId| {
+            let body = Body::Function(FnBody {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 99,
+                    },
+                    instantiation: 0,
+                },
+                signature: Signature {
+                    arguments: vec![arg_ty],
+                    result: ret_ty,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+            });
+            let mut item = LinkItem {
+                name: JsName::new("App".to_owned()),
+                kind: ItemKind::Fn,
+                js: String::new(),
+                refs: BTreeSet::new(),
+                zombies: Vec::new(),
+                linkage: Linkage::exported(JsName::new("App".to_owned())),
+                debug_path: String::new(),
+                crate_name: "app".to_owned(),
+                synthesized: None,
+                map: ItemMap::default(),
+                dts: None,
+                optimization: Default::default(),
+                allocator_provider: Default::default(),
+                jir: crate::item::LinkJir::Synthesized,
+            };
+            item.jir = crate::item::LinkJir::from_decoded(
+                crate::jir::ItemSummary::synthetic_available(JsName::new("App".to_owned()), None),
+                body,
+                crate::jir::OriginTable::empty(agg_name),
+                std::sync::Arc::clone(&interns_arc),
+            );
+            item
+        };
+        let react_import = LinkItem {
+            name: JsName::new("react_ext".to_owned()),
+            kind: ItemKind::Import,
+            js: "import { createElement as react_ext } from \"react\";".to_owned(),
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: Linkage::fixed(JsName::new("react_ext".to_owned())),
+            debug_path: "react".to_owned(),
+            crate_name: "generated".to_owned(),
+            synthesized: Some(SynthesizedItem::ExternImport {
+                exported_name: "createElement".to_owned(),
+                module: "react".to_owned(),
+            }),
+            map: ItemMap::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: Default::default(),
+            jir: Default::default(),
+        };
+        let raw_import = LinkItem {
+            synthesized: None,
+            ..react_import.clone()
+        };
+
+        let opts = Opts::default().with_optimizer(crate::opts::OptimizerConfig::on());
+        let ok_entry = mk_entry(t_js_obj, t_host_any);
+        let bad_entry = mk_entry(t_agg, t_u32);
+
+        assert_eq!(
+            select_box_sym_mode_with_prescan(
+                &opts,
+                1,
+                &[&ok_entry, &react_import],
+                false,
+                None,
+                crate::link::BoxSymPrescan::BodiesSafe,
+            ),
+            BoxSymMode::FastDirect,
+            "typed ExternImport + opaque host handle entry must allow FastDirect"
+        );
+        assert_eq!(
+            select_box_sym_mode_with_prescan(
+                &opts,
+                1,
+                &[&bad_entry, &react_import],
+                false,
+                None,
+                crate::link::BoxSymPrescan::BodiesSafe,
+            ),
+            BoxSymMode::NonEnumerable,
+            "Rust aggregate entry with ExternImport must fail closed to NonEnumerable"
+        );
+        assert_eq!(
+            select_box_sym_mode_with_prescan(
+                &opts,
+                1,
+                &[&ok_entry, &raw_import],
+                false,
+                None,
+                crate::link::BoxSymPrescan::BodiesSafe,
+            ),
+            BoxSymMode::NonEnumerable,
+            "unsynthesized opaque JS import must stay fail-closed to NonEnumerable"
+        );
     }
 }

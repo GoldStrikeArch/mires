@@ -824,8 +824,10 @@ impl<'a> KeyedPassState<'a> {
             return None;
         };
         let heap = self.heap;
+        let rcfree = &self.facts.committed_rcfree;
         let outcome = try_rewrite_func_with_interns(func_mut, &next_interns, |candidate| {
-            apply_planned_keyed_sites(candidate, &next_interns, heap, &ids, &planned).map(|()| {
+            apply_planned_keyed_sites(candidate, &next_interns, heap, rcfree, &ids, &planned).map(
+                |()| {
                 (
                     (),
                     Evidence::StructuralOnly(
@@ -863,8 +865,10 @@ impl<'a> KeyedPassState<'a> {
                 continue;
             };
             let heap = self.heap;
+            let rcfree = &self.facts.committed_rcfree;
             let outcome = try_rewrite_func_with_interns(func_mut, &next_interns, |candidate| {
-                apply_keyed_callee_cache(candidate, &next_interns, heap, &ids, plan).map(|()| {
+                apply_keyed_callee_cache(candidate, &next_interns, heap, rcfree, &ids, plan).map(
+                    |()| {
                     (
                         (),
                         Evidence::StructuralOnly(
@@ -939,11 +943,13 @@ impl<'a> KeyedPassState<'a> {
                 continue;
             };
             let heap = self.heap;
+            let rcfree = &self.facts.committed_rcfree;
             let outcome = try_rewrite_func_with_interns(func_mut, &next_interns, |candidate| {
                 apply_list_owners_to_component(
                     candidate,
                     &next_interns,
                     heap,
+                    rcfree,
                     &ids,
                     &effective_owners,
                 )

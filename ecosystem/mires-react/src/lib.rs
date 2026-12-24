@@ -18,7 +18,9 @@ mod memo_cache;
 mod native_arena;
 pub mod prelude;
 pub mod primitives;
+#[cfg(feature = "ssr")]
 pub mod server;
+#[cfg(feature = "ssr")]
 mod ssr;
 pub mod style;
 
@@ -46,6 +48,7 @@ pub use hooks::{
     Memo, NodeRef, Ref, State, StateSetter, TransitionStarter,
 };
 pub use primitives::{suspense, ErrorBoundary, IntoErrorFallback, Suspense};
+#[cfg(feature = "ssr")]
 pub use server::{render_to_static_markup, render_to_string, SsrHtml};
 pub use style::{Classes, IntoClassPart, IntoStyle, Style};
 
@@ -84,6 +87,7 @@ mod tests {
         assert_eq!(size_of::<Context<String>>(), size_of::<HostHandle>());
         assert_eq!(size_of::<Root>(), size_of::<HostHandle>());
         assert_eq!(size_of::<RestProps>(), size_of::<HostHandle>());
+        #[cfg(feature = "ssr")]
         assert_eq!(size_of::<SsrHtml>(), size_of::<JsValue>());
         assert_eq!(
             size_of::<crate::__private::MemoCache>(),
@@ -503,8 +507,11 @@ mod tests {
             root.unmount();
             let _hydrated = hydrate_root(container, el);
 
-            let _html: String = render_to_string(el);
-            let _static_html: String = render_to_static_markup(el);
+            #[cfg(feature = "ssr")]
+            {
+                let _html: String = render_to_string(el);
+                let _static_html: String = render_to_static_markup(el);
+            }
 
             let props = crate::__private::props_new();
             crate::__private::props_set(&props, "id", "app");
@@ -651,15 +658,18 @@ mod tests {
 
             let _ = crate::__private::set_fresh_element_key(el, key);
             let _ = crate::__private::clone_element_with_key(el, key);
-            let frag: SsrHtml = crate::__private::ssr_add(
-                crate::__private::ssr_html_from_str("<div"),
-                crate::__private::ssr_add(
-                    crate::__private::ssr_attr_normal(" class=\"", "a"),
-                    crate::__private::ssr_child(42_i32),
-                ),
-            );
-            let _ = crate::__private::ssr_html_element(frag);
-            let _ = crate::__private::ssr_html_node(frag);
+            #[cfg(feature = "ssr")]
+            {
+                let frag: SsrHtml = crate::__private::ssr_add(
+                    crate::__private::ssr_html_from_str("<div"),
+                    crate::__private::ssr_add(
+                        crate::__private::ssr_attr_normal(" class=\"", "a"),
+                        crate::__private::ssr_child(42_i32),
+                    ),
+                );
+                let _ = crate::__private::ssr_html_element(frag);
+                let _ = crate::__private::ssr_html_node(frag);
+            }
 
             let _raw_type_check: Option<RawExportProps<CustomStruct>> = None;
             crate::__private::assert_props_object(raw);

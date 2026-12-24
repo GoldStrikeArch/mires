@@ -14,6 +14,7 @@ use crate::jir::semantic::{CastKind, TypeId};
 use crate::lower::js::host::ItemIndex;
 use crate::opt::memo_slots::call_host_intrinsic;
 
+use super::super::analysis::{is_react_element_ctor_call, ElementCtorHelper};
 use super::super::common::*;
 use super::super::MAX_INTERPROC_CALLBACK_STATES;
 use super::helpers::{is_direct_react_element_objlit, is_js_callback_wrapper, js_arg_method_name};
@@ -58,6 +59,7 @@ pub(super) struct CallbackAuditCtx<'a> {
     pub(super) owner_cache_aliases: &'a BTreeSet<ValueId>,
     pub(super) owner_slot_gets: &'a BTreeMap<usize, Vec<ValueId>>,
     pub(super) private_caches: &'a PrivateCacheIndex,
+    pub(super) element_ctors: &'a BTreeMap<JsName, ElementCtorHelper>,
 }
 
 /// Fail-closed interprocedural escape audit proving that a `Callback` `HostBox` stored in
@@ -400,7 +402,10 @@ impl<'a> EventOnlyCallbackAuditor<'a> {
         if let Some(intrinsic) = call_host_intrinsic(op, cur.interns) {
             return self.step_intrinsic(cur, bi, oi, op, intrinsic, args);
         }
-        if is_jsx_element_creation_call(op, cur.interns) && cur.track.is_flat_js() {
+        if (is_jsx_element_creation_call(op, cur.interns)
+            || is_react_element_ctor_call(op, cur.interns, self.ctx.element_ctors))
+            && cur.track.is_flat_js()
+        {
             return true;
         }
         // Any React hook or other `HostPayload::Extern` / `Block` -> REJECT!

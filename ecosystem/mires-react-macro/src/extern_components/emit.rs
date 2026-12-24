@@ -319,6 +319,19 @@ pub(super) fn emit_extern_component(
     let spread_method = emit_extern_spread_method(&layout);
     let build_impl = emit_extern_build_impl(&layout);
     let render_methods = emit_extern_render_methods(&getter_ident);
+    #[cfg(feature = "ssr")]
+    let ssr_render_method = quote! {
+        #[doc(hidden)]
+        #[inline]
+        #[allow(dead_code, reason = "external npm components fall back to react-dom/server during SSR")]
+        pub fn __mires_ssr_render(
+            _props: (::mires_react::__private::mires::JsObject, bool),
+        ) -> ::mires_react::__private::SsrHtml {
+            ::mires_react::__private::ssr_bailout()
+        }
+    };
+    #[cfg(not(feature = "ssr"))]
+    let ssr_render_method = quote! {};
 
     Ok(quote! {
         #(#cfg_attrs)*
@@ -399,14 +412,7 @@ pub(super) fn emit_extern_component(
                 }
             }
 
-            #[doc(hidden)]
-            #[inline]
-            #[allow(dead_code, reason = "external npm components fall back to react-dom/server during SSR")]
-            pub fn __mires_ssr_render(
-                _props: (::mires_react::__private::mires::JsObject, bool),
-            ) -> ::mires_react::__private::SsrHtml {
-                ::mires_react::__private::ssr_bailout()
-            }
+            #ssr_render_method
         }
     })
 }

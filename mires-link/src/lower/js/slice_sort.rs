@@ -106,14 +106,88 @@ fn validate_slice_sort_sig<'a>(
     })
 }
 
-fn resolve_slice_sort_cmp_name(
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct OrderingCmpRepr {
+    /// Exact finite JS number for `core::cmp::Ordering::Less` (`-1.0` for `Number`, `0.0` for `IntTag`).
+    less: f64,
+    /// Exact finite JS number for `core::cmp::Ordering::Equal` (`0.0` for `Number`, `1.0` for `IntTag`).
+    equal: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SliceSortCmpKind {
+    /// Standard 2-way `is_less(a, b) -> bool` comparator.
+    /// Never wrap into `Array.prototype.sort` (empirical V8 regression: 1.25-2.01x slower).
+    Bool,
+    /// 3-way `core::cmp::Ordering` comparator returning a strictly increasing numeric encoding
+    /// `(less < equal < greater)`.
+    Ordering(OrderingCmpRepr),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SliceSortElemArgMode {
+    /// Comparator expects canonical `&T` representation (direct element value iff `is_indirect`,
+    /// otherwise a `{ $b, $o }` slot record).
+    Canonical,
+    /// Phase-B `abi_flat` flattened both immutable `&T` element parameters to
+    /// `FlatParamKind::ScalarRef { access: ScalarRefAccess::ReadOnly }`, so the comparator
+    /// accepts raw direct element values `(a, b)` even when `!is_indirect`.
+    DirectValue,
+}
+
+struct ResolvedSliceSortCmp {
+    name: String,
+    item: mires_object::jir::semantic::ItemId,
+    kind: SliceSortCmpKind,
+    elem_arg_mode: SliceSortElemArgMode,
+}
+
+fn classify_ordering_cmp_repr(
+    table: &mires_object::jir::types::TypeTable,
+    interns: &mires_object::jir::interns::Interns,
+    ret_ty: mires_object::jir::types::TypeId,
+) -> Option<OrderingCmpRepr> {
+    use mires_object::jir::types::{EnumRepr, SpecializedEnumRepr, WireEnumRepr};
+
+    let peeled = table.peeled(ret_ty);
+    if !matches!(
+        table.enum_repr(peeled),
+        Some(
+            EnumRepr::Wire(WireEnumRepr::Number { .. })
+                | EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: true })
+        )
+    ) {
+        return None;
+    }
+    if super::value::enum_variants(table, peeled).len() != 3 {
+        return None;
+    }
+    let ord = super::value::OrderingExprs::from_type(table, interns, peeled)?;
+    let (Expr::Num(less), Expr::Num(equal), Expr::Num(greater)) =
+        (ord.less, ord.equal, ord.greater)
+    else {
+        return None;
+    };
+    if !less.is_finite() || !equal.is_finite() || !greater.is_finite() {
+        return None;
+    }
+    if !(less < equal && equal < greater) {
+        return None;
+    }
+    Some(OrderingCmpRepr { less, equal })
+}
+
+fn resolve_slice_sort_cmp(
     input: &LowerInput<'_>,
     func: &Func,
     phase: LoweringPhase<'_>,
     capture_count: usize,
-) -> Option<String> {
+    elem_ty: mires_object::jir::types::TypeId,
+) -> Option<ResolvedSliceSortCmp> {
+    use crate::plan::abi_flat::{FlatParam, FlatParamKind, ScalarRefAccess};
     use mires_jir_ssa::repr::{OpKind, RCallee};
     use mires_object::jir::semantic::{CallSemantic, StandardOperation};
+    use mires_object::jir::types::TypeKind;
 
     let mut cmp_target = None;
     'search: for block in &func.blocks {
@@ -125,48 +199,242 @@ fn resolve_slice_sort_cmp_name(
                 ..
             } = &op.kind
             {
-                cmp_target = Some((*item, *link_name, args.clone()));
+                cmp_target = Some((*item, *link_name, args.clone(), op.result));
                 break 'search;
             }
         }
     }
-    let (cmp_item, cmp_link_name, cmp_args) = cmp_target?;
+    let (cmp_item, cmp_link_name, cmp_args, cmp_result) = cmp_target?;
     // Verify `SliceSortCmp` expects the exact 1:1 capture parameters from `SliceSort` followed by
     // `(a, b)` and has no Phase-C JS parameter lane splits so flattened comparator signatures
-    // never mismatch arity or argument order.
-    let cmp_physical_ok = phase
+    // never mismatch arity or argument order. When `abi_flat` flattened both immutable `&T`
+    // element parameters to `ScalarRef { access: ReadOnly }` on a direct (`!is_indirect`)
+    // `UnsafeCell`-free element type, pass raw element values `(a, b)` directly without scratch
+    // `{ $b, $o }` slots.
+    let elem_arg_mode = match phase
         .abi()
         .and_then(|abi| abi.plan().call_signature(cmp_item))
-        .is_none_or(|sig| {
-            is_flat_single_lane_sig(sig)
-                && sig.params.len() >= 2
-                && sig.params[sig.params.len() - 2..]
-                    .iter()
-                    .all(Option::is_none)
-        });
-    if !cmp_physical_ok {
-        return None;
-    }
+    {
+        None => SliceSortElemArgMode::Canonical,
+        Some(sig) => {
+            if !is_flat_single_lane_sig(sig) || sig.params.len() < 2 {
+                return None;
+            }
+            match &sig.params[sig.params.len() - 2..] {
+                [None, None] => SliceSortElemArgMode::Canonical,
+                [Some(FlatParam {
+                    ty: a_ty,
+                    kind:
+                        FlatParamKind::ScalarRef {
+                            access: ScalarRefAccess::Shared,
+                        }
+                        | FlatParamKind::DirectRef { mutable: false },
+                }), Some(FlatParam {
+                    ty: b_ty,
+                    kind:
+                        FlatParamKind::ScalarRef {
+                            access: ScalarRefAccess::Shared,
+                        }
+                        | FlatParamKind::DirectRef { mutable: false },
+                })] if *a_ty == elem_ty
+                    && *b_ty == elem_ty
+                    && !input.table.is_indirect(elem_ty)
+                    && !elem_contains_unsafe_cell(input.table, input.interns, elem_ty) =>
+                {
+                    SliceSortElemArgMode::DirectValue
+                }
+                _ => return None,
+            }
+        }
+    };
     let cmp_args_ok = if capture_count == 1 && cmp_args.is_empty() {
-        true
+        elem_arg_mode == SliceSortElemArgMode::Canonical
     } else {
         cmp_args.len() == capture_count + 2
             && slice_sort_capture_args_match_params(func, input.table, &cmp_args[..capture_count])
+            && (elem_arg_mode == SliceSortElemArgMode::Canonical
+                || (func.ty(cmp_args[capture_count]) == Some(elem_ty)
+                    && func.ty(cmp_args[capture_count + 1]) == Some(elem_ty)))
     };
     if !cmp_args_ok {
         return None;
     }
-    match input.call_retargets.get(&cmp_item) {
-        Some(name) => Some(name.as_str().to_owned()),
-        None => input.interns.str(cmp_link_name).map(str::to_owned),
-    }
+    let ret_ty = cmp_result
+        .and_then(|r| func.ty(r))
+        .or_else(|| input.plans.items.get(&cmp_item).and_then(|e| e.result));
+    let kind = match ret_ty {
+        None => SliceSortCmpKind::Bool,
+        Some(ty)
+            if matches!(
+                input.table.get(input.table.peeled(ty)).map(|d| &d.kind),
+                Some(TypeKind::Bool)
+            ) =>
+        {
+            SliceSortCmpKind::Bool
+        }
+        Some(ty) => {
+            SliceSortCmpKind::Ordering(classify_ordering_cmp_repr(input.table, input.interns, ty)?)
+        }
+    };
+    let name = match input.call_retargets.get(&cmp_item) {
+        Some(name) => name.as_str().to_owned(),
+        None => input.interns.str(cmp_link_name)?.to_owned(),
+    };
+    Some(ResolvedSliceSortCmp {
+        name,
+        item: cmp_item,
+        kind,
+        elem_arg_mode,
+    })
 }
 
-fn build_int_typed_array_sort_body(ctor: &str, cmp_name: String) -> Vec<Stmt> {
+/// Returns `true` when elements of `elem_ty` can legally hold JS `undefined` at runtime (unions,
+/// `MaybeUninit`, host/JS/opaque values). ECMAScript `Array.prototype.sort` never passes
+/// `undefined` to its comparator and moves all `undefined` slots to the end, so Tier-1 native
+/// `Array.prototype.sort` must fail closed on any such element type.
+fn elem_may_be_js_undefined(
+    table: &mires_object::jir::types::TypeTable,
+    elem_ty: mires_object::jir::types::TypeId,
+    elem_desc: &mires_object::jir::types::TypeDescriptor,
+) -> bool {
+    use mires_object::jir::types::{AdtKind, BoundaryKind, PinnedBoundary, TypeKind};
+
+    if elem_desc.js.crosses_transparent_union
+        || elem_desc.boundary() != PinnedBoundary::None
+        || elem_desc.boundary_kind() != BoundaryKind::None
+    {
+        return true;
+    }
+    matches!(
+        table.get(table.peeled(elem_ty)).map(|d| &d.kind),
+        Some(
+            TypeKind::Adt {
+                kind: AdtKind::Union { .. } | AdtKind::Opaque,
+                ..
+            } | TypeKind::Opaque
+                | TypeKind::Foreign(_)
+                | TypeKind::Dynamic { .. }
+        ) | None
+    )
+}
+
+/// Returns `true` when `elem_ty` contains an `UnsafeCell`, `Union`, or opaque type by value so
+/// passing a direct element through a scratch `{ $b, $o }` slot could drop interior mutations.
+fn elem_contains_unsafe_cell(
+    table: &mires_object::jir::types::TypeTable,
+    interns: &mires_object::jir::interns::Interns,
+    elem_ty: mires_object::jir::types::TypeId,
+) -> bool {
+    use mires_object::jir::types::{AdtKind, TypeKind, TypeWalk};
+
+    let mut found = false;
+    table.visit_types(elem_ty, TypeWalk::ByValue, &mut |cur| {
+        if found {
+            return;
+        }
+        let Some(desc) = table.get(cur) else {
+            found = true;
+            return;
+        };
+        if desc.js.crosses_transparent_union
+            || crate::analysis::heap::is_unsafe_cell_descriptor(desc, interns)
+            || matches!(
+                desc.kind,
+                TypeKind::Adt {
+                    kind: AdtKind::Union { .. } | AdtKind::Opaque,
+                    ..
+                } | TypeKind::Opaque
+                    | TypeKind::Foreign(_)
+            )
+        {
+            found = true;
+        }
+    });
+    found
+}
+
+/// Returns `true` when sorting `&mut [elem_ty]` may require `_boxes` slot relocation via
+/// `__rt.sync_boxes`.
+fn elem_needs_sort_box_tracking(
+    input: &LowerInput<'_>,
+    elem_ty: mires_object::jir::types::TypeId,
+) -> bool {
+    use mires_object::jir::types::TypeKind;
+
+    if input.plans.heap.needs_box_tracking(input.table, elem_ty) {
+        return true;
+    }
+    input.plans.heap.any_boxed()
+        && matches!(
+            input
+                .table
+                .get(input.table.peeled(elem_ty))
+                .map(|d| &d.kind),
+            Some(TypeKind::Array { .. })
+        )
+}
+
+/// Returns `true` when both `&T` element arguments of `cmp` are proven `NoAddrNoRet` by
+/// whole-program `addr_free_ref_params` (so direct elements can soundly use frame-local scratch
+/// `{ $b, $o }` slots in Tier-1 `Array.prototype.sort`).
+fn direct_sort_cmp_args_addr_free(
+    input: &LowerInput<'_>,
+    phase: LoweringPhase<'_>,
+    cmp: &ResolvedSliceSortCmp,
+    capture_count: usize,
+) -> bool {
+    use crate::analysis::heap::addr_free::StdOpArgAddrMode;
+
+    let pre_abi_name = input
+        .call_retargets
+        .get(&cmp.item)
+        .and_then(|retarget| {
+            phase
+                .abi()
+                .and_then(|abi| abi.plan().clones().get(retarget))
+        })
+        .map_or(cmp.name.as_str(), |source| source.as_str());
+    let (a_slot, b_slot) = if let Some(sig) = phase
+        .abi()
+        .and_then(|abi| abi.plan().call_signature(cmp.item))
+    {
+        let (Some(a), Some(b)) = (
+            sig.pre_abi_param_index(capture_count),
+            sig.pre_abi_param_index(capture_count + 1),
+        ) else {
+            return false;
+        };
+        (a, b)
+    } else if pre_abi_name != cmp.name.as_str() {
+        let pre_abi_params = input
+            .plans
+            .items
+            .get(&cmp.item)
+            .and_then(|entry| entry.params)
+            .unwrap_or(3);
+        if pre_abi_params < 2 {
+            return false;
+        }
+        (pre_abi_params - 2, pre_abi_params - 1)
+    } else {
+        (capture_count, capture_count + 1)
+    };
+    let params = input.plans.heap.addr_free_ref_params();
+    params.lookup(pre_abi_name, a_slot) == StdOpArgAddrMode::NoAddrNoRet
+        && params.lookup(pre_abi_name, b_slot) == StdOpArgAddrMode::NoAddrNoRet
+}
+
+fn build_int_typed_array_sort_body(
+    ctor: &str,
+    cmp_name: String,
+    capture_params: &[String],
+    elem_arg_mode: SliceSortElemArgMode,
+) -> Vec<Stmt> {
     // Unboxed integer TypedArray fast path: `TypedArray.prototype.sort()` uses numerical
     // ascending order in C++/Torque, which is 100% spec-identical to Rust `Ord::cmp` for all
     // 8/16/32-bit signed and unsigned integer TypedArrays (no NaN / -0). Plain JS arrays or
-    // mismatched buffer views fall back cleanly to `__rt.slice_sort_val`.
+    // mismatched buffer views fall back cleanly to `__rt.slice_sort_val` (canonical ABI) or the
+    // monomorphized direct-value sort (flattened `ScalarRef::Shared` comparator ABI).
     let v_off = jsast::member(jsast::id("_v"), OFF);
     let fast_cond = jsast::binary(
         BinOp::And,
@@ -189,16 +457,24 @@ fn build_int_typed_array_sort_body(ctor: &str, cmp_name: String) -> Vec<Stmt> {
         "sort",
         Vec::new(),
     );
-    let fallback = jsast::rt_call(
-        "slice_sort_val",
-        vec![
-            jsast::id("_b"),
-            v_off,
-            jsast::id("_l"),
-            jsast::id("_is_less"),
-            jsast::id(cmp_name),
-        ],
-    );
+    let fallback_stmts = match elem_arg_mode {
+        SliceSortElemArgMode::Canonical => vec![jsast::expr_stmt(jsast::rt_call(
+            "slice_sort_val",
+            vec![
+                jsast::id("_b"),
+                v_off,
+                jsast::id("_l"),
+                jsast::id("_is_less"),
+                jsast::id(cmp_name),
+            ],
+        ))],
+        SliceSortElemArgMode::DirectValue => build_monomorphized_direct_value_slice_sort_with(
+            &cmp_name,
+            capture_params,
+            SliceSortCmpKind::Bool,
+            None,
+        ),
+    };
     vec![
         jsast::let_("_l", jsast::member(jsast::id("_v"), LEN)),
         jsast::if_(
@@ -206,11 +482,7 @@ fn build_int_typed_array_sort_body(ctor: &str, cmp_name: String) -> Vec<Stmt> {
             vec![jsast::ret_void()],
         ),
         jsast::let_("_b", jsast::member(jsast::id("_v"), BUF)),
-        jsast::if_(
-            fast_cond,
-            vec![jsast::expr_stmt(fast_sort), jsast::ret_void()],
-        ),
-        jsast::expr_stmt(fallback),
+        jsast::if_else(fast_cond, vec![jsast::expr_stmt(fast_sort)], fallback_stmts),
     ]
 }
 
@@ -234,40 +506,103 @@ fn build_str_sort_body(is_native_str: bool) -> Vec<Stmt> {
     ]
 }
 
-fn build_runtime_helper_sort_body(
+fn build_runtime_helper_sort_call(
     is_indirect: bool,
     capture_count: usize,
     capture_params: &[String],
-    cmp_name: String,
-) -> Vec<Stmt> {
+    cmp_name: &str,
+    cmp_kind: SliceSortCmpKind,
+    buf_expr: Expr,
+    off_expr: Expr,
+) -> Expr {
     let helper = if is_indirect {
         "slice_sort_ind"
     } else {
         "slice_sort_val"
     };
-    let (rt_env, rt_cmp) = if capture_count == 1 {
-        (jsast::id("_is_less"), jsast::id(cmp_name))
-    } else {
-        let mut call_args: Vec<Expr> = capture_params.iter().map(jsast::id).collect();
-        call_args.push(jsast::id("_a"));
-        call_args.push(jsast::id("_b"));
-        (
-            jsast::null(),
+    let (rt_env, rt_cmp) = match (capture_count, cmp_kind) {
+        (1, SliceSortCmpKind::Bool) => (jsast::id("_is_less"), jsast::id(cmp_name)),
+        (1, SliceSortCmpKind::Ordering(ord)) => (
+            jsast::id("_is_less"),
             jsast::arrow(
-                vec!["_".to_owned(), "_a".to_owned(), "_b".to_owned()],
-                jsast::call(jsast::id(cmp_name), call_args),
+                vec!["_il".to_owned(), "_a".to_owned(), "_b".to_owned()],
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::call(
+                        jsast::id(cmp_name),
+                        vec![jsast::id("_il"), jsast::id("_a"), jsast::id("_b")],
+                    ),
+                    jsast::num(ord.less),
+                ),
             ),
-        )
+        ),
+        (_, kind) => {
+            let mut call_args: Vec<Expr> = capture_params.iter().map(jsast::id).collect();
+            call_args.push(jsast::id("_a"));
+            call_args.push(jsast::id("_b"));
+            let raw_call = jsast::call(jsast::id(cmp_name), call_args);
+            let adapted = match kind {
+                SliceSortCmpKind::Bool => raw_call,
+                SliceSortCmpKind::Ordering(ord) => {
+                    jsast::binary(BinOp::StrictEq, raw_call, jsast::num(ord.less))
+                }
+            };
+            (
+                jsast::null(),
+                jsast::arrow(
+                    vec!["_".to_owned(), "_a".to_owned(), "_b".to_owned()],
+                    adapted,
+                ),
+            )
+        }
     };
-    let call = jsast::rt_call(
+    jsast::rt_call(
         helper,
-        vec![
-            jsast::member(jsast::id("_v"), BUF),
-            jsast::member(jsast::id("_v"), OFF),
-            jsast::id("_sl"),
-            rt_env,
-            rt_cmp,
-        ],
+        vec![buf_expr, off_expr, jsast::id("_sl"), rt_env, rt_cmp],
+    )
+}
+
+fn build_runtime_helper_sort_body(
+    is_indirect: bool,
+    capture_count: usize,
+    capture_params: &[String],
+    cmp_name: &str,
+    cmp_kind: SliceSortCmpKind,
+    native_3way_ord: Option<OrderingCmpRepr>,
+) -> Vec<Stmt> {
+    if let Some(ord) = native_3way_ord {
+        let emit = SortEmit {
+            cmp_name,
+            capture_params,
+            cmp_kind,
+            emit_dw: dynamic_witness::enabled(),
+            bounds_msg: "native 3-way slice_sort bounds violated",
+            invariant_msg: "native 3-way slice_sort length/buffer invariant violated",
+        };
+        let mut stmts = emit.prelude();
+        stmts.push(emit.tier1_native_3way_if(is_indirect, ord));
+        stmts.push(jsast::expr_stmt(build_runtime_helper_sort_call(
+            is_indirect,
+            capture_count,
+            capture_params,
+            cmp_name,
+            cmp_kind,
+            id("_sb"),
+            id("_so"),
+        )));
+        if emit.emit_dw {
+            stmts.push(emit.post_invariant_check());
+        }
+        return stmts;
+    }
+    let call = build_runtime_helper_sort_call(
+        is_indirect,
+        capture_count,
+        capture_params,
+        cmp_name,
+        cmp_kind,
+        jsast::member(jsast::id("_v"), BUF),
+        jsast::member(jsast::id("_v"), OFF),
     );
     vec![
         jsast::let_("_sl", jsast::member(jsast::id("_v"), LEN)),
@@ -280,10 +615,14 @@ fn build_runtime_helper_sort_body(
 }
 
 /// Host-delegated lowering for `core::slice::sort::{stable,unstable}::sort`
-/// (`StandardOperation::SliceSort`). Replaces the fallback insertion-sort body with a direct call
-/// to a monomorphic runtime helper (`__rt.slice_sort_val`, `__rt.slice_sort_ind`, or
-/// `__rt.slice_sort_str` for `&str`/`NativeString` under `Ord::lt`), or a bare `return;` for ZST
-/// element types.
+/// (`StandardOperation::SliceSort`). Replaces the fallback insertion-sort body with:
+/// - a bare `return;` for ZST element types,
+/// - `TypedArray.prototype.sort()` / `__rt.slice_sort_str` for primitive integer / string slices
+///   under `PartialOrd::lt`,
+/// - Tier-1 spec-stable native `Array.prototype.sort(cmp3way)` for full plain JS arrays under
+///   ES2020+ + `panic=abort` + 3-way `Ordering` comparators with Tier-2 fallback for sub-slices
+///   and TypedArrays, or
+/// - Tier-2 monomorphized inline merge/insertion sort or `__rt.slice_sort_{val,ind}` helpers.
 pub(super) fn try_lower_slice_sort_verified(
     input: &LowerInput<'_>,
     func: &Func,
@@ -297,35 +636,90 @@ pub(super) fn try_lower_slice_sort_verified(
         let decl = jsast::function(input.name.as_str(), sig.params, vec![jsast::ret_void()]);
         return finish(input, phase, decl, FinishOutputs::default()).map(Some);
     }
-    let Some(cmp_name) = resolve_slice_sort_cmp_name(input, func, phase, sig.capture_count) else {
+    let Some(cmp) = resolve_slice_sort_cmp(input, func, phase, sig.capture_count, sig.elem_ty)
+    else {
         return Ok(None);
     };
-    let is_std_lt = sig.capture_count == 1
+    let is_std_lt = cmp.kind == SliceSortCmpKind::Bool
+        && sig.capture_count == 1
         && func
             .sig
             .arguments
             .get(1)
             .is_some_and(|&cmp_ty| is_standard_partial_ord_lt(input, cmp_ty));
     let is_indirect = input.table.is_indirect(sig.elem_ty);
+    let pass_direct_elem = is_indirect || cmp.elem_arg_mode == SliceSortElemArgMode::DirectValue;
+    // Tier-1 native `Array.prototype.sort(cmp3way)` soundness preconditions:
+    // 1. ES2020+ target (`EcmaTarget::Es2020 | Latest` guarantees ES2019+ spec-stable sort;
+    //    `Es2018` fails closed to Tier-2 stable merge/insertion sort).
+    // 2. `panic=abort` (`!track_panic_unwind`: under unwind a comparator panic must preserve a
+    //    valid slice permutation, which V8's in-place TimSort does not guarantee).
+    // 3. Genuine 3-way `Ordering` comparator (never wrap 2-way `bool` `is_less` into `.sort()`).
+    // 4. Elements need no `_boxes` relocation and cannot legally inhabit JS `undefined` (which
+    //    `Array.prototype.sort` skips without calling the comparator).
+    // 5. Direct (`!is_indirect`) canonical-slot elements additionally require `UnsafeCell`-freedom
+    //    and whole-program `NoAddrNoRet` on both comparator element parameters so frame-local
+    //    scratch `{ $b, $o }` slot views are observationally indistinguishable from slice slots.
+    //    Flattened `ScalarRef { ReadOnly }` comparators already take raw values by value.
+    let native_3way_ord = match cmp.kind {
+        SliceSortCmpKind::Ordering(ord)
+            if matches!(
+                input.opts.ecma_target(),
+                mires_object::opts::EcmaTarget::Es2020 | mires_object::opts::EcmaTarget::Latest
+            ) && !input.plans.track_panic_unwind
+                && !elem_needs_sort_box_tracking(input, sig.elem_ty)
+                && !elem_may_be_js_undefined(input.table, sig.elem_ty, sig.elem_desc)
+                && (pass_direct_elem
+                    || (!elem_contains_unsafe_cell(input.table, input.interns, sig.elem_ty)
+                        && direct_sort_cmp_args_addr_free(
+                            input,
+                            phase,
+                            &cmp,
+                            sig.capture_count,
+                        ))) =>
+        {
+            Some(ord)
+        }
+        _ => None,
+    };
     let body = if let Some(ctor) = int_typed_array_ctor(sig.elem_desc).filter(|_| is_std_lt) {
-        build_int_typed_array_sort_body(ctor, cmp_name)
+        build_int_typed_array_sort_body(ctor, cmp.name, &sig.capture_params, cmp.elem_arg_mode)
     } else if let Some(is_native_str) =
         str_slice_sort_kind(input, sig.elem_desc).filter(|_| is_std_lt)
     {
         build_str_sort_body(is_native_str)
+    } else if !is_indirect && cmp.elem_arg_mode == SliceSortElemArgMode::DirectValue {
+        build_monomorphized_direct_value_slice_sort_with(
+            &cmp.name,
+            &sig.capture_params,
+            cmp.kind,
+            native_3way_ord,
+        )
     } else if !is_indirect && input.opts.is_optimized() {
-        build_monomorphized_direct_slice_sort(&cmp_name, &sig.capture_params)
+        build_monomorphized_direct_slice_sort_with(
+            &cmp.name,
+            &sig.capture_params,
+            cmp.kind,
+            native_3way_ord,
+        )
     } else if is_indirect
         && input.opts.is_optimized()
         && input.opts.profile() != Some(mires_object::opts::Profile::ReleaseSize)
     {
-        build_monomorphized_indirect_slice_sort(&cmp_name, &sig.capture_params)
+        build_monomorphized_indirect_slice_sort_with(
+            &cmp.name,
+            &sig.capture_params,
+            cmp.kind,
+            native_3way_ord,
+        )
     } else {
         build_runtime_helper_sort_body(
             is_indirect,
             sig.capture_count,
             &sig.capture_params,
-            cmp_name,
+            &cmp.name,
+            cmp.kind,
+            native_3way_ord,
         )
     };
     let decl = jsast::function(input.name.as_str(), sig.params, body);
@@ -494,21 +888,173 @@ fn sync_boxes(len_expr: Expr) -> Stmt {
 struct SortEmit<'a> {
     cmp_name: &'a str,
     capture_params: &'a [String],
+    cmp_kind: SliceSortCmpKind,
     emit_dw: bool,
     bounds_msg: &'static str,
     invariant_msg: &'static str,
 }
 
 impl<'a> SortEmit<'a> {
-    fn cmp_call(&self, a: Expr, b: Expr) -> Expr {
+    fn cmp_raw_call(&self, a: Expr, b: Expr) -> Expr {
         let mut args: Vec<Expr> = self.capture_params.iter().map(|p| id(p)).collect();
         args.push(a);
         args.push(b);
         jsast::call(id(self.cmp_name), args)
     }
 
+    fn cmp_call(&self, a: Expr, b: Expr) -> Expr {
+        let raw = self.cmp_raw_call(a, b);
+        match self.cmp_kind {
+            SliceSortCmpKind::Bool => raw,
+            SliceSortCmpKind::Ordering(ord) => {
+                jsast::binary(BinOp::StrictEq, raw, jsast::num(ord.less))
+            }
+        }
+    }
+
+    fn cmp_3way_expr(&self, a: Expr, b: Expr, ord: OrderingCmpRepr) -> Expr {
+        let raw = self.cmp_raw_call(a, b);
+        if ord.equal == 0.0 {
+            raw
+        } else if ord.equal > 0.0 {
+            jsast::binary(BinOp::Sub, raw, jsast::num(ord.equal))
+        } else {
+            jsast::binary(BinOp::Add, raw, jsast::num(-ord.equal))
+        }
+    }
+
     fn cmp_vars(&self, a: &str, b: &str) -> Expr {
         self.cmp_call(id(a), id(b))
+    }
+
+    /// Emits Tier-1 native `Array.prototype.sort(cmp3way)` guarded on plain JS arrays
+    /// (`Array.isArray(_sb)`):
+    /// - Fast path 1 (`_so === 0 && _sl === _sb.length`): sorts `_sb` in place with 0 allocations.
+    /// - Fast path 2 (`_sl >= 16`, for non-packed `Vec` prefix slices and arbitrary sub-slices):
+    ///   copies the live range into one packed `_st = _sb.slice(_so, _so + _sl)` array, runs
+    ///   native `_st.sort(cmp)`, and writes back into `_sb[_so + _si]` without mutating
+    ///   `_sb.length` (avoiding `HOLEY_ELEMENTS` transitions and Tier-2's two holey `new Array`
+    ///   merge buffers).
+    /// - Tiny sub-slices (`_sl < 16`) and TypedArrays fall through cleanly to Tier-2's zero-alloc
+    ///   inline insertion sort / TypedArray path.
+    fn tier1_native_3way_if(&self, pass_direct_elem: bool, ord: OrderingCmpRepr) -> Stmt {
+        let is_arr = jsast::method_call(id("Array"), "isArray", vec![id("_sb")]);
+        let is_full = jsast::binary(
+            BinOp::And,
+            jsast::binary(BinOp::StrictEq, id("_so"), jsast::num(0.0)),
+            jsast::binary(
+                BinOp::StrictEq,
+                id("_sl"),
+                jsast::member(id("_sb"), "length"),
+            ),
+        );
+        // Emit local `function _sf1/_sf2(_sx, _sy)` helpers instead of `Expr::Arrow` so the
+        // per-item compact printer (`noinline.rs`) does not stamp `/*#__NOINLINE__*/` onto small
+        // sort comparator calls (letting bundlers and V8 TurboFan inline tiny comparators cleanly
+        // into TimSort, while whole-program printing still protects large/loopy single-use callees).
+        let build_sort_stmts = |target_name: &str, helper_name: &str| -> Vec<Stmt> {
+            if pass_direct_elem {
+                if self.capture_params.is_empty() && ord.equal == 0.0 {
+                    vec![jsast::expr_stmt(jsast::method_call(
+                        id(target_name),
+                        "sort",
+                        vec![id(self.cmp_name)],
+                    ))]
+                } else {
+                    vec![
+                        jsast::function(
+                            helper_name,
+                            vec!["_sx".to_owned(), "_sy".to_owned()],
+                            vec![jsast::ret(self.cmp_3way_expr(id("_sx"), id("_sy"), ord))],
+                        ),
+                        jsast::expr_stmt(jsast::method_call(
+                            id(target_name),
+                            "sort",
+                            vec![id(helper_name)],
+                        )),
+                    ]
+                }
+            } else {
+                // Frame-local 1-element scratch arrays initialized from `target[0]` preserve V8's
+                // elements kind (SMI / DOUBLE / PACKED) and remain reentrant across nested sorts.
+                vec![
+                    jsast::let_(
+                        "_sba",
+                        jsast::array(vec![jsast::index(id(target_name), jsast::num(0.0))]),
+                    ),
+                    jsast::let_(
+                        "_sbb",
+                        jsast::array(vec![jsast::index(id(target_name), jsast::num(0.0))]),
+                    ),
+                    jsast::let_(
+                        "_sra",
+                        jsast::object_of(vec![(BUF, id("_sba")), (OFF, jsast::num(0.0))]),
+                    ),
+                    jsast::let_(
+                        "_srb",
+                        jsast::object_of(vec![(BUF, id("_sbb")), (OFF, jsast::num(0.0))]),
+                    ),
+                    jsast::function(
+                        helper_name,
+                        vec!["_sx".to_owned(), "_sy".to_owned()],
+                        vec![
+                            set_idx("_sba", jsast::num(0.0), id("_sx")),
+                            set_idx("_sbb", jsast::num(0.0), id("_sy")),
+                            jsast::ret(self.cmp_3way_expr(id("_sra"), id("_srb"), ord)),
+                        ],
+                    ),
+                    jsast::expr_stmt(jsast::method_call(
+                        id(target_name),
+                        "sort",
+                        vec![id(helper_name)],
+                    )),
+                ]
+            }
+        };
+
+        let mut full_body = build_sort_stmts("_sb", "_sf1");
+        if self.emit_dw {
+            full_body.push(self.post_invariant_check());
+        }
+        full_body.push(jsast::ret_void());
+
+        let mut sub_body = vec![jsast::const_(
+            "_st",
+            jsast::method_call(
+                id("_sb"),
+                "slice",
+                vec![id("_so"), jsast::binary(BinOp::Add, id("_so"), id("_sl"))],
+            ),
+        )];
+        sub_body.extend(build_sort_stmts("_st", "_sf2"));
+        sub_body.push(jsast::let_("_si", jsast::num(0.0)));
+        sub_body.push(jsast::while_(
+            jsast::binary(BinOp::Lt, id("_si"), id("_sl")),
+            vec![
+                set_idx(
+                    "_sb",
+                    jsast::binary(BinOp::Add, id("_so"), id("_si")),
+                    jsast::index(id("_st"), id("_si")),
+                ),
+                add_assign("_si", jsast::num(1.0)),
+            ],
+        ));
+        if self.emit_dw {
+            sub_body.push(self.post_invariant_check());
+        }
+        sub_body.push(jsast::ret_void());
+
+        jsast::if_(
+            is_arr,
+            vec![jsast::if_else(
+                is_full,
+                full_body,
+                vec![jsast::if_(
+                    jsast::binary(BinOp::Ge, id("_sl"), jsast::num(16.0)),
+                    sub_body,
+                )],
+            )],
+        )
     }
 
     fn entry_bounds_check(&self) -> Stmt {
@@ -937,21 +1483,21 @@ impl<'a> SortEmit<'a> {
         ]
     }
 
-    fn indirect_len2_if(&self) -> Stmt {
+    fn indirect_len2_if(&self, sync: bool) -> Stmt {
         let bin = jsast::binary;
         let idx = jsast::index;
         let num = jsast::num;
+        let mut swap_body = vec![
+            set_idx("_sb", id("_so"), id("_s1")),
+            set_idx("_sb", bin(BinOp::Add, id("_so"), num(1.0)), id("_s0")),
+        ];
+        if sync {
+            swap_body.push(sync_boxes(num(2.0)));
+        }
         let mut len2_body = vec![
             jsast::let_("_s0", idx(id("_sb"), id("_so"))),
             jsast::let_("_s1", idx(id("_sb"), bin(BinOp::Add, id("_so"), num(1.0)))),
-            jsast::if_(
-                self.cmp_call(id("_s1"), id("_s0")),
-                vec![
-                    set_idx("_sb", id("_so"), id("_s1")),
-                    set_idx("_sb", bin(BinOp::Add, id("_so"), num(1.0)), id("_s0")),
-                    sync_boxes(num(2.0)),
-                ],
-            ),
+            jsast::if_(self.cmp_call(id("_s1"), id("_s0")), swap_body),
         ];
         if self.emit_dw {
             len2_body.push(self.post_invariant_check());
@@ -960,12 +1506,43 @@ impl<'a> SortEmit<'a> {
         jsast::if_(bin(BinOp::StrictEq, id("_sl"), num(2.0)), len2_body)
     }
 
-    fn indirect_small_if(&self) -> Stmt {
+    fn indirect_small_if(&self, sync: bool) -> Stmt {
         let bin = jsast::binary;
         let idx = jsast::index;
         let num = jsast::num;
         // len <= 16 zero-alloc find-then-shift insertion sort (panic-safe valid permutation on
-        // throw; syncs `_boxes` only when mutated, including on unwind before rethrowing).
+        // throw; syncs `_boxes` only when `sync` is true and mutated, including on unwind).
+        let mut shift_body = vec![
+            jsast::let_("_sj", bin(BinOp::Sub, id("_si"), num(2.0))),
+            jsast::while_(
+                bin(BinOp::Ge, id("_sj"), id("_so")),
+                vec![
+                    jsast::if_(
+                        jsast::not(self.cmp_call(id("_sv"), idx(id("_sb"), id("_sj")))),
+                        vec![Stmt::Break(None)],
+                    ),
+                    sub_assign("_sj", num(1.0)),
+                ],
+            ),
+        ];
+        if sync {
+            shift_body.push(set_id("_sch", jsast::boolean(true)));
+        }
+        shift_body.extend([
+            jsast::let_("_sk", id("_si")),
+            jsast::while_(
+                bin(BinOp::Gt, id("_sk"), bin(BinOp::Add, id("_sj"), num(1.0))),
+                vec![
+                    set_idx(
+                        "_sb",
+                        id("_sk"),
+                        idx(id("_sb"), bin(BinOp::Sub, id("_sk"), num(1.0))),
+                    ),
+                    sub_assign("_sk", num(1.0)),
+                ],
+            ),
+            set_idx("_sb", bin(BinOp::Add, id("_sj"), num(1.0)), id("_sv")),
+        ]);
         let small_loop = vec![
             jsast::let_("_si", bin(BinOp::Add, id("_so"), num(1.0))),
             jsast::while_(
@@ -977,53 +1554,29 @@ impl<'a> SortEmit<'a> {
                             id("_sv"),
                             idx(id("_sb"), bin(BinOp::Sub, id("_si"), num(1.0))),
                         ),
-                        vec![
-                            jsast::let_("_sj", bin(BinOp::Sub, id("_si"), num(2.0))),
-                            jsast::while_(
-                                bin(BinOp::Ge, id("_sj"), id("_so")),
-                                vec![
-                                    jsast::if_(
-                                        jsast::not(
-                                            self.cmp_call(id("_sv"), idx(id("_sb"), id("_sj"))),
-                                        ),
-                                        vec![Stmt::Break(None)],
-                                    ),
-                                    sub_assign("_sj", num(1.0)),
-                                ],
-                            ),
-                            set_id("_sch", jsast::boolean(true)),
-                            jsast::let_("_sk", id("_si")),
-                            jsast::while_(
-                                bin(BinOp::Gt, id("_sk"), bin(BinOp::Add, id("_sj"), num(1.0))),
-                                vec![
-                                    set_idx(
-                                        "_sb",
-                                        id("_sk"),
-                                        idx(id("_sb"), bin(BinOp::Sub, id("_sk"), num(1.0))),
-                                    ),
-                                    sub_assign("_sk", num(1.0)),
-                                ],
-                            ),
-                            set_idx("_sb", bin(BinOp::Add, id("_sj"), num(1.0)), id("_sv")),
-                        ],
+                        shift_body,
                     ),
                     add_assign("_si", num(1.0)),
                 ],
             ),
         ];
-        let mut small_body = vec![
-            jsast::let_("_se", bin(BinOp::Add, id("_so"), id("_sl"))),
-            jsast::let_("_sch", jsast::boolean(false)),
-            Stmt::TryCatch {
-                body: small_loop,
-                binding: "_sex".to_owned(),
-                handler: vec![
-                    jsast::if_(id("_sch"), vec![sync_boxes(id("_sl"))]),
-                    jsast::throw(id("_sex")),
-                ],
-            },
-            jsast::if_(id("_sch"), vec![sync_boxes(id("_sl"))]),
-        ];
+        let mut small_body = vec![jsast::let_("_se", bin(BinOp::Add, id("_so"), id("_sl")))];
+        if sync {
+            small_body.extend([
+                jsast::let_("_sch", jsast::boolean(false)),
+                Stmt::TryCatch {
+                    body: small_loop,
+                    binding: "_sex".to_owned(),
+                    handler: vec![
+                        jsast::if_(id("_sch"), vec![sync_boxes(id("_sl"))]),
+                        jsast::throw(id("_sex")),
+                    ],
+                },
+                jsast::if_(id("_sch"), vec![sync_boxes(id("_sl"))]),
+            ]);
+        } else {
+            small_body.extend(small_loop);
+        }
         if self.emit_dw {
             small_body.push(self.post_invariant_check());
         }
@@ -1256,11 +1809,11 @@ impl<'a> SortEmit<'a> {
         ]
     }
 
-    fn indirect_writeback(&self) -> Vec<Stmt> {
+    fn indirect_writeback(&self, sync: bool) -> Vec<Stmt> {
         let bin = jsast::binary;
         let idx = jsast::index;
         let num = jsast::num;
-        vec![
+        let mut out = vec![
             jsast::if_(jsast::not(id("_sch")), vec![jsast::ret_void()]),
             set_id("_si", num(0.0)),
             jsast::while_(
@@ -1274,8 +1827,11 @@ impl<'a> SortEmit<'a> {
                     add_assign("_si", num(1.0)),
                 ],
             ),
-            sync_boxes(id("_sl")),
-        ]
+        ];
+        if sync {
+            out.push(sync_boxes(id("_sl")));
+        }
+        out
     }
 }
 
@@ -1286,18 +1842,37 @@ impl<'a> SortEmit<'a> {
 /// `__rt.slice_sort`) gives V8/JSC a monomorphic call site so TurboFan inlines `cmp_name`,
 /// escape-analyzes the reusable `{ $b, $o }` slot views into registers, and hoists closure/vtable
 /// loads out of the comparison loops.
+#[cfg(test)]
 pub(crate) fn build_monomorphized_direct_slice_sort(
     cmp_name: &str,
     capture_params: &[String],
 ) -> Vec<Stmt> {
+    build_monomorphized_direct_slice_sort_with(
+        cmp_name,
+        capture_params,
+        SliceSortCmpKind::Bool,
+        None,
+    )
+}
+
+fn build_monomorphized_direct_slice_sort_with(
+    cmp_name: &str,
+    capture_params: &[String],
+    cmp_kind: SliceSortCmpKind,
+    native_3way_ord: Option<OrderingCmpRepr>,
+) -> Vec<Stmt> {
     let emit = SortEmit {
         cmp_name,
         capture_params,
+        cmp_kind,
         emit_dw: dynamic_witness::enabled(),
         bounds_msg: "monomorphized direct slice_sort bounds violated",
         invariant_msg: "monomorphized direct slice_sort length/buffer invariant violated",
     };
     let mut stmts = emit.prelude();
+    if let Some(ord) = native_3way_ord {
+        stmts.push(emit.tier1_native_3way_if(false, ord));
+    }
     stmts.extend([
         jsast::let_(
             "_sra",
@@ -1328,24 +1903,73 @@ pub(crate) fn build_monomorphized_direct_slice_sort(
 /// (`is_indirect`) slices under optimized non-`ReleaseSize` profiles, passing direct element
 /// object references (`_sb[i]`) straight to `cmp_name` with zero `{ $b, $o }` wrapper allocations
 /// and syncing `_boxes` via `__rt.sync_boxes`.
+#[cfg(test)]
 pub(crate) fn build_monomorphized_indirect_slice_sort(
     cmp_name: &str,
     capture_params: &[String],
 ) -> Vec<Stmt> {
+    build_monomorphized_indirect_slice_sort_with(
+        cmp_name,
+        capture_params,
+        SliceSortCmpKind::Bool,
+        None,
+    )
+}
+
+fn build_monomorphized_direct_value_slice_sort_with(
+    cmp_name: &str,
+    capture_params: &[String],
+    cmp_kind: SliceSortCmpKind,
+    native_3way_ord: Option<OrderingCmpRepr>,
+) -> Vec<Stmt> {
     let emit = SortEmit {
         cmp_name,
         capture_params,
+        cmp_kind,
+        emit_dw: dynamic_witness::enabled(),
+        bounds_msg: "monomorphized direct-value slice_sort bounds violated",
+        invariant_msg: "monomorphized direct-value slice_sort length/buffer invariant violated",
+    };
+    let mut stmts = emit.prelude();
+    if let Some(ord) = native_3way_ord {
+        stmts.push(emit.tier1_native_3way_if(true, ord));
+    }
+    stmts.extend([emit.indirect_len2_if(false), emit.indirect_small_if(false)]);
+    stmts.extend(emit.indirect_sorted_precheck());
+    stmts.extend(emit.indirect_init_elems());
+    stmts.extend(emit.indirect_run_sort());
+    stmts.extend(emit.indirect_merge_sort());
+    stmts.extend(emit.indirect_writeback(false));
+    if emit.emit_dw {
+        stmts.push(emit.post_invariant_check());
+    }
+    stmts
+}
+
+fn build_monomorphized_indirect_slice_sort_with(
+    cmp_name: &str,
+    capture_params: &[String],
+    cmp_kind: SliceSortCmpKind,
+    native_3way_ord: Option<OrderingCmpRepr>,
+) -> Vec<Stmt> {
+    let emit = SortEmit {
+        cmp_name,
+        capture_params,
+        cmp_kind,
         emit_dw: dynamic_witness::enabled(),
         bounds_msg: "monomorphized indirect slice_sort bounds violated",
         invariant_msg: "monomorphized indirect slice_sort length/buffer invariant violated",
     };
     let mut stmts = emit.prelude();
-    stmts.extend([emit.indirect_len2_if(), emit.indirect_small_if()]);
+    if let Some(ord) = native_3way_ord {
+        stmts.push(emit.tier1_native_3way_if(true, ord));
+    }
+    stmts.extend([emit.indirect_len2_if(true), emit.indirect_small_if(true)]);
     stmts.extend(emit.indirect_sorted_precheck());
     stmts.extend(emit.indirect_init_elems());
     stmts.extend(emit.indirect_run_sort());
     stmts.extend(emit.indirect_merge_sort());
-    stmts.extend(emit.indirect_writeback());
+    stmts.extend(emit.indirect_writeback(true));
     if emit.emit_dw {
         stmts.push(emit.post_invariant_check());
     }
@@ -2866,6 +3490,1750 @@ mod tests {
             "node verification of monomorphized slice_sort failed:\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    #[derive(Clone, Copy)]
+    enum OrdTestRepr {
+        Bool,
+        NumberSigned,
+        IntTagFieldless,
+        WireTagString,
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "test helper constructs synthetic 3-way Ordering SliceSort fixtures across lowering modes"
+    )]
+    fn build_3way_sort_case(
+        fn_name: &str,
+        cmp_name: &str,
+        indirect_elem: bool,
+        crosses_union: bool,
+        capture_count: usize,
+        ord_repr: OrdTestRepr,
+        opts: Opts,
+        track_panic_unwind: bool,
+        heap: &crate::analysis::heap::HeapPlan,
+    ) -> Result<Option<LoweredItem>, Decline> {
+        use mires_object::jir::types::{
+            AdtKind, EnumMeta, EnumTagLayout, IntFacts, IntWidth, SpecializedEnumRepr,
+            VariantDescriptor, WireEnumRepr,
+        };
+
+        const UNIT: TypeId = TypeId(1);
+        const BOOL_TY: TypeId = TypeId(2);
+        const ORD_TY: TypeId = TypeId(3);
+        const ELEM: TypeId = TypeId(4);
+        const SLICE: TypeId = TypeId(5);
+        const MUT_SLICE: TypeId = TypeId(6);
+        const CAP_TY: TypeId = TypeId(7);
+
+        let mut interns = Interns::new();
+        let cmp_str = interns.intern_str(cmp_name);
+        let s_less = interns.intern_str("Less");
+        let s_equal = interns.intern_str("Equal");
+        let s_greater = interns.intern_str("Greater");
+        let s_ordering = interns.intern_str("Ordering");
+        let s_item = interns.intern_str("Row");
+
+        interns.intern_type(TypeDescriptor {
+            id: UNIT,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: JsFacts::plain(UNIT),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: BOOL_TY,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, std::num::NonZeroU64::new(1).unwrap()),
+            js: JsFacts::plain(BOOL_TY),
+        });
+        let ord_variants = IndexVec::from(vec![
+            VariantDescriptor {
+                name: s_less,
+                fields: IndexVec::new(),
+                logical_discr: -1,
+            },
+            VariantDescriptor {
+                name: s_equal,
+                fields: IndexVec::new(),
+                logical_discr: 0,
+            },
+            VariantDescriptor {
+                name: s_greater,
+                fields: IndexVec::new(),
+                logical_discr: 1,
+            },
+        ]);
+        let (wire_repr, spec_repr) = match ord_repr {
+            OrdTestRepr::Bool | OrdTestRepr::NumberSigned => (
+                WireEnumRepr::Number {
+                    width: IntWidth::W8,
+                    signed: true,
+                },
+                None,
+            ),
+            OrdTestRepr::IntTagFieldless => (
+                WireEnumRepr::Tag { fieldless: true },
+                Some(SpecializedEnumRepr::IntTag { fieldless: true }),
+            ),
+            OrdTestRepr::WireTagString => (WireEnumRepr::Tag { fieldless: true }, None),
+        };
+        let mut ord_js = JsFacts::plain(ORD_TY);
+        ord_js.shape = JsShape::Enum(wire_repr);
+        interns.intern_type(TypeDescriptor {
+            id: ORD_TY,
+            name: Some(s_ordering),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 300,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: ord_variants,
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(1, std::num::NonZeroU64::new(1).unwrap()),
+            js: ord_js,
+        });
+        if let Some(spec) = spec_repr {
+            interns.types.set_specialized_enum_repr(ORD_TY, spec);
+        }
+        let elem_def = DefinitionId {
+            crate_id: 0,
+            local_hash: 301,
+        };
+        interns.intern_type(TypeDescriptor {
+            id: ELEM,
+            name: indirect_elem.then_some(s_item),
+            kind: if indirect_elem {
+                TypeKind::Adt {
+                    def: elem_def,
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_item,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: CAP_TY,
+                            offset: 0,
+                        }]),
+                        meta: StructMeta::default(),
+                    },
+                }
+            } else {
+                TypeKind::Integer {
+                    signed: true,
+                    width: IntWidth::W32,
+                }
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect: indirect_elem,
+                crosses_transparent_union: crosses_union,
+                shape: if indirect_elem {
+                    JsShape::Plain
+                } else {
+                    JsShape::Int(IntFacts {
+                        signed: true,
+                        width: IntWidth::W32,
+                    })
+                },
+                ..JsFacts::plain(ELEM)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: CAP_TY,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                shape: JsShape::Int(IntFacts {
+                    signed: true,
+                    width: IntWidth::W32,
+                }),
+                ..JsFacts::plain(CAP_TY)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: SLICE,
+            name: None,
+            kind: TypeKind::Slice(ELEM),
+            layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(SLICE),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: MUT_SLICE,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: SLICE,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(MUT_SLICE),
+        });
+
+        let sort_item = ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: 310,
+            },
+            instantiation: 0,
+        };
+        let cmp_item = ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: 311,
+            },
+            instantiation: 0,
+        };
+        let mut arguments = vec![MUT_SLICE];
+        arguments.extend(std::iter::repeat_n(CAP_TY, capture_count));
+        let sig = Signature {
+            abi: AbiSignature {
+                parameters: arguments.len() as u16,
+                ..AbiSignature::default()
+            },
+            arguments,
+            result: UNIT,
+        };
+        let mut b = FuncBuilder::new(sort_item, sig.clone());
+        let entry = FuncBuilder::ENTRY;
+        let _v = b.param(MUT_SLICE, OriginId(0));
+        let mut caps = Vec::with_capacity(capture_count);
+        for _ in 0..capture_count {
+            caps.push(b.param(CAP_TY, OriginId(0)));
+        }
+        let dummy = b.op(
+            entry,
+            OpKind::Const(mires_object::jir::semantic::ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            CAP_TY,
+            OriginId(0),
+        );
+        let mut cmp_args = caps;
+        cmp_args.push(dummy);
+        cmp_args.push(dummy);
+        let ret_ty = match ord_repr {
+            OrdTestRepr::Bool => BOOL_TY,
+            OrdTestRepr::NumberSigned
+            | OrdTestRepr::IntTagFieldless
+            | OrdTestRepr::WireTagString => ORD_TY,
+        };
+        let _res = b.op(
+            entry,
+            OpKind::Call {
+                callee: crate::jir::repr::RCallee::Direct {
+                    item: cmp_item,
+                    link_name: cmp_str,
+                },
+                args: cmp_args,
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::SliceSortCmp),
+            },
+            ret_ty,
+            OriginId(0),
+        );
+        b.terminate(entry, RTerm::Return(None));
+        let func = b.finish();
+
+        let name = JsName::new(fn_name.to_owned());
+        let summary =
+            ItemSummary::synthetic_available(name.clone(), Some(sort_item)).with_abi(Some(sig.abi));
+        let body = Body::Function(mires_object::jir::semantic::FnBody {
+            item: sort_item,
+            signature: sig,
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
+            semantic: BodySemantic::Standard(StandardOperation::SliceSort),
+        });
+        let items: ItemIndex = BTreeMap::new();
+        let drop_glue = DropGlueIndex::default();
+        let vtables = VtableIndex::default();
+        let call_retargets = CallRetargets::default();
+        let plans = WholeProgramPlans {
+            items: &items,
+            drop_glue: &drop_glue,
+            vtables: &vtables,
+            heap,
+            track_panic_unwind,
+            ..WholeProgramPlans::default()
+        };
+        let input = LowerInput {
+            name: &name,
+            summary: &summary,
+            body: crate::item::BodyRef::Decoded(&body),
+            origins: None,
+            origin_object: None,
+            interns: &interns,
+            table: &interns.types,
+            opts: &opts,
+            plans: &plans,
+            call_retargets: &call_retargets,
+            str_repr: crate::lower::StrWireRepr::Bytes,
+            ascii: None,
+        };
+        try_lower_slice_sort(
+            &input,
+            &func,
+            LoweringPhase::Final {
+                abi: None,
+                bigints: None,
+            },
+            None,
+        )
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers positive Tier-1 3-way sort cases and every fail-closed gate in one table"
+    )]
+    fn slice_sort_3way_ordering_tier1_native_sort_and_fail_closed_gates() {
+        use crate::analysis::heap::addr_free::AddrFreeRefParams;
+        use crate::analysis::heap::{HeapPlan, TrackedSet};
+        use mires_object::opts::{EcmaTarget, Profile};
+
+        let opts_es2020 = Opts::default()
+            .with_optimized()
+            .with_ecma_target(EcmaTarget::Es2020);
+        let opts_latest = Opts::default()
+            .with_optimized()
+            .with_ecma_target(EcmaTarget::Latest);
+        let opts_es2018 = Opts::default()
+            .with_optimized()
+            .with_ecma_target(EcmaTarget::Es2018);
+        let opts_size = Opts::default()
+            .with_optimized()
+            .with_profile(Some(Profile::ReleaseSize))
+            .with_ecma_target(EcmaTarget::Es2020);
+
+        let clean_heap = HeapPlan::default().with_no_boxes();
+        let boxed_heap = HeapPlan::default().with_boxed_defs(TrackedSet::All);
+        let mut dir_af = AddrFreeRefParams::default();
+        dir_af.no_addr_no_ret.insert(
+            JsName::new("cmp_dir_3way".to_owned()),
+            (1u64 << 1) | (1u64 << 2),
+        );
+        let dir_af_heap = HeapPlan::default()
+            .with_no_boxes()
+            .with_addr_free_ref_params(dir_af.into());
+
+        // Positive 1: Indirect + Ordering::Number {-1, 0, 1} + Es2020 + abort -> Tier-1 `.sort(`
+        // with zero subtraction and Tier-2 `=== -1`.
+        let ind_num = jsast::stmt_to_string(
+            &build_3way_sort_case(
+                "sort_ind_num",
+                "cmp_3way",
+                true,
+                false,
+                1,
+                OrdTestRepr::NumberSigned,
+                opts_es2020.clone(),
+                false,
+                &clean_heap,
+            )
+            .expect("ok")
+            .expect("lowered")
+            .decl,
+        );
+        assert!(
+            ind_num.contains("Array.isArray(_sb)")
+                && ind_num.contains("function _sf1(_sx, _sy)")
+                && ind_num.contains("return cmp_3way(_is_less, _sx, _sy);")
+                && ind_num.contains("_sb.sort(_sf1)")
+                && ind_num.contains("_sl >= 16")
+                && ind_num.contains("_sb.slice(_so, _so + _sl)")
+                && ind_num.contains("function _sf2(_sx, _sy)")
+                && ind_num.contains("_st.sort(_sf2)")
+                && ind_num.contains("=== -1"),
+            "expected Tier-1 full + sub-slice 3-way sort + Tier-2 === -1, got:\n{ind_num}"
+        );
+
+        // Positive 2: Indirect + Ordering::IntTag {0, 1, 2} + Latest + abort -> Tier-1 `- 1`
+        // and Tier-2 `=== 0`.
+        let ind_inttag = jsast::stmt_to_string(
+            &build_3way_sort_case(
+                "sort_ind_inttag",
+                "cmp_inttag",
+                true,
+                false,
+                1,
+                OrdTestRepr::IntTagFieldless,
+                opts_latest,
+                false,
+                &clean_heap,
+            )
+            .expect("ok")
+            .expect("lowered")
+            .decl,
+        );
+        assert!(
+            ind_inttag.contains("return cmp_inttag(_is_less, _sx, _sy) - 1;")
+                && ind_inttag.contains("_sb.sort(_sf1)")
+                && ind_inttag.contains("=== 0"),
+            "expected Tier-1 IntTag - 1 + Tier-2 === 0, got:\n{ind_inttag}"
+        );
+
+        // Positive 3: Zero-capture indirect Ordering::Number -> bare `_sb.sort(cmp_bare)`.
+        let ind_bare = jsast::stmt_to_string(
+            &build_3way_sort_case(
+                "sort_ind_bare",
+                "cmp_bare",
+                true,
+                false,
+                0,
+                OrdTestRepr::NumberSigned,
+                opts_es2020.clone(),
+                false,
+                &clean_heap,
+            )
+            .expect("ok")
+            .expect("lowered")
+            .decl,
+        );
+        assert!(
+            ind_bare.contains("_sb.sort(cmp_bare)") && ind_bare.contains("_st.sort(cmp_bare)"),
+            "expected zero-capture bare `_sb.sort(cmp_bare)` and `_st.sort(cmp_bare)`, got:\n{ind_bare}"
+        );
+
+        // Positive 4: ReleaseSize indirect still gets Tier-1 `.sort(` + compact `__rt.slice_sort_ind`.
+        let ind_size = jsast::stmt_to_string(
+            &build_3way_sort_case(
+                "sort_ind_size",
+                "cmp_3way",
+                true,
+                false,
+                1,
+                OrdTestRepr::NumberSigned,
+                opts_size,
+                false,
+                &clean_heap,
+            )
+            .expect("ok")
+            .expect("lowered")
+            .decl,
+        );
+        assert!(
+            ind_size.contains("_sb.sort(")
+                && ind_size.contains("__rt.slice_sort_ind(_sb, _so, _sl,")
+                && ind_size.contains("=== -1"),
+            "ReleaseSize indirect 3-way sort must keep Tier-1 + compact Tier-2:\n{ind_size}"
+        );
+
+        // Positive 5: Direct (`!is_indirect`) + NoAddrNoRet -> Tier-1 `.sort(` with frame-local
+        // scratch slots `_sba`/`_sbb`/`_sra`/`_srb`.
+        let dir_num = jsast::stmt_to_string(
+            &build_3way_sort_case(
+                "sort_dir_num",
+                "cmp_dir_3way",
+                false,
+                false,
+                1,
+                OrdTestRepr::NumberSigned,
+                opts_es2020.clone(),
+                false,
+                &dir_af_heap,
+            )
+            .expect("ok")
+            .expect("lowered")
+            .decl,
+        );
+        assert!(
+            dir_num.contains("_sb.sort(")
+                && dir_num.contains("_st.sort(")
+                && dir_num.contains("_sba")
+                && dir_num.contains("cmp_dir_3way(_is_less, _sra, _srb)"),
+            "direct 3-way sort with NoAddrNoRet must emit Tier-1 scratch-slot full + sub-slice sort:\n{dir_num}"
+        );
+
+        // Negative 1: Es2018 fails closed to Tier-2 (no `.sort(`).
+        let es2018_js = jsast::stmt_to_string(
+            &build_3way_sort_case(
+                "sort_es2018",
+                "cmp_3way",
+                true,
+                false,
+                1,
+                OrdTestRepr::NumberSigned,
+                opts_es2018,
+                false,
+                &clean_heap,
+            )
+            .expect("ok")
+            .expect("lowered")
+            .decl,
+        );
+        assert!(
+            !es2018_js.contains(".sort(") && es2018_js.contains("=== -1"),
+            "Es2018 must fail closed to Tier-2 stable merge sort:\n{es2018_js}"
+        );
+
+        // Negative 2: panic=unwind (`track_panic_unwind == true`) fails closed to Tier-2.
+        let unwind_js = jsast::stmt_to_string(
+            &build_3way_sort_case(
+                "sort_unwind",
+                "cmp_3way",
+                true,
+                false,
+                1,
+                OrdTestRepr::NumberSigned,
+                opts_es2020.clone(),
+                true,
+                &clean_heap,
+            )
+            .expect("ok")
+            .expect("lowered")
+            .decl,
+        );
+        assert!(
+            !unwind_js.contains(".sort(") && unwind_js.contains("=== -1"),
+            "track_panic_unwind must fail closed to panic-safe Tier-2:\n{unwind_js}"
+        );
+
+        // Negative 3: `_boxes`-tracked element fails closed to Tier-2.
+        let boxed_js = jsast::stmt_to_string(
+            &build_3way_sort_case(
+                "sort_boxed",
+                "cmp_3way",
+                true,
+                false,
+                1,
+                OrdTestRepr::NumberSigned,
+                opts_es2020.clone(),
+                false,
+                &boxed_heap,
+            )
+            .expect("ok")
+            .expect("lowered")
+            .decl,
+        );
+        assert!(
+            !boxed_js.contains(".sort(") && boxed_js.contains("__rt.sync_boxes("),
+            "needs_box_tracking element must fail closed to Tier-2 with sync_boxes:\n{boxed_js}"
+        );
+
+        // Negative 4: 2-way `bool` comparator NEVER delegates to `Array.prototype.sort`.
+        let bool_js = jsast::stmt_to_string(
+            &build_3way_sort_case(
+                "sort_bool",
+                "cmp_bool",
+                true,
+                false,
+                1,
+                OrdTestRepr::Bool,
+                opts_es2020.clone(),
+                false,
+                &clean_heap,
+            )
+            .expect("ok")
+            .expect("lowered")
+            .decl,
+        );
+        assert!(
+            !bool_js.contains(".sort("),
+            "2-way bool comparator must NEVER delegate to Array.prototype.sort:\n{bool_js}"
+        );
+
+        // Negative 5: Direct (`!is_indirect`) without NoAddrNoRet fails closed to Tier-2.
+        let dir_no_af_js = jsast::stmt_to_string(
+            &build_3way_sort_case(
+                "sort_dir_no_af",
+                "cmp_dir_3way",
+                false,
+                false,
+                1,
+                OrdTestRepr::NumberSigned,
+                opts_es2020.clone(),
+                false,
+                &clean_heap,
+            )
+            .expect("ok")
+            .expect("lowered")
+            .decl,
+        );
+        assert!(
+            !dir_no_af_js.contains(".sort("),
+            "direct 3-way sort without NoAddrNoRet must fail closed to Tier-2:\n{dir_no_af_js}"
+        );
+
+        // Negative 6: String `WireTag` Ordering fails closed (`Ok(None)`).
+        let wire_tag = build_3way_sort_case(
+            "sort_wire_tag",
+            "cmp_wire_tag",
+            true,
+            false,
+            1,
+            OrdTestRepr::WireTagString,
+            opts_es2020.clone(),
+            false,
+            &clean_heap,
+        )
+        .expect("ok");
+        assert!(
+            wire_tag.is_none(),
+            "non-numeric string-tagged Ordering must fail closed (`Ok(None)`)"
+        );
+
+        // Negative 7: `crosses_transparent_union` (e.g. `MaybeUninit<T>`, may hold `undefined`)
+        // fails closed to Tier-2.
+        let union_js = jsast::stmt_to_string(
+            &build_3way_sort_case(
+                "sort_union",
+                "cmp_3way",
+                true,
+                true,
+                1,
+                OrdTestRepr::NumberSigned,
+                opts_es2020,
+                false,
+                &clean_heap,
+            )
+            .expect("ok")
+            .expect("lowered")
+            .decl,
+        );
+        assert!(
+            !union_js.contains(".sort("),
+            "transparent-union element (possible JS undefined) must fail closed to Tier-2:\n{union_js}"
+        );
+    }
+
+    #[test]
+    fn slice_sort_3way_ordering_executes_soundly_in_node() {
+        use crate::analysis::heap::addr_free::AddrFreeRefParams;
+        use crate::analysis::heap::HeapPlan;
+        use mires_object::opts::{EcmaTarget, Profile};
+
+        let opts_es2020 = Opts::default()
+            .with_optimized()
+            .with_ecma_target(EcmaTarget::Es2020);
+        let opts_es2018 = Opts::default()
+            .with_optimized()
+            .with_ecma_target(EcmaTarget::Es2018);
+        let opts_size = Opts::default()
+            .with_optimized()
+            .with_profile(Some(Profile::ReleaseSize))
+            .with_ecma_target(EcmaTarget::Es2020);
+
+        let clean_heap = HeapPlan::default().with_no_boxes();
+        let mut dir_af = AddrFreeRefParams::default();
+        dir_af.no_addr_no_ret.insert(
+            JsName::new("cmp_dir_num".to_owned()),
+            (1u64 << 1) | (1u64 << 2),
+        );
+        let dir_af_heap = HeapPlan::default()
+            .with_no_boxes()
+            .with_addr_free_ref_params(dir_af.into());
+
+        let decls = [
+            build_3way_sort_case(
+                "sort_ind_num",
+                "cmp_ind_num",
+                true,
+                false,
+                1,
+                OrdTestRepr::NumberSigned,
+                opts_es2020.clone(),
+                false,
+                &clean_heap,
+            )
+            .unwrap()
+            .unwrap()
+            .decl,
+            build_3way_sort_case(
+                "sort_ind_inttag",
+                "cmp_ind_inttag",
+                true,
+                false,
+                1,
+                OrdTestRepr::IntTagFieldless,
+                opts_es2020.clone(),
+                false,
+                &clean_heap,
+            )
+            .unwrap()
+            .unwrap()
+            .decl,
+            build_3way_sort_case(
+                "sort_dir_num",
+                "cmp_dir_num",
+                false,
+                false,
+                1,
+                OrdTestRepr::NumberSigned,
+                opts_es2020,
+                false,
+                &dir_af_heap,
+            )
+            .unwrap()
+            .unwrap()
+            .decl,
+            build_3way_sort_case(
+                "sort_es2018_num",
+                "cmp_ind_num",
+                true,
+                false,
+                1,
+                OrdTestRepr::NumberSigned,
+                opts_es2018,
+                false,
+                &clean_heap,
+            )
+            .unwrap()
+            .unwrap()
+            .decl,
+            build_3way_sort_case(
+                "sort_size_inttag",
+                "cmp_ind_inttag",
+                true,
+                false,
+                1,
+                OrdTestRepr::IntTagFieldless,
+                opts_size,
+                false,
+                &clean_heap,
+            )
+            .unwrap()
+            .unwrap()
+            .decl,
+        ];
+        for decl in &decls {
+            crate::lower::js::verify_ast::verify_decl(
+                decl,
+                &crate::lower::js::verify_ast::VerifyConfig::default(),
+            )
+            .expect("3-way slice_sort AST verifies");
+        }
+        let funcs_js: String = decls
+            .iter()
+            .map(jsast::stmt_to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let shim_js = mires_runtime::runtime_emit::emit_full_shim(false);
+        let script = format!(
+            "{shim_js}\n\
+             const __rt = globalThis.__rt;\n\
+             function cmp_ind_num(_cap, a, b) {{ return a.k < b.k ? -1 : a.k > b.k ? 1 : 0; }}\n\
+             function cmp_ind_inttag(_cap, a, b) {{ return a.k < b.k ? 0 : a.k > b.k ? 2 : 1; }}\n\
+             let reenterBudget = 0;\n\
+             function cmp_dir_num(cap, a, b) {{\n\
+               if (reenterBudget > 0) {{\n\
+                 reenterBudget--;\n\
+                 const inner = [9, 2, 7, 1];\n\
+                 sort_dir_num({{ $b: inner, $o: 0, $l: 4 }}, 1);\n\
+                 if (inner.join(',') !== '1,2,7,9') throw new Error('reentrant inner');\n\
+               }}\n\
+               const av = a.$b[a.$o], bv = b.$b[b.$o];\n\
+               const d = (av - bv) * cap;\n\
+               return d < 0 ? -1 : d > 0 ? 1 : 0;\n\
+             }}\n\
+             {funcs_js}\n\
+             function checkStable(arr, off, len, label) {{\n\
+               for (let i = 1; i < len; i++) {{\n\
+                 const p = arr[off + i - 1], c = arr[off + i];\n\
+                 if (!(p.k < c.k || (p.k === c.k && p.id < c.id))) {{\n\
+                   throw new Error(label + ' unstable at ' + i + ' len=' + len);\n\
+                 }}\n\
+               }}\n\
+             }}\n\
+             const origProtoSort = Array.prototype.sort;\n\
+             let protoSortCalls = 0;\n\
+             Array.prototype.sort = function(cb) {{\n\
+               protoSortCalls++;\n\
+               return origProtoSort.call(this, cb);\n\
+             }};\n\
+             try {{\n\
+               for (const [fn, label, expectNative] of [\n\
+                 [sort_ind_num, 'ind_num', true],\n\
+                 [sort_ind_inttag, 'ind_inttag', true],\n\
+                 [sort_es2018_num, 'es2018_num', false],\n\
+                 [sort_size_inttag, 'size_inttag', true],\n\
+               ]) {{\n\
+                 for (const len of [0, 1, 2, 5, 15, 16, 17, 40, 128]) {{\n\
+                   // 1. Full plain JS Array (Tier-1 in-place when expectNative, Tier-2 for Es2018)\n\
+                   const full = Array.from({{ length: len }}, (_, i) => ({{ k: ((len - i) * 5) % 7, id: i }}));\n\
+                   let nativeCalls = 0;\n\
+                   Object.defineProperty(full, 'sort', {{\n\
+                     value(cb) {{ nativeCalls++; return origProtoSort.call(this, cb); }},\n\
+                     configurable: true,\n\
+                   }});\n\
+                   protoSortCalls = 0;\n\
+                   fn({{ $b: full, $o: 0, $l: len }}, null);\n\
+                   checkStable(full, 0, len, label + '_full');\n\
+                   if (len >= 2) {{\n\
+                     if (expectNative && nativeCalls !== 1) throw new Error(label + ' expected Tier-1 sort');\n\
+                     if (!expectNative && nativeCalls !== 0) throw new Error(label + ' must not call native sort');\n\
+                   }}\n\
+                   // 2. Non-packed Vec prefix slice (`o = 0`, `l < b.length`, trailing `undefined` cap slots):\n\
+                   //    len >= 16 uses Tier-1 `_st = _sb.slice(...)` without mutating `_sb.length`;\n\
+                   //    len < 16 falls through to Tier-2 zero-alloc insertion sort.\n\
+                   const prefix = [...Array.from({{ length: len }}, (_, i) => ({{ k: ((len - i) * 7) % 9, id: i }})), undefined, undefined, undefined, undefined];\n\
+                   let prefixDirectCalls = 0;\n\
+                   Object.defineProperty(prefix, 'sort', {{\n\
+                     value(cb) {{ prefixDirectCalls++; return origProtoSort.call(this, cb); }},\n\
+                     configurable: true,\n\
+                   }});\n\
+                   protoSortCalls = 0;\n\
+                   fn({{ $b: prefix, $o: 0, $l: len }}, null);\n\
+                   if (prefixDirectCalls !== 0) throw new Error(label + ' prefix must not sort backing buf directly');\n\
+                   if (prefix.length !== len + 4) throw new Error(label + ' prefix mutated length');\n\
+                   for (let k = len; k < len + 4; k++) if (prefix[k] !== undefined) throw new Error(label + ' prefix cap clobbered');\n\
+                   checkStable(prefix, 0, len, label + '_prefix');\n\
+                   const wantSubNative = expectNative && len >= 16 ? 1 : 0;\n\
+                   if (protoSortCalls !== wantSubNative) throw new Error(label + '_prefix protoSortCalls=' + protoSortCalls + ' want=' + wantSubNative + ' len=' + len);\n\
+                   // 3. Mid sub-slice (`o = 1`, `l < b.length`): len >= 16 uses Tier-1 slice-sort-copy;\n\
+                   //    len < 16 falls through to Tier-2; both preserve sentinels and length.\n\
+                   const pad = {{ k: -999, id: -1 }};\n\
+                   const sub = [pad, ...Array.from({{ length: len }}, (_, i) => ({{ k: ((len - i) * 3) % 5, id: i }})), pad];\n\
+                   let subDirectCalls = 0;\n\
+                   Object.defineProperty(sub, 'sort', {{\n\
+                     value(cb) {{ subDirectCalls++; return origProtoSort.call(this, cb); }},\n\
+                     configurable: true,\n\
+                   }});\n\
+                   protoSortCalls = 0;\n\
+                   fn({{ $b: sub, $o: 1, $l: len }}, null);\n\
+                   if (subDirectCalls !== 0) throw new Error(label + ' subslice must not sort backing buf directly');\n\
+                   if (sub.length !== len + 2 || sub[0] !== pad || sub[len + 1] !== pad) throw new Error(label + ' sentinel');\n\
+                   checkStable(sub, 1, len, label + '_sub');\n\
+                   if (protoSortCalls !== wantSubNative) throw new Error(label + '_sub protoSortCalls=' + protoSortCalls + ' want=' + wantSubNative + ' len=' + len);\n\
+                 }}\n\
+               }}\n\
+               // Direct 3-way sort: full Array (Tier-1 + reentrancy), Vec prefix & sub-slice (Tier-1 >= 16, Tier-2 < 16), TypedArray (Tier-2).\n\
+               for (const len of [0, 1, 2, 5, 15, 16, 17, 48]) {{\n\
+                 const raw = Array.from({{ length: len }}, (_, i) => ((len - i) * 11) % 19 - 9);\n\
+                 const full = [...raw];\n\
+                 let dirNative = 0;\n\
+                 Object.defineProperty(full, 'sort', {{\n\
+                   value(cb) {{ dirNative++; return origProtoSort.call(this, cb); }},\n\
+                   configurable: true,\n\
+                 }});\n\
+                 reenterBudget = len === 17 ? 2 : 0;\n\
+                 sort_dir_num({{ $b: full, $o: 0, $l: len }}, 1);\n\
+                 const want = [...raw].sort((a, b) => a - b);\n\
+                 if (len >= 2 && dirNative !== 1) throw new Error('dir expected Tier-1');\n\
+                 for (let i = 0; i < len; i++) if (full[i] !== want[i]) throw new Error('dir full ' + len);\n\
+                 const prefix = [...raw, undefined, undefined, undefined];\n\
+                 protoSortCalls = 0;\n\
+                 sort_dir_num({{ $b: prefix, $o: 0, $l: len }}, 1);\n\
+                 if (prefix.length !== len + 3) throw new Error('dir prefix length');\n\
+                 if (protoSortCalls !== (len >= 16 ? 1 : 0)) throw new Error('dir prefix protoSortCalls ' + len + '=' + protoSortCalls);\n\
+                 for (let i = 0; i < len; i++) if (prefix[i] !== want[i]) throw new Error('dir prefix ' + len);\n\
+                 for (let k = len; k < len + 3; k++) if (prefix[k] !== undefined) throw new Error('dir prefix cap');\n\
+                 const sub = [999, ...raw, -999];\n\
+                 const wantDesc = [...raw].sort((a, b) => b - a);\n\
+                 protoSortCalls = 0;\n\
+                 reenterBudget = len === 17 ? 2 : 0;\n\
+                 sort_dir_num({{ $b: sub, $o: 1, $l: len }}, -1);\n\
+                 if (sub.length !== len + 2 || sub[0] !== 999 || sub[len + 1] !== -999) throw new Error('dir sub sentinel');\n\
+                 if (len !== 17 && protoSortCalls !== (len >= 16 ? 1 : 0)) throw new Error('dir sub protoSortCalls ' + len + '=' + protoSortCalls);\n\
+                 if (len === 17 && protoSortCalls < 1) throw new Error('dir sub reentrant must use Tier-1');\n\
+                 for (let i = 0; i < len; i++) if (sub[1 + i] !== wantDesc[i]) throw new Error('dir sub ' + len);\n\
+                 const ta = Int32Array.from(raw);\n\
+                 protoSortCalls = 0;\n\
+                 sort_dir_num({{ $b: ta, $o: 0, $l: len }}, 1);\n\
+                 if (protoSortCalls !== 0) throw new Error('dir ta must not call Array.prototype.sort');\n\
+                 for (let i = 0; i < len; i++) if (ta[i] !== want[i]) throw new Error('dir ta ' + len);\n\
+               }}\n\
+             }} finally {{\n\
+               Array.prototype.sort = origProtoSort;\n\
+             }}\n"
+        );
+        let output = test_node::run(test_node::Node::Stdin(&script)).expect("spawn node");
+        assert!(
+            output.status.success(),
+            "node verification of 3-way Ordering slice_sort failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    #[test]
+    fn tier1_native_3way_dynamic_witness_emits_post_invariant_on_both_branches() {
+        let emit = SortEmit {
+            cmp_name: "cmp_ord",
+            capture_params: &[],
+            cmp_kind: SliceSortCmpKind::Ordering(OrderingCmpRepr {
+                less: -1.0,
+                equal: 0.0,
+            }),
+            emit_dw: true,
+            bounds_msg: "bounds",
+            invariant_msg: "post_inv_marker",
+        };
+        let js_ind = jsast::stmt_to_string(&emit.tier1_native_3way_if(
+            true,
+            OrderingCmpRepr {
+                less: -1.0,
+                equal: 0.0,
+            },
+        ));
+        assert_eq!(
+            js_ind.matches("post_inv_marker").count(),
+            2,
+            "expected post_invariant_check on both full and sub-slice Tier-1 branches:\n{js_ind}"
+        );
+        let js_dir = jsast::stmt_to_string(&emit.tier1_native_3way_if(
+            false,
+            OrderingCmpRepr {
+                less: -1.0,
+                equal: 0.0,
+            },
+        ));
+        assert_eq!(
+            js_dir.matches("post_inv_marker").count(),
+            2,
+            "expected post_invariant_check on both direct full and sub-slice Tier-1 branches:\n{js_dir}"
+        );
+    }
+
+    #[test]
+    fn addr_free_analyzed_slice_sort_cmp_unlocks_tier1_direct_sort() {
+        use crate::analysis::byte_views::ByteViewPlan;
+        use crate::analysis::heap::analyze_reachable;
+        use crate::item::{LinkItem, LinkJir};
+        use mires_jir_ssa::repr::{FuncBuilder, OpKind, RTerm};
+        use mires_object::index_vec::IndexVec;
+        use mires_object::item::AllocatorProvider;
+        use mires_object::jir::interns::Interns;
+        use mires_object::jir::origin::OriginId;
+        use mires_object::jir::semantic::{
+            AbiSignature, BinaryOp, Body, BodySemantic, CastKind, DefinitionId, FnBody, ItemId,
+            Signature, StandardOperation,
+        };
+        use mires_object::jir::types::{
+            IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts, TypeDescriptor, TypeId, TypeKind,
+        };
+        use mires_object::object::{ItemKind, Linkage};
+        use mires_object::opts::EcmaTarget;
+        use std::collections::BTreeSet;
+        use std::num::NonZeroU64;
+        use std::sync::Arc;
+
+        const T_I32: TypeId = TypeId(1);
+        const T_REF_I32: TypeId = TypeId(2);
+        const T_CAP: TypeId = TypeId(3);
+        const T_ORD: TypeId = TypeId(4);
+        const T_RAW_I32: TypeId = TypeId(5);
+
+        let build_cmp_item = |name: &str, local_hash: u64, expose_addr: bool| {
+            let mut cmp_interns = Interns::new();
+            let mk_int = |id, signed, width, bytes| TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Integer { signed, width },
+                layout: LayoutFacts::sized(bytes, NonZeroU64::new(bytes).expect("non-zero")),
+                js: JsFacts {
+                    is_indirect: false,
+                    needs_clone: false,
+                    shape: JsShape::Int(IntFacts { signed, width }),
+                    ..JsFacts::plain(id)
+                },
+            };
+            cmp_interns.intern_type(mk_int(T_I32, true, IntWidth::W32, 4));
+            cmp_interns.intern_type(TypeDescriptor {
+                id: T_REF_I32,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: T_I32,
+                    mutable: false,
+                },
+                layout: LayoutFacts::sized(4, NonZeroU64::new(4).expect("non-zero")),
+                js: JsFacts::plain(T_REF_I32),
+            });
+            cmp_interns.intern_type(mk_int(T_CAP, false, IntWidth::W32, 4));
+            cmp_interns.intern_type(mk_int(T_ORD, true, IntWidth::W8, 1));
+            cmp_interns.intern_type(TypeDescriptor {
+                id: T_RAW_I32,
+                name: None,
+                kind: TypeKind::RawPointer {
+                    pointee: T_I32,
+                    mutable: false,
+                },
+                layout: LayoutFacts::sized(4, NonZeroU64::new(4).expect("non-zero")),
+                js: JsFacts::plain(T_RAW_I32),
+            });
+
+            let cmp_id = ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash,
+                },
+                instantiation: 0,
+            };
+            let cmp_sig = Signature {
+                arguments: vec![T_CAP, T_REF_I32, T_REF_I32],
+                result: T_ORD,
+                abi: AbiSignature {
+                    parameters: 3,
+                    ..AbiSignature::default()
+                },
+            };
+            let mut b = FuncBuilder::new(cmp_id, cmp_sig.clone());
+            let entry = FuncBuilder::ENTRY;
+            let _cap = b.param(T_CAP, OriginId(0));
+            let pa = b.param(T_REF_I32, OriginId(0));
+            let pb = b.param(T_REF_I32, OriginId(0));
+            let ord = if expose_addr {
+                let raw_a = b.op(
+                    entry,
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: pa,
+                        from: T_REF_I32,
+                        to: T_RAW_I32,
+                    },
+                    T_RAW_I32,
+                    OriginId(0),
+                );
+                let addr_a = b.op(
+                    entry,
+                    OpKind::Cast {
+                        kind: CastKind::PointerExposeProvenance,
+                        v: raw_a,
+                        from: T_RAW_I32,
+                        to: T_CAP,
+                    },
+                    T_CAP,
+                    OriginId(0),
+                );
+                let vb = b.op(entry, OpKind::Deref(pb), T_I32, OriginId(0));
+                let vb_u = b.op(
+                    entry,
+                    OpKind::Cast {
+                        kind: CastKind::IntToInt,
+                        v: vb,
+                        from: T_I32,
+                        to: T_CAP,
+                    },
+                    T_CAP,
+                    OriginId(0),
+                );
+                b.op(
+                    entry,
+                    OpKind::Binary {
+                        op: BinaryOp::Cmp,
+                        l: addr_a,
+                        r: vb_u,
+                        ty: T_CAP,
+                    },
+                    T_ORD,
+                    OriginId(0),
+                )
+            } else {
+                let va = b.op(entry, OpKind::Deref(pa), T_I32, OriginId(0));
+                let vb = b.op(entry, OpKind::Deref(pb), T_I32, OriginId(0));
+                b.op(
+                    entry,
+                    OpKind::Binary {
+                        op: BinaryOp::Cmp,
+                        l: va,
+                        r: vb,
+                        ty: T_I32,
+                    },
+                    T_ORD,
+                    OriginId(0),
+                )
+            };
+            b.terminate(entry, RTerm::Return(Some(ord)));
+            let cmp_func = b.finish();
+
+            let cmp_name = JsName::new(name.to_owned());
+            let linkage = Linkage::rooted(name.into());
+            let body = Body::Function(FnBody {
+                item: cmp_id,
+                signature: cmp_sig,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Standard(StandardOperation::SliceSortCmp),
+            });
+            let summary = crate::jir::summary::ItemSummary::synthetic_available(
+                cmp_name.clone(),
+                Some(cmp_id),
+            )
+            .with_kind(ItemKind::Fn)
+            .with_linkage(linkage.clone());
+            let jir = LinkJir::from_decoded(
+                summary,
+                body,
+                crate::jir::origin::OriginTable::empty(crate::jir::interns::StrId(0)),
+                Arc::new(cmp_interns),
+            );
+            let link_item = LinkItem {
+                name: cmp_name.clone(),
+                kind: ItemKind::Fn,
+                crate_name: "test".to_owned(),
+                debug_path: name.to_owned(),
+                js: String::new(),
+                refs: BTreeSet::new(),
+                zombies: Vec::new(),
+                linkage,
+                synthesized: None,
+                map: Default::default(),
+                dts: None,
+                optimization: Default::default(),
+                allocator_provider: AllocatorProvider::Default,
+                jir,
+            };
+            (cmp_name, link_item, cmp_func)
+        };
+
+        let (clean_name, clean_item, clean_func) =
+            build_cmp_item("mires_sort_cmp_ord_direct", 42, false);
+        let (addr_name, addr_item, addr_func) = build_cmp_item("mires_sort_cmp_ord_addr", 43, true);
+        let mut table = BTreeMap::new();
+        table.insert(clean_name.clone(), clean_item);
+        table.insert(addr_name.clone(), addr_item);
+        let mut funcs = BTreeMap::new();
+        funcs.insert(clean_name.clone(), Ok(clean_func));
+        funcs.insert(addr_name.clone(), Ok(addr_func));
+
+        let opts = Opts::default()
+            .with_optimized()
+            .with_ecma_target(EcmaTarget::Es2020);
+        let heap = analyze_reachable(
+            &table,
+            &funcs,
+            &BTreeMap::new(),
+            &opts,
+            ByteViewPlan::proxy_free_elide_scalar(),
+        );
+
+        let clean_lowered = build_3way_sort_case(
+            "sort_dir_from_solver",
+            clean_name.as_str(),
+            false,
+            false,
+            1,
+            OrdTestRepr::NumberSigned,
+            opts.clone(),
+            false,
+            &heap,
+        )
+        .expect("ok")
+        .expect("lowered");
+        let clean_js = jsast::stmt_to_string(&clean_lowered.decl);
+        assert!(
+            clean_js.contains("_sb.sort(") && clean_js.contains("_st.sort("),
+            "addr_free-analyzed clean SliceSortCmp must unlock Tier-1 direct .sort():\n{clean_js}"
+        );
+
+        let addr_lowered = build_3way_sort_case(
+            "sort_dir_addr_observed",
+            addr_name.as_str(),
+            false,
+            false,
+            1,
+            OrdTestRepr::NumberSigned,
+            opts,
+            false,
+            &heap,
+        )
+        .expect("ok")
+        .expect("lowered");
+        let addr_js = jsast::stmt_to_string(&addr_lowered.decl);
+        assert!(
+            !addr_js.contains("_sb.sort(") && !addr_js.contains("_st.sort("),
+            "address-observing SliceSortCmp must stay fail-closed without Tier-1 direct .sort():\n{addr_js}"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "builds self-contained Tier-1 and ScalarRef SliceSort JIR fixtures"
+    )]
+    fn tier1_sort_avoids_noinline_and_supports_direct_value_scalar_ref_cmp() {
+        use crate::analysis::heap::HeapPlan;
+        use crate::lower::ActiveAbi;
+        use crate::plan::abi_flat::{AbiPlan, FlatParam, FlatReturnMode, FlatSig};
+        use mires_object::item::ItemKind;
+        use mires_object::jir::types::{
+            AdtKind, EnumMeta, EnumTagLayout, IntFacts, IntWidth, VariantDescriptor, WireEnumRepr,
+        };
+        use mires_object::opts::{EcmaTarget, Profile};
+
+        // 1. Positive (Goal 2a): Tier-1 comparator wrapper uses local `Stmt::FunctionDecl` so
+        //    compact printing with `emit_noinline = true` (`ReleaseSpeed`) emits ZERO
+        //    `/*#__NOINLINE__*/` annotations on the comparator call.
+        let opts_speed = Opts::default()
+            .with_optimized()
+            .with_profile(Some(Profile::ReleaseSpeed))
+            .with_ecma_target(EcmaTarget::Es2020);
+        let clean_heap = HeapPlan::default().with_no_boxes();
+        let lowered = build_3way_sort_case(
+            "sort_speed_no_noinline",
+            "cmp_tiny",
+            true,
+            false,
+            1,
+            OrdTestRepr::NumberSigned,
+            opts_speed.clone(),
+            false,
+            &clean_heap,
+        )
+        .expect("ok")
+        .expect("lowered");
+        let (compact_js, _) = mires_jsast::jsast::render_item_mapped(
+            &lowered.decl,
+            ItemKind::Fn,
+            "sort_speed_no_noinline",
+            None,
+            &[],
+            false,
+            &opts_speed,
+        );
+        assert!(
+            !compact_js.contains("/*#__NOINLINE__*/"),
+            "Tier-1 sort comparator call must not emit /*#__NOINLINE__*/ in ReleaseSpeed:\n{compact_js}"
+        );
+        assert!(
+            compact_js.contains("function _sf1(") && compact_js.contains(".sort(_sf1)"),
+            "expected local helper function for Tier-1 comparator:\n{compact_js}"
+        );
+
+        // 2. Positive & Negative (Goal 2b): Direct (`!is_indirect`) `i32` slice where `cmp_item`
+        //    was flattened to `ScalarRef { access: Shared }` passes `(c, d)` directly with ZERO
+        //    `_sba`/`_sbb`/`_sra`/`_srb` scratch slots; `MutWritten` fails closed.
+        let build_scalar_ref_case = |written: bool| -> Option<LoweredItem> {
+            let mut interns = Interns::new();
+            let t_unit = TypeId(0);
+            let t_i32 = TypeId(1);
+            let t_slice_i32 = TypeId(2);
+            let t_mut_slice = TypeId(3);
+            let t_cap = TypeId(4);
+            let t_ord = TypeId(5);
+            interns.intern_type(TypeDescriptor {
+                id: t_unit,
+                name: None,
+                kind: TypeKind::Tuple(Vec::new()),
+                layout: LayoutFacts::zst(),
+                js: JsFacts::plain(t_unit),
+            });
+            interns.intern_type(TypeDescriptor {
+                id: t_i32,
+                name: None,
+                kind: TypeKind::Integer {
+                    signed: true,
+                    width: IntWidth::W32,
+                },
+                layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+                js: JsFacts {
+                    shape: JsShape::Int(IntFacts {
+                        signed: true,
+                        width: IntWidth::W32,
+                    }),
+                    ..JsFacts::plain(t_i32)
+                },
+            });
+            interns.intern_type(TypeDescriptor {
+                id: t_slice_i32,
+                name: None,
+                kind: TypeKind::Slice(t_i32),
+                layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(4).unwrap()),
+                js: JsFacts::plain(t_slice_i32),
+            });
+            interns.intern_type(TypeDescriptor {
+                id: t_mut_slice,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: t_slice_i32,
+                    mutable: true,
+                },
+                layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+                js: JsFacts::plain(t_mut_slice),
+            });
+            interns.intern_type(TypeDescriptor {
+                id: t_cap,
+                name: None,
+                kind: TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W32,
+                },
+                layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+                js: JsFacts {
+                    shape: JsShape::Int(IntFacts {
+                        signed: false,
+                        width: IntWidth::W32,
+                    }),
+                    ..JsFacts::plain(t_cap)
+                },
+            });
+            let less_n = interns.intern_str("Less");
+            let eq_n = interns.intern_str("Equal");
+            let gt_n = interns.intern_str("Greater");
+            let ord_n = interns.intern_str("Ordering");
+            let mk_v = |name, discr| VariantDescriptor {
+                name,
+                logical_discr: discr,
+                fields: IndexVec::new(),
+            };
+            interns.intern_type(TypeDescriptor {
+                id: t_ord,
+                name: Some(ord_n),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 900,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Enum {
+                        variants: IndexVec::from(vec![
+                            mk_v(less_n, -1),
+                            mk_v(eq_n, 0),
+                            mk_v(gt_n, 1),
+                        ]),
+                        tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                        result_ok_variant: None,
+                        tag_key: None,
+                        meta: EnumMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+                js: JsFacts {
+                    shape: JsShape::Enum(WireEnumRepr::Number {
+                        width: IntWidth::W8,
+                        signed: true,
+                    }),
+                    ..JsFacts::plain(t_ord)
+                },
+            });
+
+            let cmp_item = ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 8800,
+                },
+                instantiation: 0,
+            };
+            let sort_item = ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 8801,
+                },
+                instantiation: 0,
+            };
+            let cmp_sym = interns.intern_str("cmp_direct_val");
+            let sort_sig = Signature {
+                arguments: vec![t_mut_slice, t_cap],
+                result: t_unit,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            };
+            let mut b = FuncBuilder::new(sort_item, sort_sig.clone());
+            let entry = FuncBuilder::ENTRY;
+            let _slice_p = b.param(t_mut_slice, OriginId(0));
+            let cap_p = b.param(t_cap, OriginId(0));
+            let dummy_a = b.op(
+                entry,
+                OpKind::Const(mires_object::jir::semantic::ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                t_i32,
+                OriginId(0),
+            );
+            let dummy_b = b.op(
+                entry,
+                OpKind::Const(mires_object::jir::semantic::ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                t_i32,
+                OriginId(0),
+            );
+            let _c = b.op(
+                entry,
+                OpKind::Call {
+                    callee: crate::jir::repr::RCallee::Direct {
+                        item: cmp_item,
+                        link_name: cmp_sym,
+                    },
+                    args: vec![cap_p, dummy_a, dummy_b],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::SliceSortCmp),
+                },
+                t_ord,
+                OriginId(0),
+            );
+            b.terminate(entry, RTerm::Return(None));
+            let func = b.finish();
+
+            let mut abi_plan = AbiPlan::default();
+            let cmp_flat = FlatSig::from_parts(
+                vec![
+                    None,
+                    Some(FlatParam::scalar_ref(t_i32, written, written)),
+                    Some(FlatParam::scalar_ref(t_i32, written, written)),
+                ],
+                FlatReturnMode::Canonical,
+            );
+            abi_plan.insert_test_target(
+                cmp_item,
+                JsName::new("cmp_direct_val".to_owned()),
+                cmp_flat,
+            );
+
+            let items: ItemIndex = BTreeMap::new();
+            let drop_glue = DropGlueIndex::default();
+            let vtables = VtableIndex::default();
+            let call_retargets = CallRetargets::default();
+            let plans = WholeProgramPlans {
+                items: &items,
+                drop_glue: &drop_glue,
+                vtables: &vtables,
+                heap: &clean_heap,
+                ..WholeProgramPlans::default()
+            };
+            let name = JsName::new("sort_direct_scalar_ref".to_owned());
+            let summary = ItemSummary::synthetic_available(name.clone(), Some(sort_item))
+                .with_abi(Some(sort_sig.abi));
+            let body = Body::Function(mires_object::jir::semantic::FnBody {
+                item: sort_item,
+                signature: sort_sig,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Standard(StandardOperation::SliceSort),
+            });
+            let input = LowerInput {
+                name: &name,
+                summary: &summary,
+                body: crate::item::BodyRef::Decoded(&body),
+                origins: None,
+                origin_object: None,
+                interns: &interns,
+                table: &interns.types,
+                opts: &opts_speed,
+                plans: &plans,
+                call_retargets: &call_retargets,
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                ascii: None,
+            };
+            let phase = LoweringPhase::Final {
+                abi: Some(ActiveAbi::new(&abi_plan)),
+                bigints: None,
+            };
+            try_lower_slice_sort(&input, &func, phase, None).expect("lower ok")
+        };
+
+        let ok_item = build_scalar_ref_case(false).expect("Shared ScalarRef cmp must lower");
+        let ok_js = jsast::stmt_to_string(&ok_item.decl);
+        assert!(
+            ok_js.contains("_sb.sort(_sf1)")
+                && ok_js.contains("return cmp_direct_val(_is_less, _sx, _sy);")
+                && !ok_js.contains("_sba")
+                && !ok_js.contains("_sra"),
+            "Shared ScalarRef direct comparator must emit zero scratch arrays/slots:\n{ok_js}"
+        );
+        assert!(
+            build_scalar_ref_case(true).is_none(),
+            "MutWritten ScalarRef comparator must fail closed"
+        );
+
+        // 3. Positive & Negative: Direct (`!is_indirect`) `rcfree` `Rc<Row>` slice where
+        //    `cmp_item` was flattened to `DirectRef { mutable: false }` passes `(c, d)` directly
+        //    with ZERO `_sba`/`_sbb`/`_sra`/`_srb` scratch slots; `DirectRef { mutable: true }`
+        //    fails closed.
+        let build_direct_rc_case = |mutable: bool| -> Option<LoweredItem> {
+            let mut interns = Interns::new();
+            let t_unit = TypeId(0);
+            let t_row = TypeId(1);
+            let t_rc_row = TypeId(2);
+            let t_slice_rc = TypeId(3);
+            let t_mut_slice = TypeId(4);
+            let t_cap = TypeId(5);
+            let t_ord = TypeId(6);
+            let s_row = interns.intern_str("Row");
+            let s_rc = interns.intern_str("Rc");
+            interns.intern_type(TypeDescriptor {
+                id: t_unit,
+                name: None,
+                kind: TypeKind::Tuple(Vec::new()),
+                layout: LayoutFacts::zst(),
+                js: JsFacts::plain(t_unit),
+            });
+            interns.intern_type(TypeDescriptor {
+                id: t_row,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 901,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_row,
+                        fields: IndexVec::new(),
+                        meta: mires_object::jir::types::StructMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+                js: JsFacts {
+                    is_indirect: true,
+                    ..JsFacts::plain(t_row)
+                },
+            });
+            interns.intern_type(TypeDescriptor {
+                id: t_rc_row,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 902,
+                    },
+                    args: vec![t_row],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_rc,
+                        fields: IndexVec::new(),
+                        meta: mires_object::jir::types::StructMeta {
+                            candidate: mires_object::jir::types::StructCandidate::Rc(
+                                mires_object::jir::types::HeapAllocator::Global,
+                            ),
+                            ..mires_object::jir::types::StructMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+                js: JsFacts {
+                    is_indirect: false,
+                    ..JsFacts::plain(t_rc_row)
+                },
+            });
+            interns.intern_type(TypeDescriptor {
+                id: t_slice_rc,
+                name: None,
+                kind: TypeKind::Slice(t_rc_row),
+                layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(4).unwrap()),
+                js: JsFacts::plain(t_slice_rc),
+            });
+            interns.intern_type(TypeDescriptor {
+                id: t_mut_slice,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: t_slice_rc,
+                    mutable: true,
+                },
+                layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+                js: JsFacts::plain(t_mut_slice),
+            });
+            interns.intern_type(TypeDescriptor {
+                id: t_cap,
+                name: None,
+                kind: TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W32,
+                },
+                layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+                js: JsFacts {
+                    shape: JsShape::Int(IntFacts {
+                        signed: false,
+                        width: IntWidth::W32,
+                    }),
+                    ..JsFacts::plain(t_cap)
+                },
+            });
+            let less_n = interns.intern_str("Less");
+            let eq_n = interns.intern_str("Equal");
+            let gt_n = interns.intern_str("Greater");
+            let ord_n = interns.intern_str("Ordering");
+            let mk_v = |name, discr| VariantDescriptor {
+                name,
+                logical_discr: discr,
+                fields: IndexVec::new(),
+            };
+            interns.intern_type(TypeDescriptor {
+                id: t_ord,
+                name: Some(ord_n),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 903,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Enum {
+                        variants: IndexVec::from(vec![
+                            mk_v(less_n, -1),
+                            mk_v(eq_n, 0),
+                            mk_v(gt_n, 1),
+                        ]),
+                        tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                        result_ok_variant: None,
+                        tag_key: None,
+                        meta: EnumMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+                js: JsFacts {
+                    shape: JsShape::Enum(WireEnumRepr::Number {
+                        width: IntWidth::W8,
+                        signed: true,
+                    }),
+                    ..JsFacts::plain(t_ord)
+                },
+            });
+
+            let cmp_item = ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 8810,
+                },
+                instantiation: 0,
+            };
+            let sort_item = ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 8811,
+                },
+                instantiation: 0,
+            };
+            let cmp_sym = interns.intern_str("cmp_direct_rc");
+            let sort_sig = Signature {
+                arguments: vec![t_mut_slice, t_cap],
+                result: t_unit,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            };
+            let mut b = FuncBuilder::new(sort_item, sort_sig.clone());
+            let entry = FuncBuilder::ENTRY;
+            let _slice_p = b.param(t_mut_slice, OriginId(0));
+            let cap_p = b.param(t_cap, OriginId(0));
+            let dummy_a = b.op(
+                entry,
+                OpKind::Aggregate {
+                    ty: t_rc_row,
+                    variant: 0,
+                    active_field: None,
+                    fields: Vec::new(),
+                },
+                t_rc_row,
+                OriginId(0),
+            );
+            let dummy_b = b.op(
+                entry,
+                OpKind::Aggregate {
+                    ty: t_rc_row,
+                    variant: 0,
+                    active_field: None,
+                    fields: Vec::new(),
+                },
+                t_rc_row,
+                OriginId(0),
+            );
+            let _c = b.op(
+                entry,
+                OpKind::Call {
+                    callee: crate::jir::repr::RCallee::Direct {
+                        item: cmp_item,
+                        link_name: cmp_sym,
+                    },
+                    args: vec![cap_p, dummy_a, dummy_b],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::SliceSortCmp),
+                },
+                t_ord,
+                OriginId(0),
+            );
+            b.terminate(entry, RTerm::Return(None));
+            let func = b.finish();
+
+            let mut abi_plan = AbiPlan::default();
+            let cmp_flat = FlatSig::from_parts(
+                vec![
+                    None,
+                    Some(FlatParam::direct_ref(t_rc_row, mutable)),
+                    Some(FlatParam::direct_ref(t_rc_row, mutable)),
+                ],
+                FlatReturnMode::Canonical,
+            );
+            abi_plan.insert_test_target(
+                cmp_item,
+                JsName::new("cmp_direct_rc".to_owned()),
+                cmp_flat,
+            );
+
+            let items: ItemIndex = BTreeMap::new();
+            let drop_glue = DropGlueIndex::default();
+            let vtables = VtableIndex::default();
+            let call_retargets = CallRetargets::default();
+            let plans = WholeProgramPlans {
+                items: &items,
+                drop_glue: &drop_glue,
+                vtables: &vtables,
+                heap: &clean_heap,
+                ..WholeProgramPlans::default()
+            };
+            let name = JsName::new("sort_direct_rc_ref".to_owned());
+            let summary = ItemSummary::synthetic_available(name.clone(), Some(sort_item))
+                .with_abi(Some(sort_sig.abi));
+            let body = Body::Function(mires_object::jir::semantic::FnBody {
+                item: sort_item,
+                signature: sort_sig,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Standard(StandardOperation::SliceSort),
+            });
+            let input = LowerInput {
+                name: &name,
+                summary: &summary,
+                body: crate::item::BodyRef::Decoded(&body),
+                origins: None,
+                origin_object: None,
+                interns: &interns,
+                table: &interns.types,
+                opts: &opts_speed,
+                plans: &plans,
+                call_retargets: &call_retargets,
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                ascii: None,
+            };
+            let phase = LoweringPhase::Final {
+                abi: Some(ActiveAbi::new(&abi_plan)),
+                bigints: None,
+            };
+            try_lower_slice_sort(&input, &func, phase, None).expect("lower ok")
+        };
+
+        let ok_rc = build_direct_rc_case(false).expect("Shared DirectRef rcfree cmp must lower");
+        let ok_rc_js = jsast::stmt_to_string(&ok_rc.decl);
+        assert!(
+            ok_rc_js.contains("_sb.sort(_sf1)")
+                && ok_rc_js.contains("return cmp_direct_rc(_is_less, _sx, _sy);")
+                && !ok_rc_js.contains("_sba")
+                && !ok_rc_js.contains("_sra"),
+            "Shared DirectRef rcfree comparator must emit zero scratch arrays/slots:\n{ok_rc_js}"
+        );
+        assert!(
+            build_direct_rc_case(true).is_none(),
+            "SOUNDNESS: mutable DirectRef comparator must fail closed"
         );
     }
 }

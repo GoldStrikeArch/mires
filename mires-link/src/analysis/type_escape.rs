@@ -69,6 +69,14 @@ impl TypeEscapeFlags {
     /// Disqualified from link-time single-field newtype erasure (special container/range struct,
     /// `ConstTree::Aggregate` shape mismatch, static path field key, `#[repr(C)]`, vtable, etc.).
     pub(crate) const NEWTYPE_PINNED: Self = Self(1 << 10);
+    /// Disqualified from [`mires_object::jir::types::SpecializedEnumRepr::TaggedInt`] packed
+    /// numeric representation (raw pointer to enum or payload, mutable payload borrow, or
+    /// address-observed shared payload borrow).
+    pub(crate) const TAGGED_INT_DISQUALIFIED: Self = Self(1 << 11);
+    /// Shared/mutable reference `&T` had its pointer identity/address observed (cast to raw
+    /// pointer, pointer coercion/unsizing, transmute, `&raw const *r`, or boundary/intrinsic
+    /// escape), so borrows of `T` cannot be materialized into fresh temporary slots.
+    pub(crate) const REF_ADDR_OBSERVED: Self = Self(1 << 12);
 
     /// Flags that pin an enum to its baseline `EnumRepr::Tag` representation.
     pub(crate) const ENUM_PINNED: Self =

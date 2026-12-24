@@ -672,11 +672,248 @@ fn match_inline_unscale_scalar_cast(
     None
 }
 
+/// Emits World-2 linear little-endian 64-bit `(lo, hi)` `Int32` pair load statements from `p`
+/// into `res_lo` / `res_hi` (fast aligned `_w2_i32` path + unaligned `_w2_dv.getInt32` fallback).
+fn emit_w2_unscale_pair_load(
+    cx: &mut JsCx<'_>,
+    p: &Expr,
+    check_uaf: bool,
+    res_lo: &str,
+    res_hi: &str,
+) -> Vec<Stmt> {
+    let w2_view = |h: ShimHelper| jsast::member(jsast::id("__rt"), h.name());
+    let mut out = Vec::new();
+    if check_uaf {
+        out.push(jsast::expr_stmt(shim_call(
+            ShimHelper::W2CheckLive,
+            vec![p.clone()],
+        )));
+    }
+    let idx_expr = jsast::binary(
+        BinOp::UShr,
+        jsast::binary(BinOp::Shl, p.clone(), jsast::num(1)),
+        jsast::num(3),
+    );
+    let (bind_idx, idx_id) = cx.temp(idx_expr);
+    let aligned = vec![
+        bind_idx,
+        jsast::assign_stmt(
+            jsast::AssignTarget::ident(res_lo.to_owned()),
+            jsast::index(w2_view(ShimHelper::W2I32), idx_id.clone()),
+        ),
+        jsast::assign_stmt(
+            jsast::AssignTarget::ident(res_hi.to_owned()),
+            jsast::index(
+                w2_view(ShimHelper::W2I32),
+                jsast::binary(BinOp::Add, idx_id, jsast::num(1)),
+            ),
+        ),
+    ];
+    let byte_off = jsast::binary(BinOp::BitAnd, p.clone(), jsast::num(0x7fff_ffff_u32));
+    let (bind_off, off_id) = cx.temp(byte_off);
+    let unaligned = vec![
+        bind_off,
+        jsast::assign_stmt(
+            jsast::AssignTarget::ident(res_lo.to_owned()),
+            jsast::method_call(
+                w2_view(ShimHelper::W2Dv),
+                "getInt32",
+                vec![off_id.clone(), Expr::Bool(true)],
+            ),
+        ),
+        jsast::assign_stmt(
+            jsast::AssignTarget::ident(res_hi.to_owned()),
+            jsast::method_call(
+                w2_view(ShimHelper::W2Dv),
+                "getInt32",
+                vec![
+                    jsast::binary(BinOp::Add, off_id, jsast::num(4)),
+                    Expr::Bool(true),
+                ],
+            ),
+        ),
+    ];
+    out.push(jsast::if_else(
+        jsast::binary(
+            BinOp::StrictEq,
+            jsast::binary(BinOp::BitAnd, p.clone(), jsast::num(3)),
+            jsast::num(0),
+        ),
+        aligned,
+        unaligned,
+    ));
+    out
+}
+
+/// Emits World-2 linear little-endian 16/32/64-bit scalar load statements from `p` into `res`.
+fn emit_w2_unscale_scalar_load(
+    cx: &mut JsCx<'_>,
+    p: &Expr,
+    check_uaf: bool,
+    bits: u32,
+    signed: bool,
+    int32_only: bool,
+    res: &str,
+) -> Vec<Stmt> {
+    let w2_view = |h: ShimHelper| jsast::member(jsast::id("__rt"), h.name());
+    if bits == 64 {
+        let lo_var = cx.alloc_temp();
+        let hi_var = cx.alloc_temp();
+        let mut out = emit_w2_unscale_pair_load(cx, p, check_uaf, &lo_var, &hi_var);
+        let packed = super::super::i64_pair::I64PairExpr::from_names(lo_var, hi_var)
+            .into_bigint(signed)
+            .into_expr();
+        out.push(jsast::assign_stmt(
+            jsast::AssignTarget::ident(res.to_owned()),
+            packed,
+        ));
+        return out;
+    }
+    let mut out = Vec::new();
+    if check_uaf {
+        out.push(jsast::expr_stmt(shim_call(
+            ShimHelper::W2CheckLive,
+            vec![p.clone()],
+        )));
+    }
+    let (align_mask, view, shift, dv_get) = match (bits, signed || int32_only) {
+        (16, true) => (1u32, ShimHelper::W2I16, 2u32, "getInt16"),
+        (16, false) => (1u32, ShimHelper::W2U16, 2u32, "getUint16"),
+        (32, true) => (3u32, ShimHelper::W2I32, 3u32, "getInt32"),
+        (32, false) => (3u32, ShimHelper::W2U32, 3u32, "getUint32"),
+        _ => unreachable!(),
+    };
+    let idx_expr = jsast::binary(
+        BinOp::UShr,
+        jsast::binary(BinOp::Shl, p.clone(), jsast::num(1)),
+        jsast::num(shift),
+    );
+    let byte_off = jsast::binary(BinOp::BitAnd, p.clone(), jsast::num(0x7fff_ffff_u32));
+    let val = jsast::cond(
+        jsast::binary(
+            BinOp::StrictEq,
+            jsast::binary(BinOp::BitAnd, p.clone(), jsast::num(align_mask)),
+            jsast::num(0),
+        ),
+        jsast::index(w2_view(view), idx_expr),
+        jsast::method_call(
+            w2_view(ShimHelper::W2Dv),
+            dv_get,
+            vec![byte_off, Expr::Bool(true)],
+        ),
+    );
+    out.push(jsast::assign_stmt(
+        jsast::AssignTarget::ident(res.to_owned()),
+        val,
+    ));
+    out
+}
+
+/// Emits World-2 linear little-endian 16/32/64-bit scalar store statements to `p`.
+fn emit_w2_unscale_scalar_store(
+    cx: &mut JsCx<'_>,
+    p: &Expr,
+    check_uaf: bool,
+    bits: u32,
+    lo_or_val: &Expr,
+    hi_opt: Option<&Expr>,
+) -> Vec<Stmt> {
+    let w2_view = |h: ShimHelper| jsast::member(jsast::id("__rt"), h.name());
+    let mut out = Vec::new();
+    if check_uaf {
+        out.push(jsast::expr_stmt(shim_call(
+            ShimHelper::W2CheckLive,
+            vec![p.clone()],
+        )));
+    }
+    if bits == 64 {
+        let hi = hi_opt.expect("64-bit World-2 store requires hi word");
+        let idx_expr = jsast::binary(
+            BinOp::UShr,
+            jsast::binary(BinOp::Shl, p.clone(), jsast::num(1)),
+            jsast::num(3),
+        );
+        let (bind_idx, idx_id) = cx.temp(idx_expr);
+        let aligned = vec![
+            bind_idx,
+            jsast::assign_stmt(
+                jsast::AssignTarget::index(w2_view(ShimHelper::W2I32), idx_id.clone()),
+                lo_or_val.clone(),
+            ),
+            jsast::assign_stmt(
+                jsast::AssignTarget::index(
+                    w2_view(ShimHelper::W2I32),
+                    jsast::binary(BinOp::Add, idx_id, jsast::num(1)),
+                ),
+                hi.clone(),
+            ),
+        ];
+        let byte_off = jsast::binary(BinOp::BitAnd, p.clone(), jsast::num(0x7fff_ffff_u32));
+        let (bind_off, off_id) = cx.temp(byte_off);
+        let unaligned = vec![
+            bind_off,
+            jsast::expr_stmt(jsast::method_call(
+                w2_view(ShimHelper::W2Dv),
+                "setInt32",
+                vec![off_id.clone(), lo_or_val.clone(), Expr::Bool(true)],
+            )),
+            jsast::expr_stmt(jsast::method_call(
+                w2_view(ShimHelper::W2Dv),
+                "setInt32",
+                vec![
+                    jsast::binary(BinOp::Add, off_id, jsast::num(4)),
+                    hi.clone(),
+                    Expr::Bool(true),
+                ],
+            )),
+        ];
+        out.push(jsast::if_else(
+            jsast::binary(
+                BinOp::StrictEq,
+                jsast::binary(BinOp::BitAnd, p.clone(), jsast::num(3)),
+                jsast::num(0),
+            ),
+            aligned,
+            unaligned,
+        ));
+        return out;
+    }
+    let (align_mask, view, shift, dv_set) = match bits {
+        16 => (1u32, ShimHelper::W2U16, 2u32, "setUint16"),
+        32 => (3u32, ShimHelper::W2U32, 3u32, "setUint32"),
+        _ => unreachable!(),
+    };
+    let idx_expr = jsast::binary(
+        BinOp::UShr,
+        jsast::binary(BinOp::Shl, p.clone(), jsast::num(1)),
+        jsast::num(shift),
+    );
+    let byte_off = jsast::binary(BinOp::BitAnd, p.clone(), jsast::num(0x7fff_ffff_u32));
+    out.push(jsast::if_else(
+        jsast::binary(
+            BinOp::StrictEq,
+            jsast::binary(BinOp::BitAnd, p.clone(), jsast::num(align_mask)),
+            jsast::num(0),
+        ),
+        vec![jsast::assign_stmt(
+            jsast::AssignTarget::index(w2_view(view), idx_expr),
+            lo_or_val.clone(),
+        )],
+        vec![jsast::expr_stmt(jsast::method_call(
+            w2_view(ShimHelper::W2Dv),
+            dv_set,
+            vec![byte_off, lo_or_val.clone(), Expr::Bool(true)],
+        ))],
+    ));
+    out
+}
+
 /// Cross-track hook for `emit.rs::emit_i64_value_op_stmts` (`OpKind::Deref(ptr)`), and shared
 /// 64-bit pair load path for `read_via_copy` / `volatile_load` / `unaligned_volatile_load`:
 /// lowers a single-access 64-bit deref through an inline byte-to-`u64`/`i64` `unscale_scalar`
 /// cast directly into an `Int32` `(lo, hi)` pair (zero `BigInt`, zero Float64, zero Proxy on
-/// flat byte buffers), falling back to `__rt.unscale_scalar` for scaled/fresh/Proxy pointers.
+/// flat byte buffers), dispatching `World2Linear` / `MixedStraddling` pointers cleanly to
+/// `_w2_i32` / `_w2_dv` and falling back to `__rt.unscale_scalar` for scaled/fresh/Proxy pointers.
 pub(in super::super) fn try_lower_unscale_scalar_read_pair(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
@@ -697,6 +934,27 @@ pub(in super::super) fn try_lower_unscale_scalar_read_pair(
     let peeled_to = cx.table.peeled(to_pointee);
     let byte_ptr_expr = cx.expr_of(byte_ptr_val)?;
     let p = cx.bind_atom(stmts, byte_ptr_expr);
+    let p_world = cx
+        .ptr_summary_of_val_or_expr(Some(byte_ptr_val), p.as_expr())
+        .world;
+    let ptr_world = cx.ptr_summary_of_val(Some(ptr_val)).world;
+    let is_w2 = p_world.is_world2_linear();
+    let needs_w2 = !is_w2 && (p_world.needs_w2_guard() || ptr_world.needs_w2_guard());
+    let res_lo = cx.alloc_temp();
+    let res_hi = cx.alloc_temp();
+    if is_w2 {
+        let check_uaf = cx.w2_deref_needs_uaf_check(pointee, Some(ptr_val), p.as_expr());
+        stmts.extend(emit_w2_unscale_pair_load(
+            cx,
+            p.as_expr(),
+            check_uaf,
+            &res_lo,
+            &res_hi,
+        ));
+        return Ok(Some(super::super::i64_pair::I64PairExpr::from_names(
+            res_lo, res_hi,
+        )));
+    }
     let fb_ptr = cx.unscale_byte_ptr_to(from_pointee, to_pointee, peeled_to, 8, p.to_expr());
     let buf_var = cx.alloc_temp();
     let off_var = cx.alloc_temp();
@@ -704,8 +962,6 @@ pub(in super::super) fn try_lower_unscale_scalar_read_pair(
     let off_id = jsast::id(off_var.clone());
     let guard =
         super::super::ptr::flat_byte_buf_guard(cx, p.as_expr(), &buf_var, &off_var, 8, from_signed);
-    let res_lo = cx.alloc_temp();
-    let res_hi = cx.alloc_temp();
     let (fast_lo, fast_hi) =
         super::super::ptr::le_byte_load_64_pair(&buf_id, &off_id, true).into_pair();
     let fast = vec![
@@ -723,7 +979,18 @@ pub(in super::super) fn try_lower_unscale_scalar_read_pair(
         jsast::assign_stmt(jsast::AssignTarget::ident(res_lo.clone()), slow_lo),
         jsast::assign_stmt(jsast::AssignTarget::ident(res_hi.clone()), slow_hi),
     ];
-    stmts.push(jsast::if_else(guard, fast, slow));
+    let world1_if = jsast::if_else(guard, fast, slow);
+    if needs_w2 {
+        let check_uaf = cx.w2_deref_needs_uaf_check(pointee, Some(ptr_val), p.as_expr());
+        let w2_body = emit_w2_unscale_pair_load(cx, p.as_expr(), check_uaf, &res_lo, &res_hi);
+        stmts.push(jsast::if_else(
+            JsCx::world2_ptr_guard(p.as_expr()),
+            w2_body,
+            vec![world1_if],
+        ));
+    } else {
+        stmts.push(world1_if);
+    }
     Ok(Some(super::super::i64_pair::I64PairExpr::from_names(
         res_lo, res_hi,
     )))
@@ -734,6 +1001,10 @@ pub(in super::super) fn try_lower_unscale_scalar_read_pair(
 /// loads/stores (returning `(lo, hi)` `Lowered::Pair` for 64-bit reads and reading `(lo, hi)`
 /// directly via `pair_of` for 64-bit writes — never Float64, and avoiding `BigInt` + Proxy
 /// overhead on `hashbrown`, `memchr`, `serde_json`, and `regex`).
+#[expect(
+    clippy::too_many_lines,
+    reason = "handles World-2 linear, MixedStraddling, and World-1 guarded LE read/write paths"
+)]
 pub(super) fn try_lower_unscale_scalar_access(
     cx: &mut JsCx<'_>,
     name: &str,
@@ -782,9 +1053,30 @@ pub(super) fn try_lower_unscale_scalar_access(
     let mut stmts = Vec::new();
     let byte_ptr_expr = cx.expr_of(byte_ptr_val)?;
     let p = cx.bind_atom(&mut stmts, byte_ptr_expr);
-    let fb_ptr = cx.unscale_byte_ptr_to(from_pointee, to_pointee, peeled_to, width, p.to_expr());
+    let p_world = cx
+        .ptr_summary_of_val_or_expr(Some(byte_ptr_val), p.as_expr())
+        .world;
+    let ptr_world = cx.ptr_summary_of_val(Some(ptr_val)).world;
+    let is_w2 = p_world.is_world2_linear();
+    let needs_w2 = !is_w2 && (p_world.needs_w2_guard() || ptr_world.needs_w2_guard());
 
     if is_read {
+        let res = cx.alloc_temp();
+        if is_w2 {
+            let check_uaf = cx.w2_deref_needs_uaf_check(pointee, Some(ptr_val), p.as_expr());
+            stmts.extend(emit_w2_unscale_scalar_load(
+                cx,
+                p.as_expr(),
+                check_uaf,
+                bits,
+                signed,
+                int32_only,
+                &res,
+            ));
+            return Ok(Some(Lowered::Value(stmts, jsast::id(res))));
+        }
+        let fb_ptr =
+            cx.unscale_byte_ptr_to(from_pointee, to_pointee, peeled_to, width, p.to_expr());
         let buf_var = cx.alloc_temp();
         let off_var = cx.alloc_temp();
         let buf_id = jsast::id(buf_var.clone());
@@ -797,7 +1089,6 @@ pub(super) fn try_lower_unscale_scalar_access(
             width,
             from_signed,
         );
-        let res = cx.alloc_temp();
         let fast_val = match bits {
             16 | 32 => super::super::ptr::le_byte_load_32(
                 &buf_id, &off_id, 0, bits, signed, true, int32_only,
@@ -819,7 +1110,26 @@ pub(super) fn try_lower_unscale_scalar_access(
                 ptr::slot_element(u_id),
             ),
         ];
-        stmts.push(jsast::if_else(guard, fast, slow));
+        let world1_if = jsast::if_else(guard, fast, slow);
+        if needs_w2 {
+            let check_uaf = cx.w2_deref_needs_uaf_check(pointee, Some(ptr_val), p.as_expr());
+            let w2_body = emit_w2_unscale_scalar_load(
+                cx,
+                p.as_expr(),
+                check_uaf,
+                bits,
+                signed,
+                int32_only,
+                &res,
+            );
+            stmts.push(jsast::if_else(
+                JsCx::world2_ptr_guard(p.as_expr()),
+                w2_body,
+                vec![world1_if],
+            ));
+        } else {
+            stmts.push(world1_if);
+        }
         return Ok(Some(Lowered::Value(stmts, jsast::id(res))));
     }
 
@@ -827,6 +1137,108 @@ pub(super) fn try_lower_unscale_scalar_access(
     let Some(&val_arg) = args.get(1) else {
         return Ok(None);
     };
+    if bits == 64 && cx.is_i64_value(val_arg) {
+        let pair = cx.pair_of(val_arg)?.materialize(cx, &mut stmts);
+        if is_w2 {
+            let check_uaf = cx.w2_deref_needs_uaf_check(pointee, Some(ptr_val), p.as_expr());
+            stmts.extend(emit_w2_unscale_scalar_store(
+                cx,
+                p.as_expr(),
+                check_uaf,
+                64,
+                pair.lo.as_expr(),
+                Some(pair.hi.as_expr()),
+            ));
+            return Ok(Some(Lowered::Done(stmts)));
+        }
+        let fb_ptr =
+            cx.unscale_byte_ptr_to(from_pointee, to_pointee, peeled_to, width, p.to_expr());
+        let buf_var = cx.alloc_temp();
+        let off_var = cx.alloc_temp();
+        let buf_id = jsast::id(buf_var.clone());
+        let off_id = jsast::id(off_var.clone());
+        let guard = super::super::ptr::flat_byte_buf_guard(
+            cx,
+            p.as_expr(),
+            &buf_var,
+            &off_var,
+            width,
+            from_signed,
+        );
+        let fast = super::super::ptr::le_byte_store_stmts(
+            &buf_id,
+            &off_id,
+            pair.lo.as_expr(),
+            Some(pair.hi.as_expr()),
+            8,
+            from_signed,
+        );
+        let w2_body = if needs_w2 {
+            let check_uaf = cx.w2_deref_needs_uaf_check(pointee, Some(ptr_val), p.as_expr());
+            Some(emit_w2_unscale_scalar_store(
+                cx,
+                p.as_expr(),
+                check_uaf,
+                64,
+                pair.lo.as_expr(),
+                Some(pair.hi.as_expr()),
+            ))
+        } else {
+            None
+        };
+        let (bu, u_id) = cx.temp(fb_ptr);
+        let slow = vec![
+            bu,
+            jsast::assign_stmt(
+                ptr::slot_element_target(u_id),
+                pair.into_bigint(signed).into_expr(),
+            ),
+        ];
+        let world1_if = jsast::if_else(guard, fast, slow);
+        if let Some(w2_body) = w2_body {
+            stmts.push(jsast::if_else(
+                JsCx::world2_ptr_guard(p.as_expr()),
+                w2_body,
+                vec![world1_if],
+            ));
+        } else {
+            stmts.push(world1_if);
+        }
+        return Ok(Some(Lowered::Done(stmts)));
+    }
+    let val_expr = cx.expr_of(val_arg)?;
+    let v = cx.bind_atom(&mut stmts, val_expr).into_expr();
+    if is_w2 {
+        let check_uaf = cx.w2_deref_needs_uaf_check(pointee, Some(ptr_val), p.as_expr());
+        if bits == 64 {
+            let (lo_e, hi_e) = super::super::i64_pair::BigIntExpr::from_bigint(v)
+                .unpack_to_pair()
+                .into_pair();
+            let (bl, lo_id) = cx.temp(lo_e);
+            let (bh, hi_id) = cx.temp(hi_e);
+            stmts.push(bl);
+            stmts.push(bh);
+            stmts.extend(emit_w2_unscale_scalar_store(
+                cx,
+                p.as_expr(),
+                check_uaf,
+                64,
+                &lo_id,
+                Some(&hi_id),
+            ));
+        } else {
+            stmts.extend(emit_w2_unscale_scalar_store(
+                cx,
+                p.as_expr(),
+                check_uaf,
+                bits,
+                &v,
+                None,
+            ));
+        }
+        return Ok(Some(Lowered::Done(stmts)));
+    }
+    let fb_ptr = cx.unscale_byte_ptr_to(from_pointee, to_pointee, peeled_to, width, p.to_expr());
     let buf_var = cx.alloc_temp();
     let off_var = cx.alloc_temp();
     let buf_id = jsast::id(buf_var.clone());
@@ -839,29 +1251,6 @@ pub(super) fn try_lower_unscale_scalar_access(
         width,
         from_signed,
     );
-    if bits == 64 && cx.is_i64_value(val_arg) {
-        let pair = cx.pair_of(val_arg)?.materialize(cx, &mut stmts);
-        let fast = super::super::ptr::le_byte_store_stmts(
-            &buf_id,
-            &off_id,
-            pair.lo.as_expr(),
-            Some(pair.hi.as_expr()),
-            8,
-            from_signed,
-        );
-        let (bu, u_id) = cx.temp(fb_ptr);
-        let slow = vec![
-            bu,
-            jsast::assign_stmt(
-                ptr::slot_element_target(u_id),
-                pair.into_bigint(signed).into_expr(),
-            ),
-        ];
-        stmts.push(jsast::if_else(guard, fast, slow));
-        return Ok(Some(Lowered::Done(stmts)));
-    }
-    let val_expr = cx.expr_of(val_arg)?;
-    let v = cx.bind_atom(&mut stmts, val_expr).into_expr();
     let fast = if bits == 64 {
         let (lo_e, hi_e) = super::super::i64_pair::BigIntExpr::from_bigint(v.clone())
             .unpack_to_pair()
@@ -882,8 +1271,40 @@ pub(super) fn try_lower_unscale_scalar_access(
         super::super::ptr::le_byte_store_stmts(&buf_id, &off_id, &v, None, width, from_signed)
     };
     let (bu, u_id) = cx.temp(fb_ptr);
-    let slow = vec![bu, jsast::assign_stmt(ptr::slot_element_target(u_id), v)];
-    stmts.push(jsast::if_else(guard, fast, slow));
+    let slow = vec![
+        bu,
+        jsast::assign_stmt(ptr::slot_element_target(u_id), v.clone()),
+    ];
+    let world1_if = jsast::if_else(guard, fast, slow);
+    if needs_w2 {
+        let check_uaf = cx.w2_deref_needs_uaf_check(pointee, Some(ptr_val), p.as_expr());
+        let w2_body = if bits == 64 {
+            let (lo_e, hi_e) = super::super::i64_pair::BigIntExpr::from_bigint(v)
+                .unpack_to_pair()
+                .into_pair();
+            let (bl, lo_id) = cx.temp(lo_e);
+            let (bh, hi_id) = cx.temp(hi_e);
+            let mut body = vec![bl, bh];
+            body.extend(emit_w2_unscale_scalar_store(
+                cx,
+                p.as_expr(),
+                check_uaf,
+                64,
+                &lo_id,
+                Some(&hi_id),
+            ));
+            body
+        } else {
+            emit_w2_unscale_scalar_store(cx, p.as_expr(), check_uaf, bits, &v, None)
+        };
+        stmts.push(jsast::if_else(
+            JsCx::world2_ptr_guard(p.as_expr()),
+            w2_body,
+            vec![world1_if],
+        ));
+    } else {
+        stmts.push(world1_if);
+    }
     Ok(Some(Lowered::Done(stmts)))
 }
 

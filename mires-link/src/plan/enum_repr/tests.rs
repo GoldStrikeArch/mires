@@ -939,10 +939,13 @@ fn opaque_runtime_host_try_async_foreign_and_dead_branch_specialize_internal_enu
     let mut table_unspec = table.clone();
     let plan = specialize_table(&mut table, &reachable, &reachable, &BTreeSet::new(), &opts);
 
-    assert_eq!(
-        plan.decisions.get(&t_entry),
-        Some(&SpecializedEnumRepr::IntTag { fieldless: false }),
-        "internal payload enum behind opaque runtime/host_try/futurepromise/dead-branch must get IntTag"
+    assert!(
+        matches!(
+            plan.decisions.get(&t_entry),
+            Some(SpecializedEnumRepr::TaggedInt(_))
+        ),
+        "internal payload enum behind opaque runtime/host_try/futurepromise/dead-branch must specialize to TaggedInt, got {:?}",
+        plan.decisions.get(&t_entry)
     );
     assert_eq!(
         plan.decisions.get(&t_opt_u32),
@@ -2298,6 +2301,7 @@ fn erases_single_non_zst_newtypes_preserves_niches_and_protects_boundaries() {
 fn marks_deeply_immutable_gt4_int_tag_enum_no_clone_and_rejects_mutated_one() {
     let mut interns = Interns::default();
     let s_f0 = interns.intern_str("_0");
+    let s_f1 = interns.intern_str("_1");
     let v_names: Vec<StrId> = (0..5)
         .map(|i| interns.intern_str(&format!("V{i}")))
         .collect();
@@ -2318,11 +2322,18 @@ fn marks_deeply_immutable_gt4_int_tag_enum_no_clone_and_rejects_mutated_one() {
         let variants = IndexVec::from(vec![
             VariantDescriptor {
                 name: v_names[0],
-                fields: IndexVec::from(vec![FieldDescriptor {
-                    key: FieldKey::Name(s_f0),
-                    ty: t_u32,
-                    offset: 4,
-                }]),
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_f0),
+                        ty: t_u32,
+                        offset: 4,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_f1),
+                        ty: t_u32,
+                        offset: 8,
+                    },
+                ]),
                 logical_discr: 0,
             },
             VariantDescriptor {
@@ -2490,6 +2501,7 @@ fn option_wrapping_newtype_allows_erasure_and_single_inhabited_variant_unboxes()
     let s_v0 = interns.intern_str("A");
     let s_v1 = interns.intern_str("B");
     let s_f0 = interns.intern_str("v");
+    let s_f1 = interns.intern_str("w");
 
     let t_unit = TypeId(1);
     let t_u32 = TypeId(2);
@@ -2662,11 +2674,18 @@ fn option_wrapping_newtype_allows_erasure_and_single_inhabited_variant_unboxes()
                     variants: IndexVec::from(vec![
                         VariantDescriptor {
                             name: s_v0,
-                            fields: IndexVec::from(vec![FieldDescriptor {
-                                key: FieldKey::Name(s_f0),
-                                ty: t_u32,
-                                offset: 4,
-                            }]),
+                            fields: IndexVec::from(vec![
+                                FieldDescriptor {
+                                    key: FieldKey::Name(s_f0),
+                                    ty: t_u32,
+                                    offset: 4,
+                                },
+                                FieldDescriptor {
+                                    key: FieldKey::Name(s_f1),
+                                    ty: t_u32,
+                                    offset: 8,
+                                },
+                            ]),
                             logical_discr: 0,
                         },
                         VariantDescriptor {
@@ -2817,45 +2836,21 @@ fn option_wrapping_newtype_allows_erasure_and_single_inhabited_variant_unboxes()
 #[test]
 fn large_enum_clone_helper_uses_specialized_reachable_interns() {
     let mut interns = Interns::default();
-    let s_f0 = interns.intern_str("f0");
-    let s_f1 = interns.intern_str("f1");
     let s_p0 = interns.intern_str("_0");
     let t_u32 = TypeId(10);
     let t_payload = TypeId(11);
     let t_big = TypeId(12);
     interns.intern_type(u32_desc(t_u32));
 
-    let payload_fields = vec![
-        FieldDescriptor {
-            key: FieldKey::Name(s_f0),
-            ty: t_u32,
-            offset: 0,
-        },
-        FieldDescriptor {
-            key: FieldKey::Name(s_f1),
-            ty: t_u32,
-            offset: 4,
-        },
-    ];
     let mut payload_js = base_facts(t_payload);
     payload_js.is_indirect = true;
     payload_js.needs_clone = true;
     interns.intern_type(TypeDescriptor {
         id: t_payload,
         name: None,
-        kind: TypeKind::Adt {
-            def: DefinitionId {
-                crate_id: 1,
-                local_hash: 500,
-            },
-            args: Vec::new(),
-            abi: NominalAbi::Rust,
-            boundary: PinnedBoundary::None,
-            kind: mires_object::jir::types::AdtKind::Struct {
-                name: s_f0,
-                fields: IndexVec::from(payload_fields),
-                meta: StructMeta::default(),
-            },
+        kind: TypeKind::Array {
+            element: t_u32,
+            length: 2,
         },
         layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
         js: payload_js,
@@ -3014,11 +3009,18 @@ fn broadens_immutable_int_tag_to_2_to_4_variants_and_null_niche_to_trailing_zst(
                     variants: IndexVec::from(vec![
                         VariantDescriptor {
                             name: v_a,
-                            fields: IndexVec::from(vec![FieldDescriptor {
-                                key: FieldKey::Name(s_f0),
-                                ty: t_u32,
-                                offset: 4,
-                            }]),
+                            fields: IndexVec::from(vec![
+                                FieldDescriptor {
+                                    key: FieldKey::Name(s_f0),
+                                    ty: t_u32,
+                                    offset: 4,
+                                },
+                                FieldDescriptor {
+                                    key: FieldKey::Name(s_f1),
+                                    ty: t_u32,
+                                    offset: 8,
+                                },
+                            ]),
                             logical_discr: 0,
                         },
                         VariantDescriptor {
@@ -5264,4 +5266,4702 @@ fn splits_float_keys_on_internal_int_tag_enums_and_fails_closed_on_boundary_and_
             "enum with pre-existing _0$f key must fail closed on collision"
         );
     }
+}
+
+#[test]
+fn immutable_structs_coinductive_positive_and_fail_closed_negatives() {
+    use mires_object::jir::semantic::{
+        AggregateKind, Local, LocalRole, Projection, RawPointerKind,
+    };
+
+    let mut interns = Interns::default();
+    let s_inner = interns.intern_str("Inner");
+    let s_outer = interns.intern_str("Outer");
+    let s_shared_ok = interns.intern_str("SharedOk");
+    let s_mut_ref = interns.intern_str("MutRefStruct");
+    let s_field_wr = interns.intern_str("FieldWriteStruct");
+    let s_raw_ptr = interns.intern_str("RawPtrStruct");
+    let s_uc = interns.intern_str("UnsafeCell");
+    let s_uc_hold = interns.intern_str("UcHolder");
+    let s_drop = interns.intern_str("DropStruct");
+    let s_exp = interns.intern_str("ExportedStruct");
+    let s_id_mut = interns.intern_str("IdentityMutated");
+    let s_undom = interns.intern_str("UndominatedBorrow");
+    let s_a = interns.intern_str("a");
+    let s_b = interns.intern_str("b");
+    let s_none = interns.intern_str("None");
+    let s_some = interns.intern_str("Some");
+    let s_f0 = interns.intern_str("_0");
+    let s_v0 = interns.intern_str("V0");
+    let s_v1 = interns.intern_str("V1");
+
+    let t_unit = TypeId(1);
+    let t_u32 = TypeId(2);
+    let t_inner = TypeId(3);
+    let t_tup = TypeId(4);
+    let t_outer = TypeId(5);
+    let t_opt_inner = TypeId(6);
+    let t_enum_inner = TypeId(7);
+    let t_shared_ok = TypeId(8);
+    let t_mut_ref = TypeId(9);
+    let t_field_wr = TypeId(10);
+    let t_raw_ptr = TypeId(11);
+    let t_uc = TypeId(12);
+    let t_uc_hold = TypeId(13);
+    let t_drop = TypeId(14);
+    let t_exp = TypeId(15);
+    let t_id_mut = TypeId(16);
+    let t_undom = TypeId(17);
+    let t_ref_shared_ok = TypeId(18);
+    let t_ref_mut = TypeId(19);
+    let t_raw_ty = TypeId(20);
+    let t_ref_id_mut = TypeId(21);
+    let t_ref_undom = TypeId(22);
+
+    let mk_struct = |id: TypeId, hash: u64, name: StrId, fields: Vec<(StrId, TypeId)>| {
+        let mut js = base_facts(id);
+        js.is_indirect = true;
+        js.needs_clone = true;
+        TypeDescriptor {
+            id,
+            name: Some(name),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: hash,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name,
+                    fields: IndexVec::from(
+                        fields
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, (k, ty))| FieldDescriptor {
+                                key: FieldKey::Name(k),
+                                ty,
+                                offset: (i * 4) as u64,
+                            })
+                            .collect::<Vec<_>>(),
+                    ),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js,
+        }
+    };
+
+    let mut tup_js = base_facts(t_tup);
+    tup_js.is_indirect = true;
+    tup_js.needs_clone = true;
+    let d_tup = TypeDescriptor {
+        id: t_tup,
+        name: None,
+        kind: TypeKind::Tuple(vec![t_u32, t_inner]),
+        layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
+        js: tup_js,
+    };
+
+    let mut d_drop = mk_struct(t_drop, 1007, s_drop, vec![(s_a, t_u32), (s_b, t_u32)]);
+    d_drop.layout = d_drop
+        .layout
+        .with_drop(mires_object::jir::types::DropKind::Own);
+
+    let d_raw_ty = TypeDescriptor {
+        id: t_raw_ty,
+        name: None,
+        kind: TypeKind::RawPointer {
+            pointee: t_raw_ptr,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: {
+            let mut j = base_facts(t_raw_ty);
+            j.shape = JsShape::Pointer(PointerForm::Thin);
+            j
+        },
+    };
+    let mut d_ref_mut = ref_desc(t_ref_mut, t_mut_ref, PointerForm::Thin);
+    if let TypeKind::Reference { mutable, .. } = &mut d_ref_mut.kind {
+        *mutable = true;
+    }
+
+    for desc in [
+        unit_desc(t_unit),
+        u32_desc(t_u32),
+        mk_struct(t_inner, 1001, s_inner, vec![(s_a, t_u32), (s_b, t_u32)]),
+        d_tup,
+        mk_struct(t_outer, 1002, s_outer, vec![(s_a, t_inner), (s_b, t_tup)]),
+        option_desc(t_opt_inner, t_inner, s_none, s_some, s_f0),
+        payload_enum_desc(t_enum_inner, 1003, s_v0, t_inner, s_v1, t_outer, s_f0),
+        mk_struct(
+            t_shared_ok,
+            1004,
+            s_shared_ok,
+            vec![(s_a, t_u32), (s_b, t_u32)],
+        ),
+        mk_struct(t_mut_ref, 1005, s_mut_ref, vec![(s_a, t_u32), (s_b, t_u32)]),
+        mk_struct(
+            t_field_wr,
+            1006,
+            s_field_wr,
+            vec![(s_a, t_u32), (s_b, t_u32)],
+        ),
+        mk_struct(t_raw_ptr, 1008, s_raw_ptr, vec![(s_a, t_u32), (s_b, t_u32)]),
+        mk_struct(t_uc, 1009, s_uc, vec![(s_a, t_u32), (s_b, t_u32)]),
+        mk_struct(t_uc_hold, 1010, s_uc_hold, vec![(s_a, t_uc), (s_b, t_u32)]),
+        d_drop,
+        mk_struct(t_exp, 1011, s_exp, vec![(s_a, t_u32), (s_b, t_u32)]),
+        mk_struct(t_id_mut, 1012, s_id_mut, vec![(s_a, t_u32), (s_b, t_u32)]),
+        mk_struct(t_undom, 1013, s_undom, vec![(s_a, t_u32), (s_b, t_u32)]),
+        ref_desc(t_ref_shared_ok, t_shared_ok, PointerForm::Thin),
+        d_ref_mut,
+        d_raw_ty,
+        ref_desc(t_ref_id_mut, t_id_mut, PointerForm::Thin),
+        ref_desc(t_ref_undom, t_undom, PointerForm::Thin),
+    ] {
+        interns.types.insert(desc);
+    }
+    let shared = Arc::new(interns);
+
+    // Local 0 = Return (), 1 = cond(u32), 2 = SharedOk, 3 = &SharedOk,
+    // 4 = MutRefStruct, 5 = &mut MutRefStruct, 6 = FieldWriteStruct,
+    // 7 = RawPtrStruct, 8 = *const RawPtrStruct,
+    // 9 = IdentityMutated, 10 = &IdentityMutated,
+    // 11 = UndominatedBorrow, 12 = &UndominatedBorrow.
+    let locals = vec![
+        Local {
+            role: LocalRole::Return,
+            ty: t_unit,
+        },
+        Local {
+            role: LocalRole::Argument,
+            ty: t_u32,
+        },
+        Local {
+            role: LocalRole::Temporary,
+            ty: t_shared_ok,
+        },
+        Local {
+            role: LocalRole::Temporary,
+            ty: t_ref_shared_ok,
+        },
+        Local {
+            role: LocalRole::Temporary,
+            ty: t_mut_ref,
+        },
+        Local {
+            role: LocalRole::Temporary,
+            ty: t_ref_mut,
+        },
+        Local {
+            role: LocalRole::Temporary,
+            ty: t_field_wr,
+        },
+        Local {
+            role: LocalRole::Temporary,
+            ty: t_raw_ptr,
+        },
+        Local {
+            role: LocalRole::Temporary,
+            ty: t_raw_ty,
+        },
+        Local {
+            role: LocalRole::Temporary,
+            ty: t_id_mut,
+        },
+        Local {
+            role: LocalRole::Temporary,
+            ty: t_ref_id_mut,
+        },
+        Local {
+            role: LocalRole::Temporary,
+            ty: t_undom,
+        },
+        Local {
+            role: LocalRole::Temporary,
+            ty: t_ref_undom,
+        },
+    ];
+    let bare_place = |l: u32, ty: TypeId| Place {
+        local: LocalId(l),
+        projection: Vec::new(),
+        ty,
+    };
+    let u32_zero = Operand {
+        ty: t_u32,
+        kind: OperandKind::Constant(Constant::Scalar {
+            bits: 0,
+            width: IntWidth::W32,
+        }),
+    };
+    let mk_agg = |ty: TypeId| Rvalue::Aggregate {
+        kind: AggregateKind::Adt {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: ty.0 as u64,
+            },
+            variant: VariantIdx(0),
+            active_field: None,
+        },
+        result: ty,
+        operands: vec![u32_zero.clone(), u32_zero.clone()],
+    };
+    let stmt = |kind: StatementKind| Statement { kind };
+
+    // bb0: single write + shared borrow on SharedOk; &mut on MutRefStruct;
+    //      field write on FieldWriteStruct; RawPointer on RawPtrStruct;
+    //      DOUBLE bare write + shared borrow on IdentityMutated;
+    //      Switch(cond) -> [1: bb1, otherwise: bb2]
+    // bb1: single write to UndominatedBorrow; Goto bb2
+    // bb2: shared borrow of UndominatedBorrow (NOT dominated by bb1!); Return
+    let blocks = vec![
+        BasicBlock {
+            cleanup: false,
+            statements: vec![
+                stmt(StatementKind::Assign {
+                    destination: bare_place(2, t_shared_ok),
+                    value: mk_agg(t_shared_ok),
+                }),
+                stmt(StatementKind::Assign {
+                    destination: bare_place(3, t_ref_shared_ok),
+                    value: Rvalue::Reference {
+                        place: bare_place(2, t_shared_ok),
+                        kind: BorrowKind::Shared,
+                    },
+                }),
+                stmt(StatementKind::Assign {
+                    destination: bare_place(5, t_ref_mut),
+                    value: Rvalue::Reference {
+                        place: bare_place(4, t_mut_ref),
+                        kind: BorrowKind::Mutable,
+                    },
+                }),
+                stmt(StatementKind::Assign {
+                    destination: Place {
+                        local: LocalId(6),
+                        projection: vec![Projection::Field {
+                            field: FieldIdx(0),
+                            ty: t_u32,
+                        }],
+                        ty: t_u32,
+                    },
+                    value: Rvalue::Use(u32_zero.clone()),
+                }),
+                stmt(StatementKind::Assign {
+                    destination: bare_place(8, t_raw_ty),
+                    value: Rvalue::RawPointer {
+                        place: bare_place(7, t_raw_ptr),
+                        kind: RawPointerKind::Const,
+                    },
+                }),
+                stmt(StatementKind::Assign {
+                    destination: bare_place(9, t_id_mut),
+                    value: mk_agg(t_id_mut),
+                }),
+                stmt(StatementKind::Assign {
+                    destination: bare_place(10, t_ref_id_mut),
+                    value: Rvalue::Reference {
+                        place: bare_place(9, t_id_mut),
+                        kind: BorrowKind::Shared,
+                    },
+                }),
+                stmt(StatementKind::Assign {
+                    destination: bare_place(9, t_id_mut),
+                    value: mk_agg(t_id_mut),
+                }),
+            ],
+            terminator: Terminator::Switch {
+                discriminant: Operand {
+                    ty: t_u32,
+                    kind: OperandKind::Copy(bare_place(1, t_u32)),
+                },
+                targets: vec![(1, BlockId(1))],
+                otherwise: BlockId(2),
+            },
+        },
+        BasicBlock {
+            cleanup: false,
+            statements: vec![stmt(StatementKind::Assign {
+                destination: bare_place(11, t_undom),
+                value: mk_agg(t_undom),
+            })],
+            terminator: Terminator::Goto(BlockId(2)),
+        },
+        BasicBlock {
+            cleanup: false,
+            statements: vec![stmt(StatementKind::Assign {
+                destination: bare_place(12, t_ref_undom),
+                value: Rvalue::Reference {
+                    place: bare_place(11, t_undom),
+                    kind: BorrowKind::Shared,
+                },
+            })],
+            terminator: Terminator::Return,
+        },
+    ];
+
+    let f_int = JsName::new("internal_structs".to_owned());
+    let f_exp = JsName::new("exported_structs".to_owned());
+    let int_body = Body::Function(FnBody {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 1090,
+            },
+            instantiation: 0,
+        },
+        locals: IndexVec::from(locals),
+        blocks: IndexVec::from(blocks),
+        semantic: BodySemantic::Ordinary,
+        signature: Signature {
+            arguments: vec![t_u32],
+            result: t_unit,
+            abi: AbiSignature::default(),
+        },
+    });
+    let int_item = LinkItem {
+        js: String::new(),
+        name: f_int.clone(),
+        kind: ItemKind::Fn,
+        refs: BTreeSet::new(),
+        zombies: Vec::new(),
+        linkage: Linkage::internal(),
+        debug_path: String::new(),
+        crate_name: "test".to_owned(),
+        synthesized: None,
+        map: ItemMap::default(),
+        dts: None,
+        optimization: Default::default(),
+        allocator_provider: Default::default(),
+        jir: LinkJir::from_decoded(
+            mires_object::jir::summary::ItemSummary::synthetic_available(
+                f_int.clone(),
+                Some(int_body.item()),
+            ),
+            int_body,
+            crate::jir::origin::OriginTable::empty(StrId(0)),
+            shared.clone(),
+        ),
+    };
+    let mut table = BTreeMap::new();
+    table.insert(f_int.clone(), int_item);
+    table.insert(
+        f_exp.clone(),
+        dummy_item("exported_structs", shared, t_exp, true),
+    );
+    let reachable = vec![f_int.clone(), f_exp];
+    let opts = Opts::default().with_optimized();
+
+    let plan = specialize_table(&mut table, &reachable, &reachable, &BTreeSet::new(), &opts);
+    let updated = &table[&f_int].jir.interns().unwrap().types;
+
+    for ty in [t_inner, t_tup, t_outer, t_shared_ok] {
+        assert!(
+            plan.immutable_structs.contains(&ty),
+            "expected {ty:?} in immutable_structs"
+        );
+        assert!(
+            !updated.needs_clone(ty),
+            "expected {ty:?} needs_clone == false"
+        );
+    }
+    assert!(
+        plan.immutable_int_tag_enums.contains(&t_enum_inner),
+        "enum containing deeply immutable struct must coinductively be immutable"
+    );
+    assert!(!updated.needs_clone(t_enum_inner));
+    assert!(
+        !updated.needs_clone(t_opt_inner),
+        "NullNiche Option<ImmutStruct> must inherit needs_clone == false"
+    );
+
+    for (label, ty) in [
+        ("MutRefStruct", t_mut_ref),
+        ("FieldWriteStruct", t_field_wr),
+        ("RawPtrStruct", t_raw_ptr),
+        ("UnsafeCell", t_uc),
+        ("UcHolder", t_uc_hold),
+        ("DropStruct", t_drop),
+        ("ExportedStruct", t_exp),
+        ("IdentityMutated", t_id_mut),
+        ("UndominatedBorrow", t_undom),
+    ] {
+        assert!(
+            !plan.immutable_structs.contains(&ty),
+            "{label} ({ty:?}) must NOT be in immutable_structs"
+        );
+        assert!(
+            updated.needs_clone(ty),
+            "{label} ({ty:?}) must retain needs_clone == true"
+        );
+    }
+}
+
+#[test]
+fn opaque_host_handle_and_host_try_preserve_rc_newtype_erasure_and_fail_closed() {
+    use mires_object::jir::semantic::{Local, LocalRole};
+    use mires_object::jir::types::{HeapAllocator, SigAbi, SigDescriptor, StructCandidate};
+
+    let mut interns = Interns::default();
+    let s_ptr = interns.intern_str("ptr");
+    let s_ph = interns.intern_str("phantom");
+    let s_rc = interns.intern_str("Rc");
+    let s_props = interns.intern_str("Props");
+    let s_handle = interns.intern_str("HostHandle");
+    let s_comp = interns.intern_str("Component");
+    let s_bad_op = interns.intern_str("BadOpaque");
+    let s_ok = interns.intern_str("Ok");
+    let s_err = interns.intern_str("Err");
+    let s_f0 = interns.intern_str("_0");
+    let s_try = interns.intern_str("mires.host.try");
+    let s_cb1 = interns.intern_str("mires.host.callback1");
+    let s_fn_try_ok = interns.intern_str("fndef_try_ok");
+    let s_fn_try_bad = interns.intern_str("fndef_try_bad");
+    let s_fn_cb_ok = interns.intern_str("fndef_cb_ok");
+
+    let t_unit = TypeId(1);
+    let t_u32 = TypeId(2);
+    let t_raw_ptr = TypeId(3);
+    let t_handle = TypeId(4);
+    let t_rc_comp = TypeId(5);
+    let t_rc_bad_op = TypeId(6);
+    let t_rc_try_ok = TypeId(7);
+    let t_rc_try_bad = TypeId(8);
+    let t_rc_cb_cap = TypeId(9);
+    let t_props = TypeId(10);
+    let t_comp = TypeId(11);
+    let t_bad_op = TypeId(12);
+    let t_res_try_ok = TypeId(13);
+    let t_res_try_bad = TypeId(14);
+    let t_fndef_try_ok = TypeId(15);
+    let t_fndef_try_bad = TypeId(16);
+    let t_fndef_cb_ok = TypeId(17);
+    let t_clos_cb_ok = TypeId(18);
+
+    let sig_try_ok = interns.intern_sig(SigDescriptor {
+        inputs: Vec::new(),
+        output: t_rc_try_ok,
+        abi: SigAbi::Rust,
+        track_caller: false,
+        unwind: false,
+    });
+    let sig_try_bad = interns.intern_sig(SigDescriptor {
+        inputs: Vec::new(),
+        output: t_rc_try_bad,
+        abi: SigAbi::Rust,
+        track_caller: false,
+        unwind: false,
+    });
+    let sig_cb_ok = interns.intern_sig(SigDescriptor {
+        inputs: vec![t_handle],
+        output: t_unit,
+        abi: SigAbi::Rust,
+        track_caller: false,
+        unwind: false,
+    });
+
+    let mut raw_ptr_js = base_facts(t_raw_ptr);
+    raw_ptr_js.shape = JsShape::Pointer(PointerForm::Thin);
+    let d_raw_ptr = TypeDescriptor {
+        id: t_raw_ptr,
+        name: None,
+        kind: TypeKind::RawPointer {
+            pointee: t_u32,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: raw_ptr_js,
+    };
+
+    let d_handle = TypeDescriptor {
+        id: t_handle,
+        name: Some(s_handle),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 2000,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::Host,
+            kind: AdtKind::Struct {
+                name: s_handle,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: t_u32,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: base_facts(t_handle),
+    };
+
+    let mk_rc = |id: TypeId, hash: u64| {
+        let mut js = base_facts(id);
+        js.is_indirect = true;
+        js.needs_clone = true;
+        let mut layout = LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap());
+        layout.drop = DropKind::Own;
+        TypeDescriptor {
+            id,
+            name: Some(s_rc),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: hash,
+                },
+                args: vec![t_u32],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_rc,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_ptr),
+                            ty: t_raw_ptr,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_ph),
+                            ty: t_unit,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Rc(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout,
+            js,
+        }
+    };
+
+    let mut props_js = base_facts(t_props);
+    props_js.is_indirect = true;
+    props_js.needs_clone = true;
+    let d_props = TypeDescriptor {
+        id: t_props,
+        name: Some(s_props),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 2010,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_props,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_ptr),
+                        ty: t_rc_comp,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_f0),
+                        ty: t_u32,
+                        offset: 4,
+                    },
+                ]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: props_js,
+    };
+
+    // Transparent `#[js_opaque]` handle `Component<Props>(HostHandle, PhantomData<Props>)`:
+    // must strip `EXPORTED | HOST_BOUNDARY` so `Props` and its `Rc` field stay unpinned.
+    let mut comp_js = base_facts(t_comp);
+    comp_js.transparent = Some(TransparentField {
+        field: FieldIdx(0),
+        ty: t_handle,
+    });
+    comp_js.peeled = t_handle;
+    let d_comp = TypeDescriptor {
+        id: t_comp,
+        name: Some(s_comp),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 2011,
+            },
+            args: vec![t_props],
+            abi: NominalAbi::Transparent,
+            boundary: PinnedBoundary::Host,
+            kind: AdtKind::Struct {
+                name: s_comp,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: t_handle,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Index(1),
+                        ty: t_unit,
+                        offset: 4,
+                    },
+                ]),
+                meta: StructMeta {
+                    boundary_kind: StructBoundaryKind::Opaque,
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: comp_js,
+    };
+
+    // Non-transparent `BoundaryKind::Opaque` struct: must fail closed and propagate boundary flags.
+    let mut bad_op_js = base_facts(t_bad_op);
+    bad_op_js.is_indirect = true;
+    let d_bad_op = TypeDescriptor {
+        id: t_bad_op,
+        name: Some(s_bad_op),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 2012,
+            },
+            args: vec![t_rc_bad_op],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::Host,
+            kind: AdtKind::Struct {
+                name: s_bad_op,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: t_handle,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Index(1),
+                        ty: t_rc_bad_op,
+                        offset: 4,
+                    },
+                ]),
+                meta: StructMeta {
+                    boundary_kind: StructBoundaryKind::Opaque,
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: bad_op_js,
+    };
+
+    let mk_res = |id: TypeId, hash: u64, ok_ty: TypeId| {
+        let mut js = base_facts(id);
+        js.is_indirect = true;
+        js.needs_clone = true;
+        js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+        TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: hash,
+                },
+                args: vec![ok_ty, t_handle],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_ok,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(s_f0),
+                                ty: ok_ty,
+                                offset: 4,
+                            }]),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: s_err,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(s_f0),
+                                ty: t_handle,
+                                offset: 4,
+                            }]),
+                            logical_discr: 1,
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: Some(VariantIdx(0)),
+                    tag_key: None,
+                    meta: EnumMeta {
+                        boundary_kind: EnumBoundaryKind::Result,
+                        ..EnumMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js,
+        }
+    };
+
+    let id_try_ok = ItemId {
+        definition: DefinitionId {
+            crate_id: 1,
+            local_hash: 2020,
+        },
+        instantiation: 0,
+    };
+    let id_try_bad = ItemId {
+        definition: DefinitionId {
+            crate_id: 1,
+            local_hash: 2021,
+        },
+        instantiation: 0,
+    };
+    let id_cb_ok = ItemId {
+        definition: DefinitionId {
+            crate_id: 1,
+            local_hash: 2022,
+        },
+        instantiation: 0,
+    };
+
+    let d_fndef_try_ok = TypeDescriptor {
+        id: t_fndef_try_ok,
+        name: None,
+        kind: TypeKind::FnDef {
+            def: id_try_ok.definition,
+            sig: sig_try_ok,
+            instance: Some(DirectItemRef {
+                item: id_try_ok,
+                link_name: s_fn_try_ok,
+            }),
+        },
+        layout: LayoutFacts::zst(),
+        js: base_facts(t_fndef_try_ok),
+    };
+    let d_fndef_try_bad = TypeDescriptor {
+        id: t_fndef_try_bad,
+        name: None,
+        kind: TypeKind::FnDef {
+            def: id_try_bad.definition,
+            sig: sig_try_bad,
+            instance: Some(DirectItemRef {
+                item: id_try_bad,
+                link_name: s_fn_try_bad,
+            }),
+        },
+        layout: LayoutFacts::zst(),
+        js: base_facts(t_fndef_try_bad),
+    };
+    let d_fndef_cb_ok = TypeDescriptor {
+        id: t_fndef_cb_ok,
+        name: None,
+        kind: TypeKind::FnDef {
+            def: id_cb_ok.definition,
+            sig: sig_cb_ok,
+            instance: Some(DirectItemRef {
+                item: id_cb_ok,
+                link_name: s_fn_cb_ok,
+            }),
+        },
+        layout: LayoutFacts::zst(),
+        js: base_facts(t_fndef_cb_ok),
+    };
+    let mut clos_layout = LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap());
+    clos_layout.drop = DropKind::Structural;
+    let mut clos_js = base_facts(t_clos_cb_ok);
+    clos_js.is_indirect = true;
+    let d_clos_cb_ok = TypeDescriptor {
+        id: t_clos_cb_ok,
+        name: None,
+        kind: TypeKind::Closure {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 2023,
+            },
+            upvars: vec![t_rc_cb_cap],
+            fn_pointer_shim: None,
+        },
+        layout: clos_layout,
+        js: clos_js,
+    };
+
+    for desc in [
+        unit_desc(t_unit),
+        u32_desc(t_u32),
+        d_raw_ptr,
+        d_handle,
+        mk_rc(t_rc_comp, 2001),
+        mk_rc(t_rc_bad_op, 2002),
+        mk_rc(t_rc_try_ok, 2003),
+        mk_rc(t_rc_try_bad, 2004),
+        mk_rc(t_rc_cb_cap, 2005),
+        d_props,
+        d_comp,
+        d_bad_op,
+        mk_res(t_res_try_ok, 2013, t_rc_try_ok),
+        mk_res(t_res_try_bad, 2014, t_rc_try_bad),
+        d_fndef_try_ok,
+        d_fndef_try_bad,
+        d_fndef_cb_ok,
+        d_clos_cb_ok,
+    ] {
+        interns.intern_type(desc);
+    }
+    let shared = Arc::new(interns);
+
+    let mk_fn = |name: &str,
+                 item: ItemId,
+                 args: Vec<TypeId>,
+                 result: TypeId,
+                 semantic: BodySemantic,
+                 exported: bool,
+                 locals: Vec<Local>,
+                 blocks: Vec<BasicBlock>| {
+        let js_name = JsName::new(name.to_owned());
+        let body = Body::Function(FnBody {
+            item,
+            locals: IndexVec::from(locals),
+            blocks: IndexVec::from(blocks),
+            semantic,
+            signature: Signature {
+                arguments: args,
+                result,
+                abi: AbiSignature::default(),
+            },
+        });
+        let jir = LinkJir::from_decoded(
+            mires_object::jir::summary::ItemSummary::synthetic_available(
+                js_name.clone(),
+                Some(item),
+            ),
+            body,
+            crate::jir::origin::OriginTable::empty(StrId(0)),
+            shared.clone(),
+        );
+        LinkItem {
+            js: String::new(),
+            name: js_name.clone(),
+            kind: ItemKind::Fn,
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: if exported {
+                Linkage::exported(js_name)
+            } else {
+                Linkage::internal()
+            },
+            debug_path: String::new(),
+            crate_name: "test".to_owned(),
+            synthesized: None,
+            map: ItemMap::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: Default::default(),
+            jir,
+        }
+    };
+
+    let host_call = |section: StrId, arg_local: u32, arg_ty: TypeId, dst_ty: TypeId, next: u32| {
+        Terminator::Call(Call {
+            callee: Callee::Direct(DirectItemRef {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 9,
+                        local_hash: next as u64,
+                    },
+                    instantiation: 0,
+                },
+                link_name: section,
+            }),
+            arguments: vec![Operand {
+                ty: arg_ty,
+                kind: OperandKind::Move(Place {
+                    local: LocalId(arg_local),
+                    projection: Vec::new(),
+                    ty: arg_ty,
+                }),
+            }],
+            destination: Place {
+                local: LocalId(0),
+                projection: Vec::new(),
+                ty: dst_ty,
+            },
+            target: Some(BlockId(next)),
+            unwind: Unwind::Continue,
+            semantic: CallSemantic::Host(HostPayload::Marker {
+                def: DefinitionId {
+                    crate_id: 9,
+                    local_hash: next as u64,
+                },
+                section,
+                helpers: Vec::new(),
+            }),
+            track_caller: mires_object::jir::origin::CallerLocation::None,
+        })
+    };
+
+    let driver_blocks = vec![
+        BasicBlock {
+            cleanup: false,
+            statements: Vec::new(),
+            terminator: host_call(s_try, 1, t_fndef_try_ok, t_res_try_ok, 1),
+        },
+        BasicBlock {
+            cleanup: false,
+            statements: Vec::new(),
+            terminator: host_call(s_try, 2, t_fndef_try_bad, t_res_try_bad, 2),
+        },
+        BasicBlock {
+            cleanup: false,
+            statements: Vec::new(),
+            terminator: host_call(s_cb1, 3, t_fndef_cb_ok, t_handle, 3),
+        },
+        BasicBlock {
+            cleanup: false,
+            statements: Vec::new(),
+            terminator: host_call(s_cb1, 4, t_clos_cb_ok, t_handle, 4),
+        },
+        BasicBlock {
+            cleanup: false,
+            statements: Vec::new(),
+            terminator: Terminator::Return,
+        },
+    ];
+    let driver_locals = vec![
+        Local {
+            role: LocalRole::Return,
+            ty: t_unit,
+        },
+        Local {
+            role: LocalRole::Temporary,
+            ty: t_fndef_try_ok,
+        },
+        Local {
+            role: LocalRole::Temporary,
+            ty: t_fndef_try_bad,
+        },
+        Local {
+            role: LocalRole::Temporary,
+            ty: t_fndef_cb_ok,
+        },
+        Local {
+            role: LocalRole::Temporary,
+            ty: t_clos_cb_ok,
+        },
+    ];
+    let ret_block = vec![BasicBlock {
+        cleanup: false,
+        statements: Vec::new(),
+        terminator: Terminator::Return,
+    }];
+
+    let mut table = BTreeMap::new();
+    let mut insert = |item: LinkItem| {
+        table.insert(item.name.clone(), item);
+    };
+    insert(mk_fn(
+        "exp_handles",
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 2030,
+            },
+            instantiation: 0,
+        },
+        vec![t_comp, t_bad_op],
+        t_unit,
+        BodySemantic::Ordinary,
+        true,
+        vec![Local {
+            role: LocalRole::Return,
+            ty: t_unit,
+        }],
+        ret_block.clone(),
+    ));
+    insert(mk_fn(
+        "driver",
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 2031,
+            },
+            instantiation: 0,
+        },
+        Vec::new(),
+        t_unit,
+        BodySemantic::Ordinary,
+        false,
+        driver_locals,
+        driver_blocks,
+    ));
+    insert(mk_fn(
+        "fndef_try_ok",
+        id_try_ok,
+        Vec::new(),
+        t_rc_try_ok,
+        BodySemantic::Ordinary,
+        false,
+        vec![Local {
+            role: LocalRole::Return,
+            ty: t_rc_try_ok,
+        }],
+        ret_block.clone(),
+    ));
+    insert(mk_fn(
+        "fndef_try_bad",
+        id_try_bad,
+        Vec::new(),
+        t_rc_try_bad,
+        BodySemantic::Ordinary,
+        false,
+        vec![Local {
+            role: LocalRole::Return,
+            ty: t_rc_try_bad,
+        }],
+        ret_block.clone(),
+    ));
+    insert(mk_fn(
+        "fndef_cb_ok",
+        id_cb_ok,
+        vec![t_handle],
+        t_unit,
+        BodySemantic::Ordinary,
+        false,
+        vec![Local {
+            role: LocalRole::Return,
+            ty: t_unit,
+        }],
+        ret_block.clone(),
+    ));
+    insert(mk_fn(
+        "clos_cb_ok",
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 2023,
+            },
+            instantiation: t_clos_cb_ok.0,
+        },
+        vec![t_clos_cb_ok, t_handle],
+        t_unit,
+        BodySemantic::Ordinary,
+        false,
+        vec![Local {
+            role: LocalRole::Return,
+            ty: t_unit,
+        }],
+        ret_block.clone(),
+    ));
+    // Two drop glues for `t_clos_cb_ok`: `aaa_offered_drop` (offered) and `zzz_unoffered_drop`
+    // (sorts AFTER alphabetically, NOT offered). `build_drop_glue_by_ty` must prefer the offered one!
+    insert(mk_fn(
+        "aaa_offered_drop",
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 2024,
+            },
+            instantiation: 0,
+        },
+        vec![t_clos_cb_ok],
+        t_unit,
+        BodySemantic::DropGlue {
+            ty: t_clos_cb_ok,
+            loop_bound: DropGlueLoop::General,
+        },
+        false,
+        vec![Local {
+            role: LocalRole::Return,
+            ty: t_unit,
+        }],
+        ret_block.clone(),
+    ));
+    insert(mk_fn(
+        "zzz_unoffered_drop",
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 2025,
+            },
+            instantiation: 0,
+        },
+        vec![t_clos_cb_ok],
+        t_unit,
+        BodySemantic::DropGlue {
+            ty: t_clos_cb_ok,
+            loop_bound: DropGlueLoop::General,
+        },
+        false,
+        vec![Local {
+            role: LocalRole::Return,
+            ty: t_unit,
+        }],
+        ret_block,
+    ));
+
+    let reachable: Vec<JsName> = [
+        "exp_handles",
+        "driver",
+        "fndef_try_ok",
+        "fndef_cb_ok",
+        "clos_cb_ok",
+        "aaa_offered_drop",
+    ]
+    .into_iter()
+    .map(|s| JsName::new(s.to_owned()))
+    .collect();
+    let offered = reachable.clone();
+    let opts = Opts::default()
+        .with_optimized()
+        .with_profile(Some(Profile::ReleaseSpeed));
+
+    let plan = specialize_table(&mut table, &reachable, &offered, &BTreeSet::new(), &opts);
+    let updated = &table[&JsName::new("driver".to_owned())]
+        .jir
+        .interns()
+        .unwrap()
+        .types;
+
+    // 1. Transparent `#[js_opaque]` `Component<Props>` strips `EXPORTED | HOST_BOUNDARY`:
+    //    `Rc` inside `Props` gets newtype-erased (`rc_direct = true`, `is_indirect = false`).
+    assert!(
+        plan.newtype_erasures.contains_key(&t_rc_comp),
+        "transparent #[js_opaque] Component<Props> must not pin Props's Rc from newtype_erasures"
+    );
+    assert!(
+        !updated.is_indirect(t_rc_comp),
+        "erased Rc<u32> must have is_indirect == false (rc_direct = true)"
+    );
+
+    // 2. Non-transparent `BoundaryKind::Opaque` fails closed and pins inner `Rc`.
+    assert!(
+        !plan.newtype_erasures.contains_key(&t_rc_bad_op),
+        "non-transparent BoundaryKind::Opaque must fail closed and pin inner Rc"
+    );
+
+    // 3. `HostIntrinsic::Try` with offered `FnDef` pins `Result<Rc, JsValue>` directly to `Tag`
+    //    while allowing `Rc` itself to be newtype-erased!
+    assert!(
+        !plan.decisions.contains_key(&t_res_try_ok),
+        "HostIntrinsic::Try Result<Rc, JsValue> must remain pinned to EnumRepr::Tag"
+    );
+    assert!(
+        plan.newtype_erasures.contains_key(&t_rc_try_ok),
+        "HostIntrinsic::Try must not transitively taint ok payload Rc<T> with HOST_BOUNDARY"
+    );
+
+    // 4. `HostIntrinsic::Try` with unoffered `FnDef` fails closed and pins `Rc`.
+    assert!(
+        !plan.newtype_erasures.contains_key(&t_rc_try_bad),
+        "HostIntrinsic::Try with unoffered FnDef must fail closed and pin Rc"
+    );
+
+    // 5. `Callback1` closure capturing `Rc` keeps `Rc` erased because offered drop glue wins over
+    //    alphabetically later unoffered drop glue.
+    assert!(
+        plan.newtype_erasures.contains_key(&t_rc_cb_cap),
+        "offered drop glue must not be shadowed by unoffered drop glue on Callback1 closure"
+    );
+}
+
+#[test]
+fn typeof_union_positive_selection_needs_clone_and_option_niche_disjointness() {
+    use mires_object::jir::semantic::{Local, LocalRole};
+    use mires_object::jir::types::{
+        FloatWidth, HeapAllocator, StructCandidate, TypeofTag, TypeofUnionRepr, TypeofVariant,
+    };
+
+    let mut interns = Interns::default();
+    let s_null = interns.intern_str("Null");
+    let s_text = interns.intern_str("Text");
+    let s_num = interns.intern_str("Number");
+    let s_flag = interns.intern_str("Bool");
+    let s_none = interns.intern_str("None");
+    let s_some = interns.intern_str("Some");
+    let s_f0 = interns.intern_str("_0");
+    let s_s = interns.intern_str("s");
+    let s_ptr = interns.intern_str("ptr");
+
+    let t_unit = TypeId(1);
+    let t_f64 = TypeId(2);
+    let t_bool = TypeId(3);
+    let t_u32 = TypeId(4);
+    let t_str_unsized = TypeId(5);
+    let t_raw_rc_str = TypeId(6);
+    let t_rc_str = TypeId(7);
+    let t_string = TypeId(8);
+    let t_mut_struct = TypeId(9);
+    let t_imm_struct = TypeId(10);
+    // 4-variant Value { Null, Text(String), Number(f64), Bool(bool) }
+    let t_value = TypeId(11);
+    // Option<Value> must pick SentinelNiche (NEVER NullNiche, because Value has TypeofTag::Null!)
+    let t_opt_value = TypeId(12);
+    // 3-variant ValueRc { Null, Text(Rc<str>), Number(f64) }
+    let t_value_rc = TypeId(13);
+    // Option<ValueRc> must also pick SentinelNiche!
+    let t_opt_value_rc = TypeId(14);
+    // 2-variant StrOrNum { Text(String), Number(f64) } (NO Null variant!)
+    let t_str_or_num = TypeId(15);
+    // Option<StrOrNum> CAN pick NullNiche because StrOrNum has no Null variant!
+    let t_opt_str_or_num = TypeId(16);
+    // ValueCopyMut { Null, Obj(MutStruct), Num(f64) } -> needs_clone == true
+    let t_val_copy_mut = TypeId(17);
+    // ValueCopyImm { Null, Obj(ImmStruct), Num(f64) } -> needs_clone == false (deeply immutable!)
+    let t_val_copy_imm = TypeId(18);
+    let t_mut_ref_mut_struct = TypeId(19);
+
+    let f64_d = TypeDescriptor {
+        id: t_f64,
+        name: None,
+        kind: TypeKind::Float(FloatWidth::F64),
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(8).unwrap()),
+        js: base_facts(t_f64),
+    };
+    let bool_d = TypeDescriptor {
+        id: t_bool,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: LayoutFacts::sized(1, std::num::NonZeroU64::new(1).unwrap()),
+        js: base_facts(t_bool),
+    };
+    let str_unsized_d = TypeDescriptor {
+        id: t_str_unsized,
+        name: None,
+        kind: TypeKind::Str,
+        layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap()),
+        js: base_facts(t_str_unsized),
+    };
+    let mut raw_rc_str_js = base_facts(t_raw_rc_str);
+    raw_rc_str_js.shape = JsShape::Pointer(PointerForm::FatSlice);
+    let raw_rc_str_d = TypeDescriptor {
+        id: t_raw_rc_str,
+        name: None,
+        kind: TypeKind::RawPointer {
+            pointee: t_str_unsized,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: raw_rc_str_js,
+    };
+    let mut rc_str_js = base_facts(t_rc_str);
+    rc_str_js.is_indirect = true;
+    rc_str_js.needs_clone = true;
+    let rc_str_d = TypeDescriptor {
+        id: t_rc_str,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 200,
+            },
+            args: vec![t_str_unsized],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_text,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(s_ptr),
+                    ty: t_raw_rc_str,
+                    offset: 0,
+                }]),
+                meta: StructMeta {
+                    candidate: StructCandidate::Rc(HeapAllocator::Global),
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap())
+            .with_drop(DropKind::Own),
+        js: rc_str_js,
+    };
+    let mut string_js = base_facts(t_string);
+    string_js.is_indirect = true;
+    string_js.needs_clone = false;
+    let string_d = TypeDescriptor {
+        id: t_string,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 201,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_text,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(s_s),
+                    ty: t_u32,
+                    offset: 0,
+                }]),
+                meta: StructMeta {
+                    candidate: StructCandidate::String,
+                    boundary_kind: StructBoundaryKind::String,
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap())
+            .with_drop(DropKind::Own),
+        js: string_js,
+    };
+    let mk_struct = |id: TypeId, hash: u64| {
+        let mut js = base_facts(id);
+        js.is_indirect = true;
+        js.needs_clone = true;
+        TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: hash,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_s,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: t_u32,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_s),
+                            ty: t_u32,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js,
+        }
+    };
+    let mk_enum = |id: TypeId, hash: u64, variants: Vec<(StrId, Option<TypeId>)>| {
+        let mut js = base_facts(id);
+        js.is_indirect = true;
+        js.needs_clone = true;
+        js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+        let variants = IndexVec::from(
+            variants
+                .into_iter()
+                .enumerate()
+                .map(|(i, (name, field_ty))| VariantDescriptor {
+                    name,
+                    fields: match field_ty {
+                        Some(ty) => IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty,
+                            offset: 8,
+                        }]),
+                        None => IndexVec::new(),
+                    },
+                    logical_discr: i as i128,
+                })
+                .collect::<Vec<_>>(),
+        );
+        TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: hash,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants,
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(16, std::num::NonZeroU64::new(8).unwrap()),
+            js,
+        }
+    };
+    let mut mut_ref_d = ref_desc(t_mut_ref_mut_struct, t_mut_struct, PointerForm::Thin);
+    mut_ref_d.kind = TypeKind::Reference {
+        pointee: t_mut_struct,
+        mutable: true,
+    };
+
+    for d in [
+        unit_desc(t_unit),
+        f64_d,
+        bool_d,
+        u32_desc(t_u32),
+        str_unsized_d,
+        raw_rc_str_d,
+        rc_str_d,
+        string_d,
+        mk_struct(t_mut_struct, 210),
+        mk_struct(t_imm_struct, 211),
+        mk_enum(
+            t_value,
+            220,
+            vec![
+                (s_null, None),
+                (s_text, Some(t_string)),
+                (s_num, Some(t_f64)),
+                (s_flag, Some(t_bool)),
+            ],
+        ),
+        option_desc(t_opt_value, t_value, s_none, s_some, s_f0),
+        mk_enum(
+            t_value_rc,
+            221,
+            vec![
+                (s_null, None),
+                (s_text, Some(t_rc_str)),
+                (s_num, Some(t_f64)),
+            ],
+        ),
+        option_desc(t_opt_value_rc, t_value_rc, s_none, s_some, s_f0),
+        mk_enum(
+            t_str_or_num,
+            222,
+            vec![(s_text, Some(t_string)), (s_num, Some(t_f64))],
+        ),
+        option_desc(t_opt_str_or_num, t_str_or_num, s_none, s_some, s_f0),
+        mk_enum(
+            t_val_copy_mut,
+            223,
+            vec![
+                (s_null, None),
+                (s_text, Some(t_mut_struct)),
+                (s_num, Some(t_f64)),
+            ],
+        ),
+        mk_enum(
+            t_val_copy_imm,
+            224,
+            vec![
+                (s_null, None),
+                (s_text, Some(t_imm_struct)),
+                (s_num, Some(t_f64)),
+            ],
+        ),
+        mut_ref_d,
+    ] {
+        interns.types.insert(d);
+    }
+    let shared = Arc::new(interns);
+
+    // Mutate `t_mut_struct` through a `&mut MutStruct` so `t_mut_struct` keeps `needs_clone = true`
+    // while `t_imm_struct` becomes deeply immutable (`needs_clone = false`).
+    let f_name = JsName::new("driver_typeof".to_owned());
+    let f_id = ItemId {
+        definition: DefinitionId {
+            crate_id: 1,
+            local_hash: 777,
+        },
+        instantiation: 0,
+    };
+    let args = vec![
+        t_opt_value,
+        t_opt_value_rc,
+        t_opt_str_or_num,
+        t_val_copy_mut,
+        t_val_copy_imm,
+        t_mut_ref_mut_struct,
+    ];
+    let mut locals = vec![Local {
+        role: LocalRole::Return,
+        ty: t_unit,
+    }];
+    for &ty in &args {
+        locals.push(Local {
+            role: LocalRole::Argument,
+            ty,
+        });
+    }
+    let f_body = Body::Function(FnBody {
+        item: f_id,
+        locals: IndexVec::from(locals),
+        blocks: IndexVec::from(vec![BasicBlock {
+            cleanup: false,
+            statements: vec![Statement {
+                kind: StatementKind::Assign {
+                    destination: Place {
+                        local: LocalId(6),
+                        projection: vec![mires_object::jir::semantic::Projection::Deref],
+                        ty: t_mut_struct,
+                    },
+                    value: Rvalue::Use(Operand {
+                        ty: t_mut_struct,
+                        kind: OperandKind::Move(Place {
+                            local: LocalId(6),
+                            projection: vec![mires_object::jir::semantic::Projection::Deref],
+                            ty: t_mut_struct,
+                        }),
+                    }),
+                },
+            }],
+            terminator: Terminator::Return,
+        }]),
+        semantic: BodySemantic::Ordinary,
+        signature: Signature {
+            arguments: args,
+            result: t_unit,
+            abi: AbiSignature::default(),
+        },
+    });
+    let f_item = LinkItem {
+        name: f_name.clone(),
+        kind: ItemKind::Fn,
+        js: String::new(),
+        refs: BTreeSet::new(),
+        zombies: Vec::new(),
+        linkage: Linkage::internal(),
+        debug_path: "driver_typeof".to_owned(),
+        crate_name: "test".to_owned(),
+        synthesized: None,
+        map: ItemMap::default(),
+        dts: None,
+        optimization: Default::default(),
+        allocator_provider: Default::default(),
+        jir: LinkJir::from_decoded(
+            mires_object::jir::summary::ItemSummary::synthetic_available(
+                f_name.clone(),
+                Some(f_id),
+            ),
+            f_body,
+            mires_object::jir::origin::OriginTable::empty(StrId(0)),
+            shared,
+        ),
+    };
+    let mut table = BTreeMap::new();
+    table.insert(f_name.clone(), f_item);
+    let reachable = vec![f_name.clone()];
+    let opts = Opts::default()
+        .with_optimized()
+        .with_profile(Some(Profile::ReleaseSpeed));
+
+    let plan = specialize_table(&mut table, &reachable, &reachable, &BTreeSet::new(), &opts);
+    let updated = &table[&f_name].jir.interns().unwrap().types;
+
+    // 1. Value { Null, Text(String), Number(f64), Bool(bool) } -> TypeofUnion([Null, Object, Number, Boolean])
+    let exp_value = TypeofUnionRepr::try_new(&[
+        TypeofVariant::null(),
+        TypeofVariant::payload(TypeofTag::Object, FieldIdx(0)).unwrap(),
+        TypeofVariant::payload(TypeofTag::Number, FieldIdx(0)).unwrap(),
+        TypeofVariant::payload(TypeofTag::Boolean, FieldIdx(0)).unwrap(),
+    ])
+    .unwrap();
+    assert_eq!(
+        plan.decisions.get(&t_value),
+        Some(&SpecializedEnumRepr::TypeofUnion(exp_value))
+    );
+    assert!(!updated.is_indirect(t_value));
+    assert!(!updated.needs_clone(t_value));
+
+    // 2. Option<Value> MUST choose SentinelNiche (NEVER NullNiche!).
+    assert!(
+        matches!(
+            plan.decisions.get(&t_opt_value),
+            Some(SpecializedEnumRepr::SentinelNiche {
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(1),
+                some_field: FieldIdx(0),
+            })
+        ),
+        "Option<TypeofUnion with Null> must pick SentinelNiche, got {:?}",
+        plan.decisions.get(&t_opt_value)
+    );
+    assert!(plan.sentinel_none.is_some());
+
+    // 3. ValueRc { Null, Text(Rc<str>), Number(f64) } -> TypeofUnion([Null, StringOrObject, Number])
+    let exp_value_rc = TypeofUnionRepr::try_new(&[
+        TypeofVariant::null(),
+        TypeofVariant::payload(TypeofTag::StringOrObject, FieldIdx(0)).unwrap(),
+        TypeofVariant::payload(TypeofTag::Number, FieldIdx(0)).unwrap(),
+    ])
+    .unwrap();
+    assert_eq!(
+        plan.decisions.get(&t_value_rc),
+        Some(&SpecializedEnumRepr::TypeofUnion(exp_value_rc))
+    );
+    assert!(!updated.is_indirect(t_value_rc));
+    assert!(!updated.needs_clone(t_value_rc));
+    assert!(matches!(
+        plan.decisions.get(&t_opt_value_rc),
+        Some(SpecializedEnumRepr::SentinelNiche { .. })
+    ));
+
+    // 4. StrOrNum { Text(String), Number(f64) } -> TypeofUnion without Null; Option<StrOrNum> -> NullNiche!
+    let exp_str_or_num = TypeofUnionRepr::try_new(&[
+        TypeofVariant::payload(TypeofTag::Object, FieldIdx(0)).unwrap(),
+        TypeofVariant::payload(TypeofTag::Number, FieldIdx(0)).unwrap(),
+    ])
+    .unwrap();
+    assert_eq!(
+        plan.decisions.get(&t_str_or_num),
+        Some(&SpecializedEnumRepr::TypeofUnion(exp_str_or_num))
+    );
+    assert_eq!(
+        plan.decisions.get(&t_opt_str_or_num),
+        Some(&SpecializedEnumRepr::NullNiche {
+            none_variant: VariantIdx(0),
+            some_variant: VariantIdx(1),
+        }),
+        "Option<TypeofUnion without Null> may use NullNiche"
+    );
+
+    // 5. Copy-struct Object variant propagates `needs_clone = true` when mutable, `false` when immutable.
+    assert!(matches!(
+        plan.decisions.get(&t_val_copy_mut),
+        Some(SpecializedEnumRepr::TypeofUnion(_))
+    ));
+    assert!(!updated.is_indirect(t_val_copy_mut));
+    assert!(
+        updated.needs_clone(t_val_copy_mut),
+        "TypeofUnion with mutable Copy struct Object variant must set needs_clone = true"
+    );
+    assert!(matches!(
+        plan.decisions.get(&t_val_copy_imm),
+        Some(SpecializedEnumRepr::TypeofUnion(_))
+    ));
+    assert!(!updated.is_indirect(t_val_copy_imm));
+    assert!(
+        !updated.needs_clone(t_val_copy_imm),
+        "TypeofUnion with deeply-immutable Object variant should keep needs_clone = false"
+    );
+    assert_eq!(plan.typeof_union_count(), 5);
+}
+
+#[test]
+fn typeof_union_fail_closed_negatives() {
+    use mires_object::jir::types::{FloatWidth, HeapAllocator, StructCandidate};
+
+    let mut interns = Interns::default();
+    let s_a = interns.intern_str("A");
+    let s_b = interns.intern_str("B");
+    let s_c = interns.intern_str("C");
+    let s_f0 = interns.intern_str("_0");
+    let s_f1 = interns.intern_str("_1");
+    let s_none = interns.intern_str("None");
+    let s_some = interns.intern_str("Some");
+    let s_tag = interns.intern_str("kind");
+    let s_ptr = interns.intern_str("ptr");
+
+    let t_unit = TypeId(1);
+    let t_i32 = TypeId(2);
+    let t_f64 = TypeId(3);
+    let t_i64 = TypeId(4);
+    let t_bool = TypeId(5);
+    let t_str = TypeId(6);
+    let t_ref_str = TypeId(7);
+    let t_u32 = TypeId(8);
+    let t_s1 = TypeId(9);
+    let t_s2 = TypeId(10);
+    let t_opt_s1 = TypeId(11);
+    let t_never = TypeId(12);
+    let t_raw_rc_str = TypeId(13);
+    let t_rc_str = TypeId(14);
+    let t_raw_rc_u32 = TypeId(15);
+    let t_rc_u32 = TypeId(16);
+
+    // Negative candidate enums:
+    let t_two_nums = TypeId(20); // A(i32), B(f64) -> duplicate Number
+    let t_two_objs = TypeId(21); // A(S1), B(S2) -> duplicate Object
+    let t_two_units = TypeId(22); // A, B, C(f64) -> duplicate Null
+    let t_str_and_obj = TypeId(23); // A(&str), B(S1) -> StringOrObject overlaps Object
+    let t_rc_str_and_rc_u32 = TypeId(24); // A(Rc<str>), B(Rc<u32>) -> StringOrObject overlaps Object
+    let t_multi_field = TypeId(25); // A, B(f64, i32) -> multi-field variant
+    let t_nullable_opt = TypeId(26); // A, B(Option<S1>), C(f64) -> nullable Object payload
+    let t_has_i64 = TypeId(27); // A, B(i64), C(bool) -> i64 is disallowed
+    let t_repr_c = TypeId(28); // #[repr(C)] -> stays Tag
+    let t_exported = TypeId(29); // exported -> stays Tag
+    let t_vtable = TypeId(30); // VTABLE_CONCRETE -> falls back to IntTag
+    let t_tag_key = TypeId(31); // explicit tag_key -> falls back to IntTag
+    let t_uninhabited = TypeId(32); // A, B(!), C(f64) -> uninhabited variant
+
+    let mut i32_js = base_facts(t_i32);
+    i32_js.shape = JsShape::Int(IntFacts {
+        signed: true,
+        width: IntWidth::W32,
+    });
+    let i32_d = TypeDescriptor {
+        id: t_i32,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: true,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: i32_js,
+    };
+    let f64_d = TypeDescriptor {
+        id: t_f64,
+        name: None,
+        kind: TypeKind::Float(FloatWidth::F64),
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(8).unwrap()),
+        js: base_facts(t_f64),
+    };
+    let mut i64_js = base_facts(t_i64);
+    i64_js.shape = JsShape::Int(IntFacts {
+        signed: true,
+        width: IntWidth::W64,
+    });
+    let i64_d = TypeDescriptor {
+        id: t_i64,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: true,
+            width: IntWidth::W64,
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(8).unwrap()),
+        js: i64_js,
+    };
+    let bool_d = TypeDescriptor {
+        id: t_bool,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: LayoutFacts::sized(1, std::num::NonZeroU64::new(1).unwrap()),
+        js: base_facts(t_bool),
+    };
+    let str_d = TypeDescriptor {
+        id: t_str,
+        name: None,
+        kind: TypeKind::Str,
+        layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap()),
+        js: base_facts(t_str),
+    };
+    let ref_str_d = ref_desc(t_ref_str, t_str, PointerForm::Str);
+    let never_d = TypeDescriptor {
+        id: t_never,
+        name: None,
+        kind: TypeKind::Never,
+        layout: LayoutFacts::zst(),
+        js: base_facts(t_never),
+    };
+    let mk_struct = |id: TypeId, hash: u64| {
+        let mut js = base_facts(id);
+        js.is_indirect = true;
+        js.needs_clone = true;
+        TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: hash,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_a,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: t_u32,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_f1),
+                            ty: t_u32,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js,
+        }
+    };
+    let mk_raw = |id: TypeId, pointee: TypeId, form: PointerForm, size: u64| {
+        let mut js = base_facts(id);
+        js.shape = JsShape::Pointer(form);
+        TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(4).unwrap()),
+            js,
+        }
+    };
+    let mk_rc = |id: TypeId, hash: u64, payload: TypeId, raw: TypeId, size: u64| {
+        let mut js = base_facts(id);
+        js.is_indirect = true;
+        js.needs_clone = true;
+        TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: hash,
+                },
+                args: vec![payload],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_b,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_ptr),
+                        ty: raw,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Rc(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(4).unwrap())
+                .with_drop(DropKind::Own),
+            js,
+        }
+    };
+    let mk_enum = |id: TypeId,
+                   hash: u64,
+                   abi: NominalAbi,
+                   tag_key: Option<StrId>,
+                   variants: Vec<(StrId, Vec<TypeId>)>| {
+        let mut js = base_facts(id);
+        js.is_indirect = true;
+        js.needs_clone = true;
+        js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+        let variants = IndexVec::from(
+            variants
+                .into_iter()
+                .enumerate()
+                .map(|(i, (name, field_tys))| VariantDescriptor {
+                    name,
+                    fields: IndexVec::from(
+                        field_tys
+                            .into_iter()
+                            .enumerate()
+                            .map(|(fi, ty)| FieldDescriptor {
+                                key: FieldKey::Name(if fi == 0 { s_f0 } else { s_f1 }),
+                                ty,
+                                offset: 8 + (fi as u64) * 8,
+                            })
+                            .collect::<Vec<_>>(),
+                    ),
+                    logical_discr: i as i128,
+                })
+                .collect::<Vec<_>>(),
+        );
+        TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: hash,
+                },
+                args: Vec::new(),
+                abi,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants,
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key,
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(24, std::num::NonZeroU64::new(8).unwrap()),
+            js,
+        }
+    };
+
+    for d in [
+        unit_desc(t_unit),
+        i32_d,
+        f64_d,
+        i64_d,
+        bool_d,
+        str_d,
+        ref_str_d,
+        u32_desc(t_u32),
+        mk_struct(t_s1, 301),
+        mk_struct(t_s2, 302),
+        option_desc(t_opt_s1, t_s1, s_none, s_some, s_f0),
+        never_d,
+        mk_raw(t_raw_rc_str, t_str, PointerForm::FatSlice, 8),
+        mk_rc(t_rc_str, 303, t_str, t_raw_rc_str, 8),
+        mk_raw(t_raw_rc_u32, t_u32, PointerForm::Thin, 4),
+        mk_rc(t_rc_u32, 304, t_u32, t_raw_rc_u32, 4),
+        mk_enum(
+            t_two_nums,
+            310,
+            NominalAbi::Rust,
+            None,
+            vec![(s_a, vec![t_i32]), (s_b, vec![t_f64])],
+        ),
+        mk_enum(
+            t_two_objs,
+            311,
+            NominalAbi::Rust,
+            None,
+            vec![(s_a, vec![t_s1]), (s_b, vec![t_s2])],
+        ),
+        mk_enum(
+            t_two_units,
+            312,
+            NominalAbi::Rust,
+            None,
+            vec![(s_a, vec![]), (s_b, vec![]), (s_c, vec![t_f64])],
+        ),
+        mk_enum(
+            t_str_and_obj,
+            313,
+            NominalAbi::Rust,
+            None,
+            vec![(s_a, vec![t_ref_str]), (s_b, vec![t_s1])],
+        ),
+        mk_enum(
+            t_rc_str_and_rc_u32,
+            314,
+            NominalAbi::Rust,
+            None,
+            vec![(s_a, vec![t_rc_str]), (s_b, vec![t_rc_u32])],
+        ),
+        mk_enum(
+            t_multi_field,
+            315,
+            NominalAbi::Rust,
+            None,
+            vec![(s_a, vec![]), (s_b, vec![t_f64, t_i32])],
+        ),
+        mk_enum(
+            t_nullable_opt,
+            316,
+            NominalAbi::Rust,
+            None,
+            vec![(s_a, vec![]), (s_b, vec![t_opt_s1]), (s_c, vec![t_f64])],
+        ),
+        mk_enum(
+            t_has_i64,
+            317,
+            NominalAbi::Rust,
+            None,
+            vec![(s_a, vec![]), (s_b, vec![t_i64]), (s_c, vec![t_bool])],
+        ),
+        mk_enum(
+            t_repr_c,
+            318,
+            NominalAbi::C,
+            None,
+            vec![(s_a, vec![]), (s_b, vec![t_f64]), (s_c, vec![t_bool])],
+        ),
+        mk_enum(
+            t_exported,
+            319,
+            NominalAbi::Rust,
+            None,
+            vec![(s_a, vec![]), (s_b, vec![t_f64]), (s_c, vec![t_bool])],
+        ),
+        mk_enum(
+            t_vtable,
+            320,
+            NominalAbi::Rust,
+            None,
+            vec![(s_a, vec![]), (s_b, vec![t_f64]), (s_c, vec![t_bool])],
+        ),
+        mk_enum(
+            t_tag_key,
+            321,
+            NominalAbi::Rust,
+            Some(s_tag),
+            vec![(s_a, vec![]), (s_b, vec![t_f64]), (s_c, vec![t_bool])],
+        ),
+        mk_enum(
+            t_uninhabited,
+            322,
+            NominalAbi::Rust,
+            None,
+            vec![(s_a, vec![]), (s_b, vec![t_never]), (s_c, vec![t_f64])],
+        ),
+    ] {
+        interns.types.insert(d);
+    }
+    let shared = Arc::new(interns);
+
+    let f_int = JsName::new("neg_int".to_owned());
+    let f_exp = JsName::new("neg_exp".to_owned());
+    let v_name = JsName::new("vtable_neg".to_owned());
+
+    let mut table = BTreeMap::new();
+    table.insert(
+        f_int.clone(),
+        custom_item(
+            "neg_int",
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 888,
+                },
+                instantiation: 0,
+            },
+            BodySemantic::Ordinary,
+            shared.clone(),
+            vec![
+                t_two_nums,
+                t_two_objs,
+                t_two_units,
+                t_str_and_obj,
+                t_rc_str_and_rc_u32,
+                t_multi_field,
+                t_nullable_opt,
+                t_has_i64,
+                t_repr_c,
+                t_vtable,
+                t_tag_key,
+                t_uninhabited,
+            ],
+            t_unit,
+            vec![BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Return,
+            }],
+        ),
+    );
+    table.insert(
+        f_exp.clone(),
+        dummy_item("neg_exp", shared.clone(), t_exported, true),
+    );
+    let vtable_body = Body::Vtable(mires_object::jir::semantic::VtableBody {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 999,
+            },
+            instantiation: 0,
+        },
+        concrete: t_vtable,
+        trait_ref: None,
+        drop_in_place: None,
+        size: 24,
+        align: std::num::NonZeroU64::new(8).unwrap(),
+        methods: Vec::new(),
+    });
+    let vtable_item = LinkItem {
+        name: v_name.clone(),
+        kind: ItemKind::Vtable,
+        js: String::new(),
+        refs: BTreeSet::new(),
+        zombies: Vec::new(),
+        linkage: Linkage::internal(),
+        debug_path: "vtable_neg".to_owned(),
+        crate_name: "test".to_owned(),
+        synthesized: None,
+        map: ItemMap::default(),
+        dts: None,
+        optimization: Default::default(),
+        allocator_provider: Default::default(),
+        jir: LinkJir::from_decoded(
+            mires_object::jir::summary::ItemSummary::synthetic_available(
+                v_name.clone(),
+                Some(vtable_body.item()),
+            ),
+            vtable_body,
+            mires_object::jir::origin::OriginTable::empty(StrId(0)),
+            shared,
+        ),
+    };
+    table.insert(v_name.clone(), vtable_item);
+
+    let reachable = vec![f_int, f_exp, v_name];
+    let opts = Opts::default()
+        .with_optimized()
+        .with_profile(Some(Profile::ReleaseSpeed));
+    let plan = specialize_table(&mut table, &reachable, &reachable, &BTreeSet::new(), &opts);
+
+    assert_eq!(
+        plan.typeof_union_count(),
+        0,
+        "none of the negative fixtures may qualify as TypeofUnion: {:?}",
+        plan.decisions
+    );
+    for ty in [
+        t_two_nums,
+        t_two_objs,
+        t_two_units,
+        t_str_and_obj,
+        t_rc_str_and_rc_u32,
+        t_multi_field,
+        t_nullable_opt,
+        t_has_i64,
+        t_vtable,
+        t_tag_key,
+        t_uninhabited,
+    ] {
+        assert!(
+            !matches!(
+                plan.decisions.get(&ty),
+                Some(SpecializedEnumRepr::TypeofUnion(_))
+            ),
+            "type {ty:?} must fail closed (not TypeofUnion), got {:?}",
+            plan.decisions.get(&ty)
+        );
+    }
+    assert!(
+        !plan.decisions.contains_key(&t_repr_c),
+        "#[repr(C)] enum must stay WireEnumRepr::Tag"
+    );
+    assert!(
+        !plan.decisions.contains_key(&t_exported),
+        "exported enum must stay WireEnumRepr::Tag"
+    );
+}
+
+#[test]
+fn zero_niche_u32_selection_nesting_and_fail_closed_negatives() {
+    use mires_object::jir::types::Niche;
+
+    let mut interns = Interns::default();
+    let s_none = interns.intern_str("None");
+    let s_some = interns.intern_str("Some");
+    let s_f0 = interns.intern_str("_0");
+    let s_nz = interns.intern_str("NonZeroU32");
+    let s_node_id = interns.intern_str("NodeId");
+    let s_nz_i32 = interns.intern_str("NonZeroI32");
+
+    let t_unit = TypeId(1);
+    let t_u32 = TypeId(2);
+    let t_i32 = TypeId(3);
+    let t_char = TypeId(4);
+    let t_pat_u32 = TypeId(5);
+    let t_nz_u32 = TypeId(6);
+    let t_node_id = TypeId(7);
+    let t_opt_nz_u32 = TypeId(8);
+    let t_opt_node_id = TypeId(9);
+    let t_opt_opt_node_id = TypeId(10);
+    let t_rev_opt_nz = TypeId(11);
+    let t_opt_u32 = TypeId(12);
+    let t_opt_nonmax_u32 = TypeId(13);
+    let t_nz_i32 = TypeId(14);
+    let t_opt_nz_i32 = TypeId(15);
+    let t_opt_char = TypeId(16);
+    let t_opt_exported = TypeId(17);
+    let t_opt_repr_c = TypeId(18);
+    let t_opt_host = TypeId(19);
+    let t_exp_nz_u32 = TypeId(20);
+
+    let mut i32_js = base_facts(t_i32);
+    i32_js.shape = JsShape::Int(IntFacts {
+        signed: true,
+        width: IntWidth::W32,
+    });
+    let i32_d = TypeDescriptor {
+        id: t_i32,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: true,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: i32_js,
+    };
+    let char_d = TypeDescriptor {
+        id: t_char,
+        name: None,
+        kind: TypeKind::Char,
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: base_facts(t_char),
+    };
+    let mut pat_u32_js = base_facts(t_pat_u32);
+    pat_u32_js.peeled = t_u32;
+    pat_u32_js.shape = JsShape::Int(IntFacts {
+        signed: false,
+        width: IntWidth::W32,
+    });
+    let pat_u32_d = TypeDescriptor {
+        id: t_pat_u32,
+        name: None,
+        kind: TypeKind::Pattern(t_u32),
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: pat_u32_js,
+    };
+    let mut nz_u32_js = base_facts(t_nz_u32);
+    nz_u32_js.peeled = t_u32;
+    nz_u32_js.transparent = Some(TransparentField {
+        field: FieldIdx(0),
+        ty: t_pat_u32,
+    });
+    nz_u32_js.shape = JsShape::Int(IntFacts {
+        signed: false,
+        width: IntWidth::W32,
+    });
+    let nz_u32_d = TypeDescriptor {
+        id: t_nz_u32,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 1001,
+            },
+            args: vec![t_u32],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_nz,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Transparent,
+                    ty: t_pat_u32,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: nz_u32_js,
+    };
+    // Plain Rust 1-field newtype `struct NodeId(NonZeroU32)` (erased by `select_newtype_erasures`)
+    let mut node_id_js = base_facts(t_node_id);
+    node_id_js.is_indirect = true;
+    node_id_js.needs_clone = true;
+    let node_id_d = TypeDescriptor {
+        id: t_node_id,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 1002,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_node_id,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(s_f0),
+                    ty: t_nz_u32,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: node_id_js,
+    };
+    let mut nz_i32_js = base_facts(t_nz_i32);
+    nz_i32_js.peeled = t_i32;
+    nz_i32_js.transparent = Some(TransparentField {
+        field: FieldIdx(0),
+        ty: t_i32,
+    });
+    nz_i32_js.shape = JsShape::Int(IntFacts {
+        signed: true,
+        width: IntWidth::W32,
+    });
+    let nz_i32_d = TypeDescriptor {
+        id: t_nz_i32,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 1003,
+            },
+            args: vec![t_i32],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_nz_i32,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Transparent,
+                    ty: t_i32,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: nz_i32_js,
+    };
+
+    let mk_niche_opt = |id: TypeId,
+                        hash: u64,
+                        payload_ty: TypeId,
+                        niche_start: u128,
+                        reversed: bool,
+                        abi: NominalAbi,
+                        boundary: PinnedBoundary| {
+        let mut js = base_facts(id);
+        js.is_indirect = true;
+        js.needs_clone = true;
+        js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+        let some_v = if reversed {
+            VariantIdx(0)
+        } else {
+            VariantIdx(1)
+        };
+        let variants = if reversed {
+            vec![
+                VariantDescriptor {
+                    name: s_some,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_f0),
+                        ty: payload_ty,
+                        offset: 0,
+                    }]),
+                    logical_discr: 0,
+                },
+                VariantDescriptor {
+                    name: s_none,
+                    fields: IndexVec::new(),
+                    logical_discr: 1,
+                },
+            ]
+        } else {
+            vec![
+                VariantDescriptor {
+                    name: s_none,
+                    fields: IndexVec::new(),
+                    logical_discr: 0,
+                },
+                VariantDescriptor {
+                    name: s_some,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_f0),
+                        ty: payload_ty,
+                        offset: 0,
+                    }]),
+                    logical_discr: 1,
+                },
+            ]
+        };
+        TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: hash,
+                },
+                args: vec![payload_ty],
+                abi,
+                boundary,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(variants),
+                    tag_layout: EnumTagLayout::Niche(Niche {
+                        untagged_variant: some_v,
+                        niche_field: vec![FieldIdx(0), FieldIdx(0)],
+                        niche_start,
+                        valid_range: (0, u128::from(u32::MAX)),
+                    }),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta {
+                        boundary_kind: EnumBoundaryKind::Option,
+                        ..EnumMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js,
+        }
+    };
+
+    let mut exp_nz_u32_js = base_facts(t_exp_nz_u32);
+    exp_nz_u32_js.peeled = t_u32;
+    exp_nz_u32_js.transparent = Some(TransparentField {
+        field: FieldIdx(0),
+        ty: t_pat_u32,
+    });
+    exp_nz_u32_js.shape = JsShape::Int(IntFacts {
+        signed: false,
+        width: IntWidth::W32,
+    });
+    let exp_nz_u32_d = TypeDescriptor {
+        id: t_exp_nz_u32,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 1004,
+            },
+            args: vec![t_u32],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_nz,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Transparent,
+                    ty: t_pat_u32,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: exp_nz_u32_js,
+    };
+
+    for d in [
+        unit_desc(t_unit),
+        u32_desc(t_u32),
+        i32_d,
+        char_d,
+        pat_u32_d,
+        nz_u32_d,
+        exp_nz_u32_d,
+        node_id_d,
+        nz_i32_d,
+        mk_niche_opt(
+            t_opt_nz_u32,
+            1010,
+            t_nz_u32,
+            0,
+            false,
+            NominalAbi::Rust,
+            PinnedBoundary::None,
+        ),
+        mk_niche_opt(
+            t_opt_node_id,
+            1011,
+            t_node_id,
+            0,
+            false,
+            NominalAbi::Rust,
+            PinnedBoundary::None,
+        ),
+        option_desc(t_opt_opt_node_id, t_opt_node_id, s_none, s_some, s_f0),
+        mk_niche_opt(
+            t_rev_opt_nz,
+            1012,
+            t_nz_u32,
+            0,
+            true,
+            NominalAbi::Rust,
+            PinnedBoundary::None,
+        ),
+        option_desc(t_opt_u32, t_u32, s_none, s_some, s_f0),
+        mk_niche_opt(
+            t_opt_nonmax_u32,
+            1013,
+            t_u32,
+            u128::from(u32::MAX),
+            false,
+            NominalAbi::Rust,
+            PinnedBoundary::None,
+        ),
+        mk_niche_opt(
+            t_opt_nz_i32,
+            1014,
+            t_nz_i32,
+            0,
+            false,
+            NominalAbi::Rust,
+            PinnedBoundary::None,
+        ),
+        mk_niche_opt(
+            t_opt_char,
+            1015,
+            t_char,
+            0,
+            false,
+            NominalAbi::Rust,
+            PinnedBoundary::None,
+        ),
+        mk_niche_opt(
+            t_opt_exported,
+            1016,
+            t_exp_nz_u32,
+            0,
+            false,
+            NominalAbi::Rust,
+            PinnedBoundary::None,
+        ),
+        mk_niche_opt(
+            t_opt_repr_c,
+            1017,
+            t_nz_u32,
+            0,
+            false,
+            NominalAbi::C,
+            PinnedBoundary::None,
+        ),
+        mk_niche_opt(
+            t_opt_host,
+            1018,
+            t_nz_u32,
+            0,
+            false,
+            NominalAbi::Rust,
+            PinnedBoundary::Host,
+        ),
+    ] {
+        interns.types.insert(d);
+    }
+    let shared = Arc::new(interns);
+    let f_int = JsName::new("zn_int".to_owned());
+    let f_exp = JsName::new("zn_exp".to_owned());
+    let mut table = BTreeMap::new();
+    table.insert(
+        f_int.clone(),
+        custom_item(
+            "zn_int",
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 1090,
+                },
+                instantiation: 0,
+            },
+            BodySemantic::Ordinary,
+            shared.clone(),
+            vec![
+                t_opt_nz_u32,
+                t_opt_node_id,
+                t_opt_opt_node_id,
+                t_rev_opt_nz,
+                t_opt_u32,
+                t_opt_nonmax_u32,
+                t_opt_nz_i32,
+                t_opt_char,
+                t_opt_repr_c,
+                t_opt_host,
+            ],
+            t_unit,
+            vec![BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Return,
+            }],
+        ),
+    );
+    table.insert(
+        f_exp.clone(),
+        dummy_item("zn_exp", shared, t_opt_exported, true),
+    );
+
+    let reachable = vec![f_int.clone(), f_exp];
+    let opts = Opts::default()
+        .with_optimized()
+        .with_profile(Some(Profile::ReleaseSpeed));
+    let plan = specialize_table(&mut table, &reachable, &reachable, &BTreeSet::new(), &opts);
+
+    assert_eq!(plan.zero_niche_u32_count(), 3);
+    assert_eq!(
+        plan.decisions.get(&t_opt_nz_u32),
+        Some(&SpecializedEnumRepr::ZeroNicheU32 {
+            none_variant: VariantIdx(0),
+            some_variant: VariantIdx(1),
+            some_field: FieldIdx(0),
+        })
+    );
+    assert_eq!(
+        plan.decisions.get(&t_opt_node_id),
+        Some(&SpecializedEnumRepr::ZeroNicheU32 {
+            none_variant: VariantIdx(0),
+            some_variant: VariantIdx(1),
+            some_field: FieldIdx(0),
+        })
+    );
+    assert_eq!(
+        plan.decisions.get(&t_rev_opt_nz),
+        Some(&SpecializedEnumRepr::ZeroNicheU32 {
+            none_variant: VariantIdx(1),
+            some_variant: VariantIdx(0),
+            some_field: FieldIdx(0),
+        })
+    );
+    // Outer `Option<Option<NodeId>>` uses `NullNiche` cleanly because inner `ZeroNicheU32` is
+    // always a JS `number` (`0` or `1..=u32::MAX`), never `null`!
+    assert_eq!(
+        plan.decisions.get(&t_opt_opt_node_id),
+        Some(&SpecializedEnumRepr::NullNiche {
+            none_variant: VariantIdx(0),
+            some_variant: VariantIdx(1),
+        })
+    );
+
+    // Check applied JS facts (`is_indirect = false`, `needs_clone = false`).
+    let applied = &table[&f_int].jir.interns().unwrap().types;
+    for ty in [t_opt_nz_u32, t_opt_node_id, t_rev_opt_nz] {
+        assert!(!applied.is_indirect(ty));
+        assert!(!applied.needs_clone(ty));
+    }
+
+    // Fail-closed negatives:
+    assert!(matches!(
+        plan.decisions.get(&t_opt_u32),
+        Some(SpecializedEnumRepr::NullNiche { .. })
+    ));
+    assert!(matches!(
+        plan.decisions.get(&t_opt_nonmax_u32),
+        Some(SpecializedEnumRepr::NullNiche { .. })
+    ));
+    assert!(matches!(
+        plan.decisions.get(&t_opt_nz_i32),
+        Some(SpecializedEnumRepr::NullNiche { .. })
+    ));
+    assert!(matches!(
+        plan.decisions.get(&t_opt_char),
+        Some(SpecializedEnumRepr::NullNiche { .. })
+    ));
+    assert!(!plan.decisions.contains_key(&t_opt_exported));
+    assert!(!plan.decisions.contains_key(&t_opt_repr_c));
+    assert!(!plan.decisions.contains_key(&t_opt_host));
+}
+
+#[test]
+fn tagged_int_positive_selection_and_fail_closed_negatives() {
+    use mires_object::jir::semantic::{CastKind, Local, LocalRole, Projection};
+    use mires_object::jir::types::{
+        FloatWidth, TaggedIntPayloadKind, TaggedIntRepr, TaggedIntVariant,
+    };
+
+    let mut interns = Interns::default();
+    let s_none = interns.intern_str("None");
+    let s_some = interns.intern_str("Some");
+    let s_v0 = interns.intern_str("V0");
+    let s_v1 = interns.intern_str("V1");
+    let s_f0 = interns.intern_str("_0");
+    let s_node_id = interns.intern_str("NodeId");
+    let s_bad_id = interns.intern_str("BadId");
+    let s_outer_id = interns.intern_str("OuterId");
+    let s_unsafe_cell = interns.intern_str("UnsafeCell");
+
+    let t_unit = TypeId(1);
+    let t_bool = TypeId(2);
+    let t_u8 = TypeId(3);
+    let t_i8 = TypeId(4);
+    let t_i16 = TypeId(5);
+    let t_char = TypeId(6);
+    let t_u32 = TypeId(7);
+    let t_i32 = TypeId(8);
+    let t_u64 = TypeId(9);
+    let t_f64 = TypeId(10);
+    let t_node_id = TypeId(11);
+    let t_ref_node_id = TypeId(12);
+    let t_bad_id = TypeId(13);
+    let t_ref_bad_id = TypeId(14);
+    let t_ptr_bad_id = TypeId(15);
+    let t_outer_id = TypeId(16);
+    let t_ref_outer_id = TypeId(17);
+    let t_clike = TypeId(18);
+    // Positives:
+    let t_source = TypeId(20);
+    let t_opt_source = TypeId(21);
+    let t_small_mixed = TypeId(22);
+    let t_sixteen = TypeId(23);
+    let t_local_borrow_ok = TypeId(24);
+    let t_ref_u32 = TypeId(25);
+    let t_eq_borrow_ok = TypeId(26);
+    let t_ref_eq_borrow = TypeId(27);
+    // Negatives:
+    let t_mut_borrow_bad = TypeId(30);
+    let t_mut_ref_u32 = TypeId(31);
+    let t_raw_ptr_bad = TypeId(32);
+    let t_raw_ptr_enum = TypeId(33);
+    let t_addr_obs_bad = TypeId(34);
+    let t_field_edge_bad = TypeId(35);
+    let t_bad_u64 = TypeId(36);
+    let t_bad_f64 = TypeId(37);
+    let t_bad_drop = TypeId(38);
+    let t_bad_unsafe_cell = TypeId(39);
+    let t_bad_repr_c = TypeId(40);
+    let t_bad_static = TypeId(41);
+    let t_bad_transmute = TypeId(42);
+    let t_bad_vtable = TypeId(43);
+    let t_bad_exported = TypeId(44);
+    let t_bad_seventeen = TypeId(45);
+
+    let mk_int = |id: TypeId, signed: bool, width: IntWidth| {
+        let mut js = base_facts(id);
+        js.shape = JsShape::Int(IntFacts { signed, width });
+        let bytes = u64::from(width.bytes());
+        TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Integer { signed, width },
+            layout: LayoutFacts::sized(bytes, std::num::NonZeroU64::new(bytes).unwrap()),
+            js,
+        }
+    };
+    let mk_newtype = |id: TypeId, hash: u64, name: StrId, inner: TypeId| {
+        let mut js = base_facts(id);
+        js.is_indirect = true;
+        js.needs_clone = true;
+        TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: hash,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_f0),
+                        ty: inner,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js,
+        }
+    };
+    let mk_ref = |id: TypeId, pointee: TypeId, mutable: bool| {
+        let mut js = base_facts(id);
+        js.shape = JsShape::Pointer(PointerForm::Slot);
+        TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Reference { pointee, mutable },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js,
+        }
+    };
+    let mk_raw_ptr = |id: TypeId, pointee: TypeId| {
+        let mut js = base_facts(id);
+        js.shape = JsShape::Pointer(PointerForm::Slot);
+        TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js,
+        }
+    };
+    let mk_enum =
+        |id: TypeId, hash: u64, abi: NominalAbi, drop: DropKind, payloads: Vec<Option<TypeId>>| {
+            let mut js = base_facts(id);
+            js.is_indirect = true;
+            js.needs_clone = true;
+            js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+            let variants: Vec<VariantDescriptor> = payloads
+                .into_iter()
+                .enumerate()
+                .map(|(i, p)| VariantDescriptor {
+                    name: if i == 0 { s_v0 } else { s_v1 },
+                    fields: match p {
+                        None => IndexVec::new(),
+                        Some(ty) => IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty,
+                            offset: 4,
+                        }]),
+                    },
+                    logical_discr: i as i128,
+                })
+                .collect();
+            TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: hash,
+                    },
+                    args: Vec::new(),
+                    abi,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Enum {
+                        variants: IndexVec::from(variants),
+                        tag_layout: EnumTagLayout::Direct(IntWidth::W32),
+                        result_ok_variant: None,
+                        tag_key: None,
+                        meta: EnumMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap())
+                    .with_drop(drop),
+                js,
+            }
+        };
+
+    let mut clike_js = base_facts(t_clike);
+    clike_js.shape = JsShape::Enum(WireEnumRepr::Number {
+        width: IntWidth::W8,
+        signed: false,
+    });
+    let clike_d = TypeDescriptor {
+        id: t_clike,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 2009,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Enum {
+                variants: IndexVec::from(vec![
+                    VariantDescriptor {
+                        name: s_v0,
+                        fields: IndexVec::new(),
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: s_v1,
+                        fields: IndexVec::new(),
+                        logical_discr: 1,
+                    },
+                ]),
+                tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                result_ok_variant: None,
+                tag_key: None,
+                meta: EnumMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(1, std::num::NonZeroU64::new(1).unwrap()),
+        js: clike_js,
+    };
+
+    let mut uc_js = base_facts(t_bad_unsafe_cell);
+    uc_js.is_indirect = true;
+    uc_js.needs_clone = true;
+    uc_js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+    let uc_d = TypeDescriptor {
+        id: t_bad_unsafe_cell,
+        name: Some(s_unsafe_cell),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 2039,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Enum {
+                variants: IndexVec::from(vec![
+                    VariantDescriptor {
+                        name: s_v0,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: t_u32,
+                            offset: 4,
+                        }]),
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: s_v1,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: t_u32,
+                            offset: 4,
+                        }]),
+                        logical_discr: 1,
+                    },
+                ]),
+                tag_layout: EnumTagLayout::Direct(IntWidth::W32),
+                result_ok_variant: None,
+                tag_key: None,
+                meta: EnumMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: uc_js,
+    };
+
+    let mut sixteen_variants = vec![None; 16];
+    sixteen_variants[1] = Some(t_u8);
+    sixteen_variants[15] = Some(t_i32);
+    let mut seventeen_variants = vec![None; 17];
+    seventeen_variants[1] = Some(t_u8);
+
+    for d in [
+        unit_desc(t_unit),
+        TypeDescriptor {
+            id: t_bool,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, std::num::NonZeroU64::new(1).unwrap()),
+            js: base_facts(t_bool),
+        },
+        mk_int(t_u8, false, IntWidth::W8),
+        mk_int(t_i8, true, IntWidth::W8),
+        mk_int(t_i16, true, IntWidth::W16),
+        TypeDescriptor {
+            id: t_char,
+            name: None,
+            kind: TypeKind::Char,
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: base_facts(t_char),
+        },
+        mk_int(t_u32, false, IntWidth::W32),
+        mk_int(t_i32, true, IntWidth::W32),
+        mk_int(t_u64, false, IntWidth::W64),
+        TypeDescriptor {
+            id: t_f64,
+            name: None,
+            kind: TypeKind::Float(FloatWidth::F64),
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(8).unwrap()),
+            js: base_facts(t_f64),
+        },
+        mk_newtype(t_node_id, 2001, s_node_id, t_u32),
+        mk_ref(t_ref_node_id, t_node_id, false),
+        mk_newtype(t_bad_id, 2002, s_bad_id, t_u32),
+        mk_ref(t_ref_bad_id, t_bad_id, false),
+        mk_raw_ptr(t_ptr_bad_id, t_bad_id),
+        mk_newtype(t_outer_id, 2003, s_outer_id, t_bad_id),
+        mk_ref(t_ref_outer_id, t_outer_id, false),
+        clike_d,
+        mk_enum(
+            t_source,
+            2020,
+            NominalAbi::Rust,
+            DropKind::None,
+            vec![Some(t_node_id), Some(t_node_id)],
+        ),
+        option_desc(t_opt_source, t_source, s_none, s_some, s_f0),
+        mk_enum(
+            t_small_mixed,
+            2022,
+            NominalAbi::Rust,
+            DropKind::None,
+            vec![
+                None,
+                Some(t_bool),
+                Some(t_u8),
+                Some(t_i8),
+                Some(t_i16),
+                Some(t_char),
+                Some(t_clike),
+            ],
+        ),
+        mk_enum(
+            t_sixteen,
+            2023,
+            NominalAbi::Rust,
+            DropKind::None,
+            sixteen_variants,
+        ),
+        mk_enum(
+            t_local_borrow_ok,
+            2024,
+            NominalAbi::Rust,
+            DropKind::None,
+            vec![Some(t_u32), Some(t_u32)],
+        ),
+        mk_ref(t_ref_u32, t_u32, false),
+        mk_enum(
+            t_eq_borrow_ok,
+            2026,
+            NominalAbi::Rust,
+            DropKind::None,
+            vec![Some(t_node_id), Some(t_node_id)],
+        ),
+        mk_ref(t_ref_eq_borrow, t_eq_borrow_ok, false),
+        mk_enum(
+            t_mut_borrow_bad,
+            2030,
+            NominalAbi::Rust,
+            DropKind::None,
+            vec![Some(t_u32), Some(t_u32)],
+        ),
+        mk_ref(t_mut_ref_u32, t_u32, true),
+        mk_enum(
+            t_raw_ptr_bad,
+            2032,
+            NominalAbi::Rust,
+            DropKind::None,
+            vec![Some(t_u32), Some(t_u32)],
+        ),
+        mk_raw_ptr(t_raw_ptr_enum, t_raw_ptr_bad),
+        mk_enum(
+            t_addr_obs_bad,
+            2034,
+            NominalAbi::Rust,
+            DropKind::None,
+            vec![Some(t_bad_id), Some(t_bad_id)],
+        ),
+        mk_enum(
+            t_field_edge_bad,
+            2035,
+            NominalAbi::Rust,
+            DropKind::None,
+            vec![Some(t_outer_id), Some(t_outer_id)],
+        ),
+        mk_enum(
+            t_bad_u64,
+            2036,
+            NominalAbi::Rust,
+            DropKind::None,
+            vec![Some(t_u64), Some(t_u32)],
+        ),
+        mk_enum(
+            t_bad_f64,
+            2037,
+            NominalAbi::Rust,
+            DropKind::None,
+            vec![Some(t_f64), Some(t_u32)],
+        ),
+        mk_enum(
+            t_bad_drop,
+            2038,
+            NominalAbi::Rust,
+            DropKind::Own,
+            vec![Some(t_u32), Some(t_u32)],
+        ),
+        uc_d,
+        mk_enum(
+            t_bad_repr_c,
+            2040,
+            NominalAbi::C,
+            DropKind::None,
+            vec![Some(t_u32), Some(t_u32)],
+        ),
+        mk_enum(
+            t_bad_static,
+            2041,
+            NominalAbi::Rust,
+            DropKind::None,
+            vec![Some(t_u32), Some(t_u32)],
+        ),
+        mk_enum(
+            t_bad_transmute,
+            2042,
+            NominalAbi::Rust,
+            DropKind::None,
+            vec![Some(t_u32), Some(t_u32)],
+        ),
+        mk_enum(
+            t_bad_vtable,
+            2043,
+            NominalAbi::Rust,
+            DropKind::None,
+            vec![Some(t_u32), Some(t_u32)],
+        ),
+        mk_enum(
+            t_bad_exported,
+            2044,
+            NominalAbi::Rust,
+            DropKind::None,
+            vec![Some(t_u32), Some(t_u32)],
+        ),
+        mk_enum(
+            t_bad_seventeen,
+            2045,
+            NominalAbi::Rust,
+            DropKind::None,
+            seventeen_variants,
+        ),
+    ] {
+        interns.types.insert(d);
+    }
+
+    let s_eq_helper = interns.intern_str("node_id_eq");
+    let eq_helper_id = ItemId {
+        definition: DefinitionId {
+            crate_id: 2,
+            local_hash: 2900,
+        },
+        instantiation: 0,
+    };
+    let s_use_ref_bad = interns.intern_str("use_ref_bad");
+    let use_ref_bad_id = ItemId {
+        definition: DefinitionId {
+            crate_id: 2,
+            local_hash: 2901,
+        },
+        instantiation: 0,
+    };
+    let s_use_ref_outer = interns.intern_str("use_ref_outer");
+    let use_ref_outer_id = ItemId {
+        definition: DefinitionId {
+            crate_id: 2,
+            local_hash: 2902,
+        },
+        instantiation: 0,
+    };
+    let shared = Arc::new(interns);
+
+    // Helper `node_id_eq(&NodeId, &NodeId) -> u32`: reads value only, NEVER observes pointer addr.
+    let f_eq_helper = JsName::new("node_id_eq".to_owned());
+    let f_use_ref_bad = JsName::new("use_ref_bad".to_owned());
+    let f_use_ref_outer = JsName::new("use_ref_outer".to_owned());
+    let f_driver = JsName::new("ti_driver".to_owned());
+    let f_exp = JsName::new("ti_exp".to_owned());
+    let s_item = JsName::new("ti_static".to_owned());
+    let v_item = JsName::new("ti_vtable".to_owned());
+
+    let mut table = BTreeMap::new();
+    table.insert(
+        f_eq_helper.clone(),
+        custom_item(
+            "node_id_eq",
+            eq_helper_id,
+            BodySemantic::Ordinary,
+            shared.clone(),
+            vec![t_ref_node_id],
+            t_u32,
+            vec![BasicBlock {
+                cleanup: false,
+                statements: vec![Statement {
+                    kind: StatementKind::Assign {
+                        destination: Place {
+                            local: LocalId(0),
+                            projection: Vec::new(),
+                            ty: t_u32,
+                        },
+                        value: Rvalue::Use(Operand {
+                            ty: t_u32,
+                            kind: OperandKind::Copy(Place {
+                                local: LocalId(1),
+                                projection: vec![
+                                    Projection::Deref,
+                                    Projection::Field {
+                                        field: FieldIdx(0),
+                                        ty: t_u32,
+                                    },
+                                ],
+                                ty: t_u32,
+                            }),
+                        }),
+                    },
+                }],
+                terminator: Terminator::Return,
+            }],
+        ),
+    );
+    // `use_ref_bad(&BadId)` casts `&BadId -> *const BadId` -> marks `REF_ADDR_OBSERVED(BadId)`!
+    let bad_body = Body::Function(FnBody {
+        item: use_ref_bad_id,
+        locals: IndexVec::from(vec![
+            Local {
+                role: LocalRole::Return,
+                ty: t_unit,
+            },
+            Local {
+                role: LocalRole::Argument,
+                ty: t_ref_bad_id,
+            },
+            Local {
+                role: LocalRole::Temporary,
+                ty: t_ptr_bad_id,
+            },
+        ]),
+        blocks: IndexVec::from(vec![BasicBlock {
+            cleanup: false,
+            statements: vec![Statement {
+                kind: StatementKind::Assign {
+                    destination: Place {
+                        local: LocalId(2),
+                        projection: Vec::new(),
+                        ty: t_ptr_bad_id,
+                    },
+                    value: Rvalue::Cast {
+                        kind: CastKind::PointerCoercion,
+                        value: Operand {
+                            ty: t_ref_bad_id,
+                            kind: OperandKind::Copy(Place {
+                                local: LocalId(1),
+                                projection: Vec::new(),
+                                ty: t_ref_bad_id,
+                            }),
+                        },
+                        result: t_ptr_bad_id,
+                    },
+                },
+            }],
+            terminator: Terminator::Return,
+        }]),
+        semantic: BodySemantic::Ordinary,
+        signature: Signature {
+            arguments: vec![t_ref_bad_id],
+            result: t_unit,
+            abi: AbiSignature::default(),
+        },
+    });
+    table.insert(
+        f_use_ref_bad.clone(),
+        LinkItem {
+            name: f_use_ref_bad.clone(),
+            kind: ItemKind::Fn,
+            js: String::new(),
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: Linkage::internal(),
+            debug_path: "use_ref_bad".to_owned(),
+            crate_name: "test".to_owned(),
+            synthesized: None,
+            map: ItemMap::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: Default::default(),
+            jir: LinkJir::from_decoded(
+                mires_object::jir::summary::ItemSummary::synthetic_available(
+                    f_use_ref_bad.clone(),
+                    Some(use_ref_bad_id),
+                ),
+                bad_body,
+                mires_object::jir::origin::OriginTable::empty(StrId(0)),
+                shared.clone(),
+            ),
+        },
+    );
+    // `use_ref_outer(&OuterId)` reborrows `&((*_1).0)` (`&BadId`) -> adds `ref_field_edge(OuterId, BadId)`.
+    let outer_body = Body::Function(FnBody {
+        item: use_ref_outer_id,
+        locals: IndexVec::from(vec![
+            Local {
+                role: LocalRole::Return,
+                ty: t_unit,
+            },
+            Local {
+                role: LocalRole::Argument,
+                ty: t_ref_outer_id,
+            },
+            Local {
+                role: LocalRole::Temporary,
+                ty: t_ref_bad_id,
+            },
+        ]),
+        blocks: IndexVec::from(vec![BasicBlock {
+            cleanup: false,
+            statements: vec![Statement {
+                kind: StatementKind::Assign {
+                    destination: Place {
+                        local: LocalId(2),
+                        projection: Vec::new(),
+                        ty: t_ref_bad_id,
+                    },
+                    value: Rvalue::Reference {
+                        place: Place {
+                            local: LocalId(1),
+                            projection: vec![
+                                Projection::Deref,
+                                Projection::Field {
+                                    field: FieldIdx(0),
+                                    ty: t_bad_id,
+                                },
+                            ],
+                            ty: t_bad_id,
+                        },
+                        kind: BorrowKind::Shared,
+                    },
+                },
+            }],
+            terminator: Terminator::Return,
+        }]),
+        semantic: BodySemantic::Ordinary,
+        signature: Signature {
+            arguments: vec![t_ref_outer_id],
+            result: t_unit,
+            abi: AbiSignature::default(),
+        },
+    });
+    table.insert(
+        f_use_ref_outer.clone(),
+        LinkItem {
+            name: f_use_ref_outer.clone(),
+            kind: ItemKind::Fn,
+            js: String::new(),
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: Linkage::internal(),
+            debug_path: "use_ref_outer".to_owned(),
+            crate_name: "test".to_owned(),
+            synthesized: None,
+            map: ItemMap::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: Default::default(),
+            jir: LinkJir::from_decoded(
+                mires_object::jir::summary::ItemSummary::synthetic_available(
+                    f_use_ref_outer.clone(),
+                    Some(use_ref_outer_id),
+                ),
+                outer_body,
+                mires_object::jir::origin::OriginTable::empty(StrId(0)),
+                shared.clone(),
+            ),
+        },
+    );
+
+    // Driver exercises ALL positive & negative MIR patterns in one reachable function:
+    let driver_id = ItemId {
+        definition: DefinitionId {
+            crate_id: 2,
+            local_hash: 2903,
+        },
+        instantiation: 0,
+    };
+    let driver_args = vec![
+        t_opt_source,
+        t_small_mixed,
+        t_sixteen,
+        t_local_borrow_ok, // LocalId(4)
+        t_ref_eq_borrow,   // LocalId(5)
+        t_mut_borrow_bad,  // LocalId(6)
+        t_raw_ptr_bad,     // LocalId(7)
+        t_addr_obs_bad,    // LocalId(8)
+        t_field_edge_bad,  // LocalId(9)
+        t_bad_u64,         // LocalId(10)
+        t_bad_f64,         // LocalId(11)
+        t_bad_drop,        // LocalId(12)
+        t_bad_unsafe_cell, // LocalId(13)
+        t_bad_repr_c,      // LocalId(14)
+        t_bad_transmute,   // LocalId(15)
+        t_bad_seventeen,   // LocalId(16)
+    ];
+    let mut driver_locals = vec![Local {
+        role: LocalRole::Return,
+        ty: t_unit,
+    }];
+    for &arg in &driver_args {
+        driver_locals.push(Local {
+            role: LocalRole::Argument,
+            ty: arg,
+        });
+    }
+    // Temps:
+    // 17: &u32 (pure local deref on t_local_borrow_ok)
+    // 18: u32 (copy *17)
+    // 19: &NodeId (passed to node_id_eq on t_eq_borrow_ok)
+    // 20: &mut u32 (mut payload borrow on t_mut_borrow_bad)
+    // 21: *const RawPtrBad (raw ptr on t_raw_ptr_bad)
+    // 22: &BadId (passed to use_ref_bad on t_addr_obs_bad)
+    // 23: &OuterId (passed to use_ref_outer on t_field_edge_bad)
+    // 24: u64 (transmute target for t_bad_transmute)
+    // 25: u32 (call result)
+    for ty in [
+        t_ref_u32,
+        t_u32,
+        t_ref_node_id,
+        t_mut_ref_u32,
+        t_raw_ptr_enum,
+        t_ref_bad_id,
+        t_ref_outer_id,
+        t_u64,
+        t_u32,
+    ] {
+        driver_locals.push(Local {
+            role: LocalRole::Temporary,
+            ty,
+        });
+    }
+    let driver_body = Body::Function(FnBody {
+        item: driver_id,
+        locals: IndexVec::from(driver_locals),
+        blocks: IndexVec::from(vec![
+            BasicBlock {
+                cleanup: false,
+                statements: vec![
+                    // 1. Pure local shared payload borrow on `t_local_borrow_ok`: MUST ALLOW!
+                    Statement {
+                        kind: StatementKind::Assign {
+                            destination: Place {
+                                local: LocalId(17),
+                                projection: Vec::new(),
+                                ty: t_ref_u32,
+                            },
+                            value: Rvalue::Reference {
+                                place: Place {
+                                    local: LocalId(4),
+                                    projection: vec![
+                                        Projection::Downcast {
+                                            variant: VariantIdx(0),
+                                        },
+                                        Projection::Field {
+                                            field: FieldIdx(0),
+                                            ty: t_u32,
+                                        },
+                                    ],
+                                    ty: t_u32,
+                                },
+                                kind: BorrowKind::Shared,
+                            },
+                        },
+                    },
+                    Statement {
+                        kind: StatementKind::Assign {
+                            destination: Place {
+                                local: LocalId(18),
+                                projection: Vec::new(),
+                                ty: t_u32,
+                            },
+                            value: Rvalue::Use(Operand {
+                                ty: t_u32,
+                                kind: OperandKind::Copy(Place {
+                                    local: LocalId(17),
+                                    projection: vec![Projection::Deref],
+                                    ty: t_u32,
+                                }),
+                            }),
+                        },
+                    },
+                    // 2. Non-local shared payload borrow on `t_eq_borrow_ok` passed to `node_id_eq`
+                    Statement {
+                        kind: StatementKind::Assign {
+                            destination: Place {
+                                local: LocalId(19),
+                                projection: Vec::new(),
+                                ty: t_ref_node_id,
+                            },
+                            value: Rvalue::Reference {
+                                place: Place {
+                                    local: LocalId(5),
+                                    projection: vec![
+                                        Projection::Deref,
+                                        Projection::Downcast {
+                                            variant: VariantIdx(0),
+                                        },
+                                        Projection::Field {
+                                            field: FieldIdx(0),
+                                            ty: t_node_id,
+                                        },
+                                    ],
+                                    ty: t_node_id,
+                                },
+                                kind: BorrowKind::Shared,
+                            },
+                        },
+                    },
+                    // 3. Mutable payload borrow on `t_mut_borrow_bad`: MUST DISQUALIFY!
+                    Statement {
+                        kind: StatementKind::Assign {
+                            destination: Place {
+                                local: LocalId(20),
+                                projection: Vec::new(),
+                                ty: t_mut_ref_u32,
+                            },
+                            value: Rvalue::Reference {
+                                place: Place {
+                                    local: LocalId(6),
+                                    projection: vec![
+                                        Projection::Downcast {
+                                            variant: VariantIdx(0),
+                                        },
+                                        Projection::Field {
+                                            field: FieldIdx(0),
+                                            ty: t_u32,
+                                        },
+                                    ],
+                                    ty: t_u32,
+                                },
+                                kind: BorrowKind::Mutable,
+                            },
+                        },
+                    },
+                    // 4. RawPointer on `t_raw_ptr_bad`: MUST DISQUALIFY!
+                    Statement {
+                        kind: StatementKind::Assign {
+                            destination: Place {
+                                local: LocalId(21),
+                                projection: Vec::new(),
+                                ty: t_raw_ptr_enum,
+                            },
+                            value: Rvalue::RawPointer {
+                                place: Place {
+                                    local: LocalId(7),
+                                    projection: Vec::new(),
+                                    ty: t_raw_ptr_bad,
+                                },
+                                kind: mires_object::jir::semantic::RawPointerKind::Const,
+                            },
+                        },
+                    },
+                    // 5. Shared payload borrow on `t_addr_obs_bad` passed to `use_ref_bad`: MUST DISQUALIFY!
+                    Statement {
+                        kind: StatementKind::Assign {
+                            destination: Place {
+                                local: LocalId(22),
+                                projection: Vec::new(),
+                                ty: t_ref_bad_id,
+                            },
+                            value: Rvalue::Reference {
+                                place: Place {
+                                    local: LocalId(8),
+                                    projection: vec![
+                                        Projection::Downcast {
+                                            variant: VariantIdx(0),
+                                        },
+                                        Projection::Field {
+                                            field: FieldIdx(0),
+                                            ty: t_bad_id,
+                                        },
+                                    ],
+                                    ty: t_bad_id,
+                                },
+                                kind: BorrowKind::Shared,
+                            },
+                        },
+                    },
+                    // 6. Shared payload borrow on `t_field_edge_bad` passed to `use_ref_outer`: MUST DISQUALIFY!
+                    Statement {
+                        kind: StatementKind::Assign {
+                            destination: Place {
+                                local: LocalId(23),
+                                projection: Vec::new(),
+                                ty: t_ref_outer_id,
+                            },
+                            value: Rvalue::Reference {
+                                place: Place {
+                                    local: LocalId(9),
+                                    projection: vec![
+                                        Projection::Downcast {
+                                            variant: VariantIdx(0),
+                                        },
+                                        Projection::Field {
+                                            field: FieldIdx(0),
+                                            ty: t_outer_id,
+                                        },
+                                    ],
+                                    ty: t_outer_id,
+                                },
+                                kind: BorrowKind::Shared,
+                            },
+                        },
+                    },
+                    // 7. Transmute on `t_bad_transmute`: MUST DISQUALIFY!
+                    Statement {
+                        kind: StatementKind::Assign {
+                            destination: Place {
+                                local: LocalId(24),
+                                projection: Vec::new(),
+                                ty: t_u64,
+                            },
+                            value: Rvalue::Cast {
+                                kind: CastKind::Transmute,
+                                value: Operand {
+                                    ty: t_bad_transmute,
+                                    kind: OperandKind::Copy(Place {
+                                        local: LocalId(15),
+                                        projection: Vec::new(),
+                                        ty: t_bad_transmute,
+                                    }),
+                                },
+                                result: t_u64,
+                            },
+                        },
+                    },
+                ],
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Direct(DirectItemRef {
+                        item: eq_helper_id,
+                        link_name: s_eq_helper,
+                    }),
+                    arguments: vec![Operand {
+                        ty: t_ref_node_id,
+                        kind: OperandKind::Copy(Place {
+                            local: LocalId(19),
+                            projection: Vec::new(),
+                            ty: t_ref_node_id,
+                        }),
+                    }],
+                    destination: Place {
+                        local: LocalId(25),
+                        projection: Vec::new(),
+                        ty: t_u32,
+                    },
+                    target: Some(BlockId(1)),
+                    unwind: Unwind::Continue,
+                    track_caller: mires_object::jir::origin::CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Direct(DirectItemRef {
+                        item: use_ref_bad_id,
+                        link_name: s_use_ref_bad,
+                    }),
+                    arguments: vec![Operand {
+                        ty: t_ref_bad_id,
+                        kind: OperandKind::Copy(Place {
+                            local: LocalId(22),
+                            projection: Vec::new(),
+                            ty: t_ref_bad_id,
+                        }),
+                    }],
+                    destination: Place {
+                        local: LocalId(0),
+                        projection: Vec::new(),
+                        ty: t_unit,
+                    },
+                    target: Some(BlockId(2)),
+                    unwind: Unwind::Continue,
+                    track_caller: mires_object::jir::origin::CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Direct(DirectItemRef {
+                        item: use_ref_outer_id,
+                        link_name: s_use_ref_outer,
+                    }),
+                    arguments: vec![Operand {
+                        ty: t_ref_outer_id,
+                        kind: OperandKind::Copy(Place {
+                            local: LocalId(23),
+                            projection: Vec::new(),
+                            ty: t_ref_outer_id,
+                        }),
+                    }],
+                    destination: Place {
+                        local: LocalId(0),
+                        projection: Vec::new(),
+                        ty: t_unit,
+                    },
+                    target: Some(BlockId(3)),
+                    unwind: Unwind::Continue,
+                    track_caller: mires_object::jir::origin::CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Return,
+            },
+        ]),
+        semantic: BodySemantic::Ordinary,
+        signature: Signature {
+            arguments: driver_args,
+            result: t_unit,
+            abi: AbiSignature::default(),
+        },
+    });
+    table.insert(
+        f_driver.clone(),
+        LinkItem {
+            name: f_driver.clone(),
+            kind: ItemKind::Fn,
+            js: String::new(),
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: Linkage::internal(),
+            debug_path: "ti_driver".to_owned(),
+            crate_name: "test".to_owned(),
+            synthesized: None,
+            map: ItemMap::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: Default::default(),
+            jir: LinkJir::from_decoded(
+                mires_object::jir::summary::ItemSummary::synthetic_available(
+                    f_driver.clone(),
+                    Some(driver_id),
+                ),
+                driver_body,
+                mires_object::jir::origin::OriginTable::empty(StrId(0)),
+                shared.clone(),
+            ),
+        },
+    );
+    table.insert(
+        f_exp.clone(),
+        dummy_item("ti_exp", shared.clone(), t_bad_exported, true),
+    );
+    let static_body = Body::Static(StaticBody {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: 2904,
+            },
+            instantiation: 0,
+        },
+        ty: t_bad_static,
+        init: ConstTree::Unit,
+        mutable: false,
+    });
+    table.insert(
+        s_item.clone(),
+        LinkItem {
+            name: s_item.clone(),
+            kind: ItemKind::Static,
+            js: String::new(),
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: Linkage::internal(),
+            debug_path: "ti_static".to_owned(),
+            crate_name: "test".to_owned(),
+            synthesized: None,
+            map: ItemMap::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: Default::default(),
+            jir: LinkJir::from_decoded(
+                mires_object::jir::summary::ItemSummary::synthetic_available(
+                    s_item.clone(),
+                    Some(static_body.item()),
+                ),
+                static_body,
+                mires_object::jir::origin::OriginTable::empty(StrId(0)),
+                shared.clone(),
+            ),
+        },
+    );
+    let vtable_body = Body::Vtable(mires_object::jir::semantic::VtableBody {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: 2905,
+            },
+            instantiation: 0,
+        },
+        concrete: t_bad_vtable,
+        trait_ref: None,
+        drop_in_place: None,
+        size: 8,
+        align: std::num::NonZeroU64::new(4).unwrap(),
+        methods: Vec::new(),
+    });
+    table.insert(
+        v_item.clone(),
+        LinkItem {
+            name: v_item.clone(),
+            kind: ItemKind::Vtable,
+            js: String::new(),
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: Linkage::internal(),
+            debug_path: "ti_vtable".to_owned(),
+            crate_name: "test".to_owned(),
+            synthesized: None,
+            map: ItemMap::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: Default::default(),
+            jir: LinkJir::from_decoded(
+                mires_object::jir::summary::ItemSummary::synthetic_available(
+                    v_item.clone(),
+                    Some(vtable_body.item()),
+                ),
+                vtable_body,
+                mires_object::jir::origin::OriginTable::empty(StrId(0)),
+                shared,
+            ),
+        },
+    );
+
+    let reachable = vec![
+        f_eq_helper,
+        f_use_ref_bad,
+        f_use_ref_outer,
+        f_driver.clone(),
+        f_exp,
+        s_item,
+        v_item,
+    ];
+    let opts = Opts::default()
+        .with_optimized()
+        .with_profile(Some(Profile::ReleaseSpeed));
+    let plan = specialize_table(&mut table, &reachable, &reachable, &BTreeSet::new(), &opts);
+
+    let exp_source = TaggedIntRepr::try_new(&[
+        TaggedIntVariant::payload(TaggedIntPayloadKind::U32, FieldIdx(0)).unwrap(),
+        TaggedIntVariant::payload(TaggedIntPayloadKind::U32, FieldIdx(0)).unwrap(),
+    ])
+    .unwrap();
+    assert_eq!(
+        plan.decisions.get(&t_source),
+        Some(&SpecializedEnumRepr::TaggedInt(exp_source))
+    );
+    assert_eq!(
+        plan.decisions.get(&t_opt_source),
+        Some(&SpecializedEnumRepr::NullNiche {
+            none_variant: VariantIdx(0),
+            some_variant: VariantIdx(1),
+        })
+    );
+    let small_repr = match plan.decisions.get(&t_small_mixed) {
+        Some(SpecializedEnumRepr::TaggedInt(ti)) => *ti,
+        other => panic!("SmallMixed must select TaggedInt, got {other:?}"),
+    };
+    assert!(!small_repr.is_wide32());
+    assert_eq!(small_repr.stride(), 8);
+    assert_eq!(small_repr.shift(), 3);
+    assert_eq!(small_repr.mask(), 7);
+
+    let sixteen_repr = match plan.decisions.get(&t_sixteen) {
+        Some(SpecializedEnumRepr::TaggedInt(ti)) => *ti,
+        other => panic!("Sixteen must select TaggedInt, got {other:?}"),
+    };
+    assert!(sixteen_repr.is_wide32());
+    assert_eq!(sixteen_repr.stride(), 16);
+    assert_eq!(sixteen_repr.shift(), 4);
+    assert_eq!(sixteen_repr.mask(), 15);
+
+    assert_eq!(
+        plan.decisions.get(&t_local_borrow_ok),
+        Some(&SpecializedEnumRepr::TaggedInt(exp_source)),
+        "pure local-deref shared payload borrow must still qualify for TaggedInt"
+    );
+    assert_eq!(
+        plan.decisions.get(&t_eq_borrow_ok),
+        Some(&SpecializedEnumRepr::TaggedInt(exp_source)),
+        "non-local shared payload borrow with no REF_ADDR_OBSERVED must still qualify for TaggedInt"
+    );
+    assert_eq!(plan.tagged_int_count(), 5);
+
+    let applied = &table[&f_driver].jir.interns().unwrap().types;
+    for ty in [
+        t_source,
+        t_small_mixed,
+        t_sixteen,
+        t_local_borrow_ok,
+        t_eq_borrow_ok,
+    ] {
+        assert!(!applied.is_indirect(ty));
+        assert!(!applied.needs_clone(ty));
+    }
+
+    // Fail-closed negatives: NONE may select TaggedInt!
+    for bad_ty in [
+        t_mut_borrow_bad,
+        t_raw_ptr_bad,
+        t_addr_obs_bad,
+        t_field_edge_bad,
+        t_bad_u64,
+        t_bad_f64,
+        t_bad_drop,
+        t_bad_unsafe_cell,
+        t_bad_repr_c,
+        t_bad_static,
+        t_bad_transmute,
+        t_bad_vtable,
+        t_bad_exported,
+        t_bad_seventeen,
+    ] {
+        assert!(
+            !matches!(
+                plan.decisions.get(&bad_ty),
+                Some(SpecializedEnumRepr::TaggedInt(_))
+            ),
+            "negative fixture {bad_ty:?} must NOT select TaggedInt, got {:?}",
+            plan.decisions.get(&bad_ty)
+        );
+    }
+}
+
+#[test]
+fn tagged_int_allows_offered_typed_alloc_and_vec_drop_but_fails_closed_on_user_casts_and_downcasts()
+{
+    use mires_object::jir::semantic::{
+        CastKind, Local, LocalRole, Projection, RawPointerKind, StandardOperation,
+    };
+    use mires_object::jir::types::{TaggedIntPayloadKind, TaggedIntRepr, TaggedIntVariant};
+
+    let mut interns = Interns::default();
+    let s_v0 = interns.intern_str("Signal");
+    let s_v1 = interns.intern_str("Computed");
+    let s_f0 = interns.intern_str("_0");
+    let s_f1 = interns.intern_str("_1");
+    let s_holder = interns.intern_str("Holder");
+    let s_smi = interns.intern_str("SmiElem");
+    let s_transmute = interns.intern_str("transmute");
+
+    let t_unit = TypeId(1);
+    let t_u8 = TypeId(2);
+    let t_u32 = TypeId(3);
+    let t_u64 = TypeId(4);
+    let t_ptr_u8 = TypeId(5);
+
+    // Positive: `E_alloc_ok` passes through offered TypedAlloc/TypedRealloc/TypedDealloc/BoxNew
+    // (`*mut u8 <-> *mut E_alloc_ok`) AND offered `VecDrop` (`&raw mut (*ptr)` without Downcast).
+    let t_alloc_ok = TypeId(10);
+    let t_ptr_alloc_ok = TypeId(11);
+
+    // Negatives:
+    // 1. User `Ordinary` PtrToPtr `*const E -> *const u8`
+    let t_user_byte_bad = TypeId(12);
+    let t_ptr_user_byte_bad = TypeId(13);
+    // 2. Nested in `Holder { _0: E }` cast via `*const Holder -> *const u8` in `Ordinary` fn
+    let t_nested_bad = TypeId(14);
+    let t_holder = TypeId(15);
+    let t_ptr_holder = TypeId(16);
+    // 3. Non-offered `TypedAlloc` hook
+    let t_unoffered_alloc_bad = TypeId(17);
+    let t_ptr_unoffered_alloc_bad = TypeId(18);
+    // 4. `CastKind::Transmute` inside offered `TypedAlloc`
+    let t_alloc_transmute_bad = TypeId(19);
+    // 5. `Rvalue::RawPointer` descending through `Downcast` inside offered `VecDrop`
+    let t_vecdrop_downcast_bad = TypeId(20);
+    let t_ptr_vecdrop_downcast_bad = TypeId(21);
+    let t_ptr_u32 = TypeId(22);
+    // 6. `Callee::Intrinsic("transmute")`
+    let t_intr_transmute_bad = TypeId(23);
+    // 7. SMI struct `SmiElem { _0: u32, _1: u32 }` in offered `TypedAlloc` MUST remain SMI-excluded
+    //    because `pod_codec` (`PodUnbyteView`) fallback does not know about `smi_u32_fields`.
+    let t_smi_elem = TypeId(24);
+    let t_ptr_smi_elem = TypeId(25);
+
+    let mk_int = |id: TypeId, signed: bool, width: IntWidth| {
+        let mut js = base_facts(id);
+        js.shape = JsShape::Int(IntFacts { signed, width });
+        let bytes = u64::from(width.bytes());
+        TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Integer { signed, width },
+            layout: LayoutFacts::sized(bytes, std::num::NonZeroU64::new(bytes).unwrap()),
+            js,
+        }
+    };
+    let mk_raw_ptr = |id: TypeId, pointee: TypeId, mutable: bool| {
+        let mut js = base_facts(id);
+        js.shape = JsShape::Pointer(PointerForm::Slot);
+        TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::RawPointer { pointee, mutable },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js,
+        }
+    };
+    let mk_enum = |id: TypeId, hash: u64| {
+        let mut js = base_facts(id);
+        js.is_indirect = true;
+        js.needs_clone = true;
+        js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+        TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: hash,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_v0,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(s_f0),
+                                ty: t_u32,
+                                offset: 4,
+                            }]),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: s_v1,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(s_f0),
+                                ty: t_u32,
+                                offset: 4,
+                            }]),
+                            logical_discr: 1,
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W32),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js,
+        }
+    };
+    let mk_struct = |id: TypeId, hash: u64, name: StrId, fields: Vec<(StrId, TypeId, u64)>| {
+        let mut js = base_facts(id);
+        js.is_indirect = true;
+        js.needs_clone = true;
+        TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: hash,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name,
+                    fields: IndexVec::from(
+                        fields
+                            .into_iter()
+                            .map(|(k, ty, offset)| FieldDescriptor {
+                                key: FieldKey::Name(k),
+                                ty,
+                                offset,
+                            })
+                            .collect::<Vec<_>>(),
+                    ),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js,
+        }
+    };
+
+    for d in [
+        unit_desc(t_unit),
+        mk_int(t_u8, false, IntWidth::W8),
+        mk_int(t_u32, false, IntWidth::W32),
+        mk_int(t_u64, false, IntWidth::W64),
+        mk_raw_ptr(t_ptr_u8, t_u8, true),
+        mk_raw_ptr(t_ptr_u32, t_u32, true),
+        mk_enum(t_alloc_ok, 3101),
+        mk_raw_ptr(t_ptr_alloc_ok, t_alloc_ok, true),
+        mk_enum(t_user_byte_bad, 3102),
+        mk_raw_ptr(t_ptr_user_byte_bad, t_user_byte_bad, true),
+        mk_enum(t_nested_bad, 3103),
+        mk_struct(t_holder, 3104, s_holder, vec![(s_f0, t_nested_bad, 0)]),
+        mk_raw_ptr(t_ptr_holder, t_holder, true),
+        mk_enum(t_unoffered_alloc_bad, 3105),
+        mk_raw_ptr(t_ptr_unoffered_alloc_bad, t_unoffered_alloc_bad, true),
+        mk_enum(t_alloc_transmute_bad, 3106),
+        mk_enum(t_vecdrop_downcast_bad, 3107),
+        mk_raw_ptr(t_ptr_vecdrop_downcast_bad, t_vecdrop_downcast_bad, true),
+        mk_enum(t_intr_transmute_bad, 3108),
+        mk_struct(
+            t_smi_elem,
+            3109,
+            s_smi,
+            vec![(s_f0, t_u32, 0), (s_f1, t_u32, 4)],
+        ),
+        mk_raw_ptr(t_ptr_smi_elem, t_smi_elem, true),
+    ] {
+        interns.types.insert(d);
+    }
+    let shared = Arc::new(interns);
+
+    let mk_fn = |name: &str,
+                 hash: u64,
+                 semantic: BodySemantic,
+                 args: Vec<TypeId>,
+                 ret: TypeId,
+                 locals: Vec<Local>,
+                 blocks: Vec<BasicBlock>| {
+        let js_name = JsName::new(name.to_owned());
+        let item_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: hash,
+            },
+            instantiation: hash as u128,
+        };
+        let body = Body::Function(FnBody {
+            item: item_id,
+            signature: Signature {
+                arguments: args,
+                result: ret,
+                abi: AbiSignature::default(),
+            },
+            locals: IndexVec::from(locals),
+            blocks: IndexVec::from(blocks),
+            semantic,
+        });
+        (
+            js_name.clone(),
+            LinkItem {
+                name: js_name.clone(),
+                kind: ItemKind::Fn,
+                js: String::new(),
+                refs: BTreeSet::new(),
+                zombies: Vec::new(),
+                linkage: Linkage::internal(),
+                debug_path: name.to_owned(),
+                crate_name: "test".to_owned(),
+                synthesized: None,
+                map: ItemMap::default(),
+                dts: None,
+                optimization: Default::default(),
+                allocator_provider: Default::default(),
+                jir: LinkJir::from_decoded(
+                    mires_object::jir::summary::ItemSummary::synthetic_available(
+                        js_name,
+                        Some(item_id),
+                    ),
+                    body,
+                    mires_object::jir::origin::OriginTable::empty(StrId(0)),
+                    shared.clone(),
+                ),
+            },
+        )
+    };
+
+    let mut table = BTreeMap::new();
+
+    // 1. Offered TypedAlloc (`CastKind::Transmute` `*mut u8 -> *mut E_alloc_ok`, matching rustc's
+    //    `NonNull<u8>` lowering) and offered `StdContainerDrop` (`Box::drop` casting `*mut E -> *mut u8`).
+    let (n_alloc_ok, it_alloc_ok) = mk_fn(
+        "alloc_ok",
+        4001,
+        BodySemantic::Standard(StandardOperation::TypedAlloc),
+        vec![t_ptr_u8],
+        t_ptr_alloc_ok,
+        vec![
+            Local {
+                role: LocalRole::Return,
+                ty: t_ptr_alloc_ok,
+            },
+            Local {
+                role: LocalRole::Argument,
+                ty: t_ptr_u8,
+            },
+        ],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![Statement {
+                kind: StatementKind::Assign {
+                    destination: Place {
+                        local: LocalId(0),
+                        projection: Vec::new(),
+                        ty: t_ptr_alloc_ok,
+                    },
+                    value: Rvalue::Cast {
+                        kind: CastKind::Transmute,
+                        value: Operand {
+                            ty: t_ptr_u8,
+                            kind: OperandKind::Copy(Place {
+                                local: LocalId(1),
+                                projection: Vec::new(),
+                                ty: t_ptr_u8,
+                            }),
+                        },
+                        result: t_ptr_alloc_ok,
+                    },
+                },
+            }],
+            terminator: Terminator::Return,
+        }],
+    );
+    table.insert(n_alloc_ok.clone(), it_alloc_ok);
+
+    let (n_dealloc_ok, it_dealloc_ok) = mk_fn(
+        "dealloc_ok",
+        4002,
+        BodySemantic::StdContainerDrop,
+        vec![t_ptr_alloc_ok],
+        t_ptr_u8,
+        vec![
+            Local {
+                role: LocalRole::Return,
+                ty: t_ptr_u8,
+            },
+            Local {
+                role: LocalRole::Argument,
+                ty: t_ptr_alloc_ok,
+            },
+        ],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![Statement {
+                kind: StatementKind::Assign {
+                    destination: Place {
+                        local: LocalId(0),
+                        projection: Vec::new(),
+                        ty: t_ptr_u8,
+                    },
+                    value: Rvalue::Cast {
+                        kind: CastKind::PtrToPtr,
+                        value: Operand {
+                            ty: t_ptr_alloc_ok,
+                            kind: OperandKind::Copy(Place {
+                                local: LocalId(1),
+                                projection: Vec::new(),
+                                ty: t_ptr_alloc_ok,
+                            }),
+                        },
+                        result: t_ptr_u8,
+                    },
+                },
+            }],
+            terminator: Terminator::Return,
+        }],
+    );
+    table.insert(n_dealloc_ok.clone(), it_dealloc_ok);
+
+    // 2. Offered VecDrop for `t_alloc_ok`: `&raw mut (*ptr)` without `Downcast`.
+    let (n_vecdrop_ok, it_vecdrop_ok) = mk_fn(
+        "vecdrop_ok",
+        4003,
+        BodySemantic::Standard(StandardOperation::VecDrop),
+        vec![t_ptr_alloc_ok],
+        t_unit,
+        vec![
+            Local {
+                role: LocalRole::Return,
+                ty: t_unit,
+            },
+            Local {
+                role: LocalRole::Argument,
+                ty: t_ptr_alloc_ok,
+            },
+            Local {
+                role: LocalRole::Temporary,
+                ty: t_ptr_alloc_ok,
+            },
+        ],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![Statement {
+                kind: StatementKind::Assign {
+                    destination: Place {
+                        local: LocalId(2),
+                        projection: Vec::new(),
+                        ty: t_ptr_alloc_ok,
+                    },
+                    value: Rvalue::RawPointer {
+                        place: Place {
+                            local: LocalId(1),
+                            projection: vec![Projection::Deref],
+                            ty: t_alloc_ok,
+                        },
+                        kind: RawPointerKind::Mutable,
+                    },
+                },
+            }],
+            terminator: Terminator::Return,
+        }],
+    );
+    table.insert(n_vecdrop_ok.clone(), it_vecdrop_ok);
+
+    // 3. Offered TypedAlloc for `t_smi_elem` (`*mut u8 -> *mut SmiElem`): SMI MUST stay disqualified.
+    let (n_alloc_smi, it_alloc_smi) = mk_fn(
+        "alloc_smi",
+        4004,
+        BodySemantic::Standard(StandardOperation::TypedAlloc),
+        vec![t_ptr_u8],
+        t_ptr_smi_elem,
+        vec![
+            Local {
+                role: LocalRole::Return,
+                ty: t_ptr_smi_elem,
+            },
+            Local {
+                role: LocalRole::Argument,
+                ty: t_ptr_u8,
+            },
+        ],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![Statement {
+                kind: StatementKind::Assign {
+                    destination: Place {
+                        local: LocalId(0),
+                        projection: Vec::new(),
+                        ty: t_ptr_smi_elem,
+                    },
+                    value: Rvalue::Cast {
+                        kind: CastKind::PtrToPtr,
+                        value: Operand {
+                            ty: t_ptr_u8,
+                            kind: OperandKind::Copy(Place {
+                                local: LocalId(1),
+                                projection: Vec::new(),
+                                ty: t_ptr_u8,
+                            }),
+                        },
+                        result: t_ptr_smi_elem,
+                    },
+                },
+            }],
+            terminator: Terminator::Return,
+        }],
+    );
+    table.insert(n_alloc_smi.clone(), it_alloc_smi);
+
+    // 4. Non-offered TypedAlloc for `t_unoffered_alloc_bad`: MUST fail closed.
+    let (n_unoffered_alloc, it_unoffered_alloc) = mk_fn(
+        "unoffered_alloc",
+        4005,
+        BodySemantic::Standard(StandardOperation::TypedAlloc),
+        vec![t_ptr_u8],
+        t_ptr_unoffered_alloc_bad,
+        vec![
+            Local {
+                role: LocalRole::Return,
+                ty: t_ptr_unoffered_alloc_bad,
+            },
+            Local {
+                role: LocalRole::Argument,
+                ty: t_ptr_u8,
+            },
+        ],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![Statement {
+                kind: StatementKind::Assign {
+                    destination: Place {
+                        local: LocalId(0),
+                        projection: Vec::new(),
+                        ty: t_ptr_unoffered_alloc_bad,
+                    },
+                    value: Rvalue::Cast {
+                        kind: CastKind::PtrToPtr,
+                        value: Operand {
+                            ty: t_ptr_u8,
+                            kind: OperandKind::Copy(Place {
+                                local: LocalId(1),
+                                projection: Vec::new(),
+                                ty: t_ptr_u8,
+                            }),
+                        },
+                        result: t_ptr_unoffered_alloc_bad,
+                    },
+                },
+            }],
+            terminator: Terminator::Return,
+        }],
+    );
+    table.insert(n_unoffered_alloc.clone(), it_unoffered_alloc);
+
+    // 5. Offered TypedAlloc with `CastKind::Transmute` on `t_alloc_transmute_bad`: MUST fail closed.
+    let (n_alloc_transmute, it_alloc_transmute) = mk_fn(
+        "alloc_transmute",
+        4006,
+        BodySemantic::Standard(StandardOperation::TypedAlloc),
+        vec![t_alloc_transmute_bad],
+        t_u64,
+        vec![
+            Local {
+                role: LocalRole::Return,
+                ty: t_u64,
+            },
+            Local {
+                role: LocalRole::Argument,
+                ty: t_alloc_transmute_bad,
+            },
+        ],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![Statement {
+                kind: StatementKind::Assign {
+                    destination: Place {
+                        local: LocalId(0),
+                        projection: Vec::new(),
+                        ty: t_u64,
+                    },
+                    value: Rvalue::Cast {
+                        kind: CastKind::Transmute,
+                        value: Operand {
+                            ty: t_alloc_transmute_bad,
+                            kind: OperandKind::Copy(Place {
+                                local: LocalId(1),
+                                projection: Vec::new(),
+                                ty: t_alloc_transmute_bad,
+                            }),
+                        },
+                        result: t_u64,
+                    },
+                },
+            }],
+            terminator: Terminator::Return,
+        }],
+    );
+    table.insert(n_alloc_transmute.clone(), it_alloc_transmute);
+
+    // 6. Offered VecDrop descending through `Downcast` on `t_vecdrop_downcast_bad`: MUST fail closed.
+    let (n_vecdrop_bad, it_vecdrop_bad) = mk_fn(
+        "vecdrop_bad",
+        4007,
+        BodySemantic::Standard(StandardOperation::VecDrop),
+        vec![t_ptr_vecdrop_downcast_bad],
+        t_unit,
+        vec![
+            Local {
+                role: LocalRole::Return,
+                ty: t_unit,
+            },
+            Local {
+                role: LocalRole::Argument,
+                ty: t_ptr_vecdrop_downcast_bad,
+            },
+            Local {
+                role: LocalRole::Temporary,
+                ty: t_ptr_u32,
+            },
+        ],
+        vec![BasicBlock {
+            cleanup: false,
+            statements: vec![Statement {
+                kind: StatementKind::Assign {
+                    destination: Place {
+                        local: LocalId(2),
+                        projection: Vec::new(),
+                        ty: t_ptr_u32,
+                    },
+                    value: Rvalue::RawPointer {
+                        place: Place {
+                            local: LocalId(1),
+                            projection: vec![
+                                Projection::Deref,
+                                Projection::Downcast {
+                                    variant: VariantIdx(0),
+                                },
+                                Projection::Field {
+                                    field: FieldIdx(0),
+                                    ty: t_u32,
+                                },
+                            ],
+                            ty: t_u32,
+                        },
+                        kind: RawPointerKind::Mutable,
+                    },
+                },
+            }],
+            terminator: Terminator::Return,
+        }],
+    );
+    table.insert(n_vecdrop_bad.clone(), it_vecdrop_bad);
+
+    // 7. Ordinary user driver performing user `*mut E -> *mut u8`, `*mut Holder -> *mut u8`,
+    //    `Intrinsic("transmute")`, and storing `u32::MAX` into `SmiElem`.
+    let (n_user, it_user) = mk_fn(
+        "user_driver",
+        4008,
+        BodySemantic::Ordinary,
+        vec![t_ptr_user_byte_bad, t_ptr_holder, t_intr_transmute_bad],
+        t_unit,
+        vec![
+            Local {
+                role: LocalRole::Return,
+                ty: t_unit,
+            },
+            Local {
+                role: LocalRole::Argument,
+                ty: t_ptr_user_byte_bad,
+            },
+            Local {
+                role: LocalRole::Argument,
+                ty: t_ptr_holder,
+            },
+            Local {
+                role: LocalRole::Argument,
+                ty: t_intr_transmute_bad,
+            },
+            Local {
+                role: LocalRole::Temporary,
+                ty: t_ptr_u8,
+            },
+            Local {
+                role: LocalRole::Temporary,
+                ty: t_u64,
+            },
+            Local {
+                role: LocalRole::Temporary,
+                ty: t_smi_elem,
+            },
+        ],
+        vec![
+            BasicBlock {
+                cleanup: false,
+                statements: vec![
+                    Statement {
+                        kind: StatementKind::Assign {
+                            destination: Place {
+                                local: LocalId(4),
+                                projection: Vec::new(),
+                                ty: t_ptr_u8,
+                            },
+                            value: Rvalue::Cast {
+                                kind: CastKind::PtrToPtr,
+                                value: Operand {
+                                    ty: t_ptr_user_byte_bad,
+                                    kind: OperandKind::Copy(Place {
+                                        local: LocalId(1),
+                                        projection: Vec::new(),
+                                        ty: t_ptr_user_byte_bad,
+                                    }),
+                                },
+                                result: t_ptr_u8,
+                            },
+                        },
+                    },
+                    Statement {
+                        kind: StatementKind::Assign {
+                            destination: Place {
+                                local: LocalId(4),
+                                projection: Vec::new(),
+                                ty: t_ptr_u8,
+                            },
+                            value: Rvalue::Cast {
+                                kind: CastKind::PtrToPtr,
+                                value: Operand {
+                                    ty: t_ptr_holder,
+                                    kind: OperandKind::Copy(Place {
+                                        local: LocalId(2),
+                                        projection: Vec::new(),
+                                        ty: t_ptr_holder,
+                                    }),
+                                },
+                                result: t_ptr_u8,
+                            },
+                        },
+                    },
+                    Statement {
+                        kind: StatementKind::Assign {
+                            destination: Place {
+                                local: LocalId(6),
+                                projection: Vec::new(),
+                                ty: t_smi_elem,
+                            },
+                            value: Rvalue::Aggregate {
+                                kind: mires_object::jir::semantic::AggregateKind::Adt {
+                                    definition: DefinitionId {
+                                        crate_id: 2,
+                                        local_hash: 3109,
+                                    },
+                                    variant: VariantIdx(0),
+                                    active_field: None,
+                                },
+                                result: t_smi_elem,
+                                operands: vec![
+                                    Operand {
+                                        ty: t_u32,
+                                        kind: OperandKind::Constant(Constant::Scalar {
+                                            bits: u128::from(u32::MAX),
+                                            width: IntWidth::W32,
+                                        }),
+                                    },
+                                    Operand {
+                                        ty: t_u32,
+                                        kind: OperandKind::Constant(Constant::Scalar {
+                                            bits: 0,
+                                            width: IntWidth::W32,
+                                        }),
+                                    },
+                                ],
+                            },
+                        },
+                    },
+                ],
+                terminator: Terminator::Call(Call {
+                    callee: Callee::Intrinsic {
+                        name: s_transmute,
+                        types: vec![t_intr_transmute_bad, t_u64],
+                        fallback: None,
+                    },
+                    arguments: vec![Operand {
+                        ty: t_intr_transmute_bad,
+                        kind: OperandKind::Copy(Place {
+                            local: LocalId(3),
+                            projection: Vec::new(),
+                            ty: t_intr_transmute_bad,
+                        }),
+                    }],
+                    destination: Place {
+                        local: LocalId(5),
+                        projection: Vec::new(),
+                        ty: t_u64,
+                    },
+                    target: Some(BlockId(1)),
+                    unwind: Unwind::Continue,
+                    track_caller: mires_object::jir::origin::CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                }),
+            },
+            BasicBlock {
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Return,
+            },
+        ],
+    );
+    table.insert(n_user.clone(), it_user);
+
+    let reachable = vec![
+        n_alloc_ok.clone(),
+        n_dealloc_ok.clone(),
+        n_vecdrop_ok.clone(),
+        n_alloc_smi.clone(),
+        n_unoffered_alloc,
+        n_alloc_transmute.clone(),
+        n_vecdrop_bad.clone(),
+        n_user.clone(),
+    ];
+    let offered = vec![
+        n_alloc_ok,
+        n_dealloc_ok,
+        n_vecdrop_ok,
+        n_alloc_smi,
+        n_alloc_transmute,
+        n_vecdrop_bad,
+        n_user,
+    ];
+    let opts = Opts::default()
+        .with_optimized()
+        .with_profile(Some(Profile::ReleaseSpeed));
+
+    // Verify ThinLTO partition facts match monolithic whole-program selection identically.
+    let offered_set: BTreeSet<&str> = offered.iter().map(JsName::as_str).collect();
+    let items_by_id = super::scan::build_items_by_id(&table);
+    let drop_glue_by_ty: BTreeMap<TypeId, &str> = BTreeMap::new();
+    let part = super::partition_facts::scan_partition_repr_facts(
+        &table,
+        &reachable,
+        &offered_set,
+        &items_by_id,
+        &drop_glue_by_ty,
+        &opts,
+    );
+    let rt = super::partition_facts::PartitionReprFacts::from_wire_bytes(&part.to_wire_bytes())
+        .expect("wire round-trip");
+    let (thin_plan, _) = super::partition_facts::solve_repr_plans_from_partition_facts(
+        &[&rt],
+        &BTreeSet::new(),
+        &opts,
+    );
+
+    let whole_plan = specialize_table(&mut table, &reachable, &offered, &BTreeSet::new(), &opts);
+    assert_eq!(thin_plan, whole_plan);
+
+    let exp_ti = TaggedIntRepr::try_new(&[
+        TaggedIntVariant::payload(TaggedIntPayloadKind::U32, FieldIdx(0)).unwrap(),
+        TaggedIntVariant::payload(TaggedIntPayloadKind::U32, FieldIdx(0)).unwrap(),
+    ])
+    .unwrap();
+    assert_eq!(
+        whole_plan.decisions.get(&t_alloc_ok),
+        Some(&SpecializedEnumRepr::TaggedInt(exp_ti)),
+        "offered TypedAlloc/TypedDealloc + VecDrop must allow TaggedInt"
+    );
+    for bad in [
+        t_user_byte_bad,
+        t_nested_bad,
+        t_unoffered_alloc_bad,
+        t_alloc_transmute_bad,
+        t_vecdrop_downcast_bad,
+        t_intr_transmute_bad,
+    ] {
+        assert!(
+            !matches!(
+                whole_plan.decisions.get(&bad),
+                Some(SpecializedEnumRepr::TaggedInt(_))
+            ),
+            "fail-closed negative {bad:?} must NOT select TaggedInt, got {:?}",
+            whole_plan.decisions.get(&bad)
+        );
+    }
+    assert!(
+        !whole_plan.smi_u32_fields.contains(&(t_smi_elem, 0))
+            && !whole_plan.smi_u32_fields.contains(&(t_smi_elem, 1)),
+        "SMI u32 fields must stay fail-closed on TypedAlloc fallback PodUnbyteView"
+    );
 }

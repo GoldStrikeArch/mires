@@ -563,3 +563,34 @@ fn component_turbofish_data_aria_match_and_text_interpolation() {
     assert!(expand_err(r#"<p>"Empty {}"</p>"#).contains("empty `{}`"));
     assert!(expand_err(r#"<p>"Bad {1 + }"</p>"#).contains("invalid Rust expression"));
 }
+
+#[test]
+fn single_ref_non_spread_uses_direct_ref_element_preserving_attr_order() {
+    let direct = expand_ok(r#"<div class={cls} ref={node_ref} style={sty}>"ok"</div>"#);
+    assert!(direct.contains("ref_prop_probe"), "{direct}");
+    assert!(direct.contains("into_ref_pair"), "{direct}");
+    assert!(
+        direct.contains("jsx_tag_with_ref_direct_unkeyed"),
+        "{direct}"
+    );
+    assert!(
+        !direct.contains("jsx_tag_with_ref_unkeyed"),
+        "single-ref non-spread must use direct-ref literal path:\n{direct}"
+    );
+    // Attribute before `ref` is evaluated and bound before `ref_prop_probe` to preserve order.
+    let pre_pos = direct.find("__mires_pre_prop_0").expect("pre-ref binding");
+    let ref_pos = direct.find("ref_prop_probe").expect("ref probe");
+    let style_pos = direct.find("style_val").expect("post-ref style");
+    assert!(pre_pos < ref_pos && ref_pos < style_pos, "{direct}");
+
+    let keyed = expand_ok(r#"<g key={id} ref={edge_ref}><span>"a"</span><span>"b"</span></g>"#);
+    assert!(keyed.contains("jsxs_tag_with_ref_direct_keyed"), "{keyed}");
+
+    // Spread props may supply dynamic `key` or `ref`, so they stay on the runtime helper.
+    let spread = expand_ok(r#"<div {...rest} ref={node_ref} />"#);
+    assert!(
+        spread.contains("jsx_tag_with_ref_unkeyed"),
+        "spread must stay on runtime jsx_tag_with_ref_unkeyed:\n{spread}"
+    );
+    assert!(!spread.contains("jsx_tag_with_ref_direct"), "{spread}");
+}

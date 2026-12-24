@@ -1,13 +1,18 @@
 //! Inline `core::slice::<impl [T]>::reverse`, `core::slice::reverse::revswap`,
-//! `core::ptr::swap_nonoverlapping`, and primitive `core::slice::cmp` (`Ord::cmp` / `SliceOrd::compare`).
+//! `core::ptr::swap_nonoverlapping`, primitive `core::slice::cmp` (`Ord::cmp` / `SliceOrd::compare`),
+//! `ByteView` `core::slice::<impl [u8]>::copy_from_slice`, and direct `core::cell::Cell::swap`.
 
-use mires_jir_ssa::repr::{Op, RCallee, ValueId};
+use mires_jir_ssa::repr::{Carrier, Op, RCallee, ValueId};
 use mires_jsast::jsast::{self, Expr, Stmt};
 use mires_jsast::ptr;
 use mires_object::jir::semantic::{CallSemantic, ItemId, StandardOperation};
-use mires_object::jir::types::{IntRepr, TypeId, TypeKind};
+use mires_object::jir::types::{
+    AdtKind, HeapAllocator, IntRepr, IteratorIdentity, PinnedBoundary, StructBoundaryKind,
+    StructCandidate, TypeId, TypeKind,
+};
+use mires_runtime::rt_helper::ShimHelper;
 
-use super::super::{value, JsCx, Res};
+use super::super::{shim_call, value, ByteView, JsCx, Res};
 use super::Lowered;
 
 impl JsCx<'_> {
@@ -35,6 +40,12 @@ impl JsCx<'_> {
         };
         if std_op == Some(StandardOperation::SliceCmp) {
             return self.lower_slice_cmp_inline(op, *item, args);
+        }
+        if std_op == Some(StandardOperation::SliceCopyFromSlice) && self.bstr_enabled() {
+            return self.lower_slice_copy_from_slice_bstr(op, args);
+        }
+        if std_op == Some(StandardOperation::CellSwap) {
+            return self.lower_cell_swap_inline(op, args);
         }
         let is_reverse = std_op == Some(StandardOperation::SliceReverse)
             || self
@@ -553,6 +564,312 @@ impl JsCx<'_> {
             )],
         ));
         Ok(Some(Lowered::Value(setup, r)))
+    }
+
+    /// Lowers `dst.copy_from_slice(src)` (`&mut [u8]`, `&[u8]`) directly to a length check plus
+    /// `__rt.bstr_copy_to(base, off, dst, len)` when `src` is a read-only `ByteView`, avoiding
+    /// `Uint8Array` materialization of the source byte string.
+    fn lower_slice_copy_from_slice_bstr(
+        &mut self,
+        op: &Op,
+        args: &[ValueId],
+    ) -> Res<Option<Lowered>> {
+        let [dst_v, src_v] = args else {
+            return Ok(None);
+        };
+        if op
+            .result
+            .is_some_and(|r| self.ty_of(r).ok().is_none_or(|t| !self.table.is_zst(t)))
+        {
+            return Ok(None);
+        }
+        let Some(bv) = self.byte_view(*src_v) else {
+            return Ok(None);
+        };
+        if self.byte_view(*dst_v).is_some() || !bv.is_slice() {
+            return Ok(None);
+        }
+        let table = self.table;
+        let is_mut_u8_slice = matches!(
+            value::kind(table, table.peeled(self.ty_of(*dst_v)?)),
+            Some(TypeKind::Reference {
+                pointee,
+                mutable: true,
+            }) if matches!(value::kind(table, *pointee), Some(TypeKind::Slice(el)) if value::is_u8(table, *el))
+        );
+        let is_immut_u8_slice = matches!(
+            value::kind(table, table.peeled(self.ty_of(*src_v)?)),
+            Some(TypeKind::Reference {
+                pointee,
+                mutable: false,
+            }) if matches!(value::kind(table, *pointee), Some(TypeKind::Slice(el)) if value::is_u8(table, *el))
+        );
+        if !is_mut_u8_slice || !is_immut_u8_slice {
+            return Ok(None);
+        }
+
+        let mut setup = Vec::new();
+        let dst_expr = self.expr_of(*dst_v)?;
+        let dst = self.bind_atom(&mut setup, dst_expr).into_expr();
+        let (base, off, sl_raw) = match bv {
+            ByteView::FullSlice { .. } => {
+                let s = self.hold_str_val(*src_v, &mut setup)?;
+                let len = jsast::member(s.clone(), "length");
+                (s, jsast::num(0), len)
+            }
+            ByteView::VarSlice { .. } => {
+                self.extract_byte_view_var_slice(bv, *src_v, &mut setup)?
+            }
+            ByteView::ThinPtr { .. } => return Ok(None),
+        };
+        let sl = self.bind_atom(&mut setup, sl_raw).into_expr();
+        let dl = ptr::slot_len(dst.clone());
+        let panic_helper = if self.plans.track_panic_unwind {
+            ShimHelper::JsPanicError
+        } else {
+            ShimHelper::JsAbort
+        };
+        let msg = jsast::binary(
+            jsast::BinOp::Add,
+            jsast::binary(
+                jsast::BinOp::Add,
+                jsast::binary(
+                    jsast::BinOp::Add,
+                    jsast::binary(
+                        jsast::BinOp::Add,
+                        jsast::string("source slice length ("),
+                        sl.clone(),
+                    ),
+                    jsast::string(") does not match destination slice length ("),
+                ),
+                dl.clone(),
+            ),
+            jsast::string(")"),
+        );
+        setup.push(jsast::if_(
+            jsast::binary(jsast::BinOp::StrictNe, dl, sl.clone()),
+            vec![jsast::expr_stmt(shim_call(panic_helper, vec![msg]))],
+        ));
+        setup.push(jsast::expr_stmt(shim_call(
+            ShimHelper::BstrCopyTo,
+            vec![base, off, dst, sl],
+        )));
+        Ok(Some(Lowered::Done(setup)))
+    }
+
+    /// Lowers `core::cell::Cell::<T>::swap(&self, other: &Cell<T>)` directly to an aliasing-safe
+    /// in-place slot or object-field swap without calling `core::ptr::swap` / `__rt.addr`.
+    fn lower_cell_swap_inline(&mut self, op: &Op, args: &[ValueId]) -> Res<Option<Lowered>> {
+        let [a_v, b_v] = args else {
+            return Ok(None);
+        };
+        if op
+            .result
+            .is_some_and(|r| self.ty_of(r).ok().is_none_or(|t| !self.table.is_zst(t)))
+        {
+            return Ok(None);
+        }
+        if self.func.values[*a_v].carrier != Carrier::Baseline
+            || self.func.values[*b_v].carrier != Carrier::Baseline
+        {
+            return Ok(None);
+        }
+        let table = self.table;
+        let (
+            Some(TypeKind::Reference {
+                pointee: cell_a,
+                mutable: false,
+            }),
+            Some(TypeKind::Reference {
+                pointee: cell_b,
+                mutable: false,
+            }),
+        ) = (
+            value::kind(table, table.peeled(self.ty_of(*a_v)?)),
+            value::kind(table, table.peeled(self.ty_of(*b_v)?)),
+        )
+        else {
+            return Ok(None);
+        };
+        let peeled = table.peeled(*cell_a);
+        if peeled != table.peeled(*cell_b) {
+            return Ok(None);
+        }
+        let Some(desc) = table.get(peeled) else {
+            return Ok(None);
+        };
+        if !desc.layout.is_sized() {
+            return Ok(None);
+        }
+        if desc.layout.is_zst() {
+            let a_expr = self.expr_of(*a_v)?;
+            let b_expr = self.expr_of(*b_v)?;
+            let mut setup = Vec::new();
+            for expr in [a_expr, b_expr] {
+                if !jsast::is_droppable(&expr) {
+                    setup.push(jsast::expr_stmt(expr));
+                }
+            }
+            return Ok(Some(Lowered::Done(setup)));
+        }
+        if self.plans.byte_views.raw_byte_derefs()
+            || self.ptr_world_of_val(Some(*a_v)).is_world2_linear()
+            || self.ptr_world_of_val(Some(*b_v)).is_world2_linear()
+            || !value::is_slot_pointee(table, peeled)
+            || table.crosses_transparent_union(*cell_a)
+            || table.crosses_transparent_union(*cell_b)
+            || self.pod_flat_layout(peeled).is_some()
+            || self.flat_i64_array_info(peeled).is_some()
+            || self
+                .flat_fields_plan()
+                .and_then(|p| p.get(table, peeled))
+                .is_some()
+            || (self.utf16_str_enabled() && crate::analysis::utf16_str::is_u16_ty(table, peeled))
+        {
+            return Ok(None);
+        }
+        let indirect = table.is_indirect(peeled);
+        if table.is_indirect(*cell_a) != indirect || table.is_indirect(*cell_b) != indirect {
+            return Ok(None);
+        }
+        if !indirect {
+            let a_expr = self.expr_of(*a_v)?;
+            let b_expr = self.expr_of(*b_v)?;
+            let mut setup = Vec::new();
+            let super::super::ptr::SlotParts { buf: ab, off: ao } =
+                self.unpack_revswap_slot(a_expr, &mut setup);
+            let super::super::ptr::SlotParts { buf: bb, off: bo } =
+                self.unpack_revswap_slot(b_expr, &mut setup);
+            if matches!(&ao, Expr::Str(k) if k == "__proto__")
+                || matches!(&bo, Expr::Str(k) if k == "__proto__")
+            {
+                return Ok(None);
+            }
+            let ao = self.bind_atom(&mut setup, ao).into_expr();
+            let bo = self.bind_atom(&mut setup, bo).into_expr();
+            let (bt, t) = self.temp(jsast::index(ab.clone(), ao.clone()));
+            setup.push(bt);
+            setup.push(jsast::assign_stmt(
+                jsast::AssignTarget::index(ab, ao),
+                jsast::index(bb.clone(), bo.clone()),
+            ));
+            setup.push(jsast::assign_stmt(jsast::AssignTarget::index(bb, bo), t));
+            return Ok(Some(Lowered::Done(setup)));
+        }
+
+        // Indirect `T` (`PointerForm::Thin`): swap fields in-place to preserve both JS object
+        // identities. Fail closed if `_boxes` tracking or special object layouts apply.
+        let Some(swap_keys) = self.indirect_cell_swap_keys(peeled, desc) else {
+            return Ok(None);
+        };
+        let a_expr = self.expr_of(*a_v)?;
+        let b_expr = self.expr_of(*b_v)?;
+        let mut setup = Vec::new();
+        let a = self.bind_atom(&mut setup, a_expr).into_expr();
+        let b = self.bind_atom(&mut setup, b_expr).into_expr();
+        for key in swap_keys {
+            let key_expr = if let Ok(idx) = key.parse::<u32>() {
+                jsast::num(f64::from(idx))
+            } else {
+                jsast::string(key)
+            };
+            let (bt, t) = self.temp(jsast::index(a.clone(), key_expr.clone()));
+            setup.push(bt);
+            setup.push(jsast::assign_stmt(
+                jsast::AssignTarget::index(a.clone(), key_expr.clone()),
+                jsast::index(b.clone(), key_expr.clone()),
+            ));
+            setup.push(jsast::assign_stmt(
+                jsast::AssignTarget::index(b.clone(), key_expr),
+                t,
+            ));
+        }
+        Ok(Some(Lowered::Done(setup)))
+    }
+
+    fn indirect_cell_swap_keys(
+        &self,
+        peeled: TypeId,
+        desc: &mires_object::jir::types::TypeDescriptor,
+    ) -> Option<Vec<String>> {
+        let table = self.table;
+        if self.heap().needs_box_tracking(table, peeled)
+            || self.heap().ty_needs_field_box_tracking(table, peeled)
+            || self.heap().is_unboxed_box_ty(table, peeled)
+            || self.struct_has_split_i64_fields(peeled)
+        {
+            return None;
+        }
+        let swap_keys: Vec<String> = match &desc.kind {
+            TypeKind::Adt {
+                kind: AdtKind::Struct { meta, .. },
+                ..
+            } if self.heap().native_string_enabled()
+                && (meta.candidate == StructCandidate::String
+                    || meta.boundary_kind == StructBoundaryKind::String) =>
+            {
+                if self.heap().string_capacity_observed() {
+                    vec!["s".to_owned(), "cap".to_owned()]
+                } else {
+                    vec!["s".to_owned()]
+                }
+            }
+            TypeKind::Adt {
+                kind: AdtKind::Struct { meta, .. },
+                ..
+            } if self.heap().native_vec_enabled()
+                && (meta.candidate == StructCandidate::Vec(HeapAllocator::Global)
+                    || meta.boundary_kind == StructBoundaryKind::Vec(HeapAllocator::Global))
+                && self.heap().is_native_vec_ty(table, peeled)
+                && !self.heap().is_bare_arr_vec(table, peeled)
+                && self.soa_vec_layout(peeled).is_none() =>
+            {
+                vec!["buf".to_owned(), "len".to_owned()]
+            }
+            TypeKind::Tuple(elems) if !elems.is_empty() && elems.len() <= 4 => {
+                let mut keys = Vec::new();
+                for (idx, elem_ty) in elems.iter().enumerate() {
+                    if table.is_zst(*elem_ty) {
+                        continue;
+                    }
+                    if table.is_indirect(*elem_ty) || self.is_smi_u32_field(peeled, idx as u32) {
+                        return None;
+                    }
+                    keys.push(idx.to_string());
+                }
+                keys
+            }
+            TypeKind::Adt {
+                kind: AdtKind::Struct { fields, meta, .. },
+                boundary: PinnedBoundary::None,
+                ..
+            } if desc.js.transparent.is_none()
+                && meta.candidate == StructCandidate::None
+                && meta.boundary_kind == StructBoundaryKind::None
+                && meta.iterator == IteratorIdentity::None =>
+            {
+                let mut keys = Vec::new();
+                for (idx, field) in fields.iter().enumerate() {
+                    if table.is_zst(field.ty) {
+                        continue;
+                    }
+                    if keys.len() >= 4
+                        || table.is_indirect(field.ty)
+                        || self.is_smi_u32_field(peeled, idx as u32)
+                    {
+                        return None;
+                    }
+                    let name = value::key_name(self.interns, field.key)?;
+                    if name == "__proto__" {
+                        return None;
+                    }
+                    keys.push(name);
+                }
+                keys
+            }
+            _ => return None,
+        };
+        (!swap_keys.is_empty()).then_some(swap_keys)
     }
 
     fn unpack_slice_triple(
@@ -1382,6 +1699,406 @@ mod tests {
              const i1 = new Int32Array([-5, 0]);\n\
              const i2 = new Int32Array([1, 0]);\n\
              if (cmp_i32(mk(i1, 0, 2), mk(i2, 0, 2)) !== -1) throw new Error('i32<');\n\
+             console.log('OK');\n"
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Node-executed regression test covering ByteView SliceCopyFromSlice and CellSwap inline lowering"
+    )]
+    fn slice_copy_from_slice_bstr_and_cell_swap_lower_inline_and_execute_in_node() {
+        use mires_jir_ssa::repr::FuncBuilder;
+        use mires_object::jir::origin::CallerLocation;
+        use mires_object::jir::semantic::CastKind;
+        use mires_object::jir::types::{FloatWidth, TransparentField};
+
+        let mut interns = Interns::new();
+        let t_unit = TypeId(1);
+        let t_u8 = TypeId(2);
+        let t_f64 = TypeId(3);
+        let t_str = TypeId(4);
+        let t_ref_str = TypeId(5);
+        let t_slice_u8 = TypeId(6);
+        let t_ref_slice_u8 = TypeId(7);
+        let t_mut_slice_u8 = TypeId(8);
+        let t_cell_f64 = TypeId(9);
+        let t_ref_cell_f64 = TypeId(10);
+        let t_cell_unit = TypeId(11);
+        let t_ref_cell_unit = TypeId(12);
+        let nz8 = std::num::NonZeroU64::new(8).unwrap();
+        let nz4 = std::num::NonZeroU64::new(4).unwrap();
+        let s_cell = interns.intern_str("Cell");
+        let copy_link = "core$slice$copy_from_slice";
+        let copy_sym = interns.intern_str(copy_link);
+        let swap_link = "core$cell$swap";
+        let swap_sym = interns.intern_str(swap_link);
+
+        interns
+            .types
+            .insert(mk_desc(1, TypeKind::Tuple(Vec::new()), 0));
+        interns.types.insert(mk_desc(
+            2,
+            TypeKind::Integer {
+                signed: false,
+                width: mires_object::jir::types::IntWidth::W8,
+            },
+            1,
+        ));
+        interns
+            .types
+            .insert(mk_desc(3, TypeKind::Float(FloatWidth::F64), 8));
+        interns.types.insert(TypeDescriptor {
+            id: t_str,
+            name: None,
+            kind: TypeKind::Str,
+            layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::MIN),
+            js: JsFacts::plain(t_str),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_ref_str,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: t_str,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, nz4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Str),
+                ..JsFacts::plain(t_ref_str)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_slice_u8,
+            name: None,
+            kind: TypeKind::Slice(t_u8),
+            layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::MIN),
+            js: JsFacts::plain(t_slice_u8),
+        });
+        for (tid, mutable) in [(t_ref_slice_u8, false), (t_mut_slice_u8, true)] {
+            interns.types.insert(TypeDescriptor {
+                id: tid,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: t_slice_u8,
+                    mutable,
+                },
+                layout: LayoutFacts::sized(8, nz4),
+                js: JsFacts {
+                    shape: JsShape::Pointer(PointerForm::FatSlice),
+                    ..JsFacts::plain(tid)
+                },
+            });
+        }
+        let mut cell_f64_fields = IndexVec::new();
+        cell_f64_fields.push(mires_object::jir::types::FieldDescriptor {
+            key: mires_object::jir::types::FieldKey::Index(0),
+            ty: t_f64,
+            offset: 0,
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_cell_f64,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 20,
+                },
+                args: vec![t_f64],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_cell,
+                    fields: cell_f64_fields,
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, nz8),
+            js: JsFacts {
+                peeled: t_f64,
+                transparent: Some(TransparentField {
+                    field: FieldIdx(0),
+                    ty: t_f64,
+                }),
+                ..JsFacts::plain(t_cell_f64)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_ref_cell_f64,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: t_cell_f64,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Slot),
+                ..JsFacts::plain(t_ref_cell_f64)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_cell_unit,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 21,
+                },
+                args: vec![t_unit],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_cell,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::zst(),
+            js: JsFacts {
+                peeled: t_unit,
+                ..JsFacts::plain(t_cell_unit)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: t_ref_cell_unit,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: t_cell_unit,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(t_ref_cell_unit),
+        });
+
+        let copy_item = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 70,
+            },
+            instantiation: 1,
+        };
+        let swap_item = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 71,
+            },
+            instantiation: 1,
+        };
+        let lower_one =
+            |name: &str, item: ItemId, link: &str, func: &Func, bv: ByteViewPlan| -> String {
+                let mut items = host::ItemIndex::new();
+                items.insert(
+                    item,
+                    host::ItemEntry {
+                        name: link.to_owned(),
+                        params: Some(2),
+                        result: Some(t_unit),
+                        arguments: func.sig.arguments.clone(),
+                        caller_location: false,
+                        caller_location_def: None,
+                        is_core: true,
+                        is_zst_closure_receiver: false,
+                        standard: None,
+                    },
+                );
+                let opts = crate::opts::Opts::default()
+                    .with_optimizer(crate::opts::OptimizerConfig::on())
+                    .with_profile(Some(Profile::ReleaseSpeed));
+                let mut plans = crate::lower::DEFAULT_WHOLE_PROGRAM_PLANS;
+                plans.items = &items;
+                plans.byte_views = bv;
+                let verified = func
+                    .clone()
+                    .into_verified::<mires_jir_ssa::repr::PreAbi>(&interns.types)
+                    .expect("test func must verify")
+                    .into_abi_rewritten_unchanged();
+                let js_name = JsName::new(name.to_owned());
+                let summary = ItemSummary::synthetic_available(js_name.clone(), None);
+                let dummy = Body::Function(FnBody {
+                    item: verified.item,
+                    signature: verified.sig.clone(),
+                    locals: IndexVec::new(),
+                    blocks: IndexVec::new(),
+                    semantic: BodySemantic::Ordinary,
+                });
+                let input = LowerInput {
+                    name: &js_name,
+                    body: crate::item::BodyRef::Decoded(&dummy),
+                    origins: None,
+                    interns: &interns,
+                    table: &interns.types,
+                    summary: &summary,
+                    opts: &opts,
+                    str_repr: crate::lower::StrWireRepr::Bytes,
+                    call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                    origin_object: None,
+                    plans: &plans,
+                    ascii: None,
+                };
+                jsast::stmt_to_string(
+                    &crate::lower::lower_func_probe(&input, &verified)
+                        .expect("must lower")
+                        .decl,
+                )
+            };
+
+        // 1. `copy_from_slice` on a `ByteView` `&[u8]` lowers to length guard + `__rt.bstr_copy_to`.
+        let mut bc = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 10,
+                },
+                instantiation: 1,
+            },
+            Signature {
+                arguments: vec![t_mut_slice_u8, t_ref_str],
+                result: t_unit,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let dst = bc.param(t_mut_slice_u8, OriginId(0));
+        let s = bc.param(t_ref_str, OriginId(0));
+        let bytes = bc.op(
+            FuncBuilder::ENTRY,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: s,
+                from: t_ref_str,
+                to: t_ref_slice_u8,
+            },
+            t_ref_slice_u8,
+            OriginId(0),
+        );
+        bc.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: copy_item,
+                    link_name: copy_sym,
+                },
+                args: vec![dst, bytes],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::SliceCopyFromSlice),
+            },
+            OriginId(0),
+        );
+        bc.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        let js_copy = lower_one(
+            "copy_bstr",
+            copy_item,
+            copy_link,
+            &bc.finish(),
+            ByteViewPlan::ProxyFreeElideScalar,
+        );
+        assert!(
+            js_copy.contains("__rt.bstr_copy_to(")
+                && !js_copy.contains("__rt.bstr_bytes(")
+                && !js_copy.contains(copy_link),
+            "ByteView copy_from_slice must emit __rt.bstr_copy_to without bstr_bytes:\n{js_copy}"
+        );
+
+        // 2. `Cell::<f64>::swap` and `Cell::<()>::swap` lower inline; `RawByteDerefs` fails closed.
+        let mk_swap_fn = |ref_cell_ty: TypeId| {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 9,
+                        local_hash: 11,
+                    },
+                    instantiation: 1,
+                },
+                Signature {
+                    arguments: vec![ref_cell_ty, ref_cell_ty],
+                    result: t_unit,
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                },
+            );
+            let a = b.param(ref_cell_ty, OriginId(0));
+            let c = b.param(ref_cell_ty, OriginId(0));
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: swap_item,
+                        link_name: swap_sym,
+                    },
+                    args: vec![a, c],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::CellSwap),
+                },
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            b.finish()
+        };
+        let swap_f64_fn = mk_swap_fn(t_ref_cell_f64);
+        let js_swap_f64 = lower_one(
+            "swap_f64",
+            swap_item,
+            swap_link,
+            &swap_f64_fn,
+            ByteViewPlan::DirectInline,
+        );
+        assert!(
+            !js_swap_f64.contains(swap_link) && !js_swap_f64.contains("__rt.addr"),
+            "Cell<f64>::swap must lower directly without fallback or __rt.addr:\n{js_swap_f64}"
+        );
+        let js_swap_zst = lower_one(
+            "swap_zst",
+            swap_item,
+            swap_link,
+            &mk_swap_fn(t_ref_cell_unit),
+            ByteViewPlan::DirectInline,
+        );
+        assert!(
+            !js_swap_zst.contains(swap_link),
+            "Cell<()>::swap must lower to a no-op:\n{js_swap_zst}"
+        );
+        let js_swap_raw_bv = lower_one(
+            "swap_raw_bv",
+            swap_item,
+            swap_link,
+            &swap_f64_fn,
+            ByteViewPlan::RawByteDerefs,
+        );
+        assert!(
+            js_swap_raw_bv.contains(swap_link),
+            "Cell<f64>::swap under RawByteDerefs must fail closed:\n{js_swap_raw_bv}"
+        );
+
+        let script = format!(
+            "const __rt = {{\n\
+               bstr_copy_to(s, so, dst, n) {{ for (let i = 0; i < n; i++) dst.$b[dst.$o + i] = s.charCodeAt(so + i); }},\n\
+               js_abort(m) {{ throw new Error('ABORT:' + m); }},\n\
+             }};\n\
+             {js_copy}\n{js_swap_f64}\n{js_swap_zst}\n\
+             const out = new Uint8Array(6);\n\
+             copy_bstr({{ $b: out, $o: 1, $l: 4 }}, 'Rust');\n\
+             if (out[0] !== 0 || out[1] !== 82 || out[2] !== 117 || out[3] !== 115 || out[4] !== 116 || out[5] !== 0) throw new Error('copy:' + out);\n\
+             let threw = false;\n\
+             try {{ copy_bstr({{ $b: out, $o: 0, $l: 3 }}, 'Rust'); }} catch (e) {{ threw = String(e).includes('source slice length (4) does not match destination slice length (3)'); }}\n\
+             if (!threw) throw new Error('len-mismatch');\n\
+             const obj = {{ a: 1.5, b: -2.25 }};\n\
+             swap_f64({{ $b: obj, $o: 'a' }}, {{ $b: obj, $o: 'b' }});\n\
+             if (obj.a !== -2.25 || obj.b !== 1.5) throw new Error('swap:' + JSON.stringify(obj));\n\
+             swap_f64({{ $b: obj, $o: 'a' }}, {{ $b: obj, $o: 'a' }});\n\
+             if (obj.a !== -2.25) throw new Error('self-swap');\n\
+             swap_zst(undefined, undefined);\n\
              console.log('OK');\n"
         );
         let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");

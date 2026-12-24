@@ -3,7 +3,7 @@
 use crate::jir::decline::OpClass;
 use mires_jsast::jsast::{self, BinOp, Expr, Stmt};
 use mires_jsast::ptr::{self, BUF, META, OFF, PTR};
-use mires_object::jir::types::{FieldKey, TypeId, TypeKind};
+use mires_object::jir::types::{AdtKind, BoundaryKind, FieldKey, TypeId, TypeKind};
 use mires_runtime::rt_helper::ShimHelper;
 
 use super::super::value;
@@ -39,11 +39,227 @@ fn is_js_obj(expr: &Expr) -> Expr {
     )
 }
 
+/// Whole-program classification of the concrete values stored in a `dyn Trait` unsized tail.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DynTailValRepr {
+    /// At least one live concrete implementor may be a `{ $b, $o }` slot, `{ $p, $m }` fat
+    /// pointer, or unavailable in `self.table` — emit the full 6-branch direct-vs-indirect check.
+    Unknown,
+    /// Every live concrete implementor is proven non-slot and non-fat-pointer (e.g. closures,
+    /// structs, tuples, arrays, primitives, or ZSTs), so `v.$b`/`v.$o`/`v.$p`/`v.$m` can never
+    /// match and only `v === null || typeof v !== "object"` is needed.
+    NonSlotOrPrimitive,
+    /// Every live concrete implementor is a non-ZST, indirect, non-slot, non-fat-pointer JS
+    /// object (`Struct` / `Tuple` / `Closure` / `Array`), so `r[key]` is already the data pointer.
+    AlwaysIndirectObject,
+}
+
+fn is_direct_dyn_tail_val_non_slot(v_id: &Expr) -> Expr {
+    jsast::binary(
+        BinOp::Or,
+        jsast::binary(BinOp::StrictEq, v_id.clone(), jsast::null()),
+        jsast::binary(
+            BinOp::StrictNe,
+            jsast::unary(jsast::UnOp::TypeOf, v_id.clone()),
+            jsast::string("object"),
+        ),
+    )
+}
+
+fn is_direct_dyn_tail_val(v_id: &Expr) -> Expr {
+    jsast::binary(
+        BinOp::Or,
+        jsast::binary(
+            BinOp::Or,
+            jsast::binary(BinOp::StrictEq, v_id.clone(), jsast::null()),
+            jsast::binary(
+                BinOp::StrictNe,
+                jsast::unary(jsast::UnOp::TypeOf, v_id.clone()),
+                jsast::string("object"),
+            ),
+        ),
+        jsast::binary(
+            BinOp::Or,
+            jsast::binary(
+                BinOp::And,
+                jsast::binary(
+                    BinOp::StrictNe,
+                    jsast::member(v_id.clone(), BUF),
+                    jsast::undefined(),
+                ),
+                jsast::binary(
+                    BinOp::StrictNe,
+                    jsast::member(v_id.clone(), OFF),
+                    jsast::undefined(),
+                ),
+            ),
+            jsast::binary(
+                BinOp::And,
+                jsast::binary(
+                    BinOp::StrictNe,
+                    jsast::member(v_id.clone(), PTR),
+                    jsast::undefined(),
+                ),
+                jsast::binary(
+                    BinOp::StrictNe,
+                    jsast::member(v_id.clone(), META),
+                    jsast::undefined(),
+                ),
+            ),
+        ),
+    )
+}
+
 impl<'a> JsCx<'a> {
+    /// Classifies all live concrete implementors of `tail_peeled` (`TypeKind::Dynamic`) via
+    /// `self.plans.vtables` so `tail_place_dynamic_untracked` can elide impossible `.$b`/`$p`
+    /// prototype-chain checks (or the entire direct-vs-indirect branch) while failing closed when
+    /// any live vtable is missing from `self.table` or may lower to a slot/fat pointer.
+    fn classify_dyn_tail_val_repr(&self, tail_peeled: TypeId) -> DynTailValRepr {
+        let Some(TypeKind::Dynamic {
+            principal: Some(principal),
+            ..
+        }) = value::kind(self.table, tail_peeled)
+        else {
+            return DynTailValRepr::Unknown;
+        };
+        let mut matched = 0usize;
+        let mut all_indirect = true;
+        for (concrete_ty, p) in self.env.plans.vtables.keys() {
+            if *p != Some(*principal) {
+                continue;
+            }
+            matched += 1;
+            let peeled = self.table.peeled(*concrete_ty);
+            let Some(desc) = self.table.get(peeled) else {
+                return DynTailValRepr::Unknown;
+            };
+            if desc.js.pointer_form().is_some() || desc.boundary_kind() != BoundaryKind::None {
+                return DynTailValRepr::Unknown;
+            }
+            let is_plain_indirect_obj = !desc.layout.is_zst()
+                && desc.js.is_indirect
+                && matches!(
+                    desc.kind,
+                    TypeKind::Adt {
+                        kind: AdtKind::Struct { .. },
+                        ..
+                    } | TypeKind::Tuple(_)
+                        | TypeKind::Closure { .. }
+                        | TypeKind::Array { .. }
+                );
+            if is_plain_indirect_obj {
+                continue;
+            }
+            let is_non_slot_prim_or_zst = desc.layout.is_zst()
+                || matches!(
+                    desc.kind,
+                    TypeKind::Bool
+                        | TypeKind::Char
+                        | TypeKind::Integer { .. }
+                        | TypeKind::Float(_)
+                        | TypeKind::FnDef { .. }
+                );
+            if is_non_slot_prim_or_zst {
+                all_indirect = false;
+                continue;
+            }
+            return DynTailValRepr::Unknown;
+        }
+        if matched == 0 {
+            DynTailValRepr::Unknown
+        } else if all_indirect {
+            DynTailValRepr::AlwaysIndirectObject
+        } else {
+            DynTailValRepr::NonSlotOrPrimitive
+        }
+    }
+
+    /// Zero-IIFE inline comma sequence for an address-unobserved (`!track_addr`) `dyn Trait` tail
+    /// projection, avoiding per-deref arrow closure allocation and `_boxes` / `_track_field`
+    /// provenance overhead while preserving null/non-object and direct-vs-indirect tail semantics.
+    fn tail_place_dynamic_untracked(
+        &mut self,
+        record: Expr,
+        key_name: String,
+        tail: Expr,
+        raw_tail: Option<Expr>,
+        val_repr: DynTailValRepr,
+    ) -> (JsPlace, DerefCarry, PlaceMeta) {
+        let mut seq = Vec::new();
+        let (r_id, m_expr) = if let Some(raw_ptr) = raw_tail {
+            let rp_id = if matches!(&raw_ptr, Expr::Ident(_)) {
+                raw_ptr
+            } else {
+                let t = self.alloc_temp();
+                seq.push(jsast::assign(
+                    jsast::AssignTarget::ident(t.clone()),
+                    raw_ptr,
+                ));
+                jsast::id(t)
+            };
+            let s_tmp = self.alloc_temp();
+            let s_id = jsast::id(s_tmp.clone());
+            seq.push(jsast::assign(
+                jsast::AssignTarget::ident(s_tmp),
+                jsast::member(rp_id.clone(), PTR),
+            ));
+            let r_tmp = self.alloc_temp();
+            let r_id = jsast::id(r_tmp.clone());
+            let rec = jsast::cond(
+                is_js_obj(&s_id),
+                jsast::index(ptr::slot_buf(s_id.clone()), ptr::slot_off(s_id.clone())),
+                s_id,
+            );
+            seq.push(jsast::assign(jsast::AssignTarget::ident(r_tmp), rec));
+            (r_id, jsast::member(rp_id, META))
+        } else {
+            let r_id = if matches!(&record, Expr::Ident(_)) {
+                record
+            } else {
+                let t = self.alloc_temp();
+                seq.push(jsast::assign(jsast::AssignTarget::ident(t.clone()), record));
+                jsast::id(t)
+            };
+            let m_id = if matches!(&tail, Expr::Ident(_)) {
+                tail
+            } else {
+                let t = self.alloc_temp();
+                seq.push(jsast::assign(jsast::AssignTarget::ident(t.clone()), tail));
+                jsast::id(t)
+            };
+            (r_id, m_id)
+        };
+        let obj_data = match val_repr {
+            DynTailValRepr::AlwaysIndirectObject => jsast::member(r_id.clone(), key_name),
+            DynTailValRepr::NonSlotOrPrimitive | DynTailValRepr::Unknown => {
+                let v_tmp = self.alloc_temp();
+                let v_id = jsast::id(v_tmp.clone());
+                let direct_slot = ptr::slot(r_id.clone(), jsast::string(key_name.clone()));
+                let direct_cond = match val_repr {
+                    DynTailValRepr::NonSlotOrPrimitive => is_direct_dyn_tail_val_non_slot(&v_id),
+                    DynTailValRepr::Unknown => is_direct_dyn_tail_val(&v_id),
+                    DynTailValRepr::AlwaysIndirectObject => unreachable!(),
+                };
+                super::super::ptr::sequenced_vec(
+                    vec![jsast::assign(
+                        jsast::AssignTarget::ident(v_tmp),
+                        jsast::member(r_id.clone(), key_name),
+                    )],
+                    jsast::cond(direct_cond, direct_slot, v_id),
+                )
+            }
+        };
+        let data_ptr = jsast::cond(is_js_obj(&r_id), obj_data, r_id);
+        let expr = super::super::ptr::sequenced_vec(seq, ptr::fat_dyn(data_ptr, m_expr));
+        (JsPlace::Deref(expr), DerefCarry::None, PlaceMeta::Plain)
+    }
+
     /// Projects the `dyn Trait` unsized tail of a custom DST struct into its `{ $p, $m }` fat
     /// pointer representation, preserving either an indirect object field or a direct field slot.
+    #[cfg(test)]
     pub(super) fn tail_place_dynamic(
-        &self,
+        &mut self,
         record: Expr,
         key: FieldKey,
         field_offset: u64,
@@ -51,62 +267,39 @@ impl<'a> JsCx<'a> {
         raw_tail: Option<Expr>,
         track_addr: bool,
     ) -> (JsPlace, DerefCarry, PlaceMeta) {
-        let is_js_obj = |expr: &Expr| {
-            jsast::binary(
-                BinOp::And,
-                jsast::binary(BinOp::StrictNe, expr.clone(), jsast::null()),
-                jsast::binary(
-                    BinOp::StrictEq,
-                    jsast::unary(jsast::UnOp::TypeOf, expr.clone()),
-                    jsast::string("object"),
-                ),
-            )
-        };
+        self.tail_place_dynamic_with_repr(
+            record,
+            key,
+            field_offset,
+            tail,
+            raw_tail,
+            track_addr,
+            DynTailValRepr::Unknown,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal tail projection helper carrying already-unpacked TailProj/TailCarry fields"
+    )]
+    fn tail_place_dynamic_with_repr(
+        &mut self,
+        record: Expr,
+        key: FieldKey,
+        field_offset: u64,
+        tail: Expr,
+        raw_tail: Option<Expr>,
+        track_addr: bool,
+        val_repr: DynTailValRepr,
+    ) -> (JsPlace, DerefCarry, PlaceMeta) {
         let key_name = value::key_name(self.interns, key).expect("tail field key");
+        if !track_addr {
+            return self.tail_place_dynamic_untracked(record, key_name, tail, raw_tail, val_repr);
+        }
         let v_id = jsast::id("$v");
         let r_id = jsast::id("$r");
         let m_id = jsast::id("$m");
-        let is_direct = jsast::binary(
-            BinOp::Or,
-            jsast::binary(
-                BinOp::Or,
-                jsast::binary(BinOp::StrictEq, v_id.clone(), jsast::null()),
-                jsast::binary(
-                    BinOp::StrictNe,
-                    jsast::unary(jsast::UnOp::TypeOf, v_id.clone()),
-                    jsast::string("object"),
-                ),
-            ),
-            jsast::binary(
-                BinOp::Or,
-                jsast::binary(
-                    BinOp::And,
-                    jsast::binary(
-                        BinOp::StrictNe,
-                        jsast::member(v_id.clone(), BUF),
-                        jsast::undefined(),
-                    ),
-                    jsast::binary(
-                        BinOp::StrictNe,
-                        jsast::member(v_id.clone(), OFF),
-                        jsast::undefined(),
-                    ),
-                ),
-                jsast::binary(
-                    BinOp::And,
-                    jsast::binary(
-                        BinOp::StrictNe,
-                        jsast::member(v_id.clone(), PTR),
-                        jsast::undefined(),
-                    ),
-                    jsast::binary(
-                        BinOp::StrictNe,
-                        jsast::member(v_id.clone(), META),
-                        jsast::undefined(),
-                    ),
-                ),
-            ),
-        );
+        let is_direct = is_direct_dyn_tail_val(&v_id);
         let emit_bo = field_offset > 0 && track_addr;
         let track_dyn_boxes = emit_bo && self.heap().any_boxed();
         let bo_id = jsast::id("$bo");
@@ -474,13 +667,15 @@ impl<'a> JsCx<'a> {
         let tail_peeled = self.table.peeled(tail_ty);
         let tail_kind = value::kind(self.table, tail_peeled);
         if matches!(tail_kind, Some(TypeKind::Dynamic { .. })) {
-            return Ok(self.tail_place_dynamic(
+            let val_repr = self.classify_dyn_tail_val_repr(tail_peeled);
+            return Ok(self.tail_place_dynamic_with_repr(
                 record,
                 key,
                 field_offset,
                 tail,
                 raw_tail,
                 track_addr,
+                val_repr,
             ));
         }
         // Nested custom DST struct (e.g. `RcInner<RefCell<[isize]>>`, `Outer<Inner<dyn Trait>>`,
@@ -587,5 +782,248 @@ impl<'a> JsCx<'a> {
             DerefCarry::None,
             tail_meta,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use mires_jir_ssa::repr::{Func, RBlock, RTerm};
+    use mires_jsast::jsast;
+    use mires_object::index_vec::IndexVec;
+    use mires_object::jir::origin::OriginId;
+    use mires_object::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature};
+    use mires_object::jir::types::{
+        AdtKind, FieldDescriptor, FieldKey, JsFacts, JsShape, LayoutFacts, NominalAbi,
+        PinnedBoundary, PointerForm, StructMeta, TypeDescriptor, TypeId, TypeKind,
+    };
+    use mires_object::jir::Interns;
+
+    use crate::analysis::heap::HeapPlan;
+    use crate::item::JsName;
+    use crate::jir::summary::ItemSummary;
+    use crate::lower::js::place::tail::{TailCarry, TailProj};
+    use crate::lower::js::unsize::VtableIndex;
+    use crate::lower::js::JsCx;
+
+    #[test]
+    fn tail_place_dynamic_untracked_classifies_vtable_implementors_and_fails_closed() {
+        let mut interns = Interns::default();
+        let s_value = interns.intern_str("value");
+        let s_rc_inner = interns.intern_str("RcInner");
+        let s_clos_struct = interns.intern_str("ClosStruct");
+
+        let principal = DefinitionId {
+            crate_id: 9,
+            local_hash: 777,
+        };
+        let t_unit = TypeId(0);
+        let t_dyn = TypeId(1);
+        let t_rc_inner = TypeId(2);
+        let t_clos = TypeId(3);
+        let t_struct = TypeId(4);
+        let t_ref_struct = TypeId(5);
+
+        let nz8 = std::num::NonZeroU64::new(8).unwrap();
+        let indirect_js = |id: TypeId| {
+            let mut f = JsFacts::plain(id);
+            f.is_indirect = true;
+            f
+        };
+        interns.intern_type(TypeDescriptor {
+            id: t_unit,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: JsFacts::plain(t_unit),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_dyn,
+            name: None,
+            kind: TypeKind::Dynamic {
+                principal: Some(principal),
+                auto: Vec::new(),
+            },
+            layout: LayoutFacts::unsized_layout(0, nz8),
+            js: JsFacts::plain(t_dyn),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_rc_inner,
+            name: Some(s_rc_inner),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 778,
+                },
+                args: vec![t_dyn],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_rc_inner,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_value),
+                        ty: t_dyn,
+                        offset: 16,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::unsized_layout(16, nz8),
+            js: indirect_js(t_rc_inner),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_clos,
+            name: None,
+            kind: TypeKind::Closure {
+                def: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 779,
+                },
+                upvars: vec![t_struct],
+                fn_pointer_shim: None,
+            },
+            layout: LayoutFacts::sized(8, nz8),
+            js: indirect_js(t_clos),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_struct,
+            name: Some(s_clos_struct),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 780,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_clos_struct,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, nz8),
+            js: indirect_js(t_struct),
+        });
+        let mut ref_js = JsFacts::plain(t_ref_struct);
+        ref_js.shape = JsShape::Pointer(PointerForm::Thin);
+        interns.intern_type(TypeDescriptor {
+            id: t_ref_struct,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: t_struct,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, nz8),
+            js: ref_js,
+        });
+
+        let func = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 781,
+                },
+                instantiation: 0,
+            },
+            sig: Signature {
+                arguments: Vec::new(),
+                result: t_unit,
+                abi: AbiSignature::default(),
+            },
+            values: IndexVec::new(),
+            cells: IndexVec::new(),
+            blocks: IndexVec::from(vec![RBlock {
+                params: Vec::new(),
+                plain_ops: Vec::new(),
+                term: RTerm::Return(None),
+            }]),
+        };
+        let opts = crate::opts::Opts::for_profile(mires_object::opts::Profile::ReleaseSpeed);
+        let plan = crate::lower::fuse::plan_raw(&func, None, &interns.types, &interns, &opts);
+        let summary = ItemSummary::synthetic_available(JsName::from("tail_dyn_test"), None);
+        let heap = HeapPlan::default();
+
+        let lower_with_vtables = |vtables: &VtableIndex| -> String {
+            let plans = crate::lower::WholeProgramPlans {
+                heap: &heap,
+                vtables,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            let mut cx = JsCx::for_test(
+                &func,
+                &plan,
+                &interns.types,
+                &interns,
+                &opts,
+                &summary,
+                crate::lower::js::TestLowerConfig {
+                    plans: &plans,
+                    ..crate::lower::js::TestLowerConfig::default()
+                },
+            );
+            let (place, _, _) = cx
+                .tail_place(
+                    TailProj {
+                        owner_ty: t_rc_inner,
+                        record: jsast::id("rec"),
+                        key: FieldKey::Name(s_value),
+                        tail_ty: t_dyn,
+                        field_offset: 16,
+                    },
+                    TailCarry {
+                        meta: Some(jsast::id("meta")),
+                        raw: Some(jsast::id("rp")),
+                        has_more: false,
+                        track_addr: false,
+                    },
+                )
+                .expect("tail_place");
+            jsast::expr_to_string(&cx.read_place(&place))
+        };
+
+        // 1. Positive (`AlwaysIndirectObject`): all live implementors are indirect non-ZST objects
+        //    (`Closure` + `Struct`) -> emits `r.value` directly with ZERO inner ternary or `$b`/`$p` checks!
+        let mut vt_indirect: VtableIndex = BTreeMap::new();
+        vt_indirect.insert((t_clos, Some(principal)), "vt_clos".to_owned());
+        vt_indirect.insert((t_struct, Some(principal)), "vt_struct".to_owned());
+        let js_indirect = lower_with_vtables(&vt_indirect);
+        assert!(
+            js_indirect.contains(".value")
+                && !js_indirect.contains("$o: \"value\"")
+                && !js_indirect.contains("$p !== undefined"),
+            "AlwaysIndirectObject must project r.value directly without direct-slot wrapping:\n{js_indirect}"
+        );
+
+        // 2. Positive (`NonSlotOrPrimitive`): mixed `Closure` + ZST `()` -> keeps `null`/`object`
+        //    check but elides `.$b`/`$o`/`$p`/`$m` prototype-chain checks!
+        let mut vt_mixed = vt_indirect.clone();
+        vt_mixed.insert((t_unit, Some(principal)), "vt_unit".to_owned());
+        let js_mixed = lower_with_vtables(&vt_mixed);
+        assert!(
+            js_mixed.contains("$o: \"value\"")
+                && !js_mixed.contains(".$b !== undefined")
+                && !js_mixed.contains(".$p !== undefined"),
+            "NonSlotOrPrimitive must keep null/typeof check while eliding $b/$p checks:\n{js_mixed}"
+        );
+
+        // 3. Negative fail-closed (`Unknown` — empty vtable index): keeps full 6-branch check!
+        let vt_empty: VtableIndex = BTreeMap::new();
+        let js_empty = lower_with_vtables(&vt_empty);
+        assert!(
+            js_empty.contains(".$b !== undefined") && js_empty.contains(".$p !== undefined"),
+            "empty vtable index must fail closed to full 6-branch check:\n{js_empty}"
+        );
+
+        // 4. Negative fail-closed (`Unknown` — `&Struct` pointer implementor): keeps full 6-branch check!
+        let mut vt_ptr = vt_indirect;
+        vt_ptr.insert((t_ref_struct, Some(principal)), "vt_ref".to_owned());
+        let js_ptr = lower_with_vtables(&vt_ptr);
+        assert!(
+            js_ptr.contains(".$b !== undefined") && js_ptr.contains(".$p !== undefined"),
+            "pointer implementor must fail closed to full 6-branch check:\n{js_ptr}"
+        );
+        let _ = OriginId(0);
     }
 }

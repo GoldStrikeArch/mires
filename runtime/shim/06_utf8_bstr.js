@@ -253,46 +253,187 @@ const _bstr_utf8_to_latin1 =
     ? (s) => Buffer.from(s, "utf8").toString("latin1")
     : null;
 
-// _bstr_is_ascii(s): fast ASCII predicate. Short strings <= 16 code units run a
-// branchless 4-way unrolled bitwise-OR loop over `charCodeAt` (every UTF-16
-// code unit lies in 0..=0xFFFF, so bit 31 is never set and `o < 128` iff every
-// unit is <= 0x7F), avoiding JIT->C++ call overhead; longer strings use
-// `Buffer.byteLength(s, "utf8") === s.length` when `Buffer` is available
-// (exact for all UTF-16 including lone surrogates) or the engine's regexp scan.
+// _bstr_is_ascii(s): fast non-RegExp ASCII predicate. Short strings (`< 16`
+// code units) and `Buffer`-free environments use a 4x-unrolled `charCodeAt`
+// bitwise-OR loop that V8 TurboFan inlines directly into callers without
+// RegExp or Node C++ FFI stub overhead; medium/longer strings (`>= 16`) use
+// `Buffer.byteLength(s) === s.length` when `Buffer` is available (exact for all
+// UTF-16 including lone surrogates).
 globalThis.__rt._bstr_is_ascii = (s) => {
   const n = s.length;
-  if (n <= 16) {
-    let o = 0;
-    let i = 0;
-    const n4 = n & ~3;
-    for (; i < n4; i += 4) {
-      o |= s.charCodeAt(i) | s.charCodeAt(i + 1) | s.charCodeAt(i + 2) | s.charCodeAt(i + 3);
+  if (n >= 16 && _bstr_is_ascii_buf !== null) return _bstr_is_ascii_buf(s);
+  let i = 0;
+  for (; i + 3 < n; i += 4) {
+    if (
+      (s.charCodeAt(i) |
+        s.charCodeAt(i + 1) |
+        s.charCodeAt(i + 2) |
+        s.charCodeAt(i + 3)) >
+      127
+    ) {
+      return false;
     }
-    for (; i < n; i++) o |= s.charCodeAt(i);
-    return o < 128;
   }
-  return _bstr_is_ascii_buf !== null ? _bstr_is_ascii_buf(s) : !_bstr_wide.test(s);
+  for (; i < n; i++) {
+    if (s.charCodeAt(i) > 127) return false;
+  }
+  return true;
 };
-const _bstr_wide = /[^\x00-\x7f]/;
 const _bstr_is_ascii_buf =
   typeof Buffer === "function" && typeof Buffer.byteLength === "function"
-    ? (s) => Buffer.byteLength(s, "utf8") === s.length
+    ? (s) => Buffer.byteLength(s) === s.length
     : null;
 
-globalThis.__rt._bstr_is_ascii_range = (s, off, len) => {
-  if (len <= 128) {
-    let o = 0;
-    let i = off;
-    const end = off + len;
-    const end4 = off + (len & ~3);
-    for (; i < end4; i += 4) {
-      o |= s.charCodeAt(i) | s.charCodeAt(i + 1) | s.charCodeAt(i + 2) | s.charCodeAt(i + 3);
-    }
-    for (; i < end; i++) o |= s.charCodeAt(i);
-    return o < 128;
+// Single-pass 4x-unrolled ASCII case conversion for UTF-8 byte strings (`bstr`):
+// - Short already-lowercase (or already-uppercase) ASCII returns `s` directly
+//   with zero allocation.
+// - Short ASCII strings containing convertible letters finish the ASCII check and
+//   delegate to native `s.toLowerCase()` / `s.toUpperCase()`.
+// - Medium/long strings (`>= 16`) use `Buffer.byteLength` SIMD ASCII check when
+//   available (faster than a JS `charCodeAt` loop + `toLowerCase()`).
+// - Any non-ASCII byte (`> 127`) bails out immediately to `bstr_out` -> Unicode
+//   case fold -> `bstr_in`.
+globalThis.__rt.bstr_to_lowercase = (s) => {
+  const n = s.length;
+  if (n === 0) return "";
+  if (n >= 16 && _bstr_is_ascii_buf !== null) {
+    return _bstr_is_ascii_buf(s)
+      ? s.toLowerCase()
+      : globalThis.__rt.bstr_in(globalThis.__rt.bstr_out(s).toLowerCase());
   }
-  const sub = off === 0 && len === s.length ? s : s.slice(off, off + len);
-  return _bstr_is_ascii_buf !== null ? _bstr_is_ascii_buf(sub) : !_bstr_wide.test(sub);
+  let hi = 0;
+  let i = 0;
+  for (; i + 3 < n; i += 4) {
+    const c0 = s.charCodeAt(i);
+    const c1 = s.charCodeAt(i + 1);
+    const c2 = s.charCodeAt(i + 2);
+    const c3 = s.charCodeAt(i + 3);
+    hi |= c0 | c1 | c2 | c3;
+    if (hi > 127) return globalThis.__rt.bstr_in(globalThis.__rt.bstr_out(s).toLowerCase());
+    if (
+      ((c0 - 65) >>> 0) < 26 ||
+      ((c1 - 65) >>> 0) < 26 ||
+      ((c2 - 65) >>> 0) < 26 ||
+      ((c3 - 65) >>> 0) < 26
+    ) {
+      i += 4;
+      for (; i + 3 < n; i += 4) {
+        if (
+          (s.charCodeAt(i) |
+            s.charCodeAt(i + 1) |
+            s.charCodeAt(i + 2) |
+            s.charCodeAt(i + 3)) >
+          127
+        ) {
+          return globalThis.__rt.bstr_in(globalThis.__rt.bstr_out(s).toLowerCase());
+        }
+      }
+      for (; i < n; i++) {
+        if (s.charCodeAt(i) > 127) {
+          return globalThis.__rt.bstr_in(globalThis.__rt.bstr_out(s).toLowerCase());
+        }
+      }
+      return s.toLowerCase();
+    }
+  }
+  for (; i < n; i++) {
+    const c = s.charCodeAt(i);
+    hi |= c;
+    if (((c - 65) >>> 0) < 26) {
+      i++;
+      for (; i < n; i++) hi |= s.charCodeAt(i);
+      return hi > 127
+        ? globalThis.__rt.bstr_in(globalThis.__rt.bstr_out(s).toLowerCase())
+        : s.toLowerCase();
+    }
+  }
+  return hi > 127
+    ? globalThis.__rt.bstr_in(globalThis.__rt.bstr_out(s).toLowerCase())
+    : s;
+};
+
+globalThis.__rt.bstr_to_uppercase = (s) => {
+  const n = s.length;
+  if (n === 0) return "";
+  if (n >= 16 && _bstr_is_ascii_buf !== null) {
+    return _bstr_is_ascii_buf(s)
+      ? s.toUpperCase()
+      : globalThis.__rt.bstr_in(globalThis.__rt.bstr_out(s).toUpperCase());
+  }
+  let hi = 0;
+  let i = 0;
+  for (; i + 3 < n; i += 4) {
+    const c0 = s.charCodeAt(i);
+    const c1 = s.charCodeAt(i + 1);
+    const c2 = s.charCodeAt(i + 2);
+    const c3 = s.charCodeAt(i + 3);
+    hi |= c0 | c1 | c2 | c3;
+    if (hi > 127) return globalThis.__rt.bstr_in(globalThis.__rt.bstr_out(s).toUpperCase());
+    if (
+      ((c0 - 97) >>> 0) < 26 ||
+      ((c1 - 97) >>> 0) < 26 ||
+      ((c2 - 97) >>> 0) < 26 ||
+      ((c3 - 97) >>> 0) < 26
+    ) {
+      i += 4;
+      for (; i + 3 < n; i += 4) {
+        if (
+          (s.charCodeAt(i) |
+            s.charCodeAt(i + 1) |
+            s.charCodeAt(i + 2) |
+            s.charCodeAt(i + 3)) >
+          127
+        ) {
+          return globalThis.__rt.bstr_in(globalThis.__rt.bstr_out(s).toUpperCase());
+        }
+      }
+      for (; i < n; i++) {
+        if (s.charCodeAt(i) > 127) {
+          return globalThis.__rt.bstr_in(globalThis.__rt.bstr_out(s).toUpperCase());
+        }
+      }
+      return s.toUpperCase();
+    }
+  }
+  for (; i < n; i++) {
+    const c = s.charCodeAt(i);
+    hi |= c;
+    if (((c - 97) >>> 0) < 26) {
+      i++;
+      for (; i < n; i++) hi |= s.charCodeAt(i);
+      return hi > 127
+        ? globalThis.__rt.bstr_in(globalThis.__rt.bstr_out(s).toUpperCase())
+        : s.toUpperCase();
+    }
+  }
+  return hi > 127
+    ? globalThis.__rt.bstr_in(globalThis.__rt.bstr_out(s).toUpperCase())
+    : s;
+};
+
+globalThis.__rt._bstr_is_ascii_range = (s, off, len) => {
+  if (len === 0) return true;
+  if (off === 0 && len === s.length) return globalThis.__rt._bstr_is_ascii(s);
+  if (len > 32 && _bstr_is_ascii_buf !== null) {
+    return _bstr_is_ascii_buf(s.slice(off, off + len));
+  }
+  let i = off;
+  const end = off + len;
+  for (; i + 3 < end; i += 4) {
+    if (
+      (s.charCodeAt(i) |
+        s.charCodeAt(i + 1) |
+        s.charCodeAt(i + 2) |
+        s.charCodeAt(i + 3)) >
+      127
+    ) {
+      return false;
+    }
+  }
+  for (; i < end; i++) {
+    if (s.charCodeAt(i) > 127) return false;
+  }
+  return true;
 };
 
 globalThis.__rt.bstr_cmp_range = (a, ao, b, bo, n) => {
@@ -468,15 +609,22 @@ globalThis.__rt.bstr_char = (c) => {
   );
 };
 
-// `_bstr_src_tbl` owns the reverse `Uint8Array -> string` map separately from
+// `_bstr_src_tbl` owns the reverse `Uint8Array -> string` cache separately from
 // `_bstr_memo` so `bstr_bytes_const` can register static views without pulling
 // `_bstr_memo`, and `_has_bstr_of` lets dead-branch pruning strip registration
-// whenever `bstr_of` is unreachable.
+// whenever `bstr_of` is unreachable. Long (`> 64B`) and static views register
+// in `_bstr_src` (`WeakMap`) so large-document subslices survive across turns,
+// while short (`<= 64B`) `bstr_bytes` views use the 8-slot `_bsrc_rk`/`_bsrc_rv`
+// ring to avoid per-string `WeakMap.set` C++ calls and GC ephemeron pressure.
 globalThis.__rt._bstr_src_tbl = null;
 let _bstr_src;
 let _bsrc_k;
 let _bsrc_v;
 let _bsrc_miss;
+let _bsrc_rk;
+let _bsrc_rv;
+let _bsrc_ri = 0;
+let _bsrc_dirty = false;
 let _has_bstr_of = false;
 const _bstr_empty = { $b: new Uint8Array(0), $o: 0, $l: 0 };
 
@@ -530,7 +678,15 @@ globalThis.__rt._bstr_memo_clear = () => {
   memo.bytes = 0;
   memo.huge.length = 0;
   memo.armed = false;
-  if (_has_bstr_of) _bsrc_k = _bsrc_v = _bsrc_miss = undefined;
+  if (_has_bstr_of) {
+    _bsrc_k = _bsrc_v = _bsrc_miss = undefined;
+    if (_bsrc_dirty) {
+      _bsrc_rk.fill(undefined);
+      _bsrc_rv.fill(undefined);
+      _bsrc_ri = 0;
+      _bsrc_dirty = false;
+    }
+  }
   if (_bsub_clear !== undefined) _bsub_clear();
 };
 
@@ -645,23 +801,26 @@ globalThis.__rt.bstr_bytes = (s) => {
     }
     return record;
   }
-  let bytes;
-  if (n >= 48 && _bstr_buf_from !== null) {
-    bytes = _bstr_buf_from(s);
-  } else {
-    bytes = new Uint8Array(n);
-    for (let i = 0; i < n; i++) bytes[i] = s.charCodeAt(i);
-  }
+  const bytes = new Uint8Array(n);
+  for (let i = 0; i < n; i++) bytes[i] = s.charCodeAt(i);
   if (globalThis.__rt._str_memo_tag !== null) {
     (globalThis.__rt._str_memo_bufs || (globalThis.__rt._str_memo_bufs = new WeakSet())).add(bytes);
   }
   record = { $b: bytes, $o: 0, $l: n };
   if (_has_bstr_of) {
-    (_bstr_src || (_bstr_src = new WeakMap())).set(bytes, s);
     _bsrc_k = bytes;
     _bsrc_v = s;
+    _bsrc_rk[_bsrc_ri] = bytes;
+    _bsrc_rv[_bsrc_ri] = s;
+    _bsrc_ri = (_bsrc_ri + 1) & 7;
+    _bsrc_dirty = true;
   }
-  _bstr_memo_put(memo.map, s, record, n);
+  if (memo.armed && memo.bytes + n <= memo.budget && n <= (memo.budget >>> 2)) {
+    memo.bytes += n;
+    memo.map.set(s, record);
+  } else {
+    _bstr_memo_put(memo.map, s, record, n);
+  }
   _bshort_k[h] = s;
   _bshort_v[h] = record;
   _bshort_dirty = true;
@@ -901,15 +1060,27 @@ globalThis.__rt.bstr_bytes_mut = (s) => {
 // code unit. A range of a memoized view is a slice of the string it came from.
 globalThis.__rt.bstr_of = (() => {
   _has_bstr_of = true;
+  _bsrc_rk = new Array(8);
+  _bsrc_rv = new Array(8);
   return (buf, off, len) => {
     // A zero length `str` reads nothing; its buffer may not exist at all.
     if (len === 0) return "";
-    if (_bstr_src !== undefined && typeof buf === "object" && buf !== null) {
+    if ((_bsrc_dirty || _bstr_src !== undefined) && typeof buf === "object" && buf !== null) {
       let src;
       if (buf === _bsrc_k) {
         src = _bsrc_v;
       } else if (buf !== _bsrc_miss) {
-        src = _bstr_src.get(buf);
+        if (_bsrc_dirty) {
+          for (let i = 0; i < 8; i++) {
+            if (_bsrc_rk[i] === buf) {
+              src = _bsrc_rv[i];
+              break;
+            }
+          }
+        }
+        if (src === undefined && _bstr_src !== undefined) {
+          src = _bstr_src.get(buf);
+        }
         if (src !== undefined) {
           _bsrc_k = buf;
           _bsrc_v = src;
@@ -1743,6 +1914,69 @@ globalThis.__rt.hstr_cmp = (a, b) => {
     }
   }
   return la < lb ? -1 : la > lb ? 1 : 0;
+};
+
+// utf8_byte_len(s): exact UTF-8 byte length of a well-formed UTF-16 string.
+// Fast paths return 0 for empty strings, `s.length` for short pure-ASCII strings
+// without leaving JS, and `Buffer.byteLength` on Node for long strings (> 64 units).
+globalThis.__rt.utf8_byte_len = (s) => {
+  const n = s.length;
+  if (n === 0) return 0;
+  if (n > 64 && _utf8_blen_buf !== null) return _utf8_blen_buf(s);
+  let i = 0;
+  if (n <= 64) {
+    let o = 0;
+    const n4 = n & ~3;
+    for (; i < n4; i += 4) {
+      o |= s.charCodeAt(i) | s.charCodeAt(i + 1) | s.charCodeAt(i + 2) | s.charCodeAt(i + 3);
+    }
+    for (; i < n; i++) o |= s.charCodeAt(i);
+    if (o < 128) return n;
+    i = 0;
+  } else {
+    while (i < n && s.charCodeAt(i) < 128) i++;
+    if (i === n) return n;
+  }
+  let bytes = i;
+  for (; i < n; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 0x80) {
+      bytes += 1;
+    } else if (c < 0x800) {
+      bytes += 2;
+    } else if ((c & 0xfc00) === 0xd800 && i + 1 < n && (s.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
+      bytes += 4;
+      i++;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+};
+const _utf8_blen_buf =
+  typeof Buffer === "function" && typeof Buffer.byteLength === "function"
+    ? (s) => Buffer.byteLength(s, "utf8")
+    : null;
+
+// utf8_cmp_utf16(a, b): exact Rust UTF-8 byte-order comparison over well-formed UTF-16.
+// Remaps BMP 0xE000..=0xFFFF below astral surrogates 0xD800..=0xDFFF so U+E000..=U+FFFF
+// sorts before U+10000..=U+10FFFF, matching UTF-8 byte order for every valid Unicode string.
+globalThis.__rt.utf8_cmp_utf16 = (a, b) => {
+  if (a === b) return 0;
+  const la = a.length;
+  const lb = b.length;
+  const n = la < lb ? la : lb;
+  for (let i = 0; i < n; i++) {
+    const ca = a.charCodeAt(i);
+    const cb = b.charCodeAt(i);
+    if (ca !== cb) {
+      if ((ca | cb) < 0xd800) return ca < cb ? -1 : 1;
+      const ka = ca >= 0xe000 ? ca - 0x0800 : ca >= 0xd800 ? ca + 0x2000 : ca;
+      const kb = cb >= 0xe000 ? cb - 0x0800 : cb >= 0xd800 ? cb + 0x2000 : cb;
+      return ka < kb ? -1 : 1;
+    }
+  }
+  return la < lb ? -1 : 1;
 };
 
 // Validates a `&[u16]` slice (returns `null` on any lone surrogate) and yields a

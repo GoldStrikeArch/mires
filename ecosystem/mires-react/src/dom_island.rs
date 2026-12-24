@@ -37,6 +37,7 @@ pub fn dom_island_available() -> bool {
     }
     #[cfg(all(mires, not(debug_assertions), not(feature = "browser-dom-only")))]
     {
+        #[cfg(feature = "ssr")]
         if crate::ssr::is_ssr_active() {
             return false;
         }

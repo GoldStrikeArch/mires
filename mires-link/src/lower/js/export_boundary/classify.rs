@@ -1061,9 +1061,11 @@ fn classify_enum_node<'a>(
     let has_schema = has_export_schema(cx, key_ty);
     match repr {
         EnumRepr::Wire(mires_object::jir::types::WireEnumRepr::State)
-        | EnumRepr::Specialized(mires_object::jir::types::SpecializedEnumRepr::ErrBox { .. }) => {
-            MarshalPlan::Identity
-        }
+        | EnumRepr::Specialized(
+            mires_object::jir::types::SpecializedEnumRepr::ErrBox { .. }
+            | mires_object::jir::types::SpecializedEnumRepr::TypeofUnion(_)
+            | mires_object::jir::types::SpecializedEnumRepr::TaggedInt(_),
+        ) => MarshalPlan::Identity,
         EnumRepr::Wire(
             mires_object::jir::types::WireEnumRepr::Number { .. }
             | mires_object::jir::types::WireEnumRepr::Tag { fieldless: true },
@@ -1084,7 +1086,8 @@ fn classify_enum_node<'a>(
         }
         EnumRepr::Specialized(
             mires_object::jir::types::SpecializedEnumRepr::NullNiche { .. }
-            | mires_object::jir::types::SpecializedEnumRepr::SentinelNiche { .. },
+            | mires_object::jir::types::SpecializedEnumRepr::SentinelNiche { .. }
+            | mires_object::jir::types::SpecializedEnumRepr::ZeroNicheU32 { .. },
         ) => {
             if has_schema || custom_tag.is_some() {
                 return MarshalPlan::EnumTagged {

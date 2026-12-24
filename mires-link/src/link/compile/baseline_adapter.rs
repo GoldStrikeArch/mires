@@ -16,6 +16,7 @@ use crate::lower::js::unsize::VtableIndex;
 use crate::lower::StrWireRepr;
 use crate::opts::Opts;
 use crate::plan::abi_flat::AbiPlan;
+use crate::plan::flat_fields::FlatFieldsPlan;
 use crate::plan::flat_i64_array::FlatI64ArrayPlan;
 use crate::plan::native_types::ReprOutcome;
 use crate::plan::pod_flat::PodFlatPlan;
@@ -149,6 +150,7 @@ impl crate::link::partition::BaselineLowerer for DriverBaselineRunner {
             opts,
             items: &items,
             drop_glue: &drop_glue,
+            vec_oob_asserts: crate::lower::js::host::EMPTY_VEC_OOB_ASSERTS,
             vtables: &vtables,
             byte_views: ByteViewPlan::default(),
             heap: &default_heap,
@@ -192,6 +194,7 @@ impl crate::link::partition::BaselineLowerer for DriverBaselineRunner {
             opts: input.opts,
             items: &items,
             drop_glue: &drop_glue,
+            vec_oob_asserts: crate::lower::js::host::EMPTY_VEC_OOB_ASSERTS,
             vtables: &vtables,
             byte_views: ByteViewPlan::default(),
             heap: &default_heap,
@@ -241,6 +244,7 @@ impl crate::link::partition::BaselineLowerer for DriverBaselineRunner {
             opts,
             items: &items,
             drop_glue: &drop_glue,
+            vec_oob_asserts: crate::lower::js::host::EMPTY_VEC_OOB_ASSERTS,
             vtables: &vtables,
             byte_views: ByteViewPlan::default(),
             heap: &default_heap,
@@ -445,6 +449,7 @@ fn build_baseline_fallback_funcs(
                 opts: bcx.opts,
                 items: items_idx,
                 drop_glue: drop_glue_idx,
+                vec_oob_asserts: crate::lower::js::host::EMPTY_VEC_OOB_ASSERTS,
                 vtables: vtables_idx,
                 byte_views: bcx.heap_state.byte_views,
                 heap: &bcx.heap_state.heap,
@@ -494,6 +499,7 @@ fn build_baseline_fallback_funcs(
                     opts: bcx.opts,
                     items: items_idx,
                     drop_glue: drop_glue_idx,
+                    vec_oob_asserts: crate::lower::js::host::EMPTY_VEC_OOB_ASSERTS,
                     vtables: vtables_idx,
                     byte_views: bcx.heap_state.byte_views,
                     heap: &bcx.heap_state.heap,
@@ -523,6 +529,7 @@ fn build_baseline_fallback_funcs(
                     opts: bcx.opts,
                     items: items_idx,
                     drop_glue: drop_glue_idx,
+                    vec_oob_asserts: crate::lower::js::host::EMPTY_VEC_OOB_ASSERTS,
                     vtables: vtables_idx,
                     byte_views: bcx.heap_state.byte_views,
                     heap: &bcx.heap_state.heap,
@@ -765,7 +772,7 @@ fn lower_partition_miss_batch(
     } = input;
 
     let miss_set: BTreeSet<JsName> = miss_offered.iter().cloned().collect();
-    let (mut items_idx, mut drop_glue_idx, mut vtables_idx, core_crate_ids) =
+    let (mut items_idx, mut drop_glue_idx, mut vtables_idx, vec_oob_asserts, core_crate_ids) =
         build_scoped_indexes_for_dev(table, live, miss_offered);
     let heap_state = HeapSnapshot::conservative_dev(plan.fat_str);
 
@@ -823,6 +830,7 @@ fn lower_partition_miss_batch(
     let empty_soa = SoaPlan::default();
     let empty_pod_flat = PodFlatPlan::default();
     let empty_flat_i64_array = FlatI64ArrayPlan::default();
+    let empty_flat_fields = FlatFieldsPlan::default();
     let str_region = InstalledStrRegion::uniform(plan.fat_str);
     let empty_fat_str_opt = FatStrOptCtx::default();
 
@@ -845,6 +853,7 @@ fn lower_partition_miss_batch(
         opts,
         items: &items_idx,
         drop_glue: &drop_glue_idx,
+        vec_oob_asserts: &vec_oob_asserts,
         vtables: &vtables_idx,
         byte_views: heap_state.byte_views,
         heap: &heap_state.heap,
@@ -865,6 +874,7 @@ fn lower_partition_miss_batch(
             soa: &empty_soa,
             pod_flat: &empty_pod_flat,
             flat_i64_array: &empty_flat_i64_array,
+            flat_fields: &empty_flat_fields,
             str_region: &str_region,
             effects: None,
             windowed_chunk_slice_params: &heap_state.windowed_chunk_slice_params,
@@ -906,9 +916,11 @@ fn lower_partition_miss_batch(
             &EnumClonePlans {
                 pod_flat: Some(&empty_pod_flat),
                 flat_i64_array: Some(&empty_flat_i64_array),
+                flat_fields: Some(&empty_flat_fields),
                 split_i64_fields: None,
                 soa: None,
                 native_map_iters: None,
+                string_capacity_observed: Some(heap_state.heap.string_capacity_observed()),
             },
         );
     }

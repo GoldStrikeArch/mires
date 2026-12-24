@@ -11,6 +11,12 @@ use super::super::value;
 use super::super::{decline, JsCx, Res};
 use super::spill_name_of;
 
+struct ProjectedTaggedConstruct {
+    setups: Vec<Expr>,
+    tag: Expr,
+    writes: Vec<(u32, Expr)>,
+}
+
 fn err_ty_may_hold_object(
     table: &mires_object::jir::types::TypeTable,
     ty: mires_object::jir::semantic::TypeId,
@@ -25,7 +31,14 @@ fn err_ty_may_hold_object(
             | mires_object::jir::types::TypeKind::Char
             | mires_object::jir::types::TypeKind::Integer { .. }
             | mires_object::jir::types::TypeKind::Float(..)
-    ) || table.is_primitive_enum(peeled))
+    ) || table.is_primitive_enum(peeled)
+        || matches!(
+            table.enum_repr(peeled),
+            Some(mires_object::jir::types::EnumRepr::Specialized(
+                mires_object::jir::types::SpecializedEnumRepr::ZeroNicheU32 { .. }
+                    | mires_object::jir::types::SpecializedEnumRepr::TaggedInt(_)
+            ))
+        ))
 }
 
 /// Matches an `Err` arm whose sole observable action is forwarding `ev` straight to
@@ -88,6 +101,9 @@ impl<'a> JsCx<'a> {
                 super::super::FlatVirtualCallShape::ByValueOptRef(shape) => {
                     self.by_value_opt_ref_call_stmts(op, shape).map(Some)
                 }
+                super::super::FlatVirtualCallShape::Tagged(shape) => {
+                    self.tagged_call_stmts(op, shape).map(Some)
+                }
             };
         }
         if let OpKind::Drop {
@@ -104,6 +120,7 @@ impl<'a> JsCx<'a> {
                         super::super::SpecialValueRepr::VirtualSentinel(_)
                             | super::super::SpecialValueRepr::VirtualNicheProduct(_)
                             | super::super::SpecialValueRepr::VirtualByValueOptRef(_)
+                            | super::super::SpecialValueRepr::VirtualTagged(_)
                     )
                 ) {
                     return Ok(Some(Vec::new()));
@@ -196,6 +213,27 @@ impl<'a> JsCx<'a> {
                         let shape = vb.shape;
                         return self
                             .emit_construct_virtual_by_value_opt_ref(&val_var, shape, op)
+                            .map(Some);
+                    }
+                    _ => {}
+                },
+            },
+            Some(super::super::SpecialValueRepr::VirtualTagged(vt)) => match &vt.rep {
+                super::super::VirtualTaggedRep::InlineAlias(_)
+                | super::super::VirtualTaggedRep::InlineConstruct => {
+                    return Ok(Some(Vec::new()));
+                }
+                super::super::VirtualTaggedRep::Slot { lane_vars } => match &op.kind {
+                    OpKind::Move(src) | OpKind::Copy(src) => {
+                        let lane_vars = lane_vars.clone();
+                        return self.emit_assign_virtual_tagged(&lane_vars, *src).map(Some);
+                    }
+                    OpKind::Aggregate { .. }
+                    | OpKind::Const(mires_object::jir::semantic::ConstTree::Variant { .. }) => {
+                        let lane_vars = lane_vars.clone();
+                        let shape = vt.shape.clone();
+                        return self
+                            .emit_construct_virtual_tagged(&lane_vars, &shape, op)
                             .map(Some);
                     }
                     _ => {}
@@ -2218,5 +2256,3215 @@ impl<'a> JsCx<'a> {
                 }))
             }
         }
+    }
+
+    /// Groups physical payload slot indices (`0..shape.payload_lanes`) by their sorted active
+    /// variant set, optionally restricting to slots that may hold GC-managed JS heap objects.
+    fn grouped_tagged_payload_slots(
+        shape: &crate::plan::abi_flat::TaggedShape,
+        gc_only: bool,
+    ) -> std::collections::BTreeMap<Vec<u32>, Vec<u32>> {
+        let mut groups: std::collections::BTreeMap<Vec<u32>, Vec<u32>> =
+            std::collections::BTreeMap::new();
+        for slot_idx in 0..shape.payload_lanes {
+            if gc_only && !shape.slot_may_hold_object(slot_idx) {
+                continue;
+            }
+            let active = shape.active_variants_for_slot(slot_idx);
+            if !active.is_empty() {
+                groups.entry(active).or_default().push(slot_idx);
+            }
+        }
+        groups
+    }
+
+    /// Lowers a direct call to a small 2..=4-variant `TaggedShape` callee: captures `TAG` and
+    /// active payload slots into a virtual carrier on the unboxed path (clearing GC-holding spill
+    /// globals to `undefined` only on active variants), materializes the exact per-variant
+    /// canonical enum object at escaping call sites, or clears GC-holding spill globals when the
+    /// result is discarded.
+    fn tagged_call_stmts(
+        &mut self,
+        op: &Op,
+        shape: &crate::plan::abi_flat::TaggedShape,
+    ) -> Res<Vec<Stmt>> {
+        let (mut out, call_expr) = match self.lower_call_like(op)? {
+            Lowered::Done(stmts) => return Ok(stmts),
+            Lowered::Value(prelude, value) => (prelude, value),
+            _ => {
+                return Err(decline(
+                    OpClass::Call,
+                    "virtual tagged call did not produce a JS call expression",
+                ));
+            }
+        };
+        let total_variants = value::enum_variants(self.table, shape.ty).len();
+        if let Some(result) = op.result {
+            if let Some(vt) = self.virtual_tagged(result) {
+                let super::super::VirtualTaggedRep::Slot { lane_vars } = vt.rep else {
+                    return Err(decline(
+                        OpClass::Call,
+                        "virtual tagged call result has no backing slot",
+                    ));
+                };
+                out.push(jsast::assign_stmt(
+                    jsast::AssignTarget::ident(lane_vars[0].clone()),
+                    call_expr,
+                ));
+                let tag_id = jsast::id(lane_vars[0].clone());
+                let groups = Self::grouped_tagged_payload_slots(shape, false);
+                for (active, slots) in groups {
+                    let mut body = Vec::with_capacity(slots.len() * 2);
+                    for slot_idx in slots {
+                        let spill_name = spill_name_of(self.spills(), slot_idx + 1);
+                        body.push(jsast::assign_stmt(
+                            jsast::AssignTarget::ident(lane_vars[1 + slot_idx as usize].clone()),
+                            jsast::id(spill_name.clone()),
+                        ));
+                        if shape.slot_may_hold_object(slot_idx) {
+                            body.push(jsast::assign_stmt(
+                                jsast::AssignTarget::ident(spill_name),
+                                jsast::undefined(),
+                            ));
+                        }
+                    }
+                    if active.len() == total_variants {
+                        out.extend(body);
+                    } else {
+                        let Some(cond) = value::tagged_variants_present_cond(
+                            self.table,
+                            self.interns,
+                            shape.ty,
+                            &tag_id,
+                            &active,
+                        ) else {
+                            return Err(decline(
+                                OpClass::Call,
+                                "virtual tagged call active-variant guard failed",
+                            ));
+                        };
+                        out.push(jsast::if_(cond, body));
+                    }
+                }
+                return Ok(out);
+            }
+            let dst = if self.is_inline(result) {
+                let tmp_out = self.alloc_temp();
+                self.cache_expr(result, jsast::id(tmp_out.clone()));
+                Some(tmp_out)
+            } else {
+                self.name_of(result).map(str::to_owned)
+            };
+            if let Some(dst) = dst {
+                let (bind_tag, raw_tag) = self.temp(call_expr);
+                out.push(bind_tag);
+                let mut variant_bodies: Vec<Vec<Stmt>> = Vec::with_capacity(total_variants);
+                for variant in 0..total_variants as u32 {
+                    let mut case_stmts = Vec::new();
+                    let mut payloads = Vec::with_capacity(shape.payload_lanes as usize);
+                    for slot_idx in 0..shape.payload_lanes {
+                        if shape.active_variants_for_slot(slot_idx).contains(&variant) {
+                            let spill_name = spill_name_of(self.spills(), slot_idx + 1);
+                            let (bind_slot, slot_id) = self.temp(jsast::id(spill_name.clone()));
+                            case_stmts.push(bind_slot);
+                            if shape.slot_may_hold_object(slot_idx) {
+                                case_stmts.push(jsast::assign_stmt(
+                                    jsast::AssignTarget::ident(spill_name),
+                                    jsast::undefined(),
+                                ));
+                            }
+                            payloads.push(slot_id);
+                        } else {
+                            payloads.push(jsast::undefined());
+                        }
+                    }
+                    let Some(obj) = value::tagged_variant_canonical_value(
+                        self.table,
+                        self.interns,
+                        shape,
+                        variant,
+                        &payloads,
+                        self.opts.is_optimized(),
+                    ) else {
+                        return Err(decline(
+                            OpClass::Call,
+                            "virtual tagged canonical escaping materialization failed",
+                        ));
+                    };
+                    case_stmts.push(jsast::assign_stmt(
+                        jsast::AssignTarget::ident(dst.clone()),
+                        obj,
+                    ));
+                    variant_bodies.push(case_stmts);
+                }
+                if total_variants == 2 {
+                    let Some(tag0) = value::variant_tag(self.table, self.interns, shape.ty, 0)
+                    else {
+                        return Err(decline(
+                            OpClass::Call,
+                            "virtual tagged canonical escaping variant 0 tag missing",
+                        ));
+                    };
+                    let mut iter = variant_bodies.into_iter();
+                    let then_stmts = iter.next().expect("2 variants");
+                    let else_stmts = iter.next().expect("2 variants");
+                    out.push(jsast::if_else(
+                        jsast::binary(BinOp::StrictEq, raw_tag, tag0),
+                        then_stmts,
+                        else_stmts,
+                    ));
+                } else {
+                    let mut cases = Vec::with_capacity(total_variants);
+                    let last = total_variants - 1;
+                    for (variant, mut body) in variant_bodies.into_iter().enumerate() {
+                        body.push(Stmt::Break(None));
+                        if variant == last {
+                            cases.push(jsast::default_case(body));
+                        } else {
+                            let Some(tag_v) = value::variant_tag(
+                                self.table,
+                                self.interns,
+                                shape.ty,
+                                variant as u32,
+                            ) else {
+                                return Err(decline(
+                                    OpClass::Call,
+                                    "virtual tagged canonical escaping variant tag missing",
+                                ));
+                            };
+                            cases.push(jsast::case(tag_v, body));
+                        }
+                    }
+                    out.push(jsast::switch(raw_tag, cases));
+                }
+                return Ok(out);
+            }
+        }
+        // Discarded result: clear any GC-holding spill registers on their active variants.
+        let groups = Self::grouped_tagged_payload_slots(shape, true);
+        if groups.is_empty() {
+            out.push(jsast::expr_stmt(call_expr));
+        } else if groups.len() == 1
+            && groups
+                .keys()
+                .next()
+                .is_some_and(|active| active.len() == total_variants)
+        {
+            out.push(jsast::expr_stmt(call_expr));
+            for slot_idx in groups.into_values().next().expect("len == 1") {
+                out.push(jsast::assign_stmt(
+                    jsast::AssignTarget::ident(spill_name_of(self.spills(), slot_idx + 1)),
+                    jsast::undefined(),
+                ));
+            }
+        } else {
+            let (bind_tag, raw_tag) = self.temp(call_expr);
+            out.push(bind_tag);
+            for (active, slots) in groups {
+                let clear_stmts: Vec<Stmt> = slots
+                    .into_iter()
+                    .map(|slot_idx| {
+                        jsast::assign_stmt(
+                            jsast::AssignTarget::ident(spill_name_of(self.spills(), slot_idx + 1)),
+                            jsast::undefined(),
+                        )
+                    })
+                    .collect();
+                if active.len() == total_variants {
+                    out.extend(clear_stmts);
+                } else {
+                    let Some(cond) = value::tagged_variants_present_cond(
+                        self.table,
+                        self.interns,
+                        shape.ty,
+                        &raw_tag,
+                        &active,
+                    ) else {
+                        return Err(decline(
+                            OpClass::Call,
+                            "virtual tagged discarded-call GC guard failed",
+                        ));
+                    };
+                    out.push(jsast::if_(cond, clear_stmts));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Extracts `(variant, field_exprs)` from a virtual `Aggregate` or `Const(Variant)` op for a
+    /// small `TaggedShape`.
+    fn extract_tagged_construct(
+        &mut self,
+        shape: &crate::plan::abi_flat::TaggedShape,
+        op: &Op,
+    ) -> Res<(u32, Vec<Expr>)> {
+        let variants = value::enum_variants(self.table, shape.ty);
+        match &op.kind {
+            OpKind::Aggregate {
+                variant, fields, ..
+            } => {
+                let Some(vdesc) = variants.get(*variant as usize) else {
+                    return Err(decline(
+                        OpClass::Rvalue,
+                        "virtual tagged aggregate variant out of range",
+                    ));
+                };
+                if fields.len() < vdesc.fields.len() {
+                    return Err(decline(
+                        OpClass::Rvalue,
+                        "virtual tagged aggregate field count mismatch",
+                    ));
+                }
+                let mut field_exprs = Vec::with_capacity(vdesc.fields.len());
+                for (fi, fdesc) in vdesc.fields.iter().enumerate() {
+                    if self.table.is_zst(fdesc.ty) {
+                        field_exprs.push(jsast::undefined());
+                    } else {
+                        field_exprs.push(self.expr_of(fields[fi])?);
+                    }
+                }
+                Ok((*variant, field_exprs))
+            }
+            OpKind::Const(mires_object::jir::semantic::ConstTree::Variant { variant, fields }) => {
+                let vi = variant.as_u32();
+                let Some(vdesc) = variants.get(vi as usize) else {
+                    return Err(decline(
+                        OpClass::Constant,
+                        "virtual tagged constant variant out of range",
+                    ));
+                };
+                if fields.len() < vdesc.fields.len() {
+                    return Err(decline(
+                        OpClass::Constant,
+                        "virtual tagged constant field count mismatch",
+                    ));
+                }
+                let mut field_exprs = Vec::with_capacity(vdesc.fields.len());
+                for (fi, fdesc) in vdesc.fields.iter().enumerate() {
+                    if self.table.is_zst(fdesc.ty) {
+                        field_exprs.push(jsast::undefined());
+                    } else {
+                        field_exprs.push(self.const_expr(&fields[fi], fdesc.ty)?);
+                    }
+                }
+                Ok((vi, field_exprs))
+            }
+            _ => Err(decline(
+                OpClass::Rvalue,
+                "expected Aggregate or Const(Variant) for virtual tagged construct",
+            )),
+        }
+    }
+
+    /// Safely projects `(variant, field_exprs)` into `(setups, tag, slot_writes)` while binding
+    /// any non-duplicable multi-lane field expression once before projecting its components.
+    fn project_tagged_construct_writes(
+        &mut self,
+        shape: &crate::plan::abi_flat::TaggedShape,
+        variant: u32,
+        mut field_exprs: Vec<Expr>,
+    ) -> Res<ProjectedTaggedConstruct> {
+        let variants = value::enum_variants(self.table, shape.ty);
+        let Some(vdesc) = variants.get(variant as usize) else {
+            return Err(decline(
+                OpClass::Rvalue,
+                "virtual tagged construct variant out of range",
+            ));
+        };
+        let mut setups = Vec::new();
+        for (fi, fdesc) in vdesc.fields.iter().enumerate() {
+            if self.table.is_zst(fdesc.ty)
+                || matches!(fdesc.key, mires_object::jir::types::FieldKey::Transparent)
+            {
+                continue;
+            }
+            let Some(lane) = shape.lane_for_field(self.table, variant, fi as u32) else {
+                return Err(decline(
+                    OpClass::Rvalue,
+                    "virtual tagged construct lane lookup failed",
+                ));
+            };
+            if lane.node.fields() > 1 {
+                let keys = value::niche_payload_keys(
+                    self.table,
+                    self.interns,
+                    &crate::plan::abi_flat::NichePayloadShape::Product(lane.node.clone()),
+                )
+                .unwrap_or_default();
+                let reads: Vec<&str> = keys.iter().map(String::as_str).collect();
+                let expr = std::mem::replace(&mut field_exprs[fi], jsast::undefined());
+                let (setup, safe) = self.reread(expr, &reads);
+                if let Some(setup) = setup {
+                    setups.push(setup);
+                }
+                field_exprs[fi] = safe;
+            }
+        }
+        let Some((tag, writes)) = value::tagged_construct_slot_writes(
+            self.table,
+            self.interns,
+            shape,
+            variant,
+            &field_exprs,
+        ) else {
+            return Err(decline(
+                OpClass::Rvalue,
+                "virtual tagged construct projection failed",
+            ));
+        };
+        Ok(ProjectedTaggedConstruct {
+            setups,
+            tag,
+            writes,
+        })
+    }
+
+    /// Writes a constructed variant directly into virtual `TaggedShape` slot `dst_lanes`.
+    fn emit_construct_virtual_tagged(
+        &mut self,
+        dst_lanes: &[String],
+        shape: &crate::plan::abi_flat::TaggedShape,
+        op: &Op,
+    ) -> Res<Vec<Stmt>> {
+        let (variant, field_exprs) = self.extract_tagged_construct(shape, op)?;
+        let ProjectedTaggedConstruct {
+            setups,
+            tag,
+            writes,
+        } = self.project_tagged_construct_writes(shape, variant, field_exprs)?;
+        let mut assignments: Vec<(String, Expr)> = Vec::with_capacity(1 + writes.len());
+        assignments.push((dst_lanes[0].clone(), tag));
+        for (slot_idx, expr) in writes {
+            let Some(dst) = dst_lanes.get(1 + slot_idx as usize) else {
+                return Err(decline(
+                    OpClass::Rvalue,
+                    "virtual tagged construct slot index out of range",
+                ));
+            };
+            assignments.push((dst.clone(), expr));
+        }
+        let mut stmts = Vec::with_capacity(setups.len() + assignments.len() * 2);
+        for setup in setups {
+            stmts.push(jsast::expr_stmt(setup));
+        }
+        for j in 1..assignments.len() {
+            if assignments[..j]
+                .iter()
+                .any(|(d, _)| super::super::ast_util::expr_mentions_ident(&assignments[j].1, d))
+            {
+                let tmp = self.alloc_temp();
+                let expr = std::mem::replace(&mut assignments[j].1, jsast::id(tmp.clone()));
+                stmts.push(jsast::assign_stmt(jsast::AssignTarget::ident(tmp), expr));
+            }
+        }
+        for (dst, expr) in assignments {
+            stmts.push(jsast::assign_stmt(jsast::AssignTarget::ident(dst), expr));
+        }
+        Ok(stmts)
+    }
+
+    /// Copies a virtual `TaggedShape` value `src` into `dst_lanes`.
+    pub(super) fn emit_assign_virtual_tagged(
+        &mut self,
+        dst_lanes: &[String],
+        src: ValueId,
+    ) -> Res<Vec<Stmt>> {
+        let resolved = self.resolve_virtual_tagged(src);
+        let Some(vt) = self.virtual_tagged(resolved) else {
+            return Err(decline(
+                OpClass::Terminator,
+                "virtual tagged assignment source is not virtual",
+            ));
+        };
+        match vt.rep {
+            super::super::VirtualTaggedRep::InlineConstruct => {
+                let Some(def) = self.def_of(resolved) else {
+                    return Err(decline(
+                        OpClass::Rvalue,
+                        "inline virtual tagged construct has no defining op",
+                    ));
+                };
+                self.emit_construct_virtual_tagged(dst_lanes, &vt.shape, def)
+            }
+            super::super::VirtualTaggedRep::Slot { lane_vars } => {
+                let mut stmts = Vec::with_capacity(dst_lanes.len());
+                for (dst, src_var) in dst_lanes.iter().zip(lane_vars.iter()) {
+                    if dst != src_var {
+                        stmts.push(jsast::assign_stmt(
+                            jsast::AssignTarget::ident(dst.clone()),
+                            jsast::id(src_var.clone()),
+                        ));
+                    }
+                }
+                Ok(stmts)
+            }
+            super::super::VirtualTaggedRep::InlineAlias(_) => unreachable!("resolved above"),
+        }
+    }
+
+    /// Parks the pending return payload for a callee returning a small virtualized `TaggedShape`.
+    pub(super) fn prepare_tagged_return(
+        &mut self,
+        v: ValueId,
+        shape: crate::plan::abi_flat::TaggedShape,
+    ) -> Res<super::super::PendingTaggedReturn> {
+        if let Some(vt) = self.virtual_tagged(v) {
+            if vt.shape == shape {
+                let resolved = self.resolve_virtual_tagged(v);
+                let vt = self.virtual_tagged(resolved).expect("checked");
+                return match vt.rep {
+                    super::super::VirtualTaggedRep::InlineConstruct => {
+                        let Some(def) = self.def_of(resolved) else {
+                            return Err(decline(
+                                OpClass::Terminator,
+                                "inline virtual tagged return construct has no defining op",
+                            ));
+                        };
+                        let (variant, field_exprs) = self.extract_tagged_construct(&shape, def)?;
+                        Ok(super::super::PendingTaggedReturn::Construct {
+                            variant,
+                            field_exprs,
+                            shape,
+                        })
+                    }
+                    super::super::VirtualTaggedRep::Slot { lane_vars } => {
+                        Ok(super::super::PendingTaggedReturn::Virtual {
+                            lanes: lane_vars.into_iter().map(jsast::id).collect(),
+                            shape,
+                        })
+                    }
+                    super::super::VirtualTaggedRep::InlineAlias(_) => {
+                        unreachable!("resolved above")
+                    }
+                };
+            }
+        }
+        Ok(super::super::PendingTaggedReturn::Canonical {
+            value: self.expr_of(v)?,
+            shape,
+        })
+    }
+
+    /// Emits `return` for a callee returning a small virtualized `TaggedShape`, writing only
+    /// active payload spill slots so unit variants do zero spill writes and inactive GC slots are
+    /// never leaked into module-scope spill globals.
+    pub(super) fn emit_tagged_return(
+        &mut self,
+        pending: super::super::PendingTaggedReturn,
+    ) -> Res<Stmt> {
+        match pending {
+            super::super::PendingTaggedReturn::Construct {
+                variant,
+                field_exprs,
+                shape,
+            } => {
+                let ProjectedTaggedConstruct {
+                    setups,
+                    mut tag,
+                    mut writes,
+                } = self.project_tagged_construct_writes(&shape, variant, field_exprs)?;
+                if writes.is_empty() {
+                    if setups.is_empty() {
+                        return Ok(jsast::ret(tag));
+                    }
+                    let mut seq = setups;
+                    seq.push(tag);
+                    return Ok(jsast::ret(jsast::seq(seq)));
+                }
+                let spill_names: Vec<String> = writes
+                    .iter()
+                    .map(|(slot_idx, _)| spill_name_of(self.spills(), *slot_idx + 1))
+                    .collect();
+                let mut pre_assigns = Vec::new();
+                for j in 1..writes.len() {
+                    if spill_names[..j]
+                        .iter()
+                        .any(|s| super::super::ast_util::expr_mentions_ident(&writes[j].1, s))
+                    {
+                        let tmp = self.alloc_temp();
+                        let expr = std::mem::replace(&mut writes[j].1, jsast::id(tmp.clone()));
+                        pre_assigns.push(jsast::assign(jsast::AssignTarget::ident(tmp), expr));
+                    }
+                }
+                if spill_names
+                    .iter()
+                    .any(|s| super::super::ast_util::expr_mentions_ident(&tag, s))
+                {
+                    let tmp = self.alloc_temp();
+                    let expr = std::mem::replace(&mut tag, jsast::id(tmp.clone()));
+                    pre_assigns.push(jsast::assign(jsast::AssignTarget::ident(tmp), expr));
+                }
+                let mut sequence =
+                    Vec::with_capacity(setups.len() + pre_assigns.len() + writes.len() + 1);
+                sequence.extend(setups);
+                sequence.extend(pre_assigns);
+                for (name, (_, payload)) in spill_names.into_iter().zip(writes) {
+                    sequence.push(jsast::assign(jsast::AssignTarget::ident(name), payload));
+                }
+                sequence.push(tag);
+                Ok(jsast::ret(jsast::seq(sequence)))
+            }
+            super::super::PendingTaggedReturn::Virtual { lanes, shape } => {
+                let total_variants = value::enum_variants(self.table, shape.ty).len();
+                let groups = Self::grouped_tagged_payload_slots(&shape, false);
+                if groups.is_empty() {
+                    return Ok(jsast::ret(lanes[0].clone()));
+                }
+                if groups.len() == 1 {
+                    let (active, slots) = groups.into_iter().next().expect("len == 1");
+                    if active.len() == total_variants {
+                        return Ok(jsast::ret(self.emit_flat_lane_return_seq(None, lanes)));
+                    }
+                    let Some(cond) = value::tagged_variants_present_cond(
+                        self.table,
+                        self.interns,
+                        shape.ty,
+                        &lanes[0],
+                        &active,
+                    ) else {
+                        return Err(decline(
+                            OpClass::Terminator,
+                            "virtual tagged return active-variant guard failed",
+                        ));
+                    };
+                    let mut active_seq = Vec::with_capacity(slots.len() + 1);
+                    for slot_idx in slots {
+                        active_seq.push(jsast::assign(
+                            jsast::AssignTarget::ident(spill_name_of(self.spills(), slot_idx + 1)),
+                            lanes[1 + slot_idx as usize].clone(),
+                        ));
+                    }
+                    active_seq.push(lanes[0].clone());
+                    return Ok(jsast::ret(jsast::cond(
+                        cond,
+                        jsast::seq(active_seq),
+                        lanes[0].clone(),
+                    )));
+                }
+                let mut seq = Vec::with_capacity(groups.len() + 1);
+                for (active, slots) in groups {
+                    let mut assigns: Vec<Expr> = slots
+                        .into_iter()
+                        .map(|slot_idx| {
+                            jsast::assign(
+                                jsast::AssignTarget::ident(spill_name_of(
+                                    self.spills(),
+                                    slot_idx + 1,
+                                )),
+                                lanes[1 + slot_idx as usize].clone(),
+                            )
+                        })
+                        .collect();
+                    if active.len() == total_variants {
+                        seq.extend(assigns);
+                    } else {
+                        let Some(cond) = value::tagged_variants_present_cond(
+                            self.table,
+                            self.interns,
+                            shape.ty,
+                            &lanes[0],
+                            &active,
+                        ) else {
+                            return Err(decline(
+                                OpClass::Terminator,
+                                "virtual tagged multi-group return guard failed",
+                            ));
+                        };
+                        let rhs = if assigns.len() == 1 {
+                            assigns.pop().expect("len == 1")
+                        } else {
+                            jsast::seq(assigns)
+                        };
+                        seq.push(jsast::binary(BinOp::And, cond, rhs));
+                    }
+                }
+                seq.push(lanes[0].clone());
+                Ok(jsast::ret(jsast::seq(seq)))
+            }
+            super::super::PendingTaggedReturn::Canonical { value, shape } => {
+                let Some(keys) = value::tagged_product_keys(self.table, self.interns, &shape)
+                else {
+                    return Err(decline(
+                        OpClass::Terminator,
+                        "canonical tagged return has an unprintable product shape",
+                    ));
+                };
+                let reads: Vec<&str> = keys.iter().map(String::as_str).collect();
+                let (setup, value) = self.reread(value, &reads);
+                let Some(mut lanes) =
+                    value::tagged_product_lanes(self.table, self.interns, &shape, value)
+                else {
+                    return Err(decline(
+                        OpClass::Terminator,
+                        "canonical tagged return lanes do not agree with its type",
+                    ));
+                };
+                let total_variants = value::enum_variants(self.table, shape.ty).len();
+                let has_partial_gc = (0..shape.payload_lanes).any(|s| {
+                    shape.slot_may_hold_object(s)
+                        && shape.active_variants_for_slot(s).len() < total_variants
+                });
+                if !has_partial_gc {
+                    return Ok(jsast::ret(self.emit_flat_lane_return_seq(setup, lanes)));
+                }
+                let groups = Self::grouped_tagged_payload_slots(&shape, false);
+                let mut seq = Vec::new();
+                if let Some(setup) = setup {
+                    seq.push(setup);
+                }
+                let tag_expr = std::mem::replace(&mut lanes[0], jsast::undefined());
+                let tag_id = if matches!(tag_expr, Expr::Ident(_)) {
+                    tag_expr
+                } else {
+                    let tmp = self.alloc_temp();
+                    seq.push(jsast::assign(
+                        jsast::AssignTarget::ident(tmp.clone()),
+                        tag_expr,
+                    ));
+                    jsast::id(tmp)
+                };
+                let mut written_spills: Vec<String> = Vec::new();
+                for (active, slots) in groups {
+                    let mut group_spills = Vec::with_capacity(slots.len());
+                    let mut group_exprs = Vec::with_capacity(slots.len());
+                    for slot_idx in slots {
+                        let spill_name = spill_name_of(self.spills(), slot_idx + 1);
+                        let mut payload = std::mem::replace(
+                            &mut lanes[1 + slot_idx as usize],
+                            jsast::undefined(),
+                        );
+                        if written_spills
+                            .iter()
+                            .chain(group_spills.iter())
+                            .any(|s| super::super::ast_util::expr_mentions_ident(&payload, s))
+                        {
+                            let tmp = self.alloc_temp();
+                            let expr = std::mem::replace(&mut payload, jsast::id(tmp.clone()));
+                            seq.push(jsast::assign(jsast::AssignTarget::ident(tmp), expr));
+                        }
+                        group_spills.push(spill_name);
+                        group_exprs.push(payload);
+                    }
+                    let mut assigns: Vec<Expr> = group_spills
+                        .iter()
+                        .cloned()
+                        .zip(group_exprs)
+                        .map(|(name, payload)| {
+                            jsast::assign(jsast::AssignTarget::ident(name), payload)
+                        })
+                        .collect();
+                    written_spills.extend(group_spills);
+                    if active.len() == total_variants {
+                        seq.extend(assigns);
+                    } else {
+                        let Some(cond) = value::tagged_variants_present_cond(
+                            self.table,
+                            self.interns,
+                            shape.ty,
+                            &tag_id,
+                            &active,
+                        ) else {
+                            return Err(decline(
+                                OpClass::Terminator,
+                                "canonical tagged return active-variant guard failed",
+                            ));
+                        };
+                        let rhs = if assigns.len() == 1 {
+                            assigns.pop().expect("len == 1")
+                        } else {
+                            jsast::seq(assigns)
+                        };
+                        seq.push(jsast::binary(BinOp::And, cond, rhs));
+                    }
+                }
+                seq.push(tag_id);
+                Ok(jsast::ret(jsast::seq(seq)))
+            }
+        }
+    }
+
+    /// Extends `VirtualTagged` carrier admission beyond `ensure_virtual_carriers` to cover
+    /// immutable field borrows (`if let Enum::Variant(ref x) = res` — both direct field borrows
+    /// and whole-enum immutable borrows projecting `[Deref, Downcast(v), Field(f)]`) whose uses
+    /// are strictly `Deref` or read-only `rc_direct` `rc_cell_ops` calls, as well as direct
+    /// `rc_direct` `OpKind::Drop` on `[Downcast(v), Field(f)]`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "extended VirtualTagged fixed-point carrier analysis with immutable field borrow and direct RcDrop auditing"
+    )]
+    pub(super) fn extend_virtual_tagged_carriers(
+        &mut self,
+    ) -> super::direct_rc::VirtualTaggedBorrowInfo {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        use mires_jir_ssa::repr::{Carrier, Proj, RBlockId, RCallee, RTerm};
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::semantic::{ConstTree, DropGlue, StandardOperation};
+
+        use super::direct_rc::{
+            is_readonly_or_drop_rc_op, VirtualTaggedBorrowInfo, VirtualTaggedFieldDrop,
+            VirtualTaggedFieldRoot,
+        };
+
+        self.ensure_virtual_carriers();
+        let Some(abi) = self.env.abi_plan() else {
+            return VirtualTaggedBorrowInfo::default();
+        };
+
+        let tagged_target = self
+            .env
+            .target_abi()
+            .and_then(|sig| sig.result.as_ref())
+            .and_then(|r| r.tagged())
+            .filter(|shape| shape.is_small_virtual_enum(self.env.table))
+            .cloned();
+        let mut tagged_calls = BTreeMap::new();
+        let mut tagged_relevant = BTreeMap::new();
+        if let Some(ref shape) = tagged_target {
+            tagged_relevant.insert(shape.ty, shape.clone());
+        }
+        if self.env.has_any_call() {
+            for block in &self.env.func.blocks {
+                for op in block.all_ops() {
+                    let OpKind::Call {
+                        callee: RCallee::Direct { item, .. },
+                        semantic,
+                        ..
+                    } = &op.kind
+                    else {
+                        continue;
+                    };
+                    if semantic.is_host() {
+                        continue;
+                    }
+                    let Some(shape) = abi
+                        .call_signature(*item)
+                        .and_then(|sig| sig.result.as_ref())
+                        .and_then(|r| r.tagged())
+                        .filter(|shape| shape.is_small_virtual_enum(self.env.table))
+                    else {
+                        continue;
+                    };
+                    tagged_relevant.insert(shape.ty, shape.clone());
+                    if let Some(res) = op.result {
+                        tagged_calls.insert(res, shape.clone());
+                    }
+                }
+            }
+        }
+        if tagged_relevant.is_empty() {
+            return VirtualTaggedBorrowInfo::default();
+        }
+
+        #[derive(Clone, Copy, Eq, PartialEq)]
+        enum VtCandKind {
+            Existing,
+            Call,
+            Phi,
+            Construct,
+            Alias(ValueId),
+        }
+
+        let variant_valid =
+            |shape: &crate::plan::abi_flat::TaggedShape, variant: u32, field_count: usize| {
+                value::enum_variants(self.env.table, shape.ty)
+                    .get(variant as usize)
+                    .is_some_and(|vdesc| vdesc.fields.len() <= field_count)
+            };
+        let has_slot_or_inline =
+            |v: ValueId| self.env.is_inline(v) || self.env.name_of(v).is_some();
+
+        let mut cands: BTreeMap<ValueId, (crate::plan::abi_flat::TaggedShape, VtCandKind)> =
+            BTreeMap::new();
+        let mut has_new_cand = false;
+
+        // Seed already-virtualized `VirtualTagged` values as `Existing` so new candidates can
+        // join with them without re-allocating or mutating existing slots.
+        for (v, _) in self.env.func.values.iter_enumerated() {
+            if let Some(super::super::SpecialValueRepr::VirtualTagged(vt)) =
+                self.state.special_value(v)
+            {
+                cands.insert(v, (vt.shape.clone(), VtCandKind::Existing));
+            }
+        }
+
+        for (res, shape) in tagged_calls {
+            if cands.contains_key(&res) || self.state.special_value(res).is_some() {
+                continue;
+            }
+            let Some(def) = self.env.func.values.get(res) else {
+                continue;
+            };
+            if def.ty == shape.ty
+                && def.carrier == Carrier::Baseline
+                && has_slot_or_inline(res)
+                && self.env.byte_view(res).is_none()
+            {
+                cands.insert(res, (shape, VtCandKind::Call));
+                has_new_cand = true;
+            }
+        }
+        for (block_id, block) in self.env.func.blocks.iter_enumerated() {
+            if block_id == RBlockId(0) {
+                continue;
+            }
+            for &param in &block.params {
+                if cands.contains_key(&param) || self.state.special_value(param).is_some() {
+                    continue;
+                }
+                let Some(def) = self.env.func.values.get(param) else {
+                    continue;
+                };
+                let Some(shape) = tagged_relevant.get(&def.ty) else {
+                    continue;
+                };
+                if def.carrier == Carrier::Baseline
+                    && !self.env.plan.physical_slices.contains(&param)
+                    && !self.env.plan.physical_slots.contains(&param)
+                    && self.env.byte_view(param).is_none()
+                    && self.env.name_of(param).is_some()
+                {
+                    cands.insert(param, (shape.clone(), VtCandKind::Phi));
+                    has_new_cand = true;
+                }
+            }
+        }
+        for block in &self.env.func.blocks {
+            for op in block.all_ops() {
+                let Some(res) = op.result else { continue };
+                if cands.contains_key(&res)
+                    || self.state.special_value(res).is_some()
+                    || !has_slot_or_inline(res)
+                    || self.env.byte_view(res).is_some()
+                {
+                    continue;
+                }
+                let Some(def) = self.env.func.values.get(res) else {
+                    continue;
+                };
+                if def.carrier != Carrier::Baseline {
+                    continue;
+                }
+                let Some(shape) = tagged_relevant.get(&def.ty) else {
+                    continue;
+                };
+                match &op.kind {
+                    OpKind::Aggregate {
+                        ty,
+                        variant,
+                        active_field: None,
+                        fields,
+                    } if *ty == shape.ty
+                        && variant_valid(shape, *variant, fields.len())
+                        && fields.iter().all(|&f| self.env.byte_view(f).is_none()) =>
+                    {
+                        cands.insert(res, (shape.clone(), VtCandKind::Construct));
+                        has_new_cand = true;
+                    }
+                    OpKind::Const(ConstTree::Variant { variant, fields })
+                        if variant_valid(shape, variant.as_u32(), fields.len()) =>
+                    {
+                        cands.insert(res, (shape.clone(), VtCandKind::Construct));
+                        has_new_cand = true;
+                    }
+                    OpKind::Move(src) => {
+                        cands.insert(res, (shape.clone(), VtCandKind::Alias(*src)));
+                        has_new_cand = true;
+                    }
+                    OpKind::Copy(src) if !shape.payload_needs_clone(self.env.table) => {
+                        cands.insert(res, (shape.clone(), VtCandKind::Alias(*src)));
+                        has_new_cand = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if !has_new_cand {
+            return VirtualTaggedBorrowInfo::default();
+        }
+
+        // Pre-index op and terminator uses across the function once.
+        let mut ops_by_val: BTreeMap<ValueId, Vec<(RBlockId, usize)>> = BTreeMap::new();
+        let mut term_uses: BTreeSet<ValueId> = BTreeSet::new();
+        let mut incoming: IndexVec<RBlockId, Vec<&[ValueId]>> =
+            IndexVec::from_elem(Vec::new(), self.env.func.blocks.len());
+        for (bi, block) in self.env.func.blocks.iter_enumerated() {
+            block.term.for_each_use(|v| {
+                term_uses.insert(v);
+            });
+            for (target_block, args) in block.term.edges() {
+                if let Some(slot) = incoming.get_mut(target_block) {
+                    slot.push(args);
+                }
+            }
+            for (oi, op) in block.all_ops().enumerate() {
+                op.kind.for_each_use(|v| {
+                    let list = ops_by_val.entry(v).or_default();
+                    if list.last().copied() != Some((bi, oi)) {
+                        list.push((bi, oi));
+                    }
+                });
+            }
+        }
+
+        let resolves_to_inline_construct = |mut v: ValueId,
+                                            cands: &BTreeMap<
+            ValueId,
+            (crate::plan::abi_flat::TaggedShape, VtCandKind),
+        >| {
+            for _ in 0..32 {
+                match cands.get(&v) {
+                    Some((_, VtCandKind::Construct)) => return self.env.is_inline(v),
+                    Some((_, VtCandKind::Alias(src))) if self.env.is_inline(v) => v = *src,
+                    _ => return false,
+                }
+            }
+            true
+        };
+
+        let parse_field_path = |path: &[Proj],
+                                require_leading_deref: bool|
+         -> Option<(u32, u32, mires_object::jir::semantic::TypeId)> {
+            let tail = if require_leading_deref {
+                let Some(Proj::Deref) = path.first() else {
+                    return None;
+                };
+                &path[1..]
+            } else {
+                path
+            };
+            match tail {
+                [Proj::Downcast { variant }, Proj::Field { field, ty }] => {
+                    Some((*variant, *field, *ty))
+                }
+                [Proj::Field { field, ty }] => Some((0, *field, *ty)),
+                _ => None,
+            }
+        };
+
+        let audit_field_ref_uses = |v_ref: ValueId,
+                                    field_ty: mires_object::jir::semantic::TypeId|
+         -> Option<BTreeSet<ValueId>> {
+            if self.env.plan.physical_slots.contains(&v_ref)
+                || self.state.special_value(v_ref).is_some()
+                || self.env.byte_view(v_ref).is_some()
+            {
+                return None;
+            }
+            let allow_direct_deref = !self.env.table.needs_clone(field_ty);
+            let mut aliases = BTreeSet::new();
+            let mut queue = Vec::new();
+            aliases.insert(v_ref);
+            queue.push(v_ref);
+            while let Some(a) = queue.pop() {
+                if term_uses.contains(&a) {
+                    return None;
+                }
+                let Some(sites) = ops_by_val.get(&a) else {
+                    continue;
+                };
+                for &(bi, oi) in sites {
+                    let op = self.env.func.blocks[bi].op(oi)?;
+                    match &op.kind {
+                        OpKind::Copy(src) | OpKind::Move(src) if *src == a => {
+                            let res = op.result?;
+                            if self.env.plan.physical_slots.contains(&res)
+                                || self.state.special_value(res).is_some()
+                                || self.env.byte_view(res).is_some()
+                            {
+                                return None;
+                            }
+                            if aliases.insert(res) {
+                                queue.push(res);
+                            }
+                        }
+                        OpKind::BorrowView {
+                            root: Root::Value(src),
+                            path,
+                            ..
+                        } if *src == a && path.as_slice() == [Proj::Deref] => {
+                            let res = op.result?;
+                            if self.env.plan.physical_slots.contains(&res)
+                                || self.state.special_value(res).is_some()
+                                || self.env.byte_view(res).is_some()
+                            {
+                                return None;
+                            }
+                            if aliases.insert(res) {
+                                queue.push(res);
+                            }
+                        }
+                        OpKind::Deref(ptr) if *ptr == a && allow_direct_deref => {
+                            if let Some(res) = op.result {
+                                if self.state.special_value(res).is_some()
+                                    || self.env.plan.physical_slices.contains(&res)
+                                    || self.env.is_i64_pair_value(res)
+                                    || self.env.is_i128_limbs_value(res)
+                                    || self.env.byte_view(res).is_some()
+                                {
+                                    return None;
+                                }
+                            }
+                        }
+                        OpKind::Drop {
+                            root: Root::Value(r),
+                            path,
+                            glue: DropGlue::None,
+                        } if *r == a && path.is_empty() => {}
+                        OpKind::Call {
+                            callee: RCallee::Direct { link_name, .. },
+                            args,
+                            ..
+                        } => {
+                            let name = self.env.interns.str(*link_name)?;
+                            let inop = self.env.plans.repr.rc_cell_ops?.get(name)?;
+                            if !inop.rc_direct || !is_readonly_or_drop_rc_op(inop.op, args.len()) {
+                                return None;
+                            }
+                            if let Some(res) = op.result {
+                                if self.state.special_value(res).is_some()
+                                    || self.env.plan.physical_slices.contains(&res)
+                                    || self.env.is_i64_pair_value(res)
+                                    || self.env.is_i128_limbs_value(res)
+                                    || self.env.byte_view(res).is_some()
+                                {
+                                    return None;
+                                }
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            Some(aliases)
+        };
+
+        let audit_field_drop =
+            |shape: &crate::plan::abi_flat::TaggedShape,
+             path: &[Proj],
+             require_leading_deref: bool,
+             glue: &DropGlue|
+             -> Option<(u32, u32, crate::plan::rc_cell::RcCellInlineOp)> {
+                let DropGlue::Direct(target) = glue else {
+                    return None;
+                };
+                let (variant, field, field_ty) = parse_field_path(path, require_leading_deref)?;
+                if self.env.table.is_zst(field_ty) || !shape.fields.contains(&(variant, field)) {
+                    return None;
+                }
+                let name = self.env.interns.str(target.link_name)?;
+                let inop = self.env.plans.repr.rc_cell_ops?.get(name)?;
+                (inop.rc_direct && inop.op == StandardOperation::RcDrop)
+                    .then(|| (variant, field, inop.clone()))
+            };
+
+        struct WholeBorrowAudit {
+            whole_aliases: BTreeSet<ValueId>,
+            field_borrows: Vec<(ValueId, u32, u32, BTreeSet<ValueId>)>,
+            field_drops: Vec<(
+                (RBlockId, usize),
+                u32,
+                u32,
+                crate::plan::rc_cell::RcCellInlineOp,
+            )>,
+        }
+
+        let audit_whole_borrow = |v_whole: ValueId,
+                                  shape: &crate::plan::abi_flat::TaggedShape|
+         -> Option<WholeBorrowAudit> {
+            if self.env.plan.physical_slots.contains(&v_whole)
+                || self.state.special_value(v_whole).is_some()
+                || self.env.byte_view(v_whole).is_some()
+            {
+                return None;
+            }
+            let mut whole_aliases = BTreeSet::new();
+            let mut field_borrows = Vec::new();
+            let mut field_drops = Vec::new();
+            let mut queue = Vec::new();
+            whole_aliases.insert(v_whole);
+            queue.push(v_whole);
+            while let Some(w) = queue.pop() {
+                if term_uses.contains(&w) {
+                    return None;
+                }
+                let Some(sites) = ops_by_val.get(&w) else {
+                    continue;
+                };
+                for &(bi, oi) in sites {
+                    let op = self.env.func.blocks[bi].op(oi)?;
+                    match &op.kind {
+                        OpKind::Copy(src) | OpKind::Move(src) if *src == w => {
+                            let res = op.result?;
+                            if self.env.plan.physical_slots.contains(&res)
+                                || self.state.special_value(res).is_some()
+                                || self.env.byte_view(res).is_some()
+                            {
+                                return None;
+                            }
+                            if whole_aliases.insert(res) {
+                                queue.push(res);
+                            }
+                        }
+                        OpKind::BorrowView {
+                            root: Root::Value(src),
+                            path,
+                            ..
+                        } if *src == w => {
+                            let res = op.result?;
+                            if path.as_slice() == [Proj::Deref] {
+                                if self.env.plan.physical_slots.contains(&res)
+                                    || self.state.special_value(res).is_some()
+                                    || self.env.byte_view(res).is_some()
+                                {
+                                    return None;
+                                }
+                                if whole_aliases.insert(res) {
+                                    queue.push(res);
+                                }
+                            } else {
+                                let (variant, field, field_ty) = parse_field_path(path, true)?;
+                                if self.env.table.is_zst(field_ty)
+                                    || !shape.fields.contains(&(variant, field))
+                                {
+                                    return None;
+                                }
+                                let aliases = audit_field_ref_uses(res, field_ty)?;
+                                field_borrows.push((res, variant, field, aliases));
+                            }
+                        }
+                        OpKind::Drop {
+                            root: Root::Value(r),
+                            path,
+                            glue: DropGlue::None,
+                        } if *r == w && path.is_empty() => {}
+                        OpKind::Drop {
+                            root: Root::Value(r),
+                            path,
+                            glue,
+                        } if *r == w => {
+                            let (variant, field, inop) = audit_field_drop(shape, path, true, glue)?;
+                            field_drops.push(((bi, oi), variant, field, inop));
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            Some(WholeBorrowAudit {
+                whole_aliases,
+                field_borrows,
+                field_drops,
+            })
+        };
+
+        // Fixed-point pruning (preserving `Existing` entries unconditionally).
+        loop {
+            let mut remove: BTreeSet<ValueId> = BTreeSet::new();
+
+            for (block_id, block) in self.env.func.blocks.iter_enumerated() {
+                if block_id == RBlockId(0) {
+                    continue;
+                }
+                let edges = incoming.get(block_id).map(Vec::as_slice);
+                for (pos, &param) in block.params.iter().enumerate() {
+                    let Some((shape, VtCandKind::Phi)) = cands.get(&param) else {
+                        continue;
+                    };
+                    let Some(edges) = edges.filter(|e| !e.is_empty()) else {
+                        remove.insert(param);
+                        continue;
+                    };
+                    let all_ok = edges.iter().all(|args| {
+                        args.get(pos)
+                            .and_then(|arg| cands.get(arg))
+                            .is_some_and(|(s, _)| s == shape)
+                    });
+                    if !all_ok {
+                        remove.insert(param);
+                    }
+                }
+            }
+
+            for (&v, (shape, kind)) in &cands {
+                if let VtCandKind::Alias(src) = *kind {
+                    if !cands.get(&src).is_some_and(|(s, _)| s == shape) {
+                        remove.insert(v);
+                    }
+                }
+            }
+
+            let mut construct_used: BTreeSet<ValueId> = BTreeSet::new();
+            for block in &self.env.func.blocks {
+                for op in block.all_ops() {
+                    op.kind.for_each_use(|u| {
+                        let Some((shape, kind)) = cands.get(&u) else {
+                            return;
+                        };
+                        if *kind == VtCandKind::Existing {
+                            return;
+                        }
+                        let ok = match &op.kind {
+                            OpKind::Discriminant(base) if *base == u => {
+                                !resolves_to_inline_construct(u, &cands)
+                            }
+                            OpKind::Field {
+                                base,
+                                variant,
+                                field,
+                            } if *base == u => {
+                                if resolves_to_inline_construct(u, &cands)
+                                    || op.result.is_some_and(|r| self.env.byte_view(r).is_some())
+                                {
+                                    false
+                                } else {
+                                    let vi = variant.unwrap_or(0);
+                                    let res_zst = op
+                                        .result
+                                        .and_then(|r| self.env.func.ty(r))
+                                        .is_some_and(|t| self.env.table.is_zst(t));
+                                    res_zst || shape.fields.contains(&(vi, *field))
+                                }
+                            }
+                            OpKind::Move(src) | OpKind::Copy(src) if *src == u => {
+                                let ok = op.result.is_some_and(|r| {
+                                    cands.get(&r).is_some_and(|(rs, _)| rs == shape)
+                                });
+                                if ok && *kind == VtCandKind::Construct {
+                                    construct_used.insert(u);
+                                }
+                                ok
+                            }
+                            OpKind::Drop {
+                                root: Root::Value(r),
+                                path,
+                                glue: DropGlue::None,
+                            } if *r == u && path.is_empty() => true,
+                            OpKind::Drop {
+                                root: Root::Value(r),
+                                path,
+                                glue,
+                            } if *r == u && !resolves_to_inline_construct(u, &cands) => {
+                                audit_field_drop(shape, path, false, glue).is_some()
+                            }
+                            OpKind::BorrowView {
+                                root: Root::Value(r),
+                                path,
+                                ..
+                            } if *r == u && !resolves_to_inline_construct(u, &cands) => {
+                                if let Some(res) = op.result {
+                                    if path.is_empty() {
+                                        audit_whole_borrow(res, shape).is_some()
+                                    } else if let Some((variant, field, field_ty)) =
+                                        parse_field_path(path, false)
+                                    {
+                                        !self.env.table.is_zst(field_ty)
+                                            && shape.fields.contains(&(variant, field))
+                                            && audit_field_ref_uses(res, field_ty).is_some()
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                            }
+                            _ => false,
+                        };
+                        if !ok {
+                            remove.insert(u);
+                        }
+                    });
+                }
+                match &block.term {
+                    RTerm::Return(Some(u)) => {
+                        if let Some((shape, kind)) = cands.get(u) {
+                            if *kind != VtCandKind::Existing {
+                                if tagged_target.as_ref() != Some(shape) {
+                                    remove.insert(*u);
+                                } else if *kind == VtCandKind::Construct {
+                                    construct_used.insert(*u);
+                                }
+                            }
+                        }
+                    }
+                    RTerm::Switch { scrut, .. } => {
+                        if matches!(cands.get(scrut), Some((_, k)) if *k != VtCandKind::Existing) {
+                            remove.insert(*scrut);
+                        }
+                    }
+                    RTerm::Throw(Some(u)) => {
+                        if matches!(cands.get(u), Some((_, k)) if *k != VtCandKind::Existing) {
+                            remove.insert(*u);
+                        }
+                    }
+                    _ => {}
+                }
+                for (target_block, args) in block.term.edges() {
+                    let target_params = self
+                        .env
+                        .func
+                        .blocks
+                        .get(target_block)
+                        .map(|b| b.params.as_slice());
+                    for (pos, arg) in args.iter().enumerate() {
+                        let Some((shape, kind)) = cands.get(arg) else {
+                            continue;
+                        };
+                        if *kind == VtCandKind::Existing {
+                            continue;
+                        }
+                        let ok = target_block != RBlockId(0)
+                            && target_params
+                                .and_then(|ps| ps.get(pos))
+                                .and_then(|p| cands.get(p))
+                                .is_some_and(|(ps, _)| ps == shape);
+                        if !ok {
+                            remove.insert(*arg);
+                        } else if *kind == VtCandKind::Construct {
+                            construct_used.insert(*arg);
+                        }
+                    }
+                }
+            }
+
+            for (&v, (_, kind)) in &cands {
+                if *kind == VtCandKind::Construct && !construct_used.contains(&v) {
+                    remove.insert(v);
+                }
+            }
+
+            if remove.is_empty() {
+                break;
+            }
+            for v in remove {
+                cands.remove(&v);
+            }
+        }
+
+        let new_entries: Vec<(ValueId, crate::plan::abi_flat::TaggedShape, VtCandKind)> = cands
+            .iter()
+            .filter(|(_, (_, kind))| *kind != VtCandKind::Existing)
+            .map(|(&v, (shape, kind))| (v, shape.clone(), *kind))
+            .collect();
+        if new_entries.is_empty() {
+            return VirtualTaggedBorrowInfo::default();
+        }
+
+        // Collect all surviving field borrows / whole borrows / field drops on newly virtualized
+        // candidates before mutating `self.state`.
+        let mut info = VirtualTaggedBorrowInfo::default();
+        let new_set: BTreeSet<ValueId> = new_entries.iter().map(|(v, _, _)| *v).collect();
+        let mut pending_roots: Vec<(ValueId, ValueId, u32, u32, BTreeSet<ValueId>)> = Vec::new();
+        for (bi, block) in self.env.func.blocks.iter_enumerated() {
+            for (oi, op) in block.all_ops().enumerate() {
+                match &op.kind {
+                    OpKind::BorrowView {
+                        root: Root::Value(u),
+                        path,
+                        ..
+                    } if new_set.contains(u) => {
+                        let Some((shape, _)) = cands.get(u) else {
+                            continue;
+                        };
+                        let Some(res) = op.result else { continue };
+                        if path.is_empty() {
+                            if let Some(WholeBorrowAudit {
+                                whole_aliases,
+                                field_borrows,
+                                field_drops,
+                            }) = audit_whole_borrow(res, shape)
+                            {
+                                info.whole_refs.extend(whole_aliases);
+                                for (root_v, variant, field, aliases) in field_borrows {
+                                    pending_roots.push((root_v, *u, variant, field, aliases));
+                                }
+                                for (loc, variant, field, inop) in field_drops {
+                                    info.field_drops.insert(
+                                        loc,
+                                        VirtualTaggedFieldDrop {
+                                            tagged_val: *u,
+                                            variant,
+                                            field,
+                                            inline: inop,
+                                        },
+                                    );
+                                }
+                            }
+                        } else if let Some((variant, field, field_ty)) =
+                            parse_field_path(path, false)
+                        {
+                            if let Some(aliases) = audit_field_ref_uses(res, field_ty) {
+                                pending_roots.push((res, *u, variant, field, aliases));
+                            }
+                        }
+                    }
+                    OpKind::Drop {
+                        root: Root::Value(u),
+                        path,
+                        glue,
+                    } if new_set.contains(u) && !path.is_empty() => {
+                        let Some((shape, _)) = cands.get(u) else {
+                            continue;
+                        };
+                        if let Some((variant, field, inop)) =
+                            audit_field_drop(shape, path, false, glue)
+                        {
+                            info.field_drops.insert(
+                                (bi, oi),
+                                VirtualTaggedFieldDrop {
+                                    tagged_val: *u,
+                                    variant,
+                                    field,
+                                    inline: inop,
+                                },
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Install newly virtualized `VirtualTagged` slots/aliases into `self.state`.
+        for (v, shape, kind) in new_entries {
+            let lane_count = 1 + shape.payload_lanes as usize;
+            let rep = match kind {
+                VtCandKind::Call => {
+                    let primary = if self.env.is_inline(v) {
+                        self.state.alloc_temp(&self.env.plan.globals)
+                    } else {
+                        self.env.name_of(v).expect("checked name").to_owned()
+                    };
+                    let mut lane_vars = Vec::with_capacity(lane_count);
+                    lane_vars.push(primary);
+                    for _ in 1..lane_count {
+                        lane_vars.push(self.state.alloc_temp(&self.env.plan.globals));
+                    }
+                    super::super::VirtualTaggedRep::Slot { lane_vars }
+                }
+                VtCandKind::Phi => {
+                    let primary = self.env.name_of(v).expect("checked name").to_owned();
+                    let mut lane_vars = Vec::with_capacity(lane_count);
+                    lane_vars.push(primary);
+                    for _ in 1..lane_count {
+                        lane_vars.push(self.state.alloc_temp(&self.env.plan.globals));
+                    }
+                    super::super::VirtualTaggedRep::Slot { lane_vars }
+                }
+                VtCandKind::Construct if self.env.is_inline(v) => {
+                    super::super::VirtualTaggedRep::InlineConstruct
+                }
+                VtCandKind::Alias(src) if self.env.is_inline(v) => {
+                    super::super::VirtualTaggedRep::InlineAlias(src)
+                }
+                VtCandKind::Construct | VtCandKind::Alias(_) => {
+                    let primary = self.env.name_of(v).expect("checked name").to_owned();
+                    let mut lane_vars = Vec::with_capacity(lane_count);
+                    lane_vars.push(primary);
+                    for _ in 1..lane_count {
+                        lane_vars.push(self.state.alloc_temp(&self.env.plan.globals));
+                    }
+                    super::super::VirtualTaggedRep::Slot { lane_vars }
+                }
+                VtCandKind::Existing => unreachable!("filtered above"),
+            };
+            self.state.insert_special_value(
+                v,
+                super::super::SpecialValueRepr::VirtualTagged(super::super::VirtualTagged {
+                    shape,
+                    rep,
+                }),
+            );
+        }
+
+        // Allocate snapshot temps for surviving virtual tagged field borrows.
+        for (root_v, tagged_val, variant, field, aliases) in pending_roots {
+            let snap_var = self.state.alloc_temp(&self.env.plan.globals);
+            info.root_field_refs.insert(
+                root_v,
+                VirtualTaggedFieldRoot {
+                    tagged_val,
+                    variant,
+                    field,
+                    snap_var,
+                },
+            );
+            for alias in aliases {
+                info.field_ref_aliases.insert(alias, root_v);
+            }
+        }
+
+        info
+    }
+}
+
+#[cfg(test)]
+mod virtual_tagged_tests {
+    use std::collections::BTreeSet;
+
+    use mires_jir_ssa::repr::{
+        BlockTarget, CallLikeThrowingOpKind, Func, FuncBuilder, OpKind, RCallee, RTerm, SwitchCase,
+    };
+    use mires_jsast::jsast::{self, Stmt};
+    use mires_object::index_vec::IndexVec;
+    use mires_object::item::JsName;
+    use mires_object::jir::interns::Interns;
+    use mires_object::jir::origin::{CallerLocation, OriginId};
+    use mires_object::jir::semantic::{
+        AbiSignature, BinaryOp, CallSemantic, ConstTree, DefinitionId, ItemId, Signature, TypeId,
+    };
+    use mires_object::jir::summary::ItemSummary;
+    use mires_object::jir::types::{
+        AdtKind, EnumMeta, EnumTagLayout, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts,
+        JsShape, LayoutFacts, NominalAbi, PinnedBoundary, SpecializedEnumRepr, TypeDescriptor,
+        TypeKind, VariantDescriptor, WireEnumRepr,
+    };
+    use mires_object::jir::DropKind;
+    use mires_object::opts::{OptimizerConfig, Opts, Profile};
+
+    use crate::lower::fuse;
+    use crate::lower::js::JsCx;
+    use crate::plan::abi_flat::{AbiPlan, FlatResult, FlatSig, TaggedLane, TaggedShape};
+
+    fn render_runnable_func(
+        name: &str,
+        func: &Func,
+        interns: &Interns,
+        abi: Option<&AbiPlan>,
+        target_abi: Option<&FlatSig>,
+    ) -> String {
+        let opts = Opts::default()
+            .with_optimizer(OptimizerConfig::on())
+            .with_profile(Some(Profile::ReleaseSpeed));
+        let plan = fuse::plan_raw(func, None, &interns.types, interns, &opts);
+        let summary = ItemSummary::synthetic_available(JsName::from(name), None);
+        let active_abi = abi.map(|p| crate::lower::ActiveAbi::new(p).with_target(target_abi));
+        let mut cx = JsCx::for_test(
+            func,
+            &plan,
+            &interns.types,
+            interns,
+            &opts,
+            &summary,
+            crate::lower::js::TestLowerConfig {
+                phase: crate::lower::LoweringPhase::Final {
+                    abi: active_abi,
+                    bigints: None,
+                },
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+        let structured =
+            crate::lower::structure::structure_raw(func, &plan, &interns.types).expect("structure");
+        let (mut body, tmps) = super::super::emit(&mut cx, structured.region).expect("emit");
+        let params: Vec<String> = func
+            .params()
+            .iter()
+            .map(|v| plan.names.get(v).cloned().unwrap_or_default())
+            .collect();
+        let param_set: BTreeSet<&str> = params.iter().map(String::as_str).collect();
+        let mut locals: BTreeSet<String> = BTreeSet::new();
+        for name in plan.names.values() {
+            if !param_set.contains(name.as_str()) {
+                locals.insert(name.clone());
+            }
+        }
+        for name in &plan.copy_temps {
+            if !param_set.contains(name.as_str()) {
+                locals.insert(name.clone());
+            }
+        }
+        if let Some(invoke) = &plan.invoke {
+            for name in invoke.declared_locals() {
+                if !param_set.contains(name) {
+                    locals.insert(name.to_owned());
+                }
+            }
+        }
+        for tmp in cx.temps().into_iter().chain(tmps) {
+            if !param_set.contains(tmp.as_str()) {
+                locals.insert(tmp);
+            }
+        }
+        if !locals.is_empty() {
+            let decls: Vec<Stmt> = locals
+                .into_iter()
+                .map(|ident| Stmt::Let(ident, None))
+                .collect();
+            let mut full = Vec::with_capacity(decls.len() + body.len());
+            full.extend(decls);
+            full.extend(body);
+            body = full;
+        }
+        let decl = jsast::function(name.to_owned(), params, body);
+        jsast::stmt_to_string(&decl)
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end VirtualTagged lowering + Node execution test across recursive Phi/Invoke, unboxed, escaping, and discarded callers"
+    )]
+    fn virtual_tagged_three_variant_enum_lowers_zero_alloc_phi_recursive_invoke_escaping_and_executes_in_node(
+    ) {
+        let mut interns = Interns::new();
+        let s_unchanged = interns.intern_str("Unchanged");
+        let s_removed = interns.intern_str("Removed");
+        let s_replaced = interns.intern_str("Replaced");
+        let s_f0 = interns.intern_str("_0");
+        let s_rc = interns.intern_str("RcNode");
+        let s_step = interns.intern_str("hamt_step");
+
+        let t_u32 = TypeId(1);
+        let t_rc = TypeId(2);
+        let t_upd = TypeId(3);
+
+        let mut u32_d = TypeDescriptor {
+            id: t_u32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: t_u32,
+                byte_element: false,
+                shape: JsShape::Plain,
+            },
+        };
+        u32_d.js.shape = JsShape::Int(IntFacts {
+            signed: false,
+            width: IntWidth::W32,
+        });
+        interns.types.insert(u32_d);
+
+        let rc_d = TypeDescriptor {
+            id: t_rc,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 2,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_rc,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_f0),
+                        ty: t_u32,
+                        offset: 0,
+                    }]),
+                    meta: mires_object::jir::types::StructMeta {
+                        candidate: mires_object::jir::types::StructCandidate::Rc(
+                            mires_object::jir::types::HeapAllocator::Global,
+                        ),
+                        ..mires_object::jir::types::StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap())
+                .with_drop(DropKind::Structural),
+            js: JsFacts {
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: t_rc,
+                byte_element: false,
+                shape: JsShape::Plain,
+            },
+        };
+        interns.types.insert(rc_d);
+
+        let upd_d = TypeDescriptor {
+            id: t_upd,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 3,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_unchanged,
+                            fields: IndexVec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: s_removed,
+                            fields: IndexVec::new(),
+                            logical_discr: 1,
+                        },
+                        VariantDescriptor {
+                            name: s_replaced,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(s_f0),
+                                ty: t_rc,
+                                offset: 4,
+                            }]),
+                            logical_discr: 2,
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap())
+                .with_drop(DropKind::Structural),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: t_upd,
+                byte_element: false,
+                shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+            },
+        };
+        interns.types.insert(upd_d);
+        interns
+            .types
+            .set_specialized_enum_repr(t_upd, SpecializedEnumRepr::IntTag { fieldless: false });
+
+        let shape = TaggedShape {
+            ty: t_upd,
+            lanes: vec![TaggedLane {
+                variant: 2,
+                field: 0,
+                present_variants: vec![2],
+                node: crate::plan::abi_flat::ProductNode::Leaf {
+                    ty: t_rc,
+                    components: vec![crate::plan::abi_flat::LaneComponent::Value],
+                },
+                slot_offset: 0,
+                may_hold_object: vec![true],
+            }],
+            payload_lanes: 1,
+            fields: vec![(2, 0)],
+        };
+        assert!(shape.is_small_virtual_enum(&interns.types));
+
+        let step_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 9,
+                local_hash: 10,
+            },
+            instantiation: 0,
+        };
+        let step_sig = FlatSig {
+            params: vec![None, None],
+            result: Some(FlatResult::tagged_result(t_upd, shape)),
+            spill: 1,
+            returns_out_field: false,
+        };
+        // Note: NO sentinel_err_name configured — VirtualTagged must work without `$se`!
+        let abi = AbiPlan::for_target_test(
+            step_id,
+            JsName::new("hamt_step".to_owned()),
+            step_sig.clone(),
+        );
+
+        // 1. Recursive `hamt_step(mode, node) -> UpdateResult`:
+        //    mode 0 -> Unchanged (via Phi)
+        //    mode 1 -> Removed (via Phi)
+        //    mode 2 -> Replaced(node) (via Phi)
+        //    mode >= 3 -> Invoke hamt_step(mode - 3, node):
+        //       case 0 (Unchanged) -> direct Return(Unchanged)
+        //       case 1 (Removed)   -> pass `sub` through Phi -> Return(Phi)
+        //       case 2 (Replaced)  -> extract Field(sub, 2, 0), construct Replaced(n) -> Phi -> Return(Phi)
+        let mut sb = FuncBuilder::new(
+            step_id,
+            Signature {
+                arguments: vec![t_u32, t_rc],
+                result: t_upd,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let mode = sb.param(t_u32, OriginId(0));
+        let node = sb.param(t_rc, OriginId(0));
+        let b0 = sb.block();
+        let b1 = sb.block();
+        let b2 = sb.block();
+        let b_rec = sb.block();
+        let b_norm = sb.block();
+        let b_unwind = sb.block();
+        let b_u = sb.block();
+        let b_rem = sb.block();
+        let b_rep = sb.block();
+        let b_ret = sb.block();
+        let p_ret = sb.block_param(b_ret, t_upd, OriginId(0));
+
+        sb.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Switch {
+                scrut: mode,
+                scrut_ty: t_u32,
+                cases: vec![
+                    SwitchCase::bare(0, b0),
+                    SwitchCase::bare(1, b1),
+                    SwitchCase::bare(2, b2),
+                ],
+                default: BlockTarget::bare(b_rec),
+            },
+        );
+        let c0 = sb.op(
+            b0,
+            OpKind::Aggregate {
+                ty: t_upd,
+                variant: 0,
+                active_field: None,
+                fields: Vec::new(),
+            },
+            t_upd,
+            OriginId(0),
+        );
+        sb.terminate(b0, RTerm::Goto(BlockTarget::new(b_ret, vec![c0])));
+        let c1 = sb.op(
+            b1,
+            OpKind::Aggregate {
+                ty: t_upd,
+                variant: 1,
+                active_field: None,
+                fields: Vec::new(),
+            },
+            t_upd,
+            OriginId(0),
+        );
+        sb.terminate(b1, RTerm::Goto(BlockTarget::new(b_ret, vec![c1])));
+        let c2 = sb.op(
+            b2,
+            OpKind::Aggregate {
+                ty: t_upd,
+                variant: 2,
+                active_field: None,
+                fields: vec![node],
+            },
+            t_upd,
+            OriginId(0),
+        );
+        sb.terminate(b2, RTerm::Goto(BlockTarget::new(b_ret, vec![c2])));
+
+        let three = sb.op(
+            b_rec,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 3,
+                width: IntWidth::W32,
+            }),
+            t_u32,
+            OriginId(0),
+        );
+        let next_mode = sb.op(
+            b_rec,
+            OpKind::Binary {
+                op: BinaryOp::Sub,
+                l: mode,
+                r: three,
+                ty: t_u32,
+            },
+            t_u32,
+            OriginId(0),
+        );
+        let sub = sb.invoke_op(
+            b_rec,
+            CallLikeThrowingOpKind::Call {
+                callee: RCallee::Direct {
+                    item: step_id,
+                    link_name: s_step,
+                },
+                args: vec![next_mode, node],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            t_upd,
+            OriginId(0),
+            BlockTarget::bare(b_norm),
+            BlockTarget::bare(b_unwind),
+        );
+        sb.terminate(b_unwind, RTerm::Throw(None));
+        let discr = sb.op(b_norm, OpKind::Discriminant(sub), t_u32, OriginId(0));
+        sb.terminate(
+            b_norm,
+            RTerm::Switch {
+                scrut: discr,
+                scrut_ty: t_u32,
+                cases: vec![SwitchCase::bare(0, b_u), SwitchCase::bare(1, b_rem)],
+                default: BlockTarget::bare(b_rep),
+            },
+        );
+        let dir_u = sb.op(
+            b_u,
+            OpKind::Aggregate {
+                ty: t_upd,
+                variant: 0,
+                active_field: None,
+                fields: Vec::new(),
+            },
+            t_upd,
+            OriginId(0),
+        );
+        sb.terminate(b_u, RTerm::Return(Some(dir_u)));
+        sb.terminate(b_rem, RTerm::Goto(BlockTarget::new(b_ret, vec![sub])));
+        let extracted = sb.op(
+            b_rep,
+            OpKind::Field {
+                base: sub,
+                variant: Some(2),
+                field: 0,
+            },
+            t_rc,
+            OriginId(0),
+        );
+        let rebuilt = sb.op(
+            b_rep,
+            OpKind::Aggregate {
+                ty: t_upd,
+                variant: 2,
+                active_field: None,
+                fields: vec![extracted],
+            },
+            t_upd,
+            OriginId(0),
+        );
+        sb.terminate(b_rep, RTerm::Goto(BlockTarget::new(b_ret, vec![rebuilt])));
+        sb.terminate(b_ret, RTerm::Return(Some(p_ret)));
+        let step_func = sb.finish();
+
+        // 2. Unboxed caller `unboxed_driver(mode, node) -> u32`: returns 10 / 20 / 30 (and reads payload).
+        let mut db = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 11,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_u32, t_rc],
+                result: t_u32,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let dm = db.param(t_u32, OriginId(0));
+        let dn = db.param(t_rc, OriginId(0));
+        let dres = db.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: step_id,
+                    link_name: s_step,
+                },
+                args: vec![dm, dn],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            t_upd,
+            OriginId(0),
+        );
+        let dd = db.op(
+            FuncBuilder::ENTRY,
+            OpKind::Discriminant(dres),
+            t_u32,
+            OriginId(0),
+        );
+        let db0 = db.block();
+        let db1 = db.block();
+        let db2 = db.block();
+        db.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Switch {
+                scrut: dd,
+                scrut_ty: t_u32,
+                cases: vec![SwitchCase::bare(0, db0), SwitchCase::bare(1, db1)],
+                default: BlockTarget::bare(db2),
+            },
+        );
+        let k10 = db.op(
+            db0,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 10,
+                width: IntWidth::W32,
+            }),
+            t_u32,
+            OriginId(0),
+        );
+        db.terminate(db0, RTerm::Return(Some(k10)));
+        let k20 = db.op(
+            db1,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 20,
+                width: IntWidth::W32,
+            }),
+            t_u32,
+            OriginId(0),
+        );
+        db.terminate(db1, RTerm::Return(Some(k20)));
+        let dpay = db.op(
+            db2,
+            OpKind::Field {
+                base: dres,
+                variant: Some(2),
+                field: 0,
+            },
+            t_rc,
+            OriginId(0),
+        );
+        let dval = db.op(
+            db2,
+            OpKind::Field {
+                base: dpay,
+                variant: None,
+                field: 0,
+            },
+            t_u32,
+            OriginId(0),
+        );
+        db.terminate(db2, RTerm::Return(Some(dval)));
+        let driver_func = db.finish();
+
+        // 3. Escaping canonical wrapper `escaping_wrapper(mode, node) -> UpdateResult`.
+        let mut wb = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 12,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_u32, t_rc],
+                result: t_upd,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let wm = wb.param(t_u32, OriginId(0));
+        let wn = wb.param(t_rc, OriginId(0));
+        let wres = wb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: step_id,
+                    link_name: s_step,
+                },
+                args: vec![wm, wn],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            t_upd,
+            OriginId(0),
+        );
+        wb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(wres)));
+        let wrapper_func = wb.finish();
+
+        // 4. Discarded-result caller `discard_caller(mode, node) -> u32`.
+        let mut xb = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 13,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![t_u32, t_rc],
+                result: t_u32,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let xm = xb.param(t_u32, OriginId(0));
+        let xn = xb.param(t_rc, OriginId(0));
+        xb.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: step_id,
+                    link_name: s_step,
+                },
+                args: vec![xm, xn],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            OriginId(0),
+        );
+        let ok99 = xb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 99,
+                width: IntWidth::W32,
+            }),
+            t_u32,
+            OriginId(0),
+        );
+        xb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(ok99)));
+        let discard_func = xb.finish();
+
+        let step_js = render_runnable_func(
+            "hamt_step",
+            &step_func,
+            &interns,
+            Some(&abi),
+            Some(&step_sig),
+        );
+        let driver_js =
+            render_runnable_func("unboxed_driver", &driver_func, &interns, Some(&abi), None);
+        let wrapper_js = render_runnable_func(
+            "escaping_wrapper",
+            &wrapper_func,
+            &interns,
+            Some(&abi),
+            None,
+        );
+        let discard_js =
+            render_runnable_func("discard_caller", &discard_func, &interns, Some(&abi), None);
+
+        assert!(
+            !step_js.contains("TAG"),
+            "recursive VirtualTagged callee must emit ZERO {{ TAG }} allocations:\n{step_js}"
+        );
+        assert!(
+            step_js.contains("try {"),
+            "recursive Invoke must remain guarded:\n{step_js}"
+        );
+        assert!(
+            step_js.contains("$r1 = void 0") || step_js.contains("$r1 = undefined"),
+            "recursive VirtualTagged callee must clear $r1 for GC after capturing payload:\n{step_js}"
+        );
+        assert!(
+            !driver_js.contains("TAG"),
+            "unboxed VirtualTagged caller must emit ZERO {{ TAG }} allocations:\n{driver_js}"
+        );
+        assert!(
+            driver_js.contains("$r1 = void 0") || driver_js.contains("$r1 = undefined"),
+            "unboxed VirtualTagged caller must clear $r1 for GC:\n{driver_js}"
+        );
+        assert!(
+            wrapper_js.contains("TAG: 0")
+                && wrapper_js.contains("TAG: 1")
+                && wrapper_js.contains("TAG: 2"),
+            "escaping caller must materialize canonical objects for all 3 variants:\n{wrapper_js}"
+        );
+        assert!(
+            wrapper_js.contains("$r1 = void 0") || wrapper_js.contains("$r1 = undefined"),
+            "escaping caller must clear $r1 for GC:\n{wrapper_js}"
+        );
+        assert!(
+            discard_js.contains("$r1 = void 0") || discard_js.contains("$r1 = undefined"),
+            "discarded-result caller must clear $r1 on active payload variant:\n{discard_js}"
+        );
+
+        let script = format!(
+            r#""use strict";
+const __rt = {{ is_abort() {{ return false; }} }};
+let $r1 = undefined;
+{step_js}
+{driver_js}
+{wrapper_js}
+{discard_js}
+
+const payload = {{ _0: 777 }};
+
+// 1. Prove unit variants (Unchanged=0, Removed=1) perform ZERO writes to $r1!
+$r1 = "untouched";
+if (hamt_step(0, payload) !== 0) throw new Error("direct mode 0 tag");
+if ($r1 !== "untouched") throw new Error("Unchanged must not write $r1: " + $r1);
+if (hamt_step(1, payload) !== 1) throw new Error("direct mode 1 tag");
+if ($r1 !== "untouched") throw new Error("Removed must not write $r1: " + $r1);
+$r1 = undefined;
+
+// 2. Unboxed driver across direct (0,1,2) and recursive (3..8) depths:
+const expectedUnboxed = [10, 20, 777, 10, 20, 777, 10, 20, 777];
+for (let m = 0; m < expectedUnboxed.length; m++) {{
+    const got = unboxed_driver(m, payload);
+    if (got !== expectedUnboxed[m]) {{
+        throw new Error(`unboxed_driver(${{m}}) = ${{got}}, want ${{expectedUnboxed[m]}}`);
+    }}
+    if ($r1 !== undefined) {{
+        throw new Error(`$r1 leaked after unboxed_driver(${{m}}): ${{JSON.stringify($r1)}}`);
+    }}
+}}
+
+// 3. Escaping canonical wrapper across direct and recursive depths:
+for (let m = 0; m < 9; m++) {{
+    const got = escaping_wrapper(m, payload);
+    const wantTag = m % 3;
+    if (got.TAG !== wantTag) {{
+        throw new Error(`escaping_wrapper(${{m}}).TAG = ${{got.TAG}}, want ${{wantTag}}`);
+    }}
+    if (wantTag === 2) {{
+        if (got._0 !== payload) throw new Error(`escaping_wrapper(${{m}})._0 identity mismatch`);
+    }} else {{
+        if (got._0 !== null) throw new Error(`escaping_wrapper(${{m}})._0 = ${{got._0}}, want null`);
+    }}
+    if ($r1 !== undefined) {{
+        throw new Error(`$r1 leaked after escaping_wrapper(${{m}}): ${{JSON.stringify($r1)}}`);
+    }}
+}}
+
+// 4. Discarded-result caller clears $r1 on Replaced and leaves $r1 clean on all variants:
+for (let m = 0; m < 6; m++) {{
+    if (discard_caller(m, payload) !== 99) throw new Error("discard_caller return");
+    if ($r1 !== undefined) {{
+        throw new Error(`$r1 leaked after discard_caller(${{m}}): ${{JSON.stringify($r1)}}`);
+    }}
+}}
+console.log("VIRTUAL_TAGGED_NODE_OK");
+"#
+        );
+
+        let output = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node must be available to execute VirtualTagged test");
+        assert!(
+            output.status.success(),
+            "Node execution failed:\nstdout: {}\nstderr: {}\nscript:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+            script
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("VIRTUAL_TAGGED_NODE_OK"),
+            "unexpected stdout: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end JS emission + Node runtime test for DirectRcPlan and VirtualTagged field borrows"
+    )]
+    fn direct_rc_cell_and_virtual_tagged_field_borrow_zero_boxes_in_node() {
+        use std::collections::{BTreeMap, HashSet};
+        use std::num::NonZeroU64;
+
+        use crate::jir::repr::{BlockTarget, FuncBuilder, Proj, RCallee, RTerm, Root, SwitchCase};
+        use crate::jir::semantic::{
+            AbiSignature, BinaryOp, CallSemantic, ConstTree, DefinitionId, DirectItemRef, DropGlue,
+            ItemId, Signature, StandardOperation,
+        };
+        use crate::jir::types::{
+            AdtKind, DropKind, EnumMeta, EnumTagLayout, FieldDescriptor, FieldKey, HeapAllocator,
+            IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts, NominalAbi, PinnedBoundary,
+            PointerForm, SpecializedEnumRepr, StructCandidate, StructMeta, TypeDescriptor,
+            TypeKind, VariantDescriptor, WireEnumRepr,
+        };
+        use crate::plan::abi_flat::{AbiPlan, FlatResult, FlatSig, TaggedLane, TaggedShape};
+        use crate::plan::rc_cell::{RcCellInlineOp, RcCountedDetail, RcOptionRepr, RcPayloadKind};
+        use mires_object::index_vec::IndexVec;
+
+        let mut interns = Interns::default();
+        let align4 = NonZeroU64::new(4).unwrap();
+        let s_u0 = interns.intern_str("Unchanged");
+        let s_u1 = interns.intern_str("Removed");
+        let s_u2 = interns.intern_str("Replaced");
+        let s_f0 = interns.intern_str("_0");
+        let s_n0 = interns.intern_str("Leaf");
+        let s_n1 = interns.intern_str("Branch");
+        let s_val = interns.intern_str("val");
+        let s_rc = interns.intern_str("Rc");
+        let s_step = interns.intern_str("ai_step");
+        let s_rc_deref = interns.intern_str("rc_deref");
+        let s_rc_get_mut = interns.intern_str("rc_get_mut");
+        let s_rc_clone = interns.intern_str("rc_clone");
+        let s_rc_drop = interns.intern_str("rc_drop");
+
+        let t_u32 = TypeId(1);
+        let t_node = TypeId(2);
+        let t_ref_node = TypeId(3);
+        let t_mut_node = TypeId(4);
+        let t_opt_mut_node = TypeId(5);
+        let t_rc = TypeId(6);
+        let t_ref_rc = TypeId(7);
+        let t_mut_rc = TypeId(8);
+        let t_upd = TypeId(9);
+        let t_ref_upd = TypeId(10);
+
+        interns.types.insert(TypeDescriptor {
+            id: t_u32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: JsFacts {
+                shape: JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                ..JsFacts::plain(t_u32)
+            },
+        });
+        // Intrusive `MapNode` enum (`Leaf { val: u32 }` = 0, `Branch { val: u32 }` = 1).
+        interns.types.insert(TypeDescriptor {
+            id: t_node,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 200,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_n0,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(s_val),
+                                ty: t_u32,
+                                offset: 4,
+                            }]),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: s_n1,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(s_val),
+                                ty: t_u32,
+                                offset: 4,
+                            }]),
+                            logical_discr: 1,
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, align4),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+                ..JsFacts::plain(t_node)
+            },
+        });
+        interns
+            .types
+            .set_specialized_enum_repr(t_node, SpecializedEnumRepr::IntTag { fieldless: false });
+
+        let mk_ptr =
+            |id: TypeId, pointee: TypeId, mutable: bool, form: PointerForm| TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Reference { pointee, mutable },
+                layout: LayoutFacts::sized(4, align4),
+                js: JsFacts {
+                    shape: JsShape::Pointer(form),
+                    ..JsFacts::plain(id)
+                },
+            };
+        interns
+            .types
+            .insert(mk_ptr(t_ref_node, t_node, false, PointerForm::Thin));
+        interns
+            .types
+            .insert(mk_ptr(t_mut_node, t_node, true, PointerForm::Thin));
+        // `Option<&mut MapNode>` with `NullNiche`.
+        interns.types.insert(TypeDescriptor {
+            id: t_opt_mut_node,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 205,
+                },
+                args: vec![t_mut_node],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_u0,
+                            fields: IndexVec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: s_u2,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(s_f0),
+                                ty: t_mut_node,
+                                offset: 0,
+                            }]),
+                            logical_discr: 1,
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: JsFacts {
+                shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+                ..JsFacts::plain(t_opt_mut_node)
+            },
+        });
+        interns.types.set_specialized_enum_repr(
+            t_opt_mut_node,
+            SpecializedEnumRepr::NullNiche {
+                none_variant: mires_object::jir::VariantIdx(0),
+                some_variant: mires_object::jir::VariantIdx(1),
+            },
+        );
+        // Committed `rc_direct` `Rc<MapNode, Global>`.
+        interns.types.insert(TypeDescriptor {
+            id: t_rc,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 206,
+                },
+                args: vec![t_node],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_rc,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Rc(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(4, align4).with_drop(DropKind::Own),
+            js: JsFacts {
+                is_indirect: false,
+                needs_clone: false,
+                ..JsFacts::plain(t_rc)
+            },
+        });
+        interns
+            .types
+            .insert(mk_ptr(t_ref_rc, t_rc, false, PointerForm::Slot));
+        interns
+            .types
+            .insert(mk_ptr(t_mut_rc, t_rc, true, PointerForm::Slot));
+        // 3-variant `UpdateResult`: `Unchanged` (0), `Removed` (1), `Replaced(Rc<MapNode>)` (2).
+        interns.types.insert(TypeDescriptor {
+            id: t_upd,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 209,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_u0,
+                            fields: IndexVec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: s_u1,
+                            fields: IndexVec::new(),
+                            logical_discr: 1,
+                        },
+                        VariantDescriptor {
+                            name: s_u2,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(s_f0),
+                                ty: t_rc,
+                                offset: 4,
+                            }]),
+                            logical_discr: 2,
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, align4).with_drop(DropKind::Structural),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+                ..JsFacts::plain(t_upd)
+            },
+        });
+        interns
+            .types
+            .set_specialized_enum_repr(t_upd, SpecializedEnumRepr::IntTag { fieldless: false });
+        interns
+            .types
+            .insert(mk_ptr(t_ref_upd, t_upd, false, PointerForm::Thin));
+
+        let shape = TaggedShape {
+            ty: t_upd,
+            lanes: vec![TaggedLane {
+                variant: 2,
+                field: 0,
+                present_variants: vec![2],
+                node: crate::plan::abi_flat::ProductNode::Leaf {
+                    ty: t_rc,
+                    components: vec![crate::plan::abi_flat::LaneComponent::Value],
+                },
+                slot_offset: 0,
+                may_hold_object: vec![true],
+            }],
+            payload_lanes: 1,
+            fields: vec![(2, 0)],
+        };
+
+        let step_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 9,
+                local_hash: 210,
+            },
+            instantiation: 0,
+        };
+        let id_rc_deref = ItemId {
+            definition: DefinitionId {
+                crate_id: 9,
+                local_hash: 211,
+            },
+            instantiation: 0,
+        };
+        let id_rc_get_mut = ItemId {
+            definition: DefinitionId {
+                crate_id: 9,
+                local_hash: 212,
+            },
+            instantiation: 0,
+        };
+        let id_rc_clone = ItemId {
+            definition: DefinitionId {
+                crate_id: 9,
+                local_hash: 213,
+            },
+            instantiation: 0,
+        };
+        let id_rc_drop = ItemId {
+            definition: DefinitionId {
+                crate_id: 9,
+                local_hash: 214,
+            },
+            instantiation: 0,
+        };
+
+        let step_sig = FlatSig {
+            params: vec![None, None],
+            result: Some(FlatResult::tagged_result(t_upd, shape)),
+            spill: 1,
+            returns_out_field: false,
+        };
+        let abi =
+            AbiPlan::for_target_test(step_id, JsName::new("ai_step".to_owned()), step_sig.clone());
+
+        let mk_inline = |op: StandardOperation, detail: RcCountedDetail| RcCellInlineOp {
+            op,
+            payload_indirect: true,
+            payload_zst: false,
+            rc_payload: Some(RcPayloadKind::Counted {
+                indirect: true,
+                zst: false,
+                intrusive: true,
+                detail,
+            }),
+            rc_direct: true,
+            guard_direct: false,
+            lock_ok_repr: None,
+        };
+        let rc_ops = BTreeMap::from([
+            (
+                JsName::new("rc_deref".to_owned()),
+                mk_inline(StandardOperation::RcDeref, RcCountedDetail::Basic),
+            ),
+            (
+                JsName::new("rc_get_mut".to_owned()),
+                mk_inline(
+                    StandardOperation::RcGetMut,
+                    RcCountedDetail::GetMut {
+                        option_repr: RcOptionRepr::NullNiche,
+                    },
+                ),
+            ),
+            (
+                JsName::new("rc_clone".to_owned()),
+                mk_inline(StandardOperation::RcClone, RcCountedDetail::Basic),
+            ),
+            (
+                JsName::new("rc_drop".to_owned()),
+                mk_inline(
+                    StandardOperation::RcDrop,
+                    RcCountedDetail::Drop {
+                        elem_drop_glue: Some(JsName::new("on_drop_node".to_owned())),
+                    },
+                ),
+            ),
+        ]);
+
+        // Build `ai_step(node: Rc<MapNode>, mode: u32) -> UpdateResult` modeling `$ai` AFTER
+        // `DirectRef` rewrite:
+        // - `c_a`: boxed `CellDef(Rc<MapNode>)` storing `node` in `bb0` (`ParamAlias`!).
+        // - `mode == 0`: returns `Replaced(Rc::clone(&c_a))`
+        // - `mode == 1`: calls `ai_step(*c_a, 0)` -> `h` (VirtualTagged!), takes BOTH:
+        //     * Shape 1 direct `[Downcast(2), Field(0)]` borrow -> `RcClone` + `RcDeref`,
+        //     * Shape 2 whole-enum `[]` borrow -> `[Deref, Downcast(2), Field(0)]` borrow -> `RcDeref`,
+        //     * direct `OpKind::Drop` on `h` `[Downcast(2), Field(0)]` -> `RcDrop`,
+        //   checks `RcGetMut(&mut c_a)` and returns `Replaced(cloned)` if unique else `Unchanged`
+        //   (dropping `cloned` through a local boxed cell `c_h` on the shared path!).
+        let mut b = FuncBuilder::new(
+            step_id,
+            Signature {
+                arguments: vec![t_rc, t_u32],
+                result: t_upd,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let p_node = b.param(t_rc, OriginId(0));
+        let p_mode = b.param(t_u32, OriginId(0));
+        let c_a = b.cell(t_rc, true, OriginId(0));
+        let c_h = b.cell(t_rc, true, OriginId(0));
+        let bb_base = b.block();
+        let bb_rec = b.block();
+        let bb_repl = b.block();
+        let bb_unique = b.block();
+        let bb_shared = b.block();
+        let bb_ret = b.block();
+        let p_ret = b.block_param(bb_ret, t_upd, OriginId(0));
+
+        b.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(c_a), OriginId(0));
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::CellStore {
+                cell: c_a,
+                v: p_node,
+            },
+            OriginId(0),
+        );
+        let a_ref = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Cell(c_a),
+                path: Vec::new(),
+                mutable: true,
+            },
+            t_mut_rc,
+            OriginId(0),
+        );
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Switch {
+                scrut: p_mode,
+                scrut_ty: t_u32,
+                cases: vec![SwitchCase::bare(0, bb_base)],
+                default: BlockTarget::bare(bb_rec),
+            },
+        );
+
+        // `bb_base`: clone `a_ref` and return `Replaced(c)`.
+        let a_shared_0 = b.op(
+            bb_base,
+            OpKind::BorrowView {
+                root: Root::Value(a_ref),
+                path: vec![Proj::Deref],
+                mutable: false,
+            },
+            t_ref_rc,
+            OriginId(0),
+        );
+        let cloned_0 = b.op(
+            bb_base,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_rc_clone,
+                    link_name: s_rc_clone,
+                },
+                args: vec![a_shared_0],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::RcClone),
+            },
+            t_rc,
+            OriginId(0),
+        );
+        let agg_0 = b.op(
+            bb_base,
+            OpKind::Aggregate {
+                ty: t_upd,
+                variant: 2,
+                active_field: None,
+                fields: vec![cloned_0],
+            },
+            t_upd,
+            OriginId(0),
+        );
+        b.terminate(bb_base, RTerm::Goto(BlockTarget::new(bb_ret, vec![agg_0])));
+
+        // `bb_rec`: call `ai_step(*a_ref, 0)` -> `h`, switch on `Discriminant(h)`.
+        let a_val = b.op(bb_rec, OpKind::Deref(a_ref), t_rc, OriginId(0));
+        let zero = b.op(
+            bb_rec,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            t_u32,
+            OriginId(0),
+        );
+        let h = b.op(
+            bb_rec,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: step_id,
+                    link_name: s_step,
+                },
+                args: vec![a_val, zero],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            t_upd,
+            OriginId(0),
+        );
+        let discr = b.op(bb_rec, OpKind::Discriminant(h), t_u32, OriginId(0));
+        b.terminate(
+            bb_rec,
+            RTerm::Switch {
+                scrut: discr,
+                scrut_ty: t_u32,
+                cases: vec![SwitchCase::bare(2, bb_repl)],
+                default: BlockTarget::new(bb_ret, vec![h]),
+            },
+        );
+
+        // `bb_repl`: borrow `h.2.0` via BOTH Shape 1 (direct) and Shape 2 (whole-enum), clone it,
+        // check `RcGetMut(a_ref)`, and drop `h.2.0` via direct `OpKind::Drop`!
+        let f_ref_1 = b.op(
+            bb_repl,
+            OpKind::BorrowView {
+                root: Root::Value(h),
+                path: vec![
+                    Proj::Downcast { variant: 2 },
+                    Proj::Field { field: 0, ty: t_rc },
+                ],
+                mutable: false,
+            },
+            t_ref_rc,
+            OriginId(0),
+        );
+        let cloned_1 = b.op(
+            bb_repl,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_rc_clone,
+                    link_name: s_rc_clone,
+                },
+                args: vec![f_ref_1],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::RcClone),
+            },
+            t_rc,
+            OriginId(0),
+        );
+        let w_ref = b.op(
+            bb_repl,
+            OpKind::BorrowView {
+                root: Root::Value(h),
+                path: Vec::new(),
+                mutable: false,
+            },
+            t_ref_upd,
+            OriginId(0),
+        );
+        let f_ref_2 = b.op(
+            bb_repl,
+            OpKind::BorrowView {
+                root: Root::Value(w_ref),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Downcast { variant: 2 },
+                    Proj::Field { field: 0, ty: t_rc },
+                ],
+                mutable: false,
+            },
+            t_ref_rc,
+            OriginId(0),
+        );
+        let inner_ref = b.op(
+            bb_repl,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_rc_deref,
+                    link_name: s_rc_deref,
+                },
+                args: vec![f_ref_2],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::RcDeref),
+            },
+            t_ref_node,
+            OriginId(0),
+        );
+        let inner_node = b.op(bb_repl, OpKind::Deref(inner_ref), t_node, OriginId(0));
+        let _inner_tag = b.op(
+            bb_repl,
+            OpKind::Discriminant(inner_node),
+            t_u32,
+            OriginId(0),
+        );
+        // Direct field `OpKind::Drop` on `h` (drops the temporary clone returned by recursive call).
+        b.effect(
+            bb_repl,
+            OpKind::Drop {
+                root: Root::Value(h),
+                path: vec![
+                    Proj::Downcast { variant: 2 },
+                    Proj::Field { field: 0, ty: t_rc },
+                ],
+                glue: DropGlue::Direct(DirectItemRef {
+                    item: id_rc_drop,
+                    link_name: s_rc_drop,
+                }),
+            },
+            OriginId(0),
+        );
+        // Check `RcGetMut(a_ref)`: `Some` (1) -> `bb_unique`, `None` (0) -> `bb_shared`.
+        let gm = b.op(
+            bb_repl,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_rc_get_mut,
+                    link_name: s_rc_get_mut,
+                },
+                args: vec![a_ref],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::RcGetMut),
+            },
+            t_opt_mut_node,
+            OriginId(0),
+        );
+        let gm_discr = b.op(bb_repl, OpKind::Discriminant(gm), t_u32, OriginId(0));
+        b.terminate(
+            bb_repl,
+            RTerm::Switch {
+                scrut: gm_discr,
+                scrut_ty: t_u32,
+                cases: vec![SwitchCase::bare(1, bb_unique)],
+                default: BlockTarget::bare(bb_shared),
+            },
+        );
+
+        // `bb_unique`: bump `node.val += 10` and return `Replaced(cloned_1)`.
+        let mut_node_ref = b.op(
+            bb_unique,
+            OpKind::Field {
+                base: gm,
+                variant: Some(1),
+                field: 0,
+            },
+            t_mut_node,
+            OriginId(0),
+        );
+        let cur_node = b.op(bb_unique, OpKind::Deref(mut_node_ref), t_node, OriginId(0));
+        let cur_val = b.op(
+            bb_unique,
+            OpKind::Field {
+                base: cur_node,
+                variant: Some(0),
+                field: 0,
+            },
+            t_u32,
+            OriginId(0),
+        );
+        let ten = b.op(
+            bb_unique,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 10,
+                width: IntWidth::W32,
+            }),
+            t_u32,
+            OriginId(0),
+        );
+        let next_val = b.op(
+            bb_unique,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: cur_val,
+                r: ten,
+                ty: t_u32,
+            },
+            t_u32,
+            OriginId(0),
+        );
+        b.effect(
+            bb_unique,
+            OpKind::SetField {
+                base: cur_node,
+                variant: Some(0),
+                field: 0,
+                v: next_val,
+            },
+            OriginId(0),
+        );
+        let ret_u = b.op(
+            bb_unique,
+            OpKind::Aggregate {
+                ty: t_upd,
+                variant: 2,
+                active_field: None,
+                fields: vec![cloned_1],
+            },
+            t_upd,
+            OriginId(0),
+        );
+        b.terminate(
+            bb_unique,
+            RTerm::Goto(BlockTarget::new(bb_ret, vec![ret_u])),
+        );
+
+        // `bb_shared`: store `cloned_1` in boxed local `c_h`, drop it via `BorrowView(c_h) -> Call RcDrop`,
+        // and return `Unchanged`.
+        b.effect(bb_shared, OpKind::CellAlloc(c_h), OriginId(0));
+        b.effect(
+            bb_shared,
+            OpKind::CellStore {
+                cell: c_h,
+                v: cloned_1,
+            },
+            OriginId(0),
+        );
+        let ch_ref = b.op(
+            bb_shared,
+            OpKind::BorrowView {
+                root: Root::Cell(c_h),
+                path: Vec::new(),
+                mutable: true,
+            },
+            t_mut_rc,
+            OriginId(0),
+        );
+        b.effect(
+            bb_shared,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_rc_drop,
+                    link_name: s_rc_drop,
+                },
+                args: vec![ch_ref],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::RcDrop),
+            },
+            OriginId(0),
+        );
+        let ret_s = b.op(
+            bb_shared,
+            OpKind::Aggregate {
+                ty: t_upd,
+                variant: 0,
+                active_field: None,
+                fields: Vec::new(),
+            },
+            t_upd,
+            OriginId(0),
+        );
+        b.terminate(
+            bb_shared,
+            RTerm::Goto(BlockTarget::new(bb_ret, vec![ret_s])),
+        );
+
+        b.terminate(bb_ret, RTerm::Return(Some(p_ret)));
+        let func = b.finish();
+        func.verify(&interns.types)
+            .expect("ai_step fixture must pass SSA verification");
+
+        let opts = Opts::default()
+            .with_optimizer(OptimizerConfig::on())
+            .with_profile(Some(Profile::ReleaseSpeed));
+        let plan = fuse::plan_raw(&func, None, &interns.types, &interns, &opts);
+        let summary = ItemSummary::synthetic_available(JsName::from("ai_step"), Some(step_id));
+        let whole_plans = crate::lower::WholeProgramPlans {
+            repr: crate::lower::CommittedReprBundle {
+                rc_cell_ops: Some(&rc_ops),
+                has_rc_cell: true,
+                ..crate::lower::CommittedReprBundle::default()
+            },
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let active_abi = crate::lower::ActiveAbi::new(&abi).with_target(Some(&step_sig));
+        let mut cx = JsCx::for_test(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            crate::lower::js::TestLowerConfig {
+                plans: &whole_plans,
+                phase: crate::lower::LoweringPhase::Final {
+                    abi: Some(active_abi),
+                    bigints: None,
+                },
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+        let structured = crate::lower::structure::structure_raw(&func, &plan, &interns.types)
+            .expect("structure");
+        let params: Vec<String> = func
+            .params()
+            .iter()
+            .map(|v| plan.names.get(v).cloned().unwrap_or_default())
+            .collect();
+        let formal_params: HashSet<String> = params.iter().cloned().collect();
+        cx.init_boxed_cell_inits(&formal_params);
+        let (mut body, tmps) = super::super::emit(&mut cx, structured.region).expect("emit");
+
+        // Verify `prelude_elided` removed `[void 0]` boxes for both `c_a` and `c_h`!
+        assert!(
+            cx.state.boxed_cell_inits.prelude_elided.contains(&c_a),
+            "DirectRef entry Rc cell c_a must have its [void 0] box elided"
+        );
+        assert!(
+            cx.state.boxed_cell_inits.prelude_elided.contains(&c_h),
+            "local read-only Rc cell c_h must have its [void 0] box elided"
+        );
+
+        let param_set: BTreeSet<&str> = params.iter().map(String::as_str).collect();
+        let mut locals: BTreeSet<String> = BTreeSet::new();
+        for n in plan.names.values() {
+            if !param_set.contains(n.as_str()) {
+                locals.insert(n.clone());
+            }
+        }
+        for n in plan.cell_names.values() {
+            if !param_set.contains(n.as_str()) {
+                locals.insert(n.clone());
+            }
+        }
+        for n in &plan.copy_temps {
+            if !param_set.contains(n.as_str()) {
+                locals.insert(n.clone());
+            }
+        }
+        for n in &tmps {
+            if !param_set.contains(n.as_str()) {
+                locals.insert(n.clone());
+            }
+        }
+        for n in cx.temps() {
+            if !param_set.contains(n.as_str()) {
+                locals.insert(n);
+            }
+        }
+        let mut decls: Vec<Stmt> = locals.into_iter().map(|n| Stmt::Let(n, None)).collect();
+        decls.append(&mut body);
+        let js = jsast::stmt_to_string(&jsast::function("ai_step".to_owned(), params, decls));
+
+        assert!(
+            !js.contains("TAG:"),
+            "VirtualTagged with field borrows and field RcDrop must emit ZERO {{ TAG }} allocations:\n{js}"
+        );
+        assert!(
+            !js.contains("$b"),
+            "DirectRcPlan must emit ZERO {{$b, $o}} slot objects:\n{js}"
+        );
+        assert!(
+            !js.contains("= ["),
+            "DirectRcPlan must emit ZERO [val] array cell boxes:\n{js}"
+        );
+        assert!(
+            !js.contains("[\"_0\"]"),
+            "VirtualTagged field borrow must NOT emit boxed [\"_0\"] indexing:\n{js}"
+        );
+
+        // Execute emitted JS in Node verifying both unique and shared paths and exact `$rc` counts!
+        let script = format!(
+            r#""use strict";
+let $r1 = undefined;
+let dropped = [];
+function on_drop_node(n) {{ dropped.push(n.val); }}
+{js}
+
+// Unique path (`$rc === 1`): recursive call bumps `$rc` 1->2, clone bumps 2->3, direct field drop
+// decrements 3->2, `RcGetMut` sees `$rc === 2`? Wait: on unique node (`$rc === 1`), after `ai_step(node, 0)`
+// clones (+1 -> 2), `cloned_1` clones (+1 -> 3), `Drop(h.2.0)` drops (-1 -> 2), so `$rc === 2` (shared!).
+// Now also verify `RcGetMut` unique path directly when starting with `$rc === 0`? No: let's test:
+// Case 1: mode 0 on node (`$rc = 1`): returns Replaced(node) with `$rc = 2`.
+const n0 = {{ TAG: 0, val: 5, $rc: 1 }};
+const t0 = ai_step(n0, 0);
+if (t0 !== 2 || $r1 !== n0 || n0.$rc !== 2) {{
+    throw new Error("mode 0 failed: tag=" + t0 + " rc=" + n0.$rc);
+}}
+$r1 = undefined;
+
+// Case 2: mode 1 on shared node (`$rc = 2`):
+//   rec(0): rc 2->3; cloned_1: rc 3->4; drop(h.2.0): rc 4->3; RcGetMut sees rc=3 (shared!) ->
+//   bb_shared drops cloned_1: rc 3->2 -> returns Unchanged (0), val untouched, $r1 cleared!
+const n1 = {{ TAG: 0, val: 42, $rc: 2 }};
+const t1 = ai_step(n1, 1);
+if (t1 !== 0 || n1.$rc !== 2 || n1.val !== 42 || $r1 !== undefined || dropped.length !== 0) {{
+    throw new Error("mode 1 shared failed: tag=" + t1 + " rc=" + n1.$rc + " val=" + n1.val + " r1=" + $r1);
+}}
+
+// Case 3: verify drop glue fires when `$rc` reaches 0 (synthetic rc=0 -> +1 -> +1 -> -1 -> rc=1 -> unique path mutates val += 10!):
+// Starting at rc=0 models an unrelated returned child while `a` itself has rc=1!
+// Let's test `n2.$rc = 0`? No: rc=0 -> rec(+1)=1 -> clone(+1)=2 -> drop(-1)=1 -> RcGetMut sees rc===1 -> UNIQUE PATH!
+// val becomes 7+10 = 17, returns Replaced(n2) with $r1 === n2 and n2.$rc === 1!
+const n2 = {{ TAG: 0, val: 7, $rc: 0 }};
+const t2 = ai_step(n2, 1);
+if (t2 !== 2 || $r1 !== n2 || n2.val !== 17 || n2.$rc !== 1) {{
+    throw new Error("mode 1 unique failed: tag=" + t2 + " rc=" + n2.$rc + " val=" + n2.val);
+}}
+$r1 = undefined;
+console.log("DIRECT_RC_VT_NODE_OK");
+"#
+        );
+
+        let output = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node must be available to execute DirectRc + VirtualTagged test");
+        assert!(
+            output.status.success(),
+            "Node execution failed:\nstdout: {}\nstderr: {}\nscript:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+            script
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("DIRECT_RC_VT_NODE_OK"),
+            "unexpected stdout: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
     }
 }

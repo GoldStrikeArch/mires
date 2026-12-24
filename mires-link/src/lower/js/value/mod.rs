@@ -40,13 +40,18 @@ pub use clone_helpers::{
 };
 
 #[cfg(test)]
-pub use enum_repr::{discriminant_literal, is_pure_float_enum_key};
+pub use enum_repr::{discriminant_literal, is_pure_float_enum_key, uniform_int_tag_keys};
 pub use enum_repr::{
-    discriminant_literal_for, discriminant_number_for, enum_value, enum_variants,
-    err_box_ctor_expr, niche_none_expr, niche_variant, niche_variant_tags, niche_width,
-    pad_uniform_int_tag_expr, sentinel_none_expr, tag_expr, tag_literal, uniform_int_tag_keys,
-    uniform_int_tag_pad_expr, variant_name, variant_tag, variant_with_logical_discr, OrderingExprs,
+    discriminant_literal_for, discriminant_number_for, discriminant_number_from_tag, enum_value,
+    enum_variants, err_box_ctor_expr, int_tag_shape, niche_none_expr, niche_variant,
+    niche_variant_tags, niche_width, pad_uniform_int_tag_expr, sentinel_none_expr, tag_expr,
+    tag_literal, uniform_int_tag_pad_expr, variant_name, variant_tag, variant_with_logical_discr,
+    CompactVariantLayout, IntTagShape, OrderingExprs, COMPACT_ENUM_MAX_INLINE_OVERWRITE_VARIANTS,
     TAG, UNIFORM_INT_TAG_MAX_KEYS,
+};
+pub(in crate::lower::js) use enum_repr::{
+    placeholder_may_hold_gc_ref, tagged_int_decode_payload, typed_placeholder_expr,
+    typeof_subset_test, typeof_subset_test_plan,
 };
 
 pub use integers::{
@@ -58,7 +63,9 @@ pub use product::{
     niche_payload_canonical_value, niche_payload_keys, niche_payload_lane_may_hold_object,
     niche_payload_lanes, niche_payload_value, product_node_lane_may_hold_object,
     recursive_product_keys, recursive_product_lanes, recursive_product_value,
-    tagged_lane_may_hold_object, tagged_product_keys, tagged_product_lanes, tagged_product_value,
+    tagged_construct_slot_writes, tagged_field_from_slots, tagged_lane_may_hold_object,
+    tagged_product_keys, tagged_product_lanes, tagged_product_value,
+    tagged_variant_canonical_value, tagged_variants_present_cond,
 };
 
 pub use zero::{empty_native_vec_expr_for_heap, fresh_container, zero_value_for_heap};
@@ -79,9 +86,13 @@ pub(super) use zero::{
 pub struct FlatPlans<'a> {
     pub pod_flat: Option<&'a crate::plan::pod_flat::PodFlatPlan>,
     pub flat_i64_array: Option<&'a crate::plan::flat_i64_array::FlatI64ArrayPlan>,
+    pub flat_fields: Option<&'a crate::plan::flat_fields::FlatFieldsPlan>,
     pub split_i64_fields: Option<&'a BTreeSet<(TypeId, u32)>>,
     pub soa: Option<&'a crate::plan::soa_vec::SoaPlan>,
     pub native_map_iters: Option<&'a BTreeSet<TypeId>>,
+    /// When `Some(false)`, `HeapPlan::string_capacity_observed()` is false so `NativeString`
+    /// clones emit single-field `{ s: v.s }`; `None` or `Some(true)` keeps `{ s: v.s, cap: v.cap }`.
+    pub string_capacity_observed: Option<bool>,
 }
 
 impl<'a> FlatPlans<'a> {

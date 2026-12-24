@@ -172,6 +172,7 @@ impl Suspense {
         }
     }
 
+    #[cfg(feature = "ssr")]
     #[doc(hidden)]
     pub fn __mires_ssr_render(_props: (ReactNode, ReactNode)) -> crate::__private::SsrHtml {
         crate::__private::ssr_bailout()
@@ -397,6 +398,7 @@ impl ErrorBoundary {
         }
     }
 
+    #[cfg(feature = "ssr")]
     #[doc(hidden)]
     pub fn __mires_ssr_render(_props: ErrorBoundaryProps) -> crate::__private::SsrHtml {
         crate::__private::ssr_bailout()

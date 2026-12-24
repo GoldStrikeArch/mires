@@ -31,7 +31,7 @@ use super::{soa_explain, CandidateSet, SMALL_CONST_VEC_MAX};
 /// arbitrary cyclic call graphs terminates in linear time.
 const MAX_PROP_DEPTH: u32 = 8;
 
-/// Per-candidate `Vec<T>` construction and growth profile across reachable live IR.
+/// Per-candidate `Vec<T>` construction, growth, and pop profile across reachable live IR.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct SoaProfitabilityStats {
     pub(super) small_const_total: u32,
@@ -41,8 +41,14 @@ pub(super) struct SoaProfitabilityStats {
     pub(super) bulk_total: u32,
     pub(super) bulk_min_eff_depth: u32,
     pub(super) empty_new_total: u32,
+    pub(super) empty_new_in_local_loop: u32,
+    pub(super) empty_new_in_loop: u32,
+    pub(super) empty_new_cold: u32,
+    pub(super) empty_new_max_eff_depth: u32,
     pub(super) growth_in_local_loop: u32,
     pub(super) growth_max_eff_depth: u32,
+    pub(super) pop_count: u32,
+    pub(super) pop_in_loop: u32,
 }
 
 impl Default for SoaProfitabilityStats {
@@ -55,13 +61,32 @@ impl Default for SoaProfitabilityStats {
             bulk_total: 0,
             bulk_min_eff_depth: u32::MAX,
             empty_new_total: 0,
+            empty_new_in_local_loop: 0,
+            empty_new_in_loop: 0,
+            empty_new_cold: 0,
+            empty_new_max_eff_depth: 0,
             growth_in_local_loop: 0,
             growth_max_eff_depth: 0,
+            pop_count: 0,
+            pop_in_loop: 0,
         }
     }
 }
 
 impl SoaProfitabilityStats {
+    fn record_empty_new(&mut self, local_depth: u32, eff_depth: u32) {
+        self.empty_new_total = self.empty_new_total.saturating_add(1);
+        if local_depth > 0 {
+            self.empty_new_in_local_loop = self.empty_new_in_local_loop.saturating_add(1);
+        }
+        if eff_depth > 0 {
+            self.empty_new_in_loop = self.empty_new_in_loop.saturating_add(1);
+        } else {
+            self.empty_new_cold = self.empty_new_cold.saturating_add(1);
+        }
+        self.empty_new_max_eff_depth = self.empty_new_max_eff_depth.max(eff_depth);
+    }
+
     fn record_small_const(&mut self, local_depth: u32, eff_depth: u32) {
         self.small_const_total = self.small_const_total.saturating_add(1);
         if local_depth > 0 {
@@ -84,11 +109,19 @@ impl SoaProfitabilityStats {
         }
         self.growth_max_eff_depth = self.growth_max_eff_depth.max(eff_depth);
     }
+
+    fn record_pop(&mut self, eff_depth: u32) {
+        self.pop_count = self.pop_count.saturating_add(1);
+        if eff_depth > 0 {
+            self.pop_in_loop = self.pop_in_loop.saturating_add(1);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ProfitabilityVerdict {
     Profitable,
+    RejectLoopStackChurn,
     RejectSmallVecChurn,
     RejectSmallConstOnly,
     RejectSmallConstSize,
@@ -98,6 +131,7 @@ impl ProfitabilityVerdict {
     pub(super) const fn reason(self) -> Option<&'static str> {
         match self {
             Self::Profitable => None,
+            Self::RejectLoopStackChurn => Some("profitability.loop-stack-churn"),
             Self::RejectSmallVecChurn => Some("profitability.small-vec-churn"),
             Self::RejectSmallConstOnly => Some("profitability.small-const-only"),
             Self::RejectSmallConstSize => Some("profitability.small-const-size"),
@@ -109,24 +143,62 @@ impl ProfitabilityVerdict {
 /// multi-column TypedArrays instead of canonical AoS `JsArray`.
 pub(super) fn evaluate_profitability(
     stats: &SoaProfitabilityStats,
+    has_js_ref_cols: bool,
     opts: &Opts,
 ) -> ProfitabilityVerdict {
+    // 0. Short-lived per-iteration loop-stack / `JsRef` `Vec::new()` churn:
+    //    Without any bulk constructor (`Vec::with_capacity(n)` / large array / zeroed), creating
+    //    a fresh `Vec<T>` inside a loop or loop-callee (`eff_depth > 0`) allocates a new
+    //    `ArrayBuffer` + `K` TypedArrays on every outer iteration once it grows from 0 -> min_cap.
+    //    - When `Vec::pop` is also used (`pop_count > 0`) and no non-loop `EmptyNew` exists (or an
+    //      `EmptyNew` / `SmallConst` sits inside a loop), every `pop()` STILL allocates a canonical
+    //      JS object `{ f0, f1, ... }`, defeating SoA object elimination while paying full setup
+    //      cost on every iteration.
+    //    - When the layout has `JsRef` columns (`has_js_ref_cols`) and no non-loop `EmptyNew`
+    //      exists, loop-local `EmptyNew` (or loop-callee `EmptyNew` without strictly deeper
+    //      inner-loop growth) pays TypedArray allocation + `JsRef` length-sync branches without
+    //      amortizing over a persistent buffer.
+    if stats.bulk_total == 0 {
+        let loop_empty = stats.empty_new_in_loop > 0
+            && (stats.empty_new_cold == 0 || stats.empty_new_in_local_loop > 0);
+        let loop_small_const = stats.small_const_hot > 0;
+        if stats.pop_count > 0 && (loop_empty || loop_small_const) {
+            return ProfitabilityVerdict::RejectLoopStackChurn;
+        }
+        if has_js_ref_cols
+            && stats.empty_new_in_loop > 0
+            && stats.empty_new_cold == 0
+            && (stats.empty_new_in_local_loop > 0
+                || stats.growth_max_eff_depth <= stats.empty_new_max_eff_depth)
+        {
+            return ProfitabilityVerdict::RejectLoopStackChurn;
+        }
+    }
+
     if stats.small_const_total == 0 {
         return ProfitabilityVerdict::Profitable;
     }
 
     // 1. Small constant-size constructors directly inside a local loop:
-    //    - No bulk constructors -> pure small-vector churn.
     //    - With bulk constructors -> reject when small-const churn sits strictly deeper in the
     //      loop/call nest than bulk construction, outnumbers bulk sites, or occurs at >= 2
     //      looped sites.
-    if stats.small_const_in_local_loop > 0
-        && (stats.bulk_total == 0
-            || stats.small_const_max_eff_depth > stats.bulk_min_eff_depth
-            || stats.small_const_total > stats.bulk_total
-            || stats.small_const_in_local_loop >= 2)
-    {
-        return ProfitabilityVerdict::RejectSmallVecChurn;
+    //    - Without bulk constructors -> reject unless there is a single constructor that grows
+    //      inside a strictly deeper loop (e.g. an outer loop seeding a DFS stack `vec![root]`
+    //      that pushes inside an inner `while` loop).
+    if stats.small_const_in_local_loop > 0 {
+        if stats.bulk_total > 0 {
+            if stats.small_const_max_eff_depth > stats.bulk_min_eff_depth
+                || stats.small_const_total > stats.bulk_total
+                || stats.small_const_in_local_loop >= 2
+            {
+                return ProfitabilityVerdict::RejectSmallVecChurn;
+            }
+        } else if stats.growth_max_eff_depth <= stats.small_const_max_eff_depth
+            || stats.small_const_in_local_loop >= 2
+        {
+            return ProfitabilityVerdict::RejectSmallVecChurn;
+        }
     }
 
     // 2. Small constant-size constructors inside functions transitively called from a loop or
@@ -174,6 +246,7 @@ enum VecOpClass {
     SmallConst,
     Bulk,
     Growth,
+    Pop,
 }
 
 fn build_value_defs(func: &Func) -> Vec<Option<&Op>> {
@@ -211,6 +284,7 @@ enum VecStdOpKind {
     FromArray,
     WithCapacityOrZeroed,
     Growth,
+    Pop,
 }
 
 #[expect(
@@ -233,6 +307,7 @@ fn classify_vec_std_op(std_op: StandardOperation) -> Option<VecStdOpKind> {
         | S::NativeVecTryReserveExact
         | S::NativeVecGrowOne
         | S::VecResize => Some(VecStdOpKind::Growth),
+        S::NativeVecPop | S::VecPop => Some(VecStdOpKind::Pop),
         S::VecNew
         | S::VecWithCapacity
         | S::VecLen
@@ -242,9 +317,17 @@ fn classify_vec_std_op(std_op: StandardOperation) -> Option<VecStdOpKind> {
         | S::VecReserve
         | S::VecAsSlice
         | S::VecAsMutSlice
-        | S::VecPop
         | S::VecIsEmpty
         | S::VecRemove
+        | S::VecInsert
+        | S::VecSplitOff
+        | S::VecAppend
+        | S::CellSwap
+        | S::SliceCopyFromSlice
+        | S::RcStrongCount
+        | S::RcGetMut
+        | S::RcMakeMut
+        | S::RcTryUnwrap
         | S::VecIndex
         | S::VecIndexMut
         | S::VecDrop
@@ -368,7 +451,6 @@ fn classify_vec_std_op(std_op: StandardOperation) -> Option<VecStdOpKind> {
         | S::NativeVecAsMutSlice
         | S::NativeVecShrinkTo
         | S::NativeVecTryShrinkTo
-        | S::NativeVecPop
         | S::NativeVecIntoBoxedSlice
         | S::BTreeMapIter
         | S::BTreeMapIterNext
@@ -467,6 +549,7 @@ fn classify_vec_std_op(std_op: StandardOperation) -> Option<VecStdOpKind> {
         | S::RcFromStr
         | S::RcFromString
         | S::RcSameAlloc
+        | S::RcPtrEq
         | S::NativeStrPop
         | S::SliceReverse
         | S::SliceStartsWithU16
@@ -518,6 +601,34 @@ fn classify_vec_op<'a>(
             })
         }
         VecStdOpKind::Growth => Some(VecOpClass::Growth),
+        VecStdOpKind::Pop => Some(VecOpClass::Pop),
+    }
+}
+
+fn classify_op_for_profitability<'a>(
+    func: &'a Func,
+    types: &TypeTable,
+    defs_cache: &mut Option<Vec<Option<&'a Op>>>,
+    op: &Op,
+    candidates: &BTreeMap<TypeId, super::CandidateShape>,
+) -> Option<(TypeId, VecOpClass)> {
+    if let OpKind::Call {
+        semantic: CallSemantic::Standard(std_op),
+        args,
+        ..
+    } = &op.kind
+    {
+        let vec_ty = call_vec_ty(func, types, op, *std_op, args)?;
+        let elem_ty = is_soa_vec(types, vec_ty, candidates)?;
+        let cls = classify_vec_op(func, types, defs_cache, *std_op, args)?;
+        Some((elem_ty, cls))
+    } else if let OpKind::Const(_) = &op.kind {
+        let res = op.result?;
+        let res_ty = func.values.get(res)?.ty;
+        let elem_ty = is_soa_vec(types, res_ty, candidates)?;
+        Some((elem_ty, VecOpClass::EmptyNew))
+    } else {
+        None
     }
 }
 
@@ -551,7 +662,7 @@ fn resolve_type_label(universes: &[(&Interns, &JsName)], ty: TypeId) -> String {
     format!("#{:08x}", ty.0 as u32)
 }
 
-fn prescan_small_const_candidates<'a>(
+fn prescan_profitability_candidates<'a>(
     to_audit: &[(&'a JsName, &Func, &Interns, usize)],
     candidates: &BTreeMap<TypeId, super::CandidateShape>,
 ) -> (BTreeSet<TypeId>, Vec<&'a str>) {
@@ -563,25 +674,13 @@ fn prescan_small_const_candidates<'a>(
         let mut saw_any_vec_op = false;
         for block in &func.blocks {
             for op in block.all_ops() {
-                let OpKind::Call {
-                    semantic: CallSemantic::Standard(std_op),
-                    args,
-                    ..
-                } = &op.kind
+                let Some((elem_ty, cls)) =
+                    classify_op_for_profitability(func, types, &mut defs_cache, op, candidates)
                 else {
                     continue;
                 };
-                let Some(vec_ty) = call_vec_ty(func, types, op, *std_op, args) else {
-                    continue;
-                };
-                let Some(elem_ty) = is_soa_vec(types, vec_ty, candidates) else {
-                    continue;
-                };
-                let Some(cls) = classify_vec_op(func, types, &mut defs_cache, *std_op, args) else {
-                    continue;
-                };
                 saw_any_vec_op = true;
-                if cls == VecOpClass::SmallConst {
+                if matches!(cls, VecOpClass::SmallConst | VecOpClass::EmptyNew) {
                     flagged.insert(elem_ty);
                 }
             }
@@ -759,33 +858,20 @@ fn collect_profitability_stats(
             let local_d = depths.get(bb).copied().unwrap_or(0);
             let eff_d = local_d.saturating_add(outer_d).min(MAX_PROP_DEPTH);
             for op in block.all_ops() {
-                let OpKind::Call {
-                    semantic: CallSemantic::Standard(std_op),
-                    args,
-                    ..
-                } = &op.kind
+                let Some((elem_ty, cls)) =
+                    classify_op_for_profitability(func, types, &mut defs_cache, op, candidates)
                 else {
-                    continue;
-                };
-                let Some(vec_ty) = call_vec_ty(func, types, op, *std_op, args) else {
-                    continue;
-                };
-                let Some(elem_ty) = is_soa_vec(types, vec_ty, candidates) else {
                     continue;
                 };
                 let Some(stats) = stats_by_ty.get_mut(&elem_ty) else {
                     continue;
                 };
-                let Some(cls) = classify_vec_op(func, types, &mut defs_cache, *std_op, args) else {
-                    continue;
-                };
                 match cls {
-                    VecOpClass::EmptyNew => {
-                        stats.empty_new_total = stats.empty_new_total.saturating_add(1);
-                    }
+                    VecOpClass::EmptyNew => stats.record_empty_new(local_d, eff_d),
                     VecOpClass::SmallConst => stats.record_small_const(local_d, eff_d),
                     VecOpClass::Bulk => stats.record_bulk(eff_d),
                     VecOpClass::Growth => stats.record_growth(local_d, eff_d),
+                    VecOpClass::Pop => stats.record_pop(eff_d),
                 }
             }
         }
@@ -795,7 +881,7 @@ fn collect_profitability_stats(
 }
 
 /// Phase 2.5: disqualifies soundness-passing SoA candidates whose `Vec<T>` construction profile
-/// indicates unprofitable small-vector churn.
+/// indicates unprofitable small-vector or loop-stack churn.
 pub(super) fn filter_profitable_candidates(
     fn_items: &[(&JsName, &Func, &Interns, usize)],
     to_audit: &[(&JsName, &Func, &Interns, usize)],
@@ -807,7 +893,7 @@ pub(super) fn filter_profitable_candidates(
         return;
     }
 
-    let (flagged, vec_op_fn_names) = prescan_small_const_candidates(to_audit, &state.candidates);
+    let (flagged, vec_op_fn_names) = prescan_profitability_candidates(to_audit, &state.candidates);
     if flagged.is_empty() {
         return;
     }
@@ -828,7 +914,11 @@ pub(super) fn filter_profitable_candidates(
 
     let explain = soa_explain();
     for (ty, stats) in stats_by_ty {
-        let verdict = evaluate_profitability(&stats, opts);
+        let has_js_ref_cols = state
+            .candidates
+            .get(&ty)
+            .is_some_and(super::CandidateShape::has_js_ref_cols);
+        let verdict = evaluate_profitability(&stats, has_js_ref_cols, opts);
         if let Some(reason) = verdict.reason() {
             if explain {
                 let ty_name = resolve_type_label(universes, ty);
@@ -838,13 +928,19 @@ pub(super) fn filter_profitable_candidates(
                     stats.bulk_min_eff_depth.to_string()
                 };
                 eprintln!(
-                    "[soa] disqualify {ty_name} ({ty:?}) ({reason}: small_const={} [local_loop={}, hot={}, max_eff_depth={}], bulk={} [min_eff_depth={bulk_min}], empty_new={}, growth_in_loop={}, max_growth_eff_depth={})",
+                    "[soa] disqualify {ty_name} ({ty:?}) ({reason}: small_const={} [local_loop={}, hot={}, max_eff_depth={}], bulk={} [min_eff_depth={bulk_min}], empty_new={} [local_loop={}, in_loop={}, cold={}, max_eff_depth={}], pop={} [in_loop={}], has_js_ref={has_js_ref_cols}, growth_in_loop={}, max_growth_eff_depth={})",
                     stats.small_const_total,
                     stats.small_const_in_local_loop,
                     stats.small_const_hot,
                     stats.small_const_max_eff_depth,
                     stats.bulk_total,
                     stats.empty_new_total,
+                    stats.empty_new_in_local_loop,
+                    stats.empty_new_in_loop,
+                    stats.empty_new_cold,
+                    stats.empty_new_max_eff_depth,
+                    stats.pop_count,
+                    stats.pop_in_loop,
                     stats.growth_in_local_loop,
                     stats.growth_max_eff_depth,
                 );

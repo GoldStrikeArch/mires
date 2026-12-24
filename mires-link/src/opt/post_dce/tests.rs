@@ -1784,3 +1784,267 @@ fn fold_unused_custom_panic_hook_recognizes_body_semantic_and_thin_flags() {
         "live IS_PANIC_HOOK_INSTALL must block folding has_custom_hook"
     );
 }
+
+#[test]
+fn const_params_ignores_host_marker_dummy_stub_caller() {
+    use crate::item::{ItemKind, LinkJir};
+    use crate::lower::js::host::{ItemEntry, ItemIndex};
+    use crate::opts::Opts;
+    use mires_jir_ssa::repr::{FuncBuilder, OpKind, PreAbi, RCallee, RTerm};
+    use mires_object::item::{ItemSummary, JsName};
+    use mires_object::jir::interns::Interns;
+    use mires_object::jir::origin::{CallerLocation, OriginId, OriginTable};
+    use mires_object::jir::semantic::{
+        AbiSignature, Body, BodySemantic, CallSemantic, ConstTree, DefinitionId, FnBody,
+        HostPayload, ItemId, Signature,
+    };
+    use mires_object::jir::types::{
+        IntWidth, JsFacts, LayoutFacts, TypeDescriptor, TypeId, TypeKind,
+    };
+    use std::collections::BTreeMap;
+    use std::num::NonZeroU64;
+    use std::sync::Arc;
+
+    const O: OriginId = OriginId(0);
+    let mut interns = Interns::new();
+    let unit = TypeId(1);
+    let bool_ty = TypeId(2);
+    let nz1 = NonZeroU64::new(1).unwrap();
+    interns.types.insert(TypeDescriptor {
+        id: unit,
+        name: None,
+        kind: TypeKind::Tuple(vec![]),
+        layout: LayoutFacts::sized(0, nz1),
+        js: JsFacts::plain(unit),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: bool_ty,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: LayoutFacts::sized(1, nz1),
+        js: JsFacts::plain(bool_ty),
+    });
+
+    let section_str = interns.intern_str("mires.host.onsettled");
+    let stub_sym = interns.intern_str("on_settled_stub");
+    let cb_sym = interns.intern_str("settle_cb");
+    let poll_sym = interns.intern_str("poll_entry");
+
+    let mk_id = |h: u64| ItemId {
+        definition: DefinitionId {
+            crate_id: 7,
+            local_hash: h,
+        },
+        instantiation: 0,
+    };
+    let poll_id = mk_id(1);
+    let stub_id = mk_id(2);
+    let cb_id = mk_id(3);
+
+    let shared_interns = Arc::new(interns);
+    let mk_item = |name: &str, id: ItemId, sym, root: bool| {
+        let mut it = make_generated_link_item(
+            JsName::new(name.to_owned()),
+            ItemKind::Fn,
+            BTreeSet::new(),
+            name,
+        );
+        it.crate_name = "test".to_owned();
+        if root {
+            it.linkage = crate::item::Linkage::rooted(JsName::new(name.to_owned()));
+        }
+        let body = Body::Function(FnBody {
+            item: id,
+            semantic: BodySemantic::Ordinary,
+            signature: Signature {
+                abi: AbiSignature::default(),
+                arguments: vec![],
+                result: unit,
+            },
+            locals: Default::default(),
+            blocks: Default::default(),
+        });
+        it.jir = LinkJir::from_decoded(
+            ItemSummary::synthetic_available(JsName::from(name), Some(id)),
+            body,
+            OriginTable::empty(sym),
+            Arc::clone(&shared_interns),
+        );
+        it
+    };
+
+    // `poll_entry` calls `on_settled_stub()` via `CallSemantic::Host(Marker)`.
+    let poll_vf = {
+        let mut b = FuncBuilder::new(
+            poll_id,
+            Signature {
+                abi: AbiSignature::default(),
+                arguments: vec![],
+                result: unit,
+            },
+        );
+        let _ = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: stub_id,
+                    link_name: stub_sym,
+                },
+                args: vec![],
+                track_caller: CallerLocation::NotTracked,
+                semantic: CallSemantic::Host(HostPayload::Marker {
+                    section: section_str,
+                    def: stub_id.definition,
+                    helpers: vec![],
+                }),
+            },
+            unit,
+            O,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        b.finish()
+            .into_verified::<PreAbi>(&shared_interns.types)
+            .unwrap()
+            .into_abi_rewritten_unchanged()
+    };
+
+    // Dummy host marker stub `on_settled_stub` calls `settle_cb(true)` solely to force
+    // monomorphization — this dummy `true` must NOT be propagated into `settle_cb`.
+    let stub_vf = {
+        let mut b = FuncBuilder::new(
+            stub_id,
+            Signature {
+                abi: AbiSignature::default(),
+                arguments: vec![],
+                result: unit,
+            },
+        );
+        let t = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W8,
+            }),
+            bool_ty,
+            O,
+        );
+        let _ = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: cb_id,
+                    link_name: cb_sym,
+                },
+                args: vec![t],
+                track_caller: CallerLocation::NotTracked,
+                semantic: CallSemantic::Ordinary,
+            },
+            unit,
+            O,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        b.finish()
+            .into_verified::<PreAbi>(&shared_interns.types)
+            .unwrap()
+            .into_abi_rewritten_unchanged()
+    };
+
+    // `settle_cb(ok: bool) -> bool` returns `ok`.
+    let cb_vf = {
+        let mut b = FuncBuilder::new(
+            cb_id,
+            Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![bool_ty],
+                result: bool_ty,
+            },
+        );
+        let p0 = b.param(bool_ty, O);
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(p0)));
+        b.finish()
+            .into_verified::<PreAbi>(&shared_interns.types)
+            .unwrap()
+            .into_abi_rewritten_unchanged()
+    };
+
+    let n_poll = JsName::new("poll_entry".to_owned());
+    let n_stub = JsName::new("on_settled_stub".to_owned());
+    let n_cb = JsName::new("settle_cb".to_owned());
+    let table = BTreeMap::from([
+        (
+            n_poll.clone(),
+            mk_item("poll_entry", poll_id, poll_sym, true),
+        ),
+        (
+            n_stub.clone(),
+            mk_item("on_settled_stub", stub_id, stub_sym, false),
+        ),
+        (n_cb.clone(), mk_item("settle_cb", cb_id, cb_sym, false)),
+    ]);
+    let live = BTreeSet::from([n_poll.clone(), n_stub.clone(), n_cb.clone()]);
+    let mut funcs = BTreeMap::from([
+        (n_poll, Ok(poll_vf)),
+        (n_stub, Ok(stub_vf)),
+        (n_cb.clone(), Ok(cb_vf)),
+    ]);
+    let items: ItemIndex = BTreeMap::from([
+        (
+            poll_id,
+            ItemEntry {
+                name: "poll_entry".to_owned(),
+                params: Some(0),
+                result: Some(unit),
+                arguments: vec![],
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        ),
+        (
+            stub_id,
+            ItemEntry {
+                name: "on_settled_stub".to_owned(),
+                params: Some(0),
+                result: Some(unit),
+                arguments: vec![],
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        ),
+        (
+            cb_id,
+            ItemEntry {
+                name: "settle_cb".to_owned(),
+                params: Some(1),
+                result: Some(bool_ty),
+                arguments: vec![bool_ty],
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        ),
+    ]);
+    let repr = ReprOutcome::default();
+    let opts = Opts::default().with_optimized();
+    super::const_params::propagate_uniform_const_scalar_params(
+        &table, &live, &mut funcs, &items, &repr, &opts,
+    );
+
+    let cb_after = funcs[&n_cb].as_ref().unwrap();
+    let p0 = cb_after.params()[0];
+    assert_eq!(
+        cb_after.blocks[mires_jir_ssa::repr::RBlockId(0)].term,
+        RTerm::Return(Some(p0)),
+        "host marker dummy stub passing constant `true` must never constant-fold callback param `ok`"
+    );
+}

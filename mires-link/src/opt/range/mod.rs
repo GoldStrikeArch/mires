@@ -41,6 +41,7 @@ use mires_object::index_vec::IndexVec;
 
 use crate::analysis::arena::{ArenaHandle, ProgramBoundsFacts};
 use crate::analysis::effects::Summaries as EffectsSummaries;
+use crate::analysis::field_effects::FieldEffects;
 use crate::jir::interns::Interns;
 use crate::jir::repr::{
     BlockTarget, CellId, Dominators, Func, FuncMut, NativeMapAction, OpKind, RAssertMessage,
@@ -96,7 +97,7 @@ impl RangeStats {
 #[cfg(test)]
 pub fn run(func: &mut Func, table: &TypeTable, witnesses: &mut WitnessBatch) -> RangeStats {
     let (stats, _) = FuncMut::track(func, |fm| {
-        run_impl(fm, table, None, None, None, witnesses, None)
+        run_impl(fm, table, None, None, None, None, witnesses, None)
     });
     stats
 }
@@ -110,7 +111,40 @@ pub fn run_with_facts(
     witnesses: &mut WitnessBatch,
 ) -> RangeStats {
     let (stats, _) = FuncMut::track(func, |fm| {
-        run_impl(fm, table, None, Some(arena_facts), None, witnesses, None)
+        run_impl(
+            fm,
+            table,
+            None,
+            Some(arena_facts),
+            None,
+            None,
+            witnesses,
+            None,
+        )
+    });
+    stats
+}
+
+/// Test helper running the pass with `interns` and explicit [`FieldEffects`].
+#[cfg(test)]
+pub(crate) fn run_with_field_effects(
+    func: &mut Func,
+    table: &TypeTable,
+    interns: &Interns,
+    field_effects: &FieldEffects,
+    witnesses: &mut WitnessBatch,
+) -> RangeStats {
+    let (stats, _) = FuncMut::track(func, |fm| {
+        run_impl(
+            fm,
+            table,
+            Some(interns),
+            None,
+            None,
+            Some(field_effects),
+            witnesses,
+            None,
+        )
     });
     stats
 }
@@ -129,7 +163,16 @@ pub fn run_with_interns_and_facts(
     witnesses: &mut WitnessBatch,
 ) -> RangeStats {
     let (stats, _) = FuncMut::track(func, |fm| {
-        run_impl(fm, table, Some(interns), arena_facts, None, witnesses, None)
+        run_impl(
+            fm,
+            table,
+            Some(interns),
+            arena_facts,
+            None,
+            None,
+            witnesses,
+            None,
+        )
     });
     stats
 }
@@ -152,6 +195,7 @@ pub fn run_with_interns_facts_and_effects(
             Some(interns),
             arena_facts,
             effects,
+            None,
             witnesses,
             None,
         )
@@ -184,6 +228,7 @@ pub(crate) fn run_with_dynamic_witnesses(
             Some(interns),
             arena_facts,
             effects,
+            None,
             witnesses,
             bce_shadows,
         )
@@ -207,6 +252,35 @@ pub(crate) fn run_tracked_with_dynamic_witnesses(
         Some(interns),
         arena_facts,
         effects,
+        None,
+        witnesses,
+        bce_shadows,
+    )
+}
+
+/// Dirty-tracking [`FuncMut`] entry point for the range pass with optional whole-program
+/// [`FieldEffects`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "range pass entry point threading immutable program facts and witness sinks"
+)]
+pub(crate) fn run_tracked_with_all_facts(
+    func: &mut FuncMut<'_>,
+    table: &TypeTable,
+    interns: &Interns,
+    arena_facts: Option<&ProgramBoundsFacts>,
+    effects: Option<&EffectsSummaries>,
+    field_effects: Option<&FieldEffects>,
+    witnesses: &mut WitnessBatch,
+    bce_shadows: Option<&mut Vec<BceShadowSite>>,
+) -> RangeStats {
+    run_impl(
+        func,
+        table,
+        Some(interns),
+        arena_facts,
+        effects,
+        field_effects,
         witnesses,
         bce_shadows,
     )
@@ -312,6 +386,7 @@ struct RangeInputs<'a> {
     interns: Option<&'a Interns>,
     arena_facts: Option<&'a ProgramBoundsFacts>,
     effects: Option<&'a EffectsSummaries>,
+    field_effects: Option<&'a FieldEffects>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -323,8 +398,12 @@ impl RangeCandidates {
     const INT_SWITCH: u8 = 1 << 2;
     const NATIVE_MAP_WITH_CAP: u8 = 1 << 3;
     const SIGNED_CMP_OR_SWITCH: u8 = 1 << 4;
-    const ANY_CANDIDATE: u8 =
-        Self::BOUNDS_ASSERT | Self::INT_CMP | Self::INT_SWITCH | Self::NATIVE_MAP_WITH_CAP;
+    const OVERFLOW_FLAG: u8 = 1 << 5;
+    const ANY_CANDIDATE: u8 = Self::BOUNDS_ASSERT
+        | Self::INT_CMP
+        | Self::INT_SWITCH
+        | Self::NATIVE_MAP_WITH_CAP
+        | Self::OVERFLOW_FLAG;
 
     #[inline]
     const fn has(self, flag: u8) -> bool {
@@ -369,6 +448,18 @@ fn scan_range_candidates(func: &Func, table: &TypeTable) -> RangeCandidates {
                             c.set(RangeCandidates::SIGNED_CMP_OR_SWITCH);
                         }
                     }
+                }
+                OpKind::Binary {
+                    op:
+                        BinaryOp::AddWithOverflow
+                        | BinaryOp::SubWithOverflow
+                        | BinaryOp::MulWithOverflow,
+                    ty,
+                    ..
+                } if !c.has(RangeCandidates::OVERFLOW_FLAG)
+                    && matches!(table.int_info(*ty), Some((false, _))) =>
+                {
+                    c.set(RangeCandidates::OVERFLOW_FLAG);
                 }
                 _ => {}
             }
@@ -420,13 +511,27 @@ fn plan_phase2_rewrites(
 
     for &block_id in &analysis.doms.rpo {
         let block = &eval.func.blocks[block_id];
-        if candidates.has(RangeCandidates::INT_CMP) {
+        if candidates.has(RangeCandidates::INT_CMP)
+            || candidates.has(RangeCandidates::OVERFLOW_FLAG)
+        {
             for (index, op) in block.plain_ops.iter().enumerate() {
                 let Some(result) = op.result else {
                     continue;
                 };
-                let is_cmp = matches!(&op.kind, OpKind::Binary { op, .. } if CmpOp::from_binary(*op).is_some());
+                let is_cmp = candidates.has(RangeCandidates::INT_CMP)
+                    && matches!(&op.kind, OpKind::Binary { op, .. } if CmpOp::from_binary(*op).is_some());
+                let is_overflow_flag = !is_cmp
+                    && candidates.has(RangeCandidates::OVERFLOW_FLAG)
+                    && matches!(
+                        &op.kind,
+                        OpKind::Field {
+                            variant: None,
+                            field: 1,
+                            ..
+                        }
+                    );
                 let is_not = !is_cmp
+                    && !is_overflow_flag
                     && !folded_bools.is_empty()
                     && matches!(
                         &op.kind,
@@ -435,7 +540,7 @@ fn plan_phase2_rewrites(
                             ..
                         }
                     );
-                if !is_cmp && !is_not {
+                if !is_cmp && !is_overflow_flag && !is_not {
                     continue;
                 }
                 if guards
@@ -477,6 +582,25 @@ fn plan_phase2_rewrites(
                         if let Some(w) = maybe_witness {
                             plan.op_closed_witnesses.push(w);
                         }
+                    }
+                } else if let OpKind::Field {
+                    base,
+                    variant: None,
+                    field: 1,
+                } = &op.kind
+                {
+                    if is_bool_ty(eval.table, eval.func.values[result].ty)
+                        && analysis.overflow_flag_is_false(
+                            eval,
+                            OpSite {
+                                block: block_id,
+                                index,
+                            },
+                            *base,
+                        )
+                    {
+                        plan.folded_ops.push((block_id, index, false));
+                        folded_bools.insert(result, false);
                     }
                 } else if let OpKind::Unary {
                     op: UnaryOp::Not,
@@ -631,12 +755,17 @@ fn apply_phase2_rewrites(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal range pass orchestrator threading analysis inputs and witness sinks"
+)]
 fn run_impl(
     func: &mut FuncMut<'_>,
     table: &TypeTable,
     interns: Option<&Interns>,
     arena_facts: Option<&ProgramBoundsFacts>,
     effects: Option<&EffectsSummaries>,
+    field_effects: Option<&FieldEffects>,
     witnesses: &mut WitnessBatch,
     bce_shadows: Option<&mut Vec<BceShadowSite>>,
 ) -> RangeStats {
@@ -645,12 +774,13 @@ fn run_impl(
         return RangeStats::default();
     }
     let has_bounds_assert = candidates.has(RangeCandidates::BOUNDS_ASSERT);
-    let mut analysis = Analysis::of(
+    let mut analysis = Analysis::of_with_field_effects(
         func,
         table,
         interns,
         arena_facts,
         effects,
+        field_effects,
         has_bounds_assert,
     );
     let mut stats = RangeStats::default();
@@ -665,6 +795,7 @@ fn run_impl(
             interns,
             arena_facts,
             effects,
+            field_effects,
         };
         prove_bounds_deletions(&mut analysis, ctx)
     } else {
@@ -715,6 +846,32 @@ fn run_impl(
         stats.asserts_removed = deleted.len() as u32;
     }
     stats
+}
+
+/// Read-only dry-run of Phase 1 bounds-check proving (without mutating `func`).
+///
+/// Used by [`super::bce_hoist`] to verify that a candidate loop clone strictly increases the
+/// number of bounds checks eliminated in the fast path compared to the slow path before
+/// committing the clone.
+pub(super) fn probe_eliminable_bounds_sites(
+    func: &Func,
+    table: &TypeTable,
+) -> BTreeSet<(RBlockId, usize)> {
+    let candidates = scan_range_candidates(func, table);
+    if !candidates.has(RangeCandidates::BOUNDS_ASSERT) {
+        return BTreeSet::new();
+    }
+    let mut analysis = Analysis::of(func, table, None, None, None, true);
+    let ctx = RangeInputs {
+        func,
+        table,
+        interns: None,
+        arena_facts: None,
+        effects: None,
+        field_effects: None,
+    };
+    let (deleted, _) = prove_bounds_deletions(&mut analysis, ctx);
+    deleted.into_iter().map(|s| (s.block, s.index)).collect()
 }
 
 fn prove_bounds_deletions(
@@ -1348,12 +1505,23 @@ enum DownwardOrigin {
     EntryEqualsLen,
 }
 
-/// Downward-monotone loop parameter `param` bounded by `len_canon` via [`DownwardOrigin`].
+/// Downward-monotone or loop-invariant upper-bounded loop parameter `param` bounded by
+/// `len_canon` (`len_val`) via [`DownwardOrigin`].
+///
+/// When `sub_k == 0`, the invariant is `param rel len_canon`.
+/// When `sub_k >= 1`, the invariant is `(param.wrapping_sub(sub_k)) < len_canon` at unsigned width
+/// `param_bits` (strict `<`), e.g. 1-based `NonZeroU32` / newtype arena indices `(id - 1) < len`.
 #[derive(Clone, Copy, Debug)]
 struct DownwardBound {
+    /// Canonical peeled value matched against bounds-check indices.
     param: ValueId,
+    /// Exact block parameter of `header` recorded in [`BoundsFact::DownwardLoop`].
+    witness_param: ValueId,
+    param_bits: u32,
     header: RBlockId,
     len_canon: ValueId,
+    len_val: ValueId,
+    sub_k: u128,
     origin: DownwardOrigin,
 }
 
@@ -1384,14 +1552,154 @@ struct ArenaValOrigin {
     source: ArenaIndexSource,
 }
 
-/// Identifies the storage root of a `Vec<T, Global>` for same-Vec length unification.
+pub(super) const MAX_VEC_FIELD_DEPTH: usize = 4;
+pub(super) const MAX_PLACE_STEPS: usize = 6;
+
+/// Base storage root of a tracked place or `Vec<T, Global>`.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-enum VecRootKey {
+pub(super) enum PlaceBase {
     Cell(CellId),
     Value(ValueId),
     Param(usize),
-    ParamField(usize, u32),
-    CellField(CellId, u32),
+}
+
+/// One safe non-union projection step along a tracked place path.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum PlaceStep {
+    Field(u32),
+    Deref,
+}
+
+/// Identifies the storage root of a `Vec<T, Global>` (or enclosing struct place) along up to
+/// [`MAX_VEC_FIELD_DEPTH`] struct/tuple field projections (up to [`MAX_PLACE_STEPS`] total steps).
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) struct VecRootKey {
+    pub(super) base: PlaceBase,
+    steps: [PlaceStep; MAX_PLACE_STEPS],
+    len: u8,
+}
+
+impl VecRootKey {
+    #[inline]
+    pub(super) const fn new(base: PlaceBase) -> Self {
+        Self {
+            base,
+            steps: [PlaceStep::Deref; MAX_PLACE_STEPS],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub(super) const fn cell(c: CellId) -> Self {
+        Self::new(PlaceBase::Cell(c))
+    }
+
+    #[inline]
+    pub(super) const fn value(v: ValueId) -> Self {
+        Self::new(PlaceBase::Value(v))
+    }
+
+    #[inline]
+    pub(super) const fn param(p: usize) -> Self {
+        Self::new(PlaceBase::Param(p))
+    }
+
+    #[inline]
+    pub(super) const fn as_cell(&self) -> Option<CellId> {
+        match self.base {
+            PlaceBase::Cell(c) if self.len == 0 => Some(c),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(super) fn steps(&self) -> &[PlaceStep] {
+        &self.steps[..usize::from(self.len)]
+    }
+
+    #[inline]
+    pub(super) fn field_count(&self) -> usize {
+        self.steps()
+            .iter()
+            .filter(|s| matches!(s, PlaceStep::Field(_)))
+            .count()
+    }
+
+    /// True if `self` dereferences a pointer stored inside a field/cell (beyond a leading
+    /// parameter reference `Param(p)/[Deref, ...]`).
+    #[inline]
+    pub(super) fn has_inner_deref(&self) -> bool {
+        let start = usize::from(matches!(
+            (self.base, self.steps().first()),
+            (PlaceBase::Param(_), Some(PlaceStep::Deref))
+        ));
+        self.steps()[start..]
+            .iter()
+            .any(|s| matches!(s, PlaceStep::Deref))
+    }
+
+    pub(super) fn push_step(mut self, step: PlaceStep) -> Option<Self> {
+        let len = usize::from(self.len);
+        if len >= MAX_PLACE_STEPS {
+            return None;
+        }
+        if matches!(step, PlaceStep::Field(_)) && self.field_count() >= MAX_VEC_FIELD_DEPTH {
+            return None;
+        }
+        self.steps[len] = step;
+        self.len += 1;
+        Some(self)
+    }
+
+    #[inline]
+    pub(super) fn is_prefix_of(&self, other: &Self) -> bool {
+        self.base == other.base
+            && self.len <= other.len
+            && self.steps() == &other.steps()[..usize::from(self.len)]
+    }
+
+    /// Soundly returns `true` ONLY when `self` and `other` are mathematically guaranteed to denote
+    /// disjoint storage locations:
+    /// - Two distinct local `Cell` roots with zero `Deref` steps in either path, OR
+    /// - Identical `PlaceBase`, identical prefix `0..k`, distinct non-union `Field` steps at `k`,
+    ///   and zero `Deref` steps in either remaining suffix `k + 1..`.
+    pub(super) fn provably_disjoint(&self, other: &Self) -> bool {
+        if self.base != other.base {
+            return matches!(
+                (self.base, other.base),
+                (PlaceBase::Cell(_), PlaceBase::Cell(_))
+            ) && !self.steps().contains(&PlaceStep::Deref)
+                && !other.steps().contains(&PlaceStep::Deref);
+        }
+        let a = self.steps();
+        let b = other.steps();
+        let common = a.len().min(b.len());
+        for k in 0..common {
+            if a[k] == b[k] {
+                continue;
+            }
+            return matches!((a[k], b[k]), (PlaceStep::Field(fa), PlaceStep::Field(fb)) if fa != fb)
+                && !a[k + 1..].contains(&PlaceStep::Deref)
+                && !b[k + 1..].contains(&PlaceStep::Deref);
+        }
+        false
+    }
+
+    #[inline]
+    pub(super) fn could_overlap(&self, other: &Self) -> bool {
+        !self.provably_disjoint(other)
+    }
+}
+
+/// Abstract memory-place classification for an SSA value (reference or by-value aggregate).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum PlaceInfo {
+    /// A direct non-indexed storage place (or reference to one when `by_ref == true`).
+    Place { key: VecRootKey, by_ref: bool },
+    /// A safe reference into an element (or element field) of a `Vec`/slice buffer with NO
+    /// trailing `Deref` after the index step. Writing through this pointer cannot mutate the
+    /// owning `Vec`'s length header.
+    ElemPtr { vec_key: Option<VecRootKey> },
 }
 
 /// Affine unsigned arithmetic definition recorded per value so facts on `base` (e.g. `h < 16`
@@ -1456,6 +1764,22 @@ struct Analysis {
     min_intrinsic_facts: Vec<MinIntrinsicFact>,
     /// Length-read values proven `>= 1` by a dominating or same-block `Vec::push`.
     nonempty_vec_lens: BTreeSet<ValueId>,
+    /// Maps each `Vec` length-read SSA value (`PtrMetadata(as_slice(v))`, `VecLen(v)`,
+    /// `Field(v, len)`, `Deref(&v.len)`) to its canonical [`VecRootKey`] so dominating bounds checks
+    /// match even across paths where `v` is mutated elsewhere in the function.
+    vec_len_root: BTreeMap<ValueId, VecRootKey>,
+    /// Maps each tracked [`VecRootKey`] to the element ADT's [`DefinitionId`] when the `Vec`'s
+    /// element type is a concrete ADT (used to query [`ProgramBoundsFacts::monotone_len_vecs`]).
+    vec_root_elem_def: BTreeMap<VecRootKey, DefinitionId>,
+    /// Maps each tracked [`VecRootKey`] to its exact peeled `Vec<T, Global>` [`TypeId`] when
+    /// unambiguous (used to query [`FieldEffects`] non-resizing callee summaries).
+    vec_root_ty: BTreeMap<VecRootKey, TypeId>,
+    /// Abstract place classification per tracked SSA pointer/aggregate for alias-sound
+    /// element-write vs. length-mutation discrimination.
+    val_place: BTreeMap<ValueId, PlaceInfo>,
+    /// `VecRootKey`s whose internal fields were mutably borrowed or raw-viewed in `func` (so
+    /// untracked scalar `StoreThrough` ops must conservatively invalidate them).
+    vec_internal_mutated: BTreeSet<VecRootKey>,
     /// Selects between soundness-critical bounds proofs and read-only Smi interval estimates.
     mode: RangeMode,
 }

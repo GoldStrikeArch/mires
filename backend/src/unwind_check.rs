@@ -513,6 +513,8 @@ fn classify_marker_section(section: &str) -> MarkerUnwind {
                 | HostIntrinsic::BoxAlive
                 | HostIntrinsic::RawToJs
                 | HostIntrinsic::RawFromJs
+                | HostIntrinsic::OpaqueToJs
+                | HostIntrinsic::OpaqueFromJs
                 | HostIntrinsic::Map(_),
             ) => MarkerUnwind::NonThrowing,
             Some(
@@ -674,6 +676,9 @@ mod tests {
             "mires.host.isundefined",
             "mires.host.erase",
             "mires.host.rawtojs",
+            "mires.host.rawfromjs",
+            "mires.host.opaquetojs",
+            "mires.host.opaquefromjs",
             "mires.map.new",
         ] {
             assert_eq!(

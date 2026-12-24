@@ -1,13 +1,14 @@
 //! Whole-program and partitioned `HostUtf16` string region solver.
 //!
-//! When `fat_str` is inactive and universal `NativeString` (`{ s, cap }`) is enabled without
-//! observed `String::capacity`, functions that never observe UTF-8 byte lengths, byte offsets,
-//! byte slices, or raw UTF-8 encodings can hold `&str` and `NativeString.s` directly as
-//! well-formed JavaScript UTF-16 strings (`StrWireRepr::HostUtf16`).
+//! When `fat_str` is inactive and universal `NativeString` (`{ s }` / `{ s, cap }`) is enabled
+//! without observed `String::capacity`, functions that never rely on UTF-8 byte offsets or raw
+//! byte-slicing can hold `&str` and `NativeString.s` directly as well-formed JavaScript UTF-16
+//! strings (`StrWireRepr::HostUtf16`), using exact UTF-8 byte-length (`__rt.utf8_byte_len`) and
+//! UTF-8 byte-order comparison (`__rt.hstr_cmp` / `__rt.utf8_cmp_utf16`) helpers where needed.
 //!
-//! Cold UTF-8 byte-requiring items (such as `core::fmt`, panic formatting, or byte-slicing
-//! helpers) remain in `StrWireRepr::Bytes`, with one-way `$h2b` boundary adapters bridging
-//! direct `HostUtf16 -> Bytes` calls that pass bare `&str` / `String` / `&String`.
+//! Byte-offset-slicing kernels (such as parsers using `&s[i..j]`, `StrByteAt`, or `core::fmt`)
+//! remain in `StrWireRepr::Bytes`, with one-way `$h2b` boundary adapters bridging cold direct
+//! `HostUtf16 -> Bytes` calls that pass bare `&str` / `String` / `&String`.
 
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,10 +19,10 @@ use mires_jir_ssa::repr::{
 };
 use mires_object::index_vec::{Idx, IndexVec};
 use mires_object::item::JsName;
-use mires_object::jir::interns::Interns;
+use mires_object::jir::interns::{Interns, SigId};
 use mires_object::jir::semantic::{
-    BinaryOp, Body, BodySemantic, CallSemantic, CastKind, ConstTree, DropGlue, GlobalReference,
-    HostPayload, ItemId, StandardOperation, UnaryOp, VtableMethod,
+    BinaryOp, Body, BodySemantic, CallSemantic, CastKind, ConstTree, DefinitionId, DropGlue,
+    GlobalReference, HostPayload, ItemId, StandardOperation, UnaryOp, VtableMethod,
 };
 use mires_object::jir::types::{
     AdtKind, BoundaryKind, RepresentationCandidate, TypeId, TypeKind, TypeTable,
@@ -279,9 +280,7 @@ pub(crate) fn func_has_host_win_or_non_bridgeable_str_sig(func: &Func, interns: 
         for op in block.all_ops() {
             match &op.kind {
                 OpKind::Host { args, .. } if op_carries_str(args, op.result) => return true,
-                OpKind::NativeMap(m)
-                    if !m.meta.is_btree_str() && ty_carries_js_str(types, m.meta.map_ty) =>
-                {
+                OpKind::NativeMap(m) if ty_carries_js_str(types, m.meta.map_ty) => {
                     return true;
                 }
                 OpKind::Call {
@@ -354,9 +353,442 @@ fn is_const_zero(func: &Func, v: ValueId) -> bool {
     false
 }
 
+/// Whether `ty` concretely contains `&str`, `&mut str`, `str`, or `String` (excluding opaque
+/// `dyn Trait` / `fn(...)` placeholders that might not carry strings in a string-free program).
+fn ty_contains_real_str(table: &TypeTable, ty: TypeId) -> bool {
+    fn walk(table: &TypeTable, ty: TypeId, seen: &mut BTreeSet<TypeId>) -> bool {
+        let peeled = table.peeled(ty);
+        if !seen.insert(peeled) {
+            return false;
+        }
+        if value::is_const_str_ptr(table, peeled)
+            || value::is_mut_str_ptr(table, peeled)
+            || is_owned_string(table, peeled)
+        {
+            return true;
+        }
+        let Some(desc) = table.get(peeled) else {
+            return false;
+        };
+        match &desc.kind {
+            TypeKind::Str => true,
+            TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
+                walk(table, *pointee, seen)
+            }
+            TypeKind::Tuple(elems) => elems.iter().any(|e| walk(table, *e, seen)),
+            TypeKind::Array { element, .. } | TypeKind::Slice(element) => {
+                walk(table, *element, seen)
+            }
+            TypeKind::Adt { args, kind, .. } => {
+                args.iter().any(|a| walk(table, *a, seen))
+                    || match kind {
+                        AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                            fields.iter().any(|f| walk(table, f.ty, seen))
+                        }
+                        AdtKind::Enum { variants, .. } => variants
+                            .iter()
+                            .any(|v| v.fields.iter().any(|f| walk(table, f.ty, seen))),
+                        AdtKind::Opaque => false,
+                    }
+            }
+            TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
+                upvars.iter().any(|u| walk(table, *u, seen))
+            }
+            TypeKind::Coroutine(coro) => coro
+                .upvars
+                .iter()
+                .copied()
+                .chain(coro.saved_locals.iter().map(|s| s.ty))
+                .any(|u| walk(table, u, seen)),
+            _ => false,
+        }
+    }
+    walk(table, ty, &mut BTreeSet::new())
+}
+
+/// Whether `ty` is a `BTreeMap<K, V>` / `BTreeSet<K>` whose **key** type `K` carries strings
+/// (`BTreeMap<u32, String>` sorts by integer key, not string order, and returns `false`).
+fn is_btree_str_key_ty(table: &TypeTable, ty: TypeId) -> bool {
+    let mut cur = table.peeled(ty);
+    if let Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) =
+        table.get(cur).map(|d| &d.kind)
+    {
+        cur = table.peeled(*pointee);
+    }
+    let Some(desc) = table.get(cur) else {
+        return false;
+    };
+    let is_btree = desc.candidate() == RepresentationCandidate::BTreeMap
+        || matches!(
+            desc.boundary_kind(),
+            BoundaryKind::BTreeMap | BoundaryKind::BTreeSet
+        );
+    if !is_btree {
+        return false;
+    }
+    match &desc.kind {
+        TypeKind::Adt { args, .. } => args
+            .first()
+            .is_none_or(|&key_ty| ty_carries_js_str(table, key_ty)),
+        _ => true,
+    }
+}
+
+/// Whether `semantic` is a native JS-`Map`-backed `BTreeMap` operation that relies only on key
+/// equality (`===`), never on UTF-8 ordered `<` sorting.
+fn is_unordered_btree_repr_semantic(semantic: Option<BodySemantic>) -> bool {
+    matches!(
+        semantic,
+        Some(BodySemantic::Standard(
+            StandardOperation::BTreeMapNew
+                | StandardOperation::BTreeMapLen
+                | StandardOperation::BTreeMapIsEmpty
+                | StandardOperation::BTreeMapClear
+                | StandardOperation::BTreeMapContainsKey
+                | StandardOperation::BTreeMapGet
+                | StandardOperation::BTreeMapGetMut
+                | StandardOperation::BTreeMapInsert
+                | StandardOperation::BTreeMapRemove
+                | StandardOperation::BTreeMapDrop
+                | StandardOperation::BTreeMapClone
+        ))
+    )
+}
+
+/// Whether `semantic` is an ordered `BTreeMap` iterator `repr_body` operation whose string-keyed
+/// lowering sorts keys via JS `<` over UTF-8 byte strings.
+fn is_btree_iter_repr_semantic(semantic: Option<BodySemantic>) -> bool {
+    use StandardOperation as S;
+    matches!(
+        semantic,
+        Some(BodySemantic::Standard(
+            S::BTreeMapIter
+                | S::BTreeMapKeys
+                | S::BTreeMapValues
+                | S::BTreeMapIntoIter
+                | S::BTreeMapIterNext
+                | S::BTreeMapIterNextBack
+                | S::BTreeMapKeysNext
+                | S::BTreeMapKeysNextBack
+                | S::BTreeMapValuesNext
+                | S::BTreeMapValuesNextBack
+                | S::BTreeMapIntoIterNext
+                | S::BTreeMapIntoIterNextBack
+                | S::BTreeMapIterSizeHint
+                | S::BTreeMapKeysSizeHint
+                | S::BTreeMapValuesSizeHint
+                | S::BTreeMapIntoIterSizeHint
+                | S::BTreeMapIterLen
+                | S::BTreeMapKeysLen
+                | S::BTreeMapValuesLen
+                | S::BTreeMapIntoIterLen
+                | S::BTreeMapIterClone
+                | S::BTreeMapKeysClone
+                | S::BTreeMapValuesClone
+                | S::BTreeMapIterDefault
+                | S::BTreeMapKeysDefault
+                | S::BTreeMapValuesDefault
+                | S::BTreeMapIntoIterDefault
+                | S::BTreeMapIntoIterDrop
+        ))
+    )
+}
+
+/// Whether the first generic type argument `K` of an ADT (or ref/raw-ptr to ADT) carries strings
+/// (fails closed when the ADT has no recorded generic args).
+fn adt_first_arg_carries_str(table: &TypeTable, ty: TypeId) -> bool {
+    let mut cur = table.peeled(ty);
+    if let Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) =
+        table.get(cur).map(|d| &d.kind)
+    {
+        cur = table.peeled(*pointee);
+    }
+    match table.get(cur).map(|d| &d.kind) {
+        Some(TypeKind::Adt { args, .. }) => args
+            .first()
+            .is_none_or(|&key_ty| ty_carries_js_str(table, key_ty)),
+        _ => true,
+    }
+}
+
+/// Collects string-carrying nominal ADT `TypeId`s appearing in `item`'s signature (peeling one layer
+/// of reference/raw pointer), so callers of methods on the same native container (`HashMap`,
+/// `BTreeMap`, `Rc<str>`, `Arc<str>`) share one wire string representation.
+fn repr_body_str_adts(item: &LinkItem) -> Vec<TypeId> {
+    let mut out = Vec::new();
+    let Some((sig, ci)) = item.jir.fn_signature().zip(item.jir.interns()) else {
+        return out;
+    };
+    for &t in sig.arguments.iter().chain(std::iter::once(&sig.result)) {
+        let mut p = ci.types.peeled(t);
+        if let Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) =
+            ci.types.get(p).map(|d| &d.kind)
+        {
+            p = ci.types.peeled(*pointee);
+        }
+        if ty_carries_js_str(&ci.types, p)
+            && ci
+                .types
+                .get(p)
+                .is_some_and(|d| matches!(d.kind, TypeKind::Adt { .. }))
+        {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Whether `item` is a `RcFromBox` (`Rc::<str>::from(Box<str>)` / `Arc::<str>::from(Box<str>)`)
+/// body whose `NativeBody` calls `__rt.bstr_of` (`Bytes`), while direct 1-arg calls lower inline
+/// via `__rt.fstr_out` under `HostUtf16` (`lower/js/call/mod.rs::lower_rc_from_box`).
+fn is_rc_from_box_str(item: &LinkItem) -> bool {
+    let Some((sig, ci)) = item.jir.fn_signature().zip(item.jir.interns()) else {
+        return false;
+    };
+    matches!(
+        item.jir.semantic(),
+        Some(BodySemantic::Standard(StandardOperation::RcFromBox))
+    ) && sig
+        .arguments
+        .first()
+        .is_some_and(|&a| has_direct_str_pointee(&ci.types, a))
+}
+
+/// Whether a committed `NativeBody` in `repr_bodies` hardcodes `StrWireRepr::Bytes` assumptions
+/// (e.g., UTF-8 `<` ordering on string-keyed `BTreeMap` iterators, or `Rc::<str>::from(Box<str>)`
+/// calling `__rt.bstr_of`).
+fn repr_body_requires_bytes(item: &LinkItem) -> bool {
+    let Some((sig, ci)) = item.jir.fn_signature().zip(item.jir.interns()) else {
+        return true;
+    };
+    if is_rc_from_box_str(item) {
+        return true;
+    }
+    let semantic = item.jir.semantic();
+    if is_btree_iter_repr_semantic(semantic) {
+        let owner_ty = sig.arguments.first().copied().unwrap_or(sig.result);
+        return adt_first_arg_carries_str(&ci.types, owner_ty);
+    }
+    if is_unordered_btree_repr_semantic(semantic) {
+        return false;
+    }
+    sig.arguments
+        .iter()
+        .chain(std::iter::once(&sig.result))
+        .any(|&t| is_btree_str_key_ty(&ci.types, t))
+}
+
+/// Normalized function-pointer signature key `(peeled_inputs, peeled_output)` for partitioning
+/// string-carrying `fn(...)` values without coupling unrelated signatures (e.g., `core::fmt`
+/// formatters vs user `fn(&str) -> String` callbacks).
+type FnPtrSigKey = (Vec<TypeId>, TypeId);
+
+fn fn_sig_key_from_sig_id(
+    types: &TypeTable,
+    interns: &Interns,
+    sig_id: SigId,
+) -> Option<FnPtrSigKey> {
+    let sig = interns.sig(sig_id)?;
+    let inputs = sig.inputs.iter().map(|&t| types.peeled(t)).collect();
+    Some((inputs, types.peeled(sig.output)))
+}
+
+fn fn_sig_key_of_ty(types: &TypeTable, interns: &Interns, ty: TypeId) -> Option<FnPtrSigKey> {
+    match types.get(types.peeled(ty)).map(|d| &d.kind) {
+        Some(TypeKind::FnPtr { sig } | TypeKind::FnDef { sig, .. }) => {
+            fn_sig_key_from_sig_id(types, interns, *sig)
+        }
+        _ => None,
+    }
+}
+
+fn fn_sig_key_of_item(item: &LinkItem) -> Option<FnPtrSigKey> {
+    let (sig, ci) = item.jir.fn_signature().zip(item.jir.interns())?;
+    let inputs = sig.arguments.iter().map(|&t| ci.types.peeled(t)).collect();
+    Some((inputs, ci.types.peeled(sig.result)))
+}
+
+/// Resolves the `dyn Trait` principal of a dynamically dropped place (`DropGlue::Dynamic`), or
+/// `None` (wildcard fail-closed) when dropping a principal-less trait object (`dyn Send`) or an
+/// unresolved projection.
+fn drop_place_dyn_principal(
+    types: &TypeTable,
+    func: &Func,
+    root: &Root,
+    path: &[Proj],
+) -> Option<DefinitionId> {
+    let mut cur = match root {
+        Root::Value(v) => func.values[*v].ty,
+        Root::Cell(c) => func.cells[*c].ty,
+    };
+    for proj in path {
+        cur = types.peeled(cur);
+        match proj {
+            Proj::Deref => {
+                if let Some(pt) = value::pointee_of(types, cur) {
+                    cur = pt;
+                } else if let Some(TypeKind::Adt {
+                    kind: AdtKind::Struct { fields, .. },
+                    ..
+                }) = types.get(cur).map(|d| &d.kind)
+                {
+                    let non_zst: Vec<TypeId> = fields
+                        .iter()
+                        .filter(|f| !types.is_zst(f.ty))
+                        .map(|f| f.ty)
+                        .collect();
+                    if let [only] = non_zst.as_slice() {
+                        cur = value::pointee_of(types, *only).unwrap_or(*only);
+                    } else {
+                        return None;
+                    }
+                } else {
+                    return None;
+                }
+            }
+            Proj::Field { ty, .. } => cur = *ty,
+            Proj::Downcast { .. } => {}
+            Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                cur = match types.get(cur).map(|d| &d.kind) {
+                    Some(TypeKind::Slice(e) | TypeKind::Array { element: e, .. }) => *e,
+                    _ => return None,
+                };
+            }
+            Proj::Subslice { .. } => return None,
+        }
+    }
+    extract_dyn_principal(types, cur).flatten()
+}
+
+/// Extracts `Some(principal)` when `ty` is a trait-object pointer/smart-pointer (`&dyn T`,
+/// `*const dyn T`, `Box<dyn T>`, `Rc<dyn T>`, `Arc<dyn T>`, or single-unsized-tail struct over
+/// `dyn T`), or `None` otherwise.
+fn extract_dyn_principal(table: &TypeTable, ty: TypeId) -> Option<Option<DefinitionId>> {
+    let mut cur = ty;
+    for _ in 0..8 {
+        let peeled = table.peeled(cur);
+        let desc = table.get(peeled)?;
+        match &desc.kind {
+            TypeKind::Dynamic { principal, .. } => return Some(*principal),
+            TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
+                cur = *pointee;
+            }
+            TypeKind::Adt {
+                kind: AdtKind::Struct { fields, .. },
+                ..
+            } => {
+                if let Some(tail) = table.unsized_tail(peeled) {
+                    cur = tail.ty;
+                } else if let Some(inner) = desc.js.transparent {
+                    cur = inner.ty;
+                } else {
+                    let mut non_zst = fields.iter().filter(|f| !table.is_zst(f.ty));
+                    let first = non_zst.next()?;
+                    if non_zst.next().is_some() {
+                        return None;
+                    }
+                    cur = first.ty;
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn ty_contains_dyn(table: &TypeTable, ty: TypeId) -> bool {
+    fn walk(table: &TypeTable, ty: TypeId, seen: &mut BTreeSet<TypeId>) -> bool {
+        let peeled = table.peeled(ty);
+        if !seen.insert(peeled) {
+            return false;
+        }
+        let Some(desc) = table.get(peeled) else {
+            return false;
+        };
+        match &desc.kind {
+            TypeKind::Dynamic { .. } => true,
+            TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
+                walk(table, *pointee, seen)
+            }
+            TypeKind::Tuple(elems) => elems.iter().any(|e| walk(table, *e, seen)),
+            TypeKind::Array { element, .. } | TypeKind::Slice(element) => {
+                walk(table, *element, seen)
+            }
+            TypeKind::Adt { args, kind, .. } => {
+                args.iter().any(|a| walk(table, *a, seen))
+                    || match kind {
+                        AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                            fields.iter().any(|f| walk(table, f.ty, seen))
+                        }
+                        AdtKind::Enum { variants, .. } => variants
+                            .iter()
+                            .any(|v| v.fields.iter().any(|f| walk(table, f.ty, seen))),
+                        AdtKind::Opaque => false,
+                    }
+            }
+            _ => false,
+        }
+    }
+    walk(table, ty, &mut BTreeSet::new())
+}
+
+fn has_direct_str_pointee(table: &TypeTable, ty: TypeId) -> bool {
+    if value::is_const_str_ptr(table, ty) || value::is_mut_str_ptr(table, ty) {
+        return true;
+    }
+    let mut cur = table.peeled(ty);
+    if let Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) =
+        table.get(cur).map(|d| &d.kind)
+    {
+        cur = table.peeled(*pointee);
+    }
+    for _ in 0..8 {
+        match table.get(cur).map(|d| &d.kind) {
+            Some(TypeKind::Str) => return true,
+            _ => match table.unsized_tail(cur) {
+                Some(tail) => cur = table.peeled(tail.ty),
+                None => return false,
+            },
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PointerCoercionEffect {
+    Agrees,
+    UnsizeDyn(Option<DefinitionId>),
+    DynToDyn(Option<DefinitionId>, Option<DefinitionId>),
+    RequiresBytes,
+}
+
+fn classify_pointer_coercion(types: &TypeTable, from: TypeId, to: TypeId) -> PointerCoercionEffect {
+    if has_direct_str_pointee(types, from) || has_direct_str_pointee(types, to) {
+        if value::is_const_str_ptr(types, from) && value::is_const_str_ptr(types, to) {
+            return PointerCoercionEffect::Agrees;
+        }
+        return PointerCoercionEffect::RequiresBytes;
+    }
+    if let Some(to_principal) = extract_dyn_principal(types, to) {
+        if let Some(from_principal) = extract_dyn_principal(types, from) {
+            return PointerCoercionEffect::DynToDyn(from_principal, to_principal);
+        }
+        if ty_carries_js_str(types, from) {
+            return PointerCoercionEffect::UnsizeDyn(to_principal);
+        }
+        return PointerCoercionEffect::Agrees;
+    }
+    if ty_contains_dyn(types, from) || ty_contains_dyn(types, to) {
+        return PointerCoercionEffect::RequiresBytes;
+    }
+    // Non-`str`, non-`dyn` pointer coercions (`[&str; N] -> &[&str]`, `ArrayToPointer`,
+    // `MutToConstPointer`, `FnDef`/`Closure -> FnPtr`) are identical in `Bytes` and `HostUtf16`.
+    PointerCoercionEffect::Agrees
+}
+
 /// True when `len_val` (result of `StrLen`/`StringLen`/`NativeStrLen`/`PtrMetadata`) is ONLY ever
 /// observed for emptiness (`== 0`, `!= 0`, `> 0`, `<= 0`, or single-arm `Switch` on `0`).
-fn len_used_only_for_empty_check(func: &Func, len_val: ValueId) -> bool {
+pub(crate) fn len_used_only_for_empty_check(func: &Func, len_val: ValueId) -> bool {
     let mut worklist = vec![len_val];
     let mut seen = BTreeSet::new();
     seen.insert(len_val);
@@ -814,9 +1246,9 @@ fn std_op_requires_bytes(
             !(args.len() >= 3 && is_const_zero(func, args[1]) && is_const_zero(func, args[2]))
         }
 
-        S::StrLen | S::StringLen | S::NativeStrLen => {
-            !result.is_some_and(|res| len_used_only_for_empty_check(func, res))
-        }
+        // `StrLen`, `NativeStrLen`, and `StringLen` all lower to exact UTF-8 byte length
+        // (`__rt.utf8_byte_len`, or `.length` on empty-checks / known-ASCII) under `HostUtf16`.
+        S::StrLen | S::StringLen | S::NativeStrLen => false,
 
         // `slice::sort` on direct `&str`/`String` slices uses `slice_sort_str` (UTF-8 `<`).
         // Sorting structs that merely contain a string field (e.g. `Vec<Hit>::sort_by(...)`) uses
@@ -824,51 +1256,6 @@ fn std_op_requires_bytes(
         S::SliceSort => args
             .first()
             .is_some_and(|&a| is_direct_str_slice_arg(table, func.values[a].ty)),
-
-        // `BTreeMap` ordered operations on `&str`/`String` rely on UTF-8 code-unit `<`.
-        S::BTreeMapNew
-        | S::BTreeMapLen
-        | S::BTreeMapIsEmpty
-        | S::BTreeMapClear
-        | S::BTreeMapContainsKey
-        | S::BTreeMapGet
-        | S::BTreeMapGetMut
-        | S::BTreeMapInsert
-        | S::BTreeMapRemove
-        | S::BTreeMapDrop
-        | S::BTreeMapIter
-        | S::BTreeMapKeys
-        | S::BTreeMapValues
-        | S::BTreeMapIntoIter
-        | S::BTreeMapClone
-        | S::BTreeMapIterNext
-        | S::BTreeMapIterNextBack
-        | S::BTreeMapIterSizeHint
-        | S::BTreeMapIterLen
-        | S::BTreeMapIterClone
-        | S::BTreeMapIterDefault
-        | S::BTreeMapKeysNext
-        | S::BTreeMapKeysNextBack
-        | S::BTreeMapKeysSizeHint
-        | S::BTreeMapKeysLen
-        | S::BTreeMapKeysClone
-        | S::BTreeMapKeysDefault
-        | S::BTreeMapValuesNext
-        | S::BTreeMapValuesNextBack
-        | S::BTreeMapValuesSizeHint
-        | S::BTreeMapValuesLen
-        | S::BTreeMapValuesClone
-        | S::BTreeMapValuesDefault
-        | S::BTreeMapIntoIterNext
-        | S::BTreeMapIntoIterNextBack
-        | S::BTreeMapIntoIterSizeHint
-        | S::BTreeMapIntoIterLen
-        | S::BTreeMapIntoIterDrop
-        | S::BTreeMapIntoIterDefault => {
-            args.iter()
-                .any(|&a| ty_carries_js_str(table, func.values[a].ty))
-                || result.is_some_and(|r| ty_carries_js_str(table, func.values[r].ty))
-        }
 
         // `core::fmt` ops not claimed by `Carrier::FmtKernel` execute byte-oriented formatting.
         S::FormatArgsNew
@@ -889,7 +1276,8 @@ fn std_op_requires_bytes(
 }
 
 /// Standard operations intercepted completely at the call site in `HostUtf16` mode (their Rust
-/// fallback bodies are never entered when lowered in `HostUtf16`).
+/// fallback bodies are never entered when lowered in `HostUtf16`), plus pure-ASCII-returning
+/// constructors whose wire representation is identical in `Bytes` and `HostUtf16`.
 fn is_host_native_intercepted_op(
     op: StandardOperation,
     args: &[ValueId],
@@ -960,6 +1348,17 @@ fn is_host_native_intercepted_op(
         | S::StrStripPrefix
         | S::StrStripSuffix
         | S::StrLen => true,
+        // Pure-ASCII `String` constructors take zero string inputs and return only ASCII text
+        // (`""`, decimal digits, `"true"`/`"false"`, float text), which is wire-identical in
+        // `Bytes` and `HostUtf16` even if the call falls back to its stdlib body.
+        S::StringNew => {
+            args.is_empty() && result.is_none_or(|r| is_owned_string(types, func.values[r].ty))
+        }
+        S::IntToString | S::BoolToString | S::F64SpecToString => {
+            args.len() == 1
+                && !ty_carries_js_str(types, func.values[args[0]].ty)
+                && result.is_none_or(|r| is_owned_string(types, func.values[r].ty))
+        }
         S::StrIsCharBoundary => args.get(1).is_some_and(|&idx| is_const_zero(func, idx)),
         S::NativeStrReplaceSlice => {
             args.len() >= 3 && is_const_zero(func, args[1]) && is_const_zero(func, args[2])
@@ -1017,15 +1416,11 @@ fn cast_requires_bytes(types: &TypeTable, kind: CastKind, from: TypeId, to: Type
     if matches!(kind, CastKind::Subtype) {
         return false;
     }
-    // `PointerCoercion` (`Unsize`, `ReifyFnPointer`, `ClosureFnPointer`, `MutToConstPointer`,
-    // `ArrayToPointer`) only observes `StrWireRepr` when the source type itself carries
-    // `str`/`String` (or `dyn`/`fn`). Coercing a string-free concrete type to `dyn Trait` or
-    // reifying a `FnDef`/non-capturing `Closure` to `fn(...)` emits `{ $p, $m }` or a function
-    // reference independent of `StrWireRepr`; string-carrying vtable methods, fn pointers,
-    // virtual/indirect calls, and dynamic drops are tracked separately by `vtable_str_fns` and
-    // `scan_func`.
-    if matches!(kind, CastKind::PointerCoercion) && !ty_carries_js_str(types, from) {
-        return false;
+    if matches!(kind, CastKind::PointerCoercion) {
+        return !matches!(
+            classify_pointer_coercion(types, from, to),
+            PointerCoercionEffect::Agrees
+        );
     }
     let touches = ty_carries_js_str(types, from) || ty_carries_js_str(types, to);
     if !touches {
@@ -1055,21 +1450,6 @@ pub(crate) fn func_locally_requires_bytes(func: &Func, interns: &Interns) -> boo
     for block in &func.blocks {
         for op in block.all_ops() {
             match &op.kind {
-                OpKind::Unary {
-                    op: UnaryOp::PtrMetadata,
-                    v,
-                    ..
-                } => {
-                    let ty = func.values[*v].ty;
-                    if value::is_const_str_ptr(types, ty) || value::is_mut_str_ptr(types, ty) {
-                        let empty_only = op
-                            .result
-                            .is_some_and(|r| len_used_only_for_empty_check(func, r));
-                        if !empty_only {
-                            return true;
-                        }
-                    }
-                }
                 OpKind::Cast { kind, from, to, .. } => {
                     if cast_requires_bytes(types, *kind, *from, *to) {
                         return true;
@@ -1120,7 +1500,6 @@ pub(crate) fn func_locally_requires_bytes(func: &Func, interns: &Interns) -> boo
                         return true;
                     }
                 }
-                OpKind::NativeMap(m) if m.meta.is_btree_str() => return true,
                 OpKind::Call {
                     args,
                     semantic: CallSemantic::Standard(std_op),
@@ -1135,10 +1514,40 @@ pub(crate) fn func_locally_requires_bytes(func: &Func, interns: &Interns) -> boo
     false
 }
 
+/// Whether a function touches string-carrying types (making the invalid `has_real_str &&
+/// !touches_str` state unrepresentable).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum StrPresence {
+    #[default]
+    None,
+    ErasedOnly,
+    RealStr,
+}
+
+impl StrPresence {
+    fn mark_erased(&mut self) {
+        if *self == Self::None {
+            *self = Self::ErasedOnly;
+        }
+    }
+
+    fn mark_real(&mut self) {
+        *self = Self::RealStr;
+    }
+
+    fn touches_str(self) -> bool {
+        self != Self::None
+    }
+
+    fn has_real_str(self) -> bool {
+        self == Self::RealStr
+    }
+}
+
 struct FuncScan {
     requires_bytes: bool,
     has_host_win: bool,
-    touches_str: bool,
+    str_presence: StrPresence,
     /// Direct calls `(callee_name, hotness)`.
     direct_calls: Vec<(JsName, CallHotness)>,
     /// Functions invoked indirectly through `HostPayload::helpers()`, `OpKind::Host` closures /
@@ -1147,14 +1556,26 @@ struct FuncScan {
     coupled_items: BTreeSet<JsName>,
     /// String-carrying `repr_bodies` (`NativeBody`) callees called by this function.
     str_repr_callees: BTreeSet<JsName>,
-    /// String-carrying nominal ADT `TypeId`s appearing in `repr_bodies` signatures (e.g.
-    /// `HashMap<String, V>`), so callers of different methods on the same native collection share
-    /// one consistent string wire representation.
+    /// String-carrying nominal ADT `TypeId`s appearing in `repr_bodies` signatures or
+    /// `OpKind::NativeMap` (e.g. `HashMap<String, V>`, `BTreeMap<String, V>`, `Rc<str>`), so
+    /// callers of different methods on the same container share one consistent wire representation.
     str_repr_types: BTreeSet<TypeId>,
-    /// Function-pointer targets with string-carrying signatures referenced in constants/casts.
-    str_fn_ptrs: BTreeSet<JsName>,
+    /// Function-pointer targets `(fn_name, normalized_fn_ptr_sig_key)` with string-carrying
+    /// signatures referenced in constants/casts.
+    str_fn_ptrs: BTreeMap<JsName, BTreeSet<Option<FnPtrSigKey>>>,
+    /// Normalized `fn(...)` signature keys taken, transmuted, or called indirectly in this
+    /// function (`None` = wildcard fail-closed).
+    str_fn_ptr_sigs: BTreeSet<Option<FnPtrSigKey>>,
     /// Referenced statics that carry `str`/`String`.
     str_statics: BTreeSet<JsName>,
+    /// Trait-object principals invoked via `RCallee::Virtual` (`slot > 0`).
+    virtual_principals: BTreeSet<Option<DefinitionId>>,
+    /// Trait-object principals unsized from string-carrying concrete types or named in vtable consts.
+    str_unsize_principals: BTreeSet<Option<DefinitionId>>,
+    /// Trait-object principals dropped via `DropGlue::Dynamic` or `RCallee::Virtual { slot: 0 }`.
+    dyn_drop_principals: BTreeSet<Option<DefinitionId>>,
+    /// Trait-object supertrait upcasts `(sub_principal, super_principal)`.
+    dyn_upcasts: Vec<(Option<DefinitionId>, Option<DefinitionId>)>,
 }
 
 fn sig_carries_js_str(item: &LinkItem) -> bool {
@@ -1231,51 +1652,19 @@ impl FuncScanCx<'_> {
             }
         }
         if self.call_carries_js_str(args, result) {
-            scan.touches_str = true;
+            scan.str_presence.mark_erased();
             scan.has_host_win = true;
         }
     }
 
     fn scan_repr_body_call(&self, cname: &JsName, target_item: &LinkItem, scan: &mut FuncScan) {
-        let deref_peel = |ci: &crate::jir::interns::Interns, t: TypeId| {
-            let p = ci.types.peeled(t);
-            match ci.types.get(p).map(|d| &d.kind) {
-                Some(
-                    TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. },
-                ) => ci.types.peeled(*pointee),
-                _ => p,
-            }
-        };
-        let mut is_btree_str = false;
-        let mut repr_str_adts = Vec::new();
-        if let Some((sig, ci)) = target_item
-            .jir
-            .fn_signature()
-            .zip(target_item.jir.interns())
-        {
-            for &t in sig.arguments.iter().chain(std::iter::once(&sig.result)) {
-                let p = deref_peel(ci, t);
-                if !ty_carries_js_str(&ci.types, p) {
-                    continue;
-                }
-                if let Some(d) = ci.types.get(p) {
-                    if d.candidate() == RepresentationCandidate::BTreeMap
-                        || matches!(
-                            d.boundary_kind(),
-                            BoundaryKind::BTreeMap | BoundaryKind::BTreeSet
-                        )
-                    {
-                        is_btree_str = true;
-                    }
-                    if matches!(d.kind, TypeKind::Adt { .. }) {
-                        repr_str_adts.push(p);
-                    }
-                }
-            }
-        }
-        if is_btree_str {
+        let repr_str_adts = repr_body_str_adts(target_item);
+        if repr_body_requires_bytes(target_item) {
             scan.requires_bytes = true;
+            scan.str_repr_callees.insert(cname.clone());
+            scan.str_repr_types.extend(repr_str_adts);
         } else if sig_carries_js_str(target_item) {
+            scan.str_presence.mark_erased();
             scan.str_repr_callees.insert(cname.clone());
             scan.str_repr_types.extend(repr_str_adts);
         }
@@ -1349,7 +1738,7 @@ impl FuncScanCx<'_> {
                             | StandardOperation::StrReplacen
                     ) {
                         scan.has_host_win = true;
-                        scan.touches_str = true;
+                        scan.str_presence.mark_erased();
                     }
                     if is_host_native_intercepted_op(
                         *std_op,
@@ -1379,16 +1768,57 @@ impl FuncScanCx<'_> {
                     ) && self.call_carries_js_str(args, op.result)
                     {
                         scan.has_host_win = true;
-                        scan.touches_str = true;
+                        scan.str_presence.mark_erased();
                     }
                     if self.repr_bodies.contains_key(&cname) {
+                        if args.len() == 1 && is_rc_from_box_str(target_item) {
+                            // Direct 1-arg calls to committed `rcfree` `RcFromBox(Box<str>)` lower
+                            // inline via `__rt.fstr_out` under `HostUtf16` and `__rt.bstr_of` under
+                            // `Bytes`, never entering the `Bytes`-only `NativeBody`. Keep `Rc<str>`
+                            // coupled through `str_repr_types` so all `Rc<str>` callers agree on
+                            // one wire representation.
+                            scan.str_presence.mark_erased();
+                            scan.str_repr_types.extend(repr_body_str_adts(target_item));
+                            return;
+                        }
                         self.scan_repr_body_call(&cname, target_item, scan);
                         return;
                     }
                 }
                 scan.direct_calls.push((cname, call_hotness));
             }
-            RCallee::Virtual { .. } | RCallee::Indirect { .. } | RCallee::Runtime { .. } => {
+            RCallee::Virtual { slot, receiver } => {
+                let recv_ty = *receiver;
+                if self.call_carries_js_str(args, op.result)
+                    || ty_carries_js_str(self.types, recv_ty)
+                {
+                    scan.str_presence.mark_erased();
+                    let principal = extract_dyn_principal(self.types, recv_ty).flatten();
+                    if *slot == 0 {
+                        scan.dyn_drop_principals.insert(principal);
+                    } else {
+                        scan.virtual_principals.insert(principal);
+                    }
+                }
+            }
+            RCallee::Indirect {
+                function,
+                signature,
+            } => {
+                if self.call_carries_js_str(args, op.result) {
+                    scan.str_presence.mark_erased();
+                    let sig_key =
+                        fn_sig_key_of_ty(self.types, self.interns, *signature).or_else(|| {
+                            fn_sig_key_of_ty(
+                                self.types,
+                                self.interns,
+                                self.func.values[*function].ty,
+                            )
+                        });
+                    scan.str_fn_ptr_sigs.insert(sig_key);
+                }
+            }
+            RCallee::Runtime { .. } => {
                 if self.call_carries_js_str(args, op.result) {
                     scan.requires_bytes = true;
                 }
@@ -1396,11 +1826,181 @@ impl FuncScanCx<'_> {
             RCallee::Foreign { .. } => {
                 if self.call_carries_js_str(args, op.result) {
                     scan.has_host_win = true;
-                    scan.touches_str = true;
+                    scan.str_presence.mark_erased();
                 }
             }
             RCallee::Nop => {}
         }
+    }
+
+    fn scan_cast_op(
+        &self,
+        kind: CastKind,
+        v: ValueId,
+        from: TypeId,
+        to: TypeId,
+        scan: &mut FuncScan,
+    ) {
+        match kind {
+            CastKind::PointerCoercion => {
+                match classify_pointer_coercion(self.types, from, to) {
+                    PointerCoercionEffect::Agrees => {}
+                    PointerCoercionEffect::UnsizeDyn(p) => {
+                        scan.str_unsize_principals.insert(p);
+                        scan.str_presence.mark_erased();
+                    }
+                    PointerCoercionEffect::DynToDyn(a, b) => {
+                        scan.dyn_upcasts.push((a, b));
+                        scan.str_presence.mark_erased();
+                    }
+                    PointerCoercionEffect::RequiresBytes => {
+                        scan.requires_bytes = true;
+                    }
+                }
+                let peeled_src = self.types.peeled(self.func.values[v].ty);
+                let shim = match self.types.get(peeled_src).map(|d| &d.kind) {
+                    Some(TypeKind::FnDef { instance, .. }) => *instance,
+                    Some(TypeKind::Closure {
+                        fn_pointer_shim, ..
+                    }) => *fn_pointer_shim,
+                    _ => None,
+                };
+                if let Some(d) = shim {
+                    if let Some(fname) = self.interns.str(d.link_name) {
+                        let jn = JsName::new(fname.to_owned());
+                        if let Some(target_item) =
+                            self.table_map.get(&jn).filter(|i| sig_carries_js_str(i))
+                        {
+                            let to_key = fn_sig_key_of_ty(self.types, self.interns, to)
+                                .or_else(|| fn_sig_key_of_item(target_item));
+                            let entry = scan.str_fn_ptrs.entry(jn).or_default();
+                            entry.insert(to_key.clone());
+                            scan.str_fn_ptr_sigs.insert(to_key);
+                            if let Some(item_key) = fn_sig_key_of_item(target_item) {
+                                entry.insert(Some(item_key.clone()));
+                                scan.str_fn_ptr_sigs.insert(Some(item_key));
+                            }
+                            scan.str_presence.mark_erased();
+                        }
+                    }
+                }
+            }
+            CastKind::DynUpcast { .. } => {
+                if ty_carries_js_str(self.types, from) || ty_carries_js_str(self.types, to) {
+                    let from_p = extract_dyn_principal(self.types, from).flatten();
+                    let to_p = extract_dyn_principal(self.types, to).flatten();
+                    scan.dyn_upcasts.push((from_p, to_p));
+                    scan.str_presence.mark_erased();
+                }
+            }
+            _ => {
+                if cast_requires_bytes(self.types, kind, from, to) {
+                    scan.requires_bytes = true;
+                    let from_is_fn = matches!(
+                        self.types.get(self.types.peeled(from)).map(|d| &d.kind),
+                        Some(TypeKind::FnPtr { .. })
+                    );
+                    let to_is_fn = matches!(
+                        self.types.get(self.types.peeled(to)).map(|d| &d.kind),
+                        Some(TypeKind::FnPtr { .. })
+                    );
+                    if from_is_fn || to_is_fn {
+                        scan.str_fn_ptr_sigs.insert(if from_is_fn {
+                            fn_sig_key_of_ty(self.types, self.interns, from)
+                        } else {
+                            None
+                        });
+                        scan.str_fn_ptr_sigs.insert(if to_is_fn {
+                            fn_sig_key_of_ty(self.types, self.interns, to)
+                        } else {
+                            None
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    fn scan_const_op(&self, tree: &ConstTree, scan: &mut FuncScan) {
+        let _ = visit_const_tree_refs(tree, &mut |r| {
+            match r {
+                ConstTreeRef::Global(GlobalReference::Static(stat))
+                | ConstTreeRef::StaticAccess(stat) => {
+                    if let Some(s) = self.interns.str(stat.link_name) {
+                        let sname = JsName::new(s.to_owned());
+                        if let Some((sty, si)) = self
+                            .table_map
+                            .get(&sname)
+                            .and_then(|si| static_item_ty(si).zip(si.jir.interns()))
+                        {
+                            if ty_carries_js_str(&si.types, sty) {
+                                scan.str_statics.insert(sname);
+                                if ty_contains_real_str(&si.types, sty) {
+                                    scan.str_presence.mark_real();
+                                } else {
+                                    scan.str_presence.mark_erased();
+                                }
+                            }
+                        }
+                    }
+                }
+                ConstTreeRef::Global(GlobalReference::Function(target)) => {
+                    if let Some(f) = self.interns.str(target.link_name) {
+                        let fname = JsName::new(f.to_owned());
+                        if let Some(target_item) =
+                            self.table_map.get(&fname).filter(|i| sig_carries_js_str(i))
+                        {
+                            let sk = fn_sig_key_of_item(target_item);
+                            scan.str_fn_ptrs
+                                .entry(fname)
+                                .or_default()
+                                .insert(sk.clone());
+                            scan.str_fn_ptr_sigs.insert(sk);
+                            scan.str_presence.mark_erased();
+                        }
+                    }
+                }
+                ConstTreeRef::Vtable(vt_sym) => {
+                    let Some(vt_str) = self.interns.str(vt_sym) else {
+                        scan.requires_bytes = true;
+                        return ControlFlow::<()>::Continue(());
+                    };
+                    let vt_name = JsName::new(vt_str.to_owned());
+                    if let Some(vt_item) = self.table_map.get(&vt_name) {
+                        if let (Some(Body::Vtable(vt)), Some(vci)) =
+                            (vt_item.jir.body(), vt_item.jir.interns())
+                        {
+                            let concrete_has_str = ty_carries_js_str(&vci.types, vt.concrete);
+                            let any_method_str = concrete_has_str
+                                || vt.drop_in_place.as_ref().is_some_and(|dg| {
+                                    vci.str(dg.link_name).is_some_and(|m| {
+                                        self.table_map
+                                            .get(&JsName::new(m.to_owned()))
+                                            .is_some_and(sig_carries_js_str)
+                                    })
+                                })
+                                || vt.methods.iter().any(|m| {
+                                    matches!(m, VtableMethod::Method(target) if vci.str(target.link_name).is_some_and(|mn| {
+                                        self.table_map
+                                            .get(&JsName::new(mn.to_owned()))
+                                            .is_some_and(sig_carries_js_str)
+                                    }))
+                                });
+                            if any_method_str {
+                                scan.str_unsize_principals.insert(vt.trait_ref);
+                                scan.str_presence.mark_erased();
+                            }
+                        } else {
+                            scan.requires_bytes = true;
+                        }
+                    } else {
+                        scan.requires_bytes = true;
+                    }
+                }
+                ConstTreeRef::Global(GlobalReference::Type(_)) => {}
+            }
+            ControlFlow::<()>::Continue(())
+        });
     }
 
     fn scan_op(&self, op: &Op, call_hotness: CallHotness, scan: &mut FuncScan) {
@@ -1413,39 +2013,12 @@ impl FuncScanCx<'_> {
                 let ty = self.func.values[*v].ty;
                 if value::is_const_str_ptr(self.types, ty) || value::is_mut_str_ptr(self.types, ty)
                 {
-                    let empty_only = op
-                        .result
-                        .is_some_and(|r| len_used_only_for_empty_check(self.func, r));
-                    if !empty_only {
-                        scan.requires_bytes = true;
-                    }
+                    scan.str_presence.mark_real();
                 }
             }
             OpKind::Cast {
                 kind, v, from, to, ..
-            } => {
-                if cast_requires_bytes(self.types, *kind, *from, *to) {
-                    scan.requires_bytes = true;
-                }
-                if matches!(kind, CastKind::PointerCoercion) {
-                    let peeled_src = self.types.peeled(self.func.values[*v].ty);
-                    let shim = match self.types.get(peeled_src).map(|d| &d.kind) {
-                        Some(TypeKind::FnDef { instance, .. }) => *instance,
-                        Some(TypeKind::Closure {
-                            fn_pointer_shim, ..
-                        }) => *fn_pointer_shim,
-                        _ => None,
-                    };
-                    if let Some(d) = shim {
-                        if let Some(fname) = self.interns.str(d.link_name) {
-                            let jn = JsName::new(fname.to_owned());
-                            if self.table_map.get(&jn).is_some_and(sig_carries_js_str) {
-                                scan.str_fn_ptrs.insert(jn);
-                            }
-                        }
-                    }
-                }
-            }
+            } => self.scan_cast_op(*kind, *v, *from, *to, scan),
             OpKind::Field { base, .. } | OpKind::SetField { base, .. } => {
                 if self.is_bytes_only_aggregate(self.func.values[*base].ty) {
                     scan.requires_bytes = true;
@@ -1479,44 +2052,17 @@ impl FuncScanCx<'_> {
                     scan.requires_bytes = true;
                 }
             }
-            OpKind::Const(tree) => {
-                let _ = visit_const_tree_refs(tree, &mut |r| {
-                    match r {
-                        ConstTreeRef::Global(GlobalReference::Static(stat))
-                        | ConstTreeRef::StaticAccess(stat) => {
-                            if let Some(s) = self.interns.str(stat.link_name) {
-                                let sname = JsName::new(s.to_owned());
-                                if self
-                                    .table_map
-                                    .get(&sname)
-                                    .and_then(|si| static_item_ty(si).zip(si.jir.interns()))
-                                    .is_some_and(|(sty, si)| ty_carries_js_str(&si.types, sty))
-                                {
-                                    scan.str_statics.insert(sname);
-                                }
-                            }
-                        }
-                        ConstTreeRef::Global(GlobalReference::Function(target)) => {
-                            if let Some(f) = self.interns.str(target.link_name) {
-                                let fname = JsName::new(f.to_owned());
-                                if self.table_map.get(&fname).is_some_and(sig_carries_js_str) {
-                                    scan.str_fn_ptrs.insert(fname);
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                    ControlFlow::<()>::Continue(())
-                });
-            }
+            OpKind::Const(tree) => self.scan_const_op(tree, scan),
             OpKind::Host { payload, args, .. } => {
                 self.scan_host_payload(payload, args, op.result, scan);
             }
             OpKind::NativeMap(m) => {
-                if m.meta.is_btree_str() {
-                    scan.requires_bytes = true;
-                } else if ty_carries_js_str(self.types, m.meta.map_ty) {
-                    scan.touches_str = true;
+                if ty_carries_js_str(self.types, m.meta.map_ty) {
+                    if ty_contains_real_str(self.types, m.meta.map_ty) {
+                        scan.str_presence.mark_real();
+                    } else {
+                        scan.str_presence.mark_erased();
+                    }
                     scan.str_repr_types.insert(m.meta.map_ty);
                 }
             }
@@ -1550,7 +2096,9 @@ impl FuncScanCx<'_> {
                     scan.requires_bytes = true;
                 }
             }
-            OpKind::Drop { glue, .. } => match glue {
+            OpKind::Drop {
+                root, path, glue, ..
+            } => match glue {
                 DropGlue::Direct(target) => {
                     if let Some(dn) = self.interns.str(target.link_name) {
                         let dname = JsName::new(dn.to_owned());
@@ -1560,7 +2108,9 @@ impl FuncScanCx<'_> {
                     }
                 }
                 DropGlue::Dynamic => {
-                    scan.requires_bytes = true;
+                    let principal = drop_place_dyn_principal(self.types, self.func, root, path);
+                    scan.dyn_drop_principals.insert(principal);
+                    scan.str_presence.mark_erased();
                 }
                 DropGlue::None => {}
             },
@@ -1581,13 +2131,18 @@ fn scan_func(
     let mut scan = FuncScan {
         requires_bytes: false,
         has_host_win: false,
-        touches_str: false,
+        str_presence: StrPresence::None,
         direct_calls: Vec::new(),
         coupled_items: BTreeSet::new(),
         str_repr_callees: BTreeSet::new(),
         str_repr_types: BTreeSet::new(),
-        str_fn_ptrs: BTreeSet::new(),
+        str_fn_ptrs: BTreeMap::new(),
+        str_fn_ptr_sigs: BTreeSet::new(),
         str_statics: BTreeSet::new(),
+        virtual_principals: BTreeSet::new(),
+        str_unsize_principals: BTreeSet::new(),
+        dyn_drop_principals: BTreeSet::new(),
+        dyn_upcasts: Vec::new(),
     };
     let Some(interns) = item.jir.interns() else {
         scan.requires_bytes = true;
@@ -1604,7 +2159,7 @@ fn scan_func(
                 .iter()
                 .any(|&t| ty_carries_js_str(types, t));
         if sig_has_str {
-            scan.touches_str = true;
+            scan.str_presence.mark_erased();
             scan.has_host_win = true;
         }
     }
@@ -1621,13 +2176,28 @@ fn scan_func(
         scan.requires_bytes = true;
     }
 
-    if func.sig.abi.caller_location {
-        scan.touches_str = true;
+    if func.sig.abi.caller_location
+        || ty_contains_real_str(types, func.sig.result)
+        || func
+            .sig
+            .arguments
+            .iter()
+            .any(|&t| ty_contains_real_str(types, t))
+    {
+        scan.str_presence.mark_real();
     }
     for v in func.values.iter() {
-        if ty_carries_js_str(types, v.ty) {
-            scan.touches_str = true;
-            break;
+        if ty_contains_real_str(types, v.ty) {
+            scan.str_presence.mark_real();
+        } else if ty_carries_js_str(types, v.ty) {
+            scan.str_presence.mark_erased();
+        }
+    }
+    for c in func.cells.iter() {
+        if ty_contains_real_str(types, c.ty) {
+            scan.str_presence.mark_real();
+        } else if ty_carries_js_str(types, c.ty) {
+            scan.str_presence.mark_erased();
         }
     }
 
@@ -1673,15 +2243,44 @@ struct FixpointOutcome {
     bytes_items: BTreeSet<JsName>,
     host_items: BTreeSet<JsName>,
     has_any_win: bool,
+    has_real_str_in_host: bool,
     any_bytes_marshal: bool,
     host_wins_preserved: usize,
+}
+
+/// Whole-program coupling facts for statics, vtables, function pointers, and `repr_bodies`.
+struct GlobalStrCoupling {
+    static_str_items: BTreeSet<JsName>,
+    seed_bytes_statics: BTreeSet<JsName>,
+    seed_bytes_fns: BTreeSet<JsName>,
+    seed_bytes_vtable_principals: BTreeSet<Option<DefinitionId>>,
+    static_str_deps: BTreeMap<JsName, BTreeSet<JsName>>,
+    static_fn_ptrs: BTreeMap<JsName, BTreeSet<JsName>>,
+    static_fn_ptr_sigs: BTreeMap<JsName, BTreeSet<Option<FnPtrSigKey>>>,
+    static_vtable_principals: BTreeMap<JsName, BTreeSet<Option<DefinitionId>>>,
+    vtable_method_str_fns_by_principal: BTreeMap<Option<DefinitionId>, BTreeSet<JsName>>,
+    vtable_drop_str_fns_by_principal: BTreeMap<Option<DefinitionId>, BTreeSet<JsName>>,
+    all_vtable_method_str_fns: BTreeSet<JsName>,
+    all_vtable_drop_str_fns: BTreeSet<JsName>,
+    vtable_super_edges: Vec<(Option<DefinitionId>, Option<DefinitionId>)>,
+    fn_ptr_str_fns_by_sig: BTreeMap<Option<FnPtrSigKey>, BTreeSet<JsName>>,
+    fn_ptr_sigs_of_fn: BTreeMap<JsName, BTreeSet<Option<FnPtrSigKey>>>,
+    all_fn_ptr_str_fns: BTreeSet<JsName>,
+    seed_bytes_repr_callees: BTreeSet<JsName>,
+    seed_bytes_repr_types: BTreeSet<TypeId>,
+}
+
+struct CouplingStep {
+    changed: bool,
+    vtable_principals: BTreeSet<Option<DefinitionId>>,
+    tainted_drop_principals: BTreeSet<Option<DefinitionId>>,
+    fn_ptr_sigs: BTreeSet<Option<FnPtrSigKey>>,
 }
 
 struct RegionFixpointCx<'a> {
     table: &'a BTreeMap<JsName, LinkItem>,
     scans: &'a BTreeMap<JsName, FuncScan>,
-    static_str_items: &'a BTreeSet<JsName>,
-    vtable_str_fns: &'a BTreeSet<JsName>,
+    coupling: &'a GlobalStrCoupling,
 }
 
 impl RegionFixpointCx<'_> {
@@ -1741,9 +2340,13 @@ impl RegionFixpointCx<'_> {
 
     /// Propagate hotness across thin HostUtf16 wrappers: if a `HostUtf16` helper `mid`
     /// unconditionally executes a string-converting `$h2b` call on every invocation, and a
-    /// `HostUtf16` loop calls `mid` unconditionally (or under a loop-invariant guard),
-    /// keeping `mid` in `HostUtf16` still pays the `$h2b` crossing on every loop iteration.
-    fn propagate_unconditional_h2b_helpers(&self, cur_bytes: &mut BTreeSet<JsName>) -> bool {
+    /// `HostUtf16` loop calls `mid` unconditionally (or conditionally in Pass 1), keeping `mid`
+    /// in `HostUtf16` still pays the `$h2b` crossing on every loop iteration.
+    fn propagate_unconditional_h2b_helpers(
+        &self,
+        cur_bytes: &mut BTreeSet<JsName>,
+        taint_conditional_in_loop: bool,
+    ) -> bool {
         let mut uncond_h2b_helpers: BTreeSet<JsName> = BTreeSet::new();
         let mut helper_changed = true;
         while helper_changed {
@@ -1759,7 +2362,8 @@ impl RegionFixpointCx<'_> {
                     ) && ((cur_bytes.contains(callee)
                         && self.callee_carries_str(callee)
                         && self.bridge_spec(callee).is_none_or(|spec| {
-                            spec.result != HostBridgeKind::Pass
+                            spec.caller_location
+                                || spec.result != HostBridgeKind::Pass
                                 || spec.params.iter().any(|&p| p != HostBridgeKind::Pass)
                         }))
                         || uncond_h2b_helpers.contains(callee))
@@ -1777,9 +2381,10 @@ impl RegionFixpointCx<'_> {
                     continue;
                 }
                 for (callee, hotness) in &scan.direct_calls {
-                    if *hotness == CallHotness::UnconditionalInLoop
-                        && uncond_h2b_helpers.contains(callee)
-                    {
+                    let is_hot = *hotness == CallHotness::UnconditionalInLoop
+                        || (taint_conditional_in_loop
+                            && *hotness == CallHotness::ConditionalInLoop);
+                    if is_hot && uncond_h2b_helpers.contains(callee) {
                         cur_bytes.insert(caller.clone());
                         cur_bytes.insert(callee.clone());
                         changed = true;
@@ -1791,31 +2396,259 @@ impl RegionFixpointCx<'_> {
         changed
     }
 
+    fn close_principal_edges(
+        set: &mut BTreeSet<Option<DefinitionId>>,
+        edges: &[(Option<DefinitionId>, Option<DefinitionId>)],
+    ) {
+        let mut edge_changed = true;
+        while edge_changed {
+            edge_changed = false;
+            for &(a, b) in edges {
+                if set.contains(&a) && set.insert(b) {
+                    edge_changed = true;
+                }
+                if set.contains(&b) && set.insert(a) {
+                    edge_changed = true;
+                }
+            }
+        }
+    }
+
+    fn propagate_global_coupling(
+        &self,
+        cur_bytes: &mut BTreeSet<JsName>,
+        bytes_statics: &mut BTreeSet<JsName>,
+        all_upcasts: &[(Option<DefinitionId>, Option<DefinitionId>)],
+    ) -> CouplingStep {
+        let mut changed = false;
+        let c = self.coupling;
+
+        // 1. Close `bytes_statics` across `static_str_deps` and `cur_bytes` static references.
+        for b in cur_bytes.iter() {
+            if let Some(s) = self.scans.get(b) {
+                for st in &s.str_statics {
+                    if bytes_statics.insert(st.clone()) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        loop {
+            let mut st_changed = false;
+            let snapshot: Vec<JsName> = bytes_statics.iter().cloned().collect();
+            for st in snapshot {
+                if let Some(deps) = c.static_str_deps.get(&st) {
+                    for d in deps {
+                        if bytes_statics.insert(d.clone()) {
+                            st_changed = true;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !st_changed {
+                break;
+            }
+        }
+
+        // 2. Collect `Bytes`-coupled vtable principals (methods/unsizing vs dynamic drops) and
+        //    `fn(...)` signature buckets.
+        let mut bytes_vtable_principals: BTreeSet<Option<DefinitionId>> =
+            c.seed_bytes_vtable_principals.clone();
+        let mut bytes_drop_principals: BTreeSet<Option<DefinitionId>> = BTreeSet::new();
+        let mut bytes_fn_ptr_sigs: BTreeSet<Option<FnPtrSigKey>> = BTreeSet::new();
+
+        for f in &c.seed_bytes_fns {
+            if cur_bytes.insert(f.clone()) {
+                changed = true;
+            }
+        }
+        for b in cur_bytes.iter() {
+            if let Some(s) = self.scans.get(b) {
+                bytes_vtable_principals.extend(s.virtual_principals.iter().copied());
+                bytes_vtable_principals.extend(s.str_unsize_principals.iter().copied());
+                bytes_vtable_principals.extend(s.dyn_drop_principals.iter().copied());
+                bytes_drop_principals.extend(s.dyn_drop_principals.iter().copied());
+                bytes_fn_ptr_sigs.extend(s.str_fn_ptr_sigs.iter().cloned());
+                for f in s.str_fn_ptrs.keys() {
+                    if let Some(sigs) = c.fn_ptr_sigs_of_fn.get(f) {
+                        bytes_fn_ptr_sigs.extend(sigs.iter().cloned());
+                    }
+                }
+            }
+            if let Some(sigs) = c.fn_ptr_sigs_of_fn.get(b) {
+                bytes_fn_ptr_sigs.extend(sigs.iter().cloned());
+            }
+        }
+        for st in bytes_statics.iter() {
+            if let Some(ps) = c.static_vtable_principals.get(st) {
+                bytes_vtable_principals.extend(ps.iter().copied());
+            }
+            if let Some(sigs) = c.static_fn_ptr_sigs.get(st) {
+                bytes_fn_ptr_sigs.extend(sigs.iter().cloned());
+            }
+            if let Some(fns) = c.static_fn_ptrs.get(st) {
+                for f in fns {
+                    if cur_bytes.insert(f.clone()) {
+                        changed = true;
+                    }
+                    if let Some(sigs) = c.fn_ptr_sigs_of_fn.get(f) {
+                        bytes_fn_ptr_sigs.extend(sigs.iter().cloned());
+                    }
+                }
+            }
+        }
+        for (p, methods) in &c.vtable_method_str_fns_by_principal {
+            if methods.iter().any(|m| cur_bytes.contains(m)) {
+                bytes_vtable_principals.insert(*p);
+            }
+        }
+        Self::close_principal_edges(&mut bytes_vtable_principals, all_upcasts);
+        Self::close_principal_edges(&mut bytes_drop_principals, all_upcasts);
+        bytes_vtable_principals.extend(bytes_drop_principals.iter().copied());
+        Self::close_principal_edges(&mut bytes_vtable_principals, all_upcasts);
+
+        // 3. Push `Bytes` vtable methods / dynamic drops / fn-ptr targets into `cur_bytes` and
+        //    coupled statics into `bytes_statics`.
+        let vtable_wildcard = bytes_vtable_principals.contains(&None);
+        if vtable_wildcard {
+            for m in &c.all_vtable_method_str_fns {
+                if cur_bytes.insert(m.clone()) {
+                    changed = true;
+                }
+            }
+            for st in c.static_vtable_principals.keys() {
+                if bytes_statics.insert(st.clone()) {
+                    changed = true;
+                }
+            }
+        } else {
+            for p in &bytes_vtable_principals {
+                if let Some(methods) = c.vtable_method_str_fns_by_principal.get(p) {
+                    for m in methods {
+                        if cur_bytes.insert(m.clone()) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            for (st, ps) in &c.static_vtable_principals {
+                if ps
+                    .iter()
+                    .any(|p| p.is_none() || bytes_vtable_principals.contains(p))
+                    && bytes_statics.insert(st.clone())
+                {
+                    changed = true;
+                }
+            }
+        }
+
+        let drop_wildcard = bytes_drop_principals.contains(&None);
+        if drop_wildcard {
+            for d in &c.all_vtable_drop_str_fns {
+                if cur_bytes.insert(d.clone()) {
+                    changed = true;
+                }
+            }
+        } else {
+            for p in &bytes_drop_principals {
+                if let Some(drops) = c.vtable_drop_str_fns_by_principal.get(p) {
+                    for d in drops {
+                        if cur_bytes.insert(d.clone()) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        // Reverse dynamic-drop coupling: if any `drop_in_place` in a principal's vtable is in
+        // `cur_bytes`, record that principal so callers performing `DropGlue::Dynamic` on it move
+        // to `Bytes` (which in turn pulls the rest of that principal's vtable cleanly).
+        let mut tainted_drop_principals: BTreeSet<Option<DefinitionId>> =
+            bytes_drop_principals.clone();
+        for (p, drops) in &c.vtable_drop_str_fns_by_principal {
+            if drops.iter().any(|d| cur_bytes.contains(d)) {
+                tainted_drop_principals.insert(*p);
+            }
+        }
+        Self::close_principal_edges(&mut tainted_drop_principals, all_upcasts);
+
+        let fn_ptr_wildcard = bytes_fn_ptr_sigs.contains(&None);
+        if fn_ptr_wildcard {
+            for f in &c.all_fn_ptr_str_fns {
+                if cur_bytes.insert(f.clone()) {
+                    changed = true;
+                }
+            }
+            for st in c.static_fn_ptr_sigs.keys() {
+                if bytes_statics.insert(st.clone()) {
+                    changed = true;
+                }
+            }
+        } else {
+            for sig_key in &bytes_fn_ptr_sigs {
+                if let Some(fns) = c.fn_ptr_str_fns_by_sig.get(sig_key) {
+                    for f in fns {
+                        if cur_bytes.insert(f.clone()) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            for (st, sigs) in &c.static_fn_ptr_sigs {
+                if sigs
+                    .iter()
+                    .any(|sk| sk.is_none() || bytes_fn_ptr_sigs.contains(sk))
+                    && bytes_statics.insert(st.clone())
+                {
+                    changed = true;
+                }
+            }
+        }
+
+        CouplingStep {
+            changed,
+            vtable_principals: bytes_vtable_principals,
+            tainted_drop_principals,
+            fn_ptr_sigs: bytes_fn_ptr_sigs,
+        }
+    }
+
     fn run_fixpoint(
         &self,
         seed: &BTreeSet<JsName>,
         taint_conditional_in_loop: bool,
     ) -> FixpointOutcome {
         let mut cur_bytes = seed.clone();
-        // Fixpoint closure enforcing one-way `H -> B`, uniform `JsExport`, static/repr sharing,
-        // and non-hot bridgeability.
+        let mut bytes_statics = self.coupling.seed_bytes_statics.clone();
+        let mut all_upcasts = self.coupling.vtable_super_edges.clone();
+        for scan in self.scans.values() {
+            all_upcasts.extend(scan.dyn_upcasts.iter().copied());
+        }
+
+        // Fixpoint closure enforcing one-way `H -> B`, uniform `JsExport`, static/repr/vtable/
+        // fn-ptr consistency, and non-hot bridgeability.
         loop {
             let mut changed = false;
 
-            if !cur_bytes.is_empty() {
-                for vn in self.vtable_str_fns {
-                    if cur_bytes.insert(vn.clone()) {
-                        changed = true;
-                    }
-                }
-            }
+            let CouplingStep {
+                changed: g_changed,
+                vtable_principals: bytes_vtable_principals,
+                tainted_drop_principals,
+                fn_ptr_sigs: bytes_fn_ptr_sigs,
+            } = self.propagate_global_coupling(&mut cur_bytes, &mut bytes_statics, &all_upcasts);
+            changed |= g_changed;
 
-            let mut bytes_statics: BTreeSet<JsName> = self.static_str_items.clone();
-            let mut bytes_repr_callees: BTreeSet<JsName> = BTreeSet::new();
-            let mut bytes_repr_types: BTreeSet<TypeId> = BTreeSet::new();
+            let vtable_wildcard = bytes_vtable_principals.contains(&None);
+            let drop_wildcard = tainted_drop_principals.contains(&None);
+            let fn_ptr_wildcard = bytes_fn_ptr_sigs.contains(&None);
+
+            let mut bytes_repr_callees: BTreeSet<JsName> =
+                self.coupling.seed_bytes_repr_callees.clone();
+            let mut bytes_repr_types: BTreeSet<TypeId> =
+                self.coupling.seed_bytes_repr_types.clone();
             for b in &cur_bytes {
                 if let Some(s) = self.scans.get(b) {
-                    bytes_statics.extend(s.str_statics.iter().cloned());
                     bytes_repr_callees.extend(s.str_repr_callees.iter().cloned());
                     bytes_repr_types.extend(s.str_repr_types.iter().copied());
                 }
@@ -1823,6 +2656,32 @@ impl RegionFixpointCx<'_> {
 
             for (caller, scan) in self.scans {
                 if !cur_bytes.contains(caller) {
+                    let hit_vtable = if vtable_wildcard {
+                        !scan.virtual_principals.is_empty()
+                            || !scan.str_unsize_principals.is_empty()
+                            || !scan.dyn_drop_principals.is_empty()
+                    } else {
+                        scan.virtual_principals
+                            .iter()
+                            .chain(scan.str_unsize_principals.iter())
+                            .chain(scan.dyn_drop_principals.iter())
+                            .any(|p| bytes_vtable_principals.contains(p))
+                    };
+                    let hit_dyn_drop = if drop_wildcard {
+                        !scan.dyn_drop_principals.is_empty()
+                    } else {
+                        scan.dyn_drop_principals
+                            .iter()
+                            .any(|p| p.is_none() || tainted_drop_principals.contains(p))
+                    };
+                    let hit_fn_ptr = if fn_ptr_wildcard {
+                        !scan.str_fn_ptr_sigs.is_empty() || !scan.str_fn_ptrs.is_empty()
+                    } else {
+                        scan.str_fn_ptr_sigs
+                            .iter()
+                            .any(|sk| bytes_fn_ptr_sigs.contains(sk))
+                            || scan.str_fn_ptrs.keys().any(|f| cur_bytes.contains(f))
+                    };
                     if scan.str_statics.iter().any(|st| bytes_statics.contains(st))
                         || scan
                             .str_repr_callees
@@ -1833,16 +2692,22 @@ impl RegionFixpointCx<'_> {
                             .iter()
                             .any(|rt| bytes_repr_types.contains(rt))
                         || scan.coupled_items.iter().any(|ci| cur_bytes.contains(ci))
+                        || hit_vtable
+                        || hit_dyn_drop
+                        || hit_fn_ptr
                     {
                         if host_str_debug_verbose() {
                             eprintln!(
-                                "[host-str]   taint(pass={}) {} via static={} repr_callee={} repr_ty={} coupled={}",
+                                "[host-str]   taint(pass={}) {} via static={} repr_callee={} repr_ty={} coupled={} vtable={} dyn_drop={} fn_ptr={}",
                                 if taint_conditional_in_loop { 1 } else { 2 },
                                 caller.as_str(),
                                 scan.str_statics.iter().any(|st| bytes_statics.contains(st)),
                                 scan.str_repr_callees.iter().any(|rc| bytes_repr_callees.contains(rc)),
                                 scan.str_repr_types.iter().any(|rt| bytes_repr_types.contains(rt)),
                                 scan.coupled_items.iter().any(|ci| cur_bytes.contains(ci)),
+                                hit_vtable,
+                                hit_dyn_drop,
+                                hit_fn_ptr,
                             );
                         }
                         cur_bytes.insert(caller.clone());
@@ -1893,7 +2758,7 @@ impl RegionFixpointCx<'_> {
                 }
             }
 
-            if self.propagate_unconditional_h2b_helpers(&mut cur_bytes) {
+            if self.propagate_unconditional_h2b_helpers(&mut cur_bytes, taint_conditional_in_loop) {
                 changed = true;
             }
 
@@ -1914,23 +2779,48 @@ impl RegionFixpointCx<'_> {
 
         let mut host_items: BTreeSet<JsName> = BTreeSet::new();
         let mut has_any_win = false;
+        let mut has_real_str_in_host = false;
         let mut host_wins_preserved = 0usize;
         for (name, scan) in self.scans {
-            // Only assign `HostUtf16` to items that actually touch strings. String-free `&[u8]`
-            // parsers must remain `Bytes` so `bstr_abi` / `byte_view_analysis` keep firing on them.
-            if scan.touches_str && !cur_bytes.contains(name) {
+            // Only assign `HostUtf16` to items that actually touch real strings (`&str`, `String`,
+            // or `$loc`). String-free `&[u8]` parsers remain `Bytes` so `bstr_abi` /
+            // `byte_view_analysis` keep firing on them even if they accept `dyn Fn` / `fn(...)`.
+            if scan.str_presence.has_real_str() && !cur_bytes.contains(name) {
                 host_items.insert(name.clone());
+                has_real_str_in_host = true;
                 if scan.has_host_win {
                     has_any_win = true;
                     host_wins_preserved += 1;
                 }
             }
         }
+        // Promote non-`Bytes` string statics reachable from `host_items` into `host_items` so
+        // `lower_static` lowers their string initializers as `HostUtf16`.
+        let mut pending_statics: Vec<JsName> = host_items
+            .iter()
+            .filter_map(|n| self.scans.get(n))
+            .flat_map(|s| s.str_statics.iter().cloned())
+            .filter(|st| self.coupling.static_str_items.contains(st) && !bytes_statics.contains(st))
+            .collect();
+        while let Some(st) = pending_statics.pop() {
+            if host_items.insert(st.clone()) {
+                if let Some(deps) = self.coupling.static_str_deps.get(&st) {
+                    for dep in deps {
+                        if !bytes_statics.contains(dep) && !host_items.contains(dep) {
+                            pending_statics.push(dep.clone());
+                        }
+                    }
+                }
+            }
+        }
+        cur_bytes.extend(bytes_statics);
+
         let any_bytes_marshal = cur_bytes.iter().any(|n| self.is_marshal_or_export(n));
         FixpointOutcome {
             bytes_items: cur_bytes,
             host_items,
             has_any_win,
+            has_real_str_in_host,
             any_bytes_marshal,
             host_wins_preserved,
         }
@@ -1962,22 +2852,72 @@ impl RegionFixpointCx<'_> {
     }
 }
 
-fn collect_static_and_vtable_str_items(
+fn record_fn_ptr_target(
+    coupling: &mut GlobalStrCoupling,
+    fname: &JsName,
+    sig_key: Option<FnPtrSigKey>,
+) {
+    coupling.all_fn_ptr_str_fns.insert(fname.clone());
+    coupling
+        .fn_ptr_str_fns_by_sig
+        .entry(sig_key.clone())
+        .or_default()
+        .insert(fname.clone());
+    coupling
+        .fn_ptr_sigs_of_fn
+        .entry(fname.clone())
+        .or_default()
+        .insert(sig_key);
+}
+
+fn collect_global_str_coupling(
     table: &BTreeMap<JsName, LinkItem>,
+    repr_bodies: &BTreeMap<JsName, NativeBody>,
     scans: &BTreeMap<JsName, FuncScan>,
-    bytes_items: &mut BTreeSet<JsName>,
-) -> (BTreeSet<JsName>, BTreeSet<JsName>) {
-    let mut static_str_items: BTreeSet<JsName> = BTreeSet::new();
-    let mut vtable_str_fns: BTreeSet<JsName> = BTreeSet::new();
+) -> GlobalStrCoupling {
+    let mut c = GlobalStrCoupling {
+        static_str_items: BTreeSet::new(),
+        seed_bytes_statics: BTreeSet::new(),
+        seed_bytes_fns: BTreeSet::new(),
+        seed_bytes_vtable_principals: BTreeSet::new(),
+        static_str_deps: BTreeMap::new(),
+        static_fn_ptrs: BTreeMap::new(),
+        static_fn_ptr_sigs: BTreeMap::new(),
+        static_vtable_principals: BTreeMap::new(),
+        vtable_method_str_fns_by_principal: BTreeMap::new(),
+        vtable_drop_str_fns_by_principal: BTreeMap::new(),
+        all_vtable_method_str_fns: BTreeSet::new(),
+        all_vtable_drop_str_fns: BTreeSet::new(),
+        vtable_super_edges: Vec::new(),
+        fn_ptr_str_fns_by_sig: BTreeMap::new(),
+        fn_ptr_sigs_of_fn: BTreeMap::new(),
+        all_fn_ptr_str_fns: BTreeSet::new(),
+        seed_bytes_repr_callees: BTreeSet::new(),
+        seed_bytes_repr_types: BTreeSet::new(),
+    };
+
+    let mut rc_from_box_str_items: Vec<(&JsName, &LinkItem)> = Vec::new();
+
+    // Pass A: identify all string-carrying statics, bytes-requiring repr bodies, and vtable entries.
     for (name, item) in table {
+        if repr_bodies.contains_key(name) && repr_body_requires_bytes(item) {
+            if is_rc_from_box_str(item) {
+                rc_from_box_str_items.push((name, item));
+            } else {
+                c.seed_bytes_repr_callees.insert(name.clone());
+                c.seed_bytes_repr_types.extend(repr_body_str_adts(item));
+            }
+        }
         if let Some(sty) = static_item_ty(item) {
             if item
                 .jir
                 .interns()
                 .is_some_and(|si| ty_carries_js_str(&si.types, sty))
             {
-                static_str_items.insert(name.clone());
-                bytes_items.insert(name.clone());
+                c.static_str_items.insert(name.clone());
+                if item.linkage.is_exported() {
+                    c.seed_bytes_statics.insert(name.clone());
+                }
             }
         }
         if let Some(Body::Vtable(vt)) = item.jir.body() {
@@ -1987,27 +2927,172 @@ fn collect_static_and_vtable_str_items(
                     if let Some(mname) = interns.str(dg.link_name) {
                         let jn = JsName::new(mname.to_owned());
                         if concrete_has_str || table.get(&jn).is_some_and(sig_carries_js_str) {
-                            vtable_str_fns.insert(jn);
+                            c.all_vtable_drop_str_fns.insert(jn.clone());
+                            c.vtable_drop_str_fns_by_principal
+                                .entry(vt.trait_ref)
+                                .or_default()
+                                .insert(jn);
                         }
                     }
                 }
                 for m in &vt.methods {
-                    if let VtableMethod::Method(target) = m {
-                        if let Some(mname) = interns.str(target.link_name) {
-                            let jn = JsName::new(mname.to_owned());
-                            if concrete_has_str || table.get(&jn).is_some_and(sig_carries_js_str) {
-                                vtable_str_fns.insert(jn);
+                    match m {
+                        VtableMethod::Method(target) => {
+                            if let Some(mname) = interns.str(target.link_name) {
+                                let jn = JsName::new(mname.to_owned());
+                                if concrete_has_str
+                                    || table.get(&jn).is_some_and(sig_carries_js_str)
+                                {
+                                    c.all_vtable_method_str_fns.insert(jn.clone());
+                                    c.vtable_method_str_fns_by_principal
+                                        .entry(vt.trait_ref)
+                                        .or_default()
+                                        .insert(jn);
+                                }
                             }
                         }
+                        VtableMethod::TraitVPtr(super_sym) => {
+                            let super_p = interns
+                                .str(*super_sym)
+                                .and_then(|s| table.get(&JsName::new(s.to_owned())))
+                                .and_then(|si| match si.jir.body() {
+                                    Some(Body::Vtable(svt)) => Some(svt.trait_ref),
+                                    _ => None,
+                                });
+                            if let Some(sp) = super_p {
+                                c.vtable_super_edges.push((vt.trait_ref, sp));
+                            } else {
+                                c.vtable_super_edges.push((vt.trait_ref, None));
+                            }
+                        }
+                        VtableMethod::Vacant => {}
                     }
                 }
             }
         }
     }
-    for scan in scans.values() {
-        vtable_str_fns.extend(scan.str_fn_ptrs.iter().cloned());
+
+    // Pass B: walk static initializers for cross-static, fn-ptr, and vtable dependencies.
+    for (name, item) in table {
+        let Some(Body::Static(sb)) = item.jir.body() else {
+            continue;
+        };
+        let Some(interns) = item.jir.interns() else {
+            if c.static_str_items.contains(name) {
+                c.seed_bytes_statics.insert(name.clone());
+            }
+            continue;
+        };
+        let is_str_static = c.static_str_items.contains(name);
+        let _ = visit_const_tree_refs(&sb.init, &mut |r| {
+            match r {
+                ConstTreeRef::Global(GlobalReference::Static(dep))
+                | ConstTreeRef::StaticAccess(dep) => {
+                    if let Some(d) = interns.str(dep.link_name) {
+                        let dname = JsName::new(d.to_owned());
+                        if c.static_str_items.contains(&dname) {
+                            if is_str_static {
+                                c.static_str_deps
+                                    .entry(name.clone())
+                                    .or_default()
+                                    .insert(dname.clone());
+                                c.static_str_deps
+                                    .entry(dname)
+                                    .or_default()
+                                    .insert(name.clone());
+                            } else {
+                                // Type-erased non-string static pointing at a string static:
+                                // fail closed so the referenced static stays `Bytes`.
+                                c.seed_bytes_statics.insert(dname);
+                            }
+                        }
+                    }
+                }
+                ConstTreeRef::Global(GlobalReference::Function(target)) => {
+                    if let Some(f) = interns.str(target.link_name) {
+                        let fname = JsName::new(f.to_owned());
+                        if let Some(titem) = table.get(&fname).filter(|i| sig_carries_js_str(i)) {
+                            let sk = fn_sig_key_of_item(titem);
+                            record_fn_ptr_target(&mut c, &fname, sk.clone());
+                            if is_str_static {
+                                c.static_fn_ptrs
+                                    .entry(name.clone())
+                                    .or_default()
+                                    .insert(fname);
+                                c.static_fn_ptr_sigs
+                                    .entry(name.clone())
+                                    .or_default()
+                                    .insert(sk);
+                            } else {
+                                // Type-erased non-string static holding a string-carrying fn ptr:
+                                // fail closed by seeding that fn target into Bytes.
+                                c.seed_bytes_fns.insert(fname);
+                            }
+                        }
+                    }
+                }
+                ConstTreeRef::Vtable(vt_sym) => {
+                    let principal = interns
+                        .str(vt_sym)
+                        .and_then(|s| table.get(&JsName::new(s.to_owned())))
+                        .and_then(|vi| match vi.jir.body() {
+                            Some(Body::Vtable(vt)) => Some(vt.trait_ref),
+                            _ => None,
+                        });
+                    if is_str_static {
+                        if let Some(p) = principal {
+                            c.static_vtable_principals
+                                .entry(name.clone())
+                                .or_default()
+                                .insert(p);
+                        } else {
+                            c.seed_bytes_statics.insert(name.clone());
+                        }
+                    } else {
+                        // Type-erased non-string static holding a vtable: fail closed on that
+                        // vtable's principal (or wildcard `None` if unresolved).
+                        c.seed_bytes_vtable_principals.insert(principal.flatten());
+                    }
+                }
+                ConstTreeRef::Global(GlobalReference::Type(_)) => {}
+            }
+            ControlFlow::<()>::Continue(())
+        });
     }
-    (static_str_items, vtable_str_fns)
+
+    // Pass C: index function-pointer targets with their own exact signature keys (never
+    // cross-associating unrelated fn pointers taken in the same function).
+    for scan in scans.values() {
+        for (fname, sigs) in &scan.str_fn_ptrs {
+            let item_key = table.get(fname).and_then(fn_sig_key_of_item);
+            record_fn_ptr_target(&mut c, fname, item_key);
+            for sk in sigs {
+                record_fn_ptr_target(&mut c, fname, sk.clone());
+            }
+        }
+    }
+
+    // Fail closed for `RcFromBox(Box<str>)` whenever its `Bytes`-only `NativeBody` is reachable
+    // indirectly (export, root, vtable, fn pointer, static fn pointer, coupled host helper, or
+    // non-inlineable call). Direct 1-arg calls lower inline via `__rt.fstr_out` under `HostUtf16`.
+    for (name, item) in rc_from_box_str_items {
+        let native_body_live = item.linkage.is_exported()
+            || item.linkage.is_root()
+            || c.all_vtable_method_str_fns.contains(name)
+            || c.all_vtable_drop_str_fns.contains(name)
+            || c.all_fn_ptr_str_fns.contains(name)
+            || c.static_fn_ptrs.values().any(|fns| fns.contains(name))
+            || scans
+                .values()
+                .any(|s| s.coupled_items.contains(name) || s.str_repr_callees.contains(name));
+        if native_body_live {
+            c.seed_bytes_fns.insert(name.clone());
+            c.seed_bytes_repr_callees.insert(name.clone());
+            c.seed_bytes_repr_types.extend(repr_body_str_adts(item));
+        }
+    }
+
+    c
 }
 
 /// Borrowed whole-program inputs for [`compute_host_str_region`].
@@ -2079,7 +3164,7 @@ pub(crate) fn compute_host_str_region<F: Borrow<Func>>(
     // keep that `#[track_caller]` item in `bytes_items` so `$loc.file` matches at every call site.
     let string_free_callers: BTreeSet<JsName> = scans
         .iter()
-        .filter(|(_, s)| !s.touches_str)
+        .filter(|(_, s)| !s.str_presence.has_real_str())
         .map(|(n, _)| n.clone())
         .collect();
     for caller in &string_free_callers {
@@ -2096,31 +3181,27 @@ pub(crate) fn compute_host_str_region<F: Borrow<Func>>(
         }
     }
 
-    let (static_str_items, vtable_str_fns) =
-        collect_static_and_vtable_str_items(table, &scans, &mut bytes_items);
+    let coupling = collect_global_str_coupling(table, repr_bodies, &scans);
     let fp = RegionFixpointCx {
         table,
         scans: &scans,
-        static_str_items: &static_str_items,
-        vtable_str_fns: &vtable_str_fns,
+        coupling: &coupling,
     };
 
     // Pass 1: strict non-hot `$h2b` bridging (taints both unconditional and conditional loop
-    // calls). If strict taint collapses the host region or poisons `JsExport`/host-win items,
-    // retry Pass 2 allowing bridgeable `$h2b` calls inside conditional loop branches.
+    // calls). Pure-Rust programs activate directly on Pass 1 with zero in-loop `$h2b` bridges;
+    // Pass 2 only runs when strict taint poisoned a `JsExport`/host-win item so parser loops
+    // without host wins never pay per-iteration `$h2b` conversions.
     let pass1 = fp.run_fixpoint(&bytes_items, true);
     let pass1_poisoned_win = scans
         .iter()
         .any(|(n, s)| s.has_host_win && !s.requires_bytes && pass1.bytes_items.contains(n));
-    let outcome = if !pass1.has_any_win
-        || pass1.host_items.is_empty()
-        || pass1.any_bytes_marshal
-        || pass1_poisoned_win
-    {
+    let outcome = if pass1.any_bytes_marshal || pass1_poisoned_win {
         let pass2 = fp.run_fixpoint(&bytes_items, false);
         let pass2_improves = pass2.has_any_win
+            && pass2.has_real_str_in_host
             && !pass2.host_items.is_empty()
-            && ((!pass1.has_any_win || pass1.host_items.is_empty())
+            && ((!pass1.has_any_win || !pass1.has_real_str_in_host || pass1.host_items.is_empty())
                 || (pass1.any_bytes_marshal && !pass2.any_bytes_marshal)
                 || pass2.host_wins_preserved > pass1.host_wins_preserved);
         if pass2_improves {
@@ -2135,13 +3216,14 @@ pub(crate) fn compute_host_str_region<F: Borrow<Func>>(
         bytes_items,
         host_items,
         has_any_win,
+        has_real_str_in_host,
         ..
     } = outcome;
 
-    if !has_any_win || host_items.is_empty() {
+    if host_items.is_empty() || !has_real_str_in_host {
         if host_str_debug_enabled() {
             eprintln!(
-                "[host-str] disabled: host_items={} bytes_items={} has_win={has_any_win}",
+                "[host-str] disabled: host_items={} bytes_items={} has_win={has_any_win} has_real_str={has_real_str_in_host}",
                 host_items.len(),
                 bytes_items.len()
             );
@@ -2154,17 +3236,21 @@ pub(crate) fn compute_host_str_region<F: Borrow<Func>>(
     };
 
     let any_bytes_str_item = bytes_items.iter().any(|b| {
-        scans.get(b).is_some_and(|s| s.touches_str)
+        scans.get(b).is_some_and(|s| s.str_presence.touches_str())
             || table
                 .get(b)
                 .and_then(|i| static_item_ty(i).zip(i.jir.interns()))
                 .is_some_and(|(sty, si)| ty_carries_js_str(&si.types, sty))
     });
 
-    if !any_bytes_str_item && h2b_adapters.is_empty() && host_items.len() == scans.len() {
+    if !any_bytes_str_item
+        && h2b_adapters.is_empty()
+        && !scans.is_empty()
+        && scans.keys().all(|k| host_items.contains(k))
+    {
         if host_str_debug_enabled() {
             eprintln!(
-                "[host-str] whole-program HostUtf16 ({} funcs)",
+                "[host-str] whole-program HostUtf16 ({} items)",
                 host_items.len()
             );
         }
@@ -2183,7 +3269,7 @@ pub(crate) fn compute_host_str_region<F: Borrow<Func>>(
                 eprintln!("[host-str]   HOST: {}", name.as_str());
             }
             for (name, scan) in &scans {
-                if scan.touches_str && bytes_items.contains(name) {
+                if scan.str_presence.touches_str() && bytes_items.contains(name) {
                     eprintln!(
                         "[host-str]   BYTES: {} (req={} coupled={:?} calls={})",
                         name.as_str(),
@@ -2972,6 +4058,1776 @@ mod tests {
         assert!(
             func_locally_requires_bytes(&f_transmute, &interns),
             "Transmute to dyn Fn must remain fail-closed (requires Bytes)"
+        );
+    }
+
+    #[test]
+    fn pure_rust_str_len_cmp_and_string_ops_activate_host_utf16_without_exports() {
+        let (mut interns, _t_unit, t_u32, _t_bool, t_ref_str, t_string, _t_ref_mut_string) =
+            mk_str_interns();
+        let sym_cmp = interns.intern_str("str_cmp");
+        let sym_from_str = interns.intern_str("nstr_from_str");
+        let sym_nstr_len = interns.intern_str("nstr_len");
+        let t_ref_string = TypeId(10);
+        interns.types.insert(TypeDescriptor {
+            id: t_ref_string,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: t_string,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(t_ref_string),
+        });
+        let std_id = |h: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: h,
+            },
+            instantiation: 0,
+        };
+        let app_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 200,
+            },
+            instantiation: 0,
+        };
+        let sig = Signature {
+            arguments: vec![t_ref_str, t_ref_str, t_ref_string],
+            result: t_u32,
+            abi: AbiSignature {
+                parameters: 3,
+                ..AbiSignature::default()
+            },
+        };
+        let mut b = FuncBuilder::new(app_id, sig.clone());
+        let a = b.param(t_ref_str, OriginId(0));
+        let b_str = b.param(t_ref_str, OriginId(0));
+        let sref = b.param(t_ref_string, OriginId(0));
+        // 1. Direct `PtrMetadata(&str)` returned as usize (NOT empty-only!).
+        let len_a = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: a,
+                ty: t_u32,
+            },
+            t_u32,
+            OriginId(0),
+        );
+        // 2. Direct `NativeStrLen(&String)` returned as usize.
+        let len_s = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: std_id(1),
+                    link_name: sym_nstr_len,
+                },
+                args: vec![sref],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeStrLen),
+            },
+            t_u32,
+            OriginId(0),
+        );
+        // 3. `StrCmp` and `NativeStrFromStr`.
+        let cmp = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: std_id(2),
+                    link_name: sym_cmp,
+                },
+                args: vec![a, b_str],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::StrCmp),
+            },
+            t_u32,
+            OriginId(0),
+        );
+        let _owned = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: std_id(3),
+                    link_name: sym_from_str,
+                },
+                args: vec![a],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeStrFromStr),
+            },
+            t_string,
+            OriginId(0),
+        );
+        let sum1 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: len_a,
+                r: len_s,
+                ty: t_u32,
+            },
+            t_u32,
+            OriginId(0),
+        );
+        let sum2 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: sum1,
+                r: cmp,
+                ty: t_u32,
+            },
+            t_u32,
+            OriginId(0),
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(sum2)));
+        let app_func = b.finish();
+        assert!(!func_locally_requires_bytes(&app_func, &interns));
+
+        // Pure-Rust non-exported function activates WholeProgram HostUtf16 without any host calls.
+        let shared = Arc::new(interns);
+        let app_name = JsName::new("pure_rust_app".to_owned());
+        let table = BTreeMap::from([(
+            app_name.clone(),
+            mk_test_str_link_item("pure_rust_app", app_id, sig, &shared, false),
+        )]);
+        let funcs = BTreeMap::from([(app_name, Ok(&app_func))]);
+        let region = compute_host_str_region(HostStrRegionInput {
+            table: &table,
+            funcs: &funcs,
+            repr_bodies: &BTreeMap::new(),
+            item_index: &ItemIndex::new(),
+            drop_glue: &DropGlueIndex::new(),
+            native_string_enabled: true,
+            native_vec_enabled: true,
+            string_capacity_observed: false,
+        });
+        assert!(
+            matches!(region, HostStrRegion::WholeProgram),
+            "pure-Rust str::len + str::cmp + String::from must activate WholeProgram HostUtf16, got {region:?}"
+        );
+
+        // String-free pure-Rust program (`fn(u32) -> u32`) stays Disabled.
+        let sf_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 201,
+            },
+            instantiation: 0,
+        };
+        let sf_sig = Signature {
+            arguments: vec![t_u32],
+            result: t_u32,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        };
+        let mut sfb = FuncBuilder::new(sf_id, sf_sig.clone());
+        let x = sfb.param(t_u32, OriginId(0));
+        sfb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(x)));
+        let sf_func = sfb.finish();
+        let sf_name = JsName::new("pure_int_fn".to_owned());
+        let sf_table = BTreeMap::from([(
+            sf_name.clone(),
+            mk_test_str_link_item("pure_int_fn", sf_id, sf_sig, &shared, false),
+        )]);
+        let sf_funcs = BTreeMap::from([(sf_name, Ok(&sf_func))]);
+        let sf_region = compute_host_str_region(HostStrRegionInput {
+            table: &sf_table,
+            funcs: &sf_funcs,
+            repr_bodies: &BTreeMap::new(),
+            item_index: &ItemIndex::new(),
+            drop_glue: &DropGlueIndex::new(),
+            native_string_enabled: true,
+            native_vec_enabled: true,
+            string_capacity_observed: false,
+        });
+        assert!(
+            matches!(sf_region, HostStrRegion::Disabled),
+            "string-free program must remain Disabled, got {sf_region:?}"
+        );
+    }
+
+    #[test]
+    fn pure_rust_byte_slicing_parser_stays_in_bytes_with_zero_in_loop_h2b() {
+        let (mut interns, _t_unit, t_u32, _t_bool, t_ref_str, _t_string, _t_ref_mut_string) =
+            mk_str_interns();
+        let sym_scan = interns.intern_str("scan_byte");
+        let sym_parser = interns.intern_str("parser_loop");
+        let sym_byte_at = interns.intern_str("str_byte_at");
+
+        let scan_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 300,
+            },
+            instantiation: 0,
+        };
+        let parser_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 301,
+            },
+            instantiation: 0,
+        };
+        let app_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 302,
+            },
+            instantiation: 0,
+        };
+        let byte_at_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: 303,
+            },
+            instantiation: 0,
+        };
+
+        // 1. `scan_byte(&str) -> &str`: calls `StrByteAt` (must stay Bytes).
+        let scan_sig = Signature {
+            arguments: vec![t_ref_str],
+            result: t_ref_str,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        };
+        let mut sb = FuncBuilder::new(scan_id, scan_sig.clone());
+        let ss = sb.param(t_ref_str, OriginId(0));
+        let idx = sb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            t_u32,
+            OriginId(0),
+        );
+        let _b = sb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: byte_at_id,
+                    link_name: sym_byte_at,
+                },
+                args: vec![ss, idx],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::StrByteAt),
+            },
+            t_u32,
+            OriginId(0),
+        );
+        sb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(ss)));
+        let scan_func = sb.finish();
+
+        // 2. `parser_loop(u32, &str) -> &str` (non-exported): calls `scan_byte` conditionally
+        //    inside a loop (like `marked` / `diff::word_tokens` token dispatch). Must stay Bytes
+        //    so Pass 2 does NOT inject per-iteration `$h2b` conversions!
+        let parser_func = build_loop_h2b_caller(
+            parser_id,
+            scan_id,
+            sym_scan,
+            t_u32,
+            t_ref_str,
+            CallerBranchMode::LoopVaryingConditional,
+        );
+
+        // 3. `app_orchestrator(&str) -> u32` (non-exported): calls `parser_loop` once outside any
+        //    loop (`ColdUnconditional`) and takes `str::len()` (`PtrMetadata`). Stays HostUtf16!
+        let app_sig = Signature {
+            arguments: vec![t_ref_str],
+            result: t_u32,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        };
+        let mut ab = FuncBuilder::new(app_id, app_sig.clone());
+        let input_s = ab.param(t_ref_str, OriginId(0));
+        let ten = ab.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 10,
+                width: IntWidth::W32,
+            }),
+            t_u32,
+            OriginId(0),
+        );
+        let parsed = ab.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: parser_id,
+                    link_name: sym_parser,
+                },
+                args: vec![ten, input_s],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            t_ref_str,
+            OriginId(0),
+        );
+        let len = ab.op(
+            FuncBuilder::ENTRY,
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: parsed,
+                ty: t_u32,
+            },
+            t_u32,
+            OriginId(0),
+        );
+        ab.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(len)));
+        let app_func = ab.finish();
+
+        let shared = Arc::new(interns);
+        let scan_name = JsName::new("scan_byte".to_owned());
+        let parser_name = JsName::new("parser_loop".to_owned());
+        let app_name = JsName::new("app_orchestrator".to_owned());
+        let table = BTreeMap::from([
+            (
+                scan_name.clone(),
+                mk_test_str_link_item("scan_byte", scan_id, scan_sig, &shared, false),
+            ),
+            (
+                parser_name.clone(),
+                mk_test_str_link_item(
+                    "parser_loop",
+                    parser_id,
+                    parser_func.sig.clone(),
+                    &shared,
+                    false,
+                ),
+            ),
+            (
+                app_name.clone(),
+                mk_test_str_link_item("app_orchestrator", app_id, app_sig, &shared, false),
+            ),
+        ]);
+        let funcs = BTreeMap::from([
+            (scan_name.clone(), Ok(&scan_func)),
+            (parser_name.clone(), Ok(&parser_func)),
+            (app_name.clone(), Ok(&app_func)),
+        ]);
+        match compute_host_str_region(HostStrRegionInput {
+            table: &table,
+            funcs: &funcs,
+            repr_bodies: &BTreeMap::new(),
+            item_index: &ItemIndex::new(),
+            drop_glue: &DropGlueIndex::new(),
+            native_string_enabled: true,
+            native_vec_enabled: true,
+            string_capacity_observed: false,
+        }) {
+            HostStrRegion::Partitioned(active) => {
+                assert!(
+                    active.host_items.contains(&app_name),
+                    "cold orchestrator must stay HostUtf16"
+                );
+                assert!(
+                    !active.host_items.contains(&parser_name),
+                    "pure-Rust parser loop calling StrByteAt must stay Bytes (zero in-loop $h2b)"
+                );
+                assert!(!active.host_items.contains(&scan_name));
+                assert!(
+                    active.h2b_adapters.contains_key(&parser_name),
+                    "cold 1-shot call into parser_loop gets a single $h2b adapter"
+                );
+                assert!(
+                    !active.h2b_adapters.contains_key(&scan_name),
+                    "in-loop call to scan_byte must NOT cross an $h2b boundary"
+                );
+            }
+            other => panic!("expected Partitioned HostUtf16, got {other:?}"),
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "builds BTreeMap<String, u32> and BTreeMap<u32, String> fixtures for unordered vs ordered partitioning"
+    )]
+    fn btree_map_allows_unordered_and_int_key_while_ordered_str_key_stays_bytes() {
+        use mires_jir_ssa::repr::{NativeMapAction, NativeMapMeta, NativeMapOp, NativeMapStorage};
+
+        let (mut interns, _t_unit, t_u32, _t_bool, _t_ref_str, t_string, _t_ref_mut_string) =
+            mk_str_interns();
+        let s_btree = interns.intern_str("BTreeMap");
+        let s_iter = interns.intern_str("BTreeIter");
+        let t_btree_str_u32 = TypeId(20);
+        let t_ref_btree_str_u32 = TypeId(21);
+        let t_iter_str_u32 = TypeId(22);
+        let t_btree_u32_str = TypeId(23);
+        let t_ref_btree_u32_str = TypeId(24);
+        let t_iter_u32_str = TypeId(25);
+
+        let mk_btree = |id: TypeId, k: TypeId, v: TypeId, hash: u64| TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: hash,
+                },
+                args: vec![k, v],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_btree,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::BTreeMap(
+                            mires_object::jir::types::HeapAllocator::Global,
+                        ),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(id)
+            },
+        };
+        let mk_iter = |id: TypeId, k: TypeId, v: TypeId, hash: u64| TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: hash,
+                },
+                args: vec![k, v],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_iter,
+                    fields: IndexVec::new(),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(id),
+        };
+        let mk_ref = |id: TypeId, pointee: TypeId| TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(id),
+        };
+
+        interns
+            .types
+            .insert(mk_btree(t_btree_str_u32, t_string, t_u32, 401));
+        interns
+            .types
+            .insert(mk_ref(t_ref_btree_str_u32, t_btree_str_u32));
+        interns
+            .types
+            .insert(mk_iter(t_iter_str_u32, t_string, t_u32, 402));
+        interns
+            .types
+            .insert(mk_btree(t_btree_u32_str, t_u32, t_string, 403));
+        interns
+            .types
+            .insert(mk_ref(t_ref_btree_u32_str, t_btree_u32_str));
+        interns
+            .types
+            .insert(mk_iter(t_iter_u32_str, t_u32, t_string, 404));
+
+        // Function using `OpKind::NativeMap` on `BTreeMap<String, u32>` (`is_btree_str: true`).
+        let fn_str_map_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 410,
+            },
+            instantiation: 0,
+        };
+        let fn_str_map_sig = Signature {
+            arguments: vec![t_ref_btree_str_u32],
+            result: t_u32,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        };
+        let mut b1 = FuncBuilder::new(fn_str_map_id, fn_str_map_sig.clone());
+        let m1 = b1.param(t_ref_btree_str_u32, OriginId(0));
+        let len1 = b1.op(
+            FuncBuilder::ENTRY,
+            OpKind::NativeMap(Box::new(NativeMapOp {
+                meta: NativeMapMeta {
+                    map_ty: t_btree_str_u32,
+                    key_ty: t_string,
+                    storage: NativeMapStorage::JsMap {
+                        val_ty: t_u32,
+                        unboxed_values: true,
+                        preserve_key: false,
+                        is_btree_str: true,
+                    },
+                    checks_hash_capacity: false,
+                },
+                action: NativeMapAction::Len { map: m1 },
+            })),
+            t_u32,
+            OriginId(0),
+        );
+        b1.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(len1)));
+        let fn_str_map = b1.finish();
+
+        // Function calling ordered `BTreeMap<u32, String>::iter` (integer key, String value!).
+        let sym_iter_u32 = interns.intern_str("btree_u32_str_iter");
+        let iter_u32_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: 411,
+            },
+            instantiation: 0,
+        };
+        let fn_u32_map_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 412,
+            },
+            instantiation: 0,
+        };
+        let fn_u32_map_sig = Signature {
+            arguments: vec![t_ref_btree_u32_str],
+            result: t_iter_u32_str,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        };
+        let mut b2 = FuncBuilder::new(fn_u32_map_id, fn_u32_map_sig.clone());
+        let m2 = b2.param(t_ref_btree_u32_str, OriginId(0));
+        let it2 = b2.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: iter_u32_id,
+                    link_name: sym_iter_u32,
+                },
+                args: vec![m2],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::BTreeMapIter),
+            },
+            t_iter_u32_str,
+            OriginId(0),
+        );
+        b2.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(it2)));
+        let fn_u32_map = b2.finish();
+
+        let shared = Arc::new(interns);
+        let mk_repr_item = |name: &str, id: ItemId, sig: Signature, op: StandardOperation| {
+            let mut it = mk_test_str_link_item(name, id, sig.clone(), &shared, false);
+            let body = Body::Function(FnBody {
+                item: id,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Standard(op),
+                signature: sig,
+            });
+            let summary = ItemSummary::synthetic_available(JsName::from(name), Some(id));
+            it.jir = crate::item::LinkJir::from_decoded(
+                summary,
+                body,
+                crate::jir::origin::OriginTable::empty(mires_object::jir::interns::StrId(0)),
+                shared.clone(),
+            );
+            it
+        };
+
+        let n_str_map = JsName::new("fn_btree_str_u32".to_owned());
+        let n_u32_map = JsName::new("fn_btree_u32_str".to_owned());
+        let n_iter_u32 = JsName::new("btree_u32_str_iter".to_owned());
+        let n_iter_str = JsName::new("btree_str_u32_iter".to_owned());
+
+        let iter_u32_item = mk_repr_item(
+            "btree_u32_str_iter",
+            iter_u32_id,
+            fn_u32_map_sig.clone(),
+            StandardOperation::BTreeMapIter,
+        );
+        let empty_native_body = NativeBody {
+            parameters: Vec::new(),
+            statements: Vec::new(),
+        };
+
+        // Case 1: Unordered `BTreeMap<String, u32>` + ordered `BTreeMap<u32, String>::iter`:
+        // BOTH stay HostUtf16 (WholeProgram)!
+        let mut table = BTreeMap::from([
+            (
+                n_str_map.clone(),
+                mk_test_str_link_item(
+                    "fn_btree_str_u32",
+                    fn_str_map_id,
+                    fn_str_map_sig,
+                    &shared,
+                    false,
+                ),
+            ),
+            (
+                n_u32_map.clone(),
+                mk_test_str_link_item(
+                    "fn_btree_u32_str",
+                    fn_u32_map_id,
+                    fn_u32_map_sig,
+                    &shared,
+                    false,
+                ),
+            ),
+            (n_iter_u32.clone(), iter_u32_item),
+        ]);
+        let funcs = BTreeMap::from([
+            (n_str_map.clone(), Ok(&fn_str_map)),
+            (n_u32_map.clone(), Ok(&fn_u32_map)),
+        ]);
+        let mut repr_bodies = BTreeMap::from([(n_iter_u32, empty_native_body.clone())]);
+        let r1 = compute_host_str_region(HostStrRegionInput {
+            table: &table,
+            funcs: &funcs,
+            repr_bodies: &repr_bodies,
+            item_index: &ItemIndex::new(),
+            drop_glue: &DropGlueIndex::new(),
+            native_string_enabled: true,
+            native_vec_enabled: true,
+            string_capacity_observed: false,
+        });
+        assert!(
+            matches!(r1, HostStrRegion::WholeProgram),
+            "unordered BTreeMap<String, u32> and ordered BTreeMap<u32, String> must stay HostUtf16, got {r1:?}"
+        );
+
+        // Case 2: Adding an ordered `BTreeMap<String, u32>::iter` repr_body seeds
+        // `t_btree_str_u32` into Bytes -> `fn_btree_str_u32` moves to Bytes, while
+        // `fn_btree_u32_str` stays HostUtf16!
+        let iter_str_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: 413,
+            },
+            instantiation: 0,
+        };
+        let iter_str_sig = Signature {
+            arguments: vec![t_ref_btree_str_u32],
+            result: t_iter_str_u32,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        };
+        table.insert(
+            n_iter_str.clone(),
+            mk_repr_item(
+                "btree_str_u32_iter",
+                iter_str_id,
+                iter_str_sig,
+                StandardOperation::BTreeMapIter,
+            ),
+        );
+        repr_bodies.insert(n_iter_str, empty_native_body);
+        match compute_host_str_region(HostStrRegionInput {
+            table: &table,
+            funcs: &funcs,
+            repr_bodies: &repr_bodies,
+            item_index: &ItemIndex::new(),
+            drop_glue: &DropGlueIndex::new(),
+            native_string_enabled: true,
+            native_vec_enabled: true,
+            string_capacity_observed: false,
+        }) {
+            HostStrRegion::Partitioned(active) => {
+                assert!(
+                    !active.host_items.contains(&n_str_map),
+                    "ordered BTreeMap<String, u32> must force its NativeMap callers to Bytes"
+                );
+                assert!(
+                    active.host_items.contains(&n_u32_map),
+                    "unrelated BTreeMap<u32, String> must stay HostUtf16"
+                );
+            }
+            other => panic!("expected Partitioned HostUtf16, got {other:?}"),
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end fixture verifying per-principal vtable, fn-ptr, array-to-slice, and static coupling"
+    )]
+    fn per_principal_vtable_fn_ptr_and_non_exported_static_stay_host_utf16() {
+        use mires_object::jir::semantic::{DirectItemRef, StaticBody, StaticRef, VtableBody};
+        use mires_object::jir::types::{SigAbi, SigDescriptor};
+
+        let (mut interns, t_unit, t_u32, t_bool, t_ref_str, t_string, _t_ref_mut_string) =
+            mk_str_interns();
+        let def_fn = DefinitionId {
+            crate_id: 2,
+            local_hash: 500,
+        };
+        let def_debug = DefinitionId {
+            crate_id: 2,
+            local_hash: 501,
+        };
+        let def_any = DefinitionId {
+            crate_id: 2,
+            local_hash: 502,
+        };
+        let mk_plain = |id: TypeId, kind: TypeKind, size: u64| TypeDescriptor {
+            id,
+            name: None,
+            kind,
+            layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.max(1)).unwrap()),
+            js: JsFacts::plain(id),
+        };
+
+        let t_dyn_fn = TypeId(30);
+        let t_ref_dyn_fn = TypeId(31);
+        let t_dyn_debug = TypeId(32);
+        let t_ref_dyn_debug = TypeId(33);
+        let t_dyn_any = TypeId(34);
+        let t_ref_dyn_any = TypeId(35);
+        let t_clos_str = TypeId(36);
+        let t_ref_clos_str = TypeId(37);
+        let t_arr_ref_str = TypeId(38);
+        let t_ref_arr_ref_str = TypeId(39);
+        let t_slice_ref_str = TypeId(40);
+        let t_ref_slice_ref_str = TypeId(41);
+        let t_fnptr_str_u32 = TypeId(42);
+        let t_fnptr_fmt = TypeId(43);
+
+        let sig_str_u32 = interns.intern_sig(SigDescriptor {
+            inputs: vec![t_ref_str],
+            output: t_u32,
+            abi: SigAbi::Rust,
+            track_caller: false,
+            unwind: false,
+        });
+        let sig_fmt = interns.intern_sig(SigDescriptor {
+            inputs: vec![t_string, t_u32],
+            output: t_bool,
+            abi: SigAbi::Rust,
+            track_caller: false,
+            unwind: false,
+        });
+
+        interns.types.insert(mk_plain(
+            t_dyn_fn,
+            TypeKind::Dynamic {
+                principal: Some(def_fn),
+                auto: Vec::new(),
+            },
+            0,
+        ));
+        interns.types.insert(mk_plain(
+            t_ref_dyn_fn,
+            TypeKind::Reference {
+                pointee: t_dyn_fn,
+                mutable: false,
+            },
+            8,
+        ));
+        interns.types.insert(mk_plain(
+            t_dyn_debug,
+            TypeKind::Dynamic {
+                principal: Some(def_debug),
+                auto: Vec::new(),
+            },
+            0,
+        ));
+        interns.types.insert(mk_plain(
+            t_ref_dyn_debug,
+            TypeKind::Reference {
+                pointee: t_dyn_debug,
+                mutable: false,
+            },
+            8,
+        ));
+        interns.types.insert(mk_plain(
+            t_dyn_any,
+            TypeKind::Dynamic {
+                principal: Some(def_any),
+                auto: Vec::new(),
+            },
+            0,
+        ));
+        interns.types.insert(mk_plain(
+            t_ref_dyn_any,
+            TypeKind::Reference {
+                pointee: t_dyn_any,
+                mutable: false,
+            },
+            8,
+        ));
+        interns.types.insert(mk_plain(
+            t_clos_str,
+            TypeKind::Closure {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 510,
+                },
+                upvars: vec![t_string],
+                fn_pointer_shim: None,
+            },
+            12,
+        ));
+        interns.types.insert(mk_plain(
+            t_ref_clos_str,
+            TypeKind::Reference {
+                pointee: t_clos_str,
+                mutable: false,
+            },
+            4,
+        ));
+        interns.types.insert(mk_plain(
+            t_arr_ref_str,
+            TypeKind::Array {
+                element: t_ref_str,
+                length: 2,
+            },
+            16,
+        ));
+        interns.types.insert(mk_plain(
+            t_ref_arr_ref_str,
+            TypeKind::Reference {
+                pointee: t_arr_ref_str,
+                mutable: false,
+            },
+            4,
+        ));
+        interns
+            .types
+            .insert(mk_plain(t_slice_ref_str, TypeKind::Slice(t_ref_str), 0));
+        interns.types.insert(mk_plain(
+            t_ref_slice_ref_str,
+            TypeKind::Reference {
+                pointee: t_slice_ref_str,
+                mutable: false,
+            },
+            8,
+        ));
+        interns.types.insert(mk_plain(
+            t_fnptr_str_u32,
+            TypeKind::FnPtr { sig: sig_str_u32 },
+            4,
+        ));
+        interns
+            .types
+            .insert(mk_plain(t_fnptr_fmt, TypeKind::FnPtr { sig: sig_fmt }, 4));
+
+        let sym_greeting = interns.intern_str("STATIC_GREETING");
+        let sym_clos_call = interns.intern_str("clos_fn_call");
+        let sym_clos_drop = interns.intern_str("clos_fn_drop");
+        let sym_debug_fmt = interns.intern_str("debug_fmt_method");
+        let sym_any_drop = interns.intern_str("any_drop_glue");
+        let sym_cb_len = interns.intern_str("cb_str_len");
+        let sym_fmt_fnptr = interns.intern_str("fmt_fnptr_target");
+        let sym_byte_at = interns.intern_str("str_byte_at");
+
+        let mk_id = |h: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: h,
+            },
+            instantiation: 0,
+        };
+        let static_id = mk_id(520);
+        let app_id = mk_id(521);
+        let clos_call_id = mk_id(522);
+        let clos_drop_id = mk_id(523);
+        let cb_len_id = mk_id(524);
+        let bytes_fmt_id = mk_id(525);
+        let debug_fmt_id = mk_id(526);
+        let any_drop_id = mk_id(527);
+        let fmt_fnptr_id = mk_id(528);
+
+        // 1. `cb_str_len(&str) -> u32`: pure HostUtf16 fn pointer target.
+        let cb_len_sig = Signature {
+            arguments: vec![t_ref_str],
+            result: t_u32,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        };
+        let cb_len_func = {
+            let mut b = FuncBuilder::new(cb_len_id, cb_len_sig.clone());
+            let s = b.param(t_ref_str, OriginId(0));
+            let l = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Unary {
+                    op: UnaryOp::PtrMetadata,
+                    v: s,
+                    ty: t_u32,
+                },
+                t_u32,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(l)));
+            b.finish()
+        };
+
+        // 2. `clos_fn_call(&Closure([String]), &str) -> u32` & `clos_fn_drop(&Closure([String]))`.
+        let clos_call_sig = Signature {
+            arguments: vec![t_ref_clos_str, t_ref_str],
+            result: t_u32,
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+        };
+        let clos_call_func = {
+            let mut b = FuncBuilder::new(clos_call_id, clos_call_sig.clone());
+            let _env = b.param(t_ref_clos_str, OriginId(0));
+            let s = b.param(t_ref_str, OriginId(0));
+            let l = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Unary {
+                    op: UnaryOp::PtrMetadata,
+                    v: s,
+                    ty: t_u32,
+                },
+                t_u32,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(l)));
+            b.finish()
+        };
+        let clos_drop_sig = Signature {
+            arguments: vec![t_ref_clos_str],
+            result: t_unit,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        };
+        let clos_drop_func = {
+            let mut b = FuncBuilder::new(clos_drop_id, clos_drop_sig.clone());
+            let _env = b.param(t_ref_clos_str, OriginId(0));
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            b.finish()
+        };
+
+        // 3. `app_dyn_fn`: unsizes Closure([String]) -> dyn Fn, calls Virtual on dyn Fn, drops
+        //    dyn Fn, coerces &[&str; 2] -> &[&str], reads STATIC_GREETING, and calls fn(&str)->u32.
+        let app_sig = Signature {
+            arguments: vec![t_ref_clos_str, t_ref_arr_ref_str],
+            result: t_u32,
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+        };
+        let app_func = {
+            let mut b = FuncBuilder::new(app_id, app_sig.clone());
+            let clos = b.param(t_ref_clos_str, OriginId(0));
+            let arr = b.param(t_ref_arr_ref_str, OriginId(0));
+            let dyn_fn = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Cast {
+                    kind: CastKind::PointerCoercion,
+                    v: clos,
+                    from: t_ref_clos_str,
+                    to: t_ref_dyn_fn,
+                },
+                t_ref_dyn_fn,
+                OriginId(0),
+            );
+            let _sl = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Cast {
+                    kind: CastKind::PointerCoercion,
+                    v: arr,
+                    from: t_ref_arr_ref_str,
+                    to: t_ref_slice_ref_str,
+                },
+                t_ref_slice_ref_str,
+                OriginId(0),
+            );
+            let s_val = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Global {
+                    target: GlobalReference::Static(StaticRef {
+                        definition: static_id.definition,
+                        link_name: sym_greeting,
+                    }),
+                    offset: 0,
+                }),
+                t_ref_str,
+                OriginId(0),
+            );
+            let r1 = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Virtual {
+                        slot: 1,
+                        receiver: t_ref_dyn_fn,
+                    },
+                    args: vec![dyn_fn, s_val],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                t_u32,
+                OriginId(0),
+            );
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Drop {
+                    root: Root::Value(dyn_fn),
+                    path: vec![Proj::Deref],
+                    glue: DropGlue::Dynamic,
+                },
+                OriginId(0),
+            );
+            let fn_ptr = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Global {
+                    target: GlobalReference::Function(DirectItemRef {
+                        item: cb_len_id,
+                        link_name: sym_cb_len,
+                    }),
+                    offset: 0,
+                }),
+                t_fnptr_str_u32,
+                OriginId(0),
+            );
+            let r2 = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Indirect {
+                        function: fn_ptr,
+                        signature: t_fnptr_str_u32,
+                    },
+                    args: vec![s_val],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                t_u32,
+                OriginId(0),
+            );
+            let sum = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: r1,
+                    r: r2,
+                    ty: t_u32,
+                },
+                t_u32,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(sum)));
+            b.finish()
+        };
+
+        // 4. Unrelated Bytes items: `bytes_fmt_fn` (StrByteAt + dyn Debug + dyn Any drop + fmt fnptr).
+        let fmt_fnptr_sig = Signature {
+            arguments: vec![t_string, t_u32],
+            result: t_bool,
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+        };
+        let fmt_fnptr_func = {
+            let mut b = FuncBuilder::new(fmt_fnptr_id, fmt_fnptr_sig.clone());
+            let _s = b.param(t_string, OriginId(0));
+            let _n = b.param(t_u32, OriginId(0));
+            let t = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W8,
+                }),
+                t_bool,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(t)));
+            b.finish()
+        };
+        let debug_fmt_sig = Signature {
+            arguments: vec![t_ref_str],
+            result: t_bool,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        };
+        let debug_fmt_func = {
+            let mut b = FuncBuilder::new(debug_fmt_id, debug_fmt_sig.clone());
+            let s = b.param(t_ref_str, OriginId(0));
+            let zero = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                t_u32,
+                OriginId(0),
+            );
+            let _byte = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_id(599),
+                        link_name: sym_byte_at,
+                    },
+                    args: vec![s, zero],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::StrByteAt),
+                },
+                t_u32,
+                OriginId(0),
+            );
+            let t = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W8,
+                }),
+                t_bool,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(t)));
+            b.finish()
+        };
+        let any_drop_sig = Signature {
+            arguments: vec![t_ref_str],
+            result: t_unit,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        };
+        let any_drop_func = {
+            let mut b = FuncBuilder::new(any_drop_id, any_drop_sig.clone());
+            let _s = b.param(t_ref_str, OriginId(0));
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            b.finish()
+        };
+        let bytes_fmt_sig = Signature {
+            arguments: vec![t_ref_dyn_debug, t_ref_dyn_any, t_string],
+            result: t_bool,
+            abi: AbiSignature {
+                parameters: 3,
+                ..AbiSignature::default()
+            },
+        };
+        let bytes_fmt_func = {
+            let mut b = FuncBuilder::new(bytes_fmt_id, bytes_fmt_sig.clone());
+            let dbg = b.param(t_ref_dyn_debug, OriginId(0));
+            let any = b.param(t_ref_dyn_any, OriginId(0));
+            let st = b.param(t_string, OriginId(0));
+            let _r = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Virtual {
+                        slot: 1,
+                        receiver: t_ref_dyn_debug,
+                    },
+                    args: vec![dbg],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                t_bool,
+                OriginId(0),
+            );
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Drop {
+                    root: Root::Value(any),
+                    path: vec![Proj::Deref],
+                    glue: DropGlue::Dynamic,
+                },
+                OriginId(0),
+            );
+            let fp = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Global {
+                    target: GlobalReference::Function(DirectItemRef {
+                        item: fmt_fnptr_id,
+                        link_name: sym_fmt_fnptr,
+                    }),
+                    offset: 0,
+                }),
+                t_fnptr_fmt,
+                OriginId(0),
+            );
+            let zero = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                t_u32,
+                OriginId(0),
+            );
+            let res = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Indirect {
+                        function: fp,
+                        signature: t_fnptr_fmt,
+                    },
+                    args: vec![st, zero],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                t_bool,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(res)));
+            b.finish()
+        };
+
+        let shared = Arc::new(interns);
+        let mk_raw_item = |name: &str, kind: ItemKind, body: Body| {
+            let mut it = LinkItem {
+                name: JsName::new(name.to_owned()),
+                kind,
+                js: String::new(),
+                refs: BTreeSet::new(),
+                zombies: Vec::new(),
+                linkage: Linkage::internal(),
+                debug_path: String::new(),
+                crate_name: "test".to_owned(),
+                synthesized: None,
+                map: ItemMap::default(),
+                dts: None,
+                optimization: Default::default(),
+                allocator_provider: Default::default(),
+                jir: Default::default(),
+            };
+            let summary = ItemSummary::synthetic_available(JsName::from(name), None);
+            it.jir = crate::item::LinkJir::from_decoded(
+                summary,
+                body,
+                crate::jir::origin::OriginTable::empty(mires_object::jir::interns::StrId(0)),
+                shared.clone(),
+            );
+            it
+        };
+
+        let n_static = JsName::new("STATIC_GREETING".to_owned());
+        let n_app = JsName::new("app_dyn_fn".to_owned());
+        let n_clos_call = JsName::new("clos_fn_call".to_owned());
+        let n_clos_drop = JsName::new("clos_fn_drop".to_owned());
+        let n_cb_len = JsName::new("cb_str_len".to_owned());
+        let n_bytes_fmt = JsName::new("bytes_fmt_fn".to_owned());
+        let n_debug_fmt = JsName::new("debug_fmt_method".to_owned());
+        let n_any_drop = JsName::new("any_drop_glue".to_owned());
+        let n_fmt_fnptr = JsName::new("fmt_fnptr_target".to_owned());
+
+        let static_item = mk_raw_item(
+            "STATIC_GREETING",
+            ItemKind::Static,
+            Body::Static(StaticBody {
+                item: static_id,
+                ty: t_ref_str,
+                init: ConstTree::Str(sym_greeting),
+                mutable: false,
+            }),
+        );
+        let vt_fn_item = mk_raw_item(
+            "vt_clos_fn",
+            ItemKind::Vtable,
+            Body::Vtable(VtableBody {
+                item: mk_id(530),
+                concrete: t_clos_str,
+                trait_ref: Some(def_fn),
+                drop_in_place: Some(DirectItemRef {
+                    item: clos_drop_id,
+                    link_name: sym_clos_drop,
+                }),
+                size: 12,
+                align: std::num::NonZeroU64::new(4).unwrap(),
+                methods: vec![VtableMethod::Method(DirectItemRef {
+                    item: clos_call_id,
+                    link_name: sym_clos_call,
+                })],
+            }),
+        );
+        let vt_debug_item = mk_raw_item(
+            "vt_debug",
+            ItemKind::Vtable,
+            Body::Vtable(VtableBody {
+                item: mk_id(531),
+                concrete: t_ref_str,
+                trait_ref: Some(def_debug),
+                drop_in_place: None,
+                size: 8,
+                align: std::num::NonZeroU64::new(4).unwrap(),
+                methods: vec![VtableMethod::Method(DirectItemRef {
+                    item: debug_fmt_id,
+                    link_name: sym_debug_fmt,
+                })],
+            }),
+        );
+        let vt_any_item = mk_raw_item(
+            "vt_any",
+            ItemKind::Vtable,
+            Body::Vtable(VtableBody {
+                item: mk_id(532),
+                concrete: t_ref_str,
+                trait_ref: Some(def_any),
+                drop_in_place: Some(DirectItemRef {
+                    item: any_drop_id,
+                    link_name: sym_any_drop,
+                }),
+                size: 8,
+                align: std::num::NonZeroU64::new(4).unwrap(),
+                methods: Vec::new(),
+            }),
+        );
+
+        let table = BTreeMap::from([
+            (n_static.clone(), static_item),
+            (JsName::new("vt_clos_fn".to_owned()), vt_fn_item),
+            (JsName::new("vt_debug".to_owned()), vt_debug_item),
+            (JsName::new("vt_any".to_owned()), vt_any_item),
+            (
+                n_app.clone(),
+                mk_test_str_link_item("app_dyn_fn", app_id, app_sig, &shared, false),
+            ),
+            (
+                n_clos_call.clone(),
+                mk_test_str_link_item("clos_fn_call", clos_call_id, clos_call_sig, &shared, false),
+            ),
+            (
+                n_clos_drop.clone(),
+                mk_test_str_link_item("clos_fn_drop", clos_drop_id, clos_drop_sig, &shared, false),
+            ),
+            (
+                n_cb_len.clone(),
+                mk_test_str_link_item("cb_str_len", cb_len_id, cb_len_sig, &shared, false),
+            ),
+            (
+                n_bytes_fmt.clone(),
+                mk_test_str_link_item("bytes_fmt_fn", bytes_fmt_id, bytes_fmt_sig, &shared, false),
+            ),
+            (
+                n_debug_fmt.clone(),
+                mk_test_str_link_item(
+                    "debug_fmt_method",
+                    debug_fmt_id,
+                    debug_fmt_sig,
+                    &shared,
+                    false,
+                ),
+            ),
+            (
+                n_any_drop.clone(),
+                mk_test_str_link_item("any_drop_glue", any_drop_id, any_drop_sig, &shared, false),
+            ),
+            (
+                n_fmt_fnptr.clone(),
+                mk_test_str_link_item(
+                    "fmt_fnptr_target",
+                    fmt_fnptr_id,
+                    fmt_fnptr_sig,
+                    &shared,
+                    false,
+                ),
+            ),
+        ]);
+        let funcs = BTreeMap::from([
+            (n_app.clone(), Ok(&app_func)),
+            (n_clos_call.clone(), Ok(&clos_call_func)),
+            (n_clos_drop.clone(), Ok(&clos_drop_func)),
+            (n_cb_len.clone(), Ok(&cb_len_func)),
+            (n_bytes_fmt.clone(), Ok(&bytes_fmt_func)),
+            (n_debug_fmt.clone(), Ok(&debug_fmt_func)),
+            (n_any_drop.clone(), Ok(&any_drop_func)),
+            (n_fmt_fnptr.clone(), Ok(&fmt_fnptr_func)),
+        ]);
+        match compute_host_str_region(HostStrRegionInput {
+            table: &table,
+            funcs: &funcs,
+            repr_bodies: &BTreeMap::new(),
+            item_index: &ItemIndex::new(),
+            drop_glue: &DropGlueIndex::new(),
+            native_string_enabled: true,
+            native_vec_enabled: true,
+            string_capacity_observed: false,
+        }) {
+            HostStrRegion::Partitioned(active) => {
+                assert!(
+                    active.host_items.contains(&n_app),
+                    "dyn Fn + array-to-slice + fn(&str)->u32 + static caller must stay HostUtf16"
+                );
+                assert!(active.host_items.contains(&n_clos_call));
+                assert!(active.host_items.contains(&n_clos_drop));
+                assert!(active.host_items.contains(&n_cb_len));
+                assert!(
+                    active.host_items.contains(&n_static),
+                    "non-exported string static used only by HostUtf16 must be promoted to host_items"
+                );
+                assert!(!active.host_items.contains(&n_debug_fmt));
+                assert!(!active.host_items.contains(&n_bytes_fmt));
+                assert!(!active.host_items.contains(&n_any_drop));
+                assert!(!active.host_items.contains(&n_fmt_fnptr));
+            }
+            other => panic!("expected Partitioned HostUtf16, got {other:?}"),
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "fixture constructs Box<str>/Rc<str> types and direct/indirect callers inline"
+    )]
+    #[test]
+    fn rc_from_box_str_direct_call_stays_host_utf16_and_indirect_fails_closed() {
+        use mires_object::jir::semantic::DirectItemRef;
+        use mires_object::jir::types::{
+            AdtKind, FieldDescriptor, FieldKey, HeapAllocator, PointerForm, SigAbi, SigDescriptor,
+            StructBoundaryKind, StructCandidate, StructMeta,
+        };
+
+        let mut interns = Interns::new();
+        let sym_from_box = interns.intern_str("rc_from_box_str");
+        let sym_deref = interns.intern_str("rc_deref_str");
+        let sym_box = interns.intern_str("Box");
+        let sym_rc = interns.intern_str("Rc");
+        let sym_ptr = interns.intern_str("ptr");
+
+        let t_str = TypeId(1);
+        let t_ref_str = TypeId(2);
+        let t_raw_str = TypeId(3);
+        let t_box_str = TypeId(4);
+        let t_rc_str = TypeId(5);
+        let t_ref_rc_str = TypeId(6);
+        let t_fnptr = TypeId(7);
+
+        let fnptr_sig = interns.intern_sig(SigDescriptor {
+            inputs: vec![t_box_str],
+            output: t_rc_str,
+            abi: SigAbi::Rust,
+            track_caller: false,
+            unwind: false,
+        });
+
+        interns.intern_type(TypeDescriptor {
+            id: t_str,
+            name: None,
+            kind: TypeKind::Str,
+            layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap()),
+            js: JsFacts::plain(t_str),
+        });
+        let mut ref_str_js = JsFacts::plain(t_ref_str);
+        ref_str_js.shape = JsShape::Pointer(PointerForm::FatSlice);
+        interns.intern_type(TypeDescriptor {
+            id: t_ref_str,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: t_str,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: ref_str_js,
+        });
+        let mut raw_str_js = JsFacts::plain(t_raw_str);
+        raw_str_js.shape = JsShape::Pointer(PointerForm::FatSlice);
+        interns.intern_type(TypeDescriptor {
+            id: t_raw_str,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: t_str,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: raw_str_js,
+        });
+        let mut box_js = JsFacts::plain(t_box_str);
+        box_js.peeled = t_raw_str;
+        box_js.shape = JsShape::Pointer(PointerForm::FatSlice);
+        interns.intern_type(TypeDescriptor {
+            id: t_box_str,
+            name: Some(sym_box),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 601,
+                },
+                args: vec![t_str],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: sym_box,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(sym_ptr),
+                        ty: t_raw_str,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Box(HeapAllocator::Global),
+                        boundary_kind: StructBoundaryKind::Box(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: box_js,
+        });
+        let mut rc_js = JsFacts::plain(t_rc_str);
+        rc_js.is_indirect = true;
+        interns.intern_type(TypeDescriptor {
+            id: t_rc_str,
+            name: Some(sym_rc),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 602,
+                },
+                args: vec![t_str],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: sym_rc,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(sym_ptr),
+                        ty: t_raw_str,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Rc(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: rc_js,
+        });
+        let mut ref_rc_js = JsFacts::plain(t_ref_rc_str);
+        ref_rc_js.shape = JsShape::Pointer(PointerForm::Thin);
+        interns.intern_type(TypeDescriptor {
+            id: t_ref_rc_str,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: t_rc_str,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: ref_rc_js,
+        });
+        interns.intern_type(TypeDescriptor {
+            id: t_fnptr,
+            name: None,
+            kind: TypeKind::FnPtr { sig: fnptr_sig },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(t_fnptr),
+        });
+        let shared = Arc::new(interns);
+
+        let mk_id = |h: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: h,
+            },
+            instantiation: 0,
+        };
+        let caller_id = mk_id(610);
+        let from_box_id = mk_id(611);
+        let deref_id = mk_id(612);
+        let take_fp_id = mk_id(613);
+
+        let from_box_sig = Signature {
+            arguments: vec![t_box_str],
+            result: t_rc_str,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        };
+        let deref_sig = Signature {
+            arguments: vec![t_ref_rc_str],
+            result: t_ref_str,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        };
+        let caller_sig = Signature {
+            arguments: vec![t_box_str],
+            result: t_ref_str,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        };
+
+        let caller_func = {
+            let mut b = FuncBuilder::new(caller_id, caller_sig.clone());
+            let boxed = b.param(t_box_str, OriginId(0));
+            let rc = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: from_box_id,
+                        link_name: sym_from_box,
+                    },
+                    args: vec![boxed],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::RcFromBox),
+                },
+                t_rc_str,
+                OriginId(0),
+            );
+            let rc_ref = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::BorrowView {
+                    root: Root::Value(rc),
+                    path: Vec::new(),
+                    mutable: false,
+                },
+                t_ref_rc_str,
+                OriginId(0),
+            );
+            let out = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: deref_id,
+                        link_name: sym_deref,
+                    },
+                    args: vec![rc_ref],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::RcDeref),
+                },
+                t_ref_str,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(out)));
+            b.finish()
+        };
+
+        let mk_repr_item = |name: &str, id: ItemId, sig: Signature, op: StandardOperation| {
+            let mut it = mk_test_str_link_item(name, id, sig.clone(), &shared, false);
+            let body = Body::Function(mires_object::jir::semantic::FnBody {
+                item: id,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Standard(op),
+                signature: sig,
+            });
+            it.jir = crate::item::LinkJir::from_decoded(
+                ItemSummary::synthetic_available(JsName::from(name), Some(id)),
+                body,
+                crate::jir::origin::OriginTable::empty(mires_object::jir::interns::StrId(0)),
+                shared.clone(),
+            );
+            it
+        };
+
+        let n_caller = JsName::new("exp_caller".to_owned());
+        let n_from_box = JsName::new("rc_from_box_str".to_owned());
+        let n_deref = JsName::new("rc_deref_str".to_owned());
+        let empty_native_body = NativeBody {
+            parameters: Vec::new(),
+            statements: Vec::new(),
+        };
+
+        let mut table = BTreeMap::from([
+            (
+                n_caller.clone(),
+                mk_test_str_link_item("exp_caller", caller_id, caller_sig, &shared, true),
+            ),
+            (
+                n_from_box.clone(),
+                mk_repr_item(
+                    "rc_from_box_str",
+                    from_box_id,
+                    from_box_sig,
+                    StandardOperation::RcFromBox,
+                ),
+            ),
+            (
+                n_deref.clone(),
+                mk_repr_item(
+                    "rc_deref_str",
+                    deref_id,
+                    deref_sig,
+                    StandardOperation::RcDeref,
+                ),
+            ),
+        ]);
+        let mut funcs = BTreeMap::from([(n_caller.clone(), Ok(&caller_func))]);
+        let repr_bodies = BTreeMap::from([
+            (n_from_box, empty_native_body.clone()),
+            (n_deref, empty_native_body),
+        ]);
+
+        // Direct 1-arg `RcFromBox(Box<str>)` call lowers inline via `__rt.fstr_out`, so `exp_caller`
+        // qualifies for `HostUtf16` (WholeProgram or Partitioned containing `exp_caller`).
+        let direct_region = compute_host_str_region(HostStrRegionInput {
+            table: &table,
+            funcs: &funcs,
+            repr_bodies: &repr_bodies,
+            item_index: &ItemIndex::new(),
+            drop_glue: &DropGlueIndex::new(),
+            native_string_enabled: true,
+            native_vec_enabled: true,
+            string_capacity_observed: false,
+        });
+        assert!(
+            matches!(direct_region, HostStrRegion::WholeProgram)
+                || matches!(&direct_region, HostStrRegion::Partitioned(a) if a.host_items.contains(&n_caller)),
+            "direct 1-arg RcFromBox(Box<str>) must stay HostUtf16, got {direct_region:?}"
+        );
+
+        // Indirect function-pointer reference to `rc_from_box_str` exposes its `Bytes`-only
+        // `NativeBody`, so `Rc<str>` callers must fail closed to `Bytes`.
+        let take_fp_sig = Signature {
+            arguments: Vec::new(),
+            result: t_fnptr,
+            abi: AbiSignature::default(),
+        };
+        let take_fp_func = {
+            let mut b = FuncBuilder::new(take_fp_id, take_fp_sig.clone());
+            let fp = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Global {
+                    target: GlobalReference::Function(DirectItemRef {
+                        item: from_box_id,
+                        link_name: sym_from_box,
+                    }),
+                    offset: 0,
+                }),
+                t_fnptr,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(fp)));
+            b.finish()
+        };
+        let n_take_fp = JsName::new("take_fp".to_owned());
+        table.insert(
+            n_take_fp.clone(),
+            mk_test_str_link_item("take_fp", take_fp_id, take_fp_sig, &shared, false),
+        );
+        funcs.insert(n_take_fp, Ok(&take_fp_func));
+        let indirect_region = compute_host_str_region(HostStrRegionInput {
+            table: &table,
+            funcs: &funcs,
+            repr_bodies: &repr_bodies,
+            item_index: &ItemIndex::new(),
+            drop_glue: &DropGlueIndex::new(),
+            native_string_enabled: true,
+            native_vec_enabled: true,
+            string_capacity_observed: false,
+        });
+        assert!(
+            matches!(indirect_region, HostStrRegion::Disabled)
+                || matches!(&indirect_region, HostStrRegion::Partitioned(a) if !a.host_items.contains(&n_caller)),
+            "indirect fn-ptr to RcFromBox(Box<str>) must fail closed to Bytes, got {indirect_region:?}"
         );
     }
 }

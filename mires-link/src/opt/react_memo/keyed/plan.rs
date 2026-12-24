@@ -11,10 +11,10 @@ use crate::jir::interns::Interns;
 use crate::jir::repr::{CellId, Func, Op, OpKind, RBlockId, RTerm, Root, ValueId};
 use crate::opt::cfg::Cfg;
 
-use super::super::analysis::eq_class_of;
+use super::super::analysis::eq_class_of_with_rcfree;
 use super::super::common::{build_defs_and_uses, can_reach_return, DefsAndUses};
 use super::super::mutable_box::BoxReadCheckCtx;
-use super::super::read_only::is_effectively_noop_drop;
+use super::super::read_only::is_effectively_noop_drop_with_rcfree;
 use super::discover::{build_func_mut_info, op_direct_or_boxref_callee};
 use super::slice::{
     add_value_or_ref_dep, find_innermost_loop_containing, find_unstringified_small_int_key,
@@ -175,11 +175,12 @@ impl<'a> KeyedSitePlanner<'a> {
         matches!(
             &op.kind,
             OpKind::Drop { root, path, glue }
-                if is_effectively_noop_drop(
+                if is_effectively_noop_drop_with_rcfree(
                     self.func,
                     self.interns,
                     self.env.funcs,
                     Some(self.env.heap),
+                    &self.env.facts.committed_rcfree,
                     *root,
                     path,
                     glue,
@@ -476,7 +477,14 @@ impl<'a> KeyedSitePlanner<'a> {
         }
         for c in ext_cells {
             let cty = self.func.cells[c].ty;
-            if eq_class_of(self.interns, self.env.heap, cty).is_comparable() {
+            if eq_class_of_with_rcfree(
+                self.interns,
+                self.env.heap,
+                &self.env.facts.committed_rcfree,
+                cty,
+            )
+            .is_comparable()
+            {
                 self.dep_set.insert(KeyedDep::CellLoad(c, cty));
             } else if let Some(&(_, _, sv)) = self.mut_info.cell_stores[c].first() {
                 self.worklist.push(sv);
@@ -535,7 +543,16 @@ impl<'a> KeyedSitePlanner<'a> {
             matches!(
                 &op.kind,
                 OpKind::Drop { root, path, glue }
-                    if is_effectively_noop_drop(func, interns, funcs, Some(heap), *root, path, glue)
+                    if is_effectively_noop_drop_with_rcfree(
+                        func,
+                        interns,
+                        funcs,
+                        Some(heap),
+                        &self.env.facts.committed_rcfree,
+                        *root,
+                        path,
+                        glue,
+                    )
             )
         };
         let checks = SliceWindowChecks {
@@ -748,7 +765,14 @@ impl<'a> KeyedSitePlanner<'a> {
             return;
         }
         let cell_ty = self.func.cells[cell].ty;
-        if eq_class_of(self.interns, self.env.heap, cell_ty).is_comparable() {
+        if eq_class_of_with_rcfree(
+            self.interns,
+            self.env.heap,
+            &self.env.facts.committed_rcfree,
+            cell_ty,
+        )
+        .is_comparable()
+        {
             self.dep_set.insert(KeyedDep::CellLoad(cell, cell_ty));
         } else {
             self.worklist.push(stored_v);
@@ -760,7 +784,17 @@ impl<'a> KeyedSitePlanner<'a> {
         let Some(&(pbi, ppos)) = self.mut_info.param_block.get(&v) else {
             return false;
         };
-        if pbi == RBlockId(0) || eq_class_of(self.interns, self.env.heap, v_ty).is_comparable() {
+        if pbi == RBlockId(0) {
+            return false;
+        }
+        let eq = eq_class_of_with_rcfree(
+            self.interns,
+            self.env.heap,
+            &self.env.facts.committed_rcfree,
+            v_ty,
+        );
+        let is_str_eq = matches!(eq, super::super::analysis::EqClass::StrStrictEq);
+        if eq.is_comparable() && !is_str_eq {
             return false;
         }
         let Some(peeled) =
@@ -782,6 +816,11 @@ impl<'a> KeyedSitePlanner<'a> {
                 self.dep_set.insert(KeyedDep::DiamondArmTag(idx));
             }
             DiamondPeelResult::FreeDeps(diamond_deps) => {
+                // Dynamic `&str` diamonds are directly comparable in O(1) via `StrStrictEq`
+                // without exploding into the scrutinee and every arm's free inputs.
+                if is_str_eq {
+                    return false;
+                }
                 self.worklist.extend(diamond_deps);
             }
         }

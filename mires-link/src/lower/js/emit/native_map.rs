@@ -13,7 +13,7 @@ use crate::lower::semantic_ops::map::{
 use crate::ptr;
 use mires_jir_ssa::repr::{
     NativeMapAction, NativeMapKey, NativeMapKind, NativeMapMeta, NativeMapOp, NativeMapStorage, Op,
-    OpKind, Tier1ArrayField, Tier1KeyKind, Tier1ValKind, ValueId,
+    OpKind, Root, Tier1ArrayField, Tier1KeyKind, Tier1ValKind, ValueId,
 };
 use mires_jsast::jsast::{self, AssignTarget, BinOp, Expr, Stmt};
 use mires_object::jir::semantic::ConstTree;
@@ -245,8 +245,11 @@ impl<'a> JsCx<'a> {
             }
             NativeMapAction::Clear { map } => {
                 let recv = self.native_map_recv(*map)?;
-                if meta.is_tier1() {
-                    prelude.push(jsast::expr_stmt(shim_call(ShimHelper::T1Clear, vec![recv])));
+                if let Some(layout) = meta.tier1_layout() {
+                    prelude.push(jsast::expr_stmt(shim_call(
+                        ShimHelper::T1Clear,
+                        vec![recv, jsast::boolean(layout.val.is_js_array())],
+                    )));
                 } else {
                     prelude.push(jsast::expr_stmt(jsast::method_call(recv, "clear", vec![])));
                 }
@@ -273,16 +276,26 @@ impl<'a> JsCx<'a> {
                             vec![jsast::string("capacity overflow")],
                         ))],
                     ));
-                    if meta.is_tier1() {
+                    if let Some(layout) = meta.tier1_layout() {
                         prelude.push(jsast::expr_stmt(shim_call(
                             ShimHelper::T1Reserve,
-                            vec![recv_ref, add_ref],
+                            vec![
+                                recv_ref,
+                                jsast::num(f64::from(layout.key.code())),
+                                jsast::num(f64::from(layout.val.code())),
+                                add_ref,
+                            ],
                         )));
                     }
-                } else if meta.is_tier1() {
+                } else if let Some(layout) = meta.tier1_layout() {
                     prelude.push(jsast::expr_stmt(shim_call(
                         ShimHelper::T1Reserve,
-                        vec![recv, add],
+                        vec![
+                            recv,
+                            jsast::num(f64::from(layout.key.code())),
+                            jsast::num(f64::from(layout.val.code())),
+                            add,
+                        ],
                     )));
                 }
                 Ok(Lowered::Done(prelude))
@@ -694,18 +707,22 @@ impl<'a> JsCx<'a> {
         };
 
         if let Some(layout) = meta.tier1_layout() {
-            let (idx_stmt, idx_id) = self.temp(shim_call(
+            let dead_res = op.result.is_none_or(|r| self.native_map_result_is_dead(r));
+            let call = shim_call(
                 tier1_put_helper(layout.key),
                 vec![
                     recv.clone(),
                     key_expr,
                     jsast::num(f64::from(layout.val.code())),
                 ],
-            ));
-            prelude.push(idx_stmt);
-            let Some(res) = op.result else {
-                // Void fast path: zero old-value read, zero Option boxing, zero `arguments.length`.
-                if !val_is_zst {
+            );
+            if dead_res {
+                // Void / dead-result fast path: zero old-value read, zero Option boxing.
+                if val_is_zst {
+                    prelude.push(jsast::expr_stmt(call));
+                } else {
+                    let (idx_stmt, idx_id) = self.temp(call);
+                    prelude.push(idx_stmt);
                     let slot_expr = jsast::cond(
                         jsast::binary(BinOp::Lt, idx_id.clone(), jsast::num(0)),
                         jsast::unary(mires_jsast::jsast::UnOp::BitNot, idx_id.clone()),
@@ -719,8 +736,11 @@ impl<'a> JsCx<'a> {
                         val_expr,
                     ));
                 }
-                return Ok(Lowered::Done(prelude));
-            };
+                return Ok(self.finish_dead_native_map_result(op.result, prelude));
+            }
+            let (idx_stmt, idx_id) = self.temp(call);
+            prelude.push(idx_stmt);
+            let res = op.result.expect("checked live result above");
             let opt_ty = self.ty_of(res)?;
             let none_e = self.emit_option_none(opt_ty)?;
             let (res_stmt, res_name) = self.temp_let(none_e);
@@ -773,8 +793,12 @@ impl<'a> JsCx<'a> {
 
         // Tier-2 `JsMap`.
         let key_ref = self.bind_if_complex(key_expr, &mut prelude);
-        let Some(res) = op.result else {
-            // Void fast path: direct `m.set(k, v)` when `!preserve_key`, zero Option wrap!
+        let dead_res = match op.result {
+            None => true,
+            Some(res) => !meta.preserve_key() && self.native_map_result_is_dead(res),
+        };
+        if dead_res {
+            // Void / dead-result fast path: direct `m.set(k, v)` when `!preserve_key`, zero pre-`m.get` and zero Option wrap!
             if meta.preserve_key() {
                 let orig_id = key.preserve_orig().unwrap_or_else(|| key.primary_val());
                 let orig_expr = self.expr_of(orig_id)?;
@@ -808,8 +832,9 @@ impl<'a> JsCx<'a> {
                     vec![key_ref, stored],
                 )));
             }
-            return Ok(Lowered::Done(prelude));
-        };
+            return Ok(self.finish_dead_native_map_result(op.result, prelude));
+        }
+        let res = op.result.expect("checked live result above");
 
         let opt_ty = self.ty_of(res)?;
         let none_e = self.emit_option_none(opt_ty)?;
@@ -890,6 +915,7 @@ impl<'a> JsCx<'a> {
     ) -> Res<Lowered> {
         let recv = self.native_map_recv(map)?;
         let key_expr = self.emit_native_map_key(meta, key, &mut prelude)?;
+        let dead_res = op.result.is_none_or(|r| self.native_map_result_is_dead(r));
         if let Some((key_kind, _)) = meta.tier1_key() {
             let call = shim_call(
                 tier1_put_helper(key_kind),
@@ -899,22 +925,22 @@ impl<'a> JsCx<'a> {
                     jsast::num(f64::from(Tier1ValKind::None.code())),
                 ],
             );
-            if op.result.is_none() {
+            if dead_res {
                 prelude.push(jsast::expr_stmt(call));
-                Ok(Lowered::Done(prelude))
+                Ok(self.finish_dead_native_map_result(op.result, prelude))
             } else {
                 Ok(Lowered::Value(
                     prelude,
                     jsast::binary(BinOp::Lt, call, jsast::num(0)),
                 ))
             }
-        } else if op.result.is_none() {
+        } else if dead_res {
             prelude.push(jsast::expr_stmt(jsast::method_call(
                 recv,
                 "add",
                 vec![key_expr],
             )));
-            Ok(Lowered::Done(prelude))
+            Ok(self.finish_dead_native_map_result(op.result, prelude))
         } else {
             let recv_ref = self.bind_if_complex(recv, &mut prelude);
             let (sz_stmt, sz_id) = self.temp(jsast::member(recv_ref.clone(), "size"));
@@ -941,12 +967,13 @@ impl<'a> JsCx<'a> {
     ) -> Res<Lowered> {
         let recv = self.native_map_recv(map)?;
         let key_expr = self.emit_native_map_key(meta, key, &mut prelude)?;
+        let dead_res = op.result.is_none_or(|r| self.native_map_result_is_dead(r));
         if meta.is_set() {
             if let Some((key_kind, _)) = meta.tier1_key() {
                 let call = shim_call(tier1_del_helper(key_kind), vec![recv, key_expr]);
-                if op.result.is_none() {
+                if dead_res {
                     prelude.push(jsast::expr_stmt(call));
-                    Ok(Lowered::Done(prelude))
+                    Ok(self.finish_dead_native_map_result(op.result, prelude))
                 } else {
                     Ok(Lowered::Value(
                         prelude,
@@ -955,9 +982,9 @@ impl<'a> JsCx<'a> {
                 }
             } else {
                 let call = jsast::method_call(recv, "delete", vec![key_expr]);
-                if op.result.is_none() {
+                if dead_res {
                     prelude.push(jsast::expr_stmt(call));
-                    Ok(Lowered::Done(prelude))
+                    Ok(self.finish_dead_native_map_result(op.result, prelude))
                 } else {
                     Ok(Lowered::Value(prelude, call))
                 }
@@ -968,10 +995,11 @@ impl<'a> JsCx<'a> {
                 tier1_del_helper(layout.key),
                 vec![recv_ref.clone(), key_expr],
             );
-            let Some(res) = op.result else {
+            if dead_res {
                 prelude.push(jsast::expr_stmt(call));
-                return Ok(Lowered::Done(prelude));
-            };
+                return Ok(self.finish_dead_native_map_result(op.result, prelude));
+            }
+            let res = op.result.expect("checked live result above");
             let (_, val_is_zst, _) = self.native_map_val_info(meta)?;
             let opt_ty = self.ty_of(res)?;
             let none_e = self.emit_option_none(opt_ty)?;
@@ -1013,14 +1041,15 @@ impl<'a> JsCx<'a> {
             ));
             Ok(Lowered::Value(prelude, jsast::id(res_name)))
         } else {
-            let Some(res) = op.result else {
+            if dead_res {
                 prelude.push(jsast::expr_stmt(jsast::method_call(
                     recv,
                     "delete",
                     vec![key_expr],
                 )));
-                return Ok(Lowered::Done(prelude));
-            };
+                return Ok(self.finish_dead_native_map_result(op.result, prelude));
+            }
+            let res = op.result.expect("checked live result above");
             let (val_is_indirect, _, _) = self.native_map_val_info(meta)?;
             let recv_ref = self.bind_if_complex(recv, &mut prelude);
             let key_ref = self.bind_if_complex(key_expr, &mut prelude);
@@ -1051,7 +1080,510 @@ impl<'a> JsCx<'a> {
         }
     }
 
+    /// Returns `true` iff `res` has zero live uses in `self.func` beyond provably-skipped
+    /// `OpKind::Drop` ops (as checked by [`Self::drop_is_noop_in_js`]), so `NativeMap::Insert` /
+    /// `SetInsert` / `Remove` can take the void mutation fast path with zero pre-lookup or
+    /// `Option` allocation.
+    fn native_map_result_is_dead(&self, res: ValueId) -> bool {
+        if self.is_inline(res)
+            && (self.is_i64_pair_value(res)
+                || self.is_i128_limbs_value(res)
+                || self.is_null_niche_i64_value(res)
+                || self.state.special_value(res).is_some())
+        {
+            return false;
+        }
+        for block in &self.func.blocks {
+            if block.term.uses().contains(&res) {
+                return false;
+            }
+            for op in block.all_ops() {
+                if !op.kind.uses().contains(&res) {
+                    continue;
+                }
+                let OpKind::Drop {
+                    root: Root::Value(r),
+                    path,
+                    glue,
+                } = &op.kind
+                else {
+                    return false;
+                };
+                if *r != res
+                    || !path.is_empty()
+                    || !self.drop_is_noop_in_js(&Root::Value(*r), path, *glue)
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Completes a dead-result `NativeMap` mutation: returns `Lowered::Value(prelude, undefined)`
+    /// when `result` was fused inline (so downstream skipped drops read a droppable cached
+    /// `undefined` without declining), and `Lowered::Done(prelude)` otherwise.
+    fn finish_dead_native_map_result(
+        &self,
+        result: Option<ValueId>,
+        prelude: Vec<Stmt>,
+    ) -> Lowered {
+        debug_assert!(
+            !prelude.is_empty(),
+            "dead-result NativeMap fast path must emit its side-effecting mutation in prelude"
+        );
+        match result {
+            Some(res) if self.is_inline(res) => Lowered::Value(prelude, jsast::undefined()),
+            _ => Lowered::Done(prelude),
+        }
+    }
+
     fn temp_let(&mut self, init: Expr) -> (Stmt, String) {
         self.temp_var(init)
+    }
+}
+
+#[cfg(test)]
+mod w9b_tests {
+    use super::*;
+    use crate::item::JsName;
+    use mires_jir_ssa::repr::{FuncBuilder, RTerm};
+    use mires_object::index_vec::IndexVec;
+    use mires_object::jir::interns::{Interns, StrId};
+    use mires_object::jir::origin::{OriginId, OriginTable};
+    use mires_object::jir::semantic::{
+        AbiSignature, Body, BodySemantic, DefinitionId, DirectItemRef, DropGlue, FnBody, ItemId,
+        Signature,
+    };
+    use mires_object::jir::summary::ItemSummary;
+    use mires_object::jir::types::{
+        AdtKind, DropKind, EnumMeta, EnumTagLayout, FieldDescriptor, FieldKey, IntFacts, JsFacts,
+        JsShape, LayoutFacts, NominalAbi, PinnedBoundary, PointerForm, StructBoundaryKind,
+        StructCandidate, StructMeta, TypeDescriptor, TypeKind, VariantDescriptor, WireEnumRepr,
+    };
+    use std::collections::BTreeMap;
+
+    const O: OriginId = OriginId(0);
+
+    fn item_id(hash: u64) -> ItemId {
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: hash,
+            },
+            instantiation: 0,
+        }
+    }
+
+    fn mk_desc(id: u128, kind: TypeKind, size: u64, is_indirect: bool) -> TypeDescriptor {
+        let tid = TypeId(id);
+        let shape = match kind {
+            TypeKind::Integer { signed, width } => JsShape::Int(IntFacts { signed, width }),
+            _ => JsShape::Plain,
+        };
+        let mut js = JsFacts::plain(tid);
+        js.is_indirect = is_indirect;
+        js.needs_clone = is_indirect;
+        js.shape = shape;
+        TypeDescriptor {
+            id: tid,
+            name: None,
+            kind,
+            layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(size.max(1)).unwrap()),
+            js,
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "builds Option<String> and Option<CustomDrop> NativeMap fixtures covering Insert/Remove dead-result fast paths and fail-closed negatives"
+    )]
+    fn dead_result_native_map_insert_and_remove_skip_get_and_fail_closed() {
+        let mut interns = Interns::new();
+        let s_none = interns.intern_str("None");
+        let s_some = interns.intern_str("Some");
+        let s_f0 = interns.intern_str("_0");
+        let s_str = interns.intern_str("String");
+        let s_custom = interns.intern_str("CustomDrop");
+        let s_hm = interns.intern_str("HostHashMap");
+        let s_dg_opt_str = interns.intern_str("dg_opt_str");
+        let s_dg_opt_custom = interns.intern_str("dg_opt_custom");
+
+        let unit_ty = TypeId(1);
+        let u32_ty = TypeId(2);
+        let str_ty = TypeId(3);
+        let custom_ty = TypeId(4);
+        let map_str_ty = TypeId(5);
+        let map_custom_ty = TypeId(6);
+        let opt_str_ty = TypeId(7);
+        let opt_custom_ty = TypeId(8);
+        let mut_map_str_ref = TypeId(9);
+        let mut_map_custom_ref = TypeId(10);
+
+        interns
+            .types
+            .insert(mk_desc(1, TypeKind::Tuple(Vec::new()), 0, false));
+        interns.types.insert(mk_desc(
+            2,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+        ));
+        let mut str_desc = mk_desc(
+            3,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 10,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_str,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::String,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            12,
+            true,
+        );
+        str_desc.layout = str_desc.layout.with_drop(DropKind::Structural);
+        interns.types.insert(str_desc);
+
+        let mut custom_desc = mk_desc(
+            4,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 11,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_custom,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_f0),
+                        ty: u32_ty,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            4,
+            true,
+        );
+        custom_desc.layout = custom_desc.layout.with_drop(DropKind::Own);
+        interns.types.insert(custom_desc);
+
+        for (id, val_ty) in [(5u128, str_ty), (6, custom_ty)] {
+            interns.types.insert(mk_desc(
+                id,
+                TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 20,
+                    },
+                    args: vec![u32_ty, val_ty],
+                    abi: NominalAbi::Transparent,
+                    boundary: PinnedBoundary::Host,
+                    kind: AdtKind::Struct {
+                        name: s_hm,
+                        fields: IndexVec::new(),
+                        meta: StructMeta {
+                            boundary_kind: StructBoundaryKind::HostHashMap,
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                4,
+                true,
+            ));
+        }
+        for (id, payload_ty, drop_kind) in [
+            (7u128, str_ty, DropKind::Structural),
+            (8, custom_ty, DropKind::Structural),
+        ] {
+            let mut opt_desc = mk_desc(
+                id,
+                TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 30,
+                    },
+                    args: vec![payload_ty],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Enum {
+                        variants: IndexVec::from(vec![
+                            VariantDescriptor {
+                                name: s_none,
+                                fields: IndexVec::new(),
+                                logical_discr: 0,
+                            },
+                            VariantDescriptor {
+                                name: s_some,
+                                fields: IndexVec::from(vec![FieldDescriptor {
+                                    key: FieldKey::Name(s_f0),
+                                    ty: payload_ty,
+                                    offset: 0,
+                                }]),
+                                logical_discr: 1,
+                            },
+                        ]),
+                        tag_layout: EnumTagLayout::None,
+                        result_ok_variant: None,
+                        tag_key: None,
+                        meta: EnumMeta::default(),
+                    },
+                },
+                12,
+                true,
+            );
+            opt_desc.layout = opt_desc.layout.with_drop(drop_kind);
+            opt_desc.js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+            interns.types.insert(opt_desc);
+        }
+        for (id, pointee) in [(9u128, map_str_ty), (10, map_custom_ty)] {
+            let mut r = mk_desc(
+                id,
+                TypeKind::Reference {
+                    pointee,
+                    mutable: true,
+                },
+                4,
+                false,
+            );
+            r.js.shape = JsShape::Pointer(PointerForm::Slot);
+            interns.types.insert(r);
+        }
+
+        let lower_case = |fn_name: &str,
+                          is_insert: bool,
+                          use_custom: bool,
+                          preserve_key: bool,
+                          drop_mode: u8,
+                          return_discr: bool|
+         -> String {
+            let (map_ty, map_ref, val_ty, opt_ty, dg_name) = if use_custom {
+                (
+                    map_custom_ty,
+                    mut_map_custom_ref,
+                    custom_ty,
+                    opt_custom_ty,
+                    s_dg_opt_custom,
+                )
+            } else {
+                (
+                    map_str_ty,
+                    mut_map_str_ref,
+                    str_ty,
+                    opt_str_ty,
+                    s_dg_opt_str,
+                )
+            };
+            let ret_ty = if return_discr { u32_ty } else { unit_ty };
+            let args = if is_insert {
+                vec![map_ref, u32_ty, val_ty]
+            } else {
+                vec![map_ref, u32_ty]
+            };
+            let sig = Signature {
+                abi: AbiSignature {
+                    parameters: args.len() as u16,
+                    ..AbiSignature::default()
+                },
+                arguments: args,
+                result: ret_ty,
+            };
+            let mut b = FuncBuilder::new(item_id(1), sig.clone());
+            let m = b.param(map_ref, O);
+            let k = b.param(u32_ty, O);
+            let meta = NativeMapMeta {
+                map_ty,
+                key_ty: u32_ty,
+                storage: NativeMapStorage::JsMap {
+                    val_ty,
+                    unboxed_values: true,
+                    preserve_key,
+                    is_btree_str: false,
+                },
+                checks_hash_capacity: false,
+            };
+            let key = NativeMapKey::Direct {
+                val: k,
+                is_bool: false,
+            };
+            let action = if is_insert {
+                let v = b.param(val_ty, O);
+                NativeMapAction::Insert {
+                    map: m,
+                    key,
+                    val: v,
+                }
+            } else {
+                NativeMapAction::Remove { map: m, key }
+            };
+            let res = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::NativeMap(Box::new(NativeMapOp { meta, action })),
+                opt_ty,
+                O,
+            );
+            match drop_mode {
+                0 => {} // zero uses
+                1 => {
+                    b.effect(
+                        FuncBuilder::ENTRY,
+                        OpKind::Drop {
+                            root: Root::Value(res),
+                            path: Vec::new(),
+                            glue: DropGlue::None,
+                        },
+                        O,
+                    );
+                }
+                _ => {
+                    b.effect(
+                        FuncBuilder::ENTRY,
+                        OpKind::Drop {
+                            root: Root::Value(res),
+                            path: Vec::new(),
+                            glue: DropGlue::Direct(DirectItemRef {
+                                item: item_id(50),
+                                link_name: dg_name,
+                            }),
+                        },
+                        O,
+                    );
+                }
+            }
+            if return_discr {
+                let d = b.op(FuncBuilder::ENTRY, OpKind::Discriminant(res), u32_ty, O);
+                b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(d)));
+            } else {
+                b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            }
+            let func = b.finish();
+            let js_name = JsName::new(fn_name.to_owned());
+            let summary = ItemSummary::synthetic_available(js_name.clone(), Some(item_id(1)));
+            let dummy_body = Body::Function(FnBody {
+                item: item_id(1),
+                signature: sig,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+            });
+            let origins = OriginTable::empty(StrId(0));
+            let opts = crate::opts::Opts::for_profile(mires_object::opts::Profile::ReleaseSpeed);
+            let heap = crate::analysis::heap::HeapPlan::default().with_native_string(true);
+            let items = crate::lower::js::host::ItemIndex::default();
+            let vtables = crate::lower::js::unsize::VtableIndex::default();
+            let drop_glue = BTreeMap::new();
+            let plans = crate::lower::WholeProgramPlans {
+                items: &items,
+                drop_glue: &drop_glue,
+                vtables: &vtables,
+                byte_views: crate::analysis::byte_views::ByteViewPlan::ProxyFreeElideScalar,
+                heap: &heap,
+                track_panic_unwind: false,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            let input = crate::lower::LowerInput {
+                name: &js_name,
+                body: crate::item::BodyRef::Decoded(&dummy_body),
+                origins: Some(&origins),
+                interns: &interns,
+                table: &interns.types,
+                summary: &summary,
+                opts: &opts,
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                origin_object: None,
+                plans: &plans,
+                ascii: None,
+            };
+            let verified = func
+                .into_verified::<mires_jir_ssa::repr::PreAbi>(&interns.types)
+                .expect("func verifies")
+                .into_abi_rewritten_unchanged();
+            let lowered = crate::lower::lower_func_probe(&input, &verified).expect("lowers");
+            jsast::stmt_to_string(&lowered.decl)
+        };
+
+        // 1. Positives: Insert & Remove with zero uses, DropGlue::None, and skipped DropGlue::Direct(Option<String>).
+        for drop_mode in [0u8, 1, 2] {
+            let js_ins = lower_case("do_ins", true, false, false, drop_mode, false);
+            assert!(
+                js_ins.contains(".set(") && !js_ins.contains(".get(") && !js_ins.contains("dg_opt_str"),
+                "dead-result Insert (drop_mode={drop_mode}) must emit direct .set with zero .get:\n{js_ins}"
+            );
+            let js_rem = lower_case("do_rem", false, false, false, drop_mode, false);
+            assert!(
+                (js_rem.contains(".delete(") || js_rem.contains("[\"delete\"]("))
+                    && !js_rem.contains(".get(")
+                    && !js_rem.contains("dg_opt_str"),
+                "dead-result Remove (drop_mode={drop_mode}) must emit direct .delete with zero .get:\n{js_rem}"
+            );
+        }
+
+        // Verify emitted JS executes cleanly under `'use strict'` in Node.js!
+        let js_ins = lower_case("do_ins", true, false, false, 2, false);
+        let js_rem = lower_case("do_rem", false, false, false, 2, false);
+        let script = format!(
+            "'use strict';\n\
+             const assert = require('node:assert/strict');\n\
+             {js_ins}\n{js_rem}\n\
+             const m = new Map();\n\
+             do_ins(m, 7, {{ s: 'hi', cap: 2 }});\n\
+             assert.equal(m.get(7).s, 'hi');\n\
+             do_rem(m, 7);\n\
+             assert.equal(m.has(7), false);\n"
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+        assert!(
+            out.status.success(),
+            "dead-result NativeMap Node check failed:\n{}\nJS:\n{js_ins}\n{js_rem}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // 2. Fail closed: live Discriminant use must keep `.get(`.
+        let js_live_ins = lower_case("live_ins", true, false, false, 0, true);
+        assert!(
+            js_live_ins.contains(".get("),
+            "live-result Insert must retain .get:\n{js_live_ins}"
+        );
+        let js_live_rem = lower_case("live_rem", false, false, false, 0, true);
+        assert!(
+            js_live_rem.contains(".get("),
+            "live-result Remove must retain .get:\n{js_live_rem}"
+        );
+
+        // 3. Fail closed: custom Drop on `Option<CustomDrop>` must keep `.get(` and call `dg_opt_custom`!
+        let js_custom_ins = lower_case("custom_ins", true, true, false, 2, false);
+        assert!(
+            js_custom_ins.contains(".get(") && js_custom_ins.contains("dg_opt_custom"),
+            "Insert returning Option<CustomDrop> must retain .get and drop glue:\n{js_custom_ins}"
+        );
+        let js_custom_rem = lower_case("custom_rem", false, true, false, 2, false);
+        assert!(
+            js_custom_rem.contains(".get(") && js_custom_rem.contains("dg_opt_custom"),
+            "Remove returning Option<CustomDrop> must retain .get and drop glue:\n{js_custom_rem}"
+        );
+
+        // 4. Fail closed: `preserve_key: true` on Insert must keep `.get(`!
+        let js_preserve_ins = lower_case("preserve_ins", true, false, true, 0, false);
+        assert!(
+            js_preserve_ins.contains(".get("),
+            "preserve_key Insert must retain .get:\n{js_preserve_ins}"
+        );
     }
 }

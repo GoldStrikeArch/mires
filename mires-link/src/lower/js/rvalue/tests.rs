@@ -2381,6 +2381,7 @@ fn u32_repr_word32_rules_and_local_int32_array_promotion() {
             i128_limb_values: &empty_i128,
             fused_be_bytes: &empty_fused,
             native_vec_enabled: false,
+            smi_arr_vec_types: None,
             optimized: true,
         })
     };
@@ -2859,6 +2860,7 @@ fn modular_ta_write_bits_provenance_and_store_mask_stripping_positive_and_negati
         i128_limb_values: &IndexVec::from_elem(false, n),
         fused_be_bytes: &BTreeMap::new(),
         native_vec_enabled: true,
+        smi_arr_vec_types: None,
         optimized: true,
     });
     let bits = &analysis.local_ta.ta_write_bits;

@@ -94,7 +94,7 @@ impl<'a> JsCx<'a> {
     /// Whether `v` is an inlined `BorrowView`/`RawView` whose place walk lands inside an SoA
     /// element (`JsPlace::SoaElem`). Used to unfold chained `&mut vec[i].sub` -> `&mut s.field`
     /// views in `walk_place` without materializing a forbidden sub-aggregate reference.
-    pub(super) fn is_inline_soa_view(&self, mut v: ValueId) -> bool {
+    pub(in super::super) fn is_inline_soa_view(&self, mut v: ValueId) -> bool {
         if self
             .plans
             .soa
@@ -168,11 +168,39 @@ impl<'a> JsCx<'a> {
         self.walk_place_with(root, path, false)
     }
 
+    /// Walks a place using an explicit [`crate::plan::flat_fields::FlatFieldsPlan`].
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "used by unit tests and coordinator FlatFields integration"
+        )
+    )]
+    pub(crate) fn walk_place_with_flat_fields(
+        &mut self,
+        root: &Root,
+        path: &[Proj],
+        flat_fields: Option<&crate::plan::flat_fields::FlatFieldsPlan>,
+    ) -> Res<Walk> {
+        self.walk_place_inner(root, path, false, flat_fields)
+    }
+
     pub(super) fn walk_place_with(
         &mut self,
         root: &Root,
         path: &[Proj],
         track_addr: bool,
+    ) -> Res<Walk> {
+        let flat_fields = self.flat_fields_plan();
+        self.walk_place_inner(root, path, track_addr, flat_fields)
+    }
+
+    fn walk_place_inner(
+        &mut self,
+        root: &Root,
+        path: &[Proj],
+        track_addr: bool,
+        flat_fields: Option<&crate::plan::flat_fields::FlatFieldsPlan>,
     ) -> Res<Walk> {
         if let Some(walk) = self.try_walk_byte_view_place(root, path)? {
             return Ok(walk);
@@ -224,6 +252,40 @@ impl<'a> JsCx<'a> {
                 };
                 (inner.place, inner.ty, meta, 1usize)
             }
+            (Root::Value(v), Some(Proj::Deref))
+                if flat_fields.is_some()
+                    && self
+                        .inline_flat_fields_sub_view_target(*v, flat_fields)
+                        .is_some() =>
+            {
+                let (inner_root, inner_path) = self
+                    .inline_flat_fields_sub_view_target(*v, flat_fields)
+                    .expect("checked above");
+                let inner =
+                    self.walk_place_inner(inner_root, inner_path, track_addr, flat_fields)?;
+                (inner.place, inner.ty, PlaceMeta::Plain, 1usize)
+            }
+            (Root::Value(v), Some(Proj::Deref))
+                if flat_fields.is_some()
+                    && self
+                        .resolve_flat_fields_sub_ref_with(*v, flat_fields)
+                        .is_some() =>
+            {
+                let (prefix, sub_ty) = self
+                    .resolve_flat_fields_sub_ref_with(*v, flat_fields)
+                    .expect("checked above");
+                let base = self.expr_of(*v)?;
+                (
+                    JsPlace::FlatFieldsSub {
+                        base,
+                        prefix,
+                        ty: sub_ty,
+                    },
+                    sub_ty,
+                    PlaceMeta::Plain,
+                    1usize,
+                )
+            }
             (Root::Value(v), Some(_))
                 if !self.plans.byte_views.raw_byte_derefs()
                     && self.is_inline(*v)
@@ -271,12 +333,15 @@ impl<'a> JsCx<'a> {
             variant: None,
             carry: DerefCarry::None,
             meta,
+            unboxed_string: false,
             track_addr,
+            flat_fields,
         };
 
         for (step, proj) in path.iter().enumerate().skip(start_step) {
             let prev_meta = std::mem::take(&mut state.meta);
             let carried = std::mem::replace(&mut state.carry, DerefCarry::None);
+            state.unboxed_string = false;
             let has_more = step + 1 < path.len();
             let pos = StepPos {
                 root,
@@ -317,6 +382,7 @@ impl<'a> JsCx<'a> {
             place: state.current,
             ty: state.ty,
             meta: state.meta,
+            unboxed_string: state.unboxed_string,
         })
     }
 
@@ -415,10 +481,11 @@ impl<'a> JsCx<'a> {
             place: JsPlace::Value(jsast::method_call(base, "charCodeAt", vec![total])),
             ty: element,
             meta: PlaceMeta::Plain,
+            unboxed_string: false,
         }))
     }
 
-    fn step_deref(&mut self, root: &Root, step: usize, state: &mut WalkState) -> Res<()> {
+    fn step_deref(&mut self, root: &Root, step: usize, state: &mut WalkState<'_>) -> Res<()> {
         let table = self.table;
         let Some(pointee) = value::pointee_of(table, state.ty) else {
             return Err(decline(
@@ -523,7 +590,12 @@ impl<'a> JsCx<'a> {
                     "slot pointer dereference of committed FlatI64Array",
                 ));
             }
-            _ if is_slot(table, state.ty) && self.flat_array_shape(shape).is_some() => {
+            _ if is_slot(table, state.ty)
+                && self.flat_array_shape(shape).is_some()
+                && !state
+                    .flat_fields
+                    .is_some_and(|p| p.standalone_array(table, shape).is_some()) =>
+            {
                 let (element, length) = self.flat_array_shape(shape).expect("checked");
                 let pod_flat = self.pod_flat_layout(shape).map(|l| l.elem);
                 JsPlace::Array {
@@ -537,7 +609,7 @@ impl<'a> JsCx<'a> {
             // `&mut MaybeUninit<()>`, `Box<MaybeUninit<()>>`) has no storage; its address is
             // the pointer value itself, reading it is `undefined`, and writing it is a no-op.
             _ if table.is_zst(pointee) => JsPlace::Unit(value),
-            _ if is_slot(table, state.ty) => {
+            _ if is_slot(table, state.ty) && !self.heap().is_unboxed_box_ty(table, state.ty) => {
                 let indirect = table.is_indirect(pointee)
                     || (table.crosses_transparent_union(pointee)
                         && table.is_indirect(table.peeled(pointee)));
@@ -579,7 +651,7 @@ impl<'a> JsCx<'a> {
         Ok(())
     }
 
-    fn step_field(&mut self, step: FieldStep, state: &mut WalkState) -> Res<()> {
+    fn step_field(&mut self, step: FieldStep, state: &mut WalkState<'_>) -> Res<()> {
         let FieldStep {
             field,
             field_ty,
@@ -620,6 +692,29 @@ impl<'a> JsCx<'a> {
                 return Ok(());
             }
             return self.step_soa_field(field, field_ty, field_offset, is_smi, state);
+        }
+        if matches!(state.current, JsPlace::FlatFieldsSub { .. }) {
+            if matches!(key, FieldKey::Transparent) && !table.is_zst(field_ty) {
+                state.carry = carried;
+                state.meta = PlaceMeta::Plain;
+                state.ty = field_ty;
+                state.variant = None;
+                return Ok(());
+            }
+            return self.step_flat_fields_sub_field(field, field_ty, state);
+        }
+        if matches!(state.current, JsPlace::FlatArrayDynElem { .. }) {
+            if matches!(key, FieldKey::Transparent) && !table.is_zst(field_ty) {
+                state.carry = carried;
+                state.meta = PlaceMeta::Plain;
+                state.ty = field_ty;
+                state.variant = None;
+                return Ok(());
+            }
+            return Err(decline(
+                OpClass::Place,
+                "non-transparent field projection on dynamically indexed FlatFields array element",
+            ));
         }
         if matches!(state.current, JsPlace::Unit(_)) {
             // Still no storage, and still the same address.
@@ -666,11 +761,92 @@ impl<'a> JsCx<'a> {
         } else if table.is_zst(field_ty) {
             self.step_zst_field(key, field_ty, field_offset, was_transparent_object, state);
             return Ok(());
+        } else if let Some(v_idx) = state.variant {
+            if let Some(EnumRepr::Specialized(SpecializedEnumRepr::TaggedInt(ti))) =
+                table.enum_repr(table.peeled(state.ty))
+            {
+                let vi = mires_object::jir::types::VariantIdx(v_idx);
+                if ti.variant(vi).and_then(|tv| tv.field_idx()) == Some(FieldIdx(field)) {
+                    let base = self.read_place(&state.current);
+                    state.current =
+                        JsPlace::TaggedIntPayload(value::tagged_int_decode_payload(ti, vi, base));
+                    state.meta = PlaceMeta::Plain;
+                    state.ty = field_ty;
+                    state.variant = None;
+                    return Ok(());
+                }
+            }
+            self.step_regular_field(key, field_ty, field_offset, is_smi, has_more, state)?;
         } else if state.variant.is_none()
             && !matches!(key, FieldKey::Transparent)
             && self.pod_flat_layout(state.ty).is_some()
         {
             self.step_pod_flat_field(field, field_ty, state)?;
+            return Ok(());
+        } else if state.variant.is_none()
+            && !matches!(key, FieldKey::Transparent)
+            && state
+                .flat_fields
+                .and_then(|p| p.struct_layout(table, state.ty))
+                .and_then(|l| l.field(field))
+                .is_some_and(|f| {
+                    matches!(
+                        f,
+                        crate::plan::flat_fields::FlatStructField::FlatArray { .. }
+                            | crate::plan::flat_fields::FlatStructField::FlatStruct { .. }
+                    )
+                })
+        {
+            let prefix = match state
+                .flat_fields
+                .and_then(|p| p.struct_layout(table, state.ty))
+                .and_then(|l| l.field(field))
+            {
+                Some(
+                    crate::plan::flat_fields::FlatStructField::FlatArray { prefix, .. }
+                    | crate::plan::flat_fields::FlatStructField::FlatStruct { prefix, .. },
+                ) => prefix.clone(),
+                _ => unreachable!("checked above"),
+            };
+            let base = self.read_place(&state.current);
+            state.current = JsPlace::FlatFieldsSub {
+                base,
+                prefix,
+                ty: field_ty,
+            };
+            state.meta = PlaceMeta::Plain;
+            state.ty = field_ty;
+            state.variant = None;
+            return Ok(());
+        } else if state.variant.is_none()
+            && !matches!(key, FieldKey::Transparent)
+            && state
+                .flat_fields
+                .and_then(|p| p.struct_layout(table, state.ty))
+                .and_then(|l| l.field(field))
+                .is_some_and(|f| {
+                    matches!(
+                        f,
+                        crate::plan::flat_fields::FlatStructField::UnboxedString { .. }
+                    )
+                })
+        {
+            let prop = match state
+                .flat_fields
+                .and_then(|p| p.struct_layout(table, state.ty))
+                .and_then(|l| l.field(field))
+            {
+                Some(crate::plan::flat_fields::FlatStructField::UnboxedString { key, .. }) => {
+                    key.clone()
+                }
+                _ => unreachable!("checked above"),
+            };
+            let base = self.read_place(&state.current);
+            state.current = JsPlace::Field { base, name: prop };
+            state.meta = PlaceMeta::Plain;
+            state.unboxed_string = true;
+            state.ty = field_ty;
+            state.variant = None;
             return Ok(());
         } else if state.variant.is_none()
             && !matches!(key, FieldKey::Transparent)
@@ -707,7 +883,7 @@ impl<'a> JsCx<'a> {
         field_ty: TypeId,
         field_offset: u64,
         was_transparent_object: bool,
-        state: &mut WalkState,
+        state: &mut WalkState<'_>,
     ) {
         let table = self.table;
         // A zero-sized field inside a non-ZST container (such as `ArcInner<Zst>::data` at
@@ -792,7 +968,10 @@ impl<'a> JsCx<'a> {
                     SpecializedEnumRepr::IntTag { fieldless: true }
                         | SpecializedEnumRepr::NullNiche { .. }
                         | SpecializedEnumRepr::SentinelNiche { .. }
+                        | SpecializedEnumRepr::ZeroNicheU32 { .. }
                         | SpecializedEnumRepr::ErrBox { .. }
+                        | SpecializedEnumRepr::TypeofUnion(_)
+                        | SpecializedEnumRepr::TaggedInt(_)
                 ))
             )
         {
@@ -821,7 +1000,7 @@ impl<'a> JsCx<'a> {
         field_offset: u64,
         is_smi: bool,
         has_more: bool,
-        state: &mut WalkState,
+        state: &mut WalkState<'_>,
     ) -> Res<()> {
         let table = self.table;
         let parent_peeled = table.peeled(state.ty);
@@ -878,6 +1057,11 @@ impl<'a> JsCx<'a> {
                 args.push(ps);
             }
             JsPlace::Value(shim_call(ShimHelper::TrackField, args))
+        } else if state.variant.is_none()
+            && self.is_bare_arr_vec(parent_peeled)
+            && matches!(key, FieldKey::Name(id) if self.interns.str(id) == Some("len"))
+        {
+            JsPlace::from_expr(jsast::member(base, "length"))
         } else {
             JsPlace::from_expr(field_expr(self.interns, base, key))
         };
@@ -908,7 +1092,7 @@ impl<'a> JsCx<'a> {
         field_ty: TypeId,
         field_offset: u64,
         is_smi: bool,
-        state: &mut WalkState,
+        state: &mut WalkState<'_>,
     ) -> Res<()> {
         let JsPlace::SoaElem {
             buf,
@@ -921,6 +1105,7 @@ impl<'a> JsCx<'a> {
         };
         let (buf, off, elem_ty, sub_path) = (buf.clone(), off.clone(), *elem_ty, sub_path.clone());
         let table = self.table;
+        let mut col_is_smi_u32 = false;
         if table.is_zst(field_ty) {
             let preserve_zst_addr = self.heap().zst_field_needs_addr(table, field_ty);
             let parent_size = table
@@ -951,6 +1136,7 @@ impl<'a> JsCx<'a> {
             match child.kind {
                 crate::plan::soa_vec::SoaChildKind::Leaf { col_idx } => {
                     let col = &layout.fields[col_idx];
+                    col_is_smi_u32 = col.scalar == crate::plan::soa_vec::SoaScalar::SmiU32;
                     if col.scalar.is_bool() {
                         state.current = JsPlace::SoaBool {
                             buf,
@@ -981,7 +1167,7 @@ impl<'a> JsCx<'a> {
         }
         state.ty = field_ty;
         state.variant = None;
-        state.meta = if is_smi {
+        state.meta = if is_smi || col_is_smi_u32 {
             PlaceMeta::SmiU32Field
         } else {
             PlaceMeta::Plain
@@ -989,11 +1175,304 @@ impl<'a> JsCx<'a> {
         Ok(())
     }
 
+    /// Returns `true` iff `v` (`&String`) originates from a shared `BorrowView` ending on a
+    /// committed [`crate::plan::flat_fields::FlatStructField::UnboxedString`] field (through
+    /// `Copy`/`Move`/`Subtype` renames and immutable `[Proj::Deref]` reborrows), meaning its
+    /// lowered JS expression is already the bare JS string rather than a `{ s: ... }` wrapper.
+    pub(in super::super) fn is_unboxed_string_borrow(&self, mut v: ValueId) -> bool {
+        let Some(ff) = self.flat_fields_plan() else {
+            return false;
+        };
+        if ff.is_empty() {
+            return false;
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        while seen.insert(v) {
+            let Some(vdef) = self.func.values.get(v) else {
+                return false;
+            };
+            if vdef.carrier != mires_jir_ssa::repr::Carrier::Baseline
+                || self.table.pointer_form(vdef.ty)
+                    != Some(mires_object::jir::types::PointerForm::Thin)
+            {
+                return false;
+            }
+            let Some(def) = self.def_of(v) else {
+                return false;
+            };
+            match &def.kind {
+                OpKind::Copy(src)
+                | OpKind::Move(src)
+                | OpKind::Cast {
+                    kind: mires_object::jir::semantic::CastKind::Subtype,
+                    v: src,
+                    ..
+                } => v = *src,
+                OpKind::BorrowView {
+                    root: Root::Value(src),
+                    path,
+                    mutable: false,
+                } if path.as_slice() == [Proj::Deref] => {
+                    v = *src;
+                }
+                OpKind::BorrowView {
+                    root,
+                    path,
+                    mutable: false,
+                } => {
+                    return crate::plan::flat_fields::is_unboxed_string_borrow_place(
+                        self.func, self.table, ff, root, path,
+                    );
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// If `v` is a thin local reference (`&Sub` / `&mut Sub`) produced by a `BorrowView` ending on
+    /// a `FlatFieldsSub` (or a `Copy`/`Move`/`Subtype` alias of one), returns `(prefix, sub_ty)` so
+    /// dereferencing `v` lands directly on `JsPlace::FlatFieldsSub { base: expr_of(v), prefix, ty }`
+    /// with zero temporary sub-object allocation.
+    pub(in super::super) fn resolve_flat_fields_sub_ref(
+        &self,
+        v: ValueId,
+    ) -> Option<(String, TypeId)> {
+        self.resolve_flat_fields_sub_ref_with(v, self.flat_fields_plan())
+    }
+
+    pub(super) fn resolve_flat_fields_sub_ref_with(
+        &self,
+        v: ValueId,
+        flat_fields: Option<&crate::plan::flat_fields::FlatFieldsPlan>,
+    ) -> Option<(String, TypeId)> {
+        let ff = flat_fields?;
+        if ff.is_empty() {
+            return None;
+        }
+        self.resolve_flat_fields_sub_ref_depth(v, ff, 0)
+    }
+
+    fn resolve_flat_fields_sub_ref_depth(
+        &self,
+        mut v: ValueId,
+        ff: &crate::plan::flat_fields::FlatFieldsPlan,
+        depth: usize,
+    ) -> Option<(String, TypeId)> {
+        if depth >= 16 {
+            return None;
+        }
+        for _ in 0..16 {
+            let v_ty = self.ty_of(v).ok()?;
+            if self.table.pointer_form(v_ty) != Some(mires_object::jir::types::PointerForm::Thin) {
+                return None;
+            }
+            let def = self.def_of(v)?;
+            match &def.kind {
+                OpKind::Copy(src)
+                | OpKind::Move(src)
+                | OpKind::Cast {
+                    kind: mires_object::jir::semantic::CastKind::Subtype,
+                    v: src,
+                    ..
+                } => {
+                    v = *src;
+                }
+                OpKind::BorrowView { root, path, .. } => {
+                    return self.walk_flat_fields_sub_prefix(root, path, ff, depth + 1);
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn inline_flat_fields_sub_view_target(
+        &self,
+        mut v: ValueId,
+        flat_fields: Option<&crate::plan::flat_fields::FlatFieldsPlan>,
+    ) -> Option<(&'a Root, &'a [Proj])> {
+        let ff = flat_fields?;
+        if ff.is_empty() {
+            return None;
+        }
+        for _ in 0..8 {
+            if !self.is_inline(v) {
+                return None;
+            }
+            let def = self.def_of(v)?;
+            match &def.kind {
+                OpKind::Copy(src)
+                | OpKind::Move(src)
+                | OpKind::Cast {
+                    kind: mires_object::jir::semantic::CastKind::Subtype,
+                    v: src,
+                    ..
+                } => v = *src,
+                OpKind::BorrowView { root, path, .. } => {
+                    return self
+                        .walk_flat_fields_sub_prefix(root, path, ff, 0)
+                        .map(|_| (root, path.as_slice()));
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn walk_flat_fields_sub_prefix(
+        &self,
+        root: &Root,
+        path: &[Proj],
+        ff: &crate::plan::flat_fields::FlatFieldsPlan,
+        depth: usize,
+    ) -> Option<(String, TypeId)> {
+        let table = self.table;
+        let (mut sub, mut cur_ty, start_step) = match (root, path.first()) {
+            (Root::Value(inner), Some(Proj::Deref)) => {
+                if let Some((prefix, sub_ty)) =
+                    self.resolve_flat_fields_sub_ref_depth(*inner, ff, depth)
+                {
+                    (Some((prefix, sub_ty)), sub_ty, 1usize)
+                } else {
+                    (None, self.func.root_ty(*root)?, 0usize)
+                }
+            }
+            _ => (None, self.func.root_ty(*root)?, 0usize),
+        };
+        let mut downcast = false;
+        for proj in &path[start_step..] {
+            match proj {
+                Proj::Deref => {
+                    sub = None;
+                    downcast = false;
+                    cur_ty = value::pointee_of(table, cur_ty)?;
+                }
+                Proj::Downcast { .. } => {
+                    downcast = true;
+                }
+                Proj::Field { field, ty } => {
+                    let is_transparent = !downcast
+                        && table
+                            .field(cur_ty, None, FieldIdx(*field))
+                            .is_some_and(|f| f.key == FieldKey::Transparent);
+                    if is_transparent {
+                        if let Some((_, ref mut sub_ty)) = sub {
+                            *sub_ty = *ty;
+                        }
+                        cur_ty = *ty;
+                        downcast = false;
+                        continue;
+                    }
+                    if let Some((prefix, sub_ty)) = sub.take() {
+                        match crate::plan::flat_fields::resolve_flat_sub_field_key(
+                            table,
+                            self.interns,
+                            Some(ff),
+                            sub_ty,
+                            *field,
+                        )? {
+                            crate::plan::flat_fields::FlatSubFieldStep::NestedSub(sub_prefix) => {
+                                let full = crate::plan::flat_fields::FlatFieldsPlan::sub_field_key(
+                                    &prefix,
+                                    &sub_prefix,
+                                );
+                                sub = Some((full, *ty));
+                            }
+                            crate::plan::flat_fields::FlatSubFieldStep::Leaf(_)
+                            | crate::plan::flat_fields::FlatSubFieldStep::Zst => {
+                                sub = None;
+                            }
+                        }
+                    } else if !downcast {
+                        if let Some(
+                            crate::plan::flat_fields::FlatStructField::FlatArray { prefix, .. }
+                            | crate::plan::flat_fields::FlatStructField::FlatStruct {
+                                prefix, ..
+                            },
+                        ) = ff
+                            .struct_layout(table, cur_ty)
+                            .and_then(|l| l.field(*field))
+                        {
+                            sub = Some((prefix.clone(), *ty));
+                        }
+                    }
+                    cur_ty = *ty;
+                    downcast = false;
+                }
+                Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                    sub = None;
+                    downcast = false;
+                    let peeled = table.peeled(cur_ty);
+                    cur_ty = match table.get(peeled).map(|d| &d.kind) {
+                        Some(TypeKind::Array { element, .. } | TypeKind::Slice(element)) => {
+                            *element
+                        }
+                        _ => return None,
+                    };
+                }
+                Proj::Subslice { .. } => return None,
+            }
+        }
+        sub
+    }
+
+    fn step_flat_fields_sub_field(
+        &mut self,
+        field: u32,
+        field_ty: TypeId,
+        state: &mut WalkState<'_>,
+    ) -> Res<()> {
+        let JsPlace::FlatFieldsSub { base, prefix, ty } =
+            std::mem::replace(&mut state.current, JsPlace::Unit(jsast::undefined()))
+        else {
+            unreachable!("step_flat_fields_sub_field called on non-FlatFieldsSub place");
+        };
+        let Some(step) = crate::plan::flat_fields::resolve_flat_sub_field_key(
+            self.table,
+            self.interns,
+            state.flat_fields,
+            ty,
+            field,
+        ) else {
+            return Err(decline(
+                OpClass::Place,
+                "FlatFieldsSub field missing property key metadata",
+            ));
+        };
+        let is_leaf = matches!(step, crate::plan::flat_fields::FlatSubFieldStep::Leaf(_));
+        state.current = match step {
+            crate::plan::flat_fields::FlatSubFieldStep::Zst => JsPlace::Unit(jsast::undefined()),
+            crate::plan::flat_fields::FlatSubFieldStep::Leaf(key) => JsPlace::Field {
+                base,
+                name: crate::plan::flat_fields::FlatFieldsPlan::sub_field_key(&prefix, &key),
+            },
+            crate::plan::flat_fields::FlatSubFieldStep::NestedSub(sub_prefix) => {
+                JsPlace::FlatFieldsSub {
+                    base,
+                    prefix: crate::plan::flat_fields::FlatFieldsPlan::sub_field_key(
+                        &prefix,
+                        &sub_prefix,
+                    ),
+                    ty: field_ty,
+                }
+            }
+        };
+        state.meta = if is_leaf && self.is_smi_u32_field(ty, field) {
+            PlaceMeta::SmiU32Field
+        } else {
+            PlaceMeta::Plain
+        };
+        state.ty = field_ty;
+        state.variant = None;
+        Ok(())
+    }
+
     fn step_pod_flat_field(
         &mut self,
         field: u32,
         field_ty: TypeId,
-        state: &mut WalkState,
+        state: &mut WalkState<'_>,
     ) -> Res<()> {
         let Some(layout) = self.pod_flat_layout(state.ty) else {
             return Err(decline(
@@ -1153,7 +1632,7 @@ impl<'a> JsCx<'a> {
         variant: u32,
         carried: DerefCarry,
         prev_meta: PlaceMeta,
-        state: &mut WalkState,
+        state: &mut WalkState<'_>,
     ) {
         state.variant = Some(variant);
         state.carry = carried;

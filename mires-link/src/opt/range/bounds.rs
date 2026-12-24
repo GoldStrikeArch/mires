@@ -5,10 +5,13 @@ use std::num::NonZeroU128;
 
 use crate::analysis::effects::Purity as EffectsPurity;
 use crate::analysis::heap::is_global_vec_ty;
-use crate::jir::repr::{Func, Op, OpKind, RBlockId, RCallee, ValueId};
+use crate::jir::interns::Interns;
+use crate::jir::repr::{CellId, Func, Op, OpKind, Proj, RBlockId, RCallee, Root, ValueId};
 use crate::jir::semantic::{
-    BinaryOp, CallSemantic, CastKind, ConstTree, DefinitionId, DropGlue, TypeId,
+    BinaryOp, CallSemantic, CastKind, ConstTree, DefinitionId, DropGlue, StandardOperation, TypeId,
+    UnaryOp,
 };
+use crate::jir::types::{FieldIdx, TypeKind};
 use crate::jir::TypeTable;
 use crate::lower::fuse::{op_purity, Purity};
 
@@ -18,11 +21,15 @@ use super::super::witness::{
     SubOffset, SumBaseRel,
 };
 use super::domain::ActiveFacts;
-use super::gvn::LenOrigin;
+use super::gvn::{
+    is_vec_non_dropping_len_mut_call, is_vec_push_call, type_may_contain_vec, LenOrigin,
+};
 use super::iv::width_max;
+use super::metadata::same_slice_or_str_pointer;
 use super::{
-    is_vec_len_preserving_call, Analysis, Bound, Direction, DownwardOrigin, LocalElemBound, OpSite,
-    RangeInputs, Rel, Site,
+    is_slice_pointer, is_vec_len_preserving_call, peeled_desc, Analysis, Bound, Direction,
+    DownwardOrigin, LocalElemBound, OpSite, PlaceBase, PlaceInfo, PlaceStep, RangeInputs, Rel,
+    Site, VecRootKey,
 };
 
 impl Site {
@@ -35,6 +42,70 @@ impl Site {
             Site::Assert { block, cond, .. } => GuardSite { block, cond },
         }
     }
+}
+
+/// Strictly non-mutating, non-resizing compiler intrinsics whose execution cannot alter any
+/// `Vec`/slice length or container header (shared across `opt/range/bounds.rs` and `opt/range/gvn.rs`).
+pub(super) fn is_len_preserving_intrinsic(name: &str) -> bool {
+    matches!(
+        name,
+        "rotate_left"
+            | "rotate_right"
+            | "wrapping_add"
+            | "wrapping_sub"
+            | "wrapping_mul"
+            | "saturating_add"
+            | "saturating_sub"
+            | "unchecked_add"
+            | "unchecked_sub"
+            | "unchecked_mul"
+            | "unchecked_div"
+            | "unchecked_rem"
+            | "unchecked_shl"
+            | "unchecked_shr"
+            | "exact_div"
+            | "disjoint_bitor"
+            | "add_with_overflow"
+            | "sub_with_overflow"
+            | "mul_with_overflow"
+            | "integer_min"
+            | "integer_max"
+            | "ctlz"
+            | "ctlz_nonzero"
+            | "cttz"
+            | "cttz_nonzero"
+            | "ctpop"
+            | "bswap"
+            | "bitreverse"
+            | "aggregate_raw_ptr"
+            | "offset"
+            | "arith_offset"
+            | "ptr_offset_from"
+            | "ptr_offset_from_unsigned"
+            | "ptr_metadata"
+            | "ptr_mask"
+            | "ptr_guaranteed_cmp"
+            | "slice_get_unchecked"
+            | "read_via_copy"
+            | "transmute"
+            | "transmute_unchecked"
+            | "likely"
+            | "unlikely"
+            | "assume"
+            | "black_box"
+            | "cold_path"
+            | "select_unpredictable"
+            | "caller_location"
+            | "size_of"
+            | "min_align_of"
+            | "align_of"
+            | "size_of_val"
+            | "min_align_of_val"
+            | "align_of_val"
+            | "assert_inhabited"
+            | "assert_zero_valid"
+            | "assert_mem_uninitialized_valid"
+    )
 }
 
 impl Analysis {
@@ -104,9 +175,17 @@ impl Analysis {
             }
         }
 
-        // 2. Symbolic: a dominating fact over the same base against the same length term.
+        // 2. Symbolic: a dominating fact over the same base against the same length term (or same
+        // `VecRootKey` when `vec` is mutated elsewhere in the function but untouched or
+        // monotonically pushed along every path from `fact.site` to `site`).
         let (base, k_index) = self.peel(func, table, block, idx);
+        let idx_sub = self.extract_const_sub(func, table, idx);
         let length_term = self.canon(len);
+        let len_rk = self
+            .vec_len_root
+            .get(&len)
+            .copied()
+            .or_else(|| raw_len.and_then(|rl| self.vec_len_root.get(&rl).copied()));
         for &fact_index in active_facts.iter() {
             let fact = &self.facts[fact_index];
             if fact.synthetic_interval_only {
@@ -115,7 +194,17 @@ impl Analysis {
             let Bound::Value(fact_y) = fact.y else {
                 continue;
             };
-            if self.canon(fact_y) != length_term {
+            let same_canon_len = self.canon(fact_y) == length_term;
+            let matched_root = len_rk.filter(|&rk| self.vec_len_root.get(&fact_y) == Some(&rk));
+            if !same_canon_len && matched_root.is_none() {
+                continue;
+            }
+            let rhs_reread =
+                raw_len.is_none_or(|rl| !self.same_ssa_scalar(func, table, fact_y, rl));
+            if rhs_reread
+                && (!same_canon_len || matched_root.is_some_and(|rk| rk.field_count() >= 2))
+                && !self.witness_same_vec_container_root(ctx, fact_y, raw_len.unwrap_or(len))
+            {
                 continue;
             }
             let mut same_base_vx: Option<ValueId> = None;
@@ -140,6 +229,12 @@ impl Analysis {
                         } else {
                             None
                         }
+                    } else if fact.rel == Rel::Lt
+                        && idx_sub.is_some()
+                        && idx_sub == self.extract_const_sub(func, table, vx)
+                    {
+                        same_base_vx = Some(vx);
+                        Some((0, 0))
                     } else if let (Some(iv_idx), Some(iv_fact)) = (
                         self.interval_under(idx, &active_facts, &active_ne),
                         self.interval_under(vx, &active_facts, &active_ne),
@@ -166,8 +261,6 @@ impl Analysis {
             let Some((offset_index, offset_fact)) = offsets else {
                 continue;
             };
-            let rhs_reread =
-                raw_len.is_none_or(|rl| !self.same_ssa_scalar(func, table, fact_y, rl));
             let lhs_reread = same_base_vx.is_some_and(|vx| {
                 raw_cond_operands.is_none_or(|(ri, _)| {
                     !self.same_ssa_scalar(
@@ -178,8 +271,15 @@ impl Analysis {
                     )
                 })
             });
-            if (rhs_reread || lhs_reread) && self.effect_between(ctx, fact.site, block, index) {
-                continue;
+            if lhs_reread {
+                if self.effect_between(ctx, fact.site, block, index, None, false) {
+                    continue;
+                }
+            } else if rhs_reread {
+                let target_rk = matched_root.or(len_rk);
+                if self.effect_between(ctx, fact.site, block, index, target_rk, true) {
+                    continue;
+                }
             }
             return Some((
                 idx,
@@ -193,12 +293,18 @@ impl Analysis {
             ));
         }
 
-        // 2b. Downward-monotone loop parameter bound (`base` is a downward-monotone param <= or <
-        // `length_term`, e.g. `while j > 0 { a[j - 1]; a[j]; j -= 1; }` or `while k > 0 { k -= 1; a[k]; }`).
+        // 2b. Downward-monotone / loop-invariant upper-bounded loop parameter (`base` is bounded
+        // <= or < `length_term`, or `(param - sub_k) < length_term`, or the same `VecRootKey` with
+        // no length-shrinking effect between).
         if let Some(dl) = self.prove_downward_loop(
-            block,
+            ctx,
+            site,
+            idx,
             (base, k_index),
+            len,
+            raw_len,
             length_term,
+            len_rk,
             ActiveFacts {
                 facts: &active_facts,
                 ne_facts: &active_ne,
@@ -249,19 +355,105 @@ impl Analysis {
         None
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal downward/invariant loop-bound prover threading site, length root, and active facts"
+    )]
     fn prove_downward_loop(
         &self,
-        block: RBlockId,
+        ctx: RangeInputs<'_>,
+        site: OpSite,
+        idx: ValueId,
         (base, k_index): (ValueId, i128),
+        len: ValueId,
+        raw_len: Option<ValueId>,
         length_term: ValueId,
+        len_rk: Option<VecRootKey>,
         active: ActiveFacts<'_>,
         deleted: &BTreeSet<OpSite>,
     ) -> Option<BoundsFact> {
+        if self.downward_bounds.is_empty() {
+            return None;
+        }
+        let block = site.block;
+        let index = site.index;
+        let func = ctx.func;
+        let table = ctx.table;
+        let idx_peeled = self.peel_transparent_int(func, table, idx);
+        let idx_sub_peeled = self
+            .downward_bounds
+            .iter()
+            .any(|db| db.sub_k > 0)
+            .then(|| self.extract_const_sub_peeled(func, table, ctx.interns, idx))
+            .flatten();
         for db in &self.downward_bounds {
-            if db.param != base || db.len_canon != length_term {
+            if db.sub_k > 0 {
+                if idx_sub_peeled != Some((db.param, db.sub_k, db.param_bits)) {
+                    continue;
+                }
+            } else if db.param != base && !(k_index == 0 && idx_peeled == db.param) {
+                continue;
+            }
+            let same_canon_len = db.len_canon == length_term;
+            let matched_root = len_rk.filter(|&rk| self.vec_len_root.get(&db.len_val) == Some(&rk));
+            if !same_canon_len && matched_root.is_none() {
                 continue;
             }
             if !self.doms.dominates(db.header, block) {
+                continue;
+            }
+            let rhs_reread =
+                raw_len.is_none_or(|rl| !self.same_ssa_scalar(func, table, db.len_val, rl));
+            if rhs_reread {
+                if (!same_canon_len || matched_root.is_some_and(|rk| rk.field_count() >= 2))
+                    && !self.witness_same_vec_container_root(
+                        ctx,
+                        db.len_val,
+                        raw_len.unwrap_or(len),
+                    )
+                {
+                    continue;
+                }
+                let len_site = match self.defs[db.len_val] {
+                    Some(def_site) => Site::Assert {
+                        block: def_site.block,
+                        index: def_site.index,
+                        cond: db.len_val,
+                    },
+                    None => Site::Edge {
+                        target: self.def_blocks[db.len_val],
+                        cond: db.len_val,
+                    },
+                };
+                if self.effect_between(ctx, len_site, block, index, matched_root.or(len_rk), true) {
+                    continue;
+                }
+            }
+            if db.sub_k > 0 {
+                let DownwardOrigin::EntryFact { site, rel: Rel::Lt } = db.origin else {
+                    continue;
+                };
+                let guard = match site {
+                    Site::Edge { .. } => Some(site.guard()),
+                    Site::Assert {
+                        block: fb,
+                        index: fi,
+                        ..
+                    } => (!deleted.contains(&OpSite {
+                        block: fb,
+                        index: fi,
+                    }))
+                    .then_some(site.guard()),
+                };
+                if let Some(guard) = guard {
+                    return Some(BoundsFact::DownwardLoop {
+                        header: db.header,
+                        param: db.witness_param,
+                        guard,
+                        sub_offset: db.sub_k,
+                        strict: true,
+                    });
+                }
                 continue;
             }
             let (strict, witness_guard) = match db.origin {
@@ -322,7 +514,7 @@ impl Analysis {
                 if let Ok(sub_offset) = u128::try_from(-k_index) {
                     return Some(BoundsFact::DownwardLoop {
                         header: db.header,
-                        param: db.param,
+                        param: db.witness_param,
                         guard,
                         sub_offset,
                         strict,
@@ -603,7 +795,7 @@ impl Analysis {
         }
     }
 
-    fn peel_copy(&self, func: &Func, mut v: ValueId) -> ValueId {
+    pub(super) fn peel_copy(&self, func: &Func, mut v: ValueId) -> ValueId {
         for _ in 0..8 {
             match self.def_kind(func, v) {
                 Some(OpKind::Copy(src) | OpKind::Move(src)) => v = *src,
@@ -620,8 +812,9 @@ impl Analysis {
         )
     }
 
-    /// Peels purely SSA value-preserving wrappers (`Copy`, `Move`, same-width unsigned `IntToInt`)
-    /// without consulting `self.canon`, preserving distinct memory/metadata re-read identities.
+    /// Peels purely SSA value-preserving wrappers (`Copy`, `Move`, same-width unsigned `IntToInt`,
+    /// and single-value non-entry block parameters, matching `WitnessCheckCx::peel`) without
+    /// consulting `self.canon`, preserving distinct memory/metadata re-read identities.
     fn peel_identity(&self, func: &Func, table: &TypeTable, mut v: ValueId) -> ValueId {
         for _ in 0..8 {
             match self.def_kind(func, v) {
@@ -638,48 +831,272 @@ impl Analysis {
                 {
                     v = *src;
                 }
+                None => {
+                    let blk = self.def_blocks[v];
+                    if blk.0 == 0 {
+                        break;
+                    }
+                    let Some(pos) = func.blocks[blk].params.iter().position(|&p| p == v) else {
+                        break;
+                    };
+                    let mut common: Option<ValueId> = None;
+                    let mut ok = true;
+                    for block in &func.blocks {
+                        for (t, args) in block.term.edges() {
+                            if t != blk {
+                                continue;
+                            }
+                            let Some(&arg) = args.get(pos) else {
+                                ok = false;
+                                break;
+                            };
+                            if arg == v {
+                                continue;
+                            }
+                            match common {
+                                None => common = Some(arg),
+                                Some(prev) if prev == arg => {}
+                                Some(_) => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if !ok {
+                            break;
+                        }
+                    }
+                    if ok {
+                        if let Some(first) = common {
+                            v = first;
+                            continue;
+                        }
+                    }
+                    break;
+                }
                 _ => break,
             }
         }
         v
     }
 
+    /// Peels SSA copies, transparent single-field integer wrappers (`Field`/`Aggregate`), and
+    /// same-width unsigned integer casts (`IntToInt` / `Transmute` / `Subtype`) without crossing
+    /// transparent unions, returning the canonical representative of the underlying unsigned value.
+    pub(super) fn peel_transparent_int(
+        &self,
+        func: &Func,
+        table: &TypeTable,
+        mut v: ValueId,
+    ) -> ValueId {
+        for _ in 0..8 {
+            let vc = self.canon(v);
+            match self.def_kind(func, vc) {
+                Some(OpKind::Copy(src) | OpKind::Move(src)) => v = *src,
+                Some(OpKind::Field {
+                    base,
+                    variant: None,
+                    field,
+                }) if self.widths[vc].is_some()
+                    && !table.crosses_transparent_union(func.values[*base].ty)
+                    && table
+                        .transparent_field(func.values[*base].ty)
+                        .is_some_and(|tf| tf.field.0 == *field)
+                    && self.widths[*base] == self.widths[vc] =>
+                {
+                    v = *base;
+                }
+                Some(OpKind::Aggregate {
+                    ty,
+                    variant: 0,
+                    active_field: None,
+                    fields,
+                }) if self.widths[vc].is_some() && !table.crosses_transparent_union(*ty) => {
+                    let Some(tf) = table.transparent_field(*ty) else {
+                        return vc;
+                    };
+                    let Some(&inner) = fields.get(tf.field.0 as usize) else {
+                        return vc;
+                    };
+                    if self.widths[inner] != self.widths[vc] {
+                        return vc;
+                    }
+                    v = inner;
+                }
+                Some(OpKind::Cast {
+                    kind: CastKind::IntToInt | CastKind::Transmute | CastKind::Subtype,
+                    v: src,
+                    from,
+                    to,
+                }) if !table.crosses_transparent_union(*from)
+                    && !table.crosses_transparent_union(*to)
+                    && matches!(
+                        (table.int_info(*from), table.int_info(*to)),
+                        (Some((false, fb)), Some((false, tb))) if fb == tb
+                    ) =>
+                {
+                    v = *src;
+                }
+                _ => return vc,
+            }
+        }
+        self.canon(v)
+    }
+
+    /// Extracts `(peel_transparent_int(l), k, bits)` when `peel_transparent_int(v)` is an
+    /// unsigned subtraction of a nonzero scalar constant `k >= 1` (`Sub`, `SubUnchecked`,
+    /// `Field(SubWithOverflow, 0)`, or `wrapping_sub` / `unchecked_sub` intrinsic).
+    pub(super) fn extract_const_sub_peeled(
+        &self,
+        func: &Func,
+        table: &TypeTable,
+        interns: Option<&Interns>,
+        v: ValueId,
+    ) -> Option<(ValueId, u128, u32)> {
+        let vc = self.peel_transparent_int(func, table, v);
+        let (l, r, ty) = match self.def_kind(func, vc)? {
+            OpKind::Binary {
+                op: BinaryOp::Sub | BinaryOp::SubUnchecked,
+                l,
+                r,
+                ty,
+            } => (*l, *r, *ty),
+            OpKind::Field {
+                base,
+                variant: None,
+                field: 0,
+            } => match self.def_kind(func, self.canon(*base))? {
+                OpKind::Binary {
+                    op: BinaryOp::SubWithOverflow,
+                    l,
+                    r,
+                    ty,
+                } => (*l, *r, *ty),
+                _ => return None,
+            },
+            OpKind::Intrinsic { name, args, .. }
+                if args.len() == 2
+                    && interns
+                        .and_then(|i| i.str(*name))
+                        .is_some_and(|n| matches!(n, "wrapping_sub" | "unchecked_sub")) =>
+            {
+                (args[0], args[1], func.values[vc].ty)
+            }
+            _ => return None,
+        };
+        let (false, bits) = table.int_info(ty)? else {
+            return None;
+        };
+        let OpKind::Const(ConstTree::Scalar { bits: raw, width }) =
+            self.def_kind(func, self.peel_transparent_int(func, table, r))?
+        else {
+            return None;
+        };
+        let k = mask(*raw, width.bytes()).min(width_max(bits));
+        if k == 0 {
+            return None;
+        }
+        Some((self.peel_transparent_int(func, table, l), k, bits))
+    }
+
+    /// Extracts `(canon(l), const_k)` when `v` is an unsigned subtraction of a scalar constant
+    /// (`Sub`, `SubUnchecked`, or `Field(SubWithOverflow, 0)`), allowing two separately computed
+    /// `id - 1` expressions to match even when `id >= 1` is not statically known.
+    fn extract_const_sub(
+        &self,
+        func: &Func,
+        table: &TypeTable,
+        v: ValueId,
+    ) -> Option<(ValueId, u128)> {
+        let vc = self.peel_identity(func, table, self.canon(v));
+        let (l, r, ty) = match self.def_kind(func, vc)? {
+            OpKind::Binary {
+                op: BinaryOp::Sub | BinaryOp::SubUnchecked,
+                l,
+                r,
+                ty,
+            } => (*l, *r, *ty),
+            OpKind::Field {
+                base,
+                variant: None,
+                field: 0,
+            } => match self.def_kind(func, self.peel_identity(func, table, self.canon(*base)))? {
+                OpKind::Binary {
+                    op: BinaryOp::SubWithOverflow,
+                    l,
+                    r,
+                    ty,
+                } => (*l, *r, *ty),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let (false, bits) = table.int_info(ty)? else {
+            return None;
+        };
+        let OpKind::Const(ConstTree::Scalar { bits: raw, width }) =
+            self.def_kind(func, self.peel_identity(func, table, self.canon(r)))?
+        else {
+            return None;
+        };
+        Some((
+            self.canon(l),
+            mask(*raw, width.bytes()).min(width_max(bits)),
+        ))
+    }
+
     /// Peels affine `+ const` / `- const` steps without consulting `self.canon`.
     fn peel_identity_affine(&self, func: &Func, table: &TypeTable, mut v: ValueId) -> ValueId {
         for _ in 0..8 {
             v = self.peel_identity(func, table, v);
-            match self.def_kind(func, v) {
-                Some(OpKind::Binary {
-                    op: BinaryOp::Add | BinaryOp::AddUnchecked,
-                    l,
-                    r,
-                    ty,
-                }) if matches!(table.int_info(*ty), Some((false, _))) => {
+            let (op, l, r, ty) = match self.def_kind(func, v) {
+                Some(OpKind::Binary { op, l, r, ty }) => (*op, *l, *r, *ty),
+                Some(OpKind::Field {
+                    base,
+                    variant: None,
+                    field: 0,
+                }) => match self.def_kind(func, self.peel_identity(func, table, *base)) {
+                    Some(OpKind::Binary {
+                        op: BinaryOp::AddWithOverflow,
+                        l,
+                        r,
+                        ty,
+                    }) => (BinaryOp::Add, *l, *r, *ty),
+                    Some(OpKind::Binary {
+                        op: BinaryOp::SubWithOverflow,
+                        l,
+                        r,
+                        ty,
+                    }) => (BinaryOp::Sub, *l, *r, *ty),
+                    _ => break,
+                },
+                _ => break,
+            };
+            if !matches!(table.int_info(ty), Some((false, _))) {
+                break;
+            }
+            match op {
+                BinaryOp::Add | BinaryOp::AddUnchecked => {
                     let lc = matches!(
-                        self.def_kind(func, self.peel_identity(func, table, *l)),
+                        self.def_kind(func, self.peel_identity(func, table, l)),
                         Some(OpKind::Const(ConstTree::Scalar { .. }))
                     );
                     let rc = matches!(
-                        self.def_kind(func, self.peel_identity(func, table, *r)),
+                        self.def_kind(func, self.peel_identity(func, table, r)),
                         Some(OpKind::Const(ConstTree::Scalar { .. }))
                     );
                     match (lc, rc) {
-                        (false, true) => v = *l,
-                        (true, false) => v = *r,
+                        (false, true) => v = l,
+                        (true, false) => v = r,
                         _ => break,
                     }
                 }
-                Some(OpKind::Binary {
-                    op: BinaryOp::Sub | BinaryOp::SubUnchecked,
-                    l,
-                    r,
-                    ty,
-                }) if matches!(table.int_info(*ty), Some((false, _))) => {
+                BinaryOp::Sub | BinaryOp::SubUnchecked => {
                     if matches!(
-                        self.def_kind(func, self.peel_identity(func, table, *r)),
+                        self.def_kind(func, self.peel_identity(func, table, r)),
                         Some(OpKind::Const(ConstTree::Scalar { .. }))
                     ) {
-                        v = *l;
+                        v = l;
                     } else {
                         break;
                     }
@@ -693,10 +1110,24 @@ impl Analysis {
     /// True when `a` and `b` denote the exact same immutable SSA scalar value (no memory/metadata
     /// re-read bridging via `self.canon`).
     fn same_ssa_scalar(&self, func: &Func, table: &TypeTable, a: ValueId, b: ValueId) -> bool {
+        self.same_ssa_scalar_at(func, table, a, b, 0)
+    }
+
+    fn same_ssa_scalar_at(
+        &self,
+        func: &Func,
+        table: &TypeTable,
+        a: ValueId,
+        b: ValueId,
+        depth: u8,
+    ) -> bool {
         let pa = self.peel_identity(func, table, a);
         let pb = self.peel_identity(func, table, b);
         if pa == pb {
             return true;
+        }
+        if depth >= 6 {
+            return false;
         }
         match (self.def_kind(func, pa), self.def_kind(func, pb)) {
             (
@@ -709,64 +1140,583 @@ impl Analysis {
                     width: wb,
                 })),
             ) => mask(*ba, wa.bytes()) == mask(*bb, wb.bytes()),
+            (
+                Some(OpKind::Unary {
+                    op: op1,
+                    v: v1,
+                    ty: t1,
+                }),
+                Some(OpKind::Unary {
+                    op: op2,
+                    v: v2,
+                    ty: t2,
+                }),
+            ) if op1 == op2 && t1 == t2 && *op1 != UnaryOp::PtrMetadata => {
+                self.same_ssa_scalar_at(func, table, *v1, *v2, depth + 1)
+            }
+            (
+                Some(OpKind::Binary {
+                    op: op1,
+                    l: l1,
+                    r: r1,
+                    ty: t1,
+                }),
+                Some(OpKind::Binary {
+                    op: op2,
+                    l: l2,
+                    r: r2,
+                    ty: t2,
+                }),
+            ) if op1 == op2 && t1 == t2 && *op1 != BinaryOp::Offset => {
+                self.same_ssa_scalar_at(func, table, *l1, *l2, depth + 1)
+                    && self.same_ssa_scalar_at(func, table, *r1, *r2, depth + 1)
+            }
+            (
+                Some(OpKind::Cast {
+                    kind: k1,
+                    v: v1,
+                    from: f1,
+                    to: t1,
+                }),
+                Some(OpKind::Cast {
+                    kind: k2,
+                    v: v2,
+                    from: f2,
+                    to: t2,
+                }),
+            ) if k1 == k2
+                && f1 == f2
+                && t1 == t2
+                && matches!(
+                    k1,
+                    CastKind::IntToInt | CastKind::Transmute | CastKind::Subtype
+                )
+                && table.int_info(*f1).is_some()
+                && table.int_info(*t1).is_some()
+                && !table.crosses_transparent_union(*f1)
+                && !table.crosses_transparent_union(*t1) =>
+            {
+                self.same_ssa_scalar_at(func, table, *v1, *v2, depth + 1)
+            }
+            (
+                Some(OpKind::Field {
+                    base: b1,
+                    variant: None,
+                    field: f1,
+                }),
+                Some(OpKind::Field {
+                    base: b2,
+                    variant: None,
+                    field: f2,
+                }),
+            ) if f1 == f2
+                && self.widths[pa].is_some()
+                && ((table
+                    .transparent_field(func.values[*b1].ty)
+                    .is_some_and(|tf| tf.field.0 == *f1)
+                    && table
+                        .transparent_field(func.values[*b2].ty)
+                        .is_some_and(|tf| tf.field.0 == *f2))
+                    || (*f1 == 0
+                        && matches!(
+                            (
+                                self.def_kind(func, self.peel_identity(func, table, *b1)),
+                                self.def_kind(func, self.peel_identity(func, table, *b2)),
+                            ),
+                            (
+                                Some(OpKind::Binary {
+                                    op: o1 @ (BinaryOp::AddWithOverflow
+                                        | BinaryOp::SubWithOverflow
+                                        | BinaryOp::MulWithOverflow),
+                                    ..
+                                }),
+                                Some(OpKind::Binary { op: o2, .. }),
+                            ) if o1 == o2
+                        ))) =>
+            {
+                self.same_ssa_scalar_at(func, table, *b1, *b2, depth + 1)
+            }
             _ => false,
         }
     }
 
-    /// Whether an op that may observe or write memory sits on a path from the fact's
-    /// establishment to the assert that does not re-establish the fact on the way.
-    ///
-    /// Keeps opaque calls (`Foreign`, `Indirect`, `Virtual`, `Host`, `Runtime`, and
-    /// `CallSemantic::Ordinary` calls without a `Const`/`Read` effects summary) blocking, while
-    /// allowing operations that provably cannot observe or invalidate SSA scalar/slice-length
-    /// facts (`Drop(None)`, `CellAlloc`, non-Vec `CellStore`/`StoreThrough`/`SetField`/
-    /// `SetDiscriminant`, `Materialize`, `Convert`, length-preserving standard ops, and direct
-    /// ordinary calls/drops proven `Purity::Const | Purity::Read` by `analysis::effects`).
-    fn effect_between(
+    /// Checks whether `opt/witness/value_equiv.rs::same_length_value` accepts `a` and `b` as
+    /// referring to the same `Vec` container root, ensuring emitted witnesses always verify under
+    /// `MIRES_WITNESS_STRICT=1`.
+    pub(super) fn witness_same_vec_container_root(
         &self,
         ctx: RangeInputs<'_>,
-        site: Site,
-        block: RBlockId,
-        index: usize,
+        a: ValueId,
+        b: ValueId,
+    ) -> bool {
+        let func = ctx.func;
+        let table = ctx.table;
+        if self.witness_same_ssa_value(ctx, a, b, 0) {
+            return true;
+        }
+        let is_len_like = |v: ValueId| {
+            let p = self.peel_identity(func, table, v);
+            match self.def_kind(func, p) {
+                Some(OpKind::Unary {
+                    op: UnaryOp::PtrMetadata,
+                    ..
+                }) => true,
+                Some(OpKind::Call {
+                    semantic:
+                        CallSemantic::Standard(StandardOperation::VecLen | StandardOperation::StrLen),
+                    ..
+                }) => true,
+                Some(OpKind::Field { base, .. }) => func
+                    .values
+                    .get(*base)
+                    .is_some_and(|d| is_global_vec_ty(table, d.ty)),
+                Some(OpKind::Deref(ptr)) => matches!(
+                    self.def_kind(func, self.peel_identity(func, table, *ptr)),
+                    Some(OpKind::BorrowView { .. } | OpKind::RawView { .. })
+                ),
+                _ => false,
+            }
+        };
+        if !is_len_like(a) || !is_len_like(b) {
+            return false;
+        }
+        match (
+            self.witness_vec_container_root(ctx, a),
+            self.witness_vec_container_root(ctx, b),
+        ) {
+            (Some(ra), Some(rb)) if ra.steps == rb.steps => match (ra.base, rb.base) {
+                (WitnessRoot::Cell(ca), WitnessRoot::Cell(cb)) => ca == cb,
+                (WitnessRoot::Value(va), WitnessRoot::Value(vb)) => {
+                    self.witness_same_ssa_value(ctx, va, vb, 0)
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn witness_peel_slice(&self, ctx: RangeInputs<'_>, slice: ValueId) -> Result<ValueId, ValueId> {
+        let func = ctx.func;
+        let table = ctx.table;
+        let mut cur = self.peel_identity(func, table, slice);
+        for _ in 0..8 {
+            let Some(cur_ty) = func.values.get(cur).map(|d| d.ty) else {
+                break;
+            };
+            match self.def_kind(func, cur) {
+                Some(OpKind::SliceView { len, .. }) => {
+                    return Ok(self.peel_identity(func, table, *len));
+                }
+                Some(OpKind::Aggregate { ty, fields, .. })
+                    if fields.len() == 2 && is_slice_pointer(table, *ty) =>
+                {
+                    return Ok(self.peel_identity(func, table, fields[1]));
+                }
+                Some(OpKind::Intrinsic { name, args, .. })
+                    if args.len() == 2
+                        && is_slice_pointer(table, cur_ty)
+                        && ctx
+                            .interns
+                            .is_some_and(|i| i.str(*name) == Some("aggregate_raw_ptr")) =>
+                {
+                    return Ok(self.peel_identity(func, table, args[1]));
+                }
+                Some(OpKind::Intrinsic { name, args, .. })
+                    if args.len() == 1
+                        && ctx.interns.is_some_and(|i| {
+                            matches!(i.str(*name), Some("transmute" | "transmute_unchecked"))
+                        })
+                        && same_slice_or_str_pointer(table, cur_ty, func.values[args[0]].ty) =>
+                {
+                    cur = self.peel_identity(func, table, args[0]);
+                }
+                Some(
+                    OpKind::BorrowView {
+                        root: Root::Value(inner),
+                        path,
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Value(inner),
+                        path,
+                        ..
+                    },
+                ) if path.as_slice() == [Proj::Deref]
+                    && is_slice_pointer(table, cur_ty)
+                    && is_slice_pointer(table, func.values[*inner].ty) =>
+                {
+                    cur = self.peel_identity(func, table, *inner);
+                }
+                Some(OpKind::Cast {
+                    kind:
+                        CastKind::PtrToPtr
+                        | CastKind::PointerCoercion
+                        | CastKind::Subtype
+                        | CastKind::Transmute,
+                    v: inner,
+                    from,
+                    to,
+                }) if same_slice_or_str_pointer(table, *to, *from) => {
+                    cur = self.peel_identity(func, table, *inner);
+                }
+                _ => break,
+            }
+        }
+        Err(cur)
+    }
+
+    fn witness_vec_container_root(
+        &self,
+        ctx: RangeInputs<'_>,
+        v: ValueId,
+    ) -> Option<WitnessContainerRoot> {
+        let func = ctx.func;
+        let table = ctx.table;
+        let is_ref = |val: ValueId| {
+            func.values.get(val).is_some_and(|d| {
+                matches!(
+                    peeled_desc(table, d.ty).map(|td| &td.kind),
+                    Some(TypeKind::Reference { .. } | TypeKind::RawPointer { .. })
+                )
+            })
+        };
+        let mut cur = self.peel_identity(func, table, v);
+        let mut strip_trailing_vec_field = false;
+        // Phase 1: peel length/slice wrappers to reach the `Vec` value or `&[mut] Vec` reference.
+        for _ in 0..8 {
+            match self.def_kind(func, cur) {
+                Some(OpKind::Unary {
+                    op: UnaryOp::PtrMetadata,
+                    v: slice,
+                    ..
+                }) => {
+                    cur = match self.witness_peel_slice(ctx, *slice) {
+                        Ok(len) => len,
+                        Err(root) => root,
+                    };
+                    continue;
+                }
+                Some(OpKind::Call {
+                    semantic:
+                        CallSemantic::Standard(
+                            StandardOperation::VecLen
+                            | StandardOperation::VecAsSlice
+                            | StandardOperation::NativeVecAsSlice
+                            | StandardOperation::VecAsMutSlice
+                            | StandardOperation::NativeVecAsMutSlice
+                            | StandardOperation::StrLen,
+                        ),
+                    args,
+                    ..
+                }) => {
+                    cur = self.peel_identity(func, table, *args.first()?);
+                    continue;
+                }
+                Some(OpKind::Field { base, .. })
+                    if func
+                        .values
+                        .get(*base)
+                        .is_some_and(|d| is_global_vec_ty(table, d.ty)) =>
+                {
+                    cur = self.peel_identity(func, table, *base);
+                    continue;
+                }
+                Some(OpKind::Deref(ptr)) if !is_ref(cur) => {
+                    cur = self.peel_identity(func, table, *ptr);
+                    strip_trailing_vec_field = true;
+                    break;
+                }
+                Some(OpKind::Cast {
+                    kind:
+                        kind @ (CastKind::PointerCoercion
+                        | CastKind::PtrToPtr
+                        | CastKind::Subtype
+                        | CastKind::Transmute),
+                    v: inner,
+                    from,
+                    to,
+                }) if same_slice_or_str_pointer(table, *to, *from)
+                    || *kind == CastKind::PointerCoercion =>
+                {
+                    cur = self.peel_identity(func, table, *inner);
+                    continue;
+                }
+                _ => break,
+            }
+        }
+        // Phase 2: canonicalize flat and chained `BorrowView`/`Deref`/`Field`/`CellLoad` paths
+        // with exact field indices preserved.
+        let mut expect_ref = strip_trailing_vec_field || is_ref(cur);
+        let mut rev_steps: Vec<PlaceStep> = Vec::new();
+        for _ in 0..16 {
+            match self.def_kind(func, cur) {
+                Some(OpKind::BorrowView { root, path, .. }) if expect_ref => {
+                    let eff_path = if strip_trailing_vec_field {
+                        let Some(trimmed) = strip_final_vec_field_proj(func, table, *root, path)
+                        else {
+                            break;
+                        };
+                        strip_trailing_vec_field = false;
+                        trimmed
+                    } else {
+                        path.as_slice()
+                    };
+                    if !eff_path
+                        .iter()
+                        .all(|p| matches!(p, Proj::Deref | Proj::Field { .. }))
+                    {
+                        break;
+                    }
+                    match *root {
+                        Root::Cell(c) => {
+                            for p in eff_path.iter().rev() {
+                                match p {
+                                    Proj::Deref => rev_steps.push(PlaceStep::Deref),
+                                    Proj::Field { field, .. } => {
+                                        rev_steps.push(PlaceStep::Field(*field));
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            rev_steps.reverse();
+                            return Some(WitnessContainerRoot {
+                                base: WitnessRoot::Cell(c),
+                                steps: rev_steps,
+                            });
+                        }
+                        Root::Value(inner) => {
+                            if matches!(eff_path.first(), Some(Proj::Deref)) {
+                                for p in eff_path[1..].iter().rev() {
+                                    match p {
+                                        Proj::Deref => rev_steps.push(PlaceStep::Deref),
+                                        Proj::Field { field, .. } => {
+                                            rev_steps.push(PlaceStep::Field(*field));
+                                        }
+                                        _ => break,
+                                    }
+                                }
+                                cur = self.peel_identity(func, table, inner);
+                                expect_ref = true;
+                            } else {
+                                for p in eff_path.iter().rev() {
+                                    match p {
+                                        Proj::Deref => rev_steps.push(PlaceStep::Deref),
+                                        Proj::Field { field, .. } => {
+                                            rev_steps.push(PlaceStep::Field(*field));
+                                        }
+                                        _ => break,
+                                    }
+                                }
+                                cur = self.peel_identity(func, table, inner);
+                                expect_ref = false;
+                            }
+                            continue;
+                        }
+                    }
+                }
+                Some(OpKind::Deref(ptr)) if !strip_trailing_vec_field => {
+                    if expect_ref {
+                        rev_steps.push(PlaceStep::Deref);
+                    }
+                    cur = self.peel_identity(func, table, *ptr);
+                    expect_ref = true;
+                    continue;
+                }
+                Some(OpKind::Field {
+                    base,
+                    variant: None,
+                    field,
+                }) if !expect_ref && !strip_trailing_vec_field => {
+                    rev_steps.push(PlaceStep::Field(*field));
+                    cur = self.peel_identity(func, table, *base);
+                    continue;
+                }
+                Some(OpKind::CellLoad(c)) if !strip_trailing_vec_field => {
+                    if expect_ref {
+                        rev_steps.push(PlaceStep::Deref);
+                    }
+                    rev_steps.reverse();
+                    return Some(WitnessContainerRoot {
+                        base: WitnessRoot::Cell(*c),
+                        steps: rev_steps,
+                    });
+                }
+                Some(OpKind::Cast {
+                    kind:
+                        kind @ (CastKind::PointerCoercion
+                        | CastKind::PtrToPtr
+                        | CastKind::Subtype
+                        | CastKind::Transmute),
+                    v: inner,
+                    from,
+                    to,
+                }) if !strip_trailing_vec_field
+                    && (same_slice_or_str_pointer(table, *to, *from)
+                        || *kind == CastKind::PointerCoercion) =>
+                {
+                    cur = self.peel_identity(func, table, *inner);
+                    continue;
+                }
+                _ => break,
+            }
+        }
+        if expect_ref {
+            rev_steps.push(PlaceStep::Deref);
+        }
+        rev_steps.reverse();
+        Some(WitnessContainerRoot {
+            base: WitnessRoot::Value(cur),
+            steps: rev_steps,
+        })
+    }
+
+    fn witness_same_ssa_value(
+        &self,
+        ctx: RangeInputs<'_>,
+        a: ValueId,
+        b: ValueId,
+        depth: usize,
+    ) -> bool {
+        let func = ctx.func;
+        let table = ctx.table;
+        let pa = self.peel_identity(func, table, a);
+        let pb = self.peel_identity(func, table, b);
+        if pa == pb {
+            return true;
+        }
+        if depth >= 6 {
+            return false;
+        }
+        match (self.def_kind(func, pa), self.def_kind(func, pb)) {
+            (
+                Some(OpKind::Const(ConstTree::Scalar {
+                    bits: ba,
+                    width: wa,
+                })),
+                Some(OpKind::Const(ConstTree::Scalar {
+                    bits: bb,
+                    width: wb,
+                })),
+            ) => mask(*ba, wa.bytes()) == mask(*bb, wb.bytes()),
+            (
+                Some(OpKind::Unary { op: op1, v: v1, .. }),
+                Some(OpKind::Unary { op: op2, v: v2, .. }),
+            ) if op1 == op2 => self.witness_same_ssa_value(ctx, *v1, *v2, depth + 1),
+            (
+                Some(OpKind::Binary {
+                    op: op1,
+                    l: l1,
+                    r: r1,
+                    ty: t1,
+                }),
+                Some(OpKind::Binary {
+                    op: op2,
+                    l: l2,
+                    r: r2,
+                    ty: t2,
+                }),
+            ) if op1 == op2 && t1 == t2 => {
+                self.witness_same_ssa_value(ctx, *l1, *l2, depth + 1)
+                    && self.witness_same_ssa_value(ctx, *r1, *r2, depth + 1)
+            }
+            (
+                Some(OpKind::Cast {
+                    kind: k1,
+                    v: v1,
+                    from: f1,
+                    to: t1,
+                }),
+                Some(OpKind::Cast {
+                    kind: k2,
+                    v: v2,
+                    from: f2,
+                    to: t2,
+                }),
+            ) if k1 == k2 && f1 == f2 && t1 == t2 => {
+                self.witness_same_ssa_value(ctx, *v1, *v2, depth + 1)
+            }
+            (
+                Some(OpKind::Field {
+                    base: b1,
+                    variant: v1,
+                    field: f1,
+                }),
+                Some(OpKind::Field {
+                    base: b2,
+                    variant: v2,
+                    field: f2,
+                }),
+            ) if v1 == v2 && f1 == f2 => self.witness_same_ssa_value(ctx, *b1, *b2, depth + 1),
+            (Some(OpKind::Deref(p1)), Some(OpKind::Deref(p2))) => {
+                self.witness_same_ssa_value(ctx, *p1, *p2, depth + 1)
+            }
+            (Some(OpKind::CellLoad(c1)), Some(OpKind::CellLoad(c2))) => c1 == c2,
+            (
+                Some(OpKind::BorrowView {
+                    root: r1, path: p1, ..
+                }),
+                Some(OpKind::BorrowView {
+                    root: r2, path: p2, ..
+                }),
+            )
+            | (
+                Some(OpKind::RawView {
+                    root: r1, path: p1, ..
+                }),
+                Some(OpKind::RawView {
+                    root: r2, path: p2, ..
+                }),
+            ) => {
+                let roots_eq = match (r1, r2) {
+                    (Root::Cell(c1), Root::Cell(c2)) => c1 == c2,
+                    (Root::Value(v1), Root::Value(v2)) => {
+                        self.witness_same_ssa_value(ctx, *v1, *v2, depth + 1)
+                    }
+                    _ => false,
+                };
+                roots_eq && p1 == p2
+            }
+            (
+                Some(OpKind::SliceView { ptr: p1, len: l1 }),
+                Some(OpKind::SliceView { ptr: p2, len: l2 }),
+            ) => {
+                self.witness_same_ssa_value(ctx, *p1, *p2, depth + 1)
+                    && self.witness_same_ssa_value(ctx, *l1, *l2, depth + 1)
+            }
+            (
+                Some(OpKind::Call {
+                    semantic: CallSemantic::Standard(op1),
+                    args: a1,
+                    ..
+                }),
+                Some(OpKind::Call {
+                    semantic: CallSemantic::Standard(op2),
+                    args: a2,
+                    ..
+                }),
+            ) if op1 == op2 && a1.len() == a2.len() => a1
+                .iter()
+                .zip(a2.iter())
+                .all(|(&x, &y)| self.witness_same_ssa_value(ctx, x, y, depth + 1)),
+            _ => false,
+        }
+    }
+
+    fn op_is_len_safe(
+        &self,
+        ctx: RangeInputs<'_>,
+        op: &Op,
+        target_rk: Option<VecRootKey>,
+        allow_monotone_push: bool,
     ) -> bool {
         let func = ctx.func;
         let table = ctx.table;
         let interns = ctx.interns;
         let effects = ctx.effects;
-        let (start, from) = match site {
-            Site::Edge { target, .. } => (target, 0usize),
-            Site::Assert {
-                block, index: at, ..
-            } => (block, at + 1),
-        };
         let is_pure_intrinsic = |kind: &OpKind| match kind {
-            OpKind::Intrinsic { name, .. } => interns.and_then(|i| i.str(*name)).is_some_and(|n| {
-                matches!(
-                    n,
-                    "rotate_left"
-                        | "rotate_right"
-                        | "wrapping_add"
-                        | "wrapping_sub"
-                        | "wrapping_mul"
-                        | "saturating_add"
-                        | "saturating_sub"
-                        | "disjoint_bitor"
-                        | "add_with_overflow"
-                        | "sub_with_overflow"
-                        | "mul_with_overflow"
-                        | "ctlz"
-                        | "cttz"
-                        | "ctpop"
-                        | "bswap"
-                        | "bitreverse"
-                        | "aggregate_raw_ptr"
-                        | "offset"
-                        | "arith_offset"
-                        | "slice_get_unchecked"
-                        | "transmute"
-                        | "transmute_unchecked"
-                )
-            }),
+            OpKind::Intrinsic { name, .. } => interns
+                .and_then(|i| i.str(*name))
+                .is_some_and(is_len_preserving_intrinsic),
             _ => false,
         };
         let is_read_only_callee = |link_name| {
@@ -775,7 +1725,34 @@ impl Analysis {
                 .and_then(|(i, e)| e.callee(i, link_name))
                 .is_some_and(|summary| summary.purity <= EffectsPurity::Read)
         };
-        let is_len_safe_op = |op: &Op| match &op.kind {
+        let is_program_monotone_vec = allow_monotone_push
+            && target_rk.is_some_and(|trk| {
+                !trk.has_inner_deref()
+                    && ctx.arena_facts.is_some_and(|af| {
+                        self.vec_root_elem_def
+                            .get(&trk)
+                            .is_some_and(|def| af.monotone_len_vecs.contains(def))
+                    })
+            });
+        // Whole-program `FieldEffects` non-resizing callee check: sound when `trk` has no inner
+        // deref through a mutable pointer field (direct cell, param-rooted struct field chain, or
+        // a direct SSA `&[mut] Vec<T>` reference `Value(v)/[Deref]`) and `op` neither calls
+        // external code nor resizes `trk`'s exact `Vec<T, Global>` type.
+        let target_vec_ty_for_fe = target_rk.and_then(|trk| {
+            let root_stable = !trk.has_inner_deref()
+                || (matches!(trk.base, PlaceBase::Value(_)) && trk.steps() == [PlaceStep::Deref]);
+            root_stable
+                .then(|| self.vec_root_ty.get(&trk).copied())
+                .flatten()
+        });
+        let op_is_fe_vec_resize_free = |op: &Op| -> bool {
+            let (Some(fe), Some(vty)) = (ctx.field_effects, target_vec_ty_for_fe) else {
+                return false;
+            };
+            let summary = fe.op_effect_summary(func, table, interns, op);
+            !summary.may_call_external && summary.vec_resize.is_disjoint_from(vty)
+        };
+        match &op.kind {
             OpKind::Assert { .. }
             | OpKind::Drop {
                 glue: DropGlue::None,
@@ -784,21 +1761,115 @@ impl Analysis {
             | OpKind::CellAlloc(_)
             | OpKind::SetDiscriminant { .. } => true,
             OpKind::Drop {
+                root,
                 glue: DropGlue::Direct(target),
                 ..
-            } => is_read_only_callee(target.link_name),
-            OpKind::CellStore { cell, .. } => !is_global_vec_ty(table, func.cells[*cell].ty),
-            OpKind::SetField { base, .. } => !is_global_vec_ty(table, func.values[*base].ty),
-            OpKind::StoreThrough { ptr, .. } => table
-                .pointee(func.values[*ptr].ty)
-                .is_none_or(|pt| !is_global_vec_ty(table, pt)),
+            } => {
+                is_read_only_callee(target.link_name)
+                    || ((is_program_monotone_vec || op_is_fe_vec_resize_free(op))
+                        && !matches!(
+                            (root, target_rk),
+                            (Root::Cell(c), Some(trk)) if VecRootKey::cell(*c).is_prefix_of(&trk)
+                        ))
+            }
+            OpKind::Drop {
+                root,
+                glue: DropGlue::Dynamic,
+                ..
+            } => {
+                is_program_monotone_vec
+                    && !matches!(
+                        (root, target_rk),
+                        (Root::Cell(c), Some(trk)) if VecRootKey::cell(*c).is_prefix_of(&trk)
+                    )
+            }
+            OpKind::CellStore { cell, .. } => {
+                let cty = func.cells[*cell].ty;
+                match target_rk {
+                    Some(trk) => {
+                        let ck = VecRootKey::cell(*cell);
+                        if ck.is_prefix_of(&trk) {
+                            false
+                        } else if matches!(trk.base, PlaceBase::Value(_)) {
+                            !type_may_contain_vec(table, cty, trk.has_inner_deref())
+                        } else {
+                            true
+                        }
+                    }
+                    None => !type_may_contain_vec(table, cty, true),
+                }
+            }
+            OpKind::SetField { base, field, .. } => {
+                let base_ty = func.values[*base].ty;
+                if is_global_vec_ty(table, base_ty) {
+                    return match (target_rk, self.val_place.get(base).copied()) {
+                        (Some(trk), Some(PlaceInfo::Place { key: wk, .. })) => {
+                            wk.provably_disjoint(&trk)
+                        }
+                        _ => false,
+                    };
+                }
+                let fty = table.field(base_ty, None, FieldIdx(*field)).map(|f| f.ty);
+                let include_refs = target_rk.is_none_or(|trk| trk.has_inner_deref());
+                if fty.is_some_and(|t| !type_may_contain_vec(table, t, include_refs)) {
+                    return true;
+                }
+                match (target_rk, self.val_place.get(base).copied()) {
+                    (Some(trk), Some(PlaceInfo::Place { key, .. })) => key
+                        .push_step(PlaceStep::Field(*field))
+                        .is_some_and(|wk| wk.provably_disjoint(&trk)),
+                    (Some(trk), Some(PlaceInfo::ElemPtr { vec_key })) => {
+                        vec_key.is_some_and(|wk| wk == trk || wk.provably_disjoint(&trk))
+                    }
+                    _ => false,
+                }
+            }
+            OpKind::StoreThrough { ptr, v } => {
+                if matches!(self.def_kind(func, *ptr), Some(OpKind::RawView { .. })) {
+                    return false;
+                }
+                let place = self.val_place.get(ptr).copied();
+                let Some(pointee_ty) = super::gvn::safe_store_pointee(
+                    table,
+                    func.values[*ptr].ty,
+                    func.values[*v].ty,
+                    place.is_some(),
+                ) else {
+                    return false;
+                };
+                match (target_rk, place) {
+                    (Some(trk), Some(PlaceInfo::ElemPtr { vec_key })) => {
+                        vec_key.is_some_and(|wk| wk == trk || wk.provably_disjoint(&trk))
+                            || !type_may_contain_vec(table, pointee_ty, trk.has_inner_deref())
+                            || (!self.vec_internal_mutated.contains(&trk)
+                                && op_is_fe_vec_resize_free(op))
+                    }
+                    (Some(trk), Some(PlaceInfo::Place { key: wk, .. })) => {
+                        if wk.provably_disjoint(&trk) {
+                            true
+                        } else if wk.is_prefix_of(&trk) || trk.is_prefix_of(&wk) {
+                            false
+                        } else {
+                            (!type_may_contain_vec(table, pointee_ty, trk.has_inner_deref())
+                                || op_is_fe_vec_resize_free(op))
+                                && !self.vec_internal_mutated.contains(&trk)
+                        }
+                    }
+                    (Some(trk), None) => {
+                        (!type_may_contain_vec(table, pointee_ty, trk.has_inner_deref())
+                            || op_is_fe_vec_resize_free(op))
+                            && !self.vec_internal_mutated.contains(&trk)
+                    }
+                    (None, _) => !type_may_contain_vec(table, pointee_ty, true),
+                }
+            }
             OpKind::Call {
                 callee,
                 semantic,
                 args,
                 ..
             } => {
-                is_vec_len_preserving_call(semantic)
+                if is_vec_len_preserving_call(semantic)
                     || interns.is_some_and(|i| {
                         crate::analysis::effects::classify_pure_js_string_op(
                             func, table, i, semantic, args, op.result,
@@ -811,10 +1882,78 @@ impl Analysis {
                             RCallee::Direct { link_name, .. } => is_read_only_callee(*link_name),
                             _ => false,
                         })
+                {
+                    return true;
+                }
+                if is_vec_push_call(semantic) {
+                    if allow_monotone_push {
+                        return true;
+                    }
+                    if let (Some(trk), Some(PlaceInfo::Place { key: prk, .. })) = (
+                        target_rk,
+                        args.first().and_then(|a| self.val_place.get(a).copied()),
+                    ) {
+                        return prk.provably_disjoint(&trk);
+                    }
+                    return false;
+                }
+                if is_vec_non_dropping_len_mut_call(semantic) {
+                    if is_program_monotone_vec {
+                        return true;
+                    }
+                    if let (Some(trk), Some(PlaceInfo::Place { key: mrk, .. })) = (
+                        target_rk,
+                        args.first().and_then(|a| self.val_place.get(a).copied()),
+                    ) {
+                        return mrk.provably_disjoint(&trk);
+                    }
+                    return false;
+                }
+                if op_is_fe_vec_resize_free(op) {
+                    return true;
+                }
+                is_program_monotone_vec
+                    && matches!(
+                        callee,
+                        RCallee::Direct { .. }
+                            | RCallee::Virtual { .. }
+                            | RCallee::Indirect { .. }
+                            | RCallee::Nop
+                    )
+                    && matches!(semantic, CallSemantic::Ordinary | CallSemantic::Standard(_))
             }
             kind => is_pure_intrinsic(kind),
+        }
+    }
+
+    /// Whether an op that may invalidate the re-read value sits on a path from `site` to
+    /// `(block, index)` that does not re-establish `site` on the way.
+    ///
+    /// When `target_rk` is `Some(rk)`, element writes (via `PlaceInfo::ElemPtr`), disjoint struct
+    /// field writes, disjoint `Vec` operations, and (when `allow_monotone_push` is `true`)
+    /// monotone `Vec::push` operations are proven length-preserving with respect to `rk`, while
+    /// prefix/enclosing-struct overwrites, shrinking `Vec` operations (`VecPop`/`VecClear`/
+    /// `VecTruncate`/etc.), raw-pointer writes, and opaque calls fail closed.
+    fn effect_between(
+        &self,
+        ctx: RangeInputs<'_>,
+        site: Site,
+        block: RBlockId,
+        index: usize,
+        target_rk: Option<VecRootKey>,
+        allow_monotone_push: bool,
+    ) -> bool {
+        let func = ctx.func;
+        let (start, from) = match site {
+            Site::Edge { target, .. } => (target, 0usize),
+            Site::Assert {
+                block, index: at, ..
+            } => (block, at + 1),
         };
-        let effectful = |op: &Op| op_purity(&op.kind) == Purity::Effect && !is_len_safe_op(op);
+        let effectful = |op: &Op| {
+            op_purity(&op.kind) == Purity::Effect
+                && !self.op_is_len_safe(ctx, op, target_rk, allow_monotone_push)
+        };
         let start_block = &func.blocks[start];
         if start == block {
             return start_block
@@ -887,6 +2026,50 @@ impl Analysis {
         }
         seen
     }
+}
+
+fn strip_final_vec_field_proj<'a>(
+    func: &Func,
+    table: &TypeTable,
+    root: Root,
+    path: &'a [Proj],
+) -> Option<&'a [Proj]> {
+    let last_idx = path.len().checked_sub(1)?;
+    let mut cur = match root {
+        Root::Cell(c) => func.cells.get(c)?.ty,
+        Root::Value(v) => func.values.get(v)?.ty,
+    };
+    for (idx, step) in path.iter().enumerate() {
+        if idx == last_idx {
+            return (matches!(step, Proj::Field { .. }) && is_global_vec_ty(table, cur))
+                .then_some(&path[..last_idx]);
+        }
+        match step {
+            Proj::Deref => {
+                cur = match peeled_desc(table, cur).map(|d| &d.kind) {
+                    Some(
+                        TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. },
+                    ) => *pointee,
+                    _ => return None,
+                };
+            }
+            Proj::Field { ty, .. } => cur = *ty,
+            _ => return None,
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WitnessRoot {
+    Cell(CellId),
+    Value(ValueId),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct WitnessContainerRoot {
+    base: WitnessRoot,
+    steps: Vec<PlaceStep>,
 }
 
 #[derive(Clone, Copy)]
@@ -1127,15 +2310,41 @@ impl LenChainProver<'_> {
                 .target_len
                 .is_none_or(|tl| !self.analysis.same_ssa_scalar(func, table, fy, tl));
             let lhs_reread = self.has_lhs_reread(cur, fx);
-            if (rhs_reread || lhs_reread)
-                && self.analysis.effect_between(
+            if lhs_reread {
+                if self.analysis.effect_between(
                     self.ctx,
                     fact.site,
                     self.site.block,
                     self.site.index,
-                )
-            {
-                continue;
+                    None,
+                    false,
+                ) {
+                    continue;
+                }
+            } else if rhs_reread {
+                let target_rk = self
+                    .target_len
+                    .and_then(|tl| self.analysis.vec_len_root.get(&tl).copied())
+                    .or_else(|| self.analysis.vec_len_root.get(&fy).copied());
+                if target_rk.is_some_and(|rk| rk.field_count() >= 2)
+                    && !self.analysis.witness_same_vec_container_root(
+                        self.ctx,
+                        fy,
+                        self.target_len.unwrap_or(self.length_term),
+                    )
+                {
+                    continue;
+                }
+                if self.analysis.effect_between(
+                    self.ctx,
+                    fact.site,
+                    self.site.block,
+                    self.site.index,
+                    target_rk,
+                    true,
+                ) {
+                    continue;
+                }
             }
             return Some(vec![ChainStep::Guard {
                 guard: fact.site.guard(),
@@ -1179,6 +2388,8 @@ impl LenChainProver<'_> {
                     fact.site,
                     self.site.block,
                     self.site.index,
+                    None,
+                    false,
                 )
             {
                 continue;
@@ -1413,6 +2624,8 @@ impl LenChainProver<'_> {
                         fact.site,
                         self.site.block,
                         self.site.index,
+                        None,
+                        false,
                     )
                 {
                     continue;
@@ -1429,6 +2642,8 @@ impl LenChainProver<'_> {
                             fact.site,
                             self.site.block,
                             self.site.index,
+                            None,
+                            false,
                         )
                     {
                         continue;
@@ -1626,6 +2841,8 @@ impl LenChainProver<'_> {
                     fact.site,
                     self.site.block,
                     self.site.index,
+                    None,
+                    false,
                 )
             {
                 return Some(fact.site.guard());

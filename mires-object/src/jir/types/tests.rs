@@ -1005,3 +1005,73 @@ fn js_shape_and_struct_meta_invariants_are_enforced() {
     ));
     assert!(bad_alloc.verify().is_err());
 }
+
+#[test]
+fn tagged_int_repr_and_zero_niche_u32_checked_invariants() {
+    use super::{
+        TaggedIntPayloadKind as K, TaggedIntRepr, TaggedIntVariant as V, MAX_TAGGED_INT_VARIANTS,
+    };
+
+    // Checked construction rejects invalid variant counts, Unit-with-payload, and all-unit enums.
+    assert!(V::payload(K::Unit, FieldIdx(0)).is_none());
+    assert!(V::payload(K::U32, FieldIdx(u32::from(u16::MAX) + 1)).is_none());
+    assert!(TaggedIntRepr::try_new(&[]).is_none());
+    assert!(TaggedIntRepr::try_new(&[V::payload(K::U32, FieldIdx(0)).unwrap()]).is_none());
+    assert!(TaggedIntRepr::try_new(&[V::unit(), V::unit()]).is_none());
+
+    let small2 = TaggedIntRepr::try_new(&[V::unit(), V::payload(K::I16, FieldIdx(0)).unwrap()])
+        .expect("2-variant small TaggedInt");
+    assert_eq!(small2.len(), 2);
+    assert_eq!(small2.stride(), 2);
+    assert_eq!(small2.shift(), 1);
+    assert_eq!(small2.mask(), 1);
+    assert!(!small2.is_wide32());
+    assert_eq!(small2.variant(VariantIdx(0)).unwrap().field_idx(), None);
+    assert_eq!(
+        small2.variant(VariantIdx(1)).unwrap().field_idx(),
+        Some(FieldIdx(0))
+    );
+    assert!(small2.variant(VariantIdx(2)).is_none());
+
+    let wide2 = TaggedIntRepr::try_new(&[
+        V::payload(K::U32, FieldIdx(0)).unwrap(),
+        V::payload(K::U32, FieldIdx(0)).unwrap(),
+    ])
+    .expect("2-variant wide32 TaggedInt");
+    assert_eq!(wide2.stride(), 2);
+    assert_eq!(wide2.shift(), 1);
+    assert_eq!(wide2.mask(), 1);
+    assert!(wide2.is_wide32());
+
+    let mut max_entries = [V::unit(); MAX_TAGGED_INT_VARIANTS];
+    max_entries[15] = V::payload(K::Char, FieldIdx(2)).unwrap();
+    let max_repr = TaggedIntRepr::try_new(&max_entries).expect("16-variant TaggedInt");
+    assert_eq!(max_repr.len(), 16);
+    assert_eq!(max_repr.stride(), 16);
+    assert_eq!(max_repr.shift(), 4);
+    assert_eq!(max_repr.mask(), 15);
+    assert!(!max_repr.is_wide32());
+
+    let too_many = [V::payload(K::U8, FieldIdx(0)).unwrap(); MAX_TAGGED_INT_VARIANTS + 1];
+    assert!(TaggedIntRepr::try_new(&too_many).is_none());
+
+    // ZeroNicheU32 integrates with niche_variants() and is_zero_niche_u32().
+    let zn = SpecializedEnumRepr::ZeroNicheU32 {
+        none_variant: VariantIdx(0),
+        some_variant: VariantIdx(1),
+        some_field: FieldIdx(1),
+    };
+    assert!(zn.is_zero_niche_u32());
+    assert_eq!(
+        zn.niche_variants(),
+        Some((VariantIdx(0), VariantIdx(1), FieldIdx(1)))
+    );
+    assert!(EnumRepr::from(zn).is_null_or_sentinel_niche());
+    assert!(EnumRepr::from(zn).is_zero_niche_u32());
+    assert!(!EnumRepr::from(zn).is_primitive());
+    assert_eq!(
+        EnumRepr::from(SpecializedEnumRepr::TaggedInt(wide2)).tagged_int(),
+        Some(wide2)
+    );
+    assert!(!EnumRepr::from(SpecializedEnumRepr::TaggedInt(wide2)).is_null_or_sentinel_niche());
+}

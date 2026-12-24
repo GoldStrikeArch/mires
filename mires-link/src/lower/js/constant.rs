@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use crate::jir::decline::OpClass;
-use mires_jsast::jsast::{self, Expr};
+use mires_jsast::jsast::{self, BinOp, Expr};
 use mires_jsast::ptr::{self, PtrProp};
 use mires_object::jir::origin::SourceFact;
 use mires_object::jir::semantic::{
@@ -45,6 +45,17 @@ pub fn hoisted_name(prefix: &str, key: &str) -> String {
     format!("{prefix}$h{:016x}", hash64(key))
 }
 
+fn w2_static_call_expr(bytes: &[u8], align: u64) -> Expr {
+    let elems = bytes.iter().map(|&b| jsast::num(f64::from(b))).collect();
+    shim_call(
+        ShimHelper::W2Static,
+        vec![
+            jsast::new(jsast::id("Uint8Array"), vec![jsast::array(elems)]),
+            jsast::num(align as f64),
+        ],
+    )
+}
+
 impl<'a> JsCx<'a> {
     /// A deduplicated module-level `{ $b, $o, $l }` fat-slice `&'static str` constant used when
     /// selective `&str` provenance analysis promotes `&str` to fat slices.
@@ -77,6 +88,26 @@ impl<'a> JsCx<'a> {
 
     /// A [`ConstTree`] as the JavaScript value of type `ty`.
     pub fn const_expr(&mut self, tree: &ConstTree, ty: TypeId) -> Res<Expr> {
+        if self.summary.kind == mires_object::object::ItemKind::Static && self.table.is_indirect(ty)
+        {
+            let snode = crate::analysis::ptr_world::PtrNode::Static {
+                name_hash: crate::analysis::ptr_world::static_name_hash(
+                    self.summary.key.link_name.as_str(),
+                ),
+            };
+            if self
+                .plans
+                .ptr_world()
+                .and_then(|pw| pw.node_summary(&snode))
+                .is_some_and(|s| s.world.is_world2_linear())
+            {
+                if let Some((bytes, align)) =
+                    crate::analysis::ptr_world::encode_w2_static_bytes(self.table, tree, ty)
+                {
+                    return Ok(w2_static_call_expr(&bytes, align));
+                }
+            }
+        }
         self.const_expr_at(tree, ty, 0)
     }
 
@@ -423,6 +454,9 @@ impl<'a> JsCx<'a> {
                 )
             });
         }
+        if let Some(entry) = self.flat_fields_plan().and_then(|p| p.get(table, ty)) {
+            return self.flat_fields_scalar_expr(bits, entry, depth);
+        }
         match &descriptor.kind {
             TypeKind::Bool => Ok(jsast::boolean(bits != 0)),
             TypeKind::Char => Ok(jsast::num(bits as f64)),
@@ -634,6 +668,44 @@ impl<'a> JsCx<'a> {
         }
     }
 
+    fn flat_fields_scalar_expr(
+        &self,
+        bits: u128,
+        entry: &crate::plan::flat_fields::FlatFieldsEntry,
+        depth: u32,
+    ) -> Res<Expr> {
+        match entry {
+            crate::plan::flat_fields::FlatFieldsEntry::StandaloneArray(_) => Err(decline(
+                OpClass::Constant,
+                "scalar constant of a multi-element FlatFields array",
+            )),
+            crate::plan::flat_fields::FlatFieldsEntry::FlattenedStruct(st) => {
+                if st.fields.iter().any(|f| {
+                    matches!(
+                        f,
+                        crate::plan::flat_fields::FlatStructField::UnboxedString { .. }
+                    )
+                }) {
+                    return Err(decline(
+                        OpClass::Constant,
+                        "scalar constant of a FlatFields struct with an unboxed String field",
+                    ));
+                }
+                let leaves = st.all_leaf_keys();
+                if leaves.len() == 1 {
+                    let (key, leaf_ty) = leaves.into_iter().next().expect("checked len == 1");
+                    let val = self.scalar_expr_at(bits, leaf_ty, depth + 1)?;
+                    Ok(jsast::object(vec![(key, val)]))
+                } else {
+                    Err(decline(
+                        OpClass::Constant,
+                        "scalar constant of a multi-leaf FlatFields struct",
+                    ))
+                }
+            }
+        }
+    }
+
     /// `Aggregate(fields)` at `ty`: a struct object, a tuple/array/closure array.
     fn aggregate_expr(&mut self, fields: &[ConstTree], ty: TypeId, depth: u32) -> Res<Expr> {
         let table = self.table;
@@ -646,14 +718,18 @@ impl<'a> JsCx<'a> {
         if self.heap().native_string_enabled()
             && descriptor.candidate() == mires_object::jir::types::RepresentationCandidate::String
         {
-            return Ok(jsast::object_of(vec![
-                ("s", jsast::string("")),
-                ("cap", jsast::num(0)),
-            ]));
+            return Ok(if self.heap().string_capacity_observed() {
+                jsast::object_of(vec![("s", jsast::string("")), ("cap", jsast::num(0))])
+            } else {
+                jsast::object_of(vec![("s", jsast::string(""))])
+            });
         }
         if self.heap().is_native_vec_ty(table, ty)
             && crate::analysis::heap::is_direct_global_vec_ty(table, ty)
         {
+            if let Some(layout) = self.soa_vec_layout(ty) {
+                return Ok(super::soa::empty_vec_expr(layout));
+            }
             if let Some(empty) =
                 value::empty_native_vec_expr_for_heap(table, self.interns, ty, self.heap())
             {
@@ -662,6 +738,31 @@ impl<'a> JsCx<'a> {
         }
         if let Some(layout) = self.pod_flat_layout(ty) {
             return self.pod_flat_aggregate_expr(fields, ty, layout, depth);
+        }
+        if let Some(entry) = self.flat_fields_plan().and_then(|p| p.get(table, ty)) {
+            return match entry {
+                crate::plan::flat_fields::FlatFieldsEntry::StandaloneArray(arr) => {
+                    if fields.len() != arr.len {
+                        return Err(decline(
+                            OpClass::Constant,
+                            format!(
+                                "FlatFields standalone array constant length mismatch: got {}, expected {}",
+                                fields.len(),
+                                arr.len
+                            ),
+                        ));
+                    }
+                    let mut entries = Vec::with_capacity(arr.len);
+                    for (k, tree) in arr.keys.iter().zip(fields) {
+                        entries
+                            .push((k.clone(), self.const_expr_at(tree, arr.elem_ty, depth + 1)?));
+                    }
+                    Ok(jsast::object(entries))
+                }
+                crate::plan::flat_fields::FlatFieldsEntry::FlattenedStruct(st) => {
+                    self.flat_fields_struct_const_expr(fields, ty, st, depth)
+                }
+            };
         }
         match &descriptor.kind {
             TypeKind::Adt {
@@ -789,6 +890,136 @@ impl<'a> JsCx<'a> {
                 format!("aggregate constant at a `{other:?}` type"),
             )),
         }
+    }
+
+    /// Flattens a `ConstTree::Aggregate` of a committed `FlatFieldsPlan` struct directly into
+    /// its leaf property keys (`Direct`, `FlatArray`, and recursively nested `FlatStruct`).
+    fn flat_fields_struct_const_expr(
+        &mut self,
+        fields: &[ConstTree],
+        ty: TypeId,
+        layout: &crate::plan::flat_fields::FlatStructLayout,
+        depth: u32,
+    ) -> Res<Expr> {
+        use crate::plan::flat_fields::FlatStructField;
+
+        if fields.len() != layout.fields.len() {
+            return Err(decline(
+                OpClass::Constant,
+                format!(
+                    "FlatFields struct constant field count mismatch: got {}, expected {}",
+                    fields.len(),
+                    layout.fields.len()
+                ),
+            ));
+        }
+        let mut entries = Vec::with_capacity(layout.total_js_keys);
+        for (fi, (f_spec, f_tree)) in layout.fields.iter().zip(fields).enumerate() {
+            match f_spec {
+                FlatStructField::Zst => {}
+                FlatStructField::Direct { key, ty: f_ty } => {
+                    let mut val = self.const_expr_at(f_tree, *f_ty, depth + 1)?;
+                    if self.is_smi_u32_field(ty, fi as u32) {
+                        val = JsCx::smi_i32_store(val);
+                    }
+                    entries.push((key.clone(), val));
+                }
+                FlatStructField::UnboxedString { key, .. } => match f_tree {
+                    ConstTree::Aggregate(_) | ConstTree::Unit => {
+                        entries.push((key.clone(), jsast::string("")));
+                    }
+                    ConstTree::Str(id) => {
+                        let text =
+                            self.interned_str(*id, OpClass::Constant, "unboxed string constant")?;
+                        entries.push((key.clone(), self.string_literal(text)));
+                    }
+                    _ => {
+                        return Err(decline(
+                            OpClass::Constant,
+                            "unsupported constant tree for unboxed String struct field",
+                        ));
+                    }
+                },
+                FlatStructField::FlatArray { keys, elem_ty, .. } => match f_tree {
+                    ConstTree::Aggregate(elems) if elems.len() == keys.len() => {
+                        for (k, e_tree) in keys.iter().zip(elems) {
+                            entries.push((
+                                k.clone(),
+                                self.const_expr_at(e_tree, *elem_ty, depth + 1)?,
+                            ));
+                        }
+                    }
+                    ConstTree::Unit => {
+                        for k in keys {
+                            entries.push((
+                                k.clone(),
+                                self.const_expr_at(&ConstTree::Unit, *elem_ty, depth + 1)?,
+                            ));
+                        }
+                    }
+                    _ => {
+                        return Err(decline(
+                            OpClass::Constant,
+                            "unsupported constant tree for embedded FlatFields array field",
+                        ));
+                    }
+                },
+                FlatStructField::FlatStruct { leaves, .. } => {
+                    let single_leaf = leaves.len() == 1;
+                    for leaf in leaves {
+                        let val = self.extract_flat_const_leaf(
+                            f_tree,
+                            &leaf.path,
+                            leaf.ty,
+                            single_leaf,
+                            depth + 1,
+                        )?;
+                        entries.push((leaf.full_key.clone(), val));
+                    }
+                }
+            }
+        }
+        Ok(jsast::object(entries))
+    }
+
+    fn extract_flat_const_leaf(
+        &mut self,
+        tree: &ConstTree,
+        path: &[crate::plan::flat_fields::FlatStep],
+        leaf_ty: TypeId,
+        single_leaf: bool,
+        depth: u32,
+    ) -> Res<Expr> {
+        let mut cur = tree;
+        for &step in path {
+            match cur {
+                ConstTree::Unit => {
+                    return self.const_expr_at(&ConstTree::Unit, leaf_ty, depth);
+                }
+                ConstTree::Scalar { bits, .. } if single_leaf => {
+                    return self.scalar_expr_at(*bits, leaf_ty, depth);
+                }
+                ConstTree::Aggregate(items) => {
+                    let idx = match step {
+                        crate::plan::flat_fields::FlatStep::Field(f) => f as usize,
+                        crate::plan::flat_fields::FlatStep::ConstIndex(i) => i,
+                    };
+                    cur = items.get(idx).ok_or_else(|| {
+                        decline(
+                            OpClass::Constant,
+                            "FlatFields embedded struct constant path out of bounds",
+                        )
+                    })?;
+                }
+                _ => {
+                    return Err(decline(
+                        OpClass::Constant,
+                        "unsupported constant tree for embedded FlatFields struct field",
+                    ));
+                }
+            }
+        }
+        self.const_expr_at(cur, leaf_ty, depth)
     }
 
     /// Flattens a `ConstTree::Aggregate` of a `PodFlat` struct/tuple into a compact
@@ -1140,6 +1371,10 @@ impl<'a> JsCx<'a> {
                             && !elements.is_empty()
                             && !table.is_indirect(*element)
                             && self.flat_i64_array_info(pointee).is_none()
+                            && self
+                                .flat_fields_plan()
+                                .and_then(|p| p.standalone_array(table, pointee))
+                                .is_none()
                         {
                             self.maybe_hoist_memory_slot(elements, *element, value)
                         } else {
@@ -1347,6 +1582,46 @@ impl<'a> JsCx<'a> {
         pointee: TypeId,
         depth: u32,
     ) -> Res<Expr> {
+        if let Some((slot_hash, bytes, align)) =
+            crate::analysis::ptr_world::const_slot_static_hash(self.table, pointee, elements)
+        {
+            let snode = crate::analysis::ptr_world::PtrNode::Static {
+                name_hash: slot_hash,
+            };
+            if self
+                .plans
+                .ptr_world()
+                .and_then(|pw| pw.node_summary(&snode))
+                .is_some_and(|s| s.world.is_world2_linear())
+            {
+                let init = w2_static_call_expr(&bytes, align);
+                let base_expr = if self.plans.items.is_empty() {
+                    init
+                } else {
+                    let name = format!("$w2s$h{:016x}", slot_hash as u64);
+                    self.state
+                        .hoisted_consts
+                        .entry(mires_object::item::JsName::new(name.clone()))
+                        .or_insert(init);
+                    jsast::id(name)
+                };
+                let elem_sz = self
+                    .table
+                    .get(self.table.peeled(pointee))
+                    .and_then(|d| d.layout.size())
+                    .unwrap_or(1);
+                let byte_off = u64::from(offset).saturating_mul(elem_sz);
+                return Ok(if byte_off == 0 {
+                    base_expr
+                } else {
+                    jsast::u32_wrap(jsast::binary(
+                        BinOp::Add,
+                        base_expr,
+                        jsast::num(byte_off as f64),
+                    ))
+                });
+            }
+        }
         let items = elements
             .iter()
             .map(|tree| self.const_expr_at(tree, pointee, depth + 1))
@@ -1611,10 +1886,20 @@ impl<'a> JsCx<'a> {
                         "a pointer into the middle of a `static` is not supported by mires",
                     ));
                 }
-                let binding = jsast::id(
-                    self.interned_str(stat.link_name, OpClass::Constant, "static link name")?
-                        .to_owned(),
-                );
+                let stat_name =
+                    self.interned_str(stat.link_name, OpClass::Constant, "static link name")?;
+                let binding = jsast::id(stat_name.to_owned());
+                let snode = crate::analysis::ptr_world::PtrNode::Static {
+                    name_hash: crate::analysis::ptr_world::static_name_hash(stat_name),
+                };
+                if self
+                    .plans
+                    .ptr_world()
+                    .and_then(|pw| pw.node_summary(&snode))
+                    .is_some_and(|s| s.world.is_world2_linear())
+                {
+                    return Ok(binding);
+                }
                 let Some(pointee) = value::pointee_of(self.table, ty) else {
                     return Err(decline(
                         OpClass::Constant,
@@ -1639,6 +1924,35 @@ impl<'a> JsCx<'a> {
 
     /// A pointer into a sub-field or element of a `static` (`constant.rs::static_pointer_expr`).
     fn static_field_expr(&self, target: &StaticRef, path: &StaticPath, ty: TypeId) -> Res<Expr> {
+        let stat_name = self.interned_str(
+            target.link_name,
+            OpClass::Constant,
+            "static field link name",
+        )?;
+        let snode = crate::analysis::ptr_world::PtrNode::Static {
+            name_hash: crate::analysis::ptr_world::static_name_hash(stat_name),
+        };
+        if self
+            .plans
+            .ptr_world()
+            .and_then(|pw| pw.node_summary(&snode))
+            .is_some_and(|s| s.world.is_world2_linear())
+        {
+            if let Some(byte_off) =
+                crate::analysis::ptr_world::static_path_w2_byte_offset(self.table, ty, path)
+            {
+                let binding = jsast::id(stat_name.to_owned());
+                return Ok(if byte_off == 0 {
+                    binding
+                } else {
+                    jsast::u32_wrap(jsast::binary(
+                        BinOp::Add,
+                        binding,
+                        jsast::num(byte_off as f64),
+                    ))
+                });
+            }
+        }
         let Some(pointee) = value::pointee_of(self.table, ty) else {
             return Err(decline(
                 OpClass::Constant,
@@ -3471,5 +3785,342 @@ mod tests {
             "new Int32Array([-1, -1])"
         );
         assert!(flat_i64_array_const_expr(info2, &ConstTree::Address(4), &interns.types).is_none());
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "unit test constructs AABB/Node/String fixtures and verifies FlatFields and NativeString constants"
+    )]
+    #[test]
+    fn flat_fields_and_native_string_constants_respect_layout_and_string_capacity_observed() {
+        use std::collections::BTreeMap;
+
+        use crate::plan::flat_fields::{
+            FlatArrayLayout, FlatFieldsEntry, FlatFieldsPlan, FlatLeaf, FlatLeafKind, FlatStep,
+            FlatStructField, FlatStructLayout,
+        };
+        use mires_object::jir::types::{
+            FieldDescriptor, FloatWidth, NominalAbi, PinnedBoundary, StructCandidate, StructMeta,
+        };
+
+        let mut interns = Interns::default();
+        let f64_ty = TypeId(200);
+        let u32_ty = TypeId(201);
+        let arr2_ty = TypeId(202);
+        let aabb_ty = TypeId(203);
+        let node_ty = TypeId(204);
+        let str_ty = TypeId(205);
+        let unit_ty = TypeId(206);
+
+        interns.types.insert(TypeDescriptor {
+            id: f64_ty,
+            name: None,
+            kind: TypeKind::Float(FloatWidth::F64),
+            layout: LayoutFacts::sized(8, NonZeroU64::new(8).unwrap()),
+            js: JsFacts::plain(f64_ty),
+        });
+        let mut u32_js = JsFacts::plain(u32_ty);
+        u32_js.shape = mires_object::jir::types::JsShape::Int(IntFacts {
+            signed: false,
+            width: mires_object::jir::types::IntWidth::W32,
+        });
+        interns.types.insert(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: mires_object::jir::types::IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: u32_js,
+        });
+        interns.types.insert(TypeDescriptor {
+            id: unit_ty,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: JsFacts::plain(unit_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: arr2_ty,
+            name: None,
+            kind: TypeKind::Array {
+                element: f64_ty,
+                length: 2,
+            },
+            layout: LayoutFacts::sized(16, NonZeroU64::new(8).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(arr2_ty)
+            },
+        });
+        let s_lower = interns.intern_str("lower");
+        let s_upper = interns.intern_str("upper");
+        let s_bbox = interns.intern_str("bbox");
+        let s_id = interns.intern_str("id");
+        let s_aabb = interns.intern_str("AABB");
+        let s_node = interns.intern_str("Node");
+        let s_string = interns.intern_str("String");
+        let s_vec = interns.intern_str("vec");
+
+        interns.types.insert(TypeDescriptor {
+            id: aabb_ty,
+            name: Some(s_aabb),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 4,
+                    local_hash: 1,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_aabb,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_lower),
+                            ty: arr2_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_upper),
+                            ty: arr2_ty,
+                            offset: 16,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(32, NonZeroU64::new(8).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(aabb_ty)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: node_ty,
+            name: Some(s_node),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 4,
+                    local_hash: 2,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_node,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_bbox),
+                            ty: aabb_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_id),
+                            ty: u32_ty,
+                            offset: 32,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(40, NonZeroU64::new(8).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(node_ty)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: str_ty,
+            name: Some(s_string),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 4,
+                    local_hash: 3,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_string,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_vec),
+                        ty: u32_ty,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta {
+                        candidate: StructCandidate::String,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(24, NonZeroU64::new(8).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(str_ty)
+            },
+        });
+
+        let mut ff_entries = BTreeMap::new();
+        ff_entries.insert(
+            arr2_ty,
+            FlatFieldsEntry::StandaloneArray(FlatArrayLayout {
+                len: 2,
+                elem_ty: f64_ty,
+                elem_kind: FlatLeafKind::DirectScalar,
+                keys: vec!["_0".into(), "_1".into()],
+            }),
+        );
+        ff_entries.insert(
+            node_ty,
+            FlatFieldsEntry::FlattenedStruct(FlatStructLayout {
+                fields: vec![
+                    FlatStructField::FlatStruct {
+                        prefix: "bbox".into(),
+                        child_ty: aabb_ty,
+                        child_is_flattened: true,
+                        leaves: vec![
+                            FlatLeaf {
+                                suffix: "lower$0".into(),
+                                full_key: "bbox$lower$0".into(),
+                                ty: f64_ty,
+                                kind: FlatLeafKind::DirectScalar,
+                                path: vec![FlatStep::Field(0), FlatStep::ConstIndex(0)],
+                            },
+                            FlatLeaf {
+                                suffix: "lower$1".into(),
+                                full_key: "bbox$lower$1".into(),
+                                ty: f64_ty,
+                                kind: FlatLeafKind::DirectScalar,
+                                path: vec![FlatStep::Field(0), FlatStep::ConstIndex(1)],
+                            },
+                            FlatLeaf {
+                                suffix: "upper$0".into(),
+                                full_key: "bbox$upper$0".into(),
+                                ty: f64_ty,
+                                kind: FlatLeafKind::DirectScalar,
+                                path: vec![FlatStep::Field(1), FlatStep::ConstIndex(0)],
+                            },
+                            FlatLeaf {
+                                suffix: "upper$1".into(),
+                                full_key: "bbox$upper$1".into(),
+                                ty: f64_ty,
+                                kind: FlatLeafKind::DirectScalar,
+                                path: vec![FlatStep::Field(1), FlatStep::ConstIndex(1)],
+                            },
+                        ],
+                    },
+                    FlatStructField::Direct {
+                        key: "id".into(),
+                        ty: u32_ty,
+                    },
+                ],
+                total_js_keys: 5,
+            }),
+        );
+        let ff = FlatFieldsPlan::from_entries(ff_entries);
+
+        let func = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 4,
+                    local_hash: 99,
+                },
+                instantiation: 0,
+            },
+            sig: Signature {
+                arguments: Vec::new(),
+                result: unit_ty,
+                abi: AbiSignature::default(),
+            },
+            values: IndexVec::new(),
+            blocks: IndexVec::from(vec![RBlock {
+                params: Vec::new(),
+                plain_ops: Vec::new(),
+                term: RTerm::Return(None),
+            }]),
+            cells: IndexVec::new(),
+        };
+        let plan = Plan::default();
+        let opts = Opts::default();
+        let summary = ItemSummary::synthetic_available(JsName::from("test_ff_const"), None);
+
+        let heap_no_cap = crate::analysis::heap::HeapPlan::test_unregistered()
+            .with_string_capacity_observed(false);
+        let plans_no_cap = crate::lower::WholeProgramPlans {
+            heap: &heap_no_cap,
+            flat_fields: Some(&ff),
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let mut cx = JsCx::for_test(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            crate::lower::js::TestLowerConfig {
+                plans: &plans_no_cap,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+        let f64_c = |v: f64| ConstTree::Scalar {
+            bits: u128::from(v.to_bits()),
+            width: mires_object::jir::types::IntWidth::W64,
+        };
+        let arr_tree = ConstTree::Aggregate(vec![f64_c(1.0), f64_c(2.0)]);
+        assert_eq!(
+            jsast::expr_to_string(&cx.const_expr(&arr_tree, arr2_ty).unwrap()),
+            "{ _0: 1, _1: 2 }"
+        );
+        let node_tree = ConstTree::Aggregate(vec![
+            ConstTree::Aggregate(vec![
+                ConstTree::Aggregate(vec![f64_c(1.0), f64_c(2.0)]),
+                ConstTree::Aggregate(vec![f64_c(3.0), f64_c(4.0)]),
+            ]),
+            ConstTree::Scalar {
+                bits: 9,
+                width: mires_object::jir::types::IntWidth::W32,
+            },
+        ]);
+        assert_eq!(
+            jsast::expr_to_string(&cx.const_expr(&node_tree, node_ty).unwrap()),
+            "{ bbox$lower$0: 1, bbox$lower$1: 2, bbox$upper$0: 3, bbox$upper$1: 4, id: 9 }"
+        );
+        assert_eq!(
+            jsast::expr_to_string(
+                &cx.const_expr(&ConstTree::Aggregate(Vec::new()), str_ty)
+                    .unwrap()
+            ),
+            r#"{ s: "" }"#
+        );
+
+        let heap_cap = crate::analysis::heap::HeapPlan::test_unregistered()
+            .with_string_capacity_observed(true);
+        let plans_cap = crate::lower::WholeProgramPlans {
+            heap: &heap_cap,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let mut cx_cap = JsCx::for_test(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            crate::lower::js::TestLowerConfig {
+                plans: &plans_cap,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+        assert_eq!(
+            jsast::expr_to_string(
+                &cx_cap
+                    .const_expr(&ConstTree::Aggregate(Vec::new()), str_ty)
+                    .unwrap()
+            ),
+            r#"{ s: "", cap: 0 }"#
+        );
     }
 }

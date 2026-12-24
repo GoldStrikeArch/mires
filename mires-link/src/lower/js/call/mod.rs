@@ -38,7 +38,8 @@ use std::collections::BTreeSet;
 
 use crate::jir::decline::OpClass;
 use crate::plan::rc_cell::{
-    build_rc_same_alloc_expr, build_rc_slice_copy_stmts, wrap_rc_target, RcCellInlineOp,
+    build_rc_same_alloc_expr, build_rc_slice_copy_stmts, rc_counted_dec_expr, rc_counted_inc_expr,
+    rc_counted_ref_to_v, wrap_rc_target, RcCellInlineOp, RcCountedDetail, RcMakeMutClone,
     RcPayloadKind,
 };
 use mires_jir_ssa::repr::{Dominators, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId};
@@ -56,6 +57,32 @@ use super::ptr::sequenced;
 use super::{decline, emit, host, intrinsics, shim_call, value, JsCx, Res, CALLER_LOCATION_PARAM};
 
 pub(super) use native_vec::resolve_vec_call_target;
+
+/// Whether `expr` is an object literal (or nested ternary of object literals) that can absorb
+/// an intrusive `$rc: 1` property directly at position 0 without colliding with existing keys.
+fn can_prepend_intrusive_rc_to_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Object(entries) => !entries.iter().any(|(k, _)| k == "$rc" || k == "__proto__"),
+        Expr::Cond(_, then_expr, else_expr) => {
+            can_prepend_intrusive_rc_to_expr(then_expr)
+                && can_prepend_intrusive_rc_to_expr(else_expr)
+        }
+        _ => false,
+    }
+}
+
+fn prepend_intrusive_rc_to_expr(expr: &mut Expr) {
+    match expr {
+        Expr::Object(entries) => {
+            entries.insert(0, (jsast::PropKey::from_raw("$rc"), jsast::num(1)));
+        }
+        Expr::Cond(_, then_expr, else_expr) => {
+            prepend_intrusive_rc_to_expr(then_expr);
+            prepend_intrusive_rc_to_expr(else_expr);
+        }
+        _ => unreachable!("guarded by can_prepend_intrusive_rc_to_expr"),
+    }
+}
 
 /// The vtable slot holding the drop glue.
 pub const VTABLE_DROP_SLOT: f64 = 0.0;
@@ -478,7 +505,7 @@ impl JsCx<'_> {
         }
     }
 
-    fn bind_ident_or_temp(&mut self, expr: Expr, prelude: &mut Vec<Stmt>) -> Expr {
+    pub(super) fn bind_ident_or_temp(&mut self, expr: Expr, prelude: &mut Vec<Stmt>) -> Expr {
         if matches!(&expr, Expr::Ident(_)) {
             expr
         } else {
@@ -502,7 +529,7 @@ impl JsCx<'_> {
         let Some(name) = self.interns.str(*link_name) else {
             return Ok(None);
         };
-        let Some(&inline) = rc_cell_ops.get(name) else {
+        let Some(inline) = rc_cell_ops.get(name).cloned() else {
             return Ok(None);
         };
         match inline.op {
@@ -515,7 +542,12 @@ impl JsCx<'_> {
             | StandardOperation::RcFromBox
             | StandardOperation::RcFromStr
             | StandardOperation::RcFromString
-            | StandardOperation::RcSameAlloc => self.lower_rc_inline_op(inline, args),
+            | StandardOperation::RcSameAlloc
+            | StandardOperation::RcPtrEq
+            | StandardOperation::RcStrongCount
+            | StandardOperation::RcGetMut
+            | StandardOperation::RcMakeMut
+            | StandardOperation::RcTryUnwrap => self.lower_rc_inline_op(&inline, args),
             StandardOperation::RefCellNew
             | StandardOperation::MutexNew
             | StandardOperation::RwLockNew
@@ -545,16 +577,26 @@ impl JsCx<'_> {
             | StandardOperation::RwLockReadGuardDeref
             | StandardOperation::RwLockWriteGuardDeref
             | StandardOperation::RwLockWriteGuardDerefMut
-            | StandardOperation::RefCellReplace => self.lower_cell_inline_op(inline, args),
+            | StandardOperation::RefCellReplace => self.lower_cell_inline_op(&inline, args),
             _ => Ok(None),
         }
     }
 
     fn lower_rc_inline_op(
         &mut self,
-        inline: RcCellInlineOp,
+        inline: &RcCellInlineOp,
         args: &[ValueId],
     ) -> Res<Option<Lowered>> {
+        if let Some(RcPayloadKind::Counted {
+            indirect,
+            zst,
+            intrusive,
+            detail,
+        }) = &inline.rc_payload
+        {
+            return self
+                .lower_rc_counted_inline_op(inline, *indirect, *zst, *intrusive, detail, args);
+        }
         match inline.op {
             StandardOperation::RcNew => {
                 let [val] = args else {
@@ -630,14 +672,372 @@ impl JsCx<'_> {
                     jsast::member(s, "s"),
                 ))))
             }
-            StandardOperation::RcSameAlloc => self.lower_rc_same_alloc(inline, args),
+            StandardOperation::RcSameAlloc | StandardOperation::RcPtrEq => {
+                self.lower_rc_same_alloc(inline, args)
+            }
             _ => Ok(None),
         }
     }
 
+    fn unwrap_rc_ref_with_prelude(
+        &mut self,
+        rc_direct: bool,
+        arg: Expr,
+        prelude: &mut Vec<Stmt>,
+    ) -> Expr {
+        if rc_direct {
+            let r_ref = self.bind_ident_or_temp(arg, prelude);
+            ptr::slot_element(r_ref)
+        } else {
+            jsast::member(arg, "ptr")
+        }
+    }
+
+    fn lower_rc_counted_inline_op(
+        &mut self,
+        inline: &RcCellInlineOp,
+        indirect: bool,
+        zst: bool,
+        intrusive: bool,
+        detail: &RcCountedDetail,
+        args: &[ValueId],
+    ) -> Res<Option<Lowered>> {
+        match inline.op {
+            StandardOperation::RcNew => {
+                let [val] = args else {
+                    return Ok(None);
+                };
+                let mut prelude = Vec::new();
+                let mut v_expr = self.expr_of(*val)?;
+                if intrusive {
+                    if can_prepend_intrusive_rc_to_expr(&v_expr) {
+                        prepend_intrusive_rc_to_expr(&mut v_expr);
+                        return Ok(Some(Lowered::Value(
+                            prelude,
+                            wrap_rc_target(inline.rc_direct, v_expr),
+                        )));
+                    }
+                    let c_id = self.bind_ident_or_temp(v_expr, &mut prelude);
+                    prelude.push(jsast::assign_stmt(
+                        jsast::AssignTarget::member(c_id.clone(), "$rc"),
+                        jsast::num(1),
+                    ));
+                    return Ok(Some(Lowered::Value(
+                        prelude,
+                        wrap_rc_target(inline.rc_direct, c_id),
+                    )));
+                }
+                let payload_val = if zst {
+                    if !jsast::is_droppable(&v_expr) {
+                        prelude.push(jsast::expr_stmt(v_expr));
+                    }
+                    jsast::undefined()
+                } else {
+                    v_expr
+                };
+                let cell = jsast::object_of(vec![("$rc", jsast::num(1)), ("v", payload_val)]);
+                Ok(Some(Lowered::Value(
+                    prelude,
+                    wrap_rc_target(inline.rc_direct, cell),
+                )))
+            }
+            StandardOperation::RcFromBox => {
+                debug_assert!(
+                    !intrusive,
+                    "invariant: FromBox disqualifies intrusive rc_counted"
+                );
+                let [b_arg] = args else {
+                    return Ok(None);
+                };
+                let b = self.expr_of(*b_arg)?;
+                let mut prelude = Vec::new();
+                let payload_val = if zst {
+                    if !jsast::is_droppable(&b) {
+                        prelude.push(jsast::expr_stmt(b));
+                    }
+                    jsast::undefined()
+                } else {
+                    let b_ref = self.bind_ident_or_temp(b, &mut prelude);
+                    ptr::slot_element(b_ref)
+                };
+                let cell = jsast::object_of(vec![("$rc", jsast::num(1)), ("v", payload_val)]);
+                Ok(Some(Lowered::Value(
+                    prelude,
+                    wrap_rc_target(inline.rc_direct, cell),
+                )))
+            }
+            StandardOperation::RcClone => {
+                let [recv] = args else {
+                    return Ok(None);
+                };
+                let r = self.expr_of(*recv)?;
+                let mut prelude = Vec::new();
+                let c_expr = self.unwrap_rc_ref_with_prelude(inline.rc_direct, r, &mut prelude);
+                let (stmt, c_id) = self.temp(c_expr);
+                prelude.push(stmt);
+                prelude.push(jsast::expr_stmt(rc_counted_inc_expr(c_id.clone())));
+                Ok(Some(Lowered::Value(
+                    prelude,
+                    wrap_rc_target(inline.rc_direct, c_id),
+                )))
+            }
+            StandardOperation::RcDeref => {
+                let [recv] = args else {
+                    return Ok(None);
+                };
+                let r = self.expr_of(*recv)?;
+                let mut prelude = Vec::new();
+                let c_expr = self.unwrap_rc_ref_with_prelude(inline.rc_direct, r, &mut prelude);
+                Ok(Some(Lowered::Value(
+                    prelude,
+                    rc_counted_ref_to_v(indirect, intrusive, c_expr),
+                )))
+            }
+            StandardOperation::RcDrop => {
+                let [recv] = args else {
+                    return Ok(None);
+                };
+                let RcCountedDetail::Drop { elem_drop_glue } = detail else {
+                    return Ok(None);
+                };
+                let r = self.expr_of(*recv)?;
+                let mut stmts = Vec::new();
+                let c_expr = self.unwrap_rc_ref_with_prelude(inline.rc_direct, r, &mut stmts);
+                let c_id = self.bind_ident_or_temp(c_expr, &mut stmts);
+                if let Some(glue) = elem_drop_glue {
+                    stmts.push(jsast::if_(
+                        jsast::binary(
+                            jsast::BinOp::StrictEq,
+                            rc_counted_dec_expr(c_id.clone()),
+                            jsast::num(0),
+                        ),
+                        vec![jsast::expr_stmt(jsast::call(
+                            jsast::id(glue.as_str()),
+                            vec![rc_counted_ref_to_v(indirect, intrusive, c_id)],
+                        ))],
+                    ));
+                } else {
+                    stmts.push(jsast::expr_stmt(rc_counted_dec_expr(c_id)));
+                }
+                Ok(Some(Lowered::Done(stmts)))
+            }
+            StandardOperation::RcSameAlloc | StandardOperation::RcPtrEq => {
+                let [a_arg, b_arg] = args else {
+                    return Ok(None);
+                };
+                let a = self.expr_of(*a_arg)?;
+                let b = self.expr_of(*b_arg)?;
+                let mut prelude = Vec::new();
+                let ca = self.unwrap_rc_ref_with_prelude(inline.rc_direct, a, &mut prelude);
+                let cb = self.unwrap_rc_ref_with_prelude(inline.rc_direct, b, &mut prelude);
+                Ok(Some(Lowered::Value(
+                    prelude,
+                    jsast::binary(jsast::BinOp::StrictEq, ca, cb),
+                )))
+            }
+            StandardOperation::RcStrongCount => {
+                let [recv] = args else {
+                    return Ok(None);
+                };
+                let r = self.expr_of(*recv)?;
+                let mut prelude = Vec::new();
+                let c_expr = self.unwrap_rc_ref_with_prelude(inline.rc_direct, r, &mut prelude);
+                Ok(Some(Lowered::Value(prelude, jsast::member(c_expr, "$rc"))))
+            }
+            StandardOperation::RcGetMut => {
+                let [recv] = args else {
+                    return Ok(None);
+                };
+                let RcCountedDetail::GetMut { option_repr } = detail else {
+                    return Ok(None);
+                };
+                let r = self.expr_of(*recv)?;
+                let mut prelude = Vec::new();
+                let c_expr = self.unwrap_rc_ref_with_prelude(inline.rc_direct, r, &mut prelude);
+                let c_id = self.bind_ident_or_temp(c_expr, &mut prelude);
+                let res = jsast::cond(
+                    jsast::binary(
+                        jsast::BinOp::StrictEq,
+                        jsast::member(c_id.clone(), "$rc"),
+                        jsast::num(1),
+                    ),
+                    option_repr.wrap_some(rc_counted_ref_to_v(indirect, intrusive, c_id)),
+                    option_repr.none_expr(),
+                );
+                Ok(Some(Lowered::Value(prelude, res)))
+            }
+            StandardOperation::RcMakeMut => {
+                self.lower_rc_counted_make_mut(inline, indirect, zst, intrusive, detail, args)
+            }
+            StandardOperation::RcTryUnwrap => {
+                debug_assert!(
+                    !intrusive,
+                    "invariant: TryUnwrap disqualifies intrusive rc_counted"
+                );
+                let [recv] = args else {
+                    return Ok(None);
+                };
+                let RcCountedDetail::TryUnwrap { result_repr } = detail else {
+                    return Ok(None);
+                };
+                let r = self.expr_of(*recv)?;
+                let mut prelude = Vec::new();
+                let (c_id, err_rc) = if inline.rc_direct {
+                    let c_id = self.bind_ident_or_temp(r, &mut prelude);
+                    (c_id.clone(), c_id)
+                } else {
+                    let r_ref = self.bind_ident_or_temp(r, &mut prelude);
+                    let (stmt, c_id) = self.temp(jsast::member(r_ref.clone(), "ptr"));
+                    prelude.push(stmt);
+                    (c_id, r_ref)
+                };
+                let ok_val = if zst {
+                    jsast::undefined()
+                } else {
+                    jsast::member(c_id.clone(), "v")
+                };
+                let ok_branch = jsast::seq(vec![
+                    jsast::assign(
+                        jsast::AssignTarget::member(c_id.clone(), "$rc"),
+                        jsast::num(0),
+                    ),
+                    result_repr.wrap_ok(ok_val),
+                ]);
+                let err_branch = result_repr.wrap_err(err_rc);
+                let res = jsast::cond(
+                    jsast::binary(
+                        jsast::BinOp::StrictEq,
+                        jsast::member(c_id, "$rc"),
+                        jsast::num(1),
+                    ),
+                    ok_branch,
+                    err_branch,
+                );
+                Ok(Some(Lowered::Value(prelude, res)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn lower_rc_counted_make_mut(
+        &mut self,
+        inline: &RcCellInlineOp,
+        indirect: bool,
+        zst: bool,
+        intrusive: bool,
+        detail: &RcCountedDetail,
+        args: &[ValueId],
+    ) -> Res<Option<Lowered>> {
+        let [recv] = args else {
+            return Ok(None);
+        };
+        let RcCountedDetail::MakeMut {
+            clone_mode,
+            elem_drop_glue,
+        } = detail
+        else {
+            return Ok(None);
+        };
+        let r = self.expr_of(*recv)?;
+        let mut prelude = Vec::new();
+        let r_ref = self.bind_ident_or_temp(r, &mut prelude);
+        let c_expr = if inline.rc_direct {
+            ptr::slot_element(r_ref.clone())
+        } else {
+            jsast::member(r_ref.clone(), "ptr")
+        };
+        let c_id = self.bind_ident_or_temp(c_expr, &mut prelude);
+        let nc_name = self.alloc_temp();
+        let nc_id = jsast::id(nc_name.clone());
+        let mut slow_seq = Vec::new();
+        // Clone payload FIRST before mutating `$c.$rc` or `*r` so unwinding during
+        // `T::clone` leaves the original `Rc<T>` and its refcount intact.
+        let cloned_val = match clone_mode {
+            RcMakeMutClone::CopyScalar => {
+                debug_assert!(
+                    !intrusive,
+                    "invariant: CopyScalar clone_mode requires non-intrusive scalar payload"
+                );
+                jsast::member(c_id.clone(), "v")
+            }
+            RcMakeMutClone::Call(clone_fn) => {
+                let call = jsast::call(
+                    jsast::id(clone_fn.as_str()),
+                    vec![rc_counted_ref_to_v(indirect, intrusive, c_id.clone())],
+                );
+                if zst {
+                    slow_seq.push(call);
+                    jsast::undefined()
+                } else if intrusive {
+                    slow_seq.push(jsast::assign(
+                        jsast::AssignTarget::ident(nc_name.clone()),
+                        call,
+                    ));
+                    nc_id.clone()
+                } else {
+                    let cl_name = self.alloc_temp();
+                    slow_seq.push(jsast::assign(
+                        jsast::AssignTarget::ident(cl_name.clone()),
+                        call,
+                    ));
+                    jsast::id(cl_name)
+                }
+            }
+        };
+        if intrusive {
+            slow_seq.push(jsast::assign(
+                jsast::AssignTarget::member(nc_id.clone(), "$rc"),
+                jsast::num(1),
+            ));
+        } else {
+            slow_seq.push(jsast::assign(
+                jsast::AssignTarget::ident(nc_name),
+                jsast::object_of(vec![("$rc", jsast::num(1)), ("v", cloned_val)]),
+            ));
+        }
+        let write_target = if inline.rc_direct {
+            jsast::AssignTarget::Index(
+                Box::new(ptr::slot_buf(r_ref.clone())),
+                Box::new(ptr::slot_off(r_ref)),
+            )
+        } else {
+            jsast::AssignTarget::member(r_ref, "ptr")
+        };
+        slow_seq.push(jsast::assign(write_target, nc_id.clone()));
+        // Decrement old cell AFTER installing `$nc` into `*r` so re-entrant `T::clone`
+        // dropping all other handles still triggers old payload drop glue cleanly.
+        if let Some(glue) = elem_drop_glue {
+            slow_seq.push(jsast::binary(
+                jsast::BinOp::And,
+                jsast::binary(
+                    jsast::BinOp::StrictEq,
+                    rc_counted_dec_expr(c_id.clone()),
+                    jsast::num(0),
+                ),
+                jsast::call(
+                    jsast::id(glue.as_str()),
+                    vec![rc_counted_ref_to_v(indirect, intrusive, c_id.clone())],
+                ),
+            ));
+        } else {
+            slow_seq.push(rc_counted_dec_expr(c_id.clone()));
+        }
+        slow_seq.push(rc_counted_ref_to_v(indirect, intrusive, nc_id));
+        let res = jsast::cond(
+            jsast::binary(
+                jsast::BinOp::StrictEq,
+                jsast::member(c_id.clone(), "$rc"),
+                jsast::num(1),
+            ),
+            rc_counted_ref_to_v(indirect, intrusive, c_id),
+            jsast::seq(slow_seq),
+        );
+        Ok(Some(Lowered::Value(prelude, res)))
+    }
+
     fn lower_rc_from_vec(
         &mut self,
-        inline: RcCellInlineOp,
+        inline: &RcCellInlineOp,
         args: &[ValueId],
     ) -> Res<Option<Lowered>> {
         let [v_arg] = args else {
@@ -648,25 +1048,32 @@ impl JsCx<'_> {
             elem_align,
             elem_utf16_str,
             ..
-        }) = inline.rc_payload
+        }) = &inline.rc_payload
         else {
             return Ok(None);
         };
         let v = self.expr_of(*v_arg)?;
-        if elem_utf16_str {
+        if *elem_utf16_str {
             return Ok(Some(Lowered::value(wrap_rc_target(
                 inline.rc_direct,
                 jsast::member(v, "buf"),
             ))));
         }
+        let is_bare = self
+            .ty_of(*v_arg)
+            .ok()
+            .is_some_and(|v_ty| self.is_bare_arr_vec(v_ty));
         let mut prelude = Vec::new();
         let v_ref = self.bind_ident_or_temp(v, &mut prelude);
-        let buf = if elem_zst {
-            jsast::num(elem_align as f64)
+        let buf = if *elem_zst {
+            jsast::num(*elem_align as f64)
+        } else if is_bare {
+            v_ref.clone()
         } else {
             jsast::member(v_ref.clone(), "buf")
         };
-        let target = ptr::fat_slice(buf, jsast::num(0), jsast::member(v_ref, "len"));
+        let len_prop = if is_bare { "length" } else { "len" };
+        let target = ptr::fat_slice(buf, jsast::num(0), jsast::member(v_ref, len_prop));
         Ok(Some(Lowered::Value(
             prelude,
             wrap_rc_target(inline.rc_direct, target),
@@ -675,7 +1082,7 @@ impl JsCx<'_> {
 
     fn lower_rc_from_slice_copy(
         &mut self,
-        inline: RcCellInlineOp,
+        inline: &RcCellInlineOp,
         args: &[ValueId],
     ) -> Res<Option<Lowered>> {
         let [s_arg] = args else {
@@ -687,17 +1094,17 @@ impl JsCx<'_> {
             elem_ta,
             elem_utf16_str,
             ..
-        }) = inline.rc_payload
+        }) = &inline.rc_payload
         else {
             return Ok(None);
         };
         let s = self.expr_of(*s_arg)?;
-        if elem_utf16_str {
+        if *elem_utf16_str {
             return Ok(Some(Lowered::value(wrap_rc_target(inline.rc_direct, s))));
         }
-        if elem_zst {
+        if *elem_zst {
             let target = ptr::fat_slice(
-                jsast::num(elem_align as f64),
+                jsast::num(*elem_align as f64),
                 jsast::num(0),
                 ptr::slot_len(s),
             );
@@ -714,7 +1121,7 @@ impl JsCx<'_> {
         let so_name = self.alloc_temp();
         let i_name = self.alloc_temp();
         let (mut copy_stmts, target) = build_rc_slice_copy_stmts(
-            s_ref, elem_ta, &l_name, &dst_name, &sb_name, &so_name, &i_name,
+            s_ref, *elem_ta, &l_name, &dst_name, &sb_name, &so_name, &i_name,
         );
         prelude.append(&mut copy_stmts);
         Ok(Some(Lowered::Value(
@@ -725,13 +1132,13 @@ impl JsCx<'_> {
 
     fn lower_rc_from_box(
         &mut self,
-        inline: RcCellInlineOp,
+        inline: &RcCellInlineOp,
         args: &[ValueId],
     ) -> Res<Option<Lowered>> {
         let [b_arg] = args else {
             return Ok(None);
         };
-        let Some(payload) = inline.rc_payload else {
+        let Some(payload) = &inline.rc_payload else {
             return Ok(None);
         };
         let b = self.expr_of(*b_arg)?;
@@ -743,15 +1150,19 @@ impl JsCx<'_> {
                 zst: false,
             } => b,
             RcPayloadKind::Str => {
-                let b_ref = self.bind_ident_or_temp(b, &mut prelude);
-                shim_call(
-                    ShimHelper::BstrOf,
-                    vec![
-                        ptr::slot_buf(b_ref.clone()),
-                        ptr::slot_off(b_ref.clone()),
-                        ptr::slot_len(b_ref),
-                    ],
-                )
+                if self.is_host_utf16() {
+                    shim_call(ShimHelper::FstrOut, vec![b])
+                } else {
+                    let b_ref = self.bind_ident_or_temp(b, &mut prelude);
+                    shim_call(
+                        ShimHelper::BstrOf,
+                        vec![
+                            ptr::slot_buf(b_ref.clone()),
+                            ptr::slot_off(b_ref.clone()),
+                            ptr::slot_len(b_ref),
+                        ],
+                    )
+                }
             }
             RcPayloadKind::Sized { zst: true, .. } => {
                 if !jsast::is_droppable(&b) {
@@ -763,6 +1174,9 @@ impl JsCx<'_> {
                 let b_ref = self.bind_ident_or_temp(b, &mut prelude);
                 ptr::slot_element(b_ref)
             }
+            RcPayloadKind::Counted { .. } => {
+                unreachable!("counted RcFromBox handled in lower_rc_counted_inline_op")
+            }
         };
         Ok(Some(Lowered::Value(
             prelude,
@@ -772,31 +1186,24 @@ impl JsCx<'_> {
 
     fn lower_rc_same_alloc(
         &mut self,
-        inline: RcCellInlineOp,
+        inline: &RcCellInlineOp,
         args: &[ValueId],
     ) -> Res<Option<Lowered>> {
         let [a_arg, b_arg] = args else {
             return Ok(None);
         };
-        let Some(payload) = inline.rc_payload else {
+        let Some(payload) = &inline.rc_payload else {
             return Ok(None);
         };
         let a = self.expr_of(*a_arg)?;
         let b = self.expr_of(*b_arg)?;
         let mut prelude = Vec::new();
-        let unwrap = |this: &mut Self, arg: Expr, pre: &mut Vec<Stmt>| -> Expr {
-            if inline.rc_direct {
-                let r = this.bind_ident_or_temp(arg, pre);
-                jsast::index(ptr::slot_buf(r.clone()), ptr::slot_off(r))
-            } else {
-                jsast::member(arg, "ptr")
-            }
-        };
-        let ta = unwrap(self, a, &mut prelude);
-        let tb = unwrap(self, b, &mut prelude);
+        let ta = self.unwrap_rc_ref_with_prelude(inline.rc_direct, a, &mut prelude);
+        let tb = self.unwrap_rc_ref_with_prelude(inline.rc_direct, b, &mut prelude);
         let (ta_id, tb_id) = match payload {
             RcPayloadKind::Str
             | RcPayloadKind::Sized { indirect: true, .. }
+            | RcPayloadKind::Counted { .. }
             | RcPayloadKind::Slice {
                 elem_utf16_str: true,
                 ..
@@ -817,7 +1224,7 @@ impl JsCx<'_> {
 
     fn lower_cell_inline_op(
         &mut self,
-        inline: RcCellInlineOp,
+        inline: &RcCellInlineOp,
         args: &[ValueId],
     ) -> Res<Option<Lowered>> {
         match inline.op {
@@ -1014,8 +1421,11 @@ impl JsCx<'_> {
                 return Err(decline(OpClass::Call, "String::deref with the wrong arity"));
             };
             if self.heap().native_string_enabled() {
-                let receiver = self.expr_of(*receiver)?;
-                return Ok(Some(Lowered::value(jsast::member(receiver, "s"))));
+                let receiver_expr = self.expr_of(*receiver)?;
+                if self.is_unboxed_string_borrow(*receiver) {
+                    return Ok(Some(Lowered::value(receiver_expr)));
+                }
+                return Ok(Some(Lowered::value(jsast::member(receiver_expr, "s"))));
             }
         }
 
@@ -1026,8 +1436,30 @@ impl JsCx<'_> {
             }
         }
 
-        if self.heap().native_string_enabled() && *operation == StandardOperation::F64SpecToString {
-            if let Some(lowered) = self.try_lower_f64_spec_to_string(op, args)? {
+        if self.heap().native_string_enabled() {
+            match *operation {
+                StandardOperation::F64SpecToString => {
+                    if let Some(lowered) = self.try_lower_f64_spec_to_string(op, args)? {
+                        return Ok(Some(lowered));
+                    }
+                }
+                StandardOperation::IntToString => {
+                    if let Some(lowered) = self.try_lower_int_to_string(op, args)? {
+                        return Ok(Some(lowered));
+                    }
+                }
+                StandardOperation::BoolToString => {
+                    if let Some(lowered) = self.try_lower_bool_to_string(op, args)? {
+                        return Ok(Some(lowered));
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Direct zero-allocation lowering for read-only `NativeString` ops on shared borrows of
+        // committed `FlatStructField::UnboxedString` fields (already bare JS strings).
+        if self.heap().native_string_enabled() {
+            if let Some(lowered) = self.try_lower_unboxed_string_std_call(op, *operation, args)? {
                 return Ok(Some(lowered));
             }
         }
@@ -1072,6 +1504,32 @@ impl JsCx<'_> {
                 }
                 if let Some(lowered) = self.lower_native_vec_resize(args)? {
                     return Ok(Some(lowered));
+                }
+            } else if native_vec::is_native_vec_method_op(*operation) {
+                if let Some(lowered) = self.lower_soa_vec_method_call(op, *operation, args)? {
+                    return Ok(Some(lowered));
+                }
+                if let Some(lowered) = self.lower_native_vec_method_call(op, *operation, args)? {
+                    return Ok(Some(lowered));
+                }
+            }
+        }
+
+        if *operation == StandardOperation::BoxDrop && !self.heap().unboxed_box_types().is_empty() {
+            if let [arg0] = args {
+                if let Ok(arg_ty) = self.ty_of(*arg0) {
+                    if let Some(pt) = value::pointee_of(self.table, arg_ty) {
+                        if self.heap().is_unboxed_box_ty(self.table, pt) {
+                            let mut stmts = Vec::new();
+                            if self.is_inline(*arg0) {
+                                let expr = self.expr_of(*arg0)?;
+                                if !jsast::is_droppable(&expr) {
+                                    stmts.push(jsast::expr_stmt(expr));
+                                }
+                            }
+                            return Ok(Some(Lowered::Done(stmts)));
+                        }
+                    }
                 }
             }
         }
@@ -1119,6 +1577,59 @@ impl JsCx<'_> {
             }
         }
 
+        Ok(None)
+    }
+
+    fn try_lower_unboxed_string_std_call(
+        &mut self,
+        op: &Op,
+        operation: StandardOperation,
+        args: &[ValueId],
+    ) -> Res<Option<Lowered>> {
+        match operation {
+            StandardOperation::NativeStrAsStr => {
+                if let [s_v] = args {
+                    if self.is_unboxed_string_borrow(*s_v) {
+                        let bare = self.expr_of(*s_v)?;
+                        return Ok(Some(Lowered::value(bare)));
+                    }
+                }
+            }
+            StandardOperation::NativeStrLen | StandardOperation::StringLen => {
+                if let [s_v] = args {
+                    if self.is_unboxed_string_borrow(*s_v) {
+                        let bare = self.expr_of(*s_v)?;
+                        let empty_only = op.result.is_none_or(|r| {
+                            crate::analysis::host_str_region::len_used_only_for_empty_check(
+                                self.func, r,
+                            )
+                        });
+                        let expr =
+                            if self.is_host_utf16() && !self.is_known_ascii(*s_v) && !empty_only {
+                                self.str_len(bare)
+                            } else {
+                                jsast::member(bare, "length")
+                            };
+                        return Ok(Some(Lowered::value(expr)));
+                    }
+                }
+            }
+            StandardOperation::NativeStrCloneFrom if !self.heap().string_capacity_observed() => {
+                if let [dst_v, src_v] = args {
+                    if self.is_unboxed_string_borrow(*src_v)
+                        && !self.is_unboxed_string_borrow(*dst_v)
+                    {
+                        let dst = self.expr_of(*dst_v)?;
+                        let src = self.expr_of(*src_v)?;
+                        return Ok(Some(Lowered::Done(vec![jsast::assign_stmt(
+                            jsast::AssignTarget::member(dst, "s"),
+                            src,
+                        )])));
+                    }
+                }
+            }
+            _ => {}
+        }
         Ok(None)
     }
 
@@ -1170,6 +1681,12 @@ impl JsCx<'_> {
                 let (value, owned) = self.virtual_receiver(*arg)?;
                 owned_virtual_receiver = owned;
                 value
+            } else if let Some((bv, mat)) = self
+                .bstr_enabled()
+                .then(|| self.byte_view(*arg).zip(self.lazy_byte_view_mat(*arg)))
+                .flatten()
+            {
+                self.byte_view_materialize_expr(*arg, bv, mat)?
             } else {
                 self.expr_of(*arg)?
             };
@@ -1265,7 +1782,8 @@ impl JsCx<'_> {
         let call = jsast::call(jsast::id(name), arguments);
         let tagged = physical
             .and_then(|sig| sig.result.as_ref())
-            .and_then(|result| result.tagged());
+            .and_then(|result| result.tagged())
+            .filter(|shape| !shape.is_small_virtual_enum(self.table));
         let is_slice_result = physical
             .and_then(|sig| sig.result.as_ref())
             .is_some_and(|result| result.is_slice());
@@ -1863,12 +2381,140 @@ impl JsCx<'_> {
             return Ok(Some(Lowered::Done(stmts)));
         }
         let loaded = self.deref_read_val(pointee, ref_expr, Some(*f64_ref));
-        let (bind, res_id) = self.temp(shim_call(ShimHelper::NativeF64ToString, vec![loaded]));
-        let str_obj = jsast::object_of(vec![
-            ("s", jsast::member(res_id.clone(), "text")),
-            ("cap", jsast::member(res_id, "cap")),
-        ]);
-        Ok(Some(Lowered::Value(vec![bind], str_obj)))
+        let formatted = shim_call(ShimHelper::NativeF64ToString, vec![loaded]);
+        if self.heap().string_capacity_observed() {
+            let (bind, res_id) = self.temp(formatted);
+            let str_obj = jsast::object_of(vec![
+                ("s", jsast::member(res_id.clone(), "text")),
+                ("cap", jsast::member(res_id, "cap")),
+            ]);
+            Ok(Some(Lowered::Value(vec![bind], str_obj)))
+        } else {
+            let str_obj = jsast::object_of(vec![("s", jsast::member(formatted, "text"))]);
+            Ok(Some(Lowered::value(str_obj)))
+        }
+    }
+
+    /// Lowers `<Int as ToString>::to_string(&Int) -> String` directly into a native
+    /// `{ s, cap }` `String` when universal `NativeString` is active. Decimal integer
+    /// digits are pure ASCII, so `"" + val` is identical in both `Bytes` and `HostUtf16`
+    /// string representations and `cap === s.length`.
+    fn try_lower_int_to_string(&mut self, op: &Op, args: &[ValueId]) -> Res<Option<Lowered>> {
+        use mires_object::jir::types::{IntWidth, RepresentationCandidate, TypeKind};
+        let [int_ref] = args else {
+            return Ok(None);
+        };
+        if self.is_split_i64_ptr(*int_ref)
+            || self.is_soa_ptr(*int_ref)
+            || self.pair_arrays().elem_ptrs.contains_key(int_ref)
+            || self.unboxed_map_key_cell(*int_ref).is_some()
+            || self.is_by_value_opt_ref_unwrap(*int_ref)
+        {
+            return Ok(None);
+        }
+        let ref_ty = self.ty_of(*int_ref)?;
+        let Some(pointee) = value::pointee_of(self.table, ref_ty) else {
+            return Ok(None);
+        };
+        let Some(TypeKind::Integer { signed, width }) =
+            value::kind(self.table, self.table.peeled(pointee))
+        else {
+            return Ok(None);
+        };
+        let signed = *signed;
+        let width = *width;
+        if let Some(res) = op.result {
+            let res_ty = self.ty_of(res)?;
+            if !self
+                .table
+                .get(self.table.peeled(res_ty))
+                .is_some_and(|d| d.candidate() == RepresentationCandidate::String)
+            {
+                return Ok(None);
+            }
+        }
+        let ref_expr = self.expr_of(*int_ref)?;
+        if op.result.is_none() {
+            let stmts = if jsast::is_droppable(&ref_expr) {
+                Vec::new()
+            } else {
+                vec![jsast::expr_stmt(ref_expr)]
+            };
+            return Ok(Some(Lowered::Done(stmts)));
+        }
+        let loaded = self.deref_read_val(pointee, ref_expr, Some(*int_ref));
+        let val_expr = if !signed && width == IntWidth::W32 {
+            value::simplify_u32_wrap(loaded)
+        } else {
+            loaded
+        };
+        let text = jsast::binary(jsast::BinOp::Add, jsast::string(""), val_expr);
+        if self.heap().string_capacity_observed() {
+            let (bind, str_id) = self.temp(text);
+            let str_obj = jsast::object_of(vec![
+                ("s", str_id.clone()),
+                ("cap", jsast::member(str_id, "length")),
+            ]);
+            Ok(Some(Lowered::Value(vec![bind], str_obj)))
+        } else {
+            Ok(Some(Lowered::value(jsast::object_of(vec![("s", text)]))))
+        }
+    }
+
+    /// Lowers `<bool as ToString>::to_string(&bool) -> String` directly into a native
+    /// `{ s, cap }` `String` when universal `NativeString` is active.
+    fn try_lower_bool_to_string(&mut self, op: &Op, args: &[ValueId]) -> Res<Option<Lowered>> {
+        use mires_object::jir::types::{RepresentationCandidate, TypeKind};
+        let [bool_ref] = args else {
+            return Ok(None);
+        };
+        if self.is_soa_ptr(*bool_ref)
+            || self.unboxed_map_key_cell(*bool_ref).is_some()
+            || self.is_by_value_opt_ref_unwrap(*bool_ref)
+        {
+            return Ok(None);
+        }
+        let ref_ty = self.ty_of(*bool_ref)?;
+        let Some(pointee) = value::pointee_of(self.table, ref_ty) else {
+            return Ok(None);
+        };
+        if !matches!(
+            value::kind(self.table, self.table.peeled(pointee)),
+            Some(TypeKind::Bool)
+        ) {
+            return Ok(None);
+        }
+        if let Some(res) = op.result {
+            let res_ty = self.ty_of(res)?;
+            if !self
+                .table
+                .get(self.table.peeled(res_ty))
+                .is_some_and(|d| d.candidate() == RepresentationCandidate::String)
+            {
+                return Ok(None);
+            }
+        }
+        let ref_expr = self.expr_of(*bool_ref)?;
+        if op.result.is_none() {
+            let stmts = if jsast::is_droppable(&ref_expr) {
+                Vec::new()
+            } else {
+                vec![jsast::expr_stmt(ref_expr)]
+            };
+            return Ok(Some(Lowered::Done(stmts)));
+        }
+        let loaded = self.deref_read_val(pointee, ref_expr, Some(*bool_ref));
+        let text = jsast::cond(loaded, jsast::string("true"), jsast::string("false"));
+        if self.heap().string_capacity_observed() {
+            let (bind, str_id) = self.temp(text);
+            let str_obj = jsast::object_of(vec![
+                ("s", str_id.clone()),
+                ("cap", jsast::member(str_id, "length")),
+            ]);
+            Ok(Some(Lowered::Value(vec![bind], str_obj)))
+        } else {
+            Ok(Some(Lowered::value(jsast::object_of(vec![("s", text)]))))
+        }
     }
 
     /// Lowers MIR-inlined unpadded `<f64|f32 as Display>::fmt` (`core::fmt::float::mires_pad_float`
@@ -2265,7 +2911,9 @@ impl JsCx<'_> {
                     txt_id,
                 ),
             ),
-            jsast::if_(
+        ];
+        if self.heap().string_capacity_observed() {
+            prelude.push(jsast::if_(
                 jsast::binary(
                     jsast::BinOp::Gt,
                     jsast::member(jsast::member(str_expr.clone(), "s"), "length"),
@@ -2275,12 +2923,94 @@ impl JsCx<'_> {
                     jsast::AssignTarget::member(str_expr.clone(), "cap"),
                     jsast::member(jsast::member(str_expr, "s"), "length"),
                 )],
-            ),
-        ];
+            ));
+        }
         match ok_expr {
             Some(expr) => Ok(Some(Lowered::Value(prelude, expr))),
             None => Ok(Some(Lowered::Done(std::mem::take(&mut prelude)))),
         }
+    }
+
+    /// Whether `lower_drop(root, path, glue)` provably skips the drop without reading `root`'s
+    /// runtime value (emitting at most non-droppable inline operand expressions).
+    ///
+    /// Shared by [`Self::lower_drop`] and [`Self::lower_native_map_op`] so dead-result fast paths
+    /// never omit a binding that a downstream `Drop` would still read.
+    pub(super) fn drop_is_noop_in_js(&self, root: &Root, path: &[Proj], glue: DropGlue) -> bool {
+        if matches!(glue, DropGlue::None) {
+            return true;
+        }
+        if self.heap().native_string_enabled()
+            && crate::analysis::heap::drop_targets_native_string(self.func, self.table, root, path)
+        {
+            return true;
+        }
+        if crate::analysis::heap::drop_targets_noop_native_vec_for_heap(
+            self.func,
+            self.table,
+            self.interns,
+            root,
+            path,
+            self.heap(),
+        ) {
+            return true;
+        }
+        if self.plans.soa.is_some_and(|soa| {
+            !soa.is_empty()
+                && (matches!(
+                    glue,
+                    DropGlue::Direct(target)
+                        if self
+                            .interns
+                            .str(target.link_name)
+                            .is_some_and(|s| soa.is_noop_drop_fn_str(s))
+                ) || self.drop_place_targets_soa(root, path))
+        }) {
+            return true;
+        }
+        if crate::analysis::heap::drop_targets_unboxed_box(
+            self.func,
+            self.table,
+            self.heap(),
+            root,
+            path,
+        ) {
+            return true;
+        }
+        if let DropGlue::Direct(target) = glue {
+            if self.opts.is_optimized() && !self.call_retargets.contains_key(&target.item) {
+                if self
+                    .interns
+                    .str(target.link_name)
+                    .and_then(|s| self.plans.repr.rc_cell_ops.and_then(|m| m.get(s)))
+                    .is_some_and(|inline| {
+                        inline
+                            .rc_payload
+                            .as_ref()
+                            .is_some_and(RcPayloadKind::is_rcfree)
+                    })
+                {
+                    return true;
+                }
+                if path.is_empty()
+                    && (self.heap().native_string_enabled()
+                        || (self.heap().native_vec_enabled()
+                            && !self.heap().non_rc_raw_alloc_reachable()))
+                {
+                    if let Some(root_ty) = self.func.root_ty(*root) {
+                        if !crate::analysis::heap::ty_effectively_needs_drop_for_heap(
+                            self.table,
+                            root_ty,
+                            self.heap(),
+                            &BTreeSet::new(),
+                        ) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// A `Drop` op: the glue called with a reference to the place.
@@ -2309,34 +3039,111 @@ impl JsCx<'_> {
             }
             return Ok(Lowered::Done(stmts));
         }
-        match glue {
-            // Empty glue is not emitted as an item, so naming it would dangle. Evaluate any
-            // inlined non-droppable root/index operand as defense-in-depth so effects never drop.
-            DropGlue::None => {
-                let mut stmts = Vec::new();
-                if let Root::Value(v) = root {
-                    if self.is_inline(*v) {
-                        let expr = self.expr_of(*v)?;
+        if self.drop_is_noop_in_js(root, path, glue) {
+            let mut stmts = Vec::new();
+            if let Root::Value(v) = root {
+                if self.is_inline(*v) {
+                    let expr = self.expr_of(*v)?;
+                    if !jsast::is_droppable(&expr) {
+                        stmts.push(jsast::expr_stmt(expr));
+                    }
+                }
+            }
+            for step in path {
+                if let Proj::Index(idx) = step {
+                    if self.is_inline(*idx) {
+                        let expr = self.expr_of(*idx)?;
                         if !jsast::is_droppable(&expr) {
                             stmts.push(jsast::expr_stmt(expr));
                         }
                     }
                 }
-                for step in path {
-                    if let Proj::Index(idx) = step {
-                        if self.is_inline(*idx) {
-                            let expr = self.expr_of(*idx)?;
-                            if !jsast::is_droppable(&expr) {
-                                stmts.push(jsast::expr_stmt(expr));
-                            }
-                        }
-                    }
-                }
-                Ok(Lowered::Done(stmts))
             }
+            return Ok(Lowered::Done(stmts));
+        }
+        match glue {
+            DropGlue::None => unreachable!("handled by drop_is_noop_in_js"),
             DropGlue::Direct(target) => {
                 let item = target.item;
                 let link_name = target.link_name;
+                // Inline direct `DropGlue(Rc<T>)` / `DropGlue(Arc<T>)` for committed `rc_counted`
+                // (`GcBox1`) types so local drops decrement `$rc` directly without boxing the
+                // receiver into a `{ $b, $o }` slot.
+                if self.opts.is_optimized() && !self.call_retargets.contains_key(&item) {
+                    if let Some(inline) = self
+                        .interns
+                        .str(link_name)
+                        .and_then(|s| self.plans.repr.rc_cell_ops.and_then(|m| m.get(s)))
+                        .cloned()
+                    {
+                        if let Some(RcPayloadKind::Counted {
+                            indirect,
+                            intrusive,
+                            detail: RcCountedDetail::Drop { elem_drop_glue },
+                            ..
+                        }) = inline.rc_payload
+                        {
+                            let walk = self.walk_place(root, path)?;
+                            let rc_val = self.read_place(&walk.place);
+                            let cell_expr = if inline.rc_direct {
+                                rc_val
+                            } else {
+                                jsast::member(rc_val, "ptr")
+                            };
+                            let mut stmts = Vec::new();
+                            let c_id = self.bind_ident_or_temp(cell_expr, &mut stmts);
+                            if let Some(glue) = elem_drop_glue {
+                                stmts.push(jsast::if_(
+                                    jsast::binary(
+                                        jsast::BinOp::StrictEq,
+                                        rc_counted_dec_expr(c_id.clone()),
+                                        jsast::num(0),
+                                    ),
+                                    vec![jsast::expr_stmt(jsast::call(
+                                        jsast::id(glue.as_str()),
+                                        vec![rc_counted_ref_to_v(indirect, intrusive, c_id)],
+                                    ))],
+                                ));
+                            } else {
+                                stmts.push(jsast::expr_stmt(rc_counted_dec_expr(c_id)));
+                            }
+                            return Ok(Lowered::Done(stmts));
+                        }
+                    }
+                    // Also inline `DropGlue(Option<Rc<T>>)` / `DropGlue(Option<Arc<T>>)` for
+                    // exact unpeeled `NullNiche` `Option` wrapping a direct committed `rc_counted`
+                    // `Rc`/`Arc`, avoiding `{ $b, $o }` slot allocation and wrapper calls.
+                    if let Some(rc_drop) = self.inline_option_rc_counted_drop(root, path) {
+                        let walk = self.walk_place(root, path)?;
+                        let opt_val = self.read_place(&walk.place);
+                        let mut stmts = Vec::new();
+                        let c_id = self.bind_ident_or_temp(opt_val, &mut stmts);
+                        let dec_stmt = if let Some(glue) = rc_drop.elem_drop_glue {
+                            jsast::if_(
+                                jsast::binary(
+                                    jsast::BinOp::StrictEq,
+                                    rc_counted_dec_expr(c_id.clone()),
+                                    jsast::num(0),
+                                ),
+                                vec![jsast::expr_stmt(jsast::call(
+                                    jsast::id(glue.as_str()),
+                                    vec![rc_counted_ref_to_v(
+                                        rc_drop.indirect,
+                                        rc_drop.intrusive,
+                                        c_id.clone(),
+                                    )],
+                                ))],
+                            )
+                        } else {
+                            jsast::expr_stmt(rc_counted_dec_expr(c_id.clone()))
+                        };
+                        stmts.push(jsast::if_(
+                            jsast::binary(jsast::BinOp::StrictNe, c_id, jsast::null()),
+                            vec![dec_stmt],
+                        ));
+                        return Ok(Lowered::Done(stmts));
+                    }
+                }
                 // Elide direct drops of bare `core::option::Option<T>` values and non-escaping
                 // cells whose value is statically known to be `Option::None` (e.g., after
                 // dominating absent-key `NativeMap::insert` folding). Done in JS lowering rather
@@ -2422,6 +3229,91 @@ impl JsCx<'_> {
                 Ok(Lowered::Done(out))
             }
         }
+    }
+
+    fn inline_option_rc_counted_drop(
+        &self,
+        root: &Root,
+        path: &[Proj],
+    ) -> Option<InlineOptionRcDrop> {
+        let rc_cell_ops = self.plans.repr.rc_cell_ops?;
+        let mut cur_ty = self.func.root_ty(*root)?;
+        for proj in path {
+            match proj {
+                Proj::Deref => cur_ty = value::pointee_of(self.table, cur_ty)?,
+                Proj::Field { ty, .. } => cur_ty = *ty,
+                Proj::Downcast { .. } | Proj::Subslice { .. } => {}
+                Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                    let Some(
+                        mires_object::jir::types::TypeKind::Array { element, .. }
+                        | mires_object::jir::types::TypeKind::Slice(element),
+                    ) = self.table.get(self.table.peeled(cur_ty)).map(|d| &d.kind)
+                    else {
+                        return None;
+                    };
+                    cur_ty = *element;
+                }
+            }
+        }
+        if self.table.peeled(cur_ty) != cur_ty || self.table.is_indirect(cur_ty) {
+            return None;
+        }
+        let desc = self.table.get(cur_ty)?;
+        if desc.boundary_kind() != mires_object::jir::types::BoundaryKind::Option {
+            return None;
+        }
+        let mires_object::jir::types::EnumRepr::Specialized(
+            mires_object::jir::types::SpecializedEnumRepr::NullNiche {
+                none_variant,
+                some_variant,
+            },
+        ) = self.table.enum_repr(cur_ty)?
+        else {
+            return None;
+        };
+        let mires_object::jir::types::TypeKind::Adt {
+            kind: mires_object::jir::types::AdtKind::Enum { variants, .. },
+            ..
+        } = &desc.kind
+        else {
+            return None;
+        };
+        let none_v = variants.get(none_variant)?;
+        let some_v = variants.get(some_variant)?;
+        if !none_v.fields.is_empty() || some_v.fields.len() != 1 {
+            return None;
+        }
+        let payload_ty = some_v.fields.iter().next()?.ty;
+        if self.table.is_indirect(payload_ty) {
+            return None;
+        }
+        let payload_desc = self.table.get(payload_ty)?;
+        if !matches!(
+            payload_desc.candidate(),
+            mires_object::jir::types::RepresentationCandidate::Rc
+                | mires_object::jir::types::RepresentationCandidate::Arc
+        ) {
+            return None;
+        }
+        let drop_name = self.plans.drop_glue.get(&payload_ty)?;
+        let inline = rc_cell_ops.get(drop_name.as_str())?;
+        if !inline.rc_direct || inline.op != StandardOperation::RcDrop {
+            return None;
+        }
+        let Some(RcPayloadKind::Counted {
+            indirect,
+            intrusive,
+            detail: RcCountedDetail::Drop { elem_drop_glue },
+            ..
+        }) = inline.rc_payload.as_ref()
+        else {
+            return None;
+        };
+        Some(InlineOptionRcDrop {
+            indirect: *indirect,
+            intrusive: *intrusive,
+            elem_drop_glue: elem_drop_glue.clone(),
+        })
     }
 
     fn is_known_none_option_value(&self, mut v: ValueId, none_var: u32) -> bool {
@@ -2547,6 +3439,12 @@ impl JsCx<'_> {
             }
         }
     }
+}
+
+struct InlineOptionRcDrop {
+    indirect: bool,
+    intrusive: bool,
+    elem_drop_glue: Option<crate::item::JsName>,
 }
 
 /// Returns the zero-field `None` variant index of a bare `core::option::Option<T>`.
@@ -3728,6 +4626,16 @@ mod pic_suppression_tests {
         }
 
         fn lower_js(&self, name: &str, func: &mires_jir_ssa::repr::Func) -> String {
+            self.lower_js_with(name, func, &self.heap, crate::lower::StrWireRepr::Bytes)
+        }
+
+        fn lower_js_with(
+            &self,
+            name: &str,
+            func: &mires_jir_ssa::repr::Func,
+            heap: &crate::analysis::heap::HeapPlan,
+            str_repr: crate::lower::StrWireRepr,
+        ) -> String {
             use mires_object::jir::semantic::{Body, BodySemantic, FnBody};
             let js_name = JsName::new(name.to_owned());
             let summary = ItemSummary::synthetic_available(JsName::from(name), None);
@@ -3743,7 +4651,7 @@ mod pic_suppression_tests {
                 drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
                 vtables: &self.vtables,
                 byte_views: crate::analysis::byte_views::ByteViewPlan::ProxyFreeElideScalar,
-                heap: &self.heap,
+                heap,
                 track_panic_unwind: false,
                 ..crate::lower::WholeProgramPlans::default()
             };
@@ -3755,7 +4663,7 @@ mod pic_suppression_tests {
                 table: &self.interns.types,
                 summary: &summary,
                 opts: &self.opts,
-                str_repr: crate::lower::StrWireRepr::Bytes,
+                str_repr,
                 call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
                 origin_object: None,
                 plans: &plans_1,
@@ -4173,5 +5081,1998 @@ mod pic_suppression_tests {
             js_dyn_parts.contains("__rt.mires_fmt_float_parts("),
             "dynamic is_f32 must retain __rt.mires_fmt_float_parts:\n{js_dyn_parts}"
         );
+    }
+
+    #[test]
+    fn int_and_bool_to_string_lower_directly_under_native_string() {
+        use mires_jir_ssa::repr::FuncBuilder;
+        use mires_object::jir::semantic::StandardOperation;
+        use mires_object::jir::types::{
+            IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts, PointerForm, TypeDescriptor,
+            TypeKind,
+        };
+        const O: OriginId = OriginId(0);
+        let mut fx = FmtFloatFixture::new();
+
+        let mk_int = |id: TypeId, signed: bool, width: IntWidth| TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Integer { signed, width },
+            layout: LayoutFacts::sized(
+                u64::from(width.bytes()),
+                std::num::NonZeroU64::new(u64::from(width.bytes().min(8))).unwrap(),
+            ),
+            js: JsFacts {
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                byte_element: width == IntWidth::W8,
+                shape: JsShape::Int(IntFacts { signed, width }),
+            },
+        };
+        let mk_ref = |id: TypeId, pointee: TypeId| TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                byte_element: false,
+                shape: JsShape::Pointer(PointerForm::Slot),
+            },
+        };
+
+        let i32_ty = TypeId(40);
+        let i64_ty = TypeId(41);
+        let u64_ty = TypeId(42);
+        let i128_ty = TypeId(43);
+        let bool_ty = TypeId(44);
+        let ref_u8 = TypeId(50);
+        let ref_u32 = TypeId(51);
+        let ref_i32 = TypeId(52);
+        let ref_i64 = TypeId(53);
+        let ref_u64 = TypeId(54);
+        let ref_i128 = TypeId(55);
+        let ref_bool = TypeId(56);
+
+        fx.interns.types.insert(mk_int(i32_ty, true, IntWidth::W32));
+        fx.interns.types.insert(mk_int(i64_ty, true, IntWidth::W64));
+        fx.interns
+            .types
+            .insert(mk_int(u64_ty, false, IntWidth::W64));
+        fx.interns
+            .types
+            .insert(mk_int(i128_ty, true, IntWidth::W128));
+        fx.interns.types.insert(TypeDescriptor {
+            id: bool_ty,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+            js: JsFacts {
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: bool_ty,
+                byte_element: false,
+                shape: JsShape::Plain,
+            },
+        });
+        for (rid, pt) in [
+            (ref_u8, fx.u8_ty),
+            (ref_u32, fx.u32_ty),
+            (ref_i32, i32_ty),
+            (ref_i64, i64_ty),
+            (ref_u64, u64_ty),
+            (ref_i128, i128_ty),
+            (ref_bool, bool_ty),
+        ] {
+            fx.interns.types.insert(mk_ref(rid, pt));
+        }
+
+        let to_str_sym = fx.interns.intern_str("fallback_to_string");
+        let to_str_item = ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: 99,
+            },
+            instantiation: 0,
+        };
+
+        let build_call = |hash: u64, arg_ty: TypeId, std_op: StandardOperation| {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: hash,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![arg_ty],
+                    result: fx.string_ty,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let x = b.param(arg_ty, O);
+            let s = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: to_str_item,
+                        link_name: to_str_sym,
+                    },
+                    semantic: CallSemantic::Standard(std_op),
+                    args: vec![x],
+                    track_caller: CallerLocation::NotTracked,
+                },
+                fx.string_ty,
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(s)));
+            b.finish()
+        };
+
+        let [js_u8, js_u32, js_i32, js_i64, js_u64, js_i128, js_bool] = [
+            ("u8_to_str", 501, ref_u8, StandardOperation::IntToString),
+            ("u32_to_str", 502, ref_u32, StandardOperation::IntToString),
+            ("i32_to_str", 503, ref_i32, StandardOperation::IntToString),
+            ("i64_to_str", 504, ref_i64, StandardOperation::IntToString),
+            ("u64_to_str", 505, ref_u64, StandardOperation::IntToString),
+            ("i128_to_str", 506, ref_i128, StandardOperation::IntToString),
+            (
+                "bool_to_str",
+                507,
+                ref_bool,
+                StandardOperation::BoolToString,
+            ),
+        ]
+        .map(|(name, hash, ty, op)| {
+            let js = fx.lower_js(name, &build_call(hash, ty, op));
+            assert!(
+                !js.contains("fallback_to_string") && js.contains("cap:") && js.contains(".length"),
+                "{name} must lower directly to {{ s, cap: .length }}:\n{js}"
+            );
+            js
+        });
+        assert!(
+            js_u32.contains(">>> 0"),
+            "u32 IntToString must normalize unsigned 32-bit decimal:\n{js_u32}"
+        );
+        assert!(
+            js_bool.contains("\"true\"") && js_bool.contains("\"false\""),
+            "BoolToString must select \"true\" / \"false\":\n{js_bool}"
+        );
+
+        // HostUtf16 mode emits the identical ASCII `{ s, cap: .length }` lowering.
+        let js_u32_utf16 = fx.lower_js_with(
+            "u32_utf16",
+            &build_call(508, ref_u32, StandardOperation::IntToString),
+            &fx.heap,
+            crate::lower::StrWireRepr::HostUtf16,
+        );
+        assert!(
+            !js_u32_utf16.contains("fallback_to_string")
+                && js_u32_utf16.contains(">>> 0")
+                && js_u32_utf16.contains("cap:"),
+            "HostUtf16 u32 IntToString must lower directly:\n{js_u32_utf16}"
+        );
+
+        // When native_string_enabled is false, IntToString / BoolToString must fall back to the callee.
+        let non_native_heap = crate::analysis::heap::HeapPlan::default();
+        let js_u32_fb = fx.lower_js_with(
+            "u32_fb",
+            &build_call(509, ref_u32, StandardOperation::IntToString),
+            &non_native_heap,
+            crate::lower::StrWireRepr::Bytes,
+        );
+        let js_bool_fb = fx.lower_js_with(
+            "bool_fb",
+            &build_call(510, ref_bool, StandardOperation::BoolToString),
+            &non_native_heap,
+            crate::lower::StrWireRepr::Bytes,
+        );
+        assert!(
+            js_u32_fb.contains("fallback_to_string"),
+            "non-native IntToString must fall back:\n{js_u32_fb}"
+        );
+        assert!(
+            js_bool_fb.contains("fallback_to_string"),
+            "non-native BoolToString must fall back:\n{js_bool_fb}"
+        );
+
+        let script = format!(
+            r#"'use strict';
+const assert = require('node:assert/strict');
+{js_u8}
+{js_u32}
+{js_i32}
+{js_i64}
+{js_u64}
+{js_i128}
+{js_bool}
+const slot = (v) => ({{ $b: [v], $o: 0 }});
+assert.deepEqual(u8_to_str(slot(255)), {{ s: "255", cap: 3 }});
+assert.deepEqual(u32_to_str(slot(-1)), {{ s: "4294967295", cap: 10 }});
+assert.deepEqual(i32_to_str(slot(-42)), {{ s: "-42", cap: 3 }});
+assert.deepEqual(i64_to_str(slot(-9223372036854775808n)), {{ s: "-9223372036854775808", cap: 20 }});
+assert.deepEqual(u64_to_str(slot(18446744073709551615n)), {{ s: "18446744073709551615", cap: 20 }});
+assert.deepEqual(i128_to_str(slot(-170141183460469231731687303715884105728n)), {{ s: "-170141183460469231731687303715884105728", cap: 40 }});
+assert.deepEqual(bool_to_str(slot(true)), {{ s: "true", cap: 4 }});
+assert.deepEqual(bool_to_str(slot(false)), {{ s: "false", cap: 5 }});
+"#
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+        assert!(
+            out.status.success(),
+            "node failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests direct and indirect rc_counted inline call + lower_drop codegen and Node execution"
+    )]
+    fn rc_counted_inline_call_and_drop_lowering_executes_in_node() {
+        use crate::item::JsName;
+        use crate::plan::rc_cell::{
+            RcCellInlineOp, RcCountedDetail, RcMakeMutClone, RcOptionRepr, RcPayloadKind,
+            RcResultRepr,
+        };
+        use mires_jir_ssa::repr::{FuncBuilder, OpKind, RCallee, RTerm, Root};
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::interns::Interns;
+        use mires_object::jir::origin::{CallerLocation, OriginId, OriginTable};
+        use mires_object::jir::semantic::{
+            AbiSignature, Body, BodySemantic, CallSemantic, ConstTree, DefinitionId, DirectItemRef,
+            DropGlue, FnBody, ItemId, Signature, StandardOperation,
+        };
+        use mires_object::jir::summary::ItemSummary;
+        use mires_object::jir::types::{
+            AdtKind, DropKind, FieldDescriptor, FieldKey, HeapAllocator, IntFacts, IntWidth,
+            JsFacts, JsShape, LayoutFacts, NominalAbi, PinnedBoundary, PointerForm,
+            StructCandidate, StructMeta, TypeDescriptor, TypeId, TypeKind,
+        };
+        use std::collections::BTreeMap;
+        use std::num::NonZeroU64;
+
+        const O: OriginId = OriginId(0);
+        let run_mode = |rc_direct: bool| -> String {
+            let mut interns = Interns::new();
+            let unit = TypeId(1);
+            let u32_ty = TypeId(2);
+            let bool_ty = TypeId(3);
+            let rc_ty = TypeId(4);
+            let rc_ref = TypeId(5);
+            let rc_mut = TypeId(6);
+            let u32_ref = TypeId(7);
+            let u32_mut = TypeId(8);
+            let opt_mut = TypeId(9);
+            let res_ty = TypeId(10);
+
+            interns.types.insert(TypeDescriptor {
+                id: unit,
+                name: None,
+                kind: TypeKind::Tuple(Vec::new()),
+                layout: LayoutFacts::sized(0, NonZeroU64::MIN),
+                js: JsFacts::plain(unit),
+            });
+            interns.types.insert(TypeDescriptor {
+                id: u32_ty,
+                name: None,
+                kind: TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W32,
+                },
+                layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+                js: JsFacts {
+                    shape: JsShape::Int(IntFacts {
+                        signed: false,
+                        width: IntWidth::W32,
+                    }),
+                    ..JsFacts::plain(u32_ty)
+                },
+            });
+            interns.types.insert(TypeDescriptor {
+                id: bool_ty,
+                name: None,
+                kind: TypeKind::Bool,
+                layout: LayoutFacts::sized(1, NonZeroU64::MIN),
+                js: JsFacts::plain(bool_ty),
+            });
+            let s_rc = interns.intern_str("Rc");
+            interns.types.insert(TypeDescriptor {
+                id: rc_ty,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 4,
+                    },
+                    args: vec![u32_ty],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_rc,
+                        fields: IndexVec::new(),
+                        meta: StructMeta {
+                            candidate: StructCandidate::Rc(HeapAllocator::Global),
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()).with_drop(DropKind::Own),
+                js: JsFacts {
+                    is_indirect: !rc_direct,
+                    needs_clone: !rc_direct,
+                    ..JsFacts::plain(rc_ty)
+                },
+            });
+            for (id, pointee, mutable) in [
+                (rc_ref, rc_ty, false),
+                (rc_mut, rc_ty, true),
+                (u32_ref, u32_ty, false),
+                (u32_mut, u32_ty, true),
+            ] {
+                interns.types.insert(TypeDescriptor {
+                    id,
+                    name: None,
+                    kind: TypeKind::Reference { pointee, mutable },
+                    layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+                    js: JsFacts {
+                        shape: JsShape::Pointer(PointerForm::Slot),
+                        ..JsFacts::plain(id)
+                    },
+                });
+            }
+            for id in [opt_mut, res_ty] {
+                interns.types.insert(TypeDescriptor {
+                    id,
+                    name: None,
+                    kind: TypeKind::Adt {
+                        def: DefinitionId {
+                            crate_id: 2,
+                            local_hash: id.0 as u64,
+                        },
+                        args: Vec::new(),
+                        abi: NominalAbi::Rust,
+                        boundary: PinnedBoundary::None,
+                        kind: AdtKind::Struct {
+                            name: s_rc,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: u32_ty,
+                                offset: 0,
+                            }]),
+                            meta: StructMeta::default(),
+                        },
+                    },
+                    layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+                    js: JsFacts::plain(id),
+                });
+            }
+
+            let mk_ref = |interns: &mut Interns, name: &str, h: u64| DirectItemRef {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: h,
+                    },
+                    instantiation: 0,
+                },
+                link_name: interns.intern_str(name),
+            };
+            let d_new = mk_ref(&mut interns, "rc_new", 10);
+            let d_clone = mk_ref(&mut interns, "rc_clone", 11);
+            let d_sc = mk_ref(&mut interns, "rc_sc", 12);
+            let d_make_mut = mk_ref(&mut interns, "rc_make_mut", 13);
+            let d_get_mut = mk_ref(&mut interns, "rc_get_mut", 14);
+            let d_try_unwrap = mk_ref(&mut interns, "rc_try_unwrap", 15);
+            let d_ptr_eq = mk_ref(&mut interns, "rc_ptr_eq", 16);
+            let d_dg = mk_ref(&mut interns, "rc_dg", 17);
+
+            // Build `exercise(x: u32) -> u32`:
+            //   r1 = Rc::new(x);
+            //   r2 = Rc::clone(&r1);
+            //   sc_before = Rc::strong_count(&r1); // 2
+            //   eq_same = Rc::ptr_eq(&r1, &r2);    // true
+            //   _ = Rc::get_mut(&mut r1);          // null
+            //   m = Rc::make_mut(&mut r1);         // clones into new { $rc: 1, v: x }, decrements r2.$rc -> 1
+            //   *m = x + 5;
+            //   drop(r2);                          // inline lower_drop decrements r2.$rc -> 0, calls elem_drop!
+            //   _ = Rc::try_unwrap(r1);            // Ok(x + 5)
+            //   return sc_before + (eq_same ? 10 : 0) + (x + 5)
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 99,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![u32_ty],
+                    result: u32_ty,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let x = b.param(u32_ty, O);
+            let r1_init = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: d_new.item,
+                        link_name: d_new.link_name,
+                    },
+                    args: vec![x],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::RcNew),
+                },
+                rc_ty,
+                O,
+            );
+            let c_r1 = b.cell(rc_ty, rc_direct, O);
+            b.effect(e, OpKind::CellAlloc(c_r1), O);
+            b.effect(
+                e,
+                OpKind::CellStore {
+                    cell: c_r1,
+                    v: r1_init,
+                },
+                O,
+            );
+            let ref_r1 = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Cell(c_r1),
+                    path: Vec::new(),
+                    mutable: false,
+                },
+                rc_ref,
+                O,
+            );
+            let r2_init = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: d_clone.item,
+                        link_name: d_clone.link_name,
+                    },
+                    args: vec![ref_r1],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::RcClone),
+                },
+                rc_ty,
+                O,
+            );
+            let c_r2 = b.cell(rc_ty, rc_direct, O);
+            b.effect(e, OpKind::CellAlloc(c_r2), O);
+            b.effect(
+                e,
+                OpKind::CellStore {
+                    cell: c_r2,
+                    v: r2_init,
+                },
+                O,
+            );
+            let ref_r1_b = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Cell(c_r1),
+                    path: Vec::new(),
+                    mutable: false,
+                },
+                rc_ref,
+                O,
+            );
+            let ref_r2 = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Cell(c_r2),
+                    path: Vec::new(),
+                    mutable: false,
+                },
+                rc_ref,
+                O,
+            );
+            let sc = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: d_sc.item,
+                        link_name: d_sc.link_name,
+                    },
+                    args: vec![ref_r1_b],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::RcStrongCount),
+                },
+                u32_ty,
+                O,
+            );
+            let _eq = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: d_ptr_eq.item,
+                        link_name: d_ptr_eq.link_name,
+                    },
+                    args: vec![ref_r1_b, ref_r2],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::RcPtrEq),
+                },
+                bool_ty,
+                O,
+            );
+            let mut_r1 = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Cell(c_r1),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                rc_mut,
+                O,
+            );
+            let _gm = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: d_get_mut.item,
+                        link_name: d_get_mut.link_name,
+                    },
+                    args: vec![mut_r1],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::RcGetMut),
+                },
+                opt_mut,
+                O,
+            );
+            let mref = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: d_make_mut.item,
+                        link_name: d_make_mut.link_name,
+                    },
+                    args: vec![mut_r1],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::RcMakeMut),
+                },
+                u32_mut,
+                O,
+            );
+            let c5 = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 5,
+                    width: IntWidth::W32,
+                }),
+                u32_ty,
+                O,
+            );
+            let x5 = b.op(
+                e,
+                OpKind::Binary {
+                    op: mires_object::jir::semantic::BinaryOp::Add,
+                    l: x,
+                    r: c5,
+                    ty: u32_ty,
+                },
+                u32_ty,
+                O,
+            );
+            b.effect(e, OpKind::StoreThrough { ptr: mref, v: x5 }, O);
+            // Direct `OpKind::Drop` on `c_r2` via `rc_dg`: MUST lower inline without calling `rc_dg`!
+            b.effect(
+                e,
+                OpKind::Drop {
+                    root: Root::Cell(c_r2),
+                    path: Vec::new(),
+                    glue: DropGlue::Direct(d_dg),
+                },
+                O,
+            );
+            let r1_loaded = b.op(e, OpKind::CellLoad(c_r1), rc_ty, O);
+            let _tu = b.op(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: d_try_unwrap.item,
+                        link_name: d_try_unwrap.link_name,
+                    },
+                    args: vec![r1_loaded],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::RcTryUnwrap),
+                },
+                res_ty,
+                O,
+            );
+            let out_val = b.op(
+                e,
+                OpKind::Binary {
+                    op: mires_object::jir::semantic::BinaryOp::Add,
+                    l: sc,
+                    r: x5,
+                    ty: u32_ty,
+                },
+                u32_ty,
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(out_val)));
+            let func = b.finish();
+
+            let mk_op = |op: StandardOperation, detail: RcCountedDetail| RcCellInlineOp {
+                op,
+                payload_indirect: false,
+                payload_zst: false,
+                rc_payload: Some(RcPayloadKind::Counted {
+                    indirect: false,
+                    zst: false,
+                    intrusive: false,
+                    detail,
+                }),
+                rc_direct,
+                guard_direct: false,
+                lock_ok_repr: None,
+            };
+            let mut rc_cell_ops: BTreeMap<JsName, RcCellInlineOp> = BTreeMap::new();
+            rc_cell_ops.insert(
+                JsName::new("rc_new".to_owned()),
+                mk_op(StandardOperation::RcNew, RcCountedDetail::Basic),
+            );
+            rc_cell_ops.insert(
+                JsName::new("rc_clone".to_owned()),
+                mk_op(StandardOperation::RcClone, RcCountedDetail::Basic),
+            );
+            rc_cell_ops.insert(
+                JsName::new("rc_sc".to_owned()),
+                mk_op(StandardOperation::RcStrongCount, RcCountedDetail::Basic),
+            );
+            rc_cell_ops.insert(
+                JsName::new("rc_ptr_eq".to_owned()),
+                mk_op(StandardOperation::RcPtrEq, RcCountedDetail::Basic),
+            );
+            rc_cell_ops.insert(
+                JsName::new("rc_get_mut".to_owned()),
+                mk_op(
+                    StandardOperation::RcGetMut,
+                    RcCountedDetail::GetMut {
+                        option_repr: RcOptionRepr::NullNiche,
+                    },
+                ),
+            );
+            rc_cell_ops.insert(
+                JsName::new("rc_make_mut".to_owned()),
+                mk_op(
+                    StandardOperation::RcMakeMut,
+                    RcCountedDetail::MakeMut {
+                        clone_mode: RcMakeMutClone::CopyScalar,
+                        elem_drop_glue: Some(JsName::new("elem_drop".to_owned())),
+                    },
+                ),
+            );
+            rc_cell_ops.insert(
+                JsName::new("rc_try_unwrap".to_owned()),
+                mk_op(
+                    StandardOperation::RcTryUnwrap,
+                    RcCountedDetail::TryUnwrap {
+                        result_repr: RcResultRepr::IntTag {
+                            ok_zst: false,
+                            ok_key_is_underscore: true,
+                            err_key_is_underscore: true,
+                        },
+                    },
+                ),
+            );
+            rc_cell_ops.insert(
+                JsName::new("rc_dg".to_owned()),
+                mk_op(
+                    StandardOperation::RcDrop,
+                    RcCountedDetail::Drop {
+                        elem_drop_glue: Some(JsName::new("elem_drop".to_owned())),
+                    },
+                ),
+            );
+
+            let fn_name = if rc_direct {
+                "exercise_direct"
+            } else {
+                "exercise_wrapped"
+            };
+            let js_name = JsName::new(fn_name.to_owned());
+            let summary = ItemSummary::synthetic_available(JsName::from(fn_name), None);
+            let dummy_body = Body::Function(FnBody {
+                item: func.item,
+                signature: func.sig.clone(),
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+            });
+            let origins = OriginTable::empty(mires_object::jir::StrId(0));
+            let opts = crate::opts::Opts::for_profile(mires_object::opts::Profile::ReleaseSpeed);
+            let heap = crate::analysis::heap::HeapPlan::default();
+            let items = crate::lower::js::host::ItemIndex::default();
+            let vtables = crate::lower::js::unsize::VtableIndex::default();
+            let mut plans = crate::lower::WholeProgramPlans {
+                items: &items,
+                drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
+                vtables: &vtables,
+                byte_views: crate::analysis::byte_views::ByteViewPlan::ProxyFreeElideScalar,
+                heap: &heap,
+                track_panic_unwind: false,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            plans.repr.rc_cell_ops = Some(&rc_cell_ops);
+            plans.repr.has_rc_cell = true;
+            let input = crate::lower::LowerInput {
+                name: &js_name,
+                body: crate::item::BodyRef::Decoded(&dummy_body),
+                origins: Some(&origins),
+                interns: &interns,
+                table: &interns.types,
+                summary: &summary,
+                opts: &opts,
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                origin_object: None,
+                plans: &plans,
+                ascii: None,
+            };
+            let verified = func
+                .into_verified::<mires_jir_ssa::repr::PreAbi>(&interns.types)
+                .expect("func verifies")
+                .into_abi_rewritten_unchanged();
+            let lowered = crate::lower::lower_func_probe(&input, &verified).expect("lowers");
+            let js = jsast::stmt_to_string(&lowered.decl);
+            assert!(
+                !js.contains("rc_new(")
+                    && !js.contains("rc_clone(")
+                    && !js.contains("rc_sc(")
+                    && !js.contains("rc_make_mut(")
+                    && !js.contains("rc_get_mut(")
+                    && !js.contains("rc_try_unwrap(")
+                    && !js.contains("rc_ptr_eq(")
+                    && !js.contains("rc_dg("),
+                "all rc_counted ops and direct DropGlue must lower inline:\n{js}"
+            );
+            assert!(
+                js.contains("elem_drop("),
+                "inline rc_counted drop must invoke elem_drop on refcount 0:\n{js}"
+            );
+            js
+        };
+
+        let js_direct = run_mode(true);
+        let js_wrapped = run_mode(false);
+        let script = format!(
+            r#"'use strict';
+const assert = require('node:assert/strict');
+const dropped = [];
+function elem_drop(slot) {{ dropped.push(slot.$b[slot.$o]); }}
+{js_direct}
+{js_wrapped}
+assert.equal(exercise_direct(10), 17);
+assert.deepEqual(dropped, [10]);
+assert.equal(exercise_wrapped(20), 27);
+assert.deepEqual(dropped, [10, 20]);
+"#
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+        assert!(
+            out.status.success(),
+            "inline rc_counted lowering Node execution failed:\nstdout: {}\nstderr: {}\ndirect:\n{js_direct}\nwrapped:\n{js_wrapped}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+    }
+
+    #[test]
+    fn rc_from_box_str_lowers_fstr_out_under_host_utf16_and_bstr_of_under_bytes() {
+        use std::collections::BTreeMap;
+
+        use mires_jir_ssa::repr::{FuncBuilder, OpKind, RCallee, RTerm};
+        use mires_jsast::jsast;
+        use mires_object::index_vec::IndexVec;
+        use mires_object::item::JsName;
+        use mires_object::jir::interns::{Interns, StrId};
+        use mires_object::jir::origin::{CallerLocation, OriginId, OriginTable};
+        use mires_object::jir::semantic::{
+            AbiSignature, Body, BodySemantic, CallSemantic, DefinitionId, FnBody, ItemId,
+            Signature, StandardOperation,
+        };
+        use mires_object::jir::summary::ItemSummary;
+        use mires_object::jir::types::{
+            AdtKind, FieldDescriptor, FieldKey, HeapAllocator, JsFacts, JsShape, LayoutFacts,
+            NominalAbi, PinnedBoundary, PointerForm, StructBoundaryKind, StructCandidate,
+            StructMeta, TypeDescriptor, TypeId, TypeKind,
+        };
+
+        use crate::plan::rc_cell::{RcCellInlineOp, RcPayloadKind};
+
+        const O: OriginId = OriginId(0);
+
+        let lower_case = |str_repr: crate::lower::StrWireRepr, rc_direct: bool| -> String {
+            let mut interns = Interns::new();
+            let s_box = interns.intern_str("Box");
+            let s_rc = interns.intern_str("Rc");
+            let s_ptr = interns.intern_str("ptr");
+            let s_from_box = interns.intern_str("rc_from_box_str");
+
+            let t_str = TypeId(1);
+            let t_raw_str = TypeId(2);
+            let t_box_str = TypeId(3);
+            let t_rc_str = TypeId(4);
+
+            interns.intern_type(TypeDescriptor {
+                id: t_str,
+                name: None,
+                kind: TypeKind::Str,
+                layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap()),
+                js: JsFacts::plain(t_str),
+            });
+            let mut raw_js = JsFacts::plain(t_raw_str);
+            raw_js.shape = JsShape::Pointer(PointerForm::FatSlice);
+            interns.intern_type(TypeDescriptor {
+                id: t_raw_str,
+                name: None,
+                kind: TypeKind::RawPointer {
+                    pointee: t_str,
+                    mutable: false,
+                },
+                layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+                js: raw_js,
+            });
+            let mut box_js = JsFacts::plain(t_box_str);
+            box_js.peeled = t_raw_str;
+            box_js.shape = JsShape::Pointer(PointerForm::FatSlice);
+            interns.intern_type(TypeDescriptor {
+                id: t_box_str,
+                name: Some(s_box),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 701,
+                    },
+                    args: vec![t_str],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_box,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_ptr),
+                            ty: t_raw_str,
+                            offset: 0,
+                        }]),
+                        meta: StructMeta {
+                            candidate: StructCandidate::Box(HeapAllocator::Global),
+                            boundary_kind: StructBoundaryKind::Box(HeapAllocator::Global),
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+                js: box_js,
+            });
+            let mut rc_js = JsFacts::plain(t_rc_str);
+            rc_js.is_indirect = !rc_direct;
+            interns.intern_type(TypeDescriptor {
+                id: t_rc_str,
+                name: Some(s_rc),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 702,
+                    },
+                    args: vec![t_str],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_rc,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_ptr),
+                            ty: t_raw_str,
+                            offset: 0,
+                        }]),
+                        meta: StructMeta {
+                            candidate: StructCandidate::Rc(HeapAllocator::Global),
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+                js: rc_js,
+            });
+
+            let item_id = ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 710,
+                },
+                instantiation: 0,
+            };
+            let from_box_id = ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 711,
+                },
+                instantiation: 0,
+            };
+            let sig = Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![t_box_str],
+                result: t_rc_str,
+            };
+            let mut b = FuncBuilder::new(item_id, sig.clone());
+            let boxed = b.param(t_box_str, O);
+            let res = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: from_box_id,
+                        link_name: s_from_box,
+                    },
+                    args: vec![boxed],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::RcFromBox),
+                },
+                t_rc_str,
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(res)));
+            let func = b.finish();
+
+            let rc_cell_ops = BTreeMap::from([(
+                JsName::new("rc_from_box_str".to_owned()),
+                RcCellInlineOp {
+                    op: StandardOperation::RcFromBox,
+                    payload_indirect: false,
+                    payload_zst: false,
+                    rc_payload: Some(RcPayloadKind::Str),
+                    rc_direct,
+                    guard_direct: false,
+                    lock_ok_repr: None,
+                },
+            )]);
+            let js_name = JsName::new("convert_rc_str".to_owned());
+            let summary = ItemSummary::synthetic_available(js_name.clone(), Some(item_id));
+            let dummy_body = Body::Function(FnBody {
+                item: item_id,
+                signature: sig,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+            });
+            let origins = OriginTable::empty(StrId(0));
+            let opts = crate::opts::Opts::for_profile(mires_object::opts::Profile::ReleaseSpeed);
+            let heap = crate::analysis::heap::HeapPlan::default();
+            let items = crate::lower::js::host::ItemIndex::default();
+            let vtables = crate::lower::js::unsize::VtableIndex::default();
+            let mut plans = crate::lower::WholeProgramPlans {
+                items: &items,
+                drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
+                vtables: &vtables,
+                byte_views: crate::analysis::byte_views::ByteViewPlan::ProxyFreeElideScalar,
+                heap: &heap,
+                track_panic_unwind: false,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            plans.repr.rc_cell_ops = Some(&rc_cell_ops);
+            plans.repr.has_rc_cell = true;
+            let input = crate::lower::LowerInput {
+                name: &js_name,
+                body: crate::item::BodyRef::Decoded(&dummy_body),
+                origins: Some(&origins),
+                interns: &interns,
+                table: &interns.types,
+                summary: &summary,
+                opts: &opts,
+                str_repr,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                origin_object: None,
+                plans: &plans,
+                ascii: None,
+            };
+            let verified = func
+                .into_verified::<mires_jir_ssa::repr::PreAbi>(&interns.types)
+                .expect("func verifies")
+                .into_abi_rewritten_unchanged();
+            let lowered = crate::lower::lower_func_probe(&input, &verified).expect("lowers");
+            jsast::stmt_to_string(&lowered.decl)
+        };
+
+        let host_direct = lower_case(crate::lower::StrWireRepr::HostUtf16, true);
+        assert!(
+            host_direct.contains("__rt.fstr_out(")
+                && !host_direct.contains("__rt.bstr_of(")
+                && !host_direct.contains("ptr:"),
+            "HostUtf16 direct RcFromBox(Box<str>) must emit __rt.fstr_out without ptr wrapper:\n{host_direct}"
+        );
+        let host_wrapped = lower_case(crate::lower::StrWireRepr::HostUtf16, false);
+        assert!(
+            host_wrapped.contains("__rt.fstr_out(") && host_wrapped.contains("ptr:"),
+            "HostUtf16 wrapped RcFromBox(Box<str>) must emit {{ ptr: __rt.fstr_out(...) }}:\n{host_wrapped}"
+        );
+        let bytes_direct = lower_case(crate::lower::StrWireRepr::Bytes, true);
+        assert!(
+            bytes_direct.contains("__rt.bstr_of(") && !bytes_direct.contains("__rt.fstr_out("),
+            "Bytes RcFromBox(Box<str>) must keep __rt.bstr_of:\n{bytes_direct}"
+        );
+    }
+
+    #[test]
+    fn native_string_to_string_hooks_omit_cap_when_capacity_unobserved() {
+        use mires_jir_ssa::repr::{FuncBuilder, OpKind, RCallee, RTerm};
+        use mires_jsast::jsast;
+        use mires_object::index_vec::IndexVec;
+        use mires_object::item::JsName;
+        use mires_object::jir::interns::{Interns, StrId};
+        use mires_object::jir::origin::{CallerLocation, OriginId, OriginTable};
+        use mires_object::jir::semantic::{
+            AbiSignature, Body, BodySemantic, CallSemantic, DefinitionId, FnBody, ItemId,
+            Signature, StandardOperation,
+        };
+        use mires_object::jir::summary::ItemSummary;
+        use mires_object::jir::types::{
+            AdtKind, FieldDescriptor, FieldKey, FloatWidth, IntFacts, IntWidth, JsFacts, JsShape,
+            LayoutFacts, NominalAbi, PinnedBoundary, PointerForm, StructBoundaryKind,
+            StructCandidate, StructMeta, TypeDescriptor, TypeId, TypeKind,
+        };
+
+        const O: OriginId = OriginId(0);
+
+        let lower_to_str = |op: StandardOperation, cap_observed: bool| -> String {
+            let mut interns = Interns::new();
+            let s_string = interns.intern_str("String");
+            let s_vec = interns.intern_str("vec");
+            let s_callee = interns.intern_str("to_string_callee");
+
+            let t_f64 = TypeId(1);
+            let t_u32 = TypeId(2);
+            let t_bool = TypeId(3);
+            let t_ref_f64 = TypeId(4);
+            let t_ref_u32 = TypeId(5);
+            let t_ref_bool = TypeId(6);
+            let t_string = TypeId(7);
+
+            interns.intern_type(TypeDescriptor {
+                id: t_f64,
+                name: None,
+                kind: TypeKind::Float(FloatWidth::F64),
+                layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(8).unwrap()),
+                js: JsFacts::plain(t_f64),
+            });
+            let mut u32_js = JsFacts::plain(t_u32);
+            u32_js.shape = JsShape::Int(IntFacts {
+                signed: false,
+                width: IntWidth::W32,
+            });
+            interns.intern_type(TypeDescriptor {
+                id: t_u32,
+                name: None,
+                kind: TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W32,
+                },
+                layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+                js: u32_js,
+            });
+            interns.intern_type(TypeDescriptor {
+                id: t_bool,
+                name: None,
+                kind: TypeKind::Bool,
+                layout: LayoutFacts::sized(1, std::num::NonZeroU64::new(1).unwrap()),
+                js: JsFacts::plain(t_bool),
+            });
+            for (rid, pt) in [(t_ref_f64, t_f64), (t_ref_u32, t_u32), (t_ref_bool, t_bool)] {
+                let mut rjs = JsFacts::plain(rid);
+                rjs.shape = JsShape::Pointer(PointerForm::Slot);
+                interns.intern_type(TypeDescriptor {
+                    id: rid,
+                    name: None,
+                    kind: TypeKind::Reference {
+                        pointee: pt,
+                        mutable: false,
+                    },
+                    layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+                    js: rjs,
+                });
+            }
+            let mut str_js = JsFacts::plain(t_string);
+            str_js.is_indirect = true;
+            interns.intern_type(TypeDescriptor {
+                id: t_string,
+                name: Some(s_string),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 720,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_string,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_vec),
+                            ty: t_u32,
+                            offset: 0,
+                        }]),
+                        meta: StructMeta {
+                            candidate: StructCandidate::String,
+                            boundary_kind: StructBoundaryKind::String,
+                            ..StructMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
+                js: str_js,
+            });
+
+            let arg_ty = match op {
+                StandardOperation::F64SpecToString => t_ref_f64,
+                StandardOperation::IntToString => t_ref_u32,
+                StandardOperation::BoolToString => t_ref_bool,
+                _ => unreachable!(),
+            };
+            let item_id = ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 721,
+                },
+                instantiation: 0,
+            };
+            let callee_id = ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 722,
+                },
+                instantiation: 0,
+            };
+            let sig = Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![arg_ty],
+                result: t_string,
+            };
+            let mut b = FuncBuilder::new(item_id, sig.clone());
+            let x = b.param(arg_ty, O);
+            let res = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: callee_id,
+                        link_name: s_callee,
+                    },
+                    args: vec![x],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(op),
+                },
+                t_string,
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(res)));
+            let func = b.finish();
+
+            let js_name = JsName::new("fmt_val".to_owned());
+            let summary = ItemSummary::synthetic_available(js_name.clone(), Some(item_id));
+            let dummy_body = Body::Function(FnBody {
+                item: item_id,
+                signature: sig,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+            });
+            let origins = OriginTable::empty(StrId(0));
+            let opts = crate::opts::Opts::for_profile(mires_object::opts::Profile::ReleaseSpeed);
+            let heap = crate::analysis::heap::HeapPlan::default()
+                .with_native_string(true)
+                .with_string_capacity_observed(cap_observed);
+            let items = crate::lower::js::host::ItemIndex::default();
+            let vtables = crate::lower::js::unsize::VtableIndex::default();
+            let plans = crate::lower::WholeProgramPlans {
+                items: &items,
+                drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
+                vtables: &vtables,
+                byte_views: crate::analysis::byte_views::ByteViewPlan::ProxyFreeElideScalar,
+                heap: &heap,
+                track_panic_unwind: false,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            let input = crate::lower::LowerInput {
+                name: &js_name,
+                body: crate::item::BodyRef::Decoded(&dummy_body),
+                origins: Some(&origins),
+                interns: &interns,
+                table: &interns.types,
+                summary: &summary,
+                opts: &opts,
+                str_repr: crate::lower::StrWireRepr::HostUtf16,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                origin_object: None,
+                plans: &plans,
+                ascii: None,
+            };
+            let verified = func
+                .into_verified::<mires_jir_ssa::repr::PreAbi>(&interns.types)
+                .expect("func verifies")
+                .into_abi_rewritten_unchanged();
+            let lowered = crate::lower::lower_func_probe(&input, &verified).expect("lowers");
+            jsast::stmt_to_string(&lowered.decl)
+        };
+
+        for op in [
+            StandardOperation::F64SpecToString,
+            StandardOperation::IntToString,
+            StandardOperation::BoolToString,
+        ] {
+            let no_cap = lower_to_str(op, false);
+            assert!(
+                no_cap.contains("s:") && !no_cap.contains("cap:"),
+                "{op:?} with !string_capacity_observed must omit cap:\n{no_cap}"
+            );
+            let with_cap = lower_to_str(op, true);
+            assert!(
+                with_cap.contains("s:") && with_cap.contains("cap:"),
+                "{op:?} with string_capacity_observed must emit cap:\n{with_cap}"
+            );
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests inline intrusive Rc<Entry> new/deref/get_mut/*get_mut=new_val/clone/make_mut/Option<Rc> drop and executes in Node"
+    )]
+    fn rc_counted_intrusive_inline_get_mut_overwrite_and_option_drop_executes_in_node() {
+        use std::collections::BTreeMap;
+
+        use mires_jir_ssa::repr::{FuncBuilder, OpKind, RCallee, RTerm, Root};
+        use mires_jsast::jsast;
+        use mires_object::index_vec::IndexVec;
+        use mires_object::item::JsName;
+        use mires_object::jir::interns::{Interns, StrId};
+        use mires_object::jir::origin::{CallerLocation, OriginId, OriginTable};
+        use mires_object::jir::semantic::{
+            AbiSignature, Body, BodySemantic, CallSemantic, DefinitionId, DirectItemRef, DropGlue,
+            FnBody, ItemId, Signature, StandardOperation,
+        };
+        use mires_object::jir::summary::ItemSummary;
+        use mires_object::jir::types::{
+            AdtKind, DropKind, EnumMeta, EnumTagLayout, FieldDescriptor, FieldKey, HeapAllocator,
+            IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts, NominalAbi, PinnedBoundary,
+            PointerForm, SpecializedEnumRepr, StructCandidate, StructMeta, TypeDescriptor, TypeId,
+            TypeKind, VariantDescriptor, VariantIdx, WireEnumRepr,
+        };
+
+        use crate::plan::rc_cell::{
+            RcCellInlineOp, RcCountedDetail, RcMakeMutClone, RcOptionRepr, RcPayloadKind,
+        };
+
+        const O: OriginId = OriginId(0);
+        let align4 = std::num::NonZeroU64::new(4).unwrap();
+        let mut interns = Interns::new();
+
+        let s_entry = interns.intern_str("Entry");
+        let s_key = interns.intern_str("key");
+        let s_val = interns.intern_str("val");
+        let s_none = interns.intern_str("None");
+        let s_some = interns.intern_str("Some");
+        let s_f0 = interns.intern_str("_0");
+        let s_rc_new = interns.intern_str("rc_new");
+        let s_rc_deref = interns.intern_str("rc_deref");
+        let s_rc_clone = interns.intern_str("rc_clone");
+        let s_rc_sc = interns.intern_str("rc_sc");
+        let s_rc_get_mut = interns.intern_str("rc_get_mut");
+        let s_rc_make_mut = interns.intern_str("rc_make_mut");
+        let s_rc_dg = interns.intern_str("rc_dg");
+        let s_opt_rc_dg = interns.intern_str("opt_rc_dg");
+
+        let unit = TypeId(1);
+        let u32_ty = TypeId(2);
+        let entry_ty = TypeId(3);
+        let entry_ref = TypeId(4);
+        let entry_mut = TypeId(5);
+        let rc_ty = TypeId(6);
+        let rc_ref = TypeId(7);
+        let rc_mut = TypeId(8);
+        let opt_entry_mut = TypeId(9);
+        let opt_rc_ty = TypeId(10);
+
+        interns.intern_type(TypeDescriptor {
+            id: unit,
+            name: None,
+            kind: TypeKind::Tuple(vec![]),
+            layout: LayoutFacts::zst(),
+            js: JsFacts::plain(unit),
+        });
+        let mut u32_js = JsFacts::plain(u32_ty);
+        u32_js.shape = JsShape::Int(IntFacts {
+            signed: false,
+            width: IntWidth::W32,
+        });
+        interns.intern_type(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: u32_js,
+        });
+        let mut entry_js = JsFacts::plain(entry_ty);
+        entry_js.is_indirect = true;
+        entry_js.needs_clone = true;
+        interns.intern_type(TypeDescriptor {
+            id: entry_ty,
+            name: Some(s_entry),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 3,
+                },
+                args: vec![],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_entry,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_key),
+                            ty: u32_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_val),
+                            ty: u32_ty,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, align4).with_drop(DropKind::Own),
+            js: entry_js,
+        });
+        for (id, pointee, mutable, form) in [
+            (entry_ref, entry_ty, false, PointerForm::Thin),
+            (entry_mut, entry_ty, true, PointerForm::Thin),
+            (rc_ref, rc_ty, false, PointerForm::Slot),
+            (rc_mut, rc_ty, true, PointerForm::Slot),
+        ] {
+            let mut rjs = JsFacts::plain(id);
+            rjs.shape = JsShape::Pointer(form);
+            interns.intern_type(TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Reference { pointee, mutable },
+                layout: LayoutFacts::sized(4, align4),
+                js: rjs,
+            });
+        }
+        let rc_js = JsFacts::plain(rc_ty);
+        interns.intern_type(TypeDescriptor {
+            id: rc_ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 6,
+                },
+                args: vec![entry_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: StrId(0),
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Rc(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(4, align4).with_drop(DropKind::Own),
+            js: rc_js,
+        });
+        for (id, payload, is_opt_boundary) in
+            [(opt_entry_mut, entry_mut, false), (opt_rc_ty, rc_ty, true)]
+        {
+            let mut ojs = JsFacts::plain(id);
+            ojs.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+            interns.intern_type(TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 3,
+                        local_hash: id.0 as u64,
+                    },
+                    args: vec![payload],
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Enum {
+                        variants: IndexVec::from(vec![
+                            VariantDescriptor {
+                                name: s_none,
+                                logical_discr: 0,
+                                fields: IndexVec::new(),
+                            },
+                            VariantDescriptor {
+                                name: s_some,
+                                logical_discr: 1,
+                                fields: IndexVec::from(vec![FieldDescriptor {
+                                    key: FieldKey::Name(s_f0),
+                                    ty: payload,
+                                    offset: 0,
+                                }]),
+                            },
+                        ]),
+                        tag_layout: EnumTagLayout::None,
+                        result_ok_variant: None,
+                        tag_key: None,
+                        meta: EnumMeta {
+                            boundary_kind: if is_opt_boundary {
+                                mires_object::jir::types::EnumBoundaryKind::Option
+                            } else {
+                                mires_object::jir::types::EnumBoundaryKind::None
+                            },
+                            ..EnumMeta::default()
+                        },
+                    },
+                },
+                layout: LayoutFacts::sized(4, align4).with_drop(if is_opt_boundary {
+                    DropKind::Structural
+                } else {
+                    DropKind::None
+                }),
+                js: ojs,
+            });
+            interns.types.set_specialized_enum_repr(
+                id,
+                SpecializedEnumRepr::NullNiche {
+                    none_variant: VariantIdx(0),
+                    some_variant: VariantIdx(1),
+                },
+            );
+        }
+
+        let item_id = |h: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 7,
+                local_hash: h,
+            },
+            instantiation: 0,
+        };
+        let sig = Signature {
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+            arguments: vec![u32_ty, u32_ty],
+            result: u32_ty,
+        };
+        let mut b = FuncBuilder::new(item_id(1), sig.clone());
+        let e = FuncBuilder::ENTRY;
+        let k0 = b.param(u32_ty, O);
+        let v0 = b.param(u32_ty, O);
+
+        // `let mut r1 = Rc::new(Entry { key: k0, val: v0 });`
+        let init_entry = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: entry_ty,
+                variant: 0,
+                active_field: None,
+                fields: vec![k0, v0],
+            },
+            entry_ty,
+            O,
+        );
+        let r1 = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item_id(10),
+                    link_name: s_rc_new,
+                },
+                args: vec![init_entry],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::RcNew),
+            },
+            rc_ty,
+            O,
+        );
+        let c1 = b.cell(rc_ty, true, O);
+        b.effect(e, OpKind::CellAlloc(c1), O);
+        b.effect(e, OpKind::CellStore { cell: c1, v: r1 }, O);
+
+        // `*Rc::get_mut(&mut r1).unwrap() = Entry { key: 99, val: 100 }` (must preserve `$rc === 1`!)
+        let mut_r1 = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Cell(c1),
+                path: vec![],
+                mutable: true,
+            },
+            rc_mut,
+            O,
+        );
+        let opt_gm = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item_id(11),
+                    link_name: s_rc_get_mut,
+                },
+                args: vec![mut_r1],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::RcGetMut),
+            },
+            opt_entry_mut,
+            O,
+        );
+        let gm_ref = b.op(
+            e,
+            OpKind::Field {
+                base: opt_gm,
+                variant: Some(1),
+                field: 0,
+            },
+            entry_mut,
+            O,
+        );
+        let c99 = b.op(
+            e,
+            OpKind::Const(mires_object::jir::semantic::ConstTree::Scalar {
+                bits: 99,
+                width: IntWidth::W32,
+            }),
+            u32_ty,
+            O,
+        );
+        let c100 = b.op(
+            e,
+            OpKind::Const(mires_object::jir::semantic::ConstTree::Scalar {
+                bits: 100,
+                width: IntWidth::W32,
+            }),
+            u32_ty,
+            O,
+        );
+        let repl_entry = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: entry_ty,
+                variant: 0,
+                active_field: None,
+                fields: vec![c99, c100],
+            },
+            entry_ty,
+            O,
+        );
+        b.effect(
+            e,
+            OpKind::StoreThrough {
+                ptr: gm_ref,
+                v: repl_entry,
+            },
+            O,
+        );
+
+        // Verify `$rc` is STILL `1` after `*get_mut = new_val`!
+        let ref_r1 = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Cell(c1),
+                path: vec![],
+                mutable: false,
+            },
+            rc_ref,
+            O,
+        );
+        let sc_after_ow = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item_id(12),
+                    link_name: s_rc_sc,
+                },
+                args: vec![ref_r1],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::RcStrongCount),
+            },
+            u32_ty,
+            O,
+        );
+
+        // Clone `r1` into `r2`, call `make_mut(&mut r1)` (must clone `Entry` and set `$rc = 1`).
+        let ref_r1_b = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Cell(c1),
+                path: vec![],
+                mutable: false,
+            },
+            rc_ref,
+            O,
+        );
+        let r2 = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item_id(13),
+                    link_name: s_rc_clone,
+                },
+                args: vec![ref_r1_b],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::RcClone),
+            },
+            rc_ty,
+            O,
+        );
+        let mut_r1_b = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Cell(c1),
+                path: vec![],
+                mutable: true,
+            },
+            rc_mut,
+            O,
+        );
+        let mm_ref = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item_id(14),
+                    link_name: s_rc_make_mut,
+                },
+                args: vec![mut_r1_b],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::RcMakeMut),
+            },
+            entry_mut,
+            O,
+        );
+        let c5 = b.op(
+            e,
+            OpKind::Const(mires_object::jir::semantic::ConstTree::Scalar {
+                bits: 5,
+                width: IntWidth::W32,
+            }),
+            u32_ty,
+            O,
+        );
+        let mm_deref = b.op(e, OpKind::Deref(mm_ref), entry_ty, O);
+        b.effect(
+            e,
+            OpKind::SetField {
+                base: mm_deref,
+                variant: None,
+                field: 0,
+                v: c5,
+            },
+            O,
+        );
+
+        // Read `r1.key` via `Rc::deref` and drop `r1` + `Option::Some(r2)` + `Option::None`.
+        let ref_r1_c = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Cell(c1),
+                path: vec![],
+                mutable: false,
+            },
+            rc_ref,
+            O,
+        );
+        let d_ref = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item_id(15),
+                    link_name: s_rc_deref,
+                },
+                args: vec![ref_r1_c],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::RcDeref),
+            },
+            entry_ref,
+            O,
+        );
+        let d_deref = b.op(e, OpKind::Deref(d_ref), entry_ty, O);
+        let key_after_mm = b.op(
+            e,
+            OpKind::Field {
+                base: d_deref,
+                variant: None,
+                field: 0,
+            },
+            u32_ty,
+            O,
+        );
+        let sum = b.op(
+            e,
+            OpKind::Binary {
+                op: mires_object::jir::semantic::BinaryOp::Add,
+                l: sc_after_ow,
+                r: key_after_mm,
+                ty: u32_ty,
+            },
+            u32_ty,
+            O,
+        );
+        let opt_some = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: opt_rc_ty,
+                variant: 1,
+                active_field: None,
+                fields: vec![r2],
+            },
+            opt_rc_ty,
+            O,
+        );
+        let opt_none = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: opt_rc_ty,
+                variant: 0,
+                active_field: None,
+                fields: vec![],
+            },
+            opt_rc_ty,
+            O,
+        );
+        let c_some = b.cell(opt_rc_ty, false, O);
+        b.effect(e, OpKind::CellAlloc(c_some), O);
+        b.effect(
+            e,
+            OpKind::CellStore {
+                cell: c_some,
+                v: opt_some,
+            },
+            O,
+        );
+        let c_none = b.cell(opt_rc_ty, false, O);
+        b.effect(e, OpKind::CellAlloc(c_none), O);
+        b.effect(
+            e,
+            OpKind::CellStore {
+                cell: c_none,
+                v: opt_none,
+            },
+            O,
+        );
+        b.effect(
+            e,
+            OpKind::Drop {
+                root: Root::Cell(c1),
+                path: vec![],
+                glue: DropGlue::Direct(DirectItemRef {
+                    item: item_id(16),
+                    link_name: s_rc_dg,
+                }),
+            },
+            O,
+        );
+        b.effect(
+            e,
+            OpKind::Drop {
+                root: Root::Cell(c_some),
+                path: vec![],
+                glue: DropGlue::Direct(DirectItemRef {
+                    item: item_id(17),
+                    link_name: s_opt_rc_dg,
+                }),
+            },
+            O,
+        );
+        b.effect(
+            e,
+            OpKind::Drop {
+                root: Root::Cell(c_none),
+                path: vec![],
+                glue: DropGlue::Direct(DirectItemRef {
+                    item: item_id(17),
+                    link_name: s_opt_rc_dg,
+                }),
+            },
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(sum)));
+        let func = b.finish();
+
+        let mk_op = |op: StandardOperation, detail: RcCountedDetail| RcCellInlineOp {
+            op,
+            payload_indirect: true,
+            payload_zst: false,
+            rc_payload: Some(RcPayloadKind::Counted {
+                indirect: true,
+                zst: false,
+                intrusive: true,
+                detail,
+            }),
+            rc_direct: true,
+            guard_direct: false,
+            lock_ok_repr: None,
+        };
+        let mut rc_cell_ops: BTreeMap<JsName, RcCellInlineOp> = BTreeMap::new();
+        rc_cell_ops.insert(
+            JsName::new("rc_new".to_owned()),
+            mk_op(StandardOperation::RcNew, RcCountedDetail::Basic),
+        );
+        rc_cell_ops.insert(
+            JsName::new("rc_deref".to_owned()),
+            mk_op(StandardOperation::RcDeref, RcCountedDetail::Basic),
+        );
+        rc_cell_ops.insert(
+            JsName::new("rc_clone".to_owned()),
+            mk_op(StandardOperation::RcClone, RcCountedDetail::Basic),
+        );
+        rc_cell_ops.insert(
+            JsName::new("rc_sc".to_owned()),
+            mk_op(StandardOperation::RcStrongCount, RcCountedDetail::Basic),
+        );
+        rc_cell_ops.insert(
+            JsName::new("rc_get_mut".to_owned()),
+            mk_op(
+                StandardOperation::RcGetMut,
+                RcCountedDetail::GetMut {
+                    option_repr: RcOptionRepr::NullNiche,
+                },
+            ),
+        );
+        rc_cell_ops.insert(
+            JsName::new("rc_make_mut".to_owned()),
+            mk_op(
+                StandardOperation::RcMakeMut,
+                RcCountedDetail::MakeMut {
+                    clone_mode: RcMakeMutClone::Call(JsName::new("entry_clone".to_owned())),
+                    elem_drop_glue: Some(JsName::new("elem_drop".to_owned())),
+                },
+            ),
+        );
+        rc_cell_ops.insert(
+            JsName::new("rc_dg".to_owned()),
+            mk_op(
+                StandardOperation::RcDrop,
+                RcCountedDetail::Drop {
+                    elem_drop_glue: Some(JsName::new("elem_drop".to_owned())),
+                },
+            ),
+        );
+        let drop_glue = BTreeMap::from([(rc_ty, "rc_dg".to_owned())]);
+
+        let js_name = JsName::new("exercise_intrusive".to_owned());
+        let summary = ItemSummary::synthetic_available(js_name.clone(), Some(item_id(1)));
+        let dummy_body = Body::Function(FnBody {
+            item: item_id(1),
+            signature: sig,
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
+            semantic: BodySemantic::Ordinary,
+        });
+        let origins = OriginTable::empty(StrId(0));
+        let opts = crate::opts::Opts::for_profile(mires_object::opts::Profile::ReleaseSpeed);
+        let heap = crate::analysis::heap::HeapPlan::default();
+        let items = crate::lower::js::host::ItemIndex::default();
+        let vtables = crate::lower::js::unsize::VtableIndex::default();
+        let mut plans = crate::lower::WholeProgramPlans {
+            items: &items,
+            drop_glue: &drop_glue,
+            vtables: &vtables,
+            byte_views: crate::analysis::byte_views::ByteViewPlan::ProxyFreeElideScalar,
+            heap: &heap,
+            track_panic_unwind: false,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        plans.repr.rc_cell_ops = Some(&rc_cell_ops);
+        plans.repr.has_rc_cell = true;
+        let input = crate::lower::LowerInput {
+            name: &js_name,
+            body: crate::item::BodyRef::Decoded(&dummy_body),
+            origins: Some(&origins),
+            interns: &interns,
+            table: &interns.types,
+            summary: &summary,
+            opts: &opts,
+            str_repr: crate::lower::StrWireRepr::Bytes,
+            call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+            origin_object: None,
+            plans: &plans,
+            ascii: None,
+        };
+        let verified = func
+            .into_verified::<mires_jir_ssa::repr::PreAbi>(&interns.types)
+            .expect("func verifies")
+            .into_abi_rewritten_unchanged();
+        let lowered = crate::lower::lower_func_probe(&input, &verified).expect("lowers");
+        let js = jsast::stmt_to_string(&lowered.decl);
+        assert!(
+            !js.contains(" v:")
+                && !js.contains(".v.")
+                && !js.contains(".v)")
+                && !js.contains(".v;")
+                && !js.contains("__rt.overwrite")
+                && !js.contains("opt_rc_dg")
+                && (js.contains("$rc: 1") || js.contains(".$rc = 1")),
+            "intrusive inline Rc<Entry> + Option<Rc<Entry>> must emit zero .v wrapper / __rt.overwrite / opt_rc_dg calls:\n{js}"
+        );
+        let script = format!(
+            "'use strict';\n\
+             const assert = require('node:assert/strict');\n\
+             const dropped = [];\n\
+             function entry_clone(e) {{ return {{ key: e.key, val: e.val }}; }}\n\
+             function elem_drop(e) {{ dropped.push([e.key, e.val]); }}\n\
+             {js}\n\
+             assert.equal(exercise_intrusive(1, 2), 6);\n\
+             assert.deepEqual(dropped, [[5, 100], [99, 100]]);\n"
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+        assert!(
+            out.status.success(),
+            "inline intrusive Rc<Entry> Node execution failed:\nstdout: {}\nstderr: {}\nJS:\n{js}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+    }
+
+    #[test]
+    fn intrusive_rc_new_prepends_rc_into_object_literals_and_fails_closed() {
+        let mut lit = jsast::object_of(vec![("TAG", jsast::num(1)), ("val", jsast::id("x"))]);
+        assert!(super::can_prepend_intrusive_rc_to_expr(&lit));
+        super::prepend_intrusive_rc_to_expr(&mut lit);
+        assert_eq!(jsast::expr_to_string(&lit), "{ $rc: 1, TAG: 1, val: x }");
+
+        let mut cond_lit = jsast::cond(
+            jsast::id("c"),
+            jsast::object_of(vec![("TAG", jsast::num(0))]),
+            jsast::object_of(vec![("TAG", jsast::num(1)), ("v", jsast::num(2))]),
+        );
+        assert!(super::can_prepend_intrusive_rc_to_expr(&cond_lit));
+        super::prepend_intrusive_rc_to_expr(&mut cond_lit);
+        assert_eq!(
+            jsast::expr_to_string(&cond_lit),
+            "c ? { $rc: 1, TAG: 0 } : { $rc: 1, TAG: 1, v: 2 }"
+        );
+
+        // Fail closed when `$rc` or `__proto__` already exists, or when expr is not an object literal.
+        let dup_rc = jsast::object_of(vec![("$rc", jsast::num(2)), ("a", jsast::num(1))]);
+        assert!(!super::can_prepend_intrusive_rc_to_expr(&dup_rc));
+        let proto = jsast::object_of(vec![("__proto__", jsast::null())]);
+        assert!(!super::can_prepend_intrusive_rc_to_expr(&proto));
+        assert!(!super::can_prepend_intrusive_rc_to_expr(&jsast::id("x")));
+        let mixed_cond = jsast::cond(
+            jsast::id("c"),
+            jsast::object_of(vec![("a", jsast::num(1))]),
+            jsast::id("other"),
+        );
+        assert!(!super::can_prepend_intrusive_rc_to_expr(&mixed_cond));
     }
 }

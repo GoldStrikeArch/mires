@@ -59,40 +59,55 @@ impl<'a> JsCx<'a> {
         if let Some(info) = self.flat_i64_array_info(ty) {
             return self.aggregate_flat_i64_array_exprs(info, values);
         }
+        if let Some(entry) = self.flat_fields_plan().and_then(|p| p.get(table, ty)) {
+            match entry {
+                crate::plan::flat_fields::FlatFieldsEntry::StandaloneArray(arr) => {
+                    if values.len() != arr.len {
+                        return Err(decline(
+                            OpClass::Rvalue,
+                            format!(
+                                "FlatFields standalone array aggregate element count mismatch: got {}, expected {}",
+                                values.len(),
+                                arr.len
+                            ),
+                        ));
+                    }
+                    return Ok(jsast::object(
+                        arr.keys.iter().cloned().zip(values).collect(),
+                    ));
+                }
+                crate::plan::flat_fields::FlatFieldsEntry::FlattenedStruct(st) => {
+                    if variant != 0 || active_field.is_some() {
+                        return Err(decline(
+                            OpClass::Rvalue,
+                            "FlatFields struct aggregate with non-zero variant or active_field",
+                        ));
+                    }
+                    return self.aggregate_flat_fields_struct(st, values);
+                }
+            }
+        }
         match &descriptor.kind {
             TypeKind::Array { element, length } => {
                 if !table.needs_clone(*element) && values.len() == *length as usize {
                     if let Some((ctor, is_float)) = typed_array_ctor(table, *element) {
                         let crosses_union = table.crosses_transparent_union(*element);
-                        if is_float && (1..=0x7fff_ffff).contains(length) {
-                            if values
-                                .iter()
-                                .all(|v| is_typed_array_zero_elem(v, true, crosses_union))
-                            {
-                                return Ok(jsast::new(
-                                    jsast::id(ctor),
-                                    vec![jsast::num(*length as f64)],
-                                ));
-                            }
-                            if let Some(first) = values.first() {
-                                if super::super::ast_util::is_pure_atom(first)
-                                    && values.iter().skip(1).all(|v| v == first)
-                                {
-                                    let alloc = jsast::new(
-                                        jsast::id(ctor),
-                                        vec![jsast::num(*length as f64)],
-                                    );
-                                    return Ok(jsast::method_call(
-                                        alloc,
-                                        "fill",
-                                        vec![first.clone()],
-                                    ));
-                                }
-                            }
-                            if values.len() <= 256 {
-                                return Ok(jsast::method_call(jsast::id(ctor), "of", values));
-                            }
-                        } else if self.opts.is_optimized() && (8..=0x7fff_ffff).contains(length) {
+                        // Keep `Float32Array` for all lengths `>= 1` (needed for IEEE-754 f32
+                        // rounding); for `f64` (exact in JS `Number`), apply the same `>= 8`
+                        // threshold as integer arrays when optimized without raw byte derefs or
+                        // transparent-union (`MaybeUninit<f64>`) elements so small `[f64; 2..7]`
+                        // points allocate inline as `PACKED_DOUBLE_ELEMENTS` JS arrays.
+                        let always_float_ta = ctor == "Float32Array"
+                            || (is_float
+                                && (crosses_union
+                                    || !self.opts.is_optimized()
+                                    || self.plans.byte_views.raw_byte_derefs()));
+                        let use_typed_array = if always_float_ta {
+                            (1..=0x7fff_ffff).contains(length)
+                        } else {
+                            self.opts.is_optimized() && (8..=0x7fff_ffff).contains(length)
+                        };
+                        if use_typed_array {
                             if values
                                 .iter()
                                 .all(|v| is_typed_array_zero_elem(v, is_float, crosses_union))
@@ -116,6 +131,9 @@ impl<'a> JsCx<'a> {
                                         vec![first.clone()],
                                     ));
                                 }
+                            }
+                            if is_float && values.len() <= 256 {
+                                return Ok(jsast::method_call(jsast::id(ctor), "of", values));
                             }
                         }
                     }
@@ -224,6 +242,256 @@ impl<'a> JsCx<'a> {
                 OpClass::Rvalue,
                 format!("aggregate of a `{other:?}` type"),
             )),
+        }
+    }
+
+    fn aggregate_flat_fields_struct(
+        &mut self,
+        layout: &crate::plan::flat_fields::FlatStructLayout,
+        values: Vec<Expr>,
+    ) -> Res<Expr> {
+        use crate::plan::flat_fields::{FlatFieldsPlan, FlatStructField};
+
+        if values.len() != layout.fields.len() {
+            return Err(decline(
+                OpClass::Rvalue,
+                format!(
+                    "FlatFields struct aggregate field count mismatch: got {}, expected {}",
+                    values.len(),
+                    layout.fields.len()
+                ),
+            ));
+        }
+
+        enum PreparedField {
+            Zst(Option<Expr>),
+            Direct(String, Expr),
+            InlinePairs(Vec<(String, Expr)>),
+            UnpackMembers {
+                val: Expr,
+                /// `(dest_full_key, src_member_key)`
+                pairs: Vec<(String, String)>,
+            },
+            UnpackIndexed {
+                val: Expr,
+                keys: Vec<String>,
+            },
+        }
+
+        let mut prepared = Vec::with_capacity(layout.fields.len());
+        let mut last_seq_idx: Option<usize> = None;
+
+        for (idx, (field, val)) in layout.fields.iter().zip(values).enumerate() {
+            match field {
+                FlatStructField::Zst => {
+                    if jsast::is_droppable(&val) {
+                        prepared.push(PreparedField::Zst(None));
+                    } else {
+                        last_seq_idx = Some(idx);
+                        prepared.push(PreparedField::Zst(Some(val)));
+                    }
+                }
+                FlatStructField::Direct { key, .. } => {
+                    prepared.push(PreparedField::Direct(key.clone(), val));
+                }
+                FlatStructField::UnboxedString { key, .. } => {
+                    prepared.push(PreparedField::Direct(
+                        key.clone(),
+                        Self::unwrap_native_string_expr(val),
+                    ));
+                }
+                FlatStructField::FlatArray {
+                    array_ty,
+                    len,
+                    keys,
+                    ..
+                } => {
+                    let is_standalone = self
+                        .flat_fields_plan()
+                        .and_then(|p| p.standalone_array(self.table, *array_ty))
+                        .is_some();
+                    if is_standalone {
+                        match try_extract_flat_object_exact_keys(val, *len, |i| {
+                            FlatFieldsPlan::standalone_index_key(i)
+                        }) {
+                            Ok(inline_vals) => {
+                                let pairs = keys.iter().cloned().zip(inline_vals).collect();
+                                prepared.push(PreparedField::InlinePairs(pairs));
+                            }
+                            Err(val) => {
+                                if !super::super::ast_util::is_pure_atom(&val) {
+                                    last_seq_idx = Some(idx);
+                                }
+                                let pairs = keys
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, k)| {
+                                        (k.clone(), FlatFieldsPlan::standalone_index_key(i))
+                                    })
+                                    .collect();
+                                prepared.push(PreparedField::UnpackMembers { val, pairs });
+                            }
+                        }
+                    } else {
+                        match try_extract_inline_array_elems(val, *len) {
+                            Ok(inline_vals) => {
+                                let pairs = keys.iter().cloned().zip(inline_vals).collect();
+                                prepared.push(PreparedField::InlinePairs(pairs));
+                            }
+                            Err(val) => {
+                                if !super::super::ast_util::is_pure_atom(&val) {
+                                    last_seq_idx = Some(idx);
+                                }
+                                prepared.push(PreparedField::UnpackIndexed {
+                                    val,
+                                    keys: keys.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+                FlatStructField::FlatStruct { leaves, .. } => {
+                    let expected_len = leaves.len();
+                    match try_extract_flat_object_exact_keys(val, expected_len, |i| {
+                        leaves[i].suffix.clone()
+                    }) {
+                        Ok(inline_vals) => {
+                            let pairs = leaves
+                                .iter()
+                                .map(|l| l.full_key.clone())
+                                .zip(inline_vals)
+                                .collect();
+                            prepared.push(PreparedField::InlinePairs(pairs));
+                        }
+                        Err(val) => {
+                            if !super::super::ast_util::is_pure_atom(&val) {
+                                last_seq_idx = Some(idx);
+                            }
+                            let pairs = leaves
+                                .iter()
+                                .map(|l| (l.full_key.clone(), l.suffix.clone()))
+                                .collect();
+                            prepared.push(PreparedField::UnpackMembers { val, pairs });
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut seq: Vec<Expr> = Vec::new();
+        let mut entries: Vec<(String, Expr)> = Vec::with_capacity(layout.total_js_keys);
+
+        let bind_into_seq = |cx: &mut Self, seq: &mut Vec<Expr>, e: Expr| -> Expr {
+            let (bind, id) = cx.temp(e);
+            if let Stmt::ExprStmt(s) = bind {
+                seq.push(s);
+            }
+            id
+        };
+
+        for (idx, field) in prepared.into_iter().enumerate() {
+            let before_later_seq = last_seq_idx.is_some_and(|last| idx < last);
+            match field {
+                PreparedField::Zst(Some(e)) => seq.push(e),
+                PreparedField::Zst(None) => {}
+                PreparedField::Direct(key, val) => {
+                    let v = if before_later_seq && !is_const_literal_expr(&val) {
+                        bind_into_seq(self, &mut seq, val)
+                    } else {
+                        val
+                    };
+                    entries.push((key, v));
+                }
+                PreparedField::InlinePairs(pairs) => {
+                    for (k, val) in pairs {
+                        let v = if before_later_seq && !is_const_literal_expr(&val) {
+                            bind_into_seq(self, &mut seq, val)
+                        } else {
+                            val
+                        };
+                        entries.push((k, v));
+                    }
+                }
+                PreparedField::UnpackMembers { val, pairs } => {
+                    let base = if super::super::ast_util::is_pure_atom(&val) {
+                        val
+                    } else {
+                        bind_into_seq(self, &mut seq, val)
+                    };
+                    for (dst_k, src_k) in pairs {
+                        let read = jsast::member(base.clone(), src_k);
+                        let v = if before_later_seq {
+                            bind_into_seq(self, &mut seq, read)
+                        } else {
+                            read
+                        };
+                        entries.push((dst_k, v));
+                    }
+                }
+                PreparedField::UnpackIndexed { val, keys } => {
+                    let base = if super::super::ast_util::is_pure_atom(&val) {
+                        val
+                    } else {
+                        bind_into_seq(self, &mut seq, val)
+                    };
+                    for (i, dst_k) in keys.into_iter().enumerate() {
+                        let read = jsast::index(base.clone(), jsast::num(i as f64));
+                        let v = if before_later_seq {
+                            bind_into_seq(self, &mut seq, read)
+                        } else {
+                            read
+                        };
+                        entries.push((dst_k, v));
+                    }
+                }
+            }
+        }
+
+        let obj = jsast::object(entries);
+        Ok(if seq.is_empty() {
+            obj
+        } else {
+            seq.push(obj);
+            jsast::seq(seq)
+        })
+    }
+
+    /// Unwraps a `{ s: expr }` `NativeString` expression (including one at the tail of an
+    /// `Expr::Seq`) directly to its inner JS string expression without allocating a wrapper
+    /// object, falling back to `expr.s` for arbitrary expressions.
+    pub(in crate::lower::js) fn unwrap_native_string_expr(expr: Expr) -> Expr {
+        match expr {
+            Expr::Object(mut entries)
+                if entries.len() == 1
+                    && entries[0].0.as_plain().is_some_and(|p| p.as_str() == "s") =>
+            {
+                entries.pop().expect("checked len == 1").1
+            }
+            Expr::Seq(mut items)
+                if items.last().is_some_and(|last| {
+                    matches!(
+                        last,
+                        Expr::Object(entries)
+                            if entries.len() == 1
+                                && entries[0]
+                                    .0
+                                    .as_plain()
+                                    .is_some_and(|p| p.as_str() == "s")
+                    )
+                }) =>
+            {
+                let Some(Expr::Object(mut entries)) = items.pop() else {
+                    unreachable!("checked above");
+                };
+                let inner = entries.pop().expect("checked len == 1").1;
+                items.push(inner);
+                if items.len() == 1 {
+                    items.pop().expect("checked len == 1")
+                } else {
+                    Expr::Seq(items)
+                }
+            }
+            other => jsast::member(other, "s"),
         }
     }
 
@@ -392,6 +660,40 @@ impl<'a> JsCx<'a> {
         count: u64,
         is_constant: bool,
     ) -> Expr {
+        if let Some(arr_layout) = self
+            .flat_fields_plan()
+            .and_then(|p| p.standalone_array_for_elem_len(self.table, element_ty, count as usize))
+        {
+            let keys = arr_layout.keys.clone();
+            if !self.table.needs_clone(element_ty) {
+                if is_cheap_repeat_atom(&element) {
+                    return jsast::object(keys.into_iter().map(|k| (k, element.clone())).collect());
+                }
+                let (bind, tmp) = self.temp(element);
+                let obj = jsast::object(keys.into_iter().map(|k| (k, tmp.clone())).collect());
+                return Lowered::Value(vec![bind], obj)
+                    .into_expr()
+                    .expect("temp binding is an assignment");
+            }
+            let (setup, mut elements) = OperandEvaluation::repeat(true, is_constant)
+                .capture(vec![element], |value| self.temp(value));
+            let element = elements.pop().expect("one repeat operand");
+            let repeated = jsast::object(
+                keys.into_iter()
+                    .map(|k| {
+                        let val = if is_constant {
+                            element.clone()
+                        } else {
+                            self.clone_value(element_ty, element.clone())
+                        };
+                        (k, val)
+                    })
+                    .collect(),
+            );
+            return Lowered::Value(setup, repeated)
+                .into_expr()
+                .expect("operand captures are assignments");
+        }
         if self.opts.is_optimized()
             && (matches!(count, 2 | 4 | 8) || (count == 16 && self.has_i128_limbs()))
             && matches!(
@@ -408,21 +710,27 @@ impl<'a> JsCx<'a> {
         }
         if !self.table.needs_clone(element_ty) {
             if let Some((ctor, true)) = typed_array_ctor(self.table, element_ty) {
-                if count == 0 {
-                    return if jsast::is_droppable(&element) {
-                        jsast::array(Vec::new())
-                    } else {
-                        jsast::seq(vec![element, jsast::array(Vec::new())])
-                    };
-                }
-                if count <= 0x7fff_ffff {
-                    let alloc = jsast::new(jsast::id(ctor), vec![jsast::num(count as f64)]);
-                    let crosses_union = self.table.crosses_transparent_union(element_ty);
-                    return if is_typed_array_zero_elem(&element, true, crosses_union) {
-                        alloc
-                    } else {
-                        jsast::method_call(alloc, "fill", vec![element])
-                    };
+                let crosses_union = self.table.crosses_transparent_union(element_ty);
+                let always_float_ta = ctor == "Float32Array"
+                    || crosses_union
+                    || !self.opts.is_optimized()
+                    || self.plans.byte_views.raw_byte_derefs();
+                if always_float_ta {
+                    if count == 0 {
+                        return if jsast::is_droppable(&element) {
+                            jsast::array(Vec::new())
+                        } else {
+                            jsast::seq(vec![element, jsast::array(Vec::new())])
+                        };
+                    }
+                    if count <= 0x7fff_ffff {
+                        let alloc = jsast::new(jsast::id(ctor), vec![jsast::num(count as f64)]);
+                        return if is_typed_array_zero_elem(&element, true, crosses_union) {
+                            alloc
+                        } else {
+                            jsast::method_call(alloc, "fill", vec![element])
+                        };
+                    }
                 }
             }
             if self.opts.is_optimized() {
@@ -1324,6 +1632,120 @@ fn extract_syntactic_byte_splat(expr: &Expr, width: u64) -> Option<Expr> {
     }
 }
 
+/// Destructures an inline JS object literal `{ k0: e0, k1: e1, ... }` when its keys match
+/// `expected_key(0..expected_len)` in exact declaration order, returning `Err(expr)` otherwise.
+fn try_extract_flat_object_exact_keys(
+    expr: Expr,
+    expected_len: usize,
+    expected_key: impl Fn(usize) -> String,
+) -> Result<Vec<Expr>, Expr> {
+    let matches = match &expr {
+        Expr::Object(entries) if entries.len() == expected_len => entries
+            .iter()
+            .enumerate()
+            .all(|(i, (k, _))| k.as_plain().is_some_and(|p| p.as_str() == expected_key(i))),
+        _ => false,
+    };
+    if !matches {
+        return Err(expr);
+    }
+    let Expr::Object(entries) = expr else {
+        unreachable!("checked above")
+    };
+    Ok(entries.into_iter().map(|(_, v)| v).collect())
+}
+
+/// Destructures an inline JS array or numeric TypedArray construction (`[e0, ...]`,
+/// `<TA>.of(e0, ...)`, `new <TA>(N)`, or `new <TA>(N).fill(atom)`) into `expected_len` element
+/// expressions without allocating a temporary array, returning `Err(expr)` otherwise.
+fn try_extract_inline_array_elems(expr: Expr, expected_len: usize) -> Result<Vec<Expr>, Expr> {
+    match &expr {
+        Expr::Array(items)
+            if items.len() == expected_len && !items.iter().any(jsast::ArgOrElem::is_spread) =>
+        {
+            let Expr::Array(items) = expr else {
+                unreachable!()
+            };
+            return Ok(items
+                .into_iter()
+                .map(|item| item.into_value().expect("checked non-spread"))
+                .collect());
+        }
+        Expr::New(callee, args)
+            if matches!(
+                callee.as_ref(),
+                Expr::Ident(ctor)
+                    if super::super::ast_util::TypedArrayKind::from_ctor_name(ctor).is_some()
+            ) && matches!(
+                args.as_slice(),
+                [jsast::ArgOrElem::Value(Expr::Num(n))]
+                    if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 && (*n as usize) == expected_len
+            ) =>
+        {
+            return Ok(vec![jsast::num(0.0); expected_len]);
+        }
+        Expr::Call(callee, args) => {
+            if let Expr::Member(recv, method) = callee.as_ref() {
+                if method == "of"
+                    && args.len() == expected_len
+                    && !args.iter().any(jsast::ArgOrElem::is_spread)
+                    && matches!(
+                        recv.as_ref(),
+                        Expr::Ident(ctor)
+                            if super::super::ast_util::TypedArrayKind::from_ctor_name(ctor)
+                                .is_some()
+                    )
+                {
+                    let Expr::Call(_, args) = expr else {
+                        unreachable!()
+                    };
+                    return Ok(args
+                        .into_iter()
+                        .map(|arg| arg.into_value().expect("checked non-spread"))
+                        .collect());
+                }
+                if method == "fill" {
+                    if let [jsast::ArgOrElem::Value(fill_val)] = args.as_slice() {
+                        if is_cheap_repeat_atom(fill_val) {
+                            if let Expr::New(ctor, new_args) = recv.as_ref() {
+                                if matches!(
+                                    ctor.as_ref(),
+                                    Expr::Ident(c)
+                                        if super::super::ast_util::TypedArrayKind::from_ctor_name(c)
+                                            .is_some()
+                                ) && matches!(
+                                    new_args.as_slice(),
+                                    [jsast::ArgOrElem::Value(Expr::Num(n))]
+                                        if n.is_finite()
+                                            && *n >= 0.0
+                                            && n.fract() == 0.0
+                                            && (*n as usize) == expected_len
+                                ) {
+                                    return Ok(vec![fill_val.clone(); expected_len]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Err(expr)
+}
+
+fn is_const_literal_expr(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Num(_)
+            | Expr::BigInt(_)
+            | Expr::Bool(_)
+            | Expr::Null
+            | Expr::Undefined
+            | Expr::Str(_)
+    )
+}
+
 /// Whether `expr` is a pure, cheap atomic expression safe to repeat directly in a packed
 /// JavaScript array literal `[v, v, ...]` without introducing a temp or code bloat.
 fn is_cheap_repeat_atom(expr: &Expr) -> bool {
@@ -1370,6 +1792,18 @@ pub(in super::super) fn typed_array_ctor(
             signed: false,
             width: IntWidth::W32,
         }) => Some(("Uint32Array", false)),
+        Some(TypeKind::Adt {
+            kind: AdtKind::Enum { .. },
+            ..
+        }) if matches!(
+            table.enum_repr(peeled),
+            Some(mires_object::jir::types::EnumRepr::Specialized(
+                mires_object::jir::types::SpecializedEnumRepr::ZeroNicheU32 { .. }
+            ))
+        ) =>
+        {
+            Some(("Uint32Array", false))
+        }
         Some(TypeKind::Integer {
             signed: true,
             width: IntWidth::W32,
@@ -1416,4 +1850,148 @@ pub(in super::super) fn is_typed_array_zero_elem(
         }
     }
     false
+}
+
+#[cfg(test)]
+mod small_f64_tests {
+    use super::*;
+    use crate::analysis::byte_views::ByteViewPlan;
+    use crate::lower::plan::Plan;
+    use crate::opts::{OptimizerConfig, Opts, Profile};
+    use mires_jir_ssa::repr::{Func, RBlock, RTerm};
+    use mires_object::index_vec::IndexVec;
+    use mires_object::item::{ItemSummary, JsName};
+    use mires_object::jir::interns::Interns;
+    use mires_object::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature};
+    use mires_object::jir::types::{JsFacts, LayoutFacts, TypeDescriptor, TypeTable};
+
+    #[test]
+    fn small_f64_arrays_use_plain_js_array_while_f32_large_and_raw_bv_keep_typed_array() {
+        let mut table = TypeTable::new();
+        let interns = Interns::new();
+        let nz8 = std::num::NonZeroU64::new(8).unwrap();
+        let nz4 = std::num::NonZeroU64::new(4).unwrap();
+        let t_f64 = TypeId(1);
+        let t_f32 = TypeId(2);
+        let t_f64_2 = TypeId(3);
+        let t_f64_8 = TypeId(4);
+        let t_f32_2 = TypeId(5);
+        table.insert(TypeDescriptor {
+            id: t_f64,
+            name: None,
+            kind: TypeKind::Float(FloatWidth::F64),
+            layout: LayoutFacts::sized(8, nz8),
+            js: JsFacts::plain(t_f64),
+        });
+        table.insert(TypeDescriptor {
+            id: t_f32,
+            name: None,
+            kind: TypeKind::Float(FloatWidth::F32),
+            layout: LayoutFacts::sized(4, nz4),
+            js: JsFacts::plain(t_f32),
+        });
+        for (tid, el, len, sz, al) in [
+            (t_f64_2, t_f64, 2, 16, nz8),
+            (t_f64_8, t_f64, 8, 64, nz8),
+            (t_f32_2, t_f32, 2, 8, nz4),
+        ] {
+            table.insert(TypeDescriptor {
+                id: tid,
+                name: None,
+                kind: TypeKind::Array {
+                    element: el,
+                    length: len,
+                },
+                layout: LayoutFacts::sized(sz, al),
+                js: JsFacts {
+                    is_indirect: true,
+                    ..JsFacts::plain(tid)
+                },
+            });
+        }
+        let func = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 1,
+                },
+                instantiation: 0,
+            },
+            sig: Signature {
+                arguments: Vec::new(),
+                result: t_f64,
+                abi: AbiSignature::default(),
+            },
+            values: IndexVec::new(),
+            cells: IndexVec::new(),
+            blocks: IndexVec::from(vec![RBlock {
+                params: Vec::new(),
+                plain_ops: Vec::new(),
+                term: RTerm::Return(None),
+            }]),
+        };
+        let plan = Plan::default();
+        let summary = ItemSummary::synthetic_available(JsName::from("f"), None);
+        let opts = Opts::default()
+            .with_optimizer(OptimizerConfig::on())
+            .with_profile(Some(Profile::ReleaseSpeed));
+        let mut cx = JsCx::new(&func, &plan, &table, &interns, &opts, &summary, None);
+
+        // Small `[f64; 2]` aggregate and repeat -> plain PACKED_DOUBLE JS array literals.
+        let agg_f64_2 = cx
+            .aggregate(t_f64_2, 0, None, vec![jsast::id("x"), jsast::id("y")], None)
+            .unwrap();
+        assert_eq!(jsast::expr_to_string(&agg_f64_2), "[x, y]");
+        assert_eq!(
+            jsast::expr_to_string(&cx.repeat(t_f64, Expr::Num(0.0), 2, true)),
+            "[0, 0]"
+        );
+        // `[f64; 8]` stays `Float64Array`.
+        let agg_f64_8 = cx
+            .aggregate(
+                t_f64_8,
+                0,
+                None,
+                (0..8).map(|i| jsast::num(f64::from(i))).collect(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            jsast::expr_to_string(&agg_f64_8),
+            "Float64Array.of(0, 1, 2, 3, 4, 5, 6, 7)"
+        );
+        assert_eq!(
+            jsast::expr_to_string(&cx.repeat(t_f64, Expr::Num(0.0), 8, true)),
+            "new Float64Array(8)"
+        );
+        // `[f32; 2]` MUST keep `Float32Array` for IEEE-754 f32 rounding!
+        let agg_f32_2 = cx
+            .aggregate(t_f32_2, 0, None, vec![jsast::id("x"), jsast::id("y")], None)
+            .unwrap();
+        assert_eq!(jsast::expr_to_string(&agg_f32_2), "Float32Array.of(x, y)");
+        assert_eq!(
+            jsast::expr_to_string(&cx.repeat(t_f32, Expr::Num(0.0), 2, true)),
+            "new Float32Array(2)"
+        );
+
+        // Under `ByteViewPlan::RawByteDerefs`, `[f64; 2]` fails closed to `Float64Array`.
+        let mut raw_plans = crate::lower::DEFAULT_WHOLE_PROGRAM_PLANS;
+        raw_plans.byte_views = ByteViewPlan::RawByteDerefs;
+        let mut cx_raw = JsCx::for_test(
+            &func,
+            &plan,
+            &table,
+            &interns,
+            &opts,
+            &summary,
+            crate::lower::js::TestLowerConfig {
+                plans: &raw_plans,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+        let agg_raw = cx_raw
+            .aggregate(t_f64_2, 0, None, vec![jsast::id("x"), jsast::id("y")], None)
+            .unwrap();
+        assert_eq!(jsast::expr_to_string(&agg_raw), "Float64Array.of(x, y)");
+    }
 }

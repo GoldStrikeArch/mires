@@ -51,6 +51,8 @@ pub fn is_core_std_op(op: StandardOperation) -> bool {
         || matches!(
             op,
             StandardOperation::SliceSwap
+                | StandardOperation::SliceCopyFromSlice
+                | StandardOperation::CellSwap
                 | StandardOperation::SliceSort
                 | StandardOperation::SliceSortCmp
                 | StandardOperation::F64FromStr

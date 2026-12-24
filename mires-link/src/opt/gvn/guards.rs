@@ -90,19 +90,19 @@ impl GvnState<'_> {
                 self.known_val.insert(var_key, (masked, elem_bytes));
                 self.known_val.insert(c_val, (masked, elem_bytes));
                 if var != c_val
-                    && !self.is_excluded(var)
-                    && !self.is_excluded(c_val)
+                    && self.can_share_val(func, var)
+                    && self.can_share_val(func, c_val)
                     && func.values[var].ty == func.values[c_val].ty
                     && func.values[var].carrier == func.values[c_val].carrier
                 {
-                    self.subst.insert(var, c_val);
+                    self.record_subst(func, var, c_val);
                     if var_key != var
                         && var_key != c_val
-                        && !self.is_excluded(var_key)
+                        && self.can_share_val(func, var_key)
                         && func.values[var_key].ty == func.values[c_val].ty
                         && func.values[var_key].carrier == func.values[c_val].carrier
                     {
-                        self.subst.insert(var_key, c_val);
+                        self.record_subst(func, var_key, c_val);
                     }
                 }
             }
@@ -340,7 +340,7 @@ impl GvnState<'_> {
             }
         }
         for (param, canon_param) in unified {
-            self.subst.insert(param, canon_param);
+            self.record_subst(func, param, canon_param);
         }
     }
 

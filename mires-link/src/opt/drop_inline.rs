@@ -28,13 +28,13 @@ use std::sync::Arc;
 use mires_object::index_vec::Idx;
 use mires_object::object::Header;
 
-use crate::item::{JsName, LinkItem};
+use crate::item::{ItemKind, JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::jir::interns::{BytesId, Interns, SigId, StrId};
 use crate::jir::origin::{CallerLocation, OriginId, SourceFactId};
 use crate::jir::repr::{
-    BlockTarget, CarrierCommit, CarrierPolicy, Func, FuncStage, Op, OpKind, OpMut, Proj, RBlock,
-    RBlockId, RCallee, RTerm, Root, ThrowingOpMut, ValueId, VerifiedFunc,
+    BlockTarget, Carrier, CarrierCommit, CarrierPolicy, CellId, Func, FuncStage, Op, OpKind, OpMut,
+    Proj, RBlock, RBlockId, RCallee, RTerm, Root, ThrowingOpMut, ValueId, VerifiedFunc,
 };
 use crate::jir::semantic::{
     BodySemantic, CallSemantic, ConstTree, DirectItemRef, DropGlue, DropGlueLoop, GlobalReference,
@@ -85,6 +85,9 @@ enum DropCalleeKind {
     SmallBody {
         uses_deref_p0: bool,
         pointee_ty: TypeId,
+        /// When `Some(caller)`, restrict Tier-B splicing strictly to that single `DropGlue`
+        /// caller (used when breaking mutual drop recursion for a tiny `Vec<T, Global>` drop loop).
+        only_caller: Option<JsName>,
     },
 }
 
@@ -156,6 +159,10 @@ pub(crate) fn run_with_interns<S: FuncStage>(
         }
         all_modified.extend(round_modified);
     }
+    if speed {
+        let sunk = sink_speculative_rc_clones_all(table, part_interns, funcs, target_callers);
+        all_modified.extend(sunk);
+    }
     all_modified
 }
 
@@ -189,6 +196,11 @@ fn run_one_round<S: FuncStage>(
     allow_tier_b: bool,
 ) -> BTreeSet<JsName> {
     // 1. Classify all candidate `drop_glue` callees present in `funcs`.
+    let sole_vec_drop = if allow_tier_b {
+        collect_sole_caller_vec_drop_callees(table, part_interns, funcs, target_callers)
+    } else {
+        SoleVecDropPolicy::default()
+    };
     let mut candidates: BTreeMap<JsName, DropCalleeKind> = BTreeMap::new();
     for (name, res) in funcs.iter() {
         let Ok(vfunc) = res else {
@@ -197,9 +209,21 @@ fn run_one_round<S: FuncStage>(
         let Some(interns) = lookup_interns(name, table, part_interns) else {
             continue;
         };
-        if let Some(kind) =
-            classify_drop_callee(name, vfunc.as_func(), interns, table, allow_tier_b)
-        {
+        let vec_drop_allowance = if sole_vec_drop.unrestricted.contains(name) {
+            SoleVecDropAllowance::AnyCaller
+        } else if let Some(only_caller) = sole_vec_drop.mutual_drop_glue_only.get(name) {
+            SoleVecDropAllowance::OnlyCaller(only_caller.clone())
+        } else {
+            SoleVecDropAllowance::Disallowed
+        };
+        if let Some(kind) = classify_drop_callee_with_sole(
+            name,
+            vfunc.as_func(),
+            interns,
+            table,
+            allow_tier_b,
+            vec_drop_allowance,
+        ) {
             candidates.insert(name.clone(), kind);
         }
     }
@@ -457,18 +481,38 @@ fn is_standalone_container_drop_ty(table: &TypeTable, mut ty: TypeId) -> bool {
 }
 
 fn is_mut_or_effect_for_p0(kind: &OpKind) -> bool {
-    matches!(
-        kind,
+    match kind {
+        // Header-reading standard operations on `&mut Vec` / `&Vec` / `&Rc` / `&str` never mutate
+        // `*p0`'s fields (e.g. `NativeVecAsMutPtr(p0)` only reads `p0.buf` before `Deref(p0).len`),
+        // so a subsequent `Deref(p0)` before any actual write/drop observes the exact entry value.
+        OpKind::Call {
+            semantic:
+                CallSemantic::Standard(
+                    StandardOperation::NativeVecAsPtr
+                    | StandardOperation::NativeVecAsMutPtr
+                    | StandardOperation::NativeVecAsSlice
+                    | StandardOperation::NativeVecAsMutSlice
+                    | StandardOperation::NativeVecCapacity
+                    | StandardOperation::VecAsSlice
+                    | StandardOperation::VecAsMutSlice
+                    | StandardOperation::VecLen
+                    | StandardOperation::VecIsEmpty
+                    | StandardOperation::RcDeref
+                    | StandardOperation::StrLen,
+                ),
+            ..
+        } => false,
         OpKind::BorrowView { mutable: true, .. }
-            | OpKind::RawView { mutable: true, .. }
-            | OpKind::Drop { .. }
-            | OpKind::Call { .. }
-            | OpKind::StoreThrough { .. }
-            | OpKind::SetField { .. }
-            | OpKind::SetDiscriminant { .. }
-            | OpKind::CellStore { .. }
-            | OpKind::Intrinsic { .. }
-    )
+        | OpKind::RawView { mutable: true, .. }
+        | OpKind::Drop { .. }
+        | OpKind::Call { .. }
+        | OpKind::StoreThrough { .. }
+        | OpKind::SetField { .. }
+        | OpKind::SetDiscriminant { .. }
+        | OpKind::CellStore { .. }
+        | OpKind::Intrinsic { .. } => true,
+        _ => false,
+    }
 }
 
 /// Returns `true` iff every `Deref(p0_alias)` executes at most once on the unique single-entry
@@ -667,12 +711,414 @@ impl DropBodyValidator<'_> {
     }
 }
 
+/// Whether `ty` is a `Vec<T, Global>` whose element type `T` genuinely needs drop (so neither
+/// `soa_vec` nor `utf16_str` can treat it as a `Copy`/no-op container).
+fn is_dropping_elem_global_vec_ty(table: &TypeTable, ty: TypeId) -> bool {
+    let Some(desc) = table.get(ty) else {
+        return false;
+    };
+    if desc.candidate() != RepresentationCandidate::Vec
+        || desc.allocator() != AllocatorIdentity::Global
+    {
+        return false;
+    }
+    let TypeKind::Adt { args, .. } = &desc.kind else {
+        return false;
+    };
+    args.first()
+        .and_then(|&elem_ty| table.get(elem_ty))
+        .is_some_and(|ed| ed.layout.needs_drop())
+}
+
+#[derive(Default)]
+struct SoleVecDropPolicy {
+    /// Internal `Vec<T, Global>` drop glues with exactly 1 live `OpKind::Drop` site overall.
+    unrestricted: BTreeSet<JsName>,
+    /// Tiny post-repr dropping-element `Vec<T, Global>` drop glues (`blocks <= 10`, `ops <= 24`)
+    /// with a sole `BodySemantic::DropGlue` caller that are mutually recursive with that
+    /// `DropGlue` caller (and whose only other callers, if any, are internal `Rc`/`Arc` drop
+    /// helpers reached exclusively from `StandardOperation::RcDrop`). Spliced strictly into the
+    /// mapped `DropGlue` caller to turn mutual recursion into direct self-recursion.
+    mutual_drop_glue_only: BTreeMap<JsName, JsName>,
+}
+
+#[derive(Clone, Debug)]
+enum SoleVecDropAllowance {
+    Disallowed,
+    AnyCaller,
+    OnlyCaller(JsName),
+}
+
+fn ty_directly_owns_target(table: &TypeTable, ty: TypeId, target_ty: TypeId) -> bool {
+    if ty == target_ty || table.peeled(ty) == target_ty {
+        return true;
+    }
+    let Some(desc) = table.get(ty) else {
+        return false;
+    };
+    if matches!(
+        desc.candidate(),
+        RepresentationCandidate::Rc | RepresentationCandidate::Arc | RepresentationCandidate::Box
+    ) {
+        if let TypeKind::Adt { args, .. } = &desc.kind {
+            if let Some(&inner) = args.first() {
+                return ty_directly_owns_target(table, inner, target_ty);
+            }
+        }
+    }
+    if let TypeKind::Adt {
+        kind: AdtKind::Enum { variants, .. },
+        ..
+    } = &desc.kind
+    {
+        if variants.len() == 2 {
+            return variants.iter().any(|v| {
+                v.fields.len() == 1
+                    && v.fields
+                        .first()
+                        .is_some_and(|f| ty_directly_owns_target(table, f.ty, target_ty))
+            });
+        }
+    }
+    false
+}
+
+/// Collects internal `Vec<T, Global>` drop glues eligible for Tier-B splicing:
+/// 1. `unrestricted`: referenced by exactly one live `OpKind::Drop` site across the program (with
+///    zero direct calls, constant/vtable refs, or exports), excluding functions made dead solely by
+///    `NativeBody` drop replacement.
+/// 2. `mutual_drop_glue_only`: tiny post-repr `Vec<T, Global>` drop loops (`<= 10` blocks,
+///    `<= 24` ops) whose sole `BodySemantic::DropGlue` caller is mutually recursive with the `Vec`
+///    drop glue (dropping `Rc`/`Arc`/`Option<Rc>` of the caller's type) and whose only other
+///    drop caller (if any) is an internal `Rc`/`Arc` drop helper called solely by `RcDrop`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass call/drop-graph census for sole-caller and mutual-recursion Vec drop eligibility"
+)]
+fn collect_sole_caller_vec_drop_callees<S: FuncStage>(
+    table: &BTreeMap<JsName, LinkItem>,
+    part_interns: &BTreeMap<JsName, Arc<Interns>>,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
+    target_callers: Option<&BTreeSet<JsName>>,
+) -> SoleVecDropPolicy {
+    let mut drop_counts: BTreeMap<JsName, usize> = BTreeMap::new();
+    let mut drop_callers_map: BTreeMap<JsName, Vec<JsName>> = BTreeMap::new();
+    let mut non_drop_refs: BTreeSet<JsName> = BTreeSet::new();
+    let mut live_external_refs: BTreeSet<JsName> = BTreeSet::new();
+    let mut stale_drop_body_refs: BTreeSet<JsName> = BTreeSet::new();
+
+    let in_scope = |name: &JsName| target_callers.is_none_or(|live| live.contains(name));
+
+    for (name, item) in table {
+        if !in_scope(name) {
+            continue;
+        }
+        if item.linkage.is_exported() {
+            non_drop_refs.insert(name.clone());
+        }
+        if !funcs.get(name).is_some_and(Result::is_ok) {
+            let is_replaced_drop_body = item.kind == ItemKind::Fn
+                && !funcs.contains_key(name)
+                && matches!(
+                    item.jir.semantic(),
+                    Some(
+                        BodySemantic::Standard(
+                            StandardOperation::RcDrop
+                                | StandardOperation::VecDrop
+                                | StandardOperation::BoxDrop
+                        ) | BodySemantic::DropGlue { .. }
+                    )
+                );
+            for r in &item.refs {
+                if is_replaced_drop_body {
+                    let ref_is_drop_glue = table.get(r).is_some_and(|ri| {
+                        matches!(ri.jir.semantic(), Some(BodySemantic::DropGlue { .. }))
+                    });
+                    if ref_is_drop_glue {
+                        non_drop_refs.insert(r.clone());
+                        live_external_refs.insert(r.clone());
+                    } else {
+                        stale_drop_body_refs.insert(r.clone());
+                    }
+                } else {
+                    non_drop_refs.insert(r.clone());
+                    live_external_refs.insert(r.clone());
+                }
+            }
+        }
+    }
+
+    // Collect outgoing references and incoming callers per live `Func` once.
+    let mut outgoing_refs: BTreeMap<&JsName, BTreeSet<JsName>> = BTreeMap::new();
+    let mut incoming_callers: BTreeMap<JsName, BTreeSet<JsName>> = BTreeMap::new();
+    let mut incoming_count: BTreeMap<JsName, usize> = BTreeMap::new();
+    for (caller_name, res) in funcs {
+        if !in_scope(caller_name) {
+            continue;
+        }
+        let Ok(vfunc) = res else {
+            continue;
+        };
+        let Some(interns) = lookup_interns(caller_name, table, part_interns) else {
+            continue;
+        };
+        let mut refs_set = BTreeSet::new();
+        for block in &vfunc.as_func().blocks {
+            for op in block.all_ops() {
+                match &op.kind {
+                    OpKind::Drop {
+                        glue: DropGlue::Direct(target),
+                        ..
+                    } => {
+                        if let Some(target_name) = interns.str(target.link_name) {
+                            if target_name != caller_name.as_str() {
+                                refs_set.insert(JsName::new(target_name.to_owned()));
+                            }
+                        }
+                    }
+                    OpKind::Call {
+                        callee: RCallee::Direct { link_name, .. },
+                        ..
+                    } => {
+                        if let Some(target_name) = interns.str(*link_name) {
+                            if target_name != caller_name.as_str() {
+                                refs_set.insert(JsName::new(target_name.to_owned()));
+                            }
+                        }
+                    }
+                    OpKind::Const(tree) => {
+                        crate::analysis::std_index::visit_const_fn_names(
+                            tree,
+                            interns,
+                            &mut |target_name| {
+                                if target_name != caller_name.as_str() {
+                                    refs_set.insert(JsName::new(target_name.to_owned()));
+                                }
+                            },
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for target in &refs_set {
+            *incoming_count.entry(target.clone()).or_default() += 1;
+            incoming_callers
+                .entry(target.clone())
+                .or_default()
+                .insert(caller_name.clone());
+        }
+        outgoing_refs.insert(caller_name, refs_set);
+    }
+
+    let mut dead_funcs: BTreeSet<JsName> = BTreeSet::new();
+    if !stale_drop_body_refs.is_empty() {
+        let mut worklist: Vec<JsName> = stale_drop_body_refs.into_iter().collect();
+        while let Some(cand) = worklist.pop() {
+            if dead_funcs.contains(&cand)
+                || !in_scope(&cand)
+                || live_external_refs.contains(&cand)
+                || incoming_count.get(&cand).copied().unwrap_or(0) != 0
+            {
+                continue;
+            }
+            let Some(item) = table.get(&cand) else {
+                continue;
+            };
+            if item.linkage.is_exported()
+                || matches!(item.jir.semantic(), Some(BodySemantic::DropGlue { .. }))
+            {
+                continue;
+            }
+            let Some(outs) = outgoing_refs.get(&cand) else {
+                continue;
+            };
+            dead_funcs.insert(cand.clone());
+            for target in outs {
+                if let Some(cnt) = incoming_count.get_mut(target) {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        worklist.push(target.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    for (caller_name, res) in funcs {
+        if !in_scope(caller_name) || dead_funcs.contains(caller_name) {
+            continue;
+        }
+        let Ok(vfunc) = res else {
+            continue;
+        };
+        let Some(interns) = lookup_interns(caller_name, table, part_interns) else {
+            continue;
+        };
+        for block in &vfunc.as_func().blocks {
+            for op in block.all_ops() {
+                match &op.kind {
+                    OpKind::Drop {
+                        glue: DropGlue::Direct(target),
+                        ..
+                    } => {
+                        if let Some(target_name) = interns.str(target.link_name) {
+                            if target_name == caller_name.as_str() {
+                                non_drop_refs.insert(JsName::new(target_name.to_owned()));
+                            } else {
+                                let t_js = JsName::new(target_name.to_owned());
+                                *drop_counts.entry(t_js.clone()).or_default() += 1;
+                                drop_callers_map
+                                    .entry(t_js)
+                                    .or_default()
+                                    .push(caller_name.clone());
+                            }
+                        }
+                    }
+                    OpKind::Call {
+                        callee: RCallee::Direct { link_name, .. },
+                        ..
+                    } => {
+                        if let Some(target_name) = interns.str(*link_name) {
+                            non_drop_refs.insert(JsName::new(target_name.to_owned()));
+                        }
+                    }
+                    OpKind::Const(tree) => {
+                        crate::analysis::std_index::visit_const_fn_names(
+                            tree,
+                            interns,
+                            &mut |target_name| {
+                                non_drop_refs.insert(JsName::new(target_name.to_owned()));
+                            },
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let mut policy = SoleVecDropPolicy::default();
+    for (name, count) in drop_counts {
+        if non_drop_refs.contains(&name) || !table.contains_key(&name) {
+            continue;
+        }
+        let Some(Ok(callee_vfunc)) = funcs.get(&name) else {
+            continue;
+        };
+        if count == 1 {
+            policy.unrestricted.insert(name);
+            continue;
+        }
+        // Mutual-recursion breaker: a tiny post-repr `Vec<T, Global>` drop loop (`<= 10` blocks,
+        // `<= 24` ops) with exactly 1 `DropGlue` site and at most 1 non-`DropGlue` caller that is
+        // an internal `Rc`/`Arc` drop helper called solely by `StandardOperation::RcDrop`.
+        let callee_func = callee_vfunc.as_func();
+        let total_ops: usize = callee_func.blocks.iter().map(RBlock::op_count).sum();
+        if count != 2 || callee_func.blocks.len() > 10 || total_ops > 24 {
+            continue;
+        }
+        let Some(callers) = drop_callers_map.get(&name) else {
+            continue;
+        };
+        let mut dg_callers = Vec::new();
+        let mut non_dg_callers = Vec::new();
+        for c in callers {
+            if matches!(
+                table.get(c).and_then(|it| it.jir.semantic()),
+                Some(BodySemantic::DropGlue { .. })
+            ) {
+                dg_callers.push(c);
+            } else {
+                non_dg_callers.push(c);
+            }
+        }
+        if dg_callers.len() != 1 || non_dg_callers.len() != 1 {
+            continue;
+        }
+        let sole_dg = dg_callers[0];
+        let other = non_dg_callers[0];
+        let other_is_rc_drop_helper = !live_external_refs.contains(other)
+            && !table.get(other).is_some_and(|it| it.linkage.is_exported())
+            && incoming_callers.get(other).is_some_and(|ics| {
+                !ics.is_empty()
+                    && ics.iter().all(|ic| {
+                        matches!(
+                            table.get(ic).and_then(|it| it.jir.semantic()),
+                            Some(BodySemantic::Standard(StandardOperation::RcDrop))
+                        )
+                    })
+            });
+        if !other_is_rc_drop_helper {
+            continue;
+        }
+        let Some(BodySemantic::DropGlue { ty: dg_ty, .. }) =
+            table.get(sole_dg).and_then(|it| it.jir.semantic())
+        else {
+            continue;
+        };
+        let Some(callee_interns) = lookup_interns(&name, table, part_interns) else {
+            continue;
+        };
+        let mutually_recursive = callee_func.blocks.iter().any(|b| {
+            b.all_ops().any(|op| {
+                if let OpKind::Drop {
+                    glue: DropGlue::Direct(target),
+                    ..
+                } = &op.kind
+                {
+                    if let Some(t_name) = callee_interns.str(target.link_name) {
+                        if t_name == sole_dg.as_str() {
+                            return true;
+                        }
+                        if let Some(BodySemantic::DropGlue { ty: elem_ty, .. }) =
+                            table.get(t_name).and_then(|it| it.jir.semantic())
+                        {
+                            if let Some(elem_interns) =
+                                lookup_interns(&JsName::new(t_name.to_owned()), table, part_interns)
+                            {
+                                if ty_directly_owns_target(&elem_interns.types, elem_ty, dg_ty) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+                false
+            })
+        });
+        if mutually_recursive {
+            policy.mutual_drop_glue_only.insert(name, sole_dg.clone());
+        }
+    }
+    policy
+}
+
+#[cfg(test)]
 fn classify_drop_callee(
     name: &JsName,
     func: &Func,
     interns: &Interns,
     table: &BTreeMap<JsName, LinkItem>,
     allow_tier_b: bool,
+) -> Option<DropCalleeKind> {
+    classify_drop_callee_with_sole(
+        name,
+        func,
+        interns,
+        table,
+        allow_tier_b,
+        SoleVecDropAllowance::Disallowed,
+    )
+}
+
+fn classify_drop_callee_with_sole(
+    name: &JsName,
+    func: &Func,
+    interns: &Interns,
+    table: &BTreeMap<JsName, LinkItem>,
+    allow_tier_b: bool,
+    sole_vec_drop: SoleVecDropAllowance,
 ) -> Option<DropCalleeKind> {
     if func.blocks.is_empty() || func.sig.arguments.len() != 1 {
         return None;
@@ -720,9 +1166,18 @@ fn classify_drop_callee(
     if !allow_tier_b {
         return None;
     }
-    if is_standalone_container_drop_ty(&interns.types, pointee_ty) {
-        return None;
-    }
+    let only_caller = if is_standalone_container_drop_ty(&interns.types, pointee_ty) {
+        if !is_dropping_elem_global_vec_ty(&interns.types, pointee_ty) {
+            return None;
+        }
+        match sole_vec_drop {
+            SoleVecDropAllowance::Disallowed => return None,
+            SoleVecDropAllowance::AnyCaller => None,
+            SoleVecDropAllowance::OnlyCaller(caller) => Some(caller),
+        }
+    } else {
+        None
+    };
     if func.blocks.len() > MAX_SPLICE_BLOCKS {
         return None;
     }
@@ -775,6 +1230,7 @@ fn classify_drop_callee(
     Some(DropCalleeKind::SmallBody {
         uses_deref_p0: validator.uses_deref_p0,
         pointee_ty,
+        only_caller,
     })
 }
 
@@ -1210,10 +1666,14 @@ fn match_tier_b_site(
     let DropCalleeKind::SmallBody {
         uses_deref_p0,
         pointee_ty,
+        only_caller,
     } = candidates.get(target_name)?
     else {
         return None;
     };
+    if only_caller.as_ref().is_some_and(|only| only != caller_name) {
+        return None;
+    }
     let deref_plan = if *uses_deref_p0 {
         Some(resolve_deref_load_plan(
             caller,
@@ -2808,6 +3268,1246 @@ fn try_splice_drop_body(
         }
     }
     Some(())
+}
+
+// ---------------------------------------------------------------------------
+// Speculative `Rc::clone` + immediate `Rc::drop` sinking (`ReleaseSpeed`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+enum TrackedRcHandle {
+    /// Cloned `Rc` lives directly in SSA value `h_val`.
+    Value(ValueId),
+    /// Cloned `Rc` is stored exclusively into local cell `cell` at `store_oi` in `def_bb`
+    /// (possibly through single-use pure wrapper ops `wrapper_ois` such as `Copy`/`Move` or
+    /// `Aggregate(Some, [h]) -> Field(Some, 0)`), and `h_val` has zero other uses.
+    Cell {
+        cell: CellId,
+        h_val: ValueId,
+        store_oi: usize,
+        wrapper_ois: Vec<usize>,
+    },
+}
+
+impl TrackedRcHandle {
+    fn h_val(&self) -> ValueId {
+        match *self {
+            Self::Value(v) | Self::Cell { h_val: v, .. } => v,
+        }
+    }
+
+    fn is_def_bb_handle_op(&self, def_oi: usize, oi: usize) -> bool {
+        if oi == def_oi {
+            return true;
+        }
+        match self {
+            Self::Value(_) => false,
+            Self::Cell {
+                store_oi,
+                wrapper_ois,
+                ..
+            } => oi == *store_oi || wrapper_ois.contains(&oi),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum DropSiteAction {
+    /// Remove plain ops at strictly ascending `remove_indices` (covering direct `OpKind::Drop`,
+    /// `BorrowView + Call RcDrop`, `CellLoad + Drop(Value)`, and inlined `core::mem::drop`
+    /// `CellLoad + CellStore(tmp) + Drop(Cell(tmp))`).
+    RemovePlain { remove_indices: Vec<usize> },
+    /// Replace `RTerm::Invoke { op: Drop(..), normal, .. }` with `RTerm::Goto(normal)` and
+    /// remove any strictly ascending `prefix_remove_indices` (`CellLoad + CellStore(tmp)`).
+    CollapseInvoke { prefix_remove_indices: Vec<usize> },
+}
+
+impl DropSiteAction {
+    fn contains_plain_idx(&self, oi: usize) -> bool {
+        match self {
+            Self::RemovePlain { remove_indices } => remove_indices.contains(&oi),
+            Self::CollapseInvoke {
+                prefix_remove_indices,
+            } => prefix_remove_indices.contains(&oi),
+        }
+    }
+}
+
+fn effective_call_std_op(
+    op: &Op,
+    interns: &Interns,
+    table: &BTreeMap<JsName, LinkItem>,
+) -> Option<StandardOperation> {
+    let OpKind::Call {
+        callee, semantic, ..
+    } = &op.kind
+    else {
+        return None;
+    };
+    if let CallSemantic::Standard(std_op) = semantic {
+        return Some(*std_op);
+    }
+    if let RCallee::Direct { link_name, .. } = callee {
+        let name = interns.str(*link_name)?;
+        if let Some(BodySemantic::Standard(std_op)) = table.get(name).and_then(|i| i.jir.semantic())
+        {
+            return Some(std_op);
+        }
+    }
+    None
+}
+
+fn is_rc_ty(types: &TypeTable, ty: TypeId) -> bool {
+    types.get(ty).is_some_and(|d| {
+        matches!(
+            d.candidate(),
+            RepresentationCandidate::Rc | RepresentationCandidate::Arc
+        )
+    })
+}
+
+fn ref_pointee_ty(types: &TypeTable, ty: TypeId) -> Option<TypeId> {
+    match &types.get(types.peeled(ty))?.kind {
+        TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
+            Some(*pointee)
+        }
+        _ => None,
+    }
+}
+
+fn is_rc_drop_glue_target(
+    target: &DirectItemRef,
+    rc_ty: TypeId,
+    interns: &Interns,
+    table: &BTreeMap<JsName, LinkItem>,
+) -> bool {
+    let Some(name) = interns.str(target.link_name) else {
+        return false;
+    };
+    match table.get(name).and_then(|item| item.jir.semantic()) {
+        Some(BodySemantic::Standard(StandardOperation::RcDrop)) => true,
+        Some(BodySemantic::DropGlue { ty, .. }) => ty == rc_ty,
+        _ => false,
+    }
+}
+
+struct ValueDefMap<'a> {
+    defs: Vec<Option<(RBlockId, &'a Op)>>,
+}
+
+impl<'a> ValueDefMap<'a> {
+    fn of(func: &'a Func) -> Self {
+        let mut defs: Vec<Option<(RBlockId, &'a Op)>> = vec![None; func.values.len()];
+        for (bi, block) in func.blocks.iter_enumerated() {
+            for op in block.all_ops() {
+                if let Some(res) = op.result {
+                    if let Some(slot) = defs.get_mut(res.0 as usize) {
+                        *slot = Some((bi, op));
+                    }
+                }
+            }
+        }
+        Self { defs }
+    }
+
+    fn op_of(&self, v: ValueId) -> Option<&'a Op> {
+        self.defs
+            .get(v.0 as usize)
+            .and_then(|o| o.map(|(_, op)| op))
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum RefRoot {
+    Value(ValueId),
+    Cell(CellId),
+}
+
+fn peel_ref_root(func: &Func, defs: &ValueDefMap<'_>, mut v: ValueId) -> RefRoot {
+    for _ in 0..16 {
+        let Some(op) = defs.op_of(v) else {
+            return RefRoot::Value(v);
+        };
+        match &op.kind {
+            OpKind::Copy(src) | OpKind::Move(src) => v = *src,
+            OpKind::BorrowView {
+                root: Root::Value(src),
+                path,
+                ..
+            } if path.as_slice() == [Proj::Deref] => v = *src,
+            OpKind::BorrowView {
+                root: Root::Cell(c),
+                path,
+                ..
+            } if path.is_empty() => {
+                // Only collapse to `RefRoot::Cell(c)` when `c` is written at most once (so both
+                // borrows necessarily observe the exact same slot value).
+                let store_count: usize = func
+                    .blocks
+                    .iter()
+                    .flat_map(|b| b.all_ops())
+                    .filter(|o| matches!(o.kind, OpKind::CellStore { cell, .. } if cell == *c))
+                    .count();
+                return if store_count <= 1 {
+                    RefRoot::Cell(*c)
+                } else {
+                    RefRoot::Value(v)
+                };
+            }
+            _ => return RefRoot::Value(v),
+        }
+    }
+    RefRoot::Value(v)
+}
+
+/// Proves that sinking `RcClone(src_ref)` past `RcGetMut(parent_ref)` cannot alter
+/// `(*parent_ref).$rc == 1`:
+/// 1. Distinct `Rc` pointee `TypeId`s can never alias.
+/// 2. If `src_ref` was reached via at least one field/index/slice projection inside `*RcDeref(p)`
+///    where `p` has the same root reference as `parent_ref`, then any self-cycle `*src_ref == *p`
+///    already has `$rc >= 2` (held by both `p` and the field inside `*p`), so `$rc == 1` is
+///    invariant to cloning `src_ref`.
+fn rc_get_mut_safe_against_clone(
+    func: &Func,
+    defs: &ValueDefMap<'_>,
+    interns: &Interns,
+    table: &BTreeMap<JsName, LinkItem>,
+    src_ref: ValueId,
+    rc_ty: TypeId,
+    parent_ref: ValueId,
+) -> bool {
+    let parent_ty = func.values[parent_ref].ty;
+    if let Some(parent_rc_ty) = ref_pointee_ty(&interns.types, parent_ty) {
+        if parent_rc_ty != rc_ty {
+            return true;
+        }
+    }
+
+    let parent_root = peel_ref_root(func, defs, parent_ref);
+    let mut cur = src_ref;
+    let mut stepped_inside_payload = false;
+    for _ in 0..24 {
+        let Some(op) = defs.op_of(cur) else {
+            return false;
+        };
+        match &op.kind {
+            OpKind::Copy(src) | OpKind::Move(src) => cur = *src,
+            OpKind::Deref(ptr) => cur = *ptr,
+            OpKind::Field { base, .. } => {
+                stepped_inside_payload = true;
+                cur = *base;
+            }
+            OpKind::SliceView { ptr, .. } => {
+                stepped_inside_payload = true;
+                cur = *ptr;
+            }
+            OpKind::BorrowView {
+                root: Root::Value(src),
+                path,
+                ..
+            }
+            | OpKind::RawView {
+                root: Root::Value(src),
+                path,
+                ..
+            } => {
+                if path.iter().any(|p| {
+                    matches!(
+                        p,
+                        Proj::Field { .. }
+                            | Proj::Index(_)
+                            | Proj::ConstantIndex { .. }
+                            | Proj::Subslice { .. }
+                    )
+                }) {
+                    stepped_inside_payload = true;
+                }
+                cur = *src;
+            }
+            OpKind::Call { args, .. } => match effective_call_std_op(op, interns, table) {
+                Some(StandardOperation::RcDeref) if args.len() == 1 => {
+                    return stepped_inside_payload
+                        && peel_ref_root(func, defs, args[0]) == parent_root;
+                }
+                Some(
+                    StandardOperation::VecAsSlice
+                    | StandardOperation::VecAsMutSlice
+                    | StandardOperation::NativeVecAsSlice
+                    | StandardOperation::NativeVecAsMutSlice
+                    | StandardOperation::NativeVecAsPtr
+                    | StandardOperation::NativeVecAsMutPtr
+                    | StandardOperation::VecIndex
+                    | StandardOperation::VecIndexMut,
+                ) if !args.is_empty() => {
+                    stepped_inside_payload = true;
+                    cur = args[0];
+                }
+                _ => return false,
+            },
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn op_mentions_handle(op: &Op, handle: &TrackedRcHandle) -> bool {
+    match handle {
+        TrackedRcHandle::Value(h_val) => op.kind.uses().contains(h_val),
+        TrackedRcHandle::Cell { cell, h_val, .. } => {
+            if op.kind.uses().contains(h_val) {
+                return true;
+            }
+            matches!(
+                &op.kind,
+                OpKind::CellAlloc(c)
+                    | OpKind::CellLoad(c)
+                    | OpKind::CellStore { cell: c, .. }
+                    | OpKind::BorrowView {
+                        root: Root::Cell(c),
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Cell(c),
+                        ..
+                    }
+                    | OpKind::Drop {
+                        root: Root::Cell(c),
+                        ..
+                    } if c == cell
+            )
+        }
+    }
+}
+
+fn term_edges_mention_handle(term: &RTerm, handle: &TrackedRcHandle) -> bool {
+    let h_val = handle.h_val();
+    let mut hit = false;
+    match term {
+        RTerm::Return(Some(v)) | RTerm::Throw(Some(v)) | RTerm::Switch { scrut: v, .. }
+            if *v == h_val =>
+        {
+            hit = true;
+        }
+        _ => {}
+    }
+    if !hit {
+        for (_, args) in term.edges() {
+            if args.contains(&h_val) {
+                hit = true;
+                break;
+            }
+        }
+    }
+    hit
+}
+
+struct RcCloneSinkCtx<'a> {
+    func: &'a Func,
+    defs: &'a ValueDefMap<'a>,
+    interns: &'a Interns,
+    table: &'a BTreeMap<JsName, LinkItem>,
+}
+
+struct RcCloneSinkPlan {
+    def_bb: RBlockId,
+    def_oi: usize,
+    handle: TrackedRcHandle,
+    b_sink: Option<RBlockId>,
+    drop_only: BTreeMap<RBlockId, DropSiteAction>,
+}
+
+fn op_is_safe_intervening_for_clone(
+    ctx: &RcCloneSinkCtx<'_>,
+    op: &Op,
+    src_ref: ValueId,
+    rc_ty: TypeId,
+    handle: &TrackedRcHandle,
+) -> bool {
+    if op_mentions_handle(op, handle) {
+        return false;
+    }
+    match &op.kind {
+        OpKind::Copy(_)
+        | OpKind::Move(_)
+        | OpKind::Const(_)
+        | OpKind::Field { .. }
+        | OpKind::Discriminant(_)
+        | OpKind::Binary { .. }
+        | OpKind::Unary { .. }
+        | OpKind::Cast { .. }
+        | OpKind::Aggregate { .. }
+        | OpKind::BorrowView { .. }
+        | OpKind::SliceView { .. }
+        | OpKind::Deref(_)
+        | OpKind::CellAlloc(_)
+        | OpKind::CellLoad(_)
+        | OpKind::Assert { .. }
+        | OpKind::Repeat { .. }
+        | OpKind::VtableEq { .. } => true,
+        OpKind::Drop {
+            glue: DropGlue::None,
+            ..
+        } => true,
+        OpKind::Call { args, .. } => match effective_call_std_op(op, ctx.interns, ctx.table) {
+            Some(
+                StandardOperation::RcDeref
+                | StandardOperation::VecLen
+                | StandardOperation::VecIsEmpty
+                | StandardOperation::VecAsSlice
+                | StandardOperation::VecAsMutSlice
+                | StandardOperation::NativeVecAsSlice
+                | StandardOperation::NativeVecAsMutSlice
+                | StandardOperation::NativeVecAsPtr
+                | StandardOperation::NativeVecAsMutPtr
+                | StandardOperation::NativeVecCapacity
+                | StandardOperation::StrLen
+                | StandardOperation::StrIsAscii
+                | StandardOperation::SliceIsAscii,
+            ) => true,
+            Some(StandardOperation::RcGetMut) if args.len() == 1 => rc_get_mut_safe_against_clone(
+                ctx.func,
+                ctx.defs,
+                ctx.interns,
+                ctx.table,
+                src_ref,
+                rc_ty,
+                args[0],
+            ),
+            Some(StandardOperation::RcStrongCount) if args.len() == 1 => {
+                ref_pointee_ty(&ctx.interns.types, ctx.func.values[args[0]].ty)
+                    .is_some_and(|parent_rc_ty| parent_rc_ty != rc_ty)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Verifies that a temporary local cell `tmp_cell` used by an inlined `core::mem::drop(x)`
+/// (`v = CellLoad(c); CellStore(tmp_cell, v); Drop(Cell(tmp_cell))`) is strictly drop-only
+/// scratch: never loaded or address-taken anywhere in `func`, and every other `Drop(tmp_cell)`
+/// in `func` is immediately preceded by its own `CellStore(tmp_cell, _)` so removing the store
+/// and drop at `(site_bb, site_drop_oi)` can never leave another drop reading stale storage.
+fn tmp_cell_is_drop_only_scratch(
+    func: &Func,
+    tmp_cell: CellId,
+    site_bb: RBlockId,
+    site_drop_oi: Option<usize>,
+) -> bool {
+    for (bi, blk) in func.blocks.iter_enumerated() {
+        for (oi, op) in blk.plain_ops.iter().enumerate() {
+            match &op.kind {
+                OpKind::CellLoad(c)
+                | OpKind::BorrowView {
+                    root: Root::Cell(c),
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Cell(c),
+                    ..
+                } if *c == tmp_cell => return false,
+                OpKind::Drop {
+                    root: Root::Cell(c),
+                    ..
+                } if *c == tmp_cell => {
+                    if bi == site_bb && site_drop_oi == Some(oi) {
+                        continue;
+                    }
+                    let preceded_by_store = oi > 0
+                        && matches!(
+                            blk.plain_ops[oi - 1].kind,
+                            OpKind::CellStore { cell, .. } if cell == tmp_cell
+                        );
+                    if !preceded_by_store {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let RTerm::Invoke { op, .. } = &blk.term {
+            match &op.as_op().kind {
+                OpKind::Drop {
+                    root: Root::Cell(c),
+                    ..
+                } if *c == tmp_cell => {
+                    if bi == site_bb && site_drop_oi.is_none() {
+                        continue;
+                    }
+                    let preceded_by_store = matches!(
+                        blk.plain_ops.last().map(|o| &o.kind),
+                        Some(OpKind::CellStore { cell, .. }) if *cell == tmp_cell
+                    );
+                    if !preceded_by_store {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    true
+}
+
+/// Matches a drop-only sequence on `handle` starting at `op_idx` in `block` (covering direct
+/// `OpKind::Drop`, `BorrowView + Call RcDrop`, `CellLoad + Drop(Value)`, and inlined
+/// `core::mem::drop` `CellLoad + CellStore(tmp) + Drop(Cell(tmp))`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pattern matcher over block ops with precomputed value use counts and program context"
+)]
+fn match_drop_sequence_at(
+    func: &Func,
+    bb: RBlockId,
+    block: &RBlock,
+    op_idx: usize,
+    handle: &TrackedRcHandle,
+    rc_ty: TypeId,
+    interns: &Interns,
+    table: &BTreeMap<JsName, LinkItem>,
+    value_use_counts: &[u32],
+) -> Option<DropSiteAction> {
+    let op = &block.plain_ops[op_idx];
+    let root_matches = |root: &Root| match (handle, root) {
+        (TrackedRcHandle::Value(h_val), Root::Value(v)) => v == h_val,
+        (TrackedRcHandle::Cell { cell, .. }, Root::Cell(c)) => c == cell,
+        _ => false,
+    };
+
+    match &op.kind {
+        // 1. Direct `Drop { root: handle, path: [], glue: Direct(RcDrop) }`.
+        OpKind::Drop {
+            root,
+            path,
+            glue: DropGlue::Direct(target),
+        } if path.is_empty()
+            && root_matches(root)
+            && is_rc_drop_glue_target(target, rc_ty, interns, table) =>
+        {
+            Some(DropSiteAction::RemovePlain {
+                remove_indices: vec![op_idx],
+            })
+        }
+        // 2. Single-use `BorrowView(handle, [])` immediately followed by `Call RcDrop(borrow_v)`.
+        OpKind::BorrowView { root, path, .. } if path.is_empty() && root_matches(root) => {
+            let borrow_v = op.result?;
+            if value_use_counts.get(borrow_v.0 as usize).copied() != Some(1) {
+                return None;
+            }
+            let call_op = block.plain_ops.get(op_idx + 1)?;
+            let OpKind::Call { args, .. } = &call_op.kind else {
+                return None;
+            };
+            if args.as_slice() == [borrow_v]
+                && effective_call_std_op(call_op, interns, table) == Some(StandardOperation::RcDrop)
+                && call_op
+                    .result
+                    .is_none_or(|r| value_use_counts.get(r.0 as usize).copied().unwrap_or(0) == 0)
+            {
+                Some(DropSiteAction::RemovePlain {
+                    remove_indices: vec![op_idx, op_idx + 1],
+                })
+            } else {
+                None
+            }
+        }
+        // 3. `v = CellLoad(cell)` (single-use) immediately followed by either:
+        //    (a) `Drop { root: Value(v), path: [], glue: Direct(RcDrop) }`, or
+        //    (b) `CellStore(tmp_cell, v); Drop { root: Cell(tmp_cell), path: [], glue: Direct(RcDrop) }`
+        //        (either plain op or `RTerm::Invoke`), which is rustc's inlined `core::mem::drop`.
+        OpKind::CellLoad(c) if matches!(handle, TrackedRcHandle::Cell { cell, .. } if cell == c) => {
+            let loaded_v = op.result?;
+            if value_use_counts.get(loaded_v.0 as usize).copied() != Some(1) {
+                return None;
+            }
+            let next = block.plain_ops.get(op_idx + 1)?;
+            match &next.kind {
+                OpKind::Drop {
+                    root: Root::Value(v),
+                    path,
+                    glue: DropGlue::Direct(target),
+                } if *v == loaded_v
+                    && path.is_empty()
+                    && is_rc_drop_glue_target(target, rc_ty, interns, table) =>
+                {
+                    Some(DropSiteAction::RemovePlain {
+                        remove_indices: vec![op_idx, op_idx + 1],
+                    })
+                }
+                OpKind::CellStore { cell: tmp_cell, v } if *v == loaded_v && *tmp_cell != *c => {
+                    if let Some(drop_op) = block.plain_ops.get(op_idx + 2) {
+                        if let OpKind::Drop {
+                            root: Root::Cell(dc),
+                            path,
+                            glue: DropGlue::Direct(target),
+                        } = &drop_op.kind
+                        {
+                            if dc == tmp_cell
+                                && path.is_empty()
+                                && is_rc_drop_glue_target(target, rc_ty, interns, table)
+                                && tmp_cell_is_drop_only_scratch(
+                                    func,
+                                    *tmp_cell,
+                                    bb,
+                                    Some(op_idx + 2),
+                                )
+                            {
+                                return Some(DropSiteAction::RemovePlain {
+                                    remove_indices: vec![op_idx, op_idx + 1, op_idx + 2],
+                                });
+                            }
+                        }
+                    } else if op_idx + 2 == block.plain_ops.len() {
+                        if let RTerm::Invoke { op: inv_op, .. } = &block.term {
+                            if inv_op.as_op().result.is_none_or(|r| {
+                                value_use_counts.get(r.0 as usize).copied().unwrap_or(0) == 0
+                            }) {
+                                if let OpKind::Drop {
+                                    root: Root::Cell(dc),
+                                    path,
+                                    glue: DropGlue::Direct(target),
+                                } = &inv_op.as_op().kind
+                                {
+                                    if dc == tmp_cell
+                                        && path.is_empty()
+                                        && is_rc_drop_glue_target(target, rc_ty, interns, table)
+                                        && tmp_cell_is_drop_only_scratch(func, *tmp_cell, bb, None)
+                                    {
+                                        return Some(DropSiteAction::CollapseInvoke {
+                                            prefix_remove_indices: vec![op_idx, op_idx + 1],
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    None
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn match_drop_only_invoke(
+    block: &RBlock,
+    handle: &TrackedRcHandle,
+    rc_ty: TypeId,
+    interns: &Interns,
+    table: &BTreeMap<JsName, LinkItem>,
+    value_use_counts: &[u32],
+) -> bool {
+    let RTerm::Invoke { op, .. } = &block.term else {
+        return false;
+    };
+    if op
+        .as_op()
+        .result
+        .is_some_and(|r| value_use_counts.get(r.0 as usize).copied().unwrap_or(0) != 0)
+    {
+        return false;
+    }
+    let OpKind::Drop {
+        root,
+        path,
+        glue: DropGlue::Direct(target),
+    } = &op.as_op().kind
+    else {
+        return false;
+    };
+    if !path.is_empty() || !is_rc_drop_glue_target(target, rc_ty, interns, table) {
+        return false;
+    }
+    match (handle, root) {
+        (TrackedRcHandle::Value(h_val), Root::Value(v)) => v == h_val,
+        (TrackedRcHandle::Cell { cell, .. }, Root::Cell(c)) => c == cell,
+        _ => false,
+    }
+}
+
+fn find_tracked_handle(
+    func: &Func,
+    types: &TypeTable,
+    def_bb: RBlockId,
+    def_oi: usize,
+    h_val: ValueId,
+    value_use_counts: &[u32],
+) -> TrackedRcHandle {
+    let h_def = func.values[h_val];
+    let block = &func.blocks[def_bb];
+    let mut cur_val = h_val;
+    let mut wrapper_ois: Vec<usize> = Vec::new();
+    let mut scan_oi = def_oi + 1;
+
+    while scan_oi < block.plain_ops.len() {
+        if value_use_counts.get(cur_val.0 as usize).copied() != Some(1) {
+            break;
+        }
+        let op = &block.plain_ops[scan_oi];
+        if !op.kind.uses().contains(&cur_val) {
+            scan_oi += 1;
+            continue;
+        }
+        match &op.kind {
+            OpKind::CellStore { cell, v } if *v == cur_val && func.cells[*cell].ty == h_def.ty => {
+                let single_store = func
+                    .blocks
+                    .iter()
+                    .flat_map(|b| b.all_ops())
+                    .filter(|o| matches!(o.kind, OpKind::CellStore { cell: c, .. } if c == *cell))
+                    .count()
+                    == 1;
+                let has_raw_view = func.blocks.iter().flat_map(|b| b.all_ops()).any(
+                    |o| matches!(o.kind, OpKind::RawView { root: Root::Cell(c), .. } if c == *cell),
+                );
+                if single_store && !has_raw_view {
+                    return TrackedRcHandle::Cell {
+                        cell: *cell,
+                        h_val,
+                        store_oi: scan_oi,
+                        wrapper_ois,
+                    };
+                }
+                break;
+            }
+            OpKind::Copy(src) | OpKind::Move(src) if *src == cur_val => {
+                let Some(res) = op.result else {
+                    break;
+                };
+                if func.values[res].ty != h_def.ty || func.values[res].carrier != h_def.carrier {
+                    break;
+                }
+                wrapper_ois.push(scan_oi);
+                cur_val = res;
+                scan_oi += 1;
+            }
+            OpKind::Aggregate {
+                ty,
+                variant: agg_var,
+                active_field: None,
+                fields,
+            } if fields.as_slice() == [cur_val] => {
+                let Some(agg_res) = op.result else {
+                    break;
+                };
+                if value_use_counts.get(agg_res.0 as usize).copied() != Some(1)
+                    || func.values[agg_res].carrier != Carrier::Baseline
+                    || matches!(
+                        types.get(types.peeled(*ty)).map(|d| &d.kind),
+                        Some(TypeKind::Adt {
+                            kind: AdtKind::Union { .. },
+                            ..
+                        }) | None
+                    )
+                {
+                    break;
+                }
+                // Find the unique `Field(agg_res, agg_var, 0)` unwrap later in `def_bb`.
+                let mut field_match = None;
+                for (foi, fop) in block.plain_ops.iter().enumerate().skip(scan_oi + 1) {
+                    if !fop.kind.uses().contains(&agg_res) {
+                        continue;
+                    }
+                    if let OpKind::Field {
+                        base,
+                        variant: f_var,
+                        field: 0,
+                    } = fop.kind
+                    {
+                        if base == agg_res && f_var.unwrap_or(0) == *agg_var {
+                            if let Some(f_res) = fop.result {
+                                if func.values[f_res].ty == h_def.ty
+                                    && func.values[f_res].carrier == h_def.carrier
+                                {
+                                    field_match = Some((foi, f_res));
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
+                let Some((foi, f_res)) = field_match else {
+                    break;
+                };
+                wrapper_ois.push(scan_oi);
+                wrapper_ois.push(foi);
+                cur_val = f_res;
+                scan_oi = foi + 1;
+            }
+            _ => break,
+        }
+    }
+    TrackedRcHandle::Value(h_val)
+}
+
+fn term_is_safe_passthrough(term: &RTerm, handle: &TrackedRcHandle) -> bool {
+    if term_edges_mention_handle(term, handle) {
+        return false;
+    }
+    match term {
+        RTerm::Goto(_) | RTerm::Switch { .. } => true,
+        RTerm::Invoke { op, .. } => {
+            matches!(op.as_op().kind, OpKind::Assert { .. })
+                && !op_mentions_handle(op.as_op(), handle)
+        }
+        _ => false,
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "CFG dominance, drop-only frontier, and post-drop reachability verification for Rc::clone sinking"
+)]
+fn find_rc_clone_sink_plan(
+    func: &Func,
+    interns: &Interns,
+    table: &BTreeMap<JsName, LinkItem>,
+) -> Option<RcCloneSinkPlan> {
+    let cfg = crate::opt::cfg::Cfg::of(func);
+    let defs = ValueDefMap::of(func);
+    let ctx = RcCloneSinkCtx {
+        func,
+        defs: &defs,
+        interns,
+        table,
+    };
+    let mut value_use_counts = vec![0u32; func.values.len()];
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            op.kind.for_each_use(|u| {
+                if let Some(slot) = value_use_counts.get_mut(u.0 as usize) {
+                    *slot = slot.saturating_add(1);
+                }
+            });
+        }
+        block.term.for_each_use(|u| {
+            if let Some(slot) = value_use_counts.get_mut(u.0 as usize) {
+                *slot = slot.saturating_add(1);
+            }
+        });
+    }
+
+    for (def_bb, block) in func.blocks.iter_enumerated() {
+        if !cfg.doms.is_reachable(def_bb) {
+            continue;
+        }
+        for (def_oi, op) in block.plain_ops.iter().enumerate() {
+            if effective_call_std_op(op, interns, table) != Some(StandardOperation::RcClone) {
+                continue;
+            }
+            let Some(h_val) = op.result else {
+                continue;
+            };
+            let OpKind::Call { args, .. } = &op.kind else {
+                continue;
+            };
+            if args.len() != 1 {
+                continue;
+            }
+            let src_ref = args[0];
+            let rc_ty = func.values[h_val].ty;
+            if !is_rc_ty(&interns.types, rc_ty) {
+                continue;
+            }
+            let handle = find_tracked_handle(
+                func,
+                &interns.types,
+                def_bb,
+                def_oi,
+                h_val,
+                &value_use_counts,
+            );
+
+            // Every op after `def_oi` in `def_bb` (except the exclusive `CellStore` and any
+            // single-use wrapper ops feeding it) must be safe.
+            if !term_is_safe_passthrough(&block.term, &handle) {
+                continue;
+            }
+            let def_tail_ok =
+                block.plain_ops[(def_oi + 1)..]
+                    .iter()
+                    .enumerate()
+                    .all(|(rel, tail_op)| {
+                        let oi = def_oi + 1 + rel;
+                        handle.is_def_bb_handle_op(def_oi, oi)
+                            || matches!(
+                                &handle,
+                                TrackedRcHandle::Cell { cell, .. }
+                                    if matches!(tail_op.kind, OpKind::CellAlloc(c) if c == *cell)
+                            )
+                            || op_is_safe_intervening_for_clone(
+                                &ctx, tail_op, src_ref, rc_ty, &handle,
+                            )
+                    });
+            if !def_tail_ok {
+                continue;
+            }
+
+            // Forward BFS from `def_bb`'s successors to classify `pass_through`, `drop_only`,
+            // and `sink_frontier`.
+            let mut safe_set: BTreeSet<RBlockId> = BTreeSet::new();
+            safe_set.insert(def_bb);
+            let mut drop_only: BTreeMap<RBlockId, DropSiteAction> = BTreeMap::new();
+            let mut sink_frontier: BTreeSet<RBlockId> = BTreeSet::new();
+            let mut worklist: Vec<RBlockId> = cfg.doms.succs[def_bb].clone();
+            let mut visited: BTreeSet<RBlockId> = BTreeSet::new();
+            visited.insert(def_bb);
+            let mut aborted = false;
+
+            while let Some(bb) = worklist.pop() {
+                if !visited.insert(bb) {
+                    continue;
+                }
+                if !cfg.doms.is_reachable(bb) {
+                    continue;
+                }
+                if !cfg.doms.dominates(def_bb, bb) {
+                    aborted = true;
+                    break;
+                }
+                let b = &func.blocks[bb];
+                // Diverging trap block (e.g. cold bounds-check panic -> `Unreachable`) that never
+                // mentions `handle` and has no successors does not need `RcClone` before aborting.
+                if cfg.doms.succs[bb].is_empty()
+                    && matches!(b.term, RTerm::Unreachable)
+                    && b.all_ops().all(|o| !op_mentions_handle(o, &handle))
+                    && !term_edges_mention_handle(&b.term, &handle)
+                {
+                    continue;
+                }
+                // Check if `bb` starts with safe ops leading to a drop-only sequence on `handle`.
+                let mut found_drop: Option<DropSiteAction> = None;
+                let mut first_unsafe_or_use: Option<usize> = None;
+                for (oi, b_op) in b.plain_ops.iter().enumerate() {
+                    if let Some(action) = match_drop_sequence_at(
+                        func,
+                        bb,
+                        b,
+                        oi,
+                        &handle,
+                        rc_ty,
+                        interns,
+                        table,
+                        &value_use_counts,
+                    ) {
+                        found_drop = Some(action);
+                        break;
+                    }
+                    if !op_is_safe_intervening_for_clone(&ctx, b_op, src_ref, rc_ty, &handle) {
+                        first_unsafe_or_use = Some(oi);
+                        break;
+                    }
+                }
+                if found_drop.is_none()
+                    && first_unsafe_or_use.is_none()
+                    && match_drop_only_invoke(b, &handle, rc_ty, interns, table, &value_use_counts)
+                {
+                    found_drop = Some(DropSiteAction::CollapseInvoke {
+                        prefix_remove_indices: Vec::new(),
+                    });
+                }
+
+                if let Some(action) = found_drop {
+                    // Confirm `bb` has no handle uses after the matched drop sequence.
+                    let after_start = match &action {
+                        DropSiteAction::RemovePlain { remove_indices } => {
+                            remove_indices.last().copied().map_or(0, |last| last + 1)
+                        }
+                        DropSiteAction::CollapseInvoke { .. } => b.plain_ops.len(),
+                    };
+                    let tail_clean = b.plain_ops[after_start..]
+                        .iter()
+                        .all(|o| !op_mentions_handle(o, &handle))
+                        && !term_edges_mention_handle(&b.term, &handle)
+                        && (matches!(action, DropSiteAction::CollapseInvoke { .. })
+                            || !matches!(&b.term, RTerm::Invoke { op, .. } if op_mentions_handle(op.as_op(), &handle)));
+                    if tail_clean {
+                        drop_only.insert(bb, action);
+                    } else {
+                        sink_frontier.insert(bb);
+                    }
+                    continue;
+                }
+
+                if first_unsafe_or_use.is_some() || !term_is_safe_passthrough(&b.term, &handle) {
+                    sink_frontier.insert(bb);
+                    continue;
+                }
+
+                // Pure pass-through block: must have no back-edge to any already-safe block.
+                if cfg.doms.succs[bb].iter().any(|s| safe_set.contains(s)) {
+                    aborted = true;
+                    break;
+                }
+                safe_set.insert(bb);
+                for &succ in &cfg.doms.succs[bb] {
+                    if !visited.contains(&succ) {
+                        worklist.push(succ);
+                    }
+                }
+            }
+
+            if aborted || drop_only.is_empty() || sink_frontier.len() > 1 {
+                continue;
+            }
+
+            // Every `drop_only` block must be entered exclusively from `safe_set` (no shared pad
+            // with `b_sink` or outside blocks), and no block reachable from any `drop_only` block
+            // may ever use `handle` or re-enter `safe_set` / `sink_frontier`.
+            let drop_preds_ok = drop_only
+                .keys()
+                .all(|&dbb| cfg.reachable_preds(dbb).all(|p| safe_set.contains(&p)));
+            if !drop_preds_ok {
+                continue;
+            }
+            let b_sink = sink_frontier.iter().next().copied();
+            if let Some(sink_bb) = b_sink {
+                if !cfg.reachable_preds(sink_bb).all(|p| safe_set.contains(&p)) {
+                    continue;
+                }
+            }
+
+            // BFS from every `drop_only` block's successors to confirm post-drop reachability never
+            // touches `handle`, `safe_set`, or `b_sink`.
+            let mut post_drop_seen: BTreeSet<RBlockId> = BTreeSet::new();
+            let mut post_drop_stack: Vec<RBlockId> = drop_only
+                .keys()
+                .flat_map(|&dbb| cfg.doms.succs[dbb].iter().copied())
+                .collect();
+            let mut post_drop_ok = true;
+            while let Some(rbb) = post_drop_stack.pop() {
+                if !post_drop_seen.insert(rbb) {
+                    continue;
+                }
+                if safe_set.contains(&rbb) || b_sink == Some(rbb) || drop_only.contains_key(&rbb) {
+                    post_drop_ok = false;
+                    break;
+                }
+                let rb = &func.blocks[rbb];
+                if rb.all_ops().any(|o| op_mentions_handle(o, &handle))
+                    || term_edges_mention_handle(&rb.term, &handle)
+                {
+                    post_drop_ok = false;
+                    break;
+                }
+                for &succ in &cfg.doms.succs[rbb] {
+                    if !post_drop_seen.contains(&succ) {
+                        post_drop_stack.push(succ);
+                    }
+                }
+            }
+            if !post_drop_ok {
+                continue;
+            }
+
+            // Verify EVERY remaining mention of `handle` in the entire function (outside `def_bb`'s
+            // own def/wrappers/store, `CellAlloc`, and `drop_only`'s drops) is dominated by
+            // `b_sink` (or non-existent if `b_sink` is `None`).
+            let mut all_uses_dominated = true;
+            for (ubi, ub) in func.blocks.iter_enumerated() {
+                if !cfg.doms.is_reachable(ubi) {
+                    continue;
+                }
+                let drop_action = drop_only.get(&ubi);
+                for (uoi, uop) in ub.plain_ops.iter().enumerate() {
+                    if ubi == def_bb && handle.is_def_bb_handle_op(def_oi, uoi) {
+                        continue;
+                    }
+                    if matches!(&handle, TrackedRcHandle::Cell { cell, .. } if matches!(uop.kind, OpKind::CellAlloc(c) if c == *cell))
+                    {
+                        continue;
+                    }
+                    if drop_action.is_some_and(|a| a.contains_plain_idx(uoi)) {
+                        continue;
+                    }
+                    if op_mentions_handle(uop, &handle)
+                        && !b_sink.is_some_and(|s| cfg.doms.dominates(s, ubi))
+                    {
+                        all_uses_dominated = false;
+                        break;
+                    }
+                }
+                if !all_uses_dominated {
+                    break;
+                }
+                let term_uses = term_edges_mention_handle(&ub.term, &handle)
+                    || (!matches!(drop_action, Some(DropSiteAction::CollapseInvoke { .. }))
+                        && matches!(&ub.term, RTerm::Invoke { op, .. } if op_mentions_handle(op.as_op(), &handle)));
+                if term_uses && !b_sink.is_some_and(|s| cfg.doms.dominates(s, ubi)) {
+                    all_uses_dominated = false;
+                    break;
+                }
+            }
+            if !all_uses_dominated {
+                continue;
+            }
+
+            return Some(RcCloneSinkPlan {
+                def_bb,
+                def_oi,
+                handle,
+                b_sink,
+                drop_only,
+            });
+        }
+    }
+    None
+}
+
+fn try_sink_one_rc_clone(
+    func: &mut Func,
+    interns: &Interns,
+    table: &BTreeMap<JsName, LinkItem>,
+) -> bool {
+    let Some(RcCloneSinkPlan {
+        def_bb,
+        def_oi,
+        handle,
+        b_sink,
+        drop_only,
+    }) = find_rc_clone_sink_plan(func, interns, table)
+    else {
+        return false;
+    };
+
+    let mut dead_values: BTreeSet<ValueId> = BTreeSet::new();
+
+    // Apply the rewrite:
+    // 1. Remove `RcClone`, any bypassed single-use wrappers, and the exclusive `CellStore` from
+    //    `def_bb` in strictly descending index order.
+    let (clone_op, store_op) = match &handle {
+        TrackedRcHandle::Cell {
+            cell,
+            h_val,
+            store_oi,
+            wrapper_ois,
+        } => {
+            let mut store = func.blocks[def_bb].plain_ops.remove(*store_oi);
+            store.kind = OpKind::CellStore {
+                cell: *cell,
+                v: *h_val,
+            };
+            for &woi in wrapper_ois.iter().rev() {
+                if let Some(res) = func.blocks[def_bb].plain_ops.remove(woi).result {
+                    dead_values.insert(res);
+                }
+            }
+            let clone = func.blocks[def_bb].plain_ops.remove(def_oi);
+            (clone, Some(store))
+        }
+        TrackedRcHandle::Value(_) => {
+            let clone = func.blocks[def_bb].plain_ops.remove(def_oi);
+            (clone, None)
+        }
+    };
+
+    // 2. Insert `RcClone` (and `CellStore`, if any) at the start of `b_sink`.
+    if let Some(sink_bb) = b_sink {
+        let mut prefix = Vec::with_capacity(2);
+        prefix.push(clone_op);
+        if let Some(store) = store_op {
+            prefix.push(store);
+        }
+        let existing = std::mem::take(&mut func.blocks[sink_bb].plain_ops);
+        prefix.extend(existing);
+        func.blocks[sink_bb].plain_ops = prefix;
+    } else {
+        dead_values.insert(handle.h_val());
+    }
+
+    // 3. Delete all drop-only `Drop(H)` sequences (tracking removed `ValueId`s to compact cleanly).
+    for (dbb, action) in drop_only {
+        match action {
+            DropSiteAction::RemovePlain { remove_indices } => {
+                for oi in remove_indices.into_iter().rev() {
+                    if let Some(res) = func.blocks[dbb].plain_ops.remove(oi).result {
+                        dead_values.insert(res);
+                    }
+                }
+            }
+            DropSiteAction::CollapseInvoke {
+                prefix_remove_indices,
+            } => {
+                for oi in prefix_remove_indices.into_iter().rev() {
+                    if let Some(res) = func.blocks[dbb].plain_ops.remove(oi).result {
+                        dead_values.insert(res);
+                    }
+                }
+                let term = std::mem::replace(&mut func.blocks[dbb].term, RTerm::Unreachable);
+                if let RTerm::Invoke { op, normal, .. } = term {
+                    if let Some(res) = op.as_op().result {
+                        dead_values.insert(res);
+                    }
+                    func.blocks[dbb].term = RTerm::Goto(normal);
+                }
+            }
+        }
+    }
+    if !dead_values.is_empty() {
+        crate::lower::ssa::compact_values(func, &dead_values);
+    }
+
+    true
+}
+
+fn sink_speculative_rc_clones_all<S: FuncStage>(
+    table: &BTreeMap<JsName, LinkItem>,
+    part_interns: &BTreeMap<JsName, Arc<Interns>>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<S>, Decline>>,
+    target_callers: Option<&BTreeSet<JsName>>,
+) -> BTreeSet<JsName> {
+    let names: Vec<JsName> = match target_callers {
+        Some(targets) => targets
+            .iter()
+            .filter(|n| funcs.get(*n).is_some_and(Result::is_ok))
+            .cloned()
+            .collect(),
+        None => funcs
+            .iter()
+            .filter(|(_, r)| r.is_ok())
+            .map(|(n, _)| n.clone())
+            .collect(),
+    };
+    let mut modified = BTreeSet::new();
+    for name in names {
+        let Some(Ok(vfunc)) = funcs.get(&name) else {
+            continue;
+        };
+        let Some(interns) = lookup_interns(&name, table, part_interns) else {
+            continue;
+        };
+        let has_rc_clone = vfunc.as_func().blocks.iter().any(|b| {
+            b.plain_ops.iter().any(|op| {
+                effective_call_std_op(op, interns, table) == Some(StandardOperation::RcClone)
+            })
+        });
+        if !has_rc_clone {
+            continue;
+        }
+        let mut rewritten = vfunc.as_func().clone();
+        let mut changed = false;
+        for _ in 0..8 {
+            if !try_sink_one_rc_clone(&mut rewritten, interns, table) {
+                break;
+            }
+            changed = true;
+        }
+        if changed {
+            let policy = vfunc.carrier_policy();
+            if let Ok((verified, (), _)) = vfunc.clone().try_commit_carriers_with_interns(
+                interns,
+                CarrierCommit::new(policy),
+                |fm| {
+                    *fm.raw_mut() = rewritten;
+                },
+            ) {
+                funcs.insert(name.clone(), Ok(verified));
+                modified.insert(name);
+            }
+        }
+    }
+    modified
 }
 
 #[cfg(test)]
@@ -5249,5 +6949,1263 @@ mod tests {
             .blocks
             .iter()
             .any(|b| b.all_ops().any(|op| matches!(op.kind, OpKind::Drop { .. }))));
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests positive and negative soundness cases for speculative Rc::clone sinking"
+    )]
+    fn sinks_speculative_rc_clone_for_child_of_parent_and_rejects_self_clone() {
+        use crate::jir::repr::SwitchCase;
+        let mut interns = test_interns();
+        let align4 = NonZeroU64::new(4).unwrap();
+        let s_node = interns.intern_str("HamtNode");
+        let s_child = interns.intern_str("child");
+        let s_rc = interns.intern_str("Rc");
+        let s_rc_clone = interns.intern_str("rc_clone");
+        let s_rc_deref = interns.intern_str("rc_deref");
+        let s_rc_get_mut = interns.intern_str("rc_get_mut");
+        let s_rc_strong_count = interns.intern_str("rc_strong_count");
+        let s_rc_drop = interns.intern_str("rc_drop");
+        let s_use_rc = interns.intern_str("use_rc");
+
+        const T_NODE: TypeId = TypeId(70);
+        const T_REF_NODE: TypeId = TypeId(71);
+        const T_MUT_NODE: TypeId = TypeId(72);
+        const T_OPT_MUT_NODE: TypeId = TypeId(73);
+        const T_RC: TypeId = TypeId(74);
+        const T_REF_RC: TypeId = TypeId(75);
+        const T_MUT_RC: TypeId = TypeId(76);
+        const T_PTR_RC: TypeId = TypeId(77);
+
+        let mk_ptr = |id: TypeId, pointee: TypeId, mutable: bool, raw: bool| TypeDescriptor {
+            id,
+            name: None,
+            kind: if raw {
+                TypeKind::RawPointer { pointee, mutable }
+            } else {
+                TypeKind::Reference { pointee, mutable }
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Slot),
+                ..base_js(id)
+            },
+        };
+        interns.types.insert(TypeDescriptor {
+            id: T_RC,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 74,
+                },
+                args: vec![T_NODE],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_rc,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Rc(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(4, align4).with_drop(DropKind::Own),
+            js: JsFacts {
+                is_indirect: true,
+                ..base_js(T_RC)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: T_NODE,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 70,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_node,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_child),
+                        ty: T_RC,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..base_js(T_NODE)
+            },
+        });
+        interns
+            .types
+            .insert(mk_ptr(T_REF_NODE, T_NODE, false, false));
+        interns
+            .types
+            .insert(mk_ptr(T_MUT_NODE, T_NODE, true, false));
+        interns.types.insert(TypeDescriptor {
+            id: T_OPT_MUT_NODE,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 73,
+                },
+                args: vec![T_MUT_NODE],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Opaque,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: base_js(T_OPT_MUT_NODE),
+        });
+        interns.types.insert(mk_ptr(T_REF_RC, T_RC, false, false));
+        interns.types.insert(mk_ptr(T_MUT_RC, T_RC, true, false));
+        interns.types.insert(mk_ptr(T_PTR_RC, T_RC, true, true));
+
+        let shared = Arc::new(interns);
+        let ty_table = &shared.types;
+
+        let build_case = |hash: u64, clone_self: bool, use_strong_count: bool, use_cell: bool| {
+            let mut b = FuncBuilder::new(make_item_id(hash), make_sig(vec![T_MUT_RC], U32));
+            let parent = b.param(T_MUT_RC, O);
+            let bb_unique = b.block();
+            let bb_shared = b.block();
+            let bb_trap = b.block();
+
+            let src_ref = if clone_self {
+                b.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::BorrowView {
+                        root: Root::Value(parent),
+                        path: vec![Proj::Deref],
+                        mutable: false,
+                    },
+                    T_REF_RC,
+                    O,
+                )
+            } else {
+                let p_shared = b.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::BorrowView {
+                        root: Root::Value(parent),
+                        path: vec![Proj::Deref],
+                        mutable: false,
+                    },
+                    T_REF_RC,
+                    O,
+                );
+                let p_deref = b.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: make_item_id(702),
+                            link_name: s_rc_deref,
+                        },
+                        args: vec![p_shared],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Standard(StandardOperation::RcDeref),
+                    },
+                    T_REF_NODE,
+                    O,
+                );
+                b.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::BorrowView {
+                        root: Root::Value(p_deref),
+                        path: vec![Proj::Deref, Proj::Field { field: 0, ty: T_RC }],
+                        mutable: false,
+                    },
+                    T_REF_RC,
+                    O,
+                )
+            };
+
+            let h = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: make_item_id(701),
+                        link_name: s_rc_clone,
+                    },
+                    args: vec![src_ref],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::RcClone),
+                },
+                T_RC,
+                O,
+            );
+            let opt_cell = if use_cell {
+                let c = b.cell(T_RC, true, O);
+                b.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(c), O);
+                b.effect(FuncBuilder::ENTRY, OpKind::CellStore { cell: c, v: h }, O);
+                Some(c)
+            } else {
+                None
+            };
+
+            let scrut = if use_strong_count {
+                let p_shared = b.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::BorrowView {
+                        root: Root::Value(parent),
+                        path: vec![Proj::Deref],
+                        mutable: false,
+                    },
+                    T_REF_RC,
+                    O,
+                );
+                b.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: make_item_id(704),
+                            link_name: s_rc_strong_count,
+                        },
+                        args: vec![p_shared],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Standard(StandardOperation::RcStrongCount),
+                    },
+                    U32,
+                    O,
+                )
+            } else {
+                let gm = b.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: make_item_id(703),
+                            link_name: s_rc_get_mut,
+                        },
+                        args: vec![parent],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Standard(StandardOperation::RcGetMut),
+                    },
+                    T_OPT_MUT_NODE,
+                    O,
+                );
+                b.op(FuncBuilder::ENTRY, OpKind::Discriminant(gm), U32, O)
+            };
+
+            b.terminate(
+                FuncBuilder::ENTRY,
+                RTerm::Switch {
+                    scrut,
+                    scrut_ty: U32,
+                    cases: vec![
+                        SwitchCase::bare(1, bb_unique),
+                        SwitchCase::bare(99, bb_trap),
+                    ],
+                    default: BlockTarget::bare(bb_shared),
+                },
+            );
+
+            // Cold trap block (`Unreachable`, zero handle uses) must not block sinking.
+            b.terminate(bb_trap, RTerm::Unreachable);
+
+            // Unique fast path: immediately drops `h` (or `c`).
+            b.effect(
+                bb_unique,
+                OpKind::Drop {
+                    root: match opt_cell {
+                        Some(c) => Root::Cell(c),
+                        None => Root::Value(h),
+                    },
+                    path: Vec::new(),
+                    glue: DropGlue::Direct(DirectItemRef {
+                        item: make_item_id(705),
+                        link_name: s_rc_drop,
+                    }),
+                },
+                O,
+            );
+            let one = b.op(
+                bb_unique,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                U32,
+                O,
+            );
+            b.terminate(bb_unique, RTerm::Return(Some(one)));
+
+            // Shared path: uses `h` (or `CellLoad(c)`).
+            let used = match opt_cell {
+                Some(c) => b.op(bb_shared, OpKind::CellLoad(c), T_RC, O),
+                None => h,
+            };
+            let rv = b.op(
+                bb_shared,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: make_item_id(706),
+                        link_name: s_use_rc,
+                    },
+                    args: vec![used],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                U32,
+                O,
+            );
+            b.terminate(bb_shared, RTerm::Return(Some(rv)));
+
+            b.finish().into_verified::<PreAbi>(ty_table).unwrap()
+        };
+
+        let n_val = JsName::new("sink_value_handle".to_owned());
+        let n_cell = JsName::new("sink_cell_handle".to_owned());
+        let n_self = JsName::new("no_sink_self_clone".to_owned());
+        let n_sc = JsName::new("no_sink_strong_count".to_owned());
+        let n_rc_drop = JsName::new("rc_drop".to_owned());
+
+        let mut table = BTreeMap::new();
+        for name in [&n_val, &n_cell, &n_self, &n_sc] {
+            table.insert(
+                name.clone(),
+                make_link_item(name.as_str(), Arc::clone(&shared)),
+            );
+        }
+        table.insert(
+            n_rc_drop.clone(),
+            make_link_item_with_semantic(
+                n_rc_drop.as_str(),
+                "core::ptr::drop_in_place::<alloc::rc::Rc<HamtNode>>",
+                BodySemantic::Standard(StandardOperation::RcDrop),
+                Arc::clone(&shared),
+            ),
+        );
+
+        let mut funcs = BTreeMap::new();
+        funcs.insert(n_val.clone(), Ok(build_case(710, false, false, false)));
+        funcs.insert(n_cell.clone(), Ok(build_case(711, false, false, true)));
+        funcs.insert(n_self.clone(), Ok(build_case(712, true, false, false)));
+        funcs.insert(n_sc.clone(), Ok(build_case(713, false, true, false)));
+        let live: BTreeSet<JsName> = funcs.keys().cloned().collect();
+
+        let modified = run(&mut table, &mut funcs, &live, true);
+
+        // Positive cases: both `Value` and single-store `Cell` handles sink `RcClone` out of `bb0`
+        // into `bb_shared` and delete unique-path `Drop`!
+        for name in [&n_val, &n_cell] {
+            assert!(
+                modified.contains(name),
+                "{name} must sink speculative child Rc::clone into shared branch"
+            );
+            let f = funcs[name].as_ref().unwrap().as_func();
+            f.verify(ty_table)
+                .expect("sunk RcClone function must pass SSA verification");
+            let clone_in_entry = f.blocks[RBlockId(0)].plain_ops.iter().any(|op| {
+                matches!(
+                    op.kind,
+                    OpKind::Call {
+                        semantic: CallSemantic::Standard(StandardOperation::RcClone),
+                        ..
+                    }
+                )
+            });
+            assert!(!clone_in_entry, "{name} must remove RcClone from bb0");
+            let clone_in_shared = f.blocks[RBlockId(2)].plain_ops.iter().any(|op| {
+                matches!(
+                    op.kind,
+                    OpKind::Call {
+                        semantic: CallSemantic::Standard(StandardOperation::RcClone),
+                        ..
+                    }
+                )
+            });
+            assert!(clone_in_shared, "{name} must sink RcClone into bb_shared");
+            let drop_in_unique = f.blocks[RBlockId(1)]
+                .plain_ops
+                .iter()
+                .any(|op| matches!(op.kind, OpKind::Drop { .. }));
+            assert!(
+                !drop_in_unique,
+                "{name} must remove redundant RcDrop from unique fast path"
+            );
+        }
+
+        // Negative soundness cases: self-clone (`Rc::clone(&g); Rc::get_mut(&mut g)`) and same-type
+        // `Rc::strong_count` MUST NOT sink!
+        for name in [&n_self, &n_sc] {
+            assert!(
+                !modified.contains(name),
+                "SOUNDNESS: {name} must NOT sink Rc::clone past aliasing RcGetMut/RcStrongCount"
+            );
+            let f = funcs[name].as_ref().unwrap().as_func();
+            assert!(
+                f.blocks[RBlockId(0)].plain_ops.iter().any(|op| {
+                    matches!(
+                        op.kind,
+                        OpKind::Call {
+                            semantic: CallSemantic::Standard(StandardOperation::RcClone),
+                            ..
+                        }
+                    )
+                }),
+                "{name} must retain RcClone in bb0"
+            );
+        }
+    }
+
+    #[test]
+    fn sole_caller_post_repr_dropping_vec_drop_glue_splices_while_multi_caller_stays_outline() {
+        let fx = build_container_drop_test_fixture();
+        let shared = &fx.interns;
+        let ty_table = &shared.types;
+
+        // Post-repr `Vec<Guard, Global>` drop glue: loops over elements calling `ordinary_helper`
+        // with ZERO `VecDrop` / `RawVec` / `TypedDealloc` (already lowered by native_vec!).
+        let mk_post_repr_vec_drop = |hash: u64| {
+            let mut b =
+                FuncBuilder::new(make_item_id(hash), make_sig(vec![TEST_PTR_VEC_GUARD], UNIT));
+            let p0 = b.param(TEST_PTR_VEC_GUARD, O);
+            let v = b.op(FuncBuilder::ENTRY, OpKind::Deref(p0), TEST_VEC_GUARD, O);
+            let _len = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Field {
+                    base: v,
+                    variant: None,
+                    field: 1,
+                },
+                U32,
+                O,
+            );
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: make_item_id(999),
+                        link_name: fx.s_ordinary_helper,
+                    },
+                    args: Vec::new(),
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            b.finish().into_verified::<PreAbi>(ty_table).unwrap()
+        };
+
+        let n_sole_vec_dg = JsName::new("core$ptr$drop_in_place$alloc$vec$Vec$guard".to_owned());
+        let n_shared_vec_dg =
+            JsName::new("core$ptr$drop_in_place$alloc$vec$Vec$guard_shared".to_owned());
+        let n_sole_caller = JsName::new("drop_map_node_sole".to_owned());
+        let n_multi_a = JsName::new("drop_map_node_multi_a".to_owned());
+        let n_multi_b = JsName::new("drop_map_node_multi_b".to_owned());
+
+        let mut interns_ext = (**shared).clone();
+        let s_sole_vec_dg = interns_ext.intern_str(n_sole_vec_dg.as_str());
+        let s_shared_vec_dg = interns_ext.intern_str(n_shared_vec_dg.as_str());
+        let shared_ext = Arc::new(interns_ext);
+
+        let mk_caller = |hash: u64, target_hash: u64, target_str: StrId| {
+            let mut b = FuncBuilder::new(make_item_id(hash), make_sig(vec![TEST_VEC_GUARD], UNIT));
+            let arg = b.param(TEST_VEC_GUARD, O);
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Drop {
+                    root: Root::Value(arg),
+                    path: Vec::new(),
+                    glue: DropGlue::Direct(DirectItemRef {
+                        item: make_item_id(target_hash),
+                        link_name: target_str,
+                    }),
+                },
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            b.finish()
+                .into_verified::<PreAbi>(&shared_ext.types)
+                .unwrap()
+        };
+
+        let mut table = BTreeMap::new();
+        for name in [&n_sole_vec_dg, &n_shared_vec_dg] {
+            table.insert(
+                name.clone(),
+                make_link_item_with_semantic(
+                    name.as_str(),
+                    "core::ptr::drop_in_place::<alloc::vec::Vec<Guard>>",
+                    BodySemantic::drop_glue(TEST_VEC_GUARD),
+                    Arc::clone(&shared_ext),
+                ),
+            );
+        }
+        for name in [&n_sole_caller, &n_multi_a, &n_multi_b] {
+            table.insert(
+                name.clone(),
+                make_link_item(name.as_str(), Arc::clone(&shared_ext)),
+            );
+        }
+
+        let mut funcs = BTreeMap::new();
+        funcs.insert(n_sole_vec_dg.clone(), Ok(mk_post_repr_vec_drop(950)));
+        funcs.insert(n_shared_vec_dg.clone(), Ok(mk_post_repr_vec_drop(951)));
+        funcs.insert(
+            n_sole_caller.clone(),
+            Ok(mk_caller(952, 950, s_sole_vec_dg)),
+        );
+        funcs.insert(n_multi_a.clone(), Ok(mk_caller(953, 951, s_shared_vec_dg)));
+        funcs.insert(n_multi_b.clone(), Ok(mk_caller(954, 951, s_shared_vec_dg)));
+        let live: BTreeSet<JsName> = funcs.keys().cloned().collect();
+
+        let modified = run(&mut table, &mut funcs, &live, true);
+        assert!(
+            modified.contains(&n_sole_caller),
+            "sole-caller post-repr dropping-element Vec<Guard> drop glue must splice into its sole caller"
+        );
+        let f_sole = funcs[&n_sole_caller].as_ref().unwrap().as_func();
+        f_sole
+            .verify(&shared_ext.types)
+            .expect("spliced sole-caller Vec drop glue must pass SSA verification");
+        assert!(
+            !f_sole
+                .blocks
+                .iter()
+                .any(|b| b.all_ops().any(|op| matches!(op.kind, OpKind::Drop { .. }))),
+            "sole-caller OpKind::Drop must be replaced by spliced post-repr body"
+        );
+        assert!(
+            !modified.contains(&n_multi_a) && !modified.contains(&n_multi_b),
+            "multi-caller Vec<Guard> drop glue must remain outline"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "unit test builds inlined mem::drop and Some-wrapped RcClone sinking cases plus negative scratch-cell soundness check"
+    )]
+    fn sink_speculative_rc_clone_handles_inlined_mem_drop_and_option_wrapper_safely() {
+        use crate::jir::semantic::DefinitionId;
+        use crate::jir::types::{
+            EnumMeta, EnumTagLayout, FieldDescriptor, FieldKey, HeapAllocator, IntFacts, IntWidth,
+            JsFacts, JsShape, LayoutFacts, NominalAbi, PinnedBoundary, PointerForm,
+            StructCandidate, StructMeta, TypeKind, VariantDescriptor,
+        };
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::semantic::ConstTree;
+
+        const T_RC: TypeId = TypeId(71);
+        const T_NODE: TypeId = TypeId(72);
+        const T_REF_NODE: TypeId = TypeId(73);
+        const T_MUT_NODE: TypeId = TypeId(74);
+        const T_OPT_MUT_NODE: TypeId = TypeId(75);
+        const T_REF_RC: TypeId = TypeId(76);
+        const T_MUT_RC: TypeId = TypeId(77);
+        const T_OPT_RC: TypeId = TypeId(78);
+
+        let mut interns = Interns::new();
+        let align4 = std::num::NonZeroU64::new(4).unwrap();
+        let s_rc = interns.intern_str("Rc");
+        let s_node = interns.intern_str("HamtNode");
+        let s_child = interns.intern_str("child");
+        let s_none = interns.intern_str("None");
+        let s_some = interns.intern_str("Some");
+        let s_rc_clone = interns.intern_str("rc_clone");
+        let s_rc_deref = interns.intern_str("rc_deref");
+        let s_rc_get_mut = interns.intern_str("rc_get_mut");
+        let s_rc_drop = interns.intern_str("rc_drop");
+        let s_use_rc = interns.intern_str("use_rc");
+
+        let base_js = |id: TypeId| JsFacts::plain(id);
+        interns.types.insert(TypeDescriptor {
+            id: UNIT,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: base_js(UNIT),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: U32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: JsFacts {
+                shape: JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                ..base_js(U32)
+            },
+        });
+        let mk_ptr = |id: TypeId, pointee: TypeId, mutable: bool| TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Reference { pointee, mutable },
+            layout: LayoutFacts::sized(4, align4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Slot),
+                ..base_js(id)
+            },
+        };
+        interns.types.insert(TypeDescriptor {
+            id: T_RC,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 771,
+                },
+                args: vec![T_NODE],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_rc,
+                    fields: IndexVec::new(),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Rc(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(4, align4)
+                .with_drop(mires_object::jir::types::DropKind::Own),
+            js: JsFacts {
+                is_indirect: false,
+                ..base_js(T_RC)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: T_NODE,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 772,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_node,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_child),
+                        ty: T_RC,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..base_js(T_NODE)
+            },
+        });
+        interns.types.insert(mk_ptr(T_REF_NODE, T_NODE, false));
+        interns.types.insert(mk_ptr(T_MUT_NODE, T_NODE, true));
+        interns.types.insert(TypeDescriptor {
+            id: T_OPT_MUT_NODE,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 775,
+                },
+                args: vec![T_MUT_NODE],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Opaque,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: base_js(T_OPT_MUT_NODE),
+        });
+        interns.types.insert(mk_ptr(T_REF_RC, T_RC, false));
+        interns.types.insert(mk_ptr(T_MUT_RC, T_RC, true));
+        interns.types.insert(TypeDescriptor {
+            id: T_OPT_RC,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 778,
+                },
+                args: vec![T_RC],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            logical_discr: 0,
+                            fields: IndexVec::new(),
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            logical_discr: 1,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: T_RC,
+                                offset: 0,
+                            }]),
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: base_js(T_OPT_RC),
+        });
+
+        let shared = Arc::new(interns);
+        let ty_table = &shared.types;
+
+        // Builds: `h = RcClone(child); [opt Aggregate(Some, [h]) -> Field(Some, 0);] CellStore(c0, h);
+        // RcGetMut(parent) -> Switch { 1 => unique (CellLoad(c0) -> CellStore(tmp) -> Drop(tmp)),
+        // default => shared (use(c0)) }`.
+        // When `bad_tmp_read` is true, `bb_unique` also reads `CellLoad(tmp)` -> MUST NOT sink!
+        let build_mem_drop_case = |hash: u64, wrap_some: bool, bad_tmp_read: bool| {
+            let mut b = FuncBuilder::new(make_item_id(hash), make_sig(vec![T_MUT_RC], U32));
+            let parent = b.param(T_MUT_RC, O);
+            let bb_unique = b.block();
+            let bb_shared = b.block();
+            let c0 = b.cell(T_RC, true, O);
+            let tmp = b.cell(T_RC, false, O);
+            b.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(c0), O);
+            b.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(tmp), O);
+
+            let p_shared = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::BorrowView {
+                    root: Root::Value(parent),
+                    path: vec![Proj::Deref],
+                    mutable: false,
+                },
+                T_REF_RC,
+                O,
+            );
+            let p_deref = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: make_item_id(781),
+                        link_name: s_rc_deref,
+                    },
+                    args: vec![p_shared],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::RcDeref),
+                },
+                T_REF_NODE,
+                O,
+            );
+            let src_ref = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::BorrowView {
+                    root: Root::Value(p_deref),
+                    path: vec![Proj::Deref, Proj::Field { field: 0, ty: T_RC }],
+                    mutable: false,
+                },
+                T_REF_RC,
+                O,
+            );
+            let h = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: make_item_id(782),
+                        link_name: s_rc_clone,
+                    },
+                    args: vec![src_ref],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::RcClone),
+                },
+                T_RC,
+                O,
+            );
+            let stored = if wrap_some {
+                let agg = b.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::Aggregate {
+                        ty: T_OPT_RC,
+                        variant: 1,
+                        active_field: None,
+                        fields: vec![h],
+                    },
+                    T_OPT_RC,
+                    O,
+                );
+                b.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::Field {
+                        base: agg,
+                        variant: Some(1),
+                        field: 0,
+                    },
+                    T_RC,
+                    O,
+                )
+            } else {
+                h
+            };
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::CellStore {
+                    cell: c0,
+                    v: stored,
+                },
+                O,
+            );
+            let gm = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: make_item_id(783),
+                        link_name: s_rc_get_mut,
+                    },
+                    args: vec![parent],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::RcGetMut),
+                },
+                T_OPT_MUT_NODE,
+                O,
+            );
+            let discr = b.op(FuncBuilder::ENTRY, OpKind::Discriminant(gm), U32, O);
+            b.terminate(
+                FuncBuilder::ENTRY,
+                RTerm::Switch {
+                    scrut: discr,
+                    scrut_ty: U32,
+                    cases: vec![crate::jir::repr::SwitchCase::bare(1, bb_unique)],
+                    default: BlockTarget::bare(bb_shared),
+                },
+            );
+
+            // Unique branch: inlined `core::mem::drop` (`CellLoad(c0) -> CellStore(tmp) -> Drop(tmp)`).
+            let loaded = b.op(bb_unique, OpKind::CellLoad(c0), T_RC, O);
+            b.effect(
+                bb_unique,
+                OpKind::CellStore {
+                    cell: tmp,
+                    v: loaded,
+                },
+                O,
+            );
+            b.effect(
+                bb_unique,
+                OpKind::Drop {
+                    root: Root::Cell(tmp),
+                    path: Vec::new(),
+                    glue: DropGlue::Direct(DirectItemRef {
+                        item: make_item_id(784),
+                        link_name: s_rc_drop,
+                    }),
+                },
+                O,
+            );
+            if bad_tmp_read {
+                let _bad = b.op(bb_unique, OpKind::CellLoad(tmp), T_RC, O);
+            }
+            let one = b.op(
+                bb_unique,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                U32,
+                O,
+            );
+            b.terminate(bb_unique, RTerm::Return(Some(one)));
+
+            // Shared branch: loads `c0` and calls `use_rc`.
+            let used = b.op(bb_shared, OpKind::CellLoad(c0), T_RC, O);
+            let rv = b.op(
+                bb_shared,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: make_item_id(785),
+                        link_name: s_use_rc,
+                    },
+                    args: vec![used],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                U32,
+                O,
+            );
+            b.terminate(bb_shared, RTerm::Return(Some(rv)));
+            b.finish().into_verified::<PreAbi>(ty_table).unwrap()
+        };
+
+        let n_mem_drop = JsName::new("sink_inlined_mem_drop".to_owned());
+        let n_some_wrap = JsName::new("sink_some_wrapped_mem_drop".to_owned());
+        let n_bad_tmp = JsName::new("no_sink_tmp_cell_read".to_owned());
+        let n_rc_drop = JsName::new("rc_drop".to_owned());
+
+        let mut table = BTreeMap::new();
+        for name in [&n_mem_drop, &n_some_wrap, &n_bad_tmp] {
+            table.insert(
+                name.clone(),
+                make_link_item(name.as_str(), Arc::clone(&shared)),
+            );
+        }
+        table.insert(
+            n_rc_drop.clone(),
+            make_link_item_with_semantic(
+                n_rc_drop.as_str(),
+                "core::ptr::drop_in_place::<alloc::rc::Rc<HamtNode>>",
+                BodySemantic::Standard(StandardOperation::RcDrop),
+                Arc::clone(&shared),
+            ),
+        );
+
+        let mut funcs = BTreeMap::new();
+        funcs.insert(
+            n_mem_drop.clone(),
+            Ok(build_mem_drop_case(790, false, false)),
+        );
+        funcs.insert(
+            n_some_wrap.clone(),
+            Ok(build_mem_drop_case(791, true, false)),
+        );
+        funcs.insert(n_bad_tmp.clone(), Ok(build_mem_drop_case(792, false, true)));
+        let live: BTreeSet<JsName> = funcs.keys().cloned().collect();
+
+        let modified = run(&mut table, &mut funcs, &live, true);
+        for name in [&n_mem_drop, &n_some_wrap] {
+            assert!(
+                modified.contains(name),
+                "{name} must sink speculative Rc::clone past inlined mem::drop"
+            );
+            let f = funcs[name].as_ref().unwrap().as_func();
+            f.verify(ty_table)
+                .expect("sunk function must pass SSA verification");
+            assert!(
+                !f.blocks[RBlockId(0)].plain_ops.iter().any(|op| matches!(
+                    op.kind,
+                    OpKind::Call {
+                        semantic: CallSemantic::Standard(StandardOperation::RcClone),
+                        ..
+                    }
+                )),
+                "{name} must remove RcClone from bb0"
+            );
+            assert!(
+                f.blocks[RBlockId(2)].plain_ops.iter().any(|op| matches!(
+                    op.kind,
+                    OpKind::Call {
+                        semantic: CallSemantic::Standard(StandardOperation::RcClone),
+                        ..
+                    }
+                )),
+                "{name} must sink RcClone into bb_shared"
+            );
+            assert!(
+                !f.blocks[RBlockId(1)]
+                    .plain_ops
+                    .iter()
+                    .any(|op| matches!(op.kind, OpKind::Drop { .. })),
+                "{name} must remove inlined mem::drop from unique path"
+            );
+        }
+        assert!(
+            !modified.contains(&n_bad_tmp),
+            "SOUNDNESS: tmp cell read after Drop MUST prevent sinking"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end positive and negative fixture for mutual Vec<Rc> drop-glue inlining"
+    )]
+    fn dead_drop_slow_referenced_only_by_replaced_rc_drop_does_not_defeat_sole_vec_drop() {
+        let fx = build_container_drop_test_fixture();
+        let shared = &fx.interns;
+
+        let n_vec_dg = JsName::new("core$ptr$drop_in_place$alloc$vec$Vec$guard_rc".to_owned());
+        let n_node_dg = JsName::new("core$ptr$drop_in_place$HamtNode".to_owned());
+        let n_drop_slow = JsName::new("alloc$rc$Rc$drop_slow".to_owned());
+        let n_rc_drop = JsName::new("alloc$rc$Rc$drop".to_owned());
+
+        let mut interns_ext = (**shared).clone();
+        let s_vec_dg = interns_ext.intern_str(n_vec_dg.as_str());
+        let s_drop_slow = interns_ext.intern_str(n_drop_slow.as_str());
+        let shared_ext = Arc::new(interns_ext);
+        let ty_table = &shared_ext.types;
+
+        let mk_post_repr_vec_drop = |hash: u64| {
+            let mut b =
+                FuncBuilder::new(make_item_id(hash), make_sig(vec![TEST_PTR_VEC_GUARD], UNIT));
+            let p0 = b.param(TEST_PTR_VEC_GUARD, O);
+            let v = b.op(FuncBuilder::ENTRY, OpKind::Deref(p0), TEST_VEC_GUARD, O);
+            let _len = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Field {
+                    base: v,
+                    variant: None,
+                    field: 1,
+                },
+                U32,
+                O,
+            );
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: make_item_id(999),
+                        link_name: fx.s_ordinary_helper,
+                    },
+                    args: Vec::new(),
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            b.finish().into_verified::<PreAbi>(ty_table).unwrap()
+        };
+        let mk_drop_caller = |hash: u64| {
+            let mut b = FuncBuilder::new(make_item_id(hash), make_sig(vec![TEST_VEC_GUARD], UNIT));
+            let arg = b.param(TEST_VEC_GUARD, O);
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Drop {
+                    root: Root::Value(arg),
+                    path: Vec::new(),
+                    glue: DropGlue::Direct(DirectItemRef {
+                        item: make_item_id(960),
+                        link_name: s_vec_dg,
+                    }),
+                },
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            b.finish().into_verified::<PreAbi>(ty_table).unwrap()
+        };
+
+        let run_case = |rc_drop_replaced: bool| {
+            let mut table = BTreeMap::new();
+            table.insert(
+                n_vec_dg.clone(),
+                make_link_item_with_semantic(
+                    n_vec_dg.as_str(),
+                    "core::ptr::drop_in_place::<alloc::vec::Vec<Guard>>",
+                    BodySemantic::drop_glue(TEST_VEC_GUARD),
+                    Arc::clone(&shared_ext),
+                ),
+            );
+            table.insert(
+                n_node_dg.clone(),
+                make_link_item_with_semantic(
+                    n_node_dg.as_str(),
+                    "core::ptr::drop_in_place::<HamtNode>",
+                    BodySemantic::drop_glue(TEST_VEC_GUARD),
+                    Arc::clone(&shared_ext),
+                ),
+            );
+            table.insert(
+                n_drop_slow.clone(),
+                make_link_item(n_drop_slow.as_str(), Arc::clone(&shared_ext)),
+            );
+            let mut rc_drop_item = make_link_item_with_semantic(
+                n_rc_drop.as_str(),
+                "alloc::rc::Rc::drop",
+                BodySemantic::Standard(StandardOperation::RcDrop),
+                Arc::clone(&shared_ext),
+            );
+            rc_drop_item.refs.insert(n_drop_slow.clone());
+            table.insert(n_rc_drop.clone(), rc_drop_item);
+
+            let mut funcs = BTreeMap::new();
+            funcs.insert(n_vec_dg.clone(), Ok(mk_post_repr_vec_drop(960)));
+            funcs.insert(n_node_dg.clone(), Ok(mk_drop_caller(961)));
+            funcs.insert(n_drop_slow.clone(), Ok(mk_drop_caller(962)));
+            if !rc_drop_replaced {
+                let mut b =
+                    FuncBuilder::new(make_item_id(963), make_sig(vec![TEST_VEC_GUARD], UNIT));
+                let arg = b.param(TEST_VEC_GUARD, O);
+                b.effect(
+                    FuncBuilder::ENTRY,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: make_item_id(962),
+                            link_name: s_drop_slow,
+                        },
+                        args: vec![arg],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    O,
+                );
+                b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+                funcs.insert(
+                    n_rc_drop.clone(),
+                    Ok(b.finish().into_verified::<PreAbi>(ty_table).unwrap()),
+                );
+            }
+            let live: BTreeSet<JsName> = table.keys().cloned().collect();
+            run(&mut table, &mut funcs, &live, true)
+        };
+
+        let mod_replaced = run_case(true);
+        assert!(
+            mod_replaced.contains(&n_node_dg),
+            "when RcDrop was replaced by NativeBody, dead drop_slow must not block sole-caller Vec drop splicing"
+        );
+        let mod_unreplaced = run_case(false);
+        assert!(
+            !mod_unreplaced.contains(&n_node_dg),
+            "SOUNDNESS: when RcDrop is still live in funcs, non-recursive Vec drop must stay outline"
+        );
+
+        // Mutual-recursion breaker: when `vec_dg` has `NativeVecAsMutPtr(p0)` before `Deref(p0)`
+        // AND recursively drops `n_node_dg`, it splices ONLY into `n_node_dg` (never `n_drop_slow`)
+        // even while `RcDrop` is still present in `funcs`!
+        let mut interns_mut = (*shared_ext).clone();
+        let s_node_dg = interns_mut.intern_str(n_node_dg.as_str());
+        let s_as_mut_ptr = interns_mut.intern_str("native_vec_as_mut_ptr");
+        let shared_mut = Arc::new(interns_mut);
+        let ty_mut = &shared_mut.types;
+
+        let mk_mut_rec_vec_drop = |hash: u64| {
+            let mut b =
+                FuncBuilder::new(make_item_id(hash), make_sig(vec![TEST_REF_VEC_GUARD], UNIT));
+            let p0 = b.param(TEST_REF_VEC_GUARD, O);
+            let _ptr = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: make_item_id(970),
+                        link_name: s_as_mut_ptr,
+                    },
+                    args: vec![p0],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeVecAsMutPtr),
+                },
+                TEST_PTR_VEC_GUARD,
+                O,
+            );
+            let v = b.op(FuncBuilder::ENTRY, OpKind::Deref(p0), TEST_VEC_GUARD, O);
+            let _len = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Field {
+                    base: v,
+                    variant: None,
+                    field: 1,
+                },
+                U32,
+                O,
+            );
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Drop {
+                    root: Root::Value(v),
+                    path: Vec::new(),
+                    glue: DropGlue::Direct(DirectItemRef {
+                        item: make_item_id(961),
+                        link_name: s_node_dg,
+                    }),
+                },
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            b.finish().into_verified::<PreAbi>(ty_mut).unwrap()
+        };
+
+        let run_mut_rec_case = |other_caller_is_rc_drop: bool| {
+            let mut table = BTreeMap::new();
+            table.insert(
+                n_vec_dg.clone(),
+                make_link_item_with_semantic(
+                    n_vec_dg.as_str(),
+                    "core::ptr::drop_in_place::<alloc::vec::Vec<Guard>>",
+                    BodySemantic::drop_glue(TEST_VEC_GUARD),
+                    Arc::clone(&shared_mut),
+                ),
+            );
+            table.insert(
+                n_node_dg.clone(),
+                make_link_item_with_semantic(
+                    n_node_dg.as_str(),
+                    "core::ptr::drop_in_place::<HamtNode>",
+                    BodySemantic::drop_glue(TEST_VEC_GUARD),
+                    Arc::clone(&shared_mut),
+                ),
+            );
+            table.insert(
+                n_drop_slow.clone(),
+                make_link_item(n_drop_slow.as_str(), Arc::clone(&shared_mut)),
+            );
+            let mut rc_drop_item = if other_caller_is_rc_drop {
+                make_link_item_with_semantic(
+                    n_rc_drop.as_str(),
+                    "alloc::rc::Rc::drop",
+                    BodySemantic::Standard(StandardOperation::RcDrop),
+                    Arc::clone(&shared_mut),
+                )
+            } else {
+                make_link_item(n_rc_drop.as_str(), Arc::clone(&shared_mut))
+            };
+            rc_drop_item.refs.insert(n_drop_slow.clone());
+            table.insert(n_rc_drop.clone(), rc_drop_item);
+
+            let mut funcs = BTreeMap::new();
+            funcs.insert(n_vec_dg.clone(), Ok(mk_mut_rec_vec_drop(960)));
+            funcs.insert(n_node_dg.clone(), Ok(mk_drop_caller(961)));
+            funcs.insert(n_drop_slow.clone(), Ok(mk_drop_caller(962)));
+            let mut b_rc =
+                FuncBuilder::new(make_item_id(963), make_sig(vec![TEST_VEC_GUARD], UNIT));
+            let arg = b_rc.param(TEST_VEC_GUARD, O);
+            b_rc.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: make_item_id(962),
+                        link_name: s_drop_slow,
+                    },
+                    args: vec![arg],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                O,
+            );
+            b_rc.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            funcs.insert(
+                n_rc_drop.clone(),
+                Ok(b_rc.finish().into_verified::<PreAbi>(ty_mut).unwrap()),
+            );
+            let live: BTreeSet<JsName> = table.keys().cloned().collect();
+            let modified = run(&mut table, &mut funcs, &live, true);
+            (modified, funcs)
+        };
+
+        let (mod_mut_rec, funcs_mut_rec) = run_mut_rec_case(true);
+        assert!(
+            mod_mut_rec.contains(&n_node_dg),
+            "mutually recursive tiny post-repr Vec drop glue must splice into its sole DropGlue caller"
+        );
+        funcs_mut_rec[&n_node_dg]
+            .as_ref()
+            .unwrap()
+            .as_func()
+            .verify(ty_mut)
+            .expect("spliced mutually-recursive DropGlue must pass SSA verification");
+
+        let (mod_ordinary_other, _) = run_mut_rec_case(false);
+        assert!(
+            !mod_ordinary_other.contains(&n_node_dg) && !mod_ordinary_other.contains(&n_drop_slow),
+            "SOUNDNESS: mutual-recursion breaker must NOT fire when the second caller is not an RcDrop helper"
+        );
     }
 }

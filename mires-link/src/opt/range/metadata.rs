@@ -867,10 +867,30 @@ impl Analysis {
         let mut at = self.canon(v);
         let mut offset = 0i128;
         for _ in 0..8 {
-            let Some(OpKind::Binary { op, l, r, ty }) = self.def_kind(func, at) else {
-                break;
+            let (op, l, r, ty) = match self.def_kind(func, at) {
+                Some(OpKind::Binary { op, l, r, ty }) => (*op, *l, *r, *ty),
+                Some(OpKind::Field {
+                    base,
+                    variant: None,
+                    field: 0,
+                }) => match self.def_kind(func, self.canon(*base)) {
+                    Some(OpKind::Binary {
+                        op: BinaryOp::AddWithOverflow,
+                        l,
+                        r,
+                        ty,
+                    }) => (BinaryOp::Add, *l, *r, *ty),
+                    Some(OpKind::Binary {
+                        op: BinaryOp::SubWithOverflow,
+                        l,
+                        r,
+                        ty,
+                    }) => (BinaryOp::Sub, *l, *r, *ty),
+                    _ => break,
+                },
+                _ => break,
             };
-            let Some((false, bits)) = table.int_info(*ty) else {
+            let Some((false, bits)) = table.int_info(ty) else {
                 break;
             };
             let max = width_max(bits);
@@ -882,9 +902,9 @@ impl Analysis {
             };
             match op {
                 BinaryOp::Add | BinaryOp::AddUnchecked => {
-                    let (base, k) = match (constant(*l), constant(*r)) {
-                        (None, Some(k)) => (*l, k),
-                        (Some(k), None) => (*r, k),
+                    let (base, k) = match (constant(l), constant(r)) {
+                        (None, Some(k)) => (l, k),
+                        (Some(k), None) => (r, k),
                         _ => break,
                     };
                     let Some(iv) = self.interval_in(self.canon(base), block) else {
@@ -904,11 +924,11 @@ impl Analysis {
                     at = self.canon(base);
                 }
                 BinaryOp::Sub | BinaryOp::SubUnchecked => {
-                    let Some(k) = constant(*r) else { break };
-                    if constant(*l).is_some() {
+                    let Some(k) = constant(r) else { break };
+                    if constant(l).is_some() {
                         break;
                     }
-                    let Some(iv) = self.interval_in(self.canon(*l), block) else {
+                    let Some(iv) = self.interval_in(self.canon(l), block) else {
                         break;
                     };
                     if iv.lo() < k {
@@ -919,7 +939,7 @@ impl Analysis {
                         break;
                     };
                     offset = total;
-                    at = self.canon(*l);
+                    at = self.canon(l);
                 }
                 _ => break,
             }

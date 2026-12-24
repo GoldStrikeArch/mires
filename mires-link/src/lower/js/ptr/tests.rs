@@ -1464,8 +1464,8 @@ fn inline_overwrite_uniform_int_tag_skips_zst_and_allows_12_keys() {
         .expect("12-key IntTag enum must inline overwrite");
     let rendered = jsast::program_to_string(&stmts);
     assert!(rendered.contains("dst.TAG = 1;"), "{rendered}");
-    assert!(rendered.contains("dst.k0 = undefined;"), "{rendered}");
-    assert!(rendered.contains("dst.k11 = undefined;"), "{rendered}");
+    assert!(rendered.contains("dst.k0 = 0;"), "{rendered}");
+    assert!(rendered.contains("dst.k11 = 0;"), "{rendered}");
     assert!(
         !rendered.contains("dst._z"),
         "must skip ZST field: {rendered}"
@@ -9797,8 +9797,8 @@ fn container_to_nonzero_offset_field_cast_guards_dangling_and_preserves_align_to
     );
     assert_eq!(rc_fwd, "__rt.unproject_field(p, [])");
     assert_eq!(arc_fwd, "__rt.unproject_field(p, [])");
-    assert_eq!(rc_rev, "__rt.unproject_field(p, [\"value\", 8])");
-    assert_eq!(arc_rev, "__rt.unproject_field(p, [\"data\", 8])");
+    assert_eq!(rc_rev, "__rt.unproject_field(p, [\"value\", 8, 4])");
+    assert_eq!(arc_rev, "__rt.unproject_field(p, [\"data\", 8, 4])");
     assert!(
         cx.state.zombies.is_empty(),
         "RcInner/ArcInner <-> Box<&str> casts must not record zombies: {:?}",

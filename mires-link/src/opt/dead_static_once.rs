@@ -14,20 +14,22 @@ use mires_marker_abi::host::{HostIntrinsic, HOST_PREFIX};
 use mires_object::index_vec::IndexVec;
 use mires_object::item::ItemKind;
 use mires_object::jir::semantic::{
-    BinaryOp, Body, CallSemantic, CastKind, ConstTree, DefinitionId, DropGlue, GlobalReference,
-    HostPayload, ItemId, StaticPath, StaticRef, StaticStep, TypeId, UnaryOp,
+    BinaryOp, Body, CallSemantic, CastKind, ConstTree, DefinitionId, DirectItemRef, DropGlue,
+    GlobalReference, HostPayload, ItemId, StaticPath, StaticRef, StaticStep, TypeId, UnaryOp,
 };
 use mires_object::jir::types::{
     AdtKind, EnumTagLayout, FieldKey, IntWidth, TypeDescriptor, TypeKind, TypeTable, VariantIdx,
 };
+use mires_object::jir::StrId;
 
 use crate::analysis::intrinsic::IntrinsicId;
 use crate::item::{JsName, LinkItem, Linkage};
 use crate::jir::decline::Decline;
 use crate::jir::interns::Interns;
+use crate::jir::origin::CallerLocation;
 use crate::jir::repr::{
-    Carrier, Decision, Func, Op, OpKind, PreAbi, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
-    VerifiedFunc,
+    Carrier, Decision, Func, Op, OpKind, PreAbi, Proj, RBlockId, RCallee, RTerm, Root,
+    ThrowingOpMut, ValueId, VerifiedFunc,
 };
 use crate::lower::js::host::ItemIndex;
 use crate::opt::dce;
@@ -3521,7 +3523,9 @@ fn apply_symbol_once_promotion(
 }
 
 /// Promotes live `mires.host.once(init)` calls whose zero-capture initializer is provably a pure
-/// `Symbol.for("<static string literal>")` into eager module-level `mires.host.init(init)` cells.
+/// `Symbol.for("<static string literal>")` into eager module-level `mires.host.init(init)` cells,
+/// and folds never-written immutable `fn`-pointer statics (such as `thread_local!` `LocalKey`
+/// wrappers) to direct constant function references and devirtualized direct calls.
 /// Returns the set of modified function names.
 pub(crate) fn promote_pure_symbol_once(
     table: &mut BTreeMap<JsName, LinkItem>,
@@ -3622,7 +3626,1046 @@ pub(crate) fn promote_pure_symbol_once(
             }
         }
     }
+
+    let fn_ptr_live = if touched.is_empty() {
+        effective_live
+    } else {
+        compute_post_o_ir_live_set(table, funcs, &empty_bodies, live, opts)
+    };
+    let fn_ptr_touched = fold_never_written_fn_ptr_statics(table, funcs, &fn_ptr_live, opts, items);
+    touched.extend(fn_ptr_touched);
+
     touched
+}
+
+// -------------------------------------------------------------------------------------------------
+// Part 4: Never-written immutable `fn`-pointer static folding & indirect-call devirtualization
+// -------------------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct FnPtrStaticCandidate {
+    target_item: ItemId,
+    target_name: JsName,
+    ptr_bytes: u8,
+}
+
+#[derive(Clone, Debug)]
+struct FoldableFnPtrRead {
+    block: RBlockId,
+    op_idx: usize,
+    static_name: JsName,
+    target_item: ItemId,
+    target_name: JsName,
+}
+
+#[derive(Clone, Debug)]
+struct AlignedFnTarget {
+    item: ItemId,
+    param_sizes: Vec<Option<u64>>,
+    ret_size: Option<u64>,
+}
+
+fn is_fn_ptr_ty(types: &TypeTable, ty: TypeId, expected_bytes: u8) -> bool {
+    types.get(types.peeled(ty)).is_some_and(|d| {
+        matches!(d.kind, TypeKind::FnPtr { .. })
+            && d.layout.size() == Some(u64::from(expected_bytes))
+    })
+}
+
+fn unwraps_to_fn_ptr_ty(types: &TypeTable, mut ty: TypeId, expected_bytes: u8) -> bool {
+    for _ in 0..8 {
+        let peeled = types.peeled(ty);
+        if is_fn_ptr_ty(types, peeled, expected_bytes) {
+            return true;
+        }
+        let Some((_, next_ty)) = single_non_zst_zero_offset_field(types, peeled) else {
+            return false;
+        };
+        if next_ty == ty || next_ty == peeled {
+            return false;
+        }
+        ty = next_ty;
+    }
+    false
+}
+
+fn extract_fn_ptr_static_init(
+    table: &BTreeMap<JsName, LinkItem>,
+    interns: &Interns,
+    mut ty: TypeId,
+    mut tree: &ConstTree,
+) -> Option<FnPtrStaticCandidate> {
+    let types = &interns.types;
+    let root_size = types.get(ty).and_then(|d| d.layout.size())?;
+    let ptr_bytes = u8::try_from(root_size).ok()?;
+    for _ in 0..8 {
+        match tree {
+            ConstTree::Global {
+                target: GlobalReference::Function(func_ref),
+                offset: 0,
+            } => {
+                if !unwraps_to_fn_ptr_ty(types, ty, ptr_bytes) {
+                    return None;
+                }
+                let target_name = JsName::new(interns.str(func_ref.link_name)?.to_owned());
+                if !table
+                    .get(&target_name)
+                    .is_some_and(|it| it.kind == ItemKind::Fn)
+                {
+                    return None;
+                }
+                return Some(FnPtrStaticCandidate {
+                    target_item: func_ref.item,
+                    target_name,
+                    ptr_bytes,
+                });
+            }
+            ConstTree::Aggregate(fields) => {
+                let peeled = types.peeled(ty);
+                let (field_idx, next_ty) = if peeled != ty {
+                    single_non_zst_zero_offset_field(types, peeled)
+                        .or_else(|| single_non_zst_zero_offset_field(types, ty))?
+                } else {
+                    single_non_zst_zero_offset_field(types, ty)?
+                };
+                let next = fields.get(field_idx as usize)?;
+                ty = next_ty;
+                tree = next;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn fn_ptr_static_ref_candidate_name(
+    stat: &StaticRef,
+    interns: &Interns,
+    candidates: &BTreeMap<JsName, FnPtrStaticCandidate>,
+    def_to_name: &BTreeMap<DefinitionId, JsName>,
+) -> Option<JsName> {
+    if let Some(name) = interns
+        .str(stat.link_name)
+        .and_then(|s| candidates.get_key_value(s).map(|(k, _)| k.clone()))
+    {
+        return Some(name);
+    }
+    def_to_name.get(&stat.definition).cloned()
+}
+
+struct FnPtrStaticAudit<'a> {
+    table: &'a BTreeMap<JsName, LinkItem>,
+    funcs: &'a BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    candidates: &'a BTreeMap<JsName, FnPtrStaticCandidate>,
+    def_to_name: &'a BTreeMap<DefinitionId, JsName>,
+    disqualified: BTreeSet<JsName>,
+    foldable_reads: BTreeMap<JsName, Vec<FoldableFnPtrRead>>,
+    pure_projectors: BTreeSet<JsName>,
+}
+
+impl FnPtrStaticAudit<'_> {
+    fn seed_func_static_ptrs(
+        &mut self,
+        func: &Func,
+        interns: &Interns,
+    ) -> (IndexVec<ValueId, Option<JsName>>, bool) {
+        let mut ptr_static: IndexVec<ValueId, Option<JsName>> =
+            IndexVec::from_elem(None, func.values.len());
+        let mut any_static_ptr = false;
+
+        for block in &func.blocks {
+            for op in block.all_ops() {
+                if let OpKind::Const(tree) = &op.kind {
+                    match tree {
+                        ConstTree::Global {
+                            target: GlobalReference::Static(stat),
+                            offset: 0,
+                        } => {
+                            if let Some(cname) = fn_ptr_static_ref_candidate_name(
+                                stat,
+                                interns,
+                                self.candidates,
+                                self.def_to_name,
+                            ) {
+                                if let Some(res) = op.result {
+                                    ptr_static[res] = Some(cname);
+                                    any_static_ptr = true;
+                                } else {
+                                    self.disqualified.insert(cname);
+                                }
+                            }
+                        }
+                        ConstTree::StaticField { target: stat, path } => {
+                            if let Some(cname) = fn_ptr_static_ref_candidate_name(
+                                stat,
+                                interns,
+                                self.candidates,
+                                self.def_to_name,
+                            ) {
+                                let cand = &self.candidates[&cname];
+                                let ok = op.result.is_some_and(|res| {
+                                    is_zero_offset_transparent_static_field_path(
+                                        self.table,
+                                        &cname,
+                                        interns,
+                                        path,
+                                        func.values[res].ty,
+                                        cand.ptr_bytes,
+                                    )
+                                });
+                                if ok {
+                                    if let Some(res) = op.result {
+                                        ptr_static[res] = Some(cname);
+                                        any_static_ptr = true;
+                                    }
+                                } else {
+                                    self.disqualified.insert(cname);
+                                }
+                            }
+                        }
+                        other => {
+                            let mut referenced = BTreeSet::new();
+                            collect_static_refs_in_const(other, interns, &mut referenced);
+                            for s in referenced {
+                                if let Some((k, _)) = self.candidates.get_key_value(s.as_str()) {
+                                    self.disqualified.insert(k.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (ptr_static, any_static_ptr)
+    }
+
+    fn propagate_func_static_ptrs(
+        &mut self,
+        func: &Func,
+        interns: &Interns,
+        ptr_static: &mut IndexVec<ValueId, Option<JsName>>,
+    ) {
+        let types = &interns.types;
+        let mut incoming_param_args: BTreeMap<(RBlockId, usize), Vec<ValueId>> = BTreeMap::new();
+        for blk in &func.blocks {
+            blk.term.for_each_target(|t| {
+                for (pos, &arg) in t.args.iter().enumerate() {
+                    incoming_param_args
+                        .entry((t.block, pos))
+                        .or_default()
+                        .push(arg);
+                }
+            });
+        }
+        for _ in 0..8 {
+            let mut progress = false;
+            for (bi, block) in func.blocks.iter_enumerated() {
+                if bi != RBlockId(0) {
+                    for (pos, &param) in block.params.iter().enumerate() {
+                        if ptr_static[param].is_some() {
+                            continue;
+                        }
+                        if let Some(in_args) = incoming_param_args.get(&(bi, pos)) {
+                            if let Some((&first, rest)) = in_args.split_first() {
+                                if let Some(s) = &ptr_static[first] {
+                                    if rest.iter().all(|&a| ptr_static[a].as_ref() == Some(s)) {
+                                        ptr_static[param] = Some(s.clone());
+                                        progress = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for op in block.all_ops() {
+                    let Some(res) = op.result else { continue };
+                    if ptr_static[res].is_some() {
+                        continue;
+                    }
+                    let propagated = match &op.kind {
+                        OpKind::Copy(src) | OpKind::Move(src) => ptr_static[*src].clone(),
+                        OpKind::BorrowView {
+                            root: Root::Value(src),
+                            mutable: false,
+                            path,
+                        }
+                        | OpKind::RawView {
+                            root: Root::Value(src),
+                            mutable: false,
+                            path,
+                        } if is_zero_offset_transparent_deref_path(
+                            types,
+                            func.values[*src].ty,
+                            path,
+                        ) =>
+                        {
+                            ptr_static[*src].clone()
+                        }
+                        OpKind::Cast {
+                            kind:
+                                CastKind::PtrToPtr
+                                | CastKind::Transmute
+                                | CastKind::Subtype
+                                | CastKind::PointerCoercion,
+                            v: src,
+                            from,
+                            to,
+                        } if is_thin_ptr_ty(types, *from) && is_thin_ptr_ty(types, *to) => {
+                            ptr_static[*src].clone()
+                        }
+                        OpKind::Aggregate { fields, .. } => types
+                            .transparent_field(func.values[res].ty)
+                            .and_then(|tf| fields.get(tf.field.as_usize()).copied())
+                            .and_then(|v| ptr_static[v].clone()),
+                        OpKind::Field {
+                            base,
+                            variant: None,
+                            field,
+                        } => types
+                            .transparent_field(func.values[*base].ty)
+                            .filter(|tf| tf.field.0 == *field)
+                            .and_then(|_| ptr_static[*base].clone()),
+                        OpKind::Call {
+                            callee: RCallee::Direct { link_name, .. },
+                            args,
+                            semantic: CallSemantic::Ordinary | CallSemantic::RawParts,
+                            ..
+                        } if is_thin_ptr_ty(types, func.values[res].ty) => self
+                            .try_propagate_projector_call(
+                                func,
+                                interns,
+                                ptr_static,
+                                res,
+                                (*link_name, args),
+                            ),
+                        _ => None,
+                    };
+                    if propagated.is_some() {
+                        ptr_static[res] = propagated;
+                        progress = true;
+                    }
+                }
+            }
+            if !progress {
+                break;
+            }
+        }
+    }
+
+    fn try_propagate_projector_call(
+        &mut self,
+        func: &Func,
+        interns: &Interns,
+        ptr_static: &IndexVec<ValueId, Option<JsName>>,
+        res: ValueId,
+        call: (StrId, &[ValueId]),
+    ) -> Option<JsName> {
+        let (link_name, args) = call;
+        let types = &interns.types;
+        let mut single_ptr: Option<(usize, JsName)> = None;
+        for (idx, &a) in args.iter().enumerate() {
+            if let Some(s) = &ptr_static[a] {
+                if single_ptr.is_some() {
+                    return None;
+                }
+                single_ptr = Some((idx, s.clone()));
+            }
+        }
+        let (ptr_idx, sname) = single_ptr?;
+        let cand = self.candidates.get(&sname)?;
+        let pt_size = types
+            .pointee(func.values[res].ty)
+            .and_then(|pt| types.get(pt))
+            .and_then(|d| d.layout.size());
+        if pt_size != Some(u64::from(cand.ptr_bytes)) {
+            return None;
+        }
+        let cname = JsName::new(interns.str(link_name)?.to_owned());
+        let (Some(Ok(callee_fn)), Some(callee_interns)) = (
+            self.funcs.get(&cname),
+            self.table.get(&cname).and_then(|it| it.jir.interns()),
+        ) else {
+            return None;
+        };
+        if is_transparent_ptr_projector(callee_fn, callee_interns, ptr_idx) {
+            self.pure_projectors.insert(cname);
+            Some(sname)
+        } else {
+            None
+        }
+    }
+
+    fn audit_func(&mut self, name: &JsName, func: &Func, interns: &Interns) {
+        let (mut ptr_static, any_static_ptr) = self.seed_func_static_ptrs(func, interns);
+        if !any_static_ptr {
+            return;
+        }
+        self.propagate_func_static_ptrs(func, interns, &mut ptr_static);
+
+        let types = &interns.types;
+        let mut fn_reads: Vec<FoldableFnPtrRead> = Vec::new();
+        let mut wrapper_val: IndexVec<ValueId, Option<JsName>> =
+            IndexVec::from_elem(None, func.values.len());
+        let mut any_wrapper_val = false;
+
+        for (bi, block) in func.blocks.iter_enumerated() {
+            for (oi, op) in block.plain_ops.iter().enumerate() {
+                let mut used_statics: Vec<JsName> = Vec::new();
+                op.kind.for_each_use(|v| {
+                    if let Some(s) = &ptr_static[v] {
+                        used_statics.push(s.clone());
+                    }
+                });
+                if used_statics.is_empty() {
+                    continue;
+                }
+                if let Some(res) = op.result {
+                    if let Some(res_s) = &ptr_static[res] {
+                        if used_statics.iter().all(|s| s == res_s) {
+                            continue;
+                        }
+                    }
+                }
+                if matches!(
+                    op.kind,
+                    OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    }
+                ) {
+                    continue;
+                }
+                let mut allowed = false;
+                if let (OpKind::Deref(p), Some(res)) = (&op.kind, op.result) {
+                    if let Some(s) = ptr_static[*p].as_ref() {
+                        if used_statics.iter().all(|u| u == s) {
+                            if let Some(cand) = self.candidates.get(s) {
+                                let res_def = func.values[res];
+                                if res_def.carrier == Carrier::Baseline
+                                    && is_fn_ptr_ty(types, res_def.ty, cand.ptr_bytes)
+                                {
+                                    fn_reads.push(FoldableFnPtrRead {
+                                        block: bi,
+                                        op_idx: oi,
+                                        static_name: s.clone(),
+                                        target_item: cand.target_item,
+                                        target_name: cand.target_name.clone(),
+                                    });
+                                    allowed = true;
+                                } else if res_def.carrier == Carrier::Baseline
+                                    && unwraps_to_fn_ptr_ty(types, res_def.ty, cand.ptr_bytes)
+                                {
+                                    wrapper_val[res] = Some(s.clone());
+                                    any_wrapper_val = true;
+                                    allowed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !allowed {
+                    for s in used_statics {
+                        self.disqualified.insert(s);
+                    }
+                }
+            }
+            if let Some(inv) = block.invoke_op() {
+                let mut used_statics: Vec<JsName> = Vec::new();
+                inv.kind.for_each_use(|v| {
+                    if let Some(s) = &ptr_static[v] {
+                        used_statics.push(s.clone());
+                    }
+                });
+                let inv_tracked_prop = !used_statics.is_empty()
+                    && inv.result.is_some_and(|res| {
+                        ptr_static[res]
+                            .as_ref()
+                            .is_some_and(|res_s| used_statics.iter().all(|s| s == res_s))
+                    });
+                let inv_noop_drop = matches!(
+                    inv.kind,
+                    OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    }
+                );
+                if !used_statics.is_empty() && !inv_tracked_prop && !inv_noop_drop {
+                    for s in used_statics {
+                        self.disqualified.insert(s);
+                    }
+                }
+            }
+            match &block.term {
+                RTerm::Return(Some(v)) | RTerm::Throw(Some(v)) => {
+                    if let Some(s) = &ptr_static[*v] {
+                        self.disqualified.insert(s.clone());
+                    }
+                }
+                RTerm::Switch { scrut, .. } => {
+                    if let Some(s) = &ptr_static[*scrut] {
+                        self.disqualified.insert(s.clone());
+                    }
+                }
+                _ => {}
+            }
+            block.term.for_each_target(|t| {
+                for (pos, &arg) in t.args.iter().enumerate() {
+                    if let Some(s) = &ptr_static[arg] {
+                        let forwarded = func.blocks[t.block]
+                            .params
+                            .get(pos)
+                            .is_some_and(|&p| ptr_static[p].as_ref() == Some(s));
+                        if !forwarded {
+                            self.disqualified.insert(s.clone());
+                        }
+                    }
+                }
+            });
+        }
+
+        // Propagate by-value loaded wrapper structs (e.g., `LocalKey<T>` loaded via `Deref`) and
+        // fold field projections extracting the wrapped `fn` pointer.
+        if any_wrapper_val {
+            let mut incoming_param_args: BTreeMap<(RBlockId, usize), Vec<ValueId>> =
+                BTreeMap::new();
+            for blk in &func.blocks {
+                blk.term.for_each_target(|t| {
+                    for (pos, &arg) in t.args.iter().enumerate() {
+                        incoming_param_args
+                            .entry((t.block, pos))
+                            .or_default()
+                            .push(arg);
+                    }
+                });
+            }
+            for _ in 0..8 {
+                let mut progress = false;
+                for (bi, block) in func.blocks.iter_enumerated() {
+                    if bi != RBlockId(0) {
+                        for (pos, &param) in block.params.iter().enumerate() {
+                            if wrapper_val[param].is_some() {
+                                continue;
+                            }
+                            if let Some(in_args) = incoming_param_args.get(&(bi, pos)) {
+                                if let Some((&first, rest)) = in_args.split_first() {
+                                    if let Some(s) = &wrapper_val[first] {
+                                        if rest.iter().all(|&a| wrapper_val[a].as_ref() == Some(s))
+                                        {
+                                            wrapper_val[param] = Some(s.clone());
+                                            progress = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for op in &block.plain_ops {
+                        let Some(res) = op.result else { continue };
+                        if wrapper_val[res].is_some() {
+                            continue;
+                        }
+                        let propagated = match &op.kind {
+                            OpKind::Copy(src) | OpKind::Move(src) => wrapper_val[*src].clone(),
+                            OpKind::Field {
+                                base,
+                                variant: None,
+                                field,
+                            } => wrapper_val[*base].as_ref().and_then(|s| {
+                                let cand = self.candidates.get(s)?;
+                                let (f_idx, f_ty) =
+                                    single_non_zst_zero_offset_field(types, func.values[*base].ty)?;
+                                let res_def = func.values[res];
+                                (f_idx == *field
+                                    && res_def.carrier == Carrier::Baseline
+                                    && !is_fn_ptr_ty(types, res_def.ty, cand.ptr_bytes)
+                                    && unwraps_to_fn_ptr_ty(types, f_ty, cand.ptr_bytes))
+                                .then(|| s.clone())
+                            }),
+                            _ => None,
+                        };
+                        if propagated.is_some() {
+                            wrapper_val[res] = propagated;
+                            progress = true;
+                        }
+                    }
+                }
+                if !progress {
+                    break;
+                }
+            }
+            for (bi, block) in func.blocks.iter_enumerated() {
+                for (oi, op) in block.plain_ops.iter().enumerate() {
+                    let (
+                        OpKind::Field {
+                            base,
+                            variant: None,
+                            field,
+                        },
+                        Some(res),
+                    ) = (&op.kind, op.result)
+                    else {
+                        continue;
+                    };
+                    let Some(s) = wrapper_val[*base].as_ref() else {
+                        continue;
+                    };
+                    let Some(cand) = self.candidates.get(s) else {
+                        continue;
+                    };
+                    let res_def = func.values[res];
+                    if res_def.carrier != Carrier::Baseline
+                        || !is_fn_ptr_ty(types, res_def.ty, cand.ptr_bytes)
+                    {
+                        continue;
+                    }
+                    let matches_field =
+                        single_non_zst_zero_offset_field(types, func.values[*base].ty)
+                            .is_some_and(|(f_idx, _)| f_idx == *field);
+                    if matches_field {
+                        fn_reads.push(FoldableFnPtrRead {
+                            block: bi,
+                            op_idx: oi,
+                            static_name: s.clone(),
+                            target_item: cand.target_item,
+                            target_name: cand.target_name.clone(),
+                        });
+                    }
+                }
+            }
+        }
+
+        if !fn_reads.is_empty() {
+            self.foldable_reads.insert(name.clone(), fn_reads);
+        }
+    }
+}
+
+fn devirtualize_const_indirect_calls(
+    func: &mut Func,
+    interns: &Interns,
+    aligned_targets: &BTreeMap<JsName, AlignedFnTarget>,
+) {
+    if aligned_targets.is_empty() {
+        return;
+    }
+    let types = &interns.types;
+    let mut fn_const: IndexVec<ValueId, Option<(ItemId, StrId)>> =
+        IndexVec::from_elem(None, func.values.len());
+    let mut incoming_param_args: BTreeMap<(RBlockId, usize), Vec<ValueId>> = BTreeMap::new();
+    for blk in &func.blocks {
+        blk.term.for_each_target(|t| {
+            for (pos, &arg) in t.args.iter().enumerate() {
+                incoming_param_args
+                    .entry((t.block, pos))
+                    .or_default()
+                    .push(arg);
+            }
+        });
+    }
+
+    for _ in 0..8 {
+        let mut progress = false;
+        for (bi, block) in func.blocks.iter_enumerated() {
+            if bi != RBlockId(0) {
+                for (pos, &param) in block.params.iter().enumerate() {
+                    if fn_const[param].is_some() {
+                        continue;
+                    }
+                    if let Some(in_args) = incoming_param_args.get(&(bi, pos)) {
+                        if let Some((&first, rest)) = in_args.split_first() {
+                            if let Some(target) = fn_const[first] {
+                                if rest.iter().all(|&a| fn_const[a] == Some(target)) {
+                                    fn_const[param] = Some(target);
+                                    progress = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for op in &block.plain_ops {
+                let Some(res) = op.result else { continue };
+                if fn_const[res].is_some() {
+                    continue;
+                }
+                let resolved = match &op.kind {
+                    OpKind::Const(ConstTree::Global {
+                        target: GlobalReference::Function(func_ref),
+                        offset: 0,
+                    }) => Some((func_ref.item, func_ref.link_name)),
+                    OpKind::Copy(src) | OpKind::Move(src) => fn_const[*src],
+                    OpKind::Cast {
+                        kind: CastKind::PointerCoercion,
+                        v: src,
+                        from,
+                        ..
+                    } => {
+                        if let Some(TypeKind::FnDef {
+                            instance: Some(inst),
+                            ..
+                        }) = types.get(*from).map(|d| &d.kind)
+                        {
+                            Some((inst.item, inst.link_name))
+                        } else {
+                            fn_const[*src]
+                        }
+                    }
+                    OpKind::Cast {
+                        kind: CastKind::FnPtrToPtr | CastKind::Subtype,
+                        v: src,
+                        ..
+                    } => fn_const[*src],
+                    _ => None,
+                };
+                if resolved.is_some() {
+                    fn_const[res] = resolved;
+                    progress = true;
+                }
+            }
+        }
+        if !progress {
+            break;
+        }
+    }
+
+    let values = &func.values;
+    let try_devirt = |callee: &mut RCallee,
+                      args: &[ValueId],
+                      track_caller: CallerLocation,
+                      semantic: &CallSemantic,
+                      result: Option<ValueId>| {
+        if semantic.is_host()
+            || !matches!(
+                track_caller,
+                CallerLocation::None | CallerLocation::NotTracked
+            )
+        {
+            return;
+        }
+        let RCallee::Indirect { function, .. } = *callee else {
+            return;
+        };
+        let Some((target_item, target_link_name)) = fn_const[function] else {
+            return;
+        };
+        let Some(target_name) = interns.str(target_link_name) else {
+            return;
+        };
+        let Some(aligned) = aligned_targets.get(target_name) else {
+            return;
+        };
+        if aligned.item != target_item || aligned.param_sizes.len() != args.len() {
+            return;
+        }
+        for (&arg, &expected_size) in args.iter().zip(aligned.param_sizes.iter()) {
+            let arg_size = types.get(values[arg].ty).and_then(|d| d.layout.size());
+            if arg_size != expected_size {
+                return;
+            }
+        }
+        if let Some(res) = result {
+            let res_def = values[res];
+            let res_size = types.get(res_def.ty).and_then(|d| d.layout.size());
+            if res_def.carrier != Carrier::Baseline || res_size != aligned.ret_size {
+                return;
+            }
+        }
+        *callee = RCallee::Direct {
+            item: target_item,
+            link_name: target_link_name,
+        };
+    };
+
+    for block in &mut func.blocks {
+        for op in &mut block.plain_ops {
+            let res = op.result;
+            if let OpKind::Call {
+                callee,
+                args,
+                track_caller,
+                semantic,
+            } = &mut op.kind
+            {
+                try_devirt(callee, args, *track_caller, semantic, res);
+            }
+        }
+        if let RTerm::Invoke { op, .. } = &mut block.term {
+            let res = op.result();
+            if let ThrowingOpMut::Call {
+                callee,
+                args,
+                track_caller,
+                semantic,
+            } = op.as_throwing_mut()
+            {
+                try_devirt(callee, args, *track_caller, semantic, res);
+            }
+        }
+    }
+}
+
+fn build_aligned_fn_targets(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    candidates: &BTreeMap<JsName, FnPtrStaticCandidate>,
+    disqualified: &BTreeSet<JsName>,
+    items: &ItemIndex,
+) -> BTreeMap<JsName, AlignedFnTarget> {
+    let mut aligned = BTreeMap::new();
+    for (sname, cand) in candidates {
+        if disqualified.contains(sname) || aligned.contains_key(&cand.target_name) {
+            continue;
+        }
+        let (Some(Ok(tf)), Some(tf_interns)) = (
+            funcs.get(&cand.target_name),
+            table.get(&cand.target_name).and_then(|it| it.jir.interns()),
+        ) else {
+            continue;
+        };
+        if tf.sig.abi.caller_location
+            || tf.sig.abi.spread.is_some()
+            || tf.params().len() != tf.sig.arguments.len()
+            || tf.item != cand.target_item
+        {
+            continue;
+        }
+        if items
+            .get(&tf.item)
+            .is_some_and(|e| e.is_zst_closure_receiver || e.caller_location)
+        {
+            continue;
+        }
+        let param_sizes = tf
+            .sig
+            .arguments
+            .iter()
+            .map(|&ty| tf_interns.types.get(ty).and_then(|d| d.layout.size()))
+            .collect();
+        let ret_size = tf_interns
+            .types
+            .get(tf.sig.result)
+            .and_then(|d| d.layout.size());
+        aligned.insert(
+            cand.target_name.clone(),
+            AlignedFnTarget {
+                item: tf.item,
+                param_sizes,
+                ret_size,
+            },
+        );
+    }
+    aligned
+}
+
+fn commit_fn_ptr_static_folds(
+    table: &mut BTreeMap<JsName, LinkItem>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    foldable_reads: BTreeMap<JsName, Vec<FoldableFnPtrRead>>,
+    disqualified: &BTreeSet<JsName>,
+    pure_projectors: &BTreeSet<JsName>,
+    aligned_targets: &BTreeMap<JsName, AlignedFnTarget>,
+) -> BTreeSet<JsName> {
+    let mut touched = BTreeSet::new();
+    for (fname, reads) in foldable_reads {
+        let live_reads: Vec<FoldableFnPtrRead> = reads
+            .into_iter()
+            .filter(|r| !disqualified.contains(&r.static_name))
+            .collect();
+        if live_reads.is_empty() {
+            continue;
+        }
+        let Some(base_interns) = table.get(&fname).and_then(|it| it.jir.interns()) else {
+            continue;
+        };
+        let mut needed_intern = false;
+        let mut target_str_ids: BTreeMap<JsName, StrId> = BTreeMap::new();
+        for read in &live_reads {
+            if target_str_ids.contains_key(&read.target_name) {
+                continue;
+            }
+            if let Some(id) = base_interns.str_id(read.target_name.as_str()) {
+                target_str_ids.insert(read.target_name.clone(), id);
+            } else {
+                needed_intern = true;
+            }
+        }
+        let mut owned_interns = if needed_intern {
+            let mut next = base_interns.clone();
+            for read in &live_reads {
+                target_str_ids
+                    .entry(read.target_name.clone())
+                    .or_insert_with(|| next.intern_str(read.target_name.as_str()));
+            }
+            Some(next)
+        } else {
+            None
+        };
+        let Some(Ok(func)) = funcs.get_mut(&fname) else {
+            continue;
+        };
+        let active_interns = owned_interns.as_ref().unwrap_or(base_interns);
+        let outcome = try_rewrite_func_with_interns(func, active_interns, |candidate| {
+            for read in &live_reads {
+                let &target_str_id = target_str_ids.get(&read.target_name)?;
+                let op = candidate.blocks[read.block]
+                    .plain_ops
+                    .get_mut(read.op_idx)?;
+                op.kind = OpKind::Const(ConstTree::Global {
+                    target: GlobalReference::Function(DirectItemRef {
+                        item: read.target_item,
+                        link_name: target_str_id,
+                    }),
+                    offset: 0,
+                });
+            }
+            devirtualize_const_indirect_calls(candidate, active_interns, aligned_targets);
+            let is_pure_proj = |callee: &RCallee| -> bool {
+                let RCallee::Direct { link_name, .. } = callee else {
+                    return false;
+                };
+                active_interns
+                    .str(*link_name)
+                    .is_some_and(|s| pure_projectors.contains(s))
+            };
+            let dce_opts = dce::Options {
+                pure_call: (!pure_projectors.is_empty())
+                    .then_some(&is_pure_proj as &dyn Fn(&RCallee) -> bool),
+                ..dce::Options::default()
+            };
+            let mut witnesses = Vec::new();
+            let _ = dce::run_with_interns(
+                candidate,
+                &active_interns.types,
+                active_interns,
+                &dce_opts,
+                &mut witnesses,
+            );
+            Some((
+                (),
+                Evidence::closed_or_structural(
+                    witnesses,
+                    "never-written immutable fn-ptr static folding and indirect-call devirtualization",
+                ),
+            ))
+        });
+        if let TxOutcome::Committed { func: updated, .. } = outcome {
+            *func = updated;
+            if let Some(item) = table.get_mut(&fname) {
+                if let Some(next_interns) = owned_interns.take() {
+                    item.jir.use_interns(next_interns);
+                }
+                for target_name in target_str_ids.into_keys() {
+                    item.refs.insert(target_name);
+                }
+            }
+            touched.insert(fname);
+        }
+    }
+    touched
+}
+
+fn fold_never_written_fn_ptr_statics(
+    table: &mut BTreeMap<JsName, LinkItem>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    live: &BTreeSet<JsName>,
+    opts: &Opts,
+    items: &ItemIndex,
+) -> BTreeSet<JsName> {
+    let mut candidates: BTreeMap<JsName, FnPtrStaticCandidate> = BTreeMap::new();
+    let mut def_to_name: BTreeMap<DefinitionId, JsName> = BTreeMap::new();
+
+    for name in live {
+        let Some(item) = table.get(name) else {
+            continue;
+        };
+        if item.kind != ItemKind::Static || is_externally_visible(&item.linkage, name, opts) {
+            continue;
+        }
+        let (Some(static_body), Some(interns)) = (
+            item.jir.body().and_then(Body::as_static),
+            item.jir.interns(),
+        ) else {
+            continue;
+        };
+        if static_body.mutable {
+            continue;
+        }
+        if let Some(cand) =
+            extract_fn_ptr_static_init(table, interns, static_body.ty, &static_body.init)
+        {
+            candidates.insert(name.clone(), cand);
+            def_to_name.insert(static_body.item.definition, name.clone());
+        }
+    }
+
+    if candidates.is_empty() {
+        return BTreeSet::new();
+    }
+
+    let (disqualified, foldable_reads, pure_projectors) = {
+        let mut audit = FnPtrStaticAudit {
+            table,
+            funcs,
+            candidates: &candidates,
+            def_to_name: &def_to_name,
+            disqualified: BTreeSet::new(),
+            foldable_reads: BTreeMap::new(),
+            pure_projectors: BTreeSet::new(),
+        };
+
+        for name in live {
+            let Some(item) = table.get(name) else {
+                continue;
+            };
+            if item.kind != ItemKind::Fn {
+                for r in &item.refs {
+                    if r != name && candidates.contains_key(r) {
+                        audit.disqualified.insert(r.clone());
+                    }
+                }
+                if let (Some(sb), Some(interns)) = (
+                    item.jir.body().and_then(Body::as_static),
+                    item.jir.interns(),
+                ) {
+                    let mut referenced = BTreeSet::new();
+                    collect_static_refs_in_const(&sb.init, interns, &mut referenced);
+                    for s in referenced {
+                        if let Some((k, _)) = candidates.get_key_value(s.as_str()) {
+                            if k != name {
+                                audit.disqualified.insert(k.clone());
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            let (Some(Ok(func)), Some(interns)) = (funcs.get(name), item.jir.interns()) else {
+                for r in &item.refs {
+                    if candidates.contains_key(r) {
+                        audit.disqualified.insert(r.clone());
+                    }
+                }
+                continue;
+            };
+            audit.audit_func(name, func, interns);
+        }
+
+        (
+            audit.disqualified,
+            audit.foldable_reads,
+            audit.pure_projectors,
+        )
+    };
+
+    let aligned_targets = build_aligned_fn_targets(table, funcs, &candidates, &disqualified, items);
+    commit_fn_ptr_static_folds(
+        table,
+        funcs,
+        foldable_reads,
+        &disqualified,
+        &pure_projectors,
+        &aligned_targets,
+    )
 }
 
 #[cfg(test)]
@@ -5758,5 +6801,478 @@ mod tests {
                 "impure/non-literal `{name}` must remain mires.host.once"
             );
         }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "synthetic cross-crate JIR-R fixture covering plain, invoke, and fail-closed static fn-ptr cases"
+    )]
+    fn folds_and_devirtualizes_immutable_local_key_fn_ptr_static() {
+        use crate::jir::repr::{BlockTarget, InvokeOp};
+
+        const FN_PTR: TypeId = TypeId(30);
+        const LOCAL_KEY: TypeId = TypeId(31);
+        const REF_LOCAL_KEY: TypeId = TypeId(32);
+        const REF_FN_PTR: TypeId = TypeId(33);
+
+        let build_interns = |include_target_str: bool| -> (Interns, StrId, Option<StrId>) {
+            let mut interns = base_interns();
+            let s_key = interns.intern_str("STORES_KEY");
+            let s_inner = interns.intern_str("inner");
+            let s_target = include_target_str.then(|| interns.intern_str("stores_getit"));
+            let ptr_layout = LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap());
+            interns.intern_type(TypeDescriptor {
+                id: FN_PTR,
+                name: None,
+                kind: TypeKind::FnPtr {
+                    sig: crate::jir::SigId(0),
+                },
+                layout: ptr_layout,
+                js: JsFacts::plain(FN_PTR),
+            });
+            // Non-transparent 1-field struct `LocalKey { inner: fn(u32) -> u32 }` (mirrors `std::thread::LocalKey`).
+            interns.intern_type(TypeDescriptor {
+                id: LOCAL_KEY,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 0,
+                        local_hash: 310,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: s_key,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_inner),
+                            ty: FN_PTR,
+                            offset: 0,
+                        }]),
+                        meta: StructMeta::default(),
+                    },
+                },
+                layout: ptr_layout,
+                js: JsFacts {
+                    is_indirect: true,
+                    ..JsFacts::plain(LOCAL_KEY)
+                },
+            });
+            interns.intern_type(TypeDescriptor {
+                id: REF_LOCAL_KEY,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: LOCAL_KEY,
+                    mutable: false,
+                },
+                layout: ptr_layout,
+                js: JsFacts {
+                    shape: JsShape::Pointer(PointerForm::Slot),
+                    ..JsFacts::plain(REF_LOCAL_KEY)
+                },
+            });
+            interns.intern_type(TypeDescriptor {
+                id: REF_FN_PTR,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: FN_PTR,
+                    mutable: false,
+                },
+                layout: ptr_layout,
+                js: JsFacts {
+                    shape: JsShape::Pointer(PointerForm::Slot),
+                    ..JsFacts::plain(REF_FN_PTR)
+                },
+            });
+            (interns, s_key, s_target)
+        };
+
+        let (static_interns, _s_key_static, s_target_opt) = build_interns(true);
+        let s_target = s_target_opt.expect("target str interned in static universe");
+        // Caller's `Interns` deliberately does NOT pre-intern `stores_getit` (cross-crate case).
+        let (caller_interns, s_key_caller, _) = build_interns(false);
+        assert!(!caller_interns.contains_str("stores_getit"));
+
+        let static_def = DefinitionId {
+            crate_id: 0,
+            local_hash: 320,
+        };
+        let getit_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: 321,
+            },
+            instantiation: 0,
+        };
+
+        let mk_static_body = |mutable: bool| {
+            Body::Static(StaticBody {
+                item: ItemId {
+                    definition: static_def,
+                    instantiation: 0,
+                },
+                mutable,
+                ty: LOCAL_KEY,
+                init: ConstTree::Aggregate(vec![ConstTree::Global {
+                    target: GlobalReference::Function(DirectItemRef {
+                        item: getit_id,
+                        link_name: s_target,
+                    }),
+                    offset: 0,
+                }]),
+            })
+        };
+
+        // Target function: `fn stores_getit(x: u32) -> u32 { x }`
+        let mut tb = FuncBuilder::new(
+            getit_id,
+            Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![U32],
+                result: U32,
+            },
+        );
+        let te = FuncBuilder::ENTRY;
+        let tx = tb.param(U32, O);
+        tb.terminate(te, RTerm::Return(Some(tx)));
+        let target_func = tb
+            .finish()
+            .into_verified::<PreAbi>(&static_interns.types)
+            .expect("target verifies");
+
+        // Caller A (BorrowView + plain indirect call): `(*(&STORES_KEY.inner))(arg)`
+        let mut cab = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 322,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![U32],
+                result: U32,
+            },
+        );
+        let cae = FuncBuilder::ENTRY;
+        let ca_arg = cab.param(U32, O);
+        let ca_ptr = cab.op(
+            cae,
+            OpKind::Const(ConstTree::Global {
+                target: GlobalReference::Static(StaticRef {
+                    definition: static_def,
+                    link_name: s_key_caller,
+                }),
+                offset: 0,
+            }),
+            REF_LOCAL_KEY,
+            O,
+        );
+        let ca_inner = cab.op(
+            cae,
+            OpKind::BorrowView {
+                root: Root::Value(ca_ptr),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: FN_PTR,
+                    },
+                ],
+                mutable: false,
+            },
+            REF_FN_PTR,
+            O,
+        );
+        let ca_fn = cab.op(cae, OpKind::Deref(ca_inner), FN_PTR, O);
+        let ca_res = cab.op(
+            cae,
+            OpKind::Call {
+                callee: RCallee::Indirect {
+                    function: ca_fn,
+                    signature: FN_PTR,
+                },
+                args: vec![ca_arg],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            U32,
+            O,
+        );
+        cab.terminate(cae, RTerm::Return(Some(ca_res)));
+        let caller_a = cab
+            .finish()
+            .into_verified::<PreAbi>(&caller_interns.types)
+            .expect("caller_a verifies");
+
+        // Caller B (by-value Deref -> Field(0) -> Invoke indirect call): `((*&STORES_KEY).inner)(arg)`
+        let mut cbb = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 323,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![U32],
+                result: U32,
+            },
+        );
+        let cbe = FuncBuilder::ENTRY;
+        let cb_arg = cbb.param(U32, O);
+        let cb_ptr = cbb.op(
+            cbe,
+            OpKind::Const(ConstTree::Global {
+                target: GlobalReference::Static(StaticRef {
+                    definition: static_def,
+                    link_name: s_key_caller,
+                }),
+                offset: 0,
+            }),
+            REF_LOCAL_KEY,
+            O,
+        );
+        let cb_lk = cbb.op(cbe, OpKind::Deref(cb_ptr), LOCAL_KEY, O);
+        let cb_fn = cbb.op(
+            cbe,
+            OpKind::Field {
+                base: cb_lk,
+                variant: None,
+                field: 0,
+            },
+            FN_PTR,
+            O,
+        );
+        let cb_norm = cbb.block();
+        let cb_unw = cbb.block();
+        let cb_res = cbb.value(U32, O);
+        let cb_inv = InvokeOp::try_from_op(Op::value(
+            cb_res,
+            O,
+            OpKind::Call {
+                callee: RCallee::Indirect {
+                    function: cb_fn,
+                    signature: FN_PTR,
+                },
+                args: vec![cb_arg],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+        ))
+        .expect("indirect call is invokable");
+        cbb.terminate(
+            cbe,
+            RTerm::Invoke {
+                op: Box::new(cb_inv),
+                normal: BlockTarget::bare(cb_norm),
+                unwind: BlockTarget::bare(cb_unw),
+            },
+        );
+        cbb.terminate(cb_norm, RTerm::Return(Some(cb_res)));
+        cbb.terminate(cb_unw, RTerm::Throw(None));
+        let caller_b = cbb
+            .finish()
+            .into_verified::<PreAbi>(&caller_interns.types)
+            .expect("caller_b verifies");
+
+        // 1. Positive: both plain and invoke indirect calls fold + devirtualize cross-crate.
+        let run_case = |mutable: bool, add_escaper: bool, zst_closure_target: bool| {
+            let mut table = BTreeMap::new();
+            table.insert(
+                JsName::new("STORES_KEY".to_owned()),
+                mk_link_item(
+                    "STORES_KEY",
+                    ItemKind::Static,
+                    Linkage::Internal,
+                    static_interns.clone(),
+                    Some(mk_static_body(mutable)),
+                    vec![JsName::new("stores_getit".to_owned())],
+                ),
+            );
+            table.insert(
+                JsName::new("stores_getit".to_owned()),
+                mk_link_item(
+                    "stores_getit",
+                    ItemKind::Fn,
+                    Linkage::Internal,
+                    static_interns.clone(),
+                    None,
+                    Vec::new(),
+                ),
+            );
+            table.insert(
+                JsName::new("caller_a".to_owned()),
+                mk_link_item(
+                    "caller_a",
+                    ItemKind::Fn,
+                    Linkage::exported(JsName::new("caller_a".to_owned())),
+                    caller_interns.clone(),
+                    None,
+                    vec![JsName::new("STORES_KEY".to_owned())],
+                ),
+            );
+            table.insert(
+                JsName::new("caller_b".to_owned()),
+                mk_link_item(
+                    "caller_b",
+                    ItemKind::Fn,
+                    Linkage::exported(JsName::new("caller_b".to_owned())),
+                    caller_interns.clone(),
+                    None,
+                    vec![JsName::new("STORES_KEY".to_owned())],
+                ),
+            );
+            let mut funcs = BTreeMap::new();
+            funcs.insert(
+                JsName::new("stores_getit".to_owned()),
+                Ok(target_func.clone()),
+            );
+            funcs.insert(JsName::new("caller_a".to_owned()), Ok(caller_a.clone()));
+            funcs.insert(JsName::new("caller_b".to_owned()), Ok(caller_b.clone()));
+            let mut roots = vec!["caller_a".to_owned(), "caller_b".to_owned()];
+
+            if add_escaper {
+                let mut eb = FuncBuilder::new(
+                    ItemId {
+                        definition: DefinitionId {
+                            crate_id: 0,
+                            local_hash: 324,
+                        },
+                        instantiation: 0,
+                    },
+                    Signature {
+                        abi: AbiSignature::default(),
+                        arguments: Vec::new(),
+                        result: REF_LOCAL_KEY,
+                    },
+                );
+                let ee = FuncBuilder::ENTRY;
+                let ep = eb.op(
+                    ee,
+                    OpKind::Const(ConstTree::Global {
+                        target: GlobalReference::Static(StaticRef {
+                            definition: static_def,
+                            link_name: s_key_caller,
+                        }),
+                        offset: 0,
+                    }),
+                    REF_LOCAL_KEY,
+                    O,
+                );
+                eb.terminate(ee, RTerm::Return(Some(ep)));
+                let esc = eb
+                    .finish()
+                    .into_verified::<PreAbi>(&caller_interns.types)
+                    .expect("escaper verifies");
+                table.insert(
+                    JsName::new("escape_key".to_owned()),
+                    mk_link_item(
+                        "escape_key",
+                        ItemKind::Fn,
+                        Linkage::exported(JsName::new("escape_key".to_owned())),
+                        caller_interns.clone(),
+                        None,
+                        vec![JsName::new("STORES_KEY".to_owned())],
+                    ),
+                );
+                funcs.insert(JsName::new("escape_key".to_owned()), Ok(esc));
+                roots.push("escape_key".to_owned());
+            }
+
+            let mut items = ItemIndex::new();
+            items.insert(
+                getit_id,
+                ItemEntry {
+                    name: "stores_getit".to_owned(),
+                    params: Some(1),
+                    result: Some(U32),
+                    arguments: vec![U32],
+                    caller_location: false,
+                    caller_location_def: None,
+                    is_core: false,
+                    is_zst_closure_receiver: zst_closure_target,
+                    standard: None,
+                },
+            );
+
+            let live: BTreeSet<JsName> = table.keys().cloned().collect();
+            let opts = Opts::default().with_roots(roots);
+            let touched = promote_pure_symbol_once(&mut table, &mut funcs, &live, &opts, &items);
+            (touched, table, funcs)
+        };
+
+        let (touched, table, funcs) = run_case(false, false, false);
+        assert!(touched.contains("caller_a"), "caller_a should fold+devirt");
+        assert!(touched.contains("caller_b"), "caller_b should fold+devirt");
+        for cname in ["caller_a", "caller_b"] {
+            let f = funcs.get(cname).unwrap().as_ref().unwrap();
+            let item = table.get(cname).unwrap();
+            let item_interns = item.jir.interns().unwrap();
+            assert!(
+                item.refs.contains("stores_getit"),
+                "`{cname}` must record direct ref to `stores_getit`"
+            );
+            assert!(
+                f.blocks[RBlockId(0)]
+                    .all_ops()
+                    .all(|op| !matches!(op.kind, OpKind::Deref(_) | OpKind::BorrowView { .. })),
+                "`{cname}` should sweep dead static deref/borrow ops, got: {:?}",
+                f.blocks[RBlockId(0)].plain_ops
+            );
+            let direct_target = f.blocks[RBlockId(0)]
+                .all_ops()
+                .find_map(|op| match &op.kind {
+                    OpKind::Call {
+                        callee: RCallee::Direct { item, link_name },
+                        ..
+                    } => Some((*item, item_interns.str(*link_name))),
+                    _ => None,
+                });
+            assert_eq!(
+                direct_target,
+                Some((getit_id, Some("stores_getit"))),
+                "`{cname}` must devirtualize indirect LocalKey call to direct call"
+            );
+        }
+
+        // 2. Negative: `static mut` MUST NOT fold.
+        let (touched_mut, _, _) = run_case(true, false, false);
+        assert!(touched_mut.is_empty(), "mutable static must NOT fold");
+
+        // 3. Negative: escaping static pointer disqualifies folding globally.
+        let (touched_esc, _, _) = run_case(false, true, false);
+        assert!(
+            touched_esc.is_empty(),
+            "escaping fn-ptr static must NOT fold"
+        );
+
+        // 4. Negative: `is_zst_closure_receiver` target folds the read to Const(Function)
+        //    but MUST NOT devirtualize `RCallee::Indirect` to a mismatched `RCallee::Direct`!
+        let (touched_zst, _, funcs_zst) = run_case(false, false, true);
+        assert!(touched_zst.contains("caller_a"));
+        let fa = funcs_zst.get("caller_a").unwrap().as_ref().unwrap();
+        assert!(
+            fa.blocks[RBlockId(0)].all_ops().any(|op| matches!(
+                op.kind,
+                OpKind::Call {
+                    callee: RCallee::Indirect { .. },
+                    ..
+                }
+            )),
+            "zst-closure-receiver target must stay RCallee::Indirect so lowering prepends env"
+        );
     }
 }

@@ -183,11 +183,16 @@ fn expand_html_key<E: NodeExpander>(
 fn expand_html<E: NodeExpander>(el: &HtmlElement, expander: &mut E) -> TokenStream {
     let many_children = el.children.len() >= 2;
     let has_spread = el.attrs.iter().any(|a| matches!(a, HtmlAttr::Spread(_)));
-    let has_ref = has_spread
-        || el
-            .attrs
-            .iter()
-            .any(|a| matches!(a, HtmlAttr::Prop { js_name, .. } if js_name == "ref"));
+    let ref_positions: Vec<usize> = el
+        .attrs
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, a)| match a {
+            HtmlAttr::Prop { js_name, .. } if js_name == "ref" => Some(idx),
+            _ => None,
+        })
+        .collect();
+    let has_ref = has_spread || !ref_positions.is_empty();
     let (key_stmt, key_arg) = expand_html_key(el.key.as_ref(), expander);
 
     if has_spread {
@@ -210,7 +215,7 @@ fn expand_html<E: NodeExpander>(el: &HtmlElement, expander: &mut E) -> TokenStre
             &el.tag,
             quote! { #props_ident },
             many_children,
-            has_ref,
+            HtmlRefMode::Runtime,
             key_arg,
         );
         return quote! {{
@@ -222,13 +227,49 @@ fn expand_html<E: NodeExpander>(el: &HtmlElement, expander: &mut E) -> TokenStre
         }};
     }
 
+    let single_ref_pos = (ref_positions.len() == 1).then(|| ref_positions[0]);
+    let mut pre_stmts: Vec<TokenStream> = Vec::new();
     let mut entries: Vec<(&str, TokenStream)> = Vec::with_capacity(el.attrs.len() + 1);
-    for attr in &el.attrs {
+    let mut direct_el_ref: Option<Ident> = None;
+
+    for (idx, attr) in el.attrs.iter().enumerate() {
+        if single_ref_pos == Some(idx) {
+            let HtmlAttr::Prop { js_name, value } = attr else {
+                unreachable!("single_ref_pos points to a ref HtmlAttr::Prop");
+            };
+            let raw_ref = expand_html_attr_value(value, expander);
+            let ref_in = Ident::new("__mires_ref_in", Span::mixed_site());
+            let ref_prop = Ident::new("__mires_ref_prop", Span::mixed_site());
+            let el_ref = Ident::new("__mires_el_ref", Span::mixed_site());
+            pre_stmts.push(quote! {
+                let #ref_in = #raw_ref;
+                let (#ref_prop, #el_ref) =
+                    ::mires_react::__private::ref_prop_probe(&#ref_in).into_ref_pair(#ref_in);
+            });
+            entries.push((js_name, quote! { #ref_prop }));
+            direct_el_ref = Some(el_ref);
+            continue;
+        }
         match expand_html_attr(attr, expander) {
-            ExpandedHtmlAttr::Entry(js_name, val) => entries.push((js_name, val)),
+            ExpandedHtmlAttr::Entry(js_name, val) => {
+                if single_ref_pos.is_some_and(|rp| idx < rp) {
+                    let pre_ident =
+                        format_ident!("__mires_pre_prop_{idx}", span = Span::mixed_site());
+                    pre_stmts.push(quote! { let #pre_ident = #val; });
+                    entries.push((js_name, quote! { #pre_ident }));
+                } else {
+                    entries.push((js_name, val));
+                }
+            }
             ExpandedHtmlAttr::Spread(_) => unreachable!("spread handled above"),
         }
     }
+
+    let ref_mode = match direct_el_ref {
+        Some(el_ref) => HtmlRefMode::Direct(el_ref),
+        None if has_ref => HtmlRefMode::Runtime,
+        None => HtmlRefMode::None,
+    };
 
     let overflow_children = match expand_html_children(&el.children, expander) {
         ExpandedChildren::Empty => None,
@@ -241,10 +282,15 @@ fn expand_html<E: NodeExpander>(el: &HtmlElement, expander: &mut E) -> TokenStre
 
     if entries.len() <= MAX_INLINE_OBJ_ENTRIES && overflow_children.is_none() {
         let props_expr = build_obj_literal(&entries);
-        let jsx_call = emit_html_jsx_call(&el.tag, props_expr, many_children, has_ref, key_arg);
-        return match key_stmt {
-            Some(stmt) => quote! {{ #stmt #jsx_call }},
-            None => jsx_call,
+        let jsx_call = emit_html_jsx_call(&el.tag, props_expr, many_children, ref_mode, key_arg);
+        return if key_stmt.is_some() || !pre_stmts.is_empty() {
+            quote! {{
+                #key_stmt
+                #(#pre_stmts)*
+                #jsx_call
+            }}
+        } else {
+            jsx_call
         };
     }
 
@@ -263,12 +309,13 @@ fn expand_html<E: NodeExpander>(el: &HtmlElement, expander: &mut E) -> TokenStre
         &el.tag,
         quote! { #props_ident },
         many_children,
-        has_ref,
+        ref_mode,
         key_arg,
     );
 
     quote! {{
         #key_stmt
+        #(#pre_stmts)*
         let #props_ident = #init_props;
         #(#overflow_prop_stmts)*
         #overflow_children_stmt
@@ -293,36 +340,54 @@ fn expand_inline_children_array<E: NodeExpander>(
     quote! { ::mires_react::__private::#arr_fn(#(#items),*) }
 }
 
+enum HtmlRefMode {
+    None,
+    Direct(Ident),
+    Runtime,
+}
+
 fn emit_html_jsx_call(
     tag: &str,
     props_expr: TokenStream,
     many_children: bool,
-    has_ref: bool,
+    ref_mode: HtmlRefMode,
     key_arg: Option<TokenStream>,
 ) -> TokenStream {
-    match (has_ref, many_children, key_arg) {
-        (false, false, None) => quote! {
+    match (ref_mode, many_children, key_arg) {
+        (HtmlRefMode::None, false, None) => quote! {
             ::mires_react::__private::jsx_tag_unkeyed(#tag, #props_expr)
         },
-        (false, false, Some(key_expr)) => quote! {
+        (HtmlRefMode::None, false, Some(key_expr)) => quote! {
             ::mires_react::__private::jsx_tag_keyed(#tag, #props_expr, #key_expr)
         },
-        (false, true, None) => quote! {
+        (HtmlRefMode::None, true, None) => quote! {
             ::mires_react::__private::jsxs_tag_unkeyed(#tag, #props_expr)
         },
-        (false, true, Some(key_expr)) => quote! {
+        (HtmlRefMode::None, true, Some(key_expr)) => quote! {
             ::mires_react::__private::jsxs_tag_keyed(#tag, #props_expr, #key_expr)
         },
-        (true, false, None) => quote! {
+        (HtmlRefMode::Direct(el_ref), false, None) => quote! {
+            ::mires_react::__private::jsx_tag_with_ref_direct_unkeyed(#tag, #props_expr, #el_ref)
+        },
+        (HtmlRefMode::Direct(el_ref), false, Some(key_expr)) => quote! {
+            ::mires_react::__private::jsx_tag_with_ref_direct_keyed(#tag, #props_expr, #key_expr, #el_ref)
+        },
+        (HtmlRefMode::Direct(el_ref), true, None) => quote! {
+            ::mires_react::__private::jsxs_tag_with_ref_direct_unkeyed(#tag, #props_expr, #el_ref)
+        },
+        (HtmlRefMode::Direct(el_ref), true, Some(key_expr)) => quote! {
+            ::mires_react::__private::jsxs_tag_with_ref_direct_keyed(#tag, #props_expr, #key_expr, #el_ref)
+        },
+        (HtmlRefMode::Runtime, false, None) => quote! {
             ::mires_react::__private::jsx_tag_with_ref_unkeyed(#tag, #props_expr)
         },
-        (true, false, Some(key_expr)) => quote! {
+        (HtmlRefMode::Runtime, false, Some(key_expr)) => quote! {
             ::mires_react::__private::jsx_tag_with_ref_keyed(#tag, #props_expr, #key_expr)
         },
-        (true, true, None) => quote! {
+        (HtmlRefMode::Runtime, true, None) => quote! {
             ::mires_react::__private::jsxs_tag_with_ref_unkeyed(#tag, #props_expr)
         },
-        (true, true, Some(key_expr)) => quote! {
+        (HtmlRefMode::Runtime, true, Some(key_expr)) => quote! {
             ::mires_react::__private::jsxs_tag_with_ref_keyed(#tag, #props_expr, #key_expr)
         },
     }

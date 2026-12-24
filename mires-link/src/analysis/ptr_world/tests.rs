@@ -3497,9 +3497,10 @@ fn adt_field_isolates_distinct_generic_instantiations_and_unifies_same_instantia
         local_hash: 500,
     };
 
-    // Crate A interns: holds `Result<*mut u8, ()>` and `Result<&mut DirtyStruct, ()>`.
+    // Crate A interns: holds `Result<*mut u8, *mut u8>` and `Result<&mut DirtyStruct, *mut u8>`
+    // (2-pointer-field enums so `AdtField` with `type_hash` is exercised rather than the
+    // single-pointer-field enum value-flow fast path).
     let mut tt_a = build_test_types();
-    let unit_a = TypeId(9);
     let ref_dirty_a = TypeId(200);
     let res_ptr_u8_a = TypeId(201);
     let res_ref_dirty_a = TypeId(202);
@@ -3511,14 +3512,14 @@ fn adt_field_isolates_distinct_generic_instantiations_and_unifies_same_instantia
         result_def,
         &mut tt_a.interns,
         tt_a.ptr_u8,
-        unit_a,
+        tt_a.ptr_u8,
     );
     let res_dirty_desc_a = make_result_enum_desc(
         res_ref_dirty_a.0,
         result_def,
         &mut tt_a.interns,
         ref_dirty_a,
-        unit_a,
+        tt_a.ptr_u8,
     );
     tt_a.interns.types.insert(res_ptr_desc_a);
     tt_a.interns.types.insert(res_dirty_desc_a);
@@ -3561,8 +3562,13 @@ fn adt_field_isolates_distinct_generic_instantiations_and_unifies_same_instantia
         .types
         .insert(make_desc(unit_b.0, TypeKind::Tuple(Vec::new()), 0, false));
     interns_b.types.insert(ptr_desc(ptr_u8_b.0, u8_b));
-    let res_ptr_desc_b =
-        make_result_enum_desc(res_ptr_u8_b.0, result_def, &mut interns_b, ptr_u8_b, unit_b);
+    let res_ptr_desc_b = make_result_enum_desc(
+        res_ptr_u8_b.0,
+        result_def,
+        &mut interns_b,
+        ptr_u8_b,
+        ptr_u8_b,
+    );
     interns_b.types.insert(res_ptr_desc_b);
     interns_b
         .types
@@ -5699,4 +5705,2170 @@ fn typed_swap_nonoverlapping_preserves_inner_ptr_field_scalar_only_raw_alloc() {
     let heap = HeapPlan::default();
     verify_ptr_world_plan(&plan, &items, &funcs, &reach, &heap)
         .expect("typed_swap_nonoverlapping plan must pass witness verification");
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "builds synthetic JIR fixtures testing transparent field and byte-slice DerefView ptr-world classification"
+)]
+fn transparent_field_and_byte_slice_deref_view_preserves_scalar_only_raw_alloc_and_rejects_struct_field(
+) {
+    use mires_object::jir::types::{FieldIdx, TransparentField};
+
+    let mut tt = build_test_types();
+    let tag_ty = TypeId(250);
+    let ptr_tag = TypeId(251);
+    let ref_u8 = TypeId(252);
+    let slice_u8 = TypeId(253);
+    let ptr_slice_u8 = TypeId(254);
+    let tag_def = DefinitionId {
+        crate_id: 1,
+        local_hash: 250,
+    };
+    let mut tag_desc = make_struct_desc(
+        tag_ty.0,
+        tag_def,
+        &mut tt.interns,
+        "Tag",
+        vec![("0", tt.u8_ty)],
+        1,
+    );
+    tag_desc.js.is_indirect = false;
+    tag_desc.js.needs_clone = false;
+    tag_desc.js.peeled = tt.u8_ty;
+    tag_desc.js.transparent = Some(TransparentField {
+        field: FieldIdx(0),
+        ty: tt.u8_ty,
+    });
+    tt.interns.types.insert(tag_desc);
+    tt.interns.types.insert(ptr_desc(ptr_tag.0, tag_ty));
+    tt.interns.types.insert(ref_desc(ref_u8.0, tt.u8_ty));
+    let mut slice_desc = make_desc(slice_u8.0, TypeKind::Slice(tt.u8_ty), 0, true);
+    slice_desc.layout = LayoutFacts::unsized_layout(0, NonZeroU64::new(1).expect("non-zero"));
+    tt.interns.types.insert(slice_desc);
+    tt.interns.types.insert(ptr_desc(ptr_slice_u8.0, slice_u8));
+
+    let s_rust_alloc = tt
+        .interns
+        .intern_str("_RNvCs4s8WHiLhFPb_7___rustc12___rust_alloc");
+    let interns = Arc::new(tt.interns);
+
+    // Function 1 (safe): alloc(*mut u8) -> cast *mut Tag -> BorrowView [Deref, Field(0)] (&u8)
+    // AND RawParts *mut [u8] -> BorrowView [Deref, Index(idx)] (&u8).
+    // Mirrors `#[derive(PartialEq)] struct Tag(u8)` + byte-slice indexing on raw byte tables.
+    let f_safe_id = mk_item_id(160);
+    let f_safe = mk_func(
+        f_safe_id,
+        vec![tt.usize_ty],
+        tt.u8_ty,
+        vec![
+            val_def(tt.usize_ty),
+            val_def(tt.usize_ty),
+            val_def(tt.usize_ty),
+            val_def(tt.ptr_u8),
+            val_def(ptr_tag),
+            val_def(ref_u8),
+            val_def(tt.u8_ty),
+            val_def(ptr_slice_u8),
+            val_def(ref_u8),
+            val_def(tt.u8_ty),
+        ],
+        Vec::new(),
+        vec![RBlock {
+            params: vec![ValueId::new(0)],
+            plain_ops: vec![
+                mk_op(
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 32,
+                        width: IntWidth::W32,
+                    }),
+                    Some(ValueId::new(1)),
+                ),
+                mk_op(
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 8,
+                        width: IntWidth::W32,
+                    }),
+                    Some(ValueId::new(2)),
+                ),
+                mk_op(
+                    OpKind::Call {
+                        callee: RCallee::Foreign {
+                            definition: DefinitionId {
+                                crate_id: 0,
+                                local_hash: 610,
+                            },
+                            symbol: s_rust_alloc,
+                        },
+                        args: vec![ValueId::new(1), ValueId::new(2)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    Some(ValueId::new(3)),
+                ),
+                mk_op(
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId::new(3),
+                        from: tt.ptr_u8,
+                        to: ptr_tag,
+                    },
+                    Some(ValueId::new(4)),
+                ),
+                mk_op(
+                    OpKind::BorrowView {
+                        root: Root::Value(ValueId::new(4)),
+                        path: vec![
+                            Proj::Deref,
+                            Proj::Field {
+                                field: 0,
+                                ty: tt.u8_ty,
+                            },
+                        ],
+                        mutable: false,
+                    },
+                    Some(ValueId::new(5)),
+                ),
+                mk_op(OpKind::Deref(ValueId::new(5)), Some(ValueId::new(6))),
+                mk_op(
+                    OpKind::Aggregate {
+                        ty: ptr_slice_u8,
+                        variant: 0,
+                        fields: vec![ValueId::new(3), ValueId::new(1)],
+                        active_field: None,
+                    },
+                    Some(ValueId::new(7)),
+                ),
+                mk_op(
+                    OpKind::BorrowView {
+                        root: Root::Value(ValueId::new(7)),
+                        path: vec![Proj::Deref, Proj::Index(ValueId::new(0))],
+                        mutable: false,
+                    },
+                    Some(ValueId::new(8)),
+                ),
+                mk_op(OpKind::Deref(ValueId::new(8)), Some(ValueId::new(9))),
+            ],
+            term: RTerm::Return(Some(ValueId::new(9))),
+        }],
+    );
+
+    // Function 2 (unsafe): alloc(*mut u8) -> cast *mut DirtyStruct -> BorrowView [Deref, Field(0)]
+    // MUST fail closed (`scalar_only_raw_alloc == false`) and witness MUST reject corruption.
+    let f_bad_id = mk_item_id(161);
+    let f_bad = mk_func(
+        f_bad_id,
+        Vec::new(),
+        tt.u32_ty,
+        vec![
+            val_def(tt.usize_ty),
+            val_def(tt.usize_ty),
+            val_def(tt.ptr_u8),
+            val_def(tt.u8_ty),
+            val_def(tt.ptr_dirty_struct),
+            val_def(tt.ref_u32),
+            val_def(tt.u32_ty),
+        ],
+        Vec::new(),
+        vec![RBlock {
+            params: Vec::new(),
+            plain_ops: vec![
+                mk_op(
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 16,
+                        width: IntWidth::W32,
+                    }),
+                    Some(ValueId::new(0)),
+                ),
+                mk_op(
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 4,
+                        width: IntWidth::W32,
+                    }),
+                    Some(ValueId::new(1)),
+                ),
+                mk_op(
+                    OpKind::Call {
+                        callee: RCallee::Foreign {
+                            definition: DefinitionId {
+                                crate_id: 0,
+                                local_hash: 611,
+                            },
+                            symbol: s_rust_alloc,
+                        },
+                        args: vec![ValueId::new(0), ValueId::new(1)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    Some(ValueId::new(2)),
+                ),
+                mk_op(OpKind::Deref(ValueId::new(2)), Some(ValueId::new(3))),
+                mk_op(
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId::new(2),
+                        from: tt.ptr_u8,
+                        to: tt.ptr_dirty_struct,
+                    },
+                    Some(ValueId::new(4)),
+                ),
+                mk_op(
+                    OpKind::BorrowView {
+                        root: Root::Value(ValueId::new(4)),
+                        path: vec![
+                            Proj::Deref,
+                            Proj::Field {
+                                field: 0,
+                                ty: tt.u32_ty,
+                            },
+                        ],
+                        mutable: false,
+                    },
+                    Some(ValueId::new(5)),
+                ),
+                mk_op(OpKind::Deref(ValueId::new(5)), Some(ValueId::new(6))),
+            ],
+            term: RTerm::Return(Some(ValueId::new(6))),
+        }],
+    );
+
+    let mut items = BTreeMap::new();
+    let mut funcs = BTreeMap::new();
+    items.insert(
+        JsName::from("safe_tag_view"),
+        make_item("safe_tag_view", &f_safe, &interns),
+    );
+    items.insert(
+        JsName::from("bad_struct_view"),
+        make_item("bad_struct_view", &f_bad, &interns),
+    );
+    funcs.insert(JsName::from("safe_tag_view"), Ok(f_safe));
+    funcs.insert(JsName::from("bad_struct_view"), Ok(f_bad));
+    let reach: BTreeSet<JsName> = items.keys().cloned().collect();
+    let config = PtrWorldSolveConfig::from_modes(
+        true,
+        true,
+        World2Mode::Active { all_raw: false },
+        ByteViewMode::RawByteDerefs,
+        true,
+        false,
+    );
+    let plan = analyze_ptr_world(
+        &items,
+        &funcs,
+        &reach,
+        &BTreeSet::new(),
+        &PtrSkipContext::baseline(),
+        config,
+    );
+
+    let safe_site = PtrNode::AllocSite {
+        item: f_safe_id,
+        block: 0,
+        op_idx: 2,
+    };
+    let safe_s = plan.node_summary(&safe_site).expect("safe AllocSite");
+    assert!(
+        safe_s.scalar_only_raw_alloc,
+        "transparent Tag(u8).0 + byte-slice [u8][i] BorrowView must preserve scalar_only_raw_alloc: {safe_s:?}"
+    );
+
+    let bad_site = PtrNode::AllocSite {
+        item: f_bad_id,
+        block: 0,
+        op_idx: 2,
+    };
+    let bad_s = plan.node_summary(&bad_site).expect("bad AllocSite");
+    assert!(
+        !bad_s.scalar_only_raw_alloc,
+        "non-transparent DirtyStruct field BorrowView must fail closed: {bad_s:?}"
+    );
+
+    let heap = HeapPlan::default();
+    verify_ptr_world_plan(&plan, &items, &funcs, &reach, &heap)
+        .expect("transparent/byte-slice deref view plan must pass witness verification");
+
+    let mut corrupted = plan;
+    let bad_cid = corrupted.component_of(&bad_site).unwrap();
+    corrupted.components[bad_cid].scalar_only_raw_alloc = true;
+    assert!(
+        verify_ptr_world_plan(&corrupted, &items, &funcs, &reach, &heap).is_err(),
+        "corrupted scalar_only_raw_alloc on non-transparent struct field view must be rejected"
+    );
+}
+
+#[test]
+fn byte_deref_plus_byte_to_wide_cast_promotes_to_world2_linear_and_round_trips_wire() {
+    let mut tt = build_test_types();
+    let u64_ty = TypeId(260);
+    let ptr_u64 = TypeId(261);
+    tt.interns.types.insert(make_desc(
+        u64_ty.0,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W64,
+        },
+        8,
+        false,
+    ));
+    tt.interns.types.insert(ptr_desc(ptr_u64.0, u64_ty));
+    let s_rust_alloc = tt
+        .interns
+        .intern_str("_RNvCs4s8WHiLhFPb_7___rustc12___rust_alloc");
+    let interns = Arc::new(tt.interns);
+
+    // Pure raw byte-slab allocation (align = 8, NOT over-aligned): writes control byte (`u8`)
+    // AND reads/writes wide scalar (`u64`) via `*mut u8 -> *mut u64` (no W1 source, no wide->byte).
+    let f_id = mk_item_id(162);
+    let f = mk_func(
+        f_id,
+        vec![u64_ty],
+        u64_ty,
+        vec![
+            val_def(u64_ty),
+            val_def(tt.usize_ty),
+            val_def(tt.usize_ty),
+            val_def(tt.ptr_u8),
+            val_def(tt.u8_ty),
+            val_def(ptr_u64),
+            val_def(u64_ty),
+        ],
+        Vec::new(),
+        vec![RBlock {
+            params: vec![ValueId::new(0)],
+            plain_ops: vec![
+                mk_op(
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 128,
+                        width: IntWidth::W32,
+                    }),
+                    Some(ValueId::new(1)),
+                ),
+                mk_op(
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 8,
+                        width: IntWidth::W32,
+                    }),
+                    Some(ValueId::new(2)),
+                ),
+                mk_op(
+                    OpKind::Call {
+                        callee: RCallee::Foreign {
+                            definition: DefinitionId {
+                                crate_id: 0,
+                                local_hash: 612,
+                            },
+                            symbol: s_rust_alloc,
+                        },
+                        args: vec![ValueId::new(1), ValueId::new(2)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    Some(ValueId::new(3)),
+                ),
+                mk_op(
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 0xff,
+                        width: IntWidth::W8,
+                    }),
+                    Some(ValueId::new(4)),
+                ),
+                mk_op(
+                    OpKind::StoreThrough {
+                        ptr: ValueId::new(3),
+                        v: ValueId::new(4),
+                    },
+                    None,
+                ),
+                mk_op(
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId::new(3),
+                        from: tt.ptr_u8,
+                        to: ptr_u64,
+                    },
+                    Some(ValueId::new(5)),
+                ),
+                mk_op(
+                    OpKind::StoreThrough {
+                        ptr: ValueId::new(5),
+                        v: ValueId::new(0),
+                    },
+                    None,
+                ),
+                mk_op(OpKind::Deref(ValueId::new(5)), Some(ValueId::new(6))),
+            ],
+            term: RTerm::Return(Some(ValueId::new(6))),
+        }],
+    );
+
+    let mut items = BTreeMap::new();
+    let mut funcs = BTreeMap::new();
+    items.insert(
+        JsName::from("byte_slab_w2"),
+        make_item("byte_slab_w2", &f, &interns),
+    );
+    funcs.insert(JsName::from("byte_slab_w2"), Ok(f));
+    let reach: BTreeSet<JsName> = items.keys().cloned().collect();
+    let skip = PtrSkipContext::baseline();
+    let config = PtrWorldSolveConfig::from_modes(
+        true,
+        true,
+        World2Mode::Off,
+        ByteViewMode::RawByteDerefs,
+        true,
+        false,
+    );
+
+    // Verify ThinLTO wire round-trip preserves `HAS_BYTE_TO_WIDE_CAST` bit-for-bit.
+    let part = extract_partition_ptr_world(&items, &funcs, &reach, &BTreeSet::new(), &skip);
+    let wire = part.to_wire_bytes();
+    let decoded = PtrWorldPartitionSummary::from_wire_bytes(&wire).expect("valid wire");
+    let thin_plan = solve_ptr_world(&decoded, config);
+    let mono_plan = analyze_ptr_world(&items, &funcs, &reach, &BTreeSet::new(), &skip, config);
+    assert_eq!(mono_plan.components, thin_plan.components);
+
+    let site = PtrNode::AllocSite {
+        item: f_id,
+        block: 0,
+        op_idx: 2,
+    };
+    let s = thin_plan.node_summary(&site).expect("byte_slab AllocSite");
+    assert_eq!(
+        s.world,
+        PtrWorldKind::World2Linear,
+        "align=8 raw alloc with byte deref + byte->wide cast must promote to World2Linear: {s:?}"
+    );
+    assert!(thin_plan.any_world2_linear());
+
+    let heap = HeapPlan::default();
+    verify_ptr_world_plan(&thin_plan, &items, &funcs, &reach, &heap)
+        .expect("byte-slab World2Linear plan must pass witness verification");
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end SSA fixture exercising thin Direct RawParts W2 promotion plus fat-slice and arg-escape fail-closed cases"
+)]
+fn direct_raw_parts_thin_helper_stays_world2_linear_and_fat_or_escaping_fails_closed() {
+    let mut tt = build_test_types();
+    let u64_ty = TypeId(270);
+    let ptr_u64 = TypeId(271);
+    let slice_u8 = TypeId(272);
+    let ptr_slice_u8 = TypeId(273);
+    let unit_ty = TypeId(274);
+    tt.interns.types.insert(make_desc(
+        u64_ty.0,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W64,
+        },
+        8,
+        false,
+    ));
+    tt.interns.types.insert(ptr_desc(ptr_u64.0, u64_ty));
+    // Non-byte fat slice (`*mut [u64]`) must fail closed out of World2Linear (raw byte slices
+    // `*mut [u8]` are explicitly supported for World-2 linear allocators).
+    tt.interns
+        .types
+        .insert(make_desc(slice_u8.0, TypeKind::Slice(u64_ty), 0, true));
+    tt.interns.types.insert(ptr_desc(ptr_slice_u8.0, slice_u8));
+    tt.interns
+        .types
+        .insert(make_desc(unit_ty.0, TypeKind::Tuple(Vec::new()), 0, true));
+    let s_rust_alloc = tt
+        .interns
+        .intern_str("_RNvCs4s8WHiLhFPb_7___rustc12___rust_alloc");
+    let s_thin_step = tt.interns.intern_str("thin_step");
+    let s_make_fat = tt.interns.intern_str("make_fat_slice");
+    let s_escape_second = tt.interns.intern_str("escape_second");
+    let s_ext_sink = tt.interns.intern_str("ext_raw_sink");
+    let interns = Arc::new(tt.interns);
+
+    // Helper A: pure thin raw-pointer helper (`fn thin_step(p: *mut u8, off: usize) -> *mut u8`).
+    let thin_step_id = mk_item_id(170);
+    let f_thin_step = mk_func(
+        thin_step_id,
+        vec![tt.ptr_u8, tt.usize_ty],
+        tt.ptr_u8,
+        vec![val_def(tt.ptr_u8), val_def(tt.usize_ty), val_def(tt.ptr_u8)],
+        Vec::new(),
+        vec![RBlock {
+            params: vec![ValueId::new(0), ValueId::new(1)],
+            plain_ops: vec![mk_op(
+                OpKind::Binary {
+                    op: BinaryOp::Offset,
+                    l: ValueId::new(0),
+                    r: ValueId::new(1),
+                    ty: tt.ptr_u8,
+                },
+                Some(ValueId::new(2)),
+            )],
+            term: RTerm::Return(Some(ValueId::new(2))),
+        }],
+    );
+
+    // Caller A (positive): raw alloc -> byte store -> Direct RawParts thin_step -> *mut u64 read.
+    let caller_ok_id = mk_item_id(171);
+    let f_caller_ok = mk_func(
+        caller_ok_id,
+        vec![tt.usize_ty],
+        u64_ty,
+        vec![
+            val_def(tt.usize_ty),
+            val_def(tt.usize_ty),
+            val_def(tt.usize_ty),
+            val_def(tt.ptr_u8),
+            val_def(tt.u8_ty),
+            val_def(tt.ptr_u8),
+            val_def(ptr_u64),
+            val_def(u64_ty),
+        ],
+        Vec::new(),
+        vec![RBlock {
+            params: vec![ValueId::new(0)],
+            plain_ops: vec![
+                mk_op(
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 64,
+                        width: IntWidth::W32,
+                    }),
+                    Some(ValueId::new(1)),
+                ),
+                mk_op(
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 8,
+                        width: IntWidth::W32,
+                    }),
+                    Some(ValueId::new(2)),
+                ),
+                mk_op(
+                    OpKind::Call {
+                        callee: RCallee::Foreign {
+                            definition: DefinitionId {
+                                crate_id: 0,
+                                local_hash: 620,
+                            },
+                            symbol: s_rust_alloc,
+                        },
+                        args: vec![ValueId::new(1), ValueId::new(2)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    Some(ValueId::new(3)),
+                ),
+                mk_op(
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 0xff,
+                        width: IntWidth::W8,
+                    }),
+                    Some(ValueId::new(4)),
+                ),
+                mk_op(
+                    OpKind::StoreThrough {
+                        ptr: ValueId::new(3),
+                        v: ValueId::new(4),
+                    },
+                    None,
+                ),
+                mk_op(
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: thin_step_id,
+                            link_name: s_thin_step,
+                        },
+                        args: vec![ValueId::new(3), ValueId::new(0)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::RawParts,
+                    },
+                    Some(ValueId::new(5)),
+                ),
+                mk_op(
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId::new(5),
+                        from: tt.ptr_u8,
+                        to: ptr_u64,
+                    },
+                    Some(ValueId::new(6)),
+                ),
+                mk_op(OpKind::Deref(ValueId::new(6)), Some(ValueId::new(7))),
+            ],
+            term: RTerm::Return(Some(ValueId::new(7))),
+        }],
+    );
+
+    // Helper B: fat slice return (`fn make_fat_slice(p: *mut u8, n: usize) -> *mut [u8]`).
+    let make_fat_id = mk_item_id(172);
+    let f_make_fat = mk_func(
+        make_fat_id,
+        vec![tt.ptr_u8, tt.usize_ty],
+        ptr_slice_u8,
+        vec![
+            val_def(tt.ptr_u8),
+            val_def(tt.usize_ty),
+            val_def(ptr_slice_u8),
+        ],
+        Vec::new(),
+        vec![RBlock {
+            params: vec![ValueId::new(0), ValueId::new(1)],
+            plain_ops: vec![mk_op(
+                OpKind::Aggregate {
+                    ty: ptr_slice_u8,
+                    variant: 0,
+                    fields: vec![ValueId::new(0), ValueId::new(1)],
+                    active_field: None,
+                },
+                Some(ValueId::new(2)),
+            )],
+            term: RTerm::Return(Some(ValueId::new(2))),
+        }],
+    );
+
+    // Caller B (negative): raw alloc flowing through fat-slice Direct RawParts must fail closed.
+    let caller_fat_id = mk_item_id(173);
+    let f_caller_fat = mk_func(
+        caller_fat_id,
+        vec![tt.usize_ty],
+        u64_ty,
+        vec![
+            val_def(tt.usize_ty),
+            val_def(tt.usize_ty),
+            val_def(tt.usize_ty),
+            val_def(tt.ptr_u8),
+            val_def(tt.u8_ty),
+            val_def(ptr_slice_u8),
+            val_def(ptr_u64),
+            val_def(u64_ty),
+        ],
+        Vec::new(),
+        vec![RBlock {
+            params: vec![ValueId::new(0)],
+            plain_ops: vec![
+                mk_op(
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 64,
+                        width: IntWidth::W32,
+                    }),
+                    Some(ValueId::new(1)),
+                ),
+                mk_op(
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 8,
+                        width: IntWidth::W32,
+                    }),
+                    Some(ValueId::new(2)),
+                ),
+                mk_op(
+                    OpKind::Call {
+                        callee: RCallee::Foreign {
+                            definition: DefinitionId {
+                                crate_id: 0,
+                                local_hash: 621,
+                            },
+                            symbol: s_rust_alloc,
+                        },
+                        args: vec![ValueId::new(1), ValueId::new(2)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    Some(ValueId::new(3)),
+                ),
+                mk_op(
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 0xff,
+                        width: IntWidth::W8,
+                    }),
+                    Some(ValueId::new(4)),
+                ),
+                mk_op(
+                    OpKind::StoreThrough {
+                        ptr: ValueId::new(3),
+                        v: ValueId::new(4),
+                    },
+                    None,
+                ),
+                mk_op(
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: make_fat_id,
+                            link_name: s_make_fat,
+                        },
+                        args: vec![ValueId::new(3), ValueId::new(1)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::RawParts,
+                    },
+                    Some(ValueId::new(5)),
+                ),
+                mk_op(
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId::new(3),
+                        from: tt.ptr_u8,
+                        to: ptr_u64,
+                    },
+                    Some(ValueId::new(6)),
+                ),
+                mk_op(OpKind::Deref(ValueId::new(6)), Some(ValueId::new(7))),
+            ],
+            term: RTerm::Return(Some(ValueId::new(7))),
+        }],
+    );
+
+    // Helper C: escapes arg 1 (`*mut u8`) to a Foreign sink.
+    let escape_second_id = mk_item_id(174);
+    let f_escape_second = mk_func(
+        escape_second_id,
+        vec![tt.usize_ty, tt.ptr_u8],
+        unit_ty,
+        vec![val_def(tt.usize_ty), val_def(tt.ptr_u8)],
+        Vec::new(),
+        vec![RBlock {
+            params: vec![ValueId::new(0), ValueId::new(1)],
+            plain_ops: vec![mk_op(
+                OpKind::Call {
+                    callee: RCallee::Foreign {
+                        definition: DefinitionId {
+                            crate_id: 0,
+                            local_hash: 622,
+                        },
+                        symbol: s_ext_sink,
+                    },
+                    args: vec![ValueId::new(1)],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                None,
+            )],
+            term: RTerm::Return(None),
+        }],
+    );
+
+    // Caller C (negative): passes raw alloc as `args[1]` into Direct RawParts `escape_second`.
+    // Must connect `FnParam(1)` and fail closed out of World2Linear!
+    let caller_esc_id = mk_item_id(175);
+    let f_caller_esc = mk_func(
+        caller_esc_id,
+        vec![tt.usize_ty],
+        u64_ty,
+        vec![
+            val_def(tt.usize_ty),
+            val_def(tt.usize_ty),
+            val_def(tt.usize_ty),
+            val_def(tt.ptr_u8),
+            val_def(tt.u8_ty),
+            val_def(ptr_u64),
+            val_def(u64_ty),
+        ],
+        Vec::new(),
+        vec![RBlock {
+            params: vec![ValueId::new(0)],
+            plain_ops: vec![
+                mk_op(
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 64,
+                        width: IntWidth::W32,
+                    }),
+                    Some(ValueId::new(1)),
+                ),
+                mk_op(
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 8,
+                        width: IntWidth::W32,
+                    }),
+                    Some(ValueId::new(2)),
+                ),
+                mk_op(
+                    OpKind::Call {
+                        callee: RCallee::Foreign {
+                            definition: DefinitionId {
+                                crate_id: 0,
+                                local_hash: 623,
+                            },
+                            symbol: s_rust_alloc,
+                        },
+                        args: vec![ValueId::new(1), ValueId::new(2)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    Some(ValueId::new(3)),
+                ),
+                mk_op(
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 0xff,
+                        width: IntWidth::W8,
+                    }),
+                    Some(ValueId::new(4)),
+                ),
+                mk_op(
+                    OpKind::StoreThrough {
+                        ptr: ValueId::new(3),
+                        v: ValueId::new(4),
+                    },
+                    None,
+                ),
+                mk_op(
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: escape_second_id,
+                            link_name: s_escape_second,
+                        },
+                        args: vec![ValueId::new(0), ValueId::new(3)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::RawParts,
+                    },
+                    None,
+                ),
+                mk_op(
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId::new(3),
+                        from: tt.ptr_u8,
+                        to: ptr_u64,
+                    },
+                    Some(ValueId::new(5)),
+                ),
+                mk_op(OpKind::Deref(ValueId::new(5)), Some(ValueId::new(6))),
+            ],
+            term: RTerm::Return(Some(ValueId::new(6))),
+        }],
+    );
+
+    let mut items = BTreeMap::new();
+    let mut funcs = BTreeMap::new();
+    for (name, f) in [
+        ("thin_step", f_thin_step),
+        ("caller_ok", f_caller_ok),
+        ("make_fat_slice", f_make_fat),
+        ("caller_fat", f_caller_fat),
+        ("escape_second", f_escape_second),
+        ("caller_esc", f_caller_esc),
+    ] {
+        items.insert(JsName::from(name), make_item(name, &f, &interns));
+        funcs.insert(JsName::from(name), Ok(f));
+    }
+    let reach: BTreeSet<JsName> = items.keys().cloned().collect();
+    let skip = PtrSkipContext::baseline();
+    let config = PtrWorldSolveConfig::from_modes(
+        true,
+        true,
+        World2Mode::Off,
+        ByteViewMode::RawByteDerefs,
+        true,
+        false,
+    );
+
+    let part = extract_partition_ptr_world(&items, &funcs, &reach, &BTreeSet::new(), &skip);
+    let wire = part.to_wire_bytes();
+    let decoded = PtrWorldPartitionSummary::from_wire_bytes(&wire).expect("valid wire");
+    let thin_plan = solve_ptr_world(&decoded, config);
+    let mono_plan = analyze_ptr_world(&items, &funcs, &reach, &BTreeSet::new(), &skip, config);
+    assert_eq!(mono_plan.components, thin_plan.components);
+
+    let s_ok = thin_plan
+        .node_summary(&PtrNode::AllocSite {
+            item: caller_ok_id,
+            block: 0,
+            op_idx: 2,
+        })
+        .expect("caller_ok AllocSite");
+    assert_eq!(
+        s_ok.world,
+        PtrWorldKind::World2Linear,
+        "thin Direct RawParts helper must allow World2Linear: {s_ok:?}"
+    );
+    let s_step_ret = thin_plan
+        .node_summary(&PtrNode::FnRet { item: thin_step_id })
+        .expect("thin_step FnRet");
+    assert_eq!(s_step_ret.world, PtrWorldKind::World2Linear);
+
+    let s_fat = thin_plan
+        .node_summary(&PtrNode::AllocSite {
+            item: caller_fat_id,
+            block: 0,
+            op_idx: 2,
+        })
+        .expect("caller_fat AllocSite");
+    assert_ne!(
+        s_fat.world,
+        PtrWorldKind::World2Linear,
+        "fat-slice Direct RawParts return must fail closed out of World2Linear: {s_fat:?}"
+    );
+
+    let s_esc = thin_plan
+        .node_summary(&PtrNode::AllocSite {
+            item: caller_esc_id,
+            block: 0,
+            op_idx: 2,
+        })
+        .expect("caller_esc AllocSite");
+    assert_ne!(
+        s_esc.world,
+        PtrWorldKind::World2Linear,
+        "Direct RawParts call escaping args[1] must fail closed out of World2Linear: {s_esc:?}"
+    );
+
+    let heap = HeapPlan::default();
+    verify_ptr_world_plan(&thin_plan, &items, &funcs, &reach, &heap)
+        .expect("Direct RawParts World2/fail-closed plan must pass witness verification");
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end SSA fixture mirroring Global::allocate + RawTableInner with EMPTY_GROUP static across Direct RawParts FnRet"
+)]
+fn direct_raw_parts_allocator_connects_fn_ret_for_scalar_only_raw_alloc() {
+    let mut tt = build_test_types();
+    let u64_ty = TypeId(280);
+    let ptr_u64 = TypeId(281);
+    let slice_u8 = TypeId(282);
+    let ptr_slice_u8 = TypeId(283);
+    let arr_u8_16 = TypeId(284);
+    let ref_arr_u8_16 = TypeId(285);
+    tt.interns.types.insert(make_desc(
+        u64_ty.0,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W64,
+        },
+        8,
+        false,
+    ));
+    tt.interns.types.insert(ptr_desc(ptr_u64.0, u64_ty));
+    // Non-byte fat slice (`*mut [u64]`) must fail closed out of World2Linear (raw byte slices
+    // `*mut [u8]` are explicitly supported for World-2 linear allocators).
+    tt.interns
+        .types
+        .insert(make_desc(slice_u8.0, TypeKind::Slice(u64_ty), 0, true));
+    tt.interns.types.insert(ptr_desc(ptr_slice_u8.0, slice_u8));
+    tt.interns.types.insert(make_desc(
+        arr_u8_16.0,
+        TypeKind::Array {
+            element: tt.u8_ty,
+            length: 16,
+        },
+        16,
+        true,
+    ));
+    tt.interns
+        .types
+        .insert(ref_desc(ref_arr_u8_16.0, arr_u8_16));
+    let s_rust_alloc = tt
+        .interns
+        .intern_str("_RNvCs4s8WHiLhFPb_7___rustc12___rust_alloc");
+    let s_global_alloc = tt.interns.intern_str("global_allocate");
+    let s_empty_group = tt.interns.intern_str("EMPTY_GROUP");
+    let interns = Arc::new(tt.interns);
+
+    // Helper: mirrors `Global::allocate(size, align) -> *mut [u8]` (returns fat byte slice,
+    // no derefs inside the allocator wrapper itself).
+    let alloc_fn_id = mk_item_id(180);
+    let f_alloc = mk_func(
+        alloc_fn_id,
+        vec![tt.usize_ty, tt.usize_ty],
+        ptr_slice_u8,
+        vec![
+            val_def(tt.usize_ty),
+            val_def(tt.usize_ty),
+            val_def(tt.ptr_u8),
+            val_def(ptr_slice_u8),
+        ],
+        Vec::new(),
+        vec![RBlock {
+            params: vec![ValueId::new(0), ValueId::new(1)],
+            plain_ops: vec![
+                mk_op(
+                    OpKind::Call {
+                        callee: RCallee::Foreign {
+                            definition: DefinitionId {
+                                crate_id: 0,
+                                local_hash: 630,
+                            },
+                            symbol: s_rust_alloc,
+                        },
+                        args: vec![ValueId::new(0), ValueId::new(1)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    Some(ValueId::new(2)),
+                ),
+                mk_op(
+                    OpKind::Aggregate {
+                        ty: ptr_slice_u8,
+                        variant: 0,
+                        fields: vec![ValueId::new(2), ValueId::new(0)],
+                        active_field: None,
+                    },
+                    Some(ValueId::new(3)),
+                ),
+            ],
+            term: RTerm::Return(Some(ValueId::new(3))),
+        }],
+    );
+
+    // Caller: mirrors `RawTableInner::new_uninitialized` calling `Global::allocate` via Direct
+    // `CallSemantic::RawParts`, mixing with `EMPTY_GROUP` static, and reading `u8` + `u64`.
+    let table_id = mk_item_id(181);
+    let f_table = mk_func(
+        table_id,
+        vec![tt.usize_ty],
+        u64_ty,
+        vec![
+            val_def(tt.usize_ty),   // 0: cond
+            val_def(tt.usize_ty),   // 1: sz
+            val_def(tt.usize_ty),   // 2: align
+            val_def(ptr_slice_u8),  // 3: slice from global_allocate
+            val_def(tt.ptr_u8),     // 4: thin data ptr
+            val_def(ref_arr_u8_16), // 5: EMPTY_GROUP static
+            val_def(tt.ptr_u8),     // 6: static as *mut u8
+            val_def(tt.ptr_u8),     // 7: merged ctrl ptr
+            val_def(tt.u8_ty),      // 8: ctrl byte load
+            val_def(ptr_u64),       // 9: group u64 ptr
+            val_def(u64_ty),        // 10: group u64 load
+        ],
+        Vec::new(),
+        vec![
+            RBlock {
+                params: vec![ValueId::new(0)],
+                plain_ops: vec![
+                    mk_op(
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 64,
+                            width: IntWidth::W32,
+                        }),
+                        Some(ValueId::new(1)),
+                    ),
+                    mk_op(
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 8,
+                            width: IntWidth::W32,
+                        }),
+                        Some(ValueId::new(2)),
+                    ),
+                ],
+                term: RTerm::Switch {
+                    scrut: ValueId::new(0),
+                    scrut_ty: tt.usize_ty,
+                    cases: vec![SwitchCase {
+                        value: 0,
+                        target: BlockTarget {
+                            block: RBlockId::new(1),
+                            args: Vec::new(),
+                        },
+                    }],
+                    default: BlockTarget {
+                        block: RBlockId::new(2),
+                        args: Vec::new(),
+                    },
+                },
+            },
+            RBlock {
+                params: Vec::new(),
+                plain_ops: vec![
+                    mk_op(
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: alloc_fn_id,
+                                link_name: s_global_alloc,
+                            },
+                            args: vec![ValueId::new(1), ValueId::new(2)],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::RawParts,
+                        },
+                        Some(ValueId::new(3)),
+                    ),
+                    mk_op(
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId::new(3),
+                            from: ptr_slice_u8,
+                            to: tt.ptr_u8,
+                        },
+                        Some(ValueId::new(4)),
+                    ),
+                ],
+                term: RTerm::Goto(BlockTarget {
+                    block: RBlockId::new(3),
+                    args: vec![ValueId::new(4)],
+                }),
+            },
+            RBlock {
+                params: Vec::new(),
+                plain_ops: vec![
+                    mk_op(
+                        OpKind::Const(ConstTree::Global {
+                            target: GlobalReference::Static(StaticRef {
+                                definition: DefinitionId {
+                                    crate_id: 0,
+                                    local_hash: 631,
+                                },
+                                link_name: s_empty_group,
+                            }),
+                            offset: 0,
+                        }),
+                        Some(ValueId::new(5)),
+                    ),
+                    mk_op(
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId::new(5),
+                            from: ref_arr_u8_16,
+                            to: tt.ptr_u8,
+                        },
+                        Some(ValueId::new(6)),
+                    ),
+                ],
+                term: RTerm::Goto(BlockTarget {
+                    block: RBlockId::new(3),
+                    args: vec![ValueId::new(6)],
+                }),
+            },
+            RBlock {
+                params: vec![ValueId::new(7)],
+                plain_ops: vec![
+                    mk_op(OpKind::Deref(ValueId::new(7)), Some(ValueId::new(8))),
+                    mk_op(
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId::new(7),
+                            from: tt.ptr_u8,
+                            to: ptr_u64,
+                        },
+                        Some(ValueId::new(9)),
+                    ),
+                    mk_op(OpKind::Deref(ValueId::new(9)), Some(ValueId::new(10))),
+                ],
+                term: RTerm::Return(Some(ValueId::new(10))),
+            },
+        ],
+    );
+
+    let mut items = BTreeMap::new();
+    let mut funcs = BTreeMap::new();
+    items.insert(
+        JsName::from("global_allocate"),
+        make_item("global_allocate", &f_alloc, &interns),
+    );
+    funcs.insert(JsName::from("global_allocate"), Ok(f_alloc));
+    items.insert(
+        JsName::from("table_new"),
+        make_item("table_new", &f_table, &interns),
+    );
+    funcs.insert(JsName::from("table_new"), Ok(f_table));
+    let reach: BTreeSet<JsName> = items.keys().cloned().collect();
+    let skip = PtrSkipContext::baseline();
+    let config = PtrWorldSolveConfig::from_modes(
+        true,
+        true,
+        World2Mode::Off,
+        ByteViewMode::RawByteDerefs,
+        true,
+        false,
+    );
+
+    let part = extract_partition_ptr_world(&items, &funcs, &reach, &BTreeSet::new(), &skip);
+    let wire = part.to_wire_bytes();
+    let decoded = PtrWorldPartitionSummary::from_wire_bytes(&wire).expect("valid wire");
+    let thin_plan = solve_ptr_world(&decoded, config);
+    let mono_plan = analyze_ptr_world(&items, &funcs, &reach, &BTreeSet::new(), &skip, config);
+    assert_eq!(mono_plan.components, thin_plan.components);
+
+    let alloc_site = PtrNode::AllocSite {
+        item: alloc_fn_id,
+        block: 0,
+        op_idx: 0,
+    };
+    let s = thin_plan
+        .node_summary(&alloc_site)
+        .expect("global_allocate AllocSite");
+    assert_ne!(
+        s.world,
+        PtrWorldKind::World2Linear,
+        "fat slice + EMPTY_GROUP static must stay out of World2Linear: {s:?}"
+    );
+    assert!(
+        s.scalar_only_raw_alloc,
+        "connecting Direct RawParts FnRet must promote global_allocate AllocSite to scalar_only_raw_alloc: {s:?}"
+    );
+
+    let heap = HeapPlan::default();
+    verify_ptr_world_plan(&thin_plan, &items, &funcs, &reach, &heap)
+        .expect("Global::allocate + RawTableInner plan must pass witness verification");
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end World2Linear test for W2Static + ConstSlot + mixed-W1 fail-closed + ThinLTO parity + witness verification"
+)]
+fn w2_static_and_const_slot_allow_world2_linear_and_fail_closed_when_mixed_with_world1() {
+    use mires_object::jir::semantic::{GlobalReference, StaticBody, StaticRef};
+
+    let mut tt = build_test_types();
+    let u64_ty = TypeId(310);
+    let ptr_u64 = TypeId(311);
+    let arr16_u8 = TypeId(312);
+    let ref_arr16_u8 = TypeId(313);
+    tt.interns.types.insert(make_desc(
+        u64_ty.0,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W64,
+        },
+        8,
+        false,
+    ));
+    tt.interns.types.insert(ptr_desc(ptr_u64.0, u64_ty));
+    tt.interns.types.insert(make_desc(
+        arr16_u8.0,
+        TypeKind::Array {
+            element: tt.u8_ty,
+            length: 16,
+        },
+        16,
+        true,
+    ));
+    tt.interns.types.insert(ref_desc(ref_arr16_u8.0, arr16_u8));
+
+    let s_rust_alloc = tt
+        .interns
+        .intern_str("_RNvCs4s8WHiLhFPb_7___rustc12___rust_alloc");
+    let s_empty_w2 = tt.interns.intern_str("EMPTY_W2_GROUP");
+    let s_empty_mixed = tt.interns.intern_str("EMPTY_MIXED_GROUP");
+    let interns = Arc::new(tt.interns);
+
+    let make_static_item = |name: &str, def_hash: u64, mutable: bool| -> LinkItem {
+        let init = ConstTree::Aggregate(
+            (0..16)
+                .map(|_| ConstTree::Scalar {
+                    bits: 0xff,
+                    width: IntWidth::W8,
+                })
+                .collect(),
+        );
+        let item_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 9,
+                local_hash: def_hash,
+            },
+            instantiation: 0,
+        };
+        let sb = StaticBody {
+            item: item_id,
+            ty: arr16_u8,
+            mutable,
+            init,
+        };
+        let summary = mires_object::jir::summary::ItemSummary::synthetic_available(
+            JsName::from(name),
+            Some(item_id),
+        );
+        LinkItem {
+            name: JsName::from(name),
+            kind: ItemKind::Static,
+            js: String::new(),
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: Linkage::internal(),
+            debug_path: name.to_owned(),
+            crate_name: "test".to_owned(),
+            map: ItemMap::default(),
+            dts: None,
+            optimization: OptimizationInfo::default(),
+            allocator_provider: AllocatorProvider::Default,
+            synthesized: None,
+            jir: LinkJir::from_decoded(
+                summary,
+                Body::Static(sb),
+                mires_object::jir::origin::OriginTable::empty(mires_object::jir::interns::StrId(0)),
+                Arc::clone(&interns),
+            ),
+        }
+    };
+
+    // Pure World-2 consumer: merges `EMPTY_W2_GROUP` static + `ConstSlot` + raw alloc -> byte + u64 read.
+    let pure_fn_id = mk_item_id(210);
+    let f_pure = mk_func(
+        pure_fn_id,
+        vec![tt.usize_ty],
+        u64_ty,
+        vec![
+            val_def(tt.usize_ty), // 0: cond
+            val_def(tt.usize_ty), // 1: size
+            val_def(tt.usize_ty), // 2: align
+            val_def(tt.ptr_u8),   // 3: alloc ptr
+            val_def(tt.ptr_u8),   // 4: static ptr
+            val_def(tt.ptr_u8),   // 5: const_slot ptr
+            val_def(tt.ptr_u8),   // 6: merged phi
+            val_def(tt.u8_ty),    // 7: byte read
+            val_def(ptr_u64),     // 8: cast *mut u64
+            val_def(u64_ty),      // 9: u64 read
+        ],
+        Vec::new(),
+        vec![
+            RBlock {
+                params: vec![ValueId::new(0)],
+                plain_ops: vec![
+                    mk_op(
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 64,
+                            width: IntWidth::W32,
+                        }),
+                        Some(ValueId::new(1)),
+                    ),
+                    mk_op(
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 8,
+                            width: IntWidth::W32,
+                        }),
+                        Some(ValueId::new(2)),
+                    ),
+                    mk_op(
+                        OpKind::Call {
+                            callee: RCallee::Foreign {
+                                definition: DefinitionId {
+                                    crate_id: 0,
+                                    local_hash: 701,
+                                },
+                                symbol: s_rust_alloc,
+                            },
+                            args: vec![ValueId::new(1), ValueId::new(2)],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                        Some(ValueId::new(3)),
+                    ),
+                    mk_op(
+                        OpKind::Const(ConstTree::Global {
+                            target: GlobalReference::Static(StaticRef {
+                                definition: DefinitionId {
+                                    crate_id: 9,
+                                    local_hash: 710,
+                                },
+                                link_name: s_empty_w2,
+                            }),
+                            offset: 0,
+                        }),
+                        Some(ValueId::new(4)),
+                    ),
+                    mk_op(
+                        OpKind::Const(ConstTree::ConstSlot {
+                            elements: (0..16)
+                                .map(|_| ConstTree::Scalar {
+                                    bits: 0xff,
+                                    width: IntWidth::W8,
+                                })
+                                .collect(),
+                            index: 0,
+                        }),
+                        Some(ValueId::new(5)),
+                    ),
+                ],
+                term: RTerm::Switch {
+                    scrut: ValueId::new(0),
+                    scrut_ty: tt.usize_ty,
+                    cases: vec![
+                        SwitchCase {
+                            value: 0,
+                            target: BlockTarget {
+                                block: RBlockId::new(1),
+                                args: vec![ValueId::new(4)],
+                            },
+                        },
+                        SwitchCase {
+                            value: 1,
+                            target: BlockTarget {
+                                block: RBlockId::new(1),
+                                args: vec![ValueId::new(5)],
+                            },
+                        },
+                    ],
+                    default: BlockTarget {
+                        block: RBlockId::new(1),
+                        args: vec![ValueId::new(3)],
+                    },
+                },
+            },
+            RBlock {
+                params: vec![ValueId::new(6)],
+                plain_ops: vec![
+                    mk_op(OpKind::Deref(ValueId::new(6)), Some(ValueId::new(7))),
+                    mk_op(
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId::new(6),
+                            from: tt.ptr_u8,
+                            to: ptr_u64,
+                        },
+                        Some(ValueId::new(8)),
+                    ),
+                    mk_op(OpKind::Deref(ValueId::new(8)), Some(ValueId::new(9))),
+                ],
+                term: RTerm::Return(Some(ValueId::new(9))),
+            },
+        ],
+    );
+
+    // Mixed static consumer: merges `EMPTY_MIXED_GROUP` with a World-1 stack local -> MUST fail closed!
+    let mixed_fn_id = mk_item_id(211);
+    let f_mixed = mk_func(
+        mixed_fn_id,
+        vec![tt.usize_ty, tt.u8_ty],
+        u64_ty,
+        vec![
+            val_def(tt.usize_ty), // 0: cond
+            val_def(tt.u8_ty),    // 1: stack byte
+            val_def(tt.usize_ty), // 2: size
+            val_def(tt.usize_ty), // 3: align
+            val_def(tt.ptr_u8),   // 4: alloc ptr
+            val_def(tt.ptr_u8),   // 5: static ptr
+            val_def(tt.ptr_u8),   // 6: stack raw view
+            val_def(tt.ptr_u8),   // 7: merged phi
+            val_def(tt.u8_ty),    // 8: byte read
+            val_def(ptr_u64),     // 9: cast *mut u64
+            val_def(u64_ty),      // 10: u64 read
+        ],
+        Vec::new(),
+        vec![
+            RBlock {
+                params: vec![ValueId::new(0), ValueId::new(1)],
+                plain_ops: vec![
+                    mk_op(
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 64,
+                            width: IntWidth::W32,
+                        }),
+                        Some(ValueId::new(2)),
+                    ),
+                    mk_op(
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 8,
+                            width: IntWidth::W32,
+                        }),
+                        Some(ValueId::new(3)),
+                    ),
+                    mk_op(
+                        OpKind::Call {
+                            callee: RCallee::Foreign {
+                                definition: DefinitionId {
+                                    crate_id: 0,
+                                    local_hash: 702,
+                                },
+                                symbol: s_rust_alloc,
+                            },
+                            args: vec![ValueId::new(2), ValueId::new(3)],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                        Some(ValueId::new(4)),
+                    ),
+                    mk_op(
+                        OpKind::Const(ConstTree::Global {
+                            target: GlobalReference::Static(StaticRef {
+                                definition: DefinitionId {
+                                    crate_id: 9,
+                                    local_hash: 711,
+                                },
+                                link_name: s_empty_mixed,
+                            }),
+                            offset: 0,
+                        }),
+                        Some(ValueId::new(5)),
+                    ),
+                    mk_op(
+                        OpKind::RawView {
+                            root: Root::Value(ValueId::new(1)),
+                            path: Vec::new(),
+                            mutable: false,
+                        },
+                        Some(ValueId::new(6)),
+                    ),
+                ],
+                term: RTerm::Switch {
+                    scrut: ValueId::new(0),
+                    scrut_ty: tt.usize_ty,
+                    cases: vec![
+                        SwitchCase {
+                            value: 0,
+                            target: BlockTarget {
+                                block: RBlockId::new(1),
+                                args: vec![ValueId::new(5)],
+                            },
+                        },
+                        SwitchCase {
+                            value: 1,
+                            target: BlockTarget {
+                                block: RBlockId::new(1),
+                                args: vec![ValueId::new(6)],
+                            },
+                        },
+                    ],
+                    default: BlockTarget {
+                        block: RBlockId::new(1),
+                        args: vec![ValueId::new(4)],
+                    },
+                },
+            },
+            RBlock {
+                params: vec![ValueId::new(7)],
+                plain_ops: vec![
+                    mk_op(OpKind::Deref(ValueId::new(7)), Some(ValueId::new(8))),
+                    mk_op(
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId::new(7),
+                            from: tt.ptr_u8,
+                            to: ptr_u64,
+                        },
+                        Some(ValueId::new(9)),
+                    ),
+                    mk_op(OpKind::Deref(ValueId::new(9)), Some(ValueId::new(10))),
+                ],
+                term: RTerm::Return(Some(ValueId::new(10))),
+            },
+        ],
+    );
+
+    let mut items = BTreeMap::new();
+    let mut funcs = BTreeMap::new();
+    items.insert(
+        JsName::from("EMPTY_W2_GROUP"),
+        make_static_item("EMPTY_W2_GROUP", 710, false),
+    );
+    items.insert(
+        JsName::from("EMPTY_MIXED_GROUP"),
+        make_static_item("EMPTY_MIXED_GROUP", 711, false),
+    );
+    items.insert(
+        JsName::from("pure_w2_table"),
+        make_item("pure_w2_table", &f_pure, &interns),
+    );
+    funcs.insert(JsName::from("pure_w2_table"), Ok(f_pure));
+    items.insert(
+        JsName::from("mixed_table"),
+        make_item("mixed_table", &f_mixed, &interns),
+    );
+    funcs.insert(JsName::from("mixed_table"), Ok(f_mixed));
+
+    let reach: BTreeSet<JsName> = items.keys().cloned().collect();
+    let skip = PtrSkipContext::baseline();
+    let config = PtrWorldSolveConfig::from_modes(
+        true,
+        true,
+        World2Mode::Active { all_raw: false },
+        ByteViewMode::RawByteDerefs,
+        true,
+        false,
+    );
+
+    let part = extract_partition_ptr_world(&items, &funcs, &reach, &BTreeSet::new(), &skip);
+    let decoded =
+        PtrWorldPartitionSummary::from_wire_bytes(&part.to_wire_bytes()).expect("wire round-trip");
+    let thin_plan = solve_ptr_world(&decoded, config);
+    let mono_plan = analyze_ptr_world(&items, &funcs, &reach, &BTreeSet::new(), &skip, config);
+    assert_eq!(mono_plan.components, thin_plan.components);
+
+    let s_w2_static = thin_plan
+        .node_summary(&PtrNode::Static {
+            name_hash: super::static_name_hash("EMPTY_W2_GROUP"),
+        })
+        .expect("EMPTY_W2_GROUP summary");
+    assert_eq!(
+        s_w2_static.world,
+        PtrWorldKind::World2Linear,
+        "immutable scalar static + ConstSlot in isolated raw-alloc component must promote to World2Linear: {s_w2_static:?}"
+    );
+    let s_mixed_static = thin_plan
+        .node_summary(&PtrNode::Static {
+            name_hash: super::static_name_hash("EMPTY_MIXED_GROUP"),
+        })
+        .expect("EMPTY_MIXED_GROUP summary");
+    assert_ne!(
+        s_mixed_static.world,
+        PtrWorldKind::World2Linear,
+        "static mixed with World-1 stack pointer must fail closed out of World2Linear: {s_mixed_static:?}"
+    );
+
+    let heap = HeapPlan::default();
+    verify_ptr_world_plan(&thin_plan, &items, &funcs, &reach, &heap)
+        .expect("W2Static + ConstSlot plan must pass witness verification");
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies full hashbrown World2Linear pattern: single-ptr-field Result isolation, metadata-only &[u8] borrow, size_of_val, MaybeUninit<[u8; 4]> typed_swap, &usize scalar ref, and fail-closed escaping &[u8] / &[u8; 4]"
+)]
+fn w2_hashbrown_pattern_byte_slice_borrow_size_of_val_byte_array_swap_and_scalar_ref() {
+    use mires_object::jir::types::{FieldDescriptor, FieldKey, LayoutFacts};
+
+    let mut tt = build_test_types();
+    let result_def = DefinitionId {
+        crate_id: 7,
+        local_hash: 900,
+    };
+    let mu_def = DefinitionId {
+        crate_id: 7,
+        local_hash: 901,
+    };
+    let u64_ty = TypeId(410);
+    let ptr_u64 = TypeId(411);
+    let slice_u8 = TypeId(412);
+    let ptr_slice_u8 = TypeId(413);
+    let ref_slice_u8 = TypeId(414);
+    let arr4_u8 = TypeId(415);
+    let mu_arr4_u8 = TypeId(416);
+    let ptr_mu_arr4_u8 = TypeId(417);
+    let ref_mu_arr4_u8 = TypeId(418);
+    let ref_arr4_u8 = TypeId(419);
+    let ptr_usize = TypeId(420);
+    let ref_usize = TypeId(421);
+    let unit_ty = TypeId(422);
+    let res_ptr_slice = TypeId(423);
+    let ptr_arr4_u8 = TypeId(424);
+
+    tt.interns.types.insert(make_desc(
+        u64_ty.0,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W64,
+        },
+        8,
+        false,
+    ));
+    tt.interns.types.insert(ptr_desc(ptr_u64.0, u64_ty));
+    tt.interns
+        .types
+        .insert(make_desc(slice_u8.0, TypeKind::Slice(tt.u8_ty), 0, true));
+    tt.interns.types.insert(ptr_desc(ptr_slice_u8.0, slice_u8));
+    tt.interns.types.insert(ref_desc(ref_slice_u8.0, slice_u8));
+    tt.interns.types.insert(make_desc(
+        arr4_u8.0,
+        TypeKind::Array {
+            element: tt.u8_ty,
+            length: 4,
+        },
+        4,
+        true,
+    ));
+    // `MaybeUninit<[u8; 4]>`: transparent union peeling to `[u8; 4]` with `is_indirect = false` (`PointerForm::Slot`).
+    let mu_name = tt.interns.intern_str("MaybeUninit");
+    let mut mu_desc = make_desc(
+        mu_arr4_u8.0,
+        TypeKind::Adt {
+            def: mu_def,
+            args: Vec::new(),
+            abi: NominalAbi::Transparent,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Union {
+                name: mu_name,
+                fields: vec![FieldDescriptor {
+                    key: FieldKey::Transparent,
+                    ty: arr4_u8,
+                    offset: 0,
+                }]
+                .into(),
+                opaque: false,
+            },
+        },
+        4,
+        false,
+    );
+    mu_desc.js.peeled = arr4_u8;
+    mu_desc.js.crosses_transparent_union = true;
+    tt.interns.types.insert(mu_desc);
+    tt.interns
+        .types
+        .insert(ptr_desc(ptr_mu_arr4_u8.0, mu_arr4_u8));
+    tt.interns
+        .types
+        .insert(ref_desc(ref_mu_arr4_u8.0, mu_arr4_u8));
+    tt.interns.types.insert(ptr_desc(ptr_arr4_u8.0, arr4_u8));
+    tt.interns.types.insert(ref_desc(ref_arr4_u8.0, arr4_u8));
+    tt.interns.types.insert(ptr_desc(ptr_usize.0, tt.usize_ty));
+    tt.interns.types.insert(ref_desc(ref_usize.0, tt.usize_ty));
+    tt.interns
+        .types
+        .insert(make_desc(unit_ty.0, TypeKind::Tuple(Vec::new()), 0, false));
+    let mut res_desc = make_result_enum_desc(
+        res_ptr_slice.0,
+        result_def,
+        &mut tt.interns,
+        ptr_slice_u8,
+        unit_ty,
+    );
+    res_desc.layout = LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap());
+    tt.interns.types.insert(res_desc);
+
+    let s_rust_alloc = tt
+        .interns
+        .intern_str("_RNvCs4s8WHiLhFPb_7___rustc12___rust_alloc");
+    let s_write_bytes = tt.interns.intern_str("write_bytes");
+    let s_size_of_val = tt.interns.intern_str("size_of_val");
+    let s_typed_swap = tt.interns.intern_str("typed_swap_nonoverlapping");
+    let s_ext_sink = tt.interns.intern_str("ext_sink");
+    let interns = Arc::new(tt.interns);
+
+    // 1. Positive: full hashbrown pattern in one component -> MUST promote to World2Linear!
+    let hb_id = mk_item_id(220);
+    let f_hb = mk_func(
+        hb_id,
+        vec![tt.usize_ty],
+        tt.usize_ty,
+        vec![
+            val_def(tt.usize_ty),    // 0: len
+            val_def(tt.usize_ty),    // 1: align
+            val_def(tt.ptr_u8),      // 2: raw alloc
+            val_def(ptr_slice_u8),   // 3: SliceView *mut [u8]
+            val_def(res_ptr_slice),  // 4: Result::Ok(*mut [u8]) (single-ptr-field enum)
+            val_def(ptr_slice_u8),   // 5: extracted *mut [u8]
+            val_def(ref_slice_u8),   // 6: metadata/addr-only &mut [u8]
+            val_def(ptr_slice_u8),   // 7: RawView([Deref]) *mut [u8]
+            val_def(tt.ptr_u8),      // 8: Cast *mut [u8] -> *mut u8
+            val_def(tt.u8_ty),       // 9: 0xff
+            val_def(tt.usize_ty),    // 10: size_of_val(*mut [u8])
+            val_def(ptr_mu_arr4_u8), // 11: *mut MaybeUninit<[u8; 4]>
+            val_def(ref_mu_arr4_u8), // 12: &mut MaybeUninit<[u8; 4]>
+            val_def(ptr_usize),      // 13: *mut usize
+            val_def(ref_usize),      // 14: &usize
+            val_def(tt.usize_ty),    // 15: *(&usize)
+            val_def(tt.u8_ty),       // 16: byte deref
+        ],
+        Vec::new(),
+        vec![RBlock {
+            params: vec![ValueId::new(0)],
+            plain_ops: vec![
+                mk_op(
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 8,
+                        width: IntWidth::W32,
+                    }),
+                    Some(ValueId::new(1)),
+                ),
+                mk_op(
+                    OpKind::Call {
+                        callee: RCallee::Foreign {
+                            definition: DefinitionId {
+                                crate_id: 0,
+                                local_hash: 801,
+                            },
+                            symbol: s_rust_alloc,
+                        },
+                        args: vec![ValueId::new(0), ValueId::new(1)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    Some(ValueId::new(2)),
+                ),
+                mk_op(
+                    OpKind::SliceView {
+                        ptr: ValueId::new(2),
+                        len: ValueId::new(0),
+                    },
+                    Some(ValueId::new(3)),
+                ),
+                mk_op(
+                    OpKind::Aggregate {
+                        ty: res_ptr_slice,
+                        variant: 0,
+                        fields: vec![ValueId::new(3)],
+                        active_field: None,
+                    },
+                    Some(ValueId::new(4)),
+                ),
+                mk_op(
+                    OpKind::Field {
+                        base: ValueId::new(4),
+                        variant: Some(0),
+                        field: 0,
+                    },
+                    Some(ValueId::new(5)),
+                ),
+                mk_op(
+                    OpKind::BorrowView {
+                        root: Root::Value(ValueId::new(5)),
+                        path: vec![Proj::Deref],
+                        mutable: true,
+                    },
+                    Some(ValueId::new(6)),
+                ),
+                mk_op(
+                    OpKind::RawView {
+                        root: Root::Value(ValueId::new(6)),
+                        path: vec![Proj::Deref],
+                        mutable: true,
+                    },
+                    Some(ValueId::new(7)),
+                ),
+                mk_op(
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId::new(7),
+                        from: ptr_slice_u8,
+                        to: tt.ptr_u8,
+                    },
+                    Some(ValueId::new(8)),
+                ),
+                mk_op(
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 0xff,
+                        width: IntWidth::W8,
+                    }),
+                    Some(ValueId::new(9)),
+                ),
+                mk_op(
+                    OpKind::Intrinsic {
+                        name: s_write_bytes,
+                        types: vec![tt.u8_ty],
+                        args: vec![ValueId::new(8), ValueId::new(9), ValueId::new(0)],
+                        fallback: None,
+                        track_caller: CallerLocation::None,
+                    },
+                    None,
+                ),
+                mk_op(
+                    OpKind::Intrinsic {
+                        name: s_size_of_val,
+                        types: vec![slice_u8],
+                        args: vec![ValueId::new(7)],
+                        fallback: None,
+                        track_caller: CallerLocation::None,
+                    },
+                    Some(ValueId::new(10)),
+                ),
+                mk_op(
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId::new(8),
+                        from: tt.ptr_u8,
+                        to: ptr_mu_arr4_u8,
+                    },
+                    Some(ValueId::new(11)),
+                ),
+                mk_op(
+                    OpKind::BorrowView {
+                        root: Root::Value(ValueId::new(11)),
+                        path: vec![Proj::Deref],
+                        mutable: true,
+                    },
+                    Some(ValueId::new(12)),
+                ),
+                mk_op(
+                    OpKind::Intrinsic {
+                        name: s_typed_swap,
+                        types: vec![mu_arr4_u8],
+                        args: vec![ValueId::new(12), ValueId::new(11)],
+                        fallback: None,
+                        track_caller: CallerLocation::None,
+                    },
+                    None,
+                ),
+                mk_op(
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId::new(8),
+                        from: tt.ptr_u8,
+                        to: ptr_usize,
+                    },
+                    Some(ValueId::new(13)),
+                ),
+                mk_op(
+                    OpKind::BorrowView {
+                        root: Root::Value(ValueId::new(13)),
+                        path: vec![Proj::Deref],
+                        mutable: false,
+                    },
+                    Some(ValueId::new(14)),
+                ),
+                mk_op(OpKind::Deref(ValueId::new(14)), Some(ValueId::new(15))),
+                mk_op(OpKind::Deref(ValueId::new(8)), Some(ValueId::new(16))),
+            ],
+            term: RTerm::Return(Some(ValueId::new(15))),
+        }],
+    );
+
+    // 2. Unrelated World-1 `Result<*mut [u8], ()>` producer/sink: MUST NOT poison `f_hb`!
+    let w1_res_id = mk_item_id(221);
+    let f_w1_res = mk_func(
+        w1_res_id,
+        vec![tt.u8_ty, tt.usize_ty],
+        res_ptr_slice,
+        vec![
+            val_def(tt.u8_ty),
+            val_def(tt.usize_ty),
+            val_def(tt.ptr_u8),
+            val_def(ptr_slice_u8),
+            val_def(res_ptr_slice),
+        ],
+        Vec::new(),
+        vec![RBlock {
+            params: vec![ValueId::new(0), ValueId::new(1)],
+            plain_ops: vec![
+                mk_op(
+                    OpKind::RawView {
+                        root: Root::Value(ValueId::new(0)),
+                        path: Vec::new(),
+                        mutable: false,
+                    },
+                    Some(ValueId::new(2)),
+                ),
+                mk_op(
+                    OpKind::SliceView {
+                        ptr: ValueId::new(2),
+                        len: ValueId::new(1),
+                    },
+                    Some(ValueId::new(3)),
+                ),
+                mk_op(
+                    OpKind::Aggregate {
+                        ty: res_ptr_slice,
+                        variant: 0,
+                        fields: vec![ValueId::new(3)],
+                        active_field: None,
+                    },
+                    Some(ValueId::new(4)),
+                ),
+            ],
+            term: RTerm::Return(Some(ValueId::new(4))),
+        }],
+    );
+
+    // 3. Negative A: escaping `&mut [u8]` passed to foreign call -> MUST fail closed out of World2Linear!
+    let esc_slice_id = mk_item_id(222);
+    let f_esc_slice = mk_func(
+        esc_slice_id,
+        vec![tt.usize_ty],
+        u64_ty,
+        vec![
+            val_def(tt.usize_ty),
+            val_def(tt.usize_ty),
+            val_def(tt.ptr_u8),
+            val_def(ptr_slice_u8),
+            val_def(ref_slice_u8),
+            val_def(ptr_u64),
+            val_def(u64_ty),
+            val_def(tt.u8_ty),
+        ],
+        Vec::new(),
+        vec![RBlock {
+            params: vec![ValueId::new(0)],
+            plain_ops: vec![
+                mk_op(
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 8,
+                        width: IntWidth::W32,
+                    }),
+                    Some(ValueId::new(1)),
+                ),
+                mk_op(
+                    OpKind::Call {
+                        callee: RCallee::Foreign {
+                            definition: DefinitionId {
+                                crate_id: 0,
+                                local_hash: 802,
+                            },
+                            symbol: s_rust_alloc,
+                        },
+                        args: vec![ValueId::new(0), ValueId::new(1)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    Some(ValueId::new(2)),
+                ),
+                mk_op(
+                    OpKind::SliceView {
+                        ptr: ValueId::new(2),
+                        len: ValueId::new(0),
+                    },
+                    Some(ValueId::new(3)),
+                ),
+                mk_op(
+                    OpKind::BorrowView {
+                        root: Root::Value(ValueId::new(3)),
+                        path: vec![Proj::Deref],
+                        mutable: true,
+                    },
+                    Some(ValueId::new(4)),
+                ),
+                mk_op(
+                    OpKind::Call {
+                        callee: RCallee::Foreign {
+                            definition: DefinitionId {
+                                crate_id: 0,
+                                local_hash: 803,
+                            },
+                            symbol: s_ext_sink,
+                        },
+                        args: vec![ValueId::new(4)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    None,
+                ),
+                mk_op(
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId::new(2),
+                        from: tt.ptr_u8,
+                        to: ptr_u64,
+                    },
+                    Some(ValueId::new(5)),
+                ),
+                mk_op(OpKind::Deref(ValueId::new(5)), Some(ValueId::new(6))),
+                mk_op(OpKind::Deref(ValueId::new(2)), Some(ValueId::new(7))),
+            ],
+            term: RTerm::Return(Some(ValueId::new(6))),
+        }],
+    );
+
+    // 4. Negative B: direct `&mut [u8; 4]` (indirect pointee, NOT MaybeUninit) -> MUST fail closed!
+    let ind_arr_ref_id = mk_item_id(223);
+    let f_ind_arr_ref = mk_func(
+        ind_arr_ref_id,
+        vec![tt.usize_ty],
+        u64_ty,
+        vec![
+            val_def(tt.usize_ty),
+            val_def(tt.usize_ty),
+            val_def(tt.ptr_u8),
+            val_def(ptr_arr4_u8),
+            val_def(ref_arr4_u8),
+            val_def(ptr_u64),
+            val_def(u64_ty),
+            val_def(tt.u8_ty),
+        ],
+        Vec::new(),
+        vec![RBlock {
+            params: vec![ValueId::new(0)],
+            plain_ops: vec![
+                mk_op(
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 8,
+                        width: IntWidth::W32,
+                    }),
+                    Some(ValueId::new(1)),
+                ),
+                mk_op(
+                    OpKind::Call {
+                        callee: RCallee::Foreign {
+                            definition: DefinitionId {
+                                crate_id: 0,
+                                local_hash: 804,
+                            },
+                            symbol: s_rust_alloc,
+                        },
+                        args: vec![ValueId::new(0), ValueId::new(1)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    Some(ValueId::new(2)),
+                ),
+                mk_op(
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId::new(2),
+                        from: tt.ptr_u8,
+                        to: ptr_arr4_u8,
+                    },
+                    Some(ValueId::new(3)),
+                ),
+                mk_op(
+                    OpKind::BorrowView {
+                        root: Root::Value(ValueId::new(3)),
+                        path: vec![Proj::Deref],
+                        mutable: true,
+                    },
+                    Some(ValueId::new(4)),
+                ),
+                mk_op(
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId::new(2),
+                        from: tt.ptr_u8,
+                        to: ptr_u64,
+                    },
+                    Some(ValueId::new(5)),
+                ),
+                mk_op(OpKind::Deref(ValueId::new(5)), Some(ValueId::new(6))),
+                mk_op(OpKind::Deref(ValueId::new(2)), Some(ValueId::new(7))),
+            ],
+            term: RTerm::Return(Some(ValueId::new(6))),
+        }],
+    );
+
+    let mut items = BTreeMap::new();
+    let mut funcs = BTreeMap::new();
+    for (name, f) in [
+        ("hb_table", f_hb),
+        ("w1_res_user", f_w1_res),
+        ("esc_slice_user", f_esc_slice),
+        ("ind_arr_ref_user", f_ind_arr_ref),
+    ] {
+        items.insert(JsName::from(name), make_item(name, &f, &interns));
+        funcs.insert(JsName::from(name), Ok(f));
+    }
+
+    let reach: BTreeSet<JsName> = items.keys().cloned().collect();
+    let skip = PtrSkipContext::baseline();
+    let config = PtrWorldSolveConfig::from_modes(
+        true,
+        true,
+        World2Mode::Active { all_raw: false },
+        ByteViewMode::RawByteDerefs,
+        true,
+        false,
+    );
+
+    let part = extract_partition_ptr_world(&items, &funcs, &reach, &BTreeSet::new(), &skip);
+    let decoded =
+        PtrWorldPartitionSummary::from_wire_bytes(&part.to_wire_bytes()).expect("wire round-trip");
+    let thin_plan = solve_ptr_world(&decoded, config);
+    let mono_plan = analyze_ptr_world(&items, &funcs, &reach, &BTreeSet::new(), &skip, config);
+    assert_eq!(mono_plan.components, thin_plan.components);
+
+    let s_hb = thin_plan
+        .node_summary(&PtrNode::AllocSite {
+            item: hb_id,
+            block: 0,
+            op_idx: 1,
+        })
+        .expect("hb_table AllocSite");
+    assert_eq!(
+        s_hb.world,
+        PtrWorldKind::World2Linear,
+        "full hashbrown pattern must promote to World2Linear even alongside unrelated World-1 Result<*mut [u8], ()>: {s_hb:?}"
+    );
+
+    let s_esc = thin_plan
+        .node_summary(&PtrNode::AllocSite {
+            item: esc_slice_id,
+            block: 0,
+            op_idx: 1,
+        })
+        .expect("esc_slice AllocSite");
+    assert_ne!(
+        s_esc.world,
+        PtrWorldKind::World2Linear,
+        "escaping &mut [u8] borrow must fail closed out of World2Linear: {s_esc:?}"
+    );
+
+    let s_ind = thin_plan
+        .node_summary(&PtrNode::AllocSite {
+            item: ind_arr_ref_id,
+            block: 0,
+            op_idx: 1,
+        })
+        .expect("ind_arr_ref AllocSite");
+    assert_ne!(
+        s_ind.world,
+        PtrWorldKind::World2Linear,
+        "direct &mut [u8; 4] (indirect pointee) borrow must fail closed out of World2Linear: {s_ind:?}"
+    );
+
+    let heap = HeapPlan::default();
+    verify_ptr_world_plan(&thin_plan, &items, &funcs, &reach, &heap)
+        .expect("hashbrown World2Linear + fail-closed plan must pass witness verification");
 }

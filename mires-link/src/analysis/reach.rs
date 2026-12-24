@@ -221,7 +221,18 @@ impl InterceptedOpPolicy {
             | S::NativeVecPop
             | S::NativeVecIntoBoxedSlice => OpInterception::NativeVecHook,
 
-            S::VecAsSlice | S::VecResize => OpInterception::NativeVecCallSite,
+            S::VecAsSlice
+            | S::VecResize
+            | S::VecClear
+            | S::VecTruncate
+            | S::VecRemove
+            | S::VecSwapRemove
+            | S::VecInsert
+            | S::VecSplitOff
+            | S::VecExtendFromSlice
+            | S::VecAppend
+            | S::VecClone
+            | S::SliceToVec => OpInterception::NativeVecCallSite,
 
             S::BstrEq
             | S::BstrCmp
@@ -311,24 +322,17 @@ impl InterceptedOpPolicy {
             | S::VecLen
             | S::VecCapacity
             | S::VecPush
-            | S::VecClear
             | S::VecReserve
             | S::VecAsMutSlice
             | S::VecPop
             | S::VecIsEmpty
-            | S::VecRemove
             | S::VecIndex
             | S::VecIndexMut
             | S::VecDrop
             | S::VecPushMut
             | S::VecReserveExact
             | S::VecShrinkToFit
-            | S::VecTruncate
-            | S::VecSwapRemove
             | S::VecFromElem
-            | S::VecExtendFromSlice
-            | S::VecClone
-            | S::SliceToVec
             | S::VecRangeIndex
             | S::VecRangeIndexMut
             | S::VecFromBoxArray
@@ -389,6 +393,8 @@ impl InterceptedOpPolicy {
             | S::SliceAlignTo
             | S::SliceCmp
             | S::PtrSwapNonOverlapping
+            | S::CellSwap
+            | S::SliceCopyFromSlice
             | S::PartialOrdLt
             | S::ZipNew => OpInterception::Ordinary,
 
@@ -402,6 +408,11 @@ impl InterceptedOpPolicy {
             | S::RcFromStr
             | S::RcFromString
             | S::RcSameAlloc
+            | S::RcPtrEq
+            | S::RcStrongCount
+            | S::RcGetMut
+            | S::RcMakeMut
+            | S::RcTryUnwrap
             | S::RefCellNew
             | S::RefCellBorrow
             | S::RefCellBorrowMut
@@ -637,6 +648,15 @@ mod tests {
         StandardOperation::NativeVecIntoBoxedSlice,
         StandardOperation::VecAsSlice,
         StandardOperation::VecResize,
+        StandardOperation::VecClear,
+        StandardOperation::VecTruncate,
+        StandardOperation::VecRemove,
+        StandardOperation::VecSwapRemove,
+        StandardOperation::VecInsert,
+        StandardOperation::VecSplitOff,
+        StandardOperation::VecExtendFromSlice,
+        StandardOperation::VecClone,
+        StandardOperation::SliceToVec,
         StandardOperation::BstrEq,
         StandardOperation::BstrFindStr,
         StandardOperation::StrLen,
@@ -689,7 +709,17 @@ mod tests {
                             );
                             let is_vec_call = matches!(
                                 op,
-                                StandardOperation::VecAsSlice | StandardOperation::VecResize
+                                StandardOperation::VecAsSlice
+                                    | StandardOperation::VecResize
+                                    | StandardOperation::VecClear
+                                    | StandardOperation::VecTruncate
+                                    | StandardOperation::VecRemove
+                                    | StandardOperation::VecSwapRemove
+                                    | StandardOperation::VecInsert
+                                    | StandardOperation::VecSplitOff
+                                    | StandardOperation::VecExtendFromSlice
+                                    | StandardOperation::VecClone
+                                    | StandardOperation::SliceToVec
                             );
                             let is_fmt =
                                 crate::lower::semantic_ops::fmt_kernel::is_format_machinery(op);

@@ -23,7 +23,7 @@ use super::{
     FLAG_HAS_MIXED_SCALAR_RETYPE, FLAG_HAS_OVER_ALIGNED, FLAG_HAS_PTR_MASK_OR_BITOP,
     FLAG_HAS_RC_RETYPE, FLAG_NATIVE_STR_CAPACITY, FLAG_NATIVE_STR_FROM_VEC,
     FLAG_NATIVE_STR_INTO_BYTES, FLAG_NATIVE_VEC_FROM_RAW_PARTS, FLAG_USES_STRING_INTERNALS,
-    FLAG_USES_VEC_INTERNALS,
+    FLAG_USES_VEC_INTERNALS, FLAG_WEAK_GETRANDOM_FALLBACK,
 };
 use crate::analysis::heap::{debug_verbose, is_raw_alloc_shim_name, HeapReachFlags};
 
@@ -47,6 +47,9 @@ impl<'a> DenseReachEnv<'a> {
         let item = &self.index.items[idx as usize];
         let fact = item.fact;
         let str_map = &self.index.part_str_maps[item.part_idx as usize];
+        if fact.has_flag(FLAG_WEAK_GETRANDOM_FALLBACK) {
+            return;
+        }
         if fact.has_flag(FLAG_FB_RAW_ALLOC) {
             flags.raw_alloc_reach.record(next_non_rc);
         }

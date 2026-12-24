@@ -5,18 +5,27 @@ use std::collections::{BTreeMap, BTreeSet};
 use mires_object::index_vec::IndexVec;
 
 use crate::analysis::arena::{find_counted_push_loop_len, ReturnVecLen};
-use crate::analysis::effects::{classify_pure_js_string_op, PureJsStringOp};
-use crate::analysis::heap::{is_direct_global_vec_ty, is_global_vec_ty, is_vec_len_field};
+use crate::analysis::effects::{
+    classify_pure_js_string_op, PureJsStringOp, Purity as EffectsPurity,
+};
+use crate::analysis::heap::{
+    global_vec_elem_ty, is_direct_global_vec_ty, is_global_vec_ty, is_vec_len_field,
+};
+use crate::jir::interns::Interns;
 use crate::jir::repr::{CellId, Dominators, Func, OpKind, Proj, RBlockId, RCallee, Root, ValueId};
 use crate::jir::semantic::{
-    BinaryOp, CallSemantic, CastKind, ConstTree, DropGlue, StandardOperation, TypeId, UnaryOp,
+    BinaryOp, CallSemantic, CastKind, ConstTree, DefinitionId, DropGlue, StandardOperation, TypeId,
+    UnaryOp,
 };
-use crate::jir::types::TypeKind;
+use crate::jir::types::{AdtKind, FieldIdx, TypeKind};
 use crate::jir::TypeTable;
 
+use super::super::dce::const_fold::contains_interior_mutability;
 use super::facts::{simple_binop_tag, simple_cast_tag, simple_unop_tag, SimpleGvnKey};
+use super::metadata::{array_pointer_length, same_slice_or_str_pointer};
 use super::{
-    is_slice_pointer, is_vec_len_preserving_call, peeled_desc, Analysis, RangeInputs, VecRootKey,
+    is_slice_pointer, is_vec_len_preserving_call, peeled_desc, Analysis, PlaceBase, PlaceInfo,
+    PlaceStep, RangeInputs, VecRootKey,
 };
 use crate::fast_hash::LookupMap;
 
@@ -31,6 +40,16 @@ pub(super) enum LenOrigin {
     OneShl { shift: ValueId, bits: u32 },
 }
 
+#[derive(Clone, Copy)]
+struct MutatedScanCtx<'a> {
+    ctx: RangeInputs<'a>,
+    val_place: &'a BTreeMap<ValueId, PlaceInfo>,
+    val_vec_root: &'a BTreeMap<ValueId, VecRootKey>,
+    vec_root_ty: &'a BTreeMap<VecRootKey, TypeId>,
+    vec_internal_mutated: &'a BTreeSet<VecRootKey>,
+    all_vec_roots: &'a [VecRootKey],
+}
+
 /// Bundles exact dynamic, constant, and `1 << k` length tracking across `Vec` values, cells, and
 /// storage roots during [`Analysis::number_values`].
 struct VecLenTracker {
@@ -38,7 +57,10 @@ struct VecLenTracker {
     cell_len: BTreeMap<CellId, LenOrigin>,
     cell_borrows: BTreeMap<ValueId, CellId>,
     cell_len_mutated: BTreeSet<CellId>,
+    val_place: BTreeMap<ValueId, PlaceInfo>,
     val_vec_root: BTreeMap<ValueId, VecRootKey>,
+    vec_root_ty: BTreeMap<VecRootKey, TypeId>,
+    vec_internal_mutated: BTreeSet<VecRootKey>,
     root_len_mutated: BTreeSet<VecRootKey>,
     unmutated_root_len: BTreeMap<VecRootKey, ValueId>,
     block_root_len: BTreeMap<VecRootKey, ValueId>,
@@ -48,7 +70,7 @@ struct VecLenTracker {
     param_eq_slice_len: BTreeMap<ValueId, ValueId>,
 }
 
-fn is_vec_push_call(semantic: &CallSemantic) -> bool {
+pub(super) fn is_vec_push_call(semantic: &CallSemantic) -> bool {
     matches!(
         semantic,
         CallSemantic::Standard(
@@ -60,6 +82,96 @@ fn is_vec_push_call(semantic: &CallSemantic) -> bool {
     )
 }
 
+/// Standard `Vec` length-mutating operations that modify ONLY `args[0]`'s length without running
+/// user `Drop`/`Clone` code (safe with respect to provably disjoint `VecRootKey`s).
+pub(super) fn is_vec_non_dropping_len_mut_call(semantic: &CallSemantic) -> bool {
+    matches!(
+        semantic,
+        CallSemantic::Standard(
+            StandardOperation::VecPop
+                | StandardOperation::NativeVecPop
+                | StandardOperation::VecRemove
+                | StandardOperation::VecSwapRemove
+                | StandardOperation::VecInsert
+                | StandardOperation::VecSplitOff
+        )
+    )
+}
+
+/// Iterative worklist check returning `true` if a value of type `ty` may directly contain a
+/// `Vec<T, Global>` (or, when `include_refs` is `true`, a reference/raw pointer whose overwrite
+/// could retarget an inner `PlaceStep::Deref` along a tracked path). Fails closed on `Union`,
+/// `Opaque`, `Dynamic`, `Foreign`, `Coroutine`, and deep type graphs.
+pub(super) fn type_may_contain_vec(table: &TypeTable, ty: TypeId, include_refs: bool) -> bool {
+    let mut visited: BTreeSet<TypeId> = BTreeSet::new();
+    let mut work: Vec<TypeId> = vec![ty];
+    while let Some(cur) = work.pop() {
+        if !visited.insert(cur) {
+            continue;
+        }
+        if visited.len() > 64 {
+            return true;
+        }
+        if is_global_vec_ty(table, cur) {
+            return true;
+        }
+        let Some(desc) = table.get(cur) else {
+            return true;
+        };
+        match &desc.kind {
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Never
+            | TypeKind::FnDef { .. }
+            | TypeKind::FnPtr { .. } => {}
+            TypeKind::Reference { .. } | TypeKind::RawPointer { .. } => {
+                if include_refs {
+                    return true;
+                }
+            }
+            TypeKind::Str
+            | TypeKind::Slice(_)
+            | TypeKind::Opaque
+            | TypeKind::Dynamic { .. }
+            | TypeKind::Foreign(_)
+            | TypeKind::Coroutine(_) => return true,
+            TypeKind::Pattern(inner) | TypeKind::Array { element: inner, .. } => {
+                work.push(*inner);
+            }
+            TypeKind::Tuple(elems) => {
+                work.extend(elems.iter().copied());
+            }
+            TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. } => {
+                work.extend(upvars.iter().copied());
+            }
+            TypeKind::Adt { kind, .. } => match kind {
+                AdtKind::Struct { fields, .. } => {
+                    work.extend(fields.iter().map(|f| f.ty));
+                }
+                AdtKind::Enum { variants, .. } => {
+                    for v in variants {
+                        work.extend(v.fields.iter().map(|f| f.ty));
+                    }
+                }
+                AdtKind::Union { .. } | AdtKind::Opaque => return true,
+            },
+        }
+    }
+    false
+}
+
+fn is_immut_freeze_ref_ty(table: &TypeTable, interns: Option<&Interns>, ty: TypeId) -> bool {
+    match peeled_desc(table, ty).map(|d| &d.kind) {
+        Some(TypeKind::Reference {
+            pointee,
+            mutable: false,
+        }) => !contains_interior_mutability(table, interns, *pointee),
+        _ => false,
+    }
+}
+
 fn is_immut_ref_ty(table: &TypeTable, ty: TypeId) -> bool {
     matches!(
         peeled_desc(table, ty).map(|d| &d.kind),
@@ -67,23 +179,416 @@ fn is_immut_ref_ty(table: &TypeTable, ty: TypeId) -> bool {
     )
 }
 
+fn is_safe_ref_ty(table: &TypeTable, ty: TypeId) -> Option<TypeId> {
+    if table.crosses_transparent_union(ty) {
+        return None;
+    }
+    match peeled_desc(table, ty).map(|d| &d.kind) {
+        Some(TypeKind::Reference { pointee, .. }) if !table.crosses_transparent_union(*pointee) => {
+            Some(*pointee)
+        }
+        _ => None,
+    }
+}
+
+fn vec_or_slice_elem_adt_def(table: &TypeTable, ty: TypeId) -> Option<DefinitionId> {
+    let base = is_safe_ref_ty(table, ty).unwrap_or(ty);
+    let elem_ty = global_vec_elem_ty(table, base).or_else(|| {
+        match peeled_desc(table, base).map(|d| &d.kind) {
+            Some(TypeKind::Slice(e)) => Some(*e),
+            _ => None,
+        }
+    })?;
+    match peeled_desc(table, elem_ty).map(|d| &d.kind) {
+        Some(TypeKind::Adt { def, .. }) => Some(*def),
+        _ => None,
+    }
+}
+
+fn vec_ty_from_len_borrow(
+    func: &Func,
+    table: &TypeTable,
+    root: Root,
+    path: &[Proj],
+) -> Option<TypeId> {
+    let (_, prefix) = path.split_last()?;
+    let mut ty = match root {
+        Root::Cell(c) => func.cells.get(c)?.ty,
+        Root::Value(v) => func.values.get(v)?.ty,
+    };
+    for step in prefix {
+        match step {
+            Proj::Deref => ty = is_safe_ref_ty(table, ty)?,
+            Proj::Field { ty: fty, .. } => ty = *fty,
+            _ => return None,
+        }
+    }
+    is_global_vec_ty(table, ty).then(|| table.peeled(ty))
+}
+
+fn vec_elem_def_from_len_borrow(
+    func: &Func,
+    table: &TypeTable,
+    root: Root,
+    path: &[Proj],
+) -> Option<DefinitionId> {
+    let mut cur = match root {
+        Root::Cell(c) => func.cells[c].ty,
+        Root::Value(v) => func.values[v].ty,
+    };
+    let last_idx = path.len().checked_sub(1)?;
+    for (idx, step) in path.iter().enumerate() {
+        if idx == last_idx {
+            if matches!(step, Proj::Field { .. }) {
+                return vec_or_slice_elem_adt_def(table, cur);
+            }
+            return None;
+        }
+        match step {
+            Proj::Deref => cur = is_safe_ref_ty(table, cur)?,
+            Proj::Field { ty, .. } => cur = *ty,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Pointee type of a safe reference (`&T` / `&mut T`) or a safe non-raw JIR-R `BorrowView`
+/// place value whose `TypeId` directly carries the target slot's value type `T`.
+fn safe_place_pointee(table: &TypeTable, ty: TypeId) -> Option<TypeId> {
+    if let Some(pt) = is_safe_ref_ty(table, ty) {
+        return Some(pt);
+    }
+    if table.crosses_transparent_union(ty)
+        || matches!(
+            peeled_desc(table, ty).map(|d| &d.kind),
+            Some(TypeKind::RawPointer { .. })
+        )
+    {
+        return None;
+    }
+    Some(ty)
+}
+
+/// Pointee type for `OpKind::StoreThrough { ptr, v }`: accepts safe references (`&mut T`), or a
+/// direct-typed JIR-R `BorrowView` place (`has_safe_place == true`) whose type matches `val_ty`.
+pub(super) fn safe_store_pointee(
+    table: &TypeTable,
+    ptr_ty: TypeId,
+    val_ty: TypeId,
+    has_safe_place: bool,
+) -> Option<TypeId> {
+    if let Some(pt) = is_safe_ref_ty(table, ptr_ty) {
+        return Some(pt);
+    }
+    if has_safe_place && table.peeled(ptr_ty) == table.peeled(val_ty) {
+        return safe_place_pointee(table, ptr_ty);
+    }
+    None
+}
+
+fn is_vec_or_safe_vec_ref(table: &TypeTable, ty: TypeId) -> bool {
+    is_global_vec_ty(table, ty)
+        || is_safe_ref_ty(table, ty).is_some_and(|pt| is_global_vec_ty(table, pt))
+}
+
+fn is_non_union_struct_or_tuple(table: &TypeTable, ty: TypeId) -> bool {
+    if table.crosses_transparent_union(ty) {
+        return false;
+    }
+    matches!(
+        table.get(ty).map(|d| &d.kind),
+        Some(
+            TypeKind::Tuple(_)
+                | TypeKind::Adt {
+                    kind: AdtKind::Struct { .. },
+                    ..
+                }
+        )
+    )
+}
+
+#[derive(Clone, Copy)]
+struct PlaceMaps<'a> {
+    val_place: &'a BTreeMap<ValueId, PlaceInfo>,
+    slice_vec_root: &'a BTreeMap<ValueId, VecRootKey>,
+}
+
+#[derive(Clone, Copy)]
+struct BorrowSpec<'a> {
+    root: Root,
+    path: &'a [Proj],
+    mutable: bool,
+}
+
+/// Resolves a `BorrowView` `(root, path)` into a [`PlaceInfo`], recording any mutable internal
+/// field borrow of a tracked `Vec` into `vec_internal_mutated`.
+fn resolve_borrow_place_info(
+    func: &Func,
+    table: &TypeTable,
+    maps: PlaceMaps<'_>,
+    borrow: BorrowSpec<'_>,
+    mut vec_internal_mutated: Option<&mut BTreeSet<VecRootKey>>,
+) -> Option<PlaceInfo> {
+    let PlaceMaps {
+        val_place,
+        slice_vec_root,
+    } = maps;
+    let BorrowSpec {
+        root,
+        path,
+        mutable,
+    } = borrow;
+    let (mut cur_key, mut cur_ty, start_idx) = match root {
+        Root::Cell(c) => (VecRootKey::cell(c), func.cells[c].ty, 0usize),
+        Root::Value(v) => {
+            let v_ty = func.values[v].ty;
+            match val_place.get(&v).copied() {
+                Some(PlaceInfo::Place { key, by_ref: true }) => {
+                    if !matches!(path.first(), Some(Proj::Deref)) {
+                        return None;
+                    }
+                    let pt = safe_place_pointee(table, v_ty)?;
+                    (key, pt, 1usize)
+                }
+                Some(PlaceInfo::Place { key, by_ref: false }) => (key, v_ty, 0usize),
+                Some(PlaceInfo::ElemPtr { vec_key }) => {
+                    if !matches!(path.first(), Some(Proj::Deref)) {
+                        return None;
+                    }
+                    let mut ty = safe_place_pointee(table, v_ty)?;
+                    for step in &path[1..] {
+                        if table.crosses_transparent_union(ty) {
+                            return None;
+                        }
+                        match step {
+                            Proj::Deref | Proj::Subslice { .. } => return None,
+                            Proj::Field { ty: fty, .. } => ty = *fty,
+                            Proj::Downcast { .. } => {}
+                            Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                                ty = match peeled_desc(table, ty).map(|d| &d.kind) {
+                                    Some(
+                                        TypeKind::Slice(e) | TypeKind::Array { element: e, .. },
+                                    ) => *e,
+                                    _ => return None,
+                                };
+                            }
+                        }
+                    }
+                    return Some(PlaceInfo::ElemPtr { vec_key });
+                }
+                None => {
+                    // Indexing a safe slice/array reference (`&[mut] [T]` / `&[mut] [T; N]`).
+                    if !matches!(path.first(), Some(Proj::Deref)) {
+                        return None;
+                    }
+                    let mut ty = is_safe_ref_ty(table, v_ty)?;
+                    if !matches!(
+                        path.get(1),
+                        Some(Proj::Index(_) | Proj::ConstantIndex { .. })
+                    ) {
+                        return None;
+                    }
+                    let slice_ok = is_slice_pointer(table, v_ty)
+                        || array_pointer_length(table, v_ty).is_some();
+                    if !slice_ok {
+                        return None;
+                    }
+                    ty = match peeled_desc(table, ty).map(|d| &d.kind) {
+                        Some(TypeKind::Slice(e) | TypeKind::Array { element: e, .. }) => *e,
+                        _ => return None,
+                    };
+                    for step in &path[2..] {
+                        if table.crosses_transparent_union(ty) {
+                            return None;
+                        }
+                        match step {
+                            Proj::Deref | Proj::Subslice { .. } => return None,
+                            Proj::Field { ty: fty, .. } => ty = *fty,
+                            Proj::Downcast { .. } => {}
+                            Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                                ty = match peeled_desc(table, ty).map(|d| &d.kind) {
+                                    Some(
+                                        TypeKind::Slice(e) | TypeKind::Array { element: e, .. },
+                                    ) => *e,
+                                    _ => return None,
+                                };
+                            }
+                        }
+                    }
+                    return Some(PlaceInfo::ElemPtr {
+                        vec_key: slice_vec_root.get(&v).copied(),
+                    });
+                }
+            }
+        }
+    };
+
+    for (offset, step) in path[start_idx..].iter().enumerate() {
+        if table.crosses_transparent_union(cur_ty) {
+            return None;
+        }
+        match step {
+            Proj::Deref => {
+                let pt = is_safe_ref_ty(table, cur_ty)?;
+                cur_key = cur_key.push_step(PlaceStep::Deref)?;
+                cur_ty = pt;
+            }
+            Proj::Field { field, ty } => {
+                if !is_non_union_struct_or_tuple(table, cur_ty) {
+                    return None;
+                }
+                if mutable && is_global_vec_ty(table, cur_ty) {
+                    if let Some(ref mut set) = vec_internal_mutated {
+                        set.insert(cur_key);
+                    }
+                }
+                cur_key = cur_key.push_step(PlaceStep::Field(*field))?;
+                cur_ty = *ty;
+            }
+            Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                let elem_ty = match peeled_desc(table, cur_ty).map(|d| &d.kind) {
+                    Some(TypeKind::Slice(e) | TypeKind::Array { element: e, .. }) => *e,
+                    _ => return None,
+                };
+                let mut ty = elem_ty;
+                for rem in &path[start_idx + offset + 1..] {
+                    if table.crosses_transparent_union(ty) {
+                        return None;
+                    }
+                    match rem {
+                        Proj::Deref | Proj::Subslice { .. } => return None,
+                        Proj::Field { ty: fty, .. } => ty = *fty,
+                        Proj::Downcast { .. } => {}
+                        Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                            ty = match peeled_desc(table, ty).map(|d| &d.kind) {
+                                Some(TypeKind::Slice(e) | TypeKind::Array { element: e, .. }) => *e,
+                                _ => return None,
+                            };
+                        }
+                    }
+                }
+                return Some(PlaceInfo::ElemPtr {
+                    vec_key: Some(cur_key),
+                });
+            }
+            Proj::Downcast { .. } | Proj::Subslice { .. } => return None,
+        }
+    }
+    Some(PlaceInfo::Place {
+        key: cur_key,
+        by_ref: true,
+    })
+}
+
+/// Extracts the parent `Vec`'s [`VecRootKey`] when `BorrowView(root, path)` targets the `len` field
+/// of a direct `Vec<T, Global>` at arbitrary safe struct field depth (e.g. `&a.graph.nodes.slots.len`).
+fn resolve_vec_len_borrow_root(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+    maps: PlaceMaps<'_>,
+    root: Root,
+    path: &[Proj],
+) -> Option<VecRootKey> {
+    let Some((
+        Proj::Field {
+            field: len_field, ..
+        },
+        prefix,
+    )) = path.split_last()
+    else {
+        return None;
+    };
+    let parent_ty = match root {
+        Root::Cell(c) => {
+            let mut ty = func.cells[c].ty;
+            for step in prefix {
+                match step {
+                    Proj::Deref => ty = is_safe_ref_ty(table, ty)?,
+                    Proj::Field { ty: fty, .. } => ty = *fty,
+                    _ => return None,
+                }
+            }
+            ty
+        }
+        Root::Value(v) => {
+            let mut ty = func.values[v].ty;
+            for step in prefix {
+                match step {
+                    Proj::Deref => ty = is_safe_ref_ty(table, ty)?,
+                    Proj::Field { ty: fty, .. } => ty = *fty,
+                    _ => return None,
+                }
+            }
+            ty
+        }
+    };
+    if !is_direct_global_vec_ty(table, parent_ty)
+        || !is_vec_len_field(table, interns, parent_ty, *len_field)
+    {
+        return None;
+    }
+    match resolve_borrow_place_info(
+        func,
+        table,
+        maps,
+        BorrowSpec {
+            root,
+            path: prefix,
+            mutable: false,
+        },
+        None,
+    )? {
+        PlaceInfo::Place { key, .. } => Some(key),
+        PlaceInfo::ElemPtr { .. } => None,
+    }
+}
+
 impl VecLenTracker {
-    /// Pre-scans local `Vec` cells, `VecRootKey` provenance, mutation sets, and `ParamSliceEqLen`
-    /// equivalences before the RPO numbering pass.
+    /// Pre-scans local `Vec` cells, multi-level `VecRootKey` / `PlaceInfo` provenance, mutation
+    /// sets, and `ParamSliceEqLen` equivalences before the RPO numbering pass.
     fn scan_vec_roots(doms: &Dominators, ctx: RangeInputs<'_>) -> Self {
         let func = ctx.func;
         let table = ctx.table;
         let (cell_borrows, cell_len_mutated) = Self::scan_vec_cells(doms, ctx);
-        let val_vec_root = Self::scan_vec_root_keys(doms, func, table, &cell_borrows);
+        let (val_place, val_vec_root, vec_internal_mutated) =
+            Self::scan_vec_places_and_roots(doms, func, table, &cell_borrows);
+        let mut root_tys_opt: BTreeMap<VecRootKey, Option<TypeId>> = BTreeMap::new();
+        for (&v, &rk) in &val_vec_root {
+            let vty = func.values[v].ty;
+            let cand = table.pointee(vty).unwrap_or(vty);
+            if is_global_vec_ty(table, cand) {
+                let peeled = table.peeled(cand);
+                root_tys_opt
+                    .entry(rk)
+                    .and_modify(|prev| {
+                        if *prev != Some(peeled) {
+                            *prev = None;
+                        }
+                    })
+                    .or_insert(Some(peeled));
+            }
+        }
+        let vec_root_ty: BTreeMap<VecRootKey, TypeId> = root_tys_opt
+            .into_iter()
+            .filter_map(|(rk, opt)| opt.map(|t| (rk, t)))
+            .collect();
         let root_len_mutated = Self::collect_mutated_vec_roots(
-            func,
-            table,
-            ctx.interns,
+            ctx,
             &cell_len_mutated,
+            &val_place,
             &val_vec_root,
+            &vec_root_ty,
+            &vec_internal_mutated,
         );
-        let dom_push_blocks =
-            Self::collect_monotone_push_blocks(doms, func, table, ctx.interns, &val_vec_root);
+        let dom_push_blocks = Self::collect_monotone_push_blocks(
+            doms,
+            ctx,
+            &val_place,
+            &val_vec_root,
+            &vec_internal_mutated,
+        );
 
         // Map `ParamSliceEqLen` equivalence: canon slice param `pb` -> canon slice param `pa`.
         let mut param_eq_slice_len: BTreeMap<ValueId, ValueId> = BTreeMap::new();
@@ -104,7 +609,10 @@ impl VecLenTracker {
             cell_len: BTreeMap::new(),
             cell_borrows,
             cell_len_mutated,
+            val_place,
             val_vec_root,
+            vec_root_ty,
+            vec_internal_mutated,
             root_len_mutated,
             unmutated_root_len: BTreeMap::new(),
             block_root_len: BTreeMap::new(),
@@ -250,208 +758,487 @@ impl VecLenTracker {
         (cell_borrows, cell_len_mutated)
     }
 
-    /// Maps each SSA value to its canonical `VecRootKey` for same-`Vec` length unification.
-    fn scan_vec_root_keys(
+    /// Maps each tracked SSA value to its abstract [`PlaceInfo`] and maps every `Vec` / `&[mut] Vec`
+    /// value to its canonical multi-level [`VecRootKey`] (up to depth 4 across struct/tuple fields,
+    /// handling both flat and chained `BorrowView` paths).
+    fn scan_vec_places_and_roots(
         doms: &Dominators,
         func: &Func,
         table: &TypeTable,
         cell_borrows: &BTreeMap<ValueId, CellId>,
-    ) -> BTreeMap<ValueId, VecRootKey> {
+    ) -> (
+        BTreeMap<ValueId, PlaceInfo>,
+        BTreeMap<ValueId, VecRootKey>,
+        BTreeSet<VecRootKey>,
+    ) {
+        let mut val_place: BTreeMap<ValueId, PlaceInfo> = BTreeMap::new();
         let mut val_vec_root: BTreeMap<ValueId, VecRootKey> = BTreeMap::new();
+        let mut slice_vec_root: BTreeMap<ValueId, VecRootKey> = BTreeMap::new();
+        let mut vec_internal_mutated: BTreeSet<VecRootKey> = BTreeSet::new();
+
         for (pi, &pv) in func.params().iter().enumerate() {
             let pty = func.values[pv].ty;
-            if is_global_vec_ty(table, pty)
-                || table
-                    .pointee(pty)
-                    .is_some_and(|pt| is_global_vec_ty(table, pt))
-            {
-                val_vec_root.insert(pv, VecRootKey::Param(pi));
+            if let Some(pt) = is_safe_ref_ty(table, pty) {
+                if let Some(key) = VecRootKey::param(pi).push_step(PlaceStep::Deref) {
+                    val_place.insert(pv, PlaceInfo::Place { key, by_ref: true });
+                    if is_global_vec_ty(table, pt) {
+                        val_vec_root.insert(pv, key);
+                    }
+                }
+            } else if !table.crosses_transparent_union(pty) {
+                let key = VecRootKey::param(pi);
+                val_place.insert(pv, PlaceInfo::Place { key, by_ref: false });
+                if is_global_vec_ty(table, pty) {
+                    val_vec_root.insert(pv, key);
+                }
             }
         }
         for (&bv, &cid) in cell_borrows {
-            val_vec_root.insert(bv, VecRootKey::Cell(cid));
+            let key = VecRootKey::cell(cid);
+            val_place.insert(bv, PlaceInfo::Place { key, by_ref: true });
+            val_vec_root.insert(bv, key);
         }
-        for &b in &doms.rpo {
-            for &param in &func.blocks[b].params {
+
+        let has_non_entry_params =
+            func.blocks.len() > 1 && func.blocks.iter().skip(1).any(|b| !b.params.is_empty());
+        let incoming: Option<IndexVec<RBlockId, Vec<&[ValueId]>>> =
+            has_non_entry_params.then(|| {
+                let mut inc: IndexVec<RBlockId, Vec<&[ValueId]>> =
+                    IndexVec::from_elem(Vec::new(), func.blocks.len());
+                for block in &func.blocks {
+                    for (target, args) in block.term.edges() {
+                        if !func.blocks[target].params.is_empty() {
+                            inc[target].push(args);
+                        }
+                    }
+                }
+                inc
+            });
+
+        let passes = if has_non_entry_params { 3 } else { 1 };
+        for pass in 0..passes {
+            let mut changed = false;
+            for &b in &doms.rpo {
                 if b.0 != 0 {
-                    let pty = func.values[param].ty;
-                    if is_global_vec_ty(table, pty)
-                        || table
-                            .pointee(pty)
-                            .is_some_and(|pt| is_global_vec_ty(table, pt))
-                    {
-                        val_vec_root.insert(param, VecRootKey::Value(param));
+                    if let Some(ref inc) = incoming {
+                        changed |= Self::propagate_block_param_places(
+                            func,
+                            table,
+                            b,
+                            &inc[b],
+                            pass + 1 == passes,
+                            &mut val_place,
+                            &mut val_vec_root,
+                            &mut slice_vec_root,
+                        );
                     }
+                }
+                for op in func.blocks[b].all_ops() {
+                    changed |= Self::transfer_place_op(
+                        func,
+                        table,
+                        op,
+                        &mut val_place,
+                        &mut val_vec_root,
+                        &mut slice_vec_root,
+                        &mut vec_internal_mutated,
+                    );
                 }
             }
-            for op in func.blocks[b].all_ops() {
-                let Some(res) = op.result else { continue };
-                match &op.kind {
-                    OpKind::Copy(s) | OpKind::Move(s) => {
-                        if let Some(&rk) = val_vec_root.get(s) {
-                            val_vec_root.insert(res, rk);
-                        }
-                    }
-                    OpKind::CellLoad(c) if is_global_vec_ty(table, func.cells[*c].ty) => {
-                        val_vec_root.insert(res, VecRootKey::Cell(*c));
-                    }
-                    OpKind::Call { .. } if is_global_vec_ty(table, func.values[res].ty) => {
-                        val_vec_root.insert(res, VecRootKey::Value(res));
-                    }
-                    OpKind::BorrowView { root, path, .. } => match (root, path.as_slice()) {
-                        (Root::Value(v), [Proj::Deref] | []) => {
-                            if let Some(&rk) = val_vec_root.get(v) {
-                                val_vec_root.insert(res, rk);
-                            }
-                        }
-                        (
-                            Root::Value(v),
-                            [Proj::Deref, Proj::Field { field, ty }] | [Proj::Field { field, ty }],
-                        ) if is_global_vec_ty(table, *ty) => {
-                            if let Some(pi) = func.params().iter().position(|&p| p == *v) {
-                                val_vec_root.insert(res, VecRootKey::ParamField(pi, *field));
-                            }
-                        }
-                        (Root::Cell(c), [Proj::Field { field, ty }])
-                            if is_global_vec_ty(table, *ty) =>
-                        {
-                            val_vec_root.insert(res, VecRootKey::CellField(*c, *field));
-                        }
-                        _ => {}
-                    },
-                    _ => {}
-                }
+            if !changed {
+                break;
             }
         }
-        val_vec_root
+        (val_place, val_vec_root, vec_internal_mutated)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper bundling place-scan accumulator maps"
+    )]
+    fn propagate_block_param_places(
+        func: &Func,
+        table: &TypeTable,
+        block: RBlockId,
+        edges: &[&[ValueId]],
+        final_pass: bool,
+        val_place: &mut BTreeMap<ValueId, PlaceInfo>,
+        val_vec_root: &mut BTreeMap<ValueId, VecRootKey>,
+        slice_vec_root: &mut BTreeMap<ValueId, VecRootKey>,
+    ) -> bool {
+        let mut changed = false;
+        for (pos, &param) in func.blocks[block].params.iter().enumerate() {
+            if !edges.is_empty() {
+                let mut common_place: Option<PlaceInfo> = None;
+                let mut place_ok = true;
+                for args in edges {
+                    let Some(&arg) = args.get(pos) else {
+                        place_ok = false;
+                        break;
+                    };
+                    if arg == param {
+                        continue;
+                    }
+                    let Some(&pi) = val_place.get(&arg) else {
+                        place_ok = false;
+                        break;
+                    };
+                    match common_place {
+                        None => common_place = Some(pi),
+                        Some(prev) if prev == pi => {}
+                        Some(_) => {
+                            place_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if place_ok {
+                    if let Some(pi) = common_place {
+                        if val_place.insert(param, pi) != Some(pi) {
+                            changed = true;
+                        }
+                        if let PlaceInfo::Place { key, .. } = pi {
+                            if is_vec_or_safe_vec_ref(table, func.values[param].ty)
+                                && val_vec_root.insert(param, key) != Some(key)
+                            {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                let mut common_slice: Option<VecRootKey> = None;
+                let mut slice_ok = true;
+                for args in edges {
+                    let Some(&arg) = args.get(pos) else {
+                        slice_ok = false;
+                        break;
+                    };
+                    if arg == param {
+                        continue;
+                    }
+                    let Some(&srk) = slice_vec_root.get(&arg) else {
+                        slice_ok = false;
+                        break;
+                    };
+                    match common_slice {
+                        None => common_slice = Some(srk),
+                        Some(prev) if prev == srk => {}
+                        Some(_) => {
+                            slice_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if slice_ok {
+                    if let Some(srk) = common_slice {
+                        if slice_vec_root.insert(param, srk) != Some(srk) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if final_pass
+                && !val_vec_root.contains_key(&param)
+                && is_vec_or_safe_vec_ref(table, func.values[param].ty)
+            {
+                let key = VecRootKey::value(param);
+                let by_ref = is_safe_ref_ty(table, func.values[param].ty).is_some();
+                val_place
+                    .entry(param)
+                    .or_insert(PlaceInfo::Place { key, by_ref });
+                val_vec_root.insert(param, key);
+            }
+        }
+        changed
+    }
+
+    fn seed_fallback_vec_root(
+        table: &TypeTable,
+        res: ValueId,
+        res_ty: TypeId,
+        val_place: &mut BTreeMap<ValueId, PlaceInfo>,
+        val_vec_root: &mut BTreeMap<ValueId, VecRootKey>,
+    ) -> bool {
+        if !is_vec_or_safe_vec_ref(table, res_ty) || val_vec_root.contains_key(&res) {
+            return false;
+        }
+        let by_ref = is_safe_ref_ty(table, res_ty).is_some();
+        let key = if by_ref {
+            VecRootKey::value(res)
+                .push_step(PlaceStep::Deref)
+                .unwrap_or_else(|| VecRootKey::value(res))
+        } else {
+            VecRootKey::value(res)
+        };
+        val_place.insert(res, PlaceInfo::Place { key, by_ref });
+        val_vec_root.insert(res, key);
+        true
+    }
+
+    fn transfer_place_op(
+        func: &Func,
+        table: &TypeTable,
+        op: &mires_jir_ssa::repr::Op,
+        val_place: &mut BTreeMap<ValueId, PlaceInfo>,
+        val_vec_root: &mut BTreeMap<ValueId, VecRootKey>,
+        slice_vec_root: &mut BTreeMap<ValueId, VecRootKey>,
+        vec_internal_mutated: &mut BTreeSet<VecRootKey>,
+    ) -> bool {
+        let Some(res) = op.result else {
+            return false;
+        };
+        let mut changed = false;
+        let res_ty = func.values[res].ty;
+        match &op.kind {
+            OpKind::Copy(s) | OpKind::Move(s) => {
+                if let Some(&pi) = val_place.get(s) {
+                    if val_place.insert(res, pi) != Some(pi) {
+                        changed = true;
+                    }
+                }
+                if let Some(&rk) = val_vec_root.get(s) {
+                    if val_vec_root.insert(res, rk) != Some(rk) {
+                        changed = true;
+                    }
+                }
+                if let Some(&srk) = slice_vec_root.get(s) {
+                    if slice_vec_root.insert(res, srk) != Some(srk) {
+                        changed = true;
+                    }
+                }
+            }
+            OpKind::CellLoad(c) => {
+                let cty = func.cells[*c].ty;
+                if is_global_vec_ty(table, cty) {
+                    let key = VecRootKey::cell(*c);
+                    val_place.insert(res, PlaceInfo::Place { key, by_ref: false });
+                    val_vec_root.insert(res, key);
+                } else if is_safe_ref_ty(table, cty).is_some() {
+                    if let Some(key) = VecRootKey::cell(*c).push_step(PlaceStep::Deref) {
+                        let pi = PlaceInfo::Place { key, by_ref: true };
+                        if val_place.insert(res, pi) != Some(pi) {
+                            changed = true;
+                        }
+                        if is_vec_or_safe_vec_ref(table, res_ty) {
+                            val_vec_root.insert(res, key);
+                        }
+                    }
+                }
+            }
+            OpKind::Call { semantic, args, .. } => match semantic {
+                CallSemantic::Standard(
+                    StandardOperation::VecAsSlice
+                    | StandardOperation::NativeVecAsSlice
+                    | StandardOperation::VecAsMutSlice
+                    | StandardOperation::NativeVecAsMutSlice,
+                ) if !args.is_empty() => {
+                    if let Some(&rk) = val_vec_root.get(&args[0]) {
+                        if slice_vec_root.insert(res, rk) != Some(rk) {
+                            changed = true;
+                        }
+                    }
+                }
+                CallSemantic::Standard(
+                    StandardOperation::VecIndex | StandardOperation::VecIndexMut,
+                ) if !args.is_empty() => {
+                    let ep = PlaceInfo::ElemPtr {
+                        vec_key: val_vec_root.get(&args[0]).copied(),
+                    };
+                    if val_place.insert(res, ep) != Some(ep) {
+                        changed = true;
+                    }
+                }
+                _ if is_vec_or_safe_vec_ref(table, res_ty) => {
+                    let by_ref = is_safe_ref_ty(table, res_ty).is_some();
+                    let key = if by_ref {
+                        VecRootKey::value(res)
+                            .push_step(PlaceStep::Deref)
+                            .unwrap_or_else(|| VecRootKey::value(res))
+                    } else {
+                        VecRootKey::value(res)
+                    };
+                    let pi = PlaceInfo::Place { key, by_ref };
+                    if val_place.insert(res, pi) != Some(pi) {
+                        changed = true;
+                    }
+                    if val_vec_root.insert(res, key) != Some(key) {
+                        changed = true;
+                    }
+                }
+                _ => {}
+            },
+            OpKind::Field {
+                base,
+                variant: None,
+                field,
+            } => {
+                if let Some(PlaceInfo::Place { key, by_ref: false }) = val_place.get(base).copied()
+                {
+                    if is_non_union_struct_or_tuple(table, func.values[*base].ty) {
+                        if let Some(fk) = key.push_step(PlaceStep::Field(*field)) {
+                            let pi = if is_safe_ref_ty(table, res_ty).is_some() {
+                                fk.push_step(PlaceStep::Deref).map(|dk| PlaceInfo::Place {
+                                    key: dk,
+                                    by_ref: true,
+                                })
+                            } else {
+                                Some(PlaceInfo::Place {
+                                    key: fk,
+                                    by_ref: false,
+                                })
+                            };
+                            if let Some(pi) = pi {
+                                if val_place.insert(res, pi) != Some(pi) {
+                                    changed = true;
+                                }
+                                if let PlaceInfo::Place { key: rk, .. } = pi {
+                                    if is_vec_or_safe_vec_ref(table, res_ty) {
+                                        val_vec_root.insert(res, rk);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if Self::seed_fallback_vec_root(table, res, res_ty, val_place, val_vec_root)
+                {
+                    changed = true;
+                }
+            }
+            OpKind::Field {
+                variant: Some(_), ..
+            } => {
+                if Self::seed_fallback_vec_root(table, res, res_ty, val_place, val_vec_root) {
+                    changed = true;
+                }
+            }
+            OpKind::Deref(ptr) => {
+                if let Some(PlaceInfo::Place { key, by_ref: true }) = val_place.get(ptr).copied() {
+                    if is_safe_ref_ty(table, res_ty).is_some() {
+                        if let Some(dk) = key.push_step(PlaceStep::Deref) {
+                            let pi = PlaceInfo::Place {
+                                key: dk,
+                                by_ref: true,
+                            };
+                            if val_place.insert(res, pi) != Some(pi) {
+                                changed = true;
+                            }
+                            if is_vec_or_safe_vec_ref(table, res_ty) {
+                                val_vec_root.insert(res, dk);
+                            }
+                        }
+                    } else if is_global_vec_ty(table, res_ty) {
+                        let pi = PlaceInfo::Place { key, by_ref: false };
+                        if val_place.insert(res, pi) != Some(pi) {
+                            changed = true;
+                        }
+                        val_vec_root.insert(res, key);
+                    }
+                } else if Self::seed_fallback_vec_root(table, res, res_ty, val_place, val_vec_root)
+                {
+                    changed = true;
+                }
+            }
+            OpKind::Cast {
+                kind:
+                    CastKind::PtrToPtr
+                    | CastKind::PointerCoercion
+                    | CastKind::Subtype
+                    | CastKind::Transmute,
+                v,
+                from,
+                to,
+            } if same_slice_or_str_pointer(table, *to, *from) => {
+                if let Some(&srk) = slice_vec_root.get(v) {
+                    if slice_vec_root.insert(res, srk) != Some(srk) {
+                        changed = true;
+                    }
+                }
+            }
+            OpKind::BorrowView {
+                root,
+                path,
+                mutable,
+            } => {
+                if let (Root::Value(v), [Proj::Deref]) = (root, path.as_slice()) {
+                    if is_slice_pointer(table, res_ty) {
+                        if let Some(&srk) = slice_vec_root.get(v) {
+                            if slice_vec_root.insert(res, srk) != Some(srk) {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                if let Some(pi) = resolve_borrow_place_info(
+                    func,
+                    table,
+                    PlaceMaps {
+                        val_place,
+                        slice_vec_root,
+                    },
+                    BorrowSpec {
+                        root: *root,
+                        path,
+                        mutable: *mutable,
+                    },
+                    Some(vec_internal_mutated),
+                ) {
+                    if val_place.insert(res, pi) != Some(pi) {
+                        changed = true;
+                    }
+                    if let PlaceInfo::Place { key, .. } = pi {
+                        if is_vec_or_safe_vec_ref(table, res_ty)
+                            && val_vec_root.insert(res, key) != Some(key)
+                        {
+                            changed = true;
+                        }
+                    }
+                } else if Self::seed_fallback_vec_root(table, res, res_ty, val_place, val_vec_root)
+                {
+                    changed = true;
+                }
+            }
+            _ => {}
+        }
+        changed
     }
 
     /// Collects every `VecRootKey` whose length may be mutated anywhere in `func`.
     fn collect_mutated_vec_roots(
-        func: &Func,
-        table: &TypeTable,
-        interns: Option<&crate::jir::interns::Interns>,
+        ctx: RangeInputs<'_>,
         cell_len_mutated: &BTreeSet<CellId>,
+        val_place: &BTreeMap<ValueId, PlaceInfo>,
         val_vec_root: &BTreeMap<ValueId, VecRootKey>,
+        vec_root_ty: &BTreeMap<VecRootKey, TypeId>,
+        vec_internal_mutated: &BTreeSet<VecRootKey>,
     ) -> BTreeSet<VecRootKey> {
+        let func = ctx.func;
+        let table = ctx.table;
         let mut root_len_mutated: BTreeSet<VecRootKey> = cell_len_mutated
             .iter()
             .copied()
-            .map(VecRootKey::Cell)
+            .map(VecRootKey::cell)
             .collect();
+        root_len_mutated.extend(vec_internal_mutated.iter().copied());
         if val_vec_root.is_empty() {
             return root_len_mutated;
         }
+        let all_vec_roots: Vec<VecRootKey> = {
+            let set: BTreeSet<VecRootKey> = val_vec_root.values().copied().collect();
+            set.into_iter().collect()
+        };
         let mut edge_transfers: Vec<(VecRootKey, VecRootKey)> = Vec::new();
         let mut cell_transfers: Vec<(VecRootKey, CellId)> = Vec::new();
+        let scan_ctx = MutatedScanCtx {
+            ctx,
+            val_place,
+            val_vec_root,
+            vec_root_ty,
+            vec_internal_mutated,
+            all_vec_roots: &all_vec_roots,
+        };
         for block in &func.blocks {
             for op in block.all_ops() {
-                match &op.kind {
-                    OpKind::Call { semantic, args, .. } => {
-                        if !is_vec_len_preserving_call(semantic) {
-                            for &a in args {
-                                if let Some(&rk) = val_vec_root.get(&a) {
-                                    if !is_immut_ref_ty(table, func.values[a].ty) {
-                                        root_len_mutated.insert(rk);
-                                    }
-                                }
-                            }
-                            // Any opaque call taking `&mut Holder` could mutate `Holder`'s vec fields.
-                            if !matches!(semantic, CallSemantic::Standard(_)) {
-                                for &a in args {
-                                    let aty = func.values[a].ty;
-                                    if matches!(
-                                        peeled_desc(table, aty).map(|d| &d.kind),
-                                        Some(TypeKind::Reference { mutable: true, .. })
-                                    ) {
-                                        if let Some(pi) = func.params().iter().position(|&p| p == a)
-                                        {
-                                            for rk in val_vec_root.values() {
-                                                if matches!(rk, VecRootKey::ParamField(p, _) if *p == pi)
-                                                {
-                                                    root_len_mutated.insert(*rk);
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    OpKind::Copy(_)
-                    | OpKind::Move(_)
-                    | OpKind::Drop {
-                        glue: DropGlue::None,
-                        ..
-                    } => {}
-                    OpKind::Drop {
-                        root: Root::Value(v),
-                        path,
-                        ..
-                    } if path.is_empty() && is_direct_global_vec_ty(table, func.values[*v].ty) => {}
-                    OpKind::CellStore { cell, v } => {
-                        if let Some(&rk) = val_vec_root.get(v) {
-                            cell_transfers.push((rk, *cell));
-                        }
-                    }
-                    OpKind::Field { base, field, .. }
-                        if interns.is_some_and(|i| {
-                            is_vec_len_field(table, i, func.values[*base].ty, *field)
-                        }) => {}
-                    OpKind::BorrowView {
-                        root: Root::Value(v),
-                        path,
-                        mutable,
-                    } => {
-                        let safe = matches!(path.as_slice(), [] | [Proj::Deref])
-                            || (!mutable
-                                && interns.is_some_and(|i| {
-                                    let bty = table
-                                        .pointee(func.values[*v].ty)
-                                        .unwrap_or(func.values[*v].ty);
-                                    matches!(
-                                        path.as_slice(),
-                                        [Proj::Field { field, .. }]
-                                            | [Proj::Deref, Proj::Field { field, .. }]
-                                            if is_vec_len_field(table, i, bty, *field)
-                                    )
-                                }));
-                        if !safe {
-                            if let Some(&rk) = val_vec_root.get(v) {
-                                root_len_mutated.insert(rk);
-                            }
-                        }
-                    }
-                    OpKind::SetField { base, .. } => {
-                        if let Some(&rk) = val_vec_root.get(base) {
-                            root_len_mutated.insert(rk);
-                        }
-                    }
-                    OpKind::StoreThrough { ptr, .. } => {
-                        if let Some(&rk) = val_vec_root.get(ptr) {
-                            root_len_mutated.insert(rk);
-                        }
-                    }
-                    OpKind::RawView { root, .. } => match root {
-                        Root::Cell(c) => {
-                            root_len_mutated.insert(VecRootKey::Cell(*c));
-                        }
-                        Root::Value(v) => {
-                            if let Some(&rk) = val_vec_root.get(v) {
-                                root_len_mutated.insert(rk);
-                            }
-                        }
-                    },
-                    _ => {
-                        op.kind.for_each_use(|u| {
-                            if let Some(&rk) = val_vec_root.get(&u) {
-                                if !is_immut_ref_ty(table, func.values[u].ty) {
-                                    root_len_mutated.insert(rk);
-                                }
-                            }
-                        });
-                    }
-                }
+                Self::taint_mutated_op(scan_ctx, op, &mut root_len_mutated, &mut cell_transfers);
             }
             for (target, args) in block.term.edges() {
                 for (&arg, &param) in args.iter().zip(&func.blocks[target].params) {
@@ -467,24 +1254,31 @@ impl VecLenTracker {
                 }
             }
         }
-        // Propagate length mutation across block-param edge transfers and cell stores (a `NativeVec`
-        // SSA value shares object identity with any `Cell` or block param it flows into).
+        Self::propagate_root_taints(&mut root_len_mutated, &edge_transfers, &cell_transfers);
+        root_len_mutated
+    }
+
+    fn propagate_root_taints(
+        tainted: &mut BTreeSet<VecRootKey>,
+        edge_transfers: &[(VecRootKey, VecRootKey)],
+        cell_transfers: &[(VecRootKey, CellId)],
+    ) {
         loop {
             let mut changed = false;
-            for &(from_rk, to_rk) in &edge_transfers {
-                if root_len_mutated.contains(&to_rk) && root_len_mutated.insert(from_rk) {
+            for &(from_rk, to_rk) in edge_transfers {
+                if tainted.contains(&to_rk) && tainted.insert(from_rk) {
                     changed = true;
                 }
-                if root_len_mutated.contains(&from_rk) && root_len_mutated.insert(to_rk) {
+                if tainted.contains(&from_rk) && tainted.insert(to_rk) {
                     changed = true;
                 }
             }
-            for &(val_rk, cell) in &cell_transfers {
-                let cell_rk = VecRootKey::Cell(cell);
-                if root_len_mutated.contains(&cell_rk) && root_len_mutated.insert(val_rk) {
+            for &(val_rk, cell) in cell_transfers {
+                let cell_rk = VecRootKey::cell(cell);
+                if tainted.contains(&cell_rk) && tainted.insert(val_rk) {
                     changed = true;
                 }
-                if root_len_mutated.contains(&val_rk) && root_len_mutated.insert(cell_rk) {
+                if tainted.contains(&val_rk) && tainted.insert(cell_rk) {
                     changed = true;
                 }
             }
@@ -492,23 +1286,417 @@ impl VecLenTracker {
                 break;
             }
         }
-        root_len_mutated
+    }
+
+    fn taint_mutated_call(
+        scan: MutatedScanCtx<'_>,
+        op: &mires_jir_ssa::repr::Op,
+        callee: &RCallee,
+        semantic: &CallSemantic,
+        args: &[ValueId],
+        root_len_mutated: &mut BTreeSet<VecRootKey>,
+    ) {
+        let MutatedScanCtx {
+            ctx,
+            val_place,
+            val_vec_root,
+            vec_root_ty,
+            all_vec_roots,
+            ..
+        } = scan;
+        let func = ctx.func;
+        let table = ctx.table;
+        let interns = ctx.interns;
+        let effects = ctx.effects;
+        let is_read_only_callee = |link_name| {
+            interns
+                .zip(effects)
+                .and_then(|(i, e)| e.callee(i, link_name))
+                .is_some_and(|summary| summary.purity <= EffectsPurity::Read)
+        };
+        let read_only = is_vec_len_preserving_call(semantic)
+            || interns.is_some_and(|i| {
+                classify_pure_js_string_op(func, table, i, semantic, args, op.result).is_some()
+            })
+            || (matches!(semantic, CallSemantic::Ordinary)
+                && match callee {
+                    RCallee::Nop => true,
+                    RCallee::Direct { link_name, .. } => is_read_only_callee(*link_name),
+                    _ => false,
+                });
+        if read_only {
+            return;
+        }
+        let fe_eff = ctx
+            .field_effects
+            .map(|fe| fe.op_effect_summary(func, table, interns, op));
+        let fe_exempts = |rk: VecRootKey| -> bool {
+            let Some(ref eff) = fe_eff else {
+                return false;
+            };
+            if eff.may_call_external {
+                return false;
+            }
+            let root_stable = !rk.has_inner_deref()
+                || (matches!(rk.base, PlaceBase::Value(_)) && rk.steps() == [PlaceStep::Deref]);
+            root_stable
+                && vec_root_ty
+                    .get(&rk)
+                    .is_some_and(|&vty| eff.vec_resize.is_disjoint_from(vty))
+        };
+        let taint_overlapping = |mutated: &mut BTreeSet<VecRootKey>, write_key: VecRootKey| {
+            for &rk in all_vec_roots {
+                if write_key.could_overlap(&rk) && !fe_exempts(rk) {
+                    mutated.insert(rk);
+                }
+            }
+        };
+        let taint_all = |mutated: &mut BTreeSet<VecRootKey>| {
+            for &rk in all_vec_roots {
+                if !fe_exempts(rk) {
+                    mutated.insert(rk);
+                }
+            }
+        };
+        if is_vec_push_call(semantic) || is_vec_non_dropping_len_mut_call(semantic) {
+            if let Some(&rk) = args.first().and_then(|a| val_vec_root.get(a)) {
+                taint_overlapping(root_len_mutated, rk);
+            } else {
+                taint_all(root_len_mutated);
+            }
+            return;
+        }
+        for &a in args {
+            let aty = func.values[a].ty;
+            if is_immut_freeze_ref_ty(table, interns, aty) {
+                continue;
+            }
+            if let Some(&rk) = val_vec_root.get(&a) {
+                taint_overlapping(root_len_mutated, rk);
+                continue;
+            }
+            match val_place.get(&a).copied() {
+                Some(PlaceInfo::Place { key, .. }) => {
+                    if matches!(
+                        peeled_desc(table, aty).map(|d| &d.kind),
+                        Some(TypeKind::Reference { .. } | TypeKind::RawPointer { .. })
+                    ) || type_may_contain_vec(table, aty, true)
+                    {
+                        taint_overlapping(root_len_mutated, key);
+                    }
+                }
+                Some(PlaceInfo::ElemPtr { .. }) => {
+                    if table.pointee(aty).is_none_or(|pt| {
+                        contains_interior_mutability(table, interns, pt)
+                            || type_may_contain_vec(table, pt, true)
+                    }) {
+                        taint_all(root_len_mutated);
+                    }
+                }
+                None => {
+                    if matches!(
+                        peeled_desc(table, aty).map(|d| &d.kind),
+                        Some(TypeKind::Reference { .. } | TypeKind::RawPointer { .. })
+                    ) || type_may_contain_vec(table, aty, true)
+                    {
+                        taint_all(root_len_mutated);
+                    }
+                }
+            }
+        }
+    }
+
+    fn taint_mutated_direct_drop(
+        scan: MutatedScanCtx<'_>,
+        op: &mires_jir_ssa::repr::Op,
+        root: Root,
+        root_len_mutated: &mut BTreeSet<VecRootKey>,
+    ) {
+        let MutatedScanCtx {
+            ctx,
+            val_place,
+            vec_root_ty,
+            all_vec_roots,
+            ..
+        } = scan;
+        let fe_eff = ctx
+            .field_effects
+            .map(|fe| fe.op_effect_summary(ctx.func, ctx.table, ctx.interns, op));
+        let fe_exempts = |rk: VecRootKey| -> bool {
+            if matches!(root, Root::Cell(c) if VecRootKey::cell(c).is_prefix_of(&rk)) {
+                return false;
+            }
+            let Some(ref eff) = fe_eff else {
+                return false;
+            };
+            if eff.may_call_external {
+                return false;
+            }
+            let root_stable = !rk.has_inner_deref()
+                || (matches!(rk.base, PlaceBase::Value(_)) && rk.steps() == [PlaceStep::Deref]);
+            root_stable
+                && vec_root_ty
+                    .get(&rk)
+                    .is_some_and(|&vty| eff.vec_resize.is_disjoint_from(vty))
+        };
+        let overlap_key = match root {
+            Root::Cell(c) => Some(VecRootKey::cell(c)),
+            Root::Value(v) => match val_place.get(&v).copied() {
+                Some(PlaceInfo::Place { key, .. }) => Some(key),
+                _ => None,
+            },
+        };
+        for &rk in all_vec_roots {
+            if overlap_key.is_none_or(|wk| wk.could_overlap(&rk)) && !fe_exempts(rk) {
+                root_len_mutated.insert(rk);
+            }
+        }
+    }
+
+    fn taint_mutated_op(
+        scan: MutatedScanCtx<'_>,
+        op: &mires_jir_ssa::repr::Op,
+        root_len_mutated: &mut BTreeSet<VecRootKey>,
+        cell_transfers: &mut Vec<(VecRootKey, CellId)>,
+    ) {
+        let MutatedScanCtx {
+            ctx,
+            val_place,
+            val_vec_root,
+            vec_root_ty: _,
+            vec_internal_mutated,
+            all_vec_roots,
+        } = scan;
+        let func = ctx.func;
+        let table = ctx.table;
+        let interns = ctx.interns;
+        let effects = ctx.effects;
+        let taint_overlapping = |mutated: &mut BTreeSet<VecRootKey>, write_key: VecRootKey| {
+            for &rk in all_vec_roots {
+                if write_key.could_overlap(&rk) {
+                    mutated.insert(rk);
+                }
+            }
+        };
+        let taint_all = |mutated: &mut BTreeSet<VecRootKey>| {
+            for &rk in all_vec_roots {
+                mutated.insert(rk);
+            }
+        };
+        let is_read_only_callee = |link_name| {
+            interns
+                .zip(effects)
+                .and_then(|(i, e)| e.callee(i, link_name))
+                .is_some_and(|summary| summary.purity <= EffectsPurity::Read)
+        };
+        match &op.kind {
+            OpKind::Call {
+                callee,
+                semantic,
+                args,
+                ..
+            } => Self::taint_mutated_call(scan, op, callee, semantic, args, root_len_mutated),
+            OpKind::Copy(_)
+            | OpKind::Move(_)
+            | OpKind::Drop {
+                glue: DropGlue::None,
+                ..
+            } => {}
+            OpKind::Drop {
+                root: Root::Value(v),
+                path,
+                ..
+            } if path.is_empty() && is_direct_global_vec_ty(table, func.values[*v].ty) => {}
+            OpKind::Drop {
+                glue: DropGlue::Direct(target),
+                ..
+            } if is_read_only_callee(target.link_name) => {}
+            OpKind::Drop {
+                root,
+                glue: DropGlue::Direct(_),
+                ..
+            } => Self::taint_mutated_direct_drop(scan, op, *root, root_len_mutated),
+            OpKind::Drop { root, .. } => match root {
+                Root::Cell(c) => taint_overlapping(root_len_mutated, VecRootKey::cell(*c)),
+                Root::Value(v) => match val_place.get(v).copied() {
+                    Some(PlaceInfo::Place { key, .. }) => taint_overlapping(root_len_mutated, key),
+                    _ => taint_all(root_len_mutated),
+                },
+            },
+            OpKind::CellStore { cell, v } => {
+                let ck = VecRootKey::cell(*cell);
+                // Direct single-init `Vec` cells are tracked accurately by `cell_len_mutated`;
+                // only conservatively taint deeper struct-field roots rooted at `cell`.
+                for &rk in all_vec_roots {
+                    if rk.as_cell().is_none() && ck.is_prefix_of(&rk) {
+                        root_len_mutated.insert(rk);
+                    }
+                }
+                if let Some(&rk) = val_vec_root.get(v) {
+                    cell_transfers.push((rk, *cell));
+                }
+            }
+            OpKind::Field { base, field, .. }
+                if interns
+                    .is_some_and(|i| is_vec_len_field(table, i, func.values[*base].ty, *field)) => {
+            }
+            OpKind::BorrowView {
+                root: Root::Value(v),
+                path,
+                mutable,
+            } => {
+                let tracked = op.result.is_some_and(|r| val_place.contains_key(&r));
+                if !tracked {
+                    let safe_len = !mutable
+                        && interns.is_some_and(|i| {
+                            let bty = table
+                                .pointee(func.values[*v].ty)
+                                .unwrap_or(func.values[*v].ty);
+                            matches!(
+                                path.as_slice(),
+                                [Proj::Field { field, .. }]
+                                    | [Proj::Deref, Proj::Field { field, .. }]
+                                    if is_vec_len_field(table, i, bty, *field)
+                            )
+                        });
+                    if !safe_len {
+                        if let Some(&rk) = val_vec_root.get(v) {
+                            taint_overlapping(root_len_mutated, rk);
+                        } else if *mutable {
+                            if let Some(PlaceInfo::Place { key, .. }) = val_place.get(v).copied() {
+                                taint_overlapping(root_len_mutated, key);
+                            }
+                        }
+                    }
+                }
+            }
+            OpKind::BorrowView {
+                root: Root::Cell(c),
+                mutable: true,
+                ..
+            } => {
+                if !op.result.is_some_and(|r| val_place.contains_key(&r)) {
+                    taint_overlapping(root_len_mutated, VecRootKey::cell(*c));
+                }
+            }
+            OpKind::SetField { base, field, .. } => {
+                let base_ty = func.values[*base].ty;
+                if is_global_vec_ty(table, base_ty) {
+                    if let Some(&rk) = val_vec_root.get(base) {
+                        taint_overlapping(root_len_mutated, rk);
+                    } else {
+                        taint_all(root_len_mutated);
+                    }
+                } else {
+                    let fty = table.field(base_ty, None, FieldIdx(*field)).map(|f| f.ty);
+                    if fty.is_none_or(|t| type_may_contain_vec(table, t, true)) {
+                        match val_place.get(base).copied() {
+                            Some(PlaceInfo::Place { key, .. }) => {
+                                let wk = key.push_step(PlaceStep::Field(*field)).unwrap_or(key);
+                                taint_overlapping(root_len_mutated, wk);
+                            }
+                            Some(PlaceInfo::ElemPtr { vec_key }) => {
+                                for &rk in all_vec_roots {
+                                    if !vec_key
+                                        .is_some_and(|wk| wk == rk || wk.provably_disjoint(&rk))
+                                    {
+                                        root_len_mutated.insert(rk);
+                                    }
+                                }
+                            }
+                            None => taint_all(root_len_mutated),
+                        }
+                    }
+                }
+            }
+            OpKind::StoreThrough { ptr, v } => {
+                let place = val_place.get(ptr).copied();
+                let pt = safe_store_pointee(
+                    table,
+                    func.values[*ptr].ty,
+                    func.values[*v].ty,
+                    place.is_some(),
+                );
+                match (pt, place) {
+                    (Some(pointee_ty), Some(PlaceInfo::ElemPtr { vec_key })) => {
+                        for &rk in all_vec_roots {
+                            if vec_key.is_some_and(|wk| wk == rk || wk.provably_disjoint(&rk)) {
+                                continue;
+                            }
+                            if type_may_contain_vec(table, pointee_ty, rk.has_inner_deref()) {
+                                root_len_mutated.insert(rk);
+                            }
+                        }
+                    }
+                    (Some(pointee_ty), Some(PlaceInfo::Place { key: wk, .. })) => {
+                        for &rk in all_vec_roots {
+                            if wk.provably_disjoint(&rk) {
+                                continue;
+                            }
+                            if wk.is_prefix_of(&rk)
+                                || rk.is_prefix_of(&wk)
+                                || type_may_contain_vec(table, pointee_ty, rk.has_inner_deref())
+                                || vec_internal_mutated.contains(&rk)
+                            {
+                                root_len_mutated.insert(rk);
+                            }
+                        }
+                    }
+                    (Some(pointee_ty), None) => {
+                        for &rk in all_vec_roots {
+                            if type_may_contain_vec(table, pointee_ty, rk.has_inner_deref())
+                                || vec_internal_mutated.contains(&rk)
+                            {
+                                root_len_mutated.insert(rk);
+                            }
+                        }
+                    }
+                    (None, _) => taint_all(root_len_mutated),
+                }
+            }
+            OpKind::RawView { root, .. } => match root {
+                Root::Cell(c) => taint_overlapping(root_len_mutated, VecRootKey::cell(*c)),
+                Root::Value(v) => {
+                    if let Some(PlaceInfo::Place { key, .. }) = val_place.get(v).copied() {
+                        taint_overlapping(root_len_mutated, key);
+                    } else if let Some(&rk) = val_vec_root.get(v) {
+                        taint_overlapping(root_len_mutated, rk);
+                    }
+                }
+            },
+            _ => {
+                op.kind.for_each_use(|u| {
+                    if let Some(&rk) = val_vec_root.get(&u) {
+                        if !is_immut_ref_ty(table, func.values[u].ty) {
+                            root_len_mutated.insert(rk);
+                        }
+                    }
+                });
+            }
+        }
     }
 
     /// Collects blocks that push to a monotone-push-only `Vec` root (one that never shrinks or is
     /// overwritten after its push), so any block strictly dominated by a push block knows `len >= 1`.
     fn collect_monotone_push_blocks(
         doms: &Dominators,
-        func: &Func,
-        table: &TypeTable,
-        interns: Option<&crate::jir::interns::Interns>,
+        ctx: RangeInputs<'_>,
+        val_place: &BTreeMap<ValueId, PlaceInfo>,
         val_vec_root: &BTreeMap<ValueId, VecRootKey>,
+        vec_internal_mutated: &BTreeSet<VecRootKey>,
     ) -> BTreeMap<VecRootKey, Vec<RBlockId>> {
+        let func = ctx.func;
+        let table = ctx.table;
+        let interns = ctx.interns;
         if val_vec_root.is_empty() {
             return BTreeMap::new();
         }
+        let all_vec_roots: Vec<VecRootKey> = {
+            let set: BTreeSet<VecRootKey> = val_vec_root.values().copied().collect();
+            set.into_iter().collect()
+        };
         let mut cell_stores: BTreeMap<CellId, Vec<(RBlockId, usize)>> = BTreeMap::new();
-        let mut may_shrink: BTreeSet<VecRootKey> = BTreeSet::new();
+        let mut may_shrink: BTreeSet<VecRootKey> = vec_internal_mutated.clone();
         let mut raw_pushes: BTreeMap<VecRootKey, Vec<(RBlockId, usize)>> = BTreeMap::new();
         let mut edge_transfers: Vec<(VecRootKey, VecRootKey)> = Vec::new();
         let mut cell_transfers: Vec<(VecRootKey, CellId)> = Vec::new();
@@ -534,6 +1722,17 @@ impl VecLenTracker {
                                     if !is_immut_ref_ty(table, func.values[a].ty) {
                                         may_shrink.insert(rk);
                                     }
+                                } else if !is_immut_freeze_ref_ty(table, interns, func.values[a].ty)
+                                {
+                                    if let Some(PlaceInfo::Place { key, .. }) =
+                                        val_place.get(&a).copied()
+                                    {
+                                        for &rk in &all_vec_roots {
+                                            if key.could_overlap(&rk) {
+                                                may_shrink.insert(rk);
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -541,6 +1740,12 @@ impl VecLenTracker {
                     OpKind::CellStore { cell, v } => {
                         if is_global_vec_ty(table, func.cells[*cell].ty) {
                             cell_stores.entry(*cell).or_default().push((bid, idx));
+                        }
+                        let ck = VecRootKey::cell(*cell);
+                        for &rk in &all_vec_roots {
+                            if ck.is_prefix_of(&rk) && rk.as_cell().is_none() {
+                                may_shrink.insert(rk);
+                            }
                         }
                         if let Some(&rk) = val_vec_root.get(v) {
                             cell_transfers.push((rk, *cell));
@@ -575,7 +1780,7 @@ impl VecLenTracker {
                                 )
                             });
                         if !safe {
-                            may_shrink.insert(VecRootKey::Cell(*c));
+                            may_shrink.insert(VecRootKey::cell(*c));
                         }
                     }
                     OpKind::BorrowView {
@@ -583,22 +1788,25 @@ impl VecLenTracker {
                         path,
                         mutable,
                     } => {
-                        let safe = matches!(path.as_slice(), [] | [Proj::Deref])
-                            || (!mutable
-                                && interns.is_some_and(|i| {
-                                    let bty = table
-                                        .pointee(func.values[*v].ty)
-                                        .unwrap_or(func.values[*v].ty);
-                                    matches!(
-                                        path.as_slice(),
-                                        [Proj::Field { field, .. }]
-                                            | [Proj::Deref, Proj::Field { field, .. }]
-                                            if is_vec_len_field(table, i, bty, *field)
-                                    )
-                                }));
-                        if !safe {
-                            if let Some(&rk) = val_vec_root.get(v) {
-                                may_shrink.insert(rk);
+                        let tracked = op.result.is_some_and(|r| val_place.contains_key(&r));
+                        if !tracked {
+                            let safe = matches!(path.as_slice(), [] | [Proj::Deref])
+                                || (!mutable
+                                    && interns.is_some_and(|i| {
+                                        let bty = table
+                                            .pointee(func.values[*v].ty)
+                                            .unwrap_or(func.values[*v].ty);
+                                        matches!(
+                                            path.as_slice(),
+                                            [Proj::Field { field, .. }]
+                                                | [Proj::Deref, Proj::Field { field, .. }]
+                                                if is_vec_len_field(table, i, bty, *field)
+                                        )
+                                    }));
+                            if !safe {
+                                if let Some(&rk) = val_vec_root.get(v) {
+                                    may_shrink.insert(rk);
+                                }
                             }
                         }
                     }
@@ -610,14 +1818,33 @@ impl VecLenTracker {
                     OpKind::StoreThrough { ptr, .. } => {
                         if let Some(&rk) = val_vec_root.get(ptr) {
                             may_shrink.insert(rk);
+                        } else if let Some(PlaceInfo::Place { key, .. }) =
+                            val_place.get(ptr).copied()
+                        {
+                            for &rk in &all_vec_roots {
+                                if key.is_prefix_of(&rk) || rk.is_prefix_of(&key) {
+                                    may_shrink.insert(rk);
+                                }
+                            }
                         }
                     }
                     OpKind::RawView { root, .. } => match root {
                         Root::Cell(c) => {
-                            may_shrink.insert(VecRootKey::Cell(*c));
+                            let ck = VecRootKey::cell(*c);
+                            for &rk in &all_vec_roots {
+                                if ck.could_overlap(&rk) {
+                                    may_shrink.insert(rk);
+                                }
+                            }
                         }
                         Root::Value(v) => {
-                            if let Some(&rk) = val_vec_root.get(v) {
+                            if let Some(PlaceInfo::Place { key, .. }) = val_place.get(v).copied() {
+                                for &rk in &all_vec_roots {
+                                    if key.could_overlap(&rk) {
+                                        may_shrink.insert(rk);
+                                    }
+                                }
+                            } else if let Some(&rk) = val_vec_root.get(v) {
                                 may_shrink.insert(rk);
                             }
                         }
@@ -650,41 +1877,14 @@ impl VecLenTracker {
         if raw_pushes.is_empty() {
             return BTreeMap::new();
         }
-        loop {
-            let mut changed = false;
-            for &(from_rk, to_rk) in &edge_transfers {
-                if may_shrink.contains(&to_rk) && may_shrink.insert(from_rk) {
-                    changed = true;
-                }
-                if may_shrink.contains(&from_rk) && may_shrink.insert(to_rk) {
-                    changed = true;
-                }
-            }
-            for &(val_rk, cell) in &cell_transfers {
-                let cell_rk = VecRootKey::Cell(cell);
-                if may_shrink.contains(&cell_rk) && may_shrink.insert(val_rk) {
-                    changed = true;
-                }
-                if may_shrink.contains(&val_rk) && may_shrink.insert(cell_rk) {
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
+        Self::propagate_root_taints(&mut may_shrink, &edge_transfers, &cell_transfers);
 
         let mut out: BTreeMap<VecRootKey, Vec<RBlockId>> = BTreeMap::new();
         for (rk, sites) in raw_pushes {
-            if may_shrink.contains(&rk)
-                || !matches!(
-                    rk,
-                    VecRootKey::Cell(_) | VecRootKey::Value(_) | VecRootKey::Param(_)
-                )
-            {
+            if may_shrink.contains(&rk) {
                 continue;
             }
-            let valid_blocks: Vec<RBlockId> = if let VecRootKey::Cell(c) = rk {
+            let valid_blocks: Vec<RBlockId> = if let Some(c) = rk.as_cell() {
                 let stores = cell_stores.get(&c).map(Vec::as_slice).unwrap_or(&[]);
                 if stores.len() > 1 {
                     continue;
@@ -751,7 +1951,7 @@ impl VecLenTracker {
                 self.cell_len.remove(&cell);
             }
         } else {
-            self.block_root_len.remove(&VecRootKey::Cell(cell));
+            self.block_root_len.remove(&VecRootKey::cell(cell));
         }
     }
 
@@ -763,14 +1963,15 @@ impl VecLenTracker {
 
     fn resolve_vec_len_val(
         &mut self,
-        canon: &IndexVec<ValueId, ValueId>,
+        analysis: &Analysis,
+        ctx: RangeInputs<'_>,
         vec_val: ValueId,
         result: ValueId,
     ) -> Option<ValueId> {
-        let cv = canon[vec_val];
+        let cv = analysis.canon[vec_val];
         if !self.is_mutated_vec_root(vec_val, cv) {
             match self.len_origin(vec_val, cv) {
-                Some(LenOrigin::Dynamic(dl)) => return Some(canon[dl]),
+                Some(LenOrigin::Dynamic(dl)) => return Some(analysis.canon[dl]),
                 Some(origin @ (LenOrigin::Const(_) | LenOrigin::OneShl { .. })) => {
                     self.vec_len.insert(result, origin);
                 }
@@ -782,32 +1983,49 @@ impl VecLenTracker {
             .get(&vec_val)
             .or_else(|| self.val_vec_root.get(&cv))
         {
-            return self.unify_root_len(canon, rk, result);
+            return self.unify_root_len(analysis, ctx, rk, result);
         }
         None
     }
 
     fn unify_root_len(
         &mut self,
-        canon: &IndexVec<ValueId, ValueId>,
+        analysis: &Analysis,
+        ctx: RangeInputs<'_>,
         rk: VecRootKey,
         result: ValueId,
     ) -> Option<ValueId> {
         if !self.root_len_mutated.contains(&rk) {
-            if let VecRootKey::Cell(c) = rk {
+            if let Some(c) = rk.as_cell() {
                 match self.cell_len.get(&c).copied() {
-                    Some(LenOrigin::Dynamic(dl)) => return Some(canon[dl]),
+                    Some(LenOrigin::Dynamic(dl)) => return Some(analysis.canon[dl]),
                     Some(origin @ (LenOrigin::Const(_) | LenOrigin::OneShl { .. })) => {
                         self.vec_len.insert(result, origin);
                     }
                     None => {}
                 }
             }
-            let entry = *self.unmutated_root_len.entry(rk).or_insert(result);
-            return Some(canon[entry]);
+            if let Some(&existing) = self.unmutated_root_len.get(&rk) {
+                if rk.field_count() < 2
+                    || analysis.witness_same_vec_container_root(ctx, existing, result)
+                {
+                    return Some(analysis.canon[existing]);
+                }
+                return None;
+            }
+            self.unmutated_root_len.insert(rk, result);
+            return Some(analysis.canon[result]);
         }
-        let entry = *self.block_root_len.entry(rk).or_insert(result);
-        Some(canon[entry])
+        if let Some(&existing) = self.block_root_len.get(&rk) {
+            if rk.field_count() < 2
+                || analysis.witness_same_vec_container_root(ctx, existing, result)
+            {
+                return Some(analysis.canon[existing]);
+            }
+            return None;
+        }
+        self.block_root_len.insert(rk, result);
+        Some(analysis.canon[result])
     }
 
     fn apply_return_vec_len(
@@ -905,6 +2123,32 @@ impl Analysis {
             }
             self.len_origins = Some(dense);
         }
+        let mut elem_defs: BTreeMap<VecRootKey, Option<DefinitionId>> = BTreeMap::new();
+        for (&v, &rk) in &tracker.val_vec_root {
+            let vty = ctx.func.values[v].ty;
+            if let Some(def) = vec_or_slice_elem_adt_def(ctx.table, vty) {
+                elem_defs
+                    .entry(rk)
+                    .and_modify(|prev| {
+                        if *prev != Some(def) {
+                            *prev = None;
+                        }
+                    })
+                    .or_insert(Some(def));
+            }
+        }
+        for (rk, opt_def) in elem_defs {
+            if let Some(def) = opt_def {
+                self.vec_root_elem_def.entry(rk).or_insert(def);
+            } else {
+                self.vec_root_elem_def.remove(&rk);
+            }
+        }
+        for (rk, vty) in tracker.vec_root_ty {
+            self.vec_root_ty.entry(rk).or_insert(vty);
+        }
+        self.val_place = tracker.val_place;
+        self.vec_internal_mutated = tracker.vec_internal_mutated;
     }
 
     fn number_rpo(
@@ -978,6 +2222,12 @@ impl Analysis {
                         let cv = self.canon(*v);
                         self.canon[result] = cv;
                         tracker.propagate_val(*v, cv, result);
+                        if let Some(&rk) = tracker.val_vec_root.get(v) {
+                            tracker.val_vec_root.insert(result, rk);
+                        }
+                        if let Some(&rk) = self.vec_len_root.get(v) {
+                            self.vec_len_root.insert(result, rk);
+                        }
                         if tracker.nonempty_slices.contains(v) {
                             tracker.nonempty_slices.insert(result);
                         }
@@ -996,6 +2246,9 @@ impl Analysis {
                     ) =>
                     {
                         self.canon[result] = self.canon(*v);
+                        if let Some(&rk) = self.vec_len_root.get(v) {
+                            self.vec_len_root.insert(result, rk);
+                        }
                         continue;
                     }
                     // A whole-slice reborrow (`&*s`) is the slice it reborrows; a borrow of an
@@ -1009,6 +2262,9 @@ impl Analysis {
                         if matches!(path.as_slice(), [Proj::Deref]) && is_slice_pointer(table, ty) {
                             self.canon[result] = cv;
                             tracker.propagate_val(*v, cv, result);
+                            if let Some(&rk) = tracker.val_vec_root.get(v) {
+                                tracker.val_vec_root.insert(result, rk);
+                            }
                             if tracker.nonempty_slices.contains(v) {
                                 tracker.nonempty_slices.insert(result);
                             }
@@ -1039,59 +2295,18 @@ impl Analysis {
                         }) =>
                     {
                         if let Some(&rk) = tracker.val_vec_root.get(base) {
+                            self.vec_len_root.insert(result, rk);
                             if tracker.is_root_nonempty_at(&self.doms, rk, block) {
                                 self.nonempty_vec_lens.insert(result);
                             }
                         }
-                        if let Some(len_v) = tracker.resolve_vec_len_val(&self.canon, *base, result)
-                        {
+                        if let Some(len_v) = tracker.resolve_vec_len_val(self, ctx, *base, result) {
                             self.canon[result] = len_v;
                         }
                         continue;
                     }
                     OpKind::Deref(ptr) => {
-                        // Deref of `&v.len` on a Vec!
-                        if let Some(i) = interns {
-                            if let Some(OpKind::BorrowView { root, path, .. }) =
-                                self.def_kind(func, self.canon(*ptr))
-                            {
-                                let vec_rk = match (root, path.as_slice()) {
-                                    (Root::Cell(c), [Proj::Field { field, .. }])
-                                        if is_direct_global_vec_ty(table, func.cells[*c].ty)
-                                            && is_vec_len_field(
-                                                table,
-                                                i,
-                                                func.cells[*c].ty,
-                                                *field,
-                                            ) =>
-                                    {
-                                        Some(VecRootKey::Cell(*c))
-                                    }
-                                    (Root::Value(v), [Proj::Deref, Proj::Field { field, .. }])
-                                        if table.pointee(func.values[*v].ty).is_some_and(
-                                            |pt| {
-                                                is_direct_global_vec_ty(table, pt)
-                                                    && is_vec_len_field(table, i, pt, *field)
-                                            },
-                                        ) =>
-                                    {
-                                        tracker.val_vec_root.get(v).copied()
-                                    }
-                                    _ => None,
-                                };
-                                if let Some(rk) = vec_rk {
-                                    if tracker.is_root_nonempty_at(&self.doms, rk, block) {
-                                        self.nonempty_vec_lens.insert(result);
-                                    }
-                                    if let Some(len_v) =
-                                        tracker.unify_root_len(&self.canon, rk, result)
-                                    {
-                                        self.canon[result] = len_v;
-                                        continue;
-                                    }
-                                }
-                            }
-                        }
+                        self.number_deref_vec_len(ctx, tracker, block, result, *ptr);
                         continue;
                     }
                     OpKind::Call { .. } => {
@@ -1154,12 +2369,114 @@ impl Analysis {
                         from,
                         to,
                     } => SimpleGvnKey::Cast(simple_cast_tag(*kind), self.canon(*v).0, *from, *to),
+                    OpKind::Cast {
+                        kind: CastKind::Transmute,
+                        v,
+                        from,
+                        to,
+                    } if table.int_info(*from).is_some()
+                        && table.int_info(*to).is_some()
+                        && !table.crosses_transparent_union(*from)
+                        && !table.crosses_transparent_union(*to) =>
+                    {
+                        SimpleGvnKey::Cast(
+                            simple_cast_tag(CastKind::Transmute),
+                            self.canon(*v).0,
+                            *from,
+                            *to,
+                        )
+                    }
+                    OpKind::Field {
+                        base,
+                        variant: None,
+                        field,
+                    } => {
+                        let Some(k) =
+                            self.number_pure_field(func, table, result, ty, *base, *field)
+                        else {
+                            continue;
+                        };
+                        k
+                    }
                     _ => continue,
                 };
                 let entry = classes.entry(key).or_insert(result);
                 self.canon[result] = *entry;
             }
         }
+    }
+
+    fn number_deref_vec_len(
+        &mut self,
+        ctx: RangeInputs<'_>,
+        tracker: &mut VecLenTracker,
+        block: RBlockId,
+        result: ValueId,
+        ptr: ValueId,
+    ) {
+        let Some(i) = ctx.interns else {
+            return;
+        };
+        let Some(OpKind::BorrowView { root, path, .. }) = self.def_kind(ctx.func, self.canon(ptr))
+        else {
+            return;
+        };
+        let empty_slices = BTreeMap::new();
+        let Some(rk) = resolve_vec_len_borrow_root(
+            ctx.func,
+            ctx.table,
+            i,
+            PlaceMaps {
+                val_place: &tracker.val_place,
+                slice_vec_root: &empty_slices,
+            },
+            *root,
+            path,
+        ) else {
+            return;
+        };
+        self.vec_len_root.insert(result, rk);
+        if let Some(def) = vec_elem_def_from_len_borrow(ctx.func, ctx.table, *root, path) {
+            self.vec_root_elem_def.entry(rk).or_insert(def);
+        }
+        if let Some(vty) = vec_ty_from_len_borrow(ctx.func, ctx.table, *root, path) {
+            self.vec_root_ty.entry(rk).or_insert(vty);
+        }
+        if tracker.is_root_nonempty_at(&self.doms, rk, block) {
+            self.nonempty_vec_lens.insert(result);
+        }
+        if let Some(len_v) = tracker.unify_root_len(self, ctx, rk, result) {
+            self.canon[result] = len_v;
+        }
+    }
+
+    fn number_pure_field(
+        &self,
+        func: &Func,
+        table: &TypeTable,
+        result: ValueId,
+        ty: TypeId,
+        base: ValueId,
+        field: u32,
+    ) -> Option<SimpleGvnKey> {
+        let base_c = self.canon(base);
+        let is_overflow_val = field == 0
+            && matches!(
+                self.def_kind(func, base_c),
+                Some(OpKind::Binary {
+                    op: BinaryOp::AddWithOverflow
+                        | BinaryOp::SubWithOverflow
+                        | BinaryOp::MulWithOverflow,
+                    ty: op_ty,
+                    ..
+                }) if matches!(table.int_info(*op_ty), Some((false, _)))
+            );
+        let is_transparent_int = !is_overflow_val
+            && self.widths[result].is_some()
+            && table
+                .transparent_field(func.values[base].ty)
+                .is_some_and(|tf| tf.field.0 == field);
+        (is_overflow_val || is_transparent_int).then_some(SimpleGvnKey::Field(base_c.0, field, ty))
     }
 
     fn update_vec_tracker_for_op(
@@ -1171,49 +2488,203 @@ impl Analysis {
         let func = ctx.func;
         let table = ctx.table;
         let interns = ctx.interns;
+        let effects = ctx.effects;
+        let is_read_only_callee = |link_name| {
+            interns
+                .zip(effects)
+                .and_then(|(i, e)| e.callee(i, link_name))
+                .is_some_and(|summary| summary.purity <= EffectsPurity::Read)
+        };
         match &op.kind {
-            OpKind::CellStore { cell, v } if is_global_vec_ty(table, func.cells[*cell].ty) => {
-                let cv = self.canon(*v);
-                tracker.store_to_cell(*cell, *v, cv);
-                tracker
-                    .block_nonempty_roots
-                    .remove(&VecRootKey::Cell(*cell));
+            OpKind::CellStore { cell, v } => {
+                let cty = func.cells[*cell].ty;
+                let ck = VecRootKey::cell(*cell);
+                if is_global_vec_ty(table, cty) {
+                    let cv = self.canon(*v);
+                    tracker.store_to_cell(*cell, *v, cv);
+                }
+                tracker.block_root_len.retain(|rk, _| {
+                    !ck.is_prefix_of(rk)
+                        && !(matches!(rk.base, PlaceBase::Value(_))
+                            && type_may_contain_vec(table, cty, rk.has_inner_deref()))
+                });
+                tracker.block_nonempty_roots.retain(|rk| {
+                    !ck.is_prefix_of(rk)
+                        && !(matches!(rk.base, PlaceBase::Value(_))
+                            && type_may_contain_vec(table, cty, rk.has_inner_deref()))
+                });
             }
             OpKind::Call { semantic, args, .. } if is_vec_push_call(semantic) => {
-                tracker.block_root_len.clear();
                 if let Some(&rk) = args.first().and_then(|a| tracker.val_vec_root.get(a)) {
+                    tracker.block_root_len.retain(|k, _| !rk.could_overlap(k));
                     tracker.block_nonempty_roots.insert(rk);
+                } else {
+                    tracker.block_root_len.clear();
                 }
             }
-            OpKind::Call { semantic, args, .. }
-                if !is_vec_len_preserving_call(semantic)
-                    && !interns.is_some_and(|i| {
+            OpKind::Call { semantic, args, .. } if is_vec_non_dropping_len_mut_call(semantic) => {
+                if let Some(&rk) = args.first().and_then(|a| tracker.val_vec_root.get(a)) {
+                    tracker.block_root_len.retain(|k, _| !rk.could_overlap(k));
+                    tracker
+                        .block_nonempty_roots
+                        .retain(|k| !rk.could_overlap(k));
+                } else {
+                    tracker.block_root_len.clear();
+                    tracker.block_nonempty_roots.clear();
+                }
+            }
+            OpKind::Call {
+                callee,
+                semantic,
+                args,
+                ..
+            } => {
+                let read_only = is_vec_len_preserving_call(semantic)
+                    || interns.is_some_and(|i| {
                         classify_pure_js_string_op(func, table, i, semantic, args, op.result)
                             .is_some()
-                    }) =>
-            {
+                    })
+                    || (matches!(semantic, CallSemantic::Ordinary)
+                        && match callee {
+                            RCallee::Nop => true,
+                            RCallee::Direct { link_name, .. } => is_read_only_callee(*link_name),
+                            _ => false,
+                        });
+                if !read_only {
+                    if let Some(fe) = ctx.field_effects {
+                        let eff = fe.op_effect_summary(func, table, interns, op);
+                        if !eff.may_call_external {
+                            let keep = |rk: &VecRootKey| {
+                                let root_stable = !rk.has_inner_deref()
+                                    || (matches!(rk.base, PlaceBase::Value(_))
+                                        && rk.steps() == [PlaceStep::Deref]);
+                                root_stable
+                                    && tracker
+                                        .vec_root_ty
+                                        .get(rk)
+                                        .or_else(|| self.vec_root_ty.get(rk))
+                                        .is_some_and(|&vty| eff.vec_resize.is_disjoint_from(vty))
+                            };
+                            tracker.block_root_len.retain(|rk, _| keep(rk));
+                            tracker.block_nonempty_roots.retain(keep);
+                        } else {
+                            tracker.block_root_len.clear();
+                            tracker.block_nonempty_roots.clear();
+                        }
+                    } else {
+                        tracker.block_root_len.clear();
+                        tracker.block_nonempty_roots.clear();
+                    }
+                }
+            }
+            OpKind::Drop {
+                glue: DropGlue::Direct(target),
+                ..
+            } if !is_read_only_callee(target.link_name) => {
+                if let Some(fe) = ctx.field_effects {
+                    let eff = fe.op_effect_summary(func, table, interns, op);
+                    if !eff.may_call_external {
+                        let keep = |rk: &VecRootKey| {
+                            let root_stable = !rk.has_inner_deref()
+                                || (matches!(rk.base, PlaceBase::Value(_))
+                                    && rk.steps() == [PlaceStep::Deref]);
+                            root_stable
+                                && tracker
+                                    .vec_root_ty
+                                    .get(rk)
+                                    .or_else(|| self.vec_root_ty.get(rk))
+                                    .is_some_and(|&vty| eff.vec_resize.is_disjoint_from(vty))
+                        };
+                        tracker.block_root_len.retain(|rk, _| keep(rk));
+                        tracker.block_nonempty_roots.retain(keep);
+                    } else {
+                        tracker.block_root_len.clear();
+                        tracker.block_nonempty_roots.clear();
+                    }
+                } else {
+                    tracker.block_root_len.clear();
+                    tracker.block_nonempty_roots.clear();
+                }
+            }
+            OpKind::Drop {
+                glue: DropGlue::Dynamic,
+                ..
+            } => {
                 tracker.block_root_len.clear();
                 tracker.block_nonempty_roots.clear();
             }
-            OpKind::Intrinsic { .. } => {
-                tracker.block_root_len.clear();
-                tracker.block_nonempty_roots.clear();
+            OpKind::Intrinsic { name, .. } => {
+                if !interns
+                    .and_then(|i| i.str(*name))
+                    .is_some_and(super::bounds::is_len_preserving_intrinsic)
+                {
+                    tracker.block_root_len.clear();
+                    tracker.block_nonempty_roots.clear();
+                }
             }
-            OpKind::SetField { .. } | OpKind::StoreThrough { .. }
-                if matches!(
-                    &op.kind,
-                    OpKind::SetField { base, .. }
-                        if is_global_vec_ty(table, func.values[*base].ty)
-                ) || matches!(
-                    &op.kind,
-                    OpKind::StoreThrough { ptr, .. }
-                        if table
-                            .pointee(func.values[*ptr].ty)
-                            .is_some_and(|pt| is_global_vec_ty(table, pt))
-                ) =>
-            {
-                tracker.block_root_len.clear();
-                tracker.block_nonempty_roots.clear();
+            OpKind::SetField { base, field, .. } => {
+                let base_ty = func.values[*base].ty;
+                let affects = |rk: &VecRootKey| -> bool {
+                    if is_global_vec_ty(table, base_ty) {
+                        return tracker
+                            .val_vec_root
+                            .get(base)
+                            .is_none_or(|wk| wk.could_overlap(rk));
+                    }
+                    let fty = table.field(base_ty, None, FieldIdx(*field)).map(|f| f.ty);
+                    if !fty.is_none_or(|t| type_may_contain_vec(table, t, rk.has_inner_deref())) {
+                        return false;
+                    }
+                    match tracker.val_place.get(base).copied() {
+                        Some(PlaceInfo::Place { key, .. }) => {
+                            let wk = key.push_step(PlaceStep::Field(*field)).unwrap_or(key);
+                            wk.could_overlap(rk)
+                        }
+                        Some(PlaceInfo::ElemPtr { vec_key }) => {
+                            !vec_key.is_some_and(|wk| wk == *rk || wk.provably_disjoint(rk))
+                        }
+                        None => true,
+                    }
+                };
+                tracker.block_root_len.retain(|rk, _| !affects(rk));
+                tracker.block_nonempty_roots.retain(|rk| !affects(rk));
+            }
+            OpKind::StoreThrough { ptr, v } => {
+                let place = tracker.val_place.get(ptr).copied();
+                let pt = safe_store_pointee(
+                    table,
+                    func.values[*ptr].ty,
+                    func.values[*v].ty,
+                    place.is_some(),
+                );
+                let affects = |rk: &VecRootKey| -> bool {
+                    let Some(pointee_ty) = pt else {
+                        return true;
+                    };
+                    match place {
+                        Some(PlaceInfo::ElemPtr { vec_key }) => {
+                            if vec_key.is_some_and(|wk| wk == *rk || wk.provably_disjoint(rk)) {
+                                return false;
+                            }
+                            type_may_contain_vec(table, pointee_ty, rk.has_inner_deref())
+                        }
+                        Some(PlaceInfo::Place { key: wk, .. }) => {
+                            if wk.provably_disjoint(rk) {
+                                return false;
+                            }
+                            wk.is_prefix_of(rk)
+                                || rk.is_prefix_of(&wk)
+                                || type_may_contain_vec(table, pointee_ty, rk.has_inner_deref())
+                                || tracker.vec_internal_mutated.contains(rk)
+                        }
+                        None => {
+                            type_may_contain_vec(table, pointee_ty, rk.has_inner_deref())
+                                || tracker.vec_internal_mutated.contains(rk)
+                        }
+                    }
+                };
+                tracker.block_root_len.retain(|rk, _| !affects(rk));
+                tracker.block_nonempty_roots.retain(|rk| !affects(rk));
             }
             _ => {}
         }
@@ -1303,7 +2774,9 @@ impl Analysis {
                 if !tracker.is_mutated_vec_root(a0, ca0) {
                     if let Some(origin) = tracker.len_origin(a0, ca0) {
                         tracker.vec_len.insert(result, origin);
-                    } else if let Some(&VecRootKey::Cell(c)) = tracker.val_vec_root.get(&a0) {
+                    } else if let Some(c) =
+                        tracker.val_vec_root.get(&a0).and_then(VecRootKey::as_cell)
+                    {
                         if !tracker.cell_len_mutated.contains(&c) {
                             tracker.load_from_cell(c, result);
                         }
@@ -1323,11 +2796,12 @@ impl Analysis {
             }
             CallSemantic::Standard(StandardOperation::VecLen) if !args.is_empty() => {
                 if let Some(&rk) = tracker.val_vec_root.get(&args[0]) {
+                    self.vec_len_root.insert(result, rk);
                     if tracker.is_root_nonempty_at(&self.doms, rk, block) {
                         self.nonempty_vec_lens.insert(result);
                     }
                 }
-                if let Some(len_v) = tracker.resolve_vec_len_val(&self.canon, args[0], result) {
+                if let Some(len_v) = tracker.resolve_vec_len_val(self, ctx, args[0], result) {
                     self.canon[result] = len_v;
                 }
             }
@@ -1347,7 +2821,7 @@ impl Analysis {
                     if tracker.is_root_nonempty_at(&self.doms, rk, block) {
                         tracker.nonempty_slices.insert(result);
                     }
-                    if let VecRootKey::Cell(c) = rk {
+                    if let Some(c) = rk.as_cell() {
                         if !tracker.cell_len_mutated.contains(&c) {
                             tracker.load_from_cell(c, result);
                         }
@@ -1392,6 +2866,14 @@ impl Analysis {
     ) -> Option<ValueId> {
         let meta_bits = self.widths[result];
         let cv = self.canon(v);
+        let root_rk = tracker
+            .val_vec_root
+            .get(&v)
+            .or_else(|| tracker.val_vec_root.get(&cv))
+            .copied();
+        if let Some(rk) = root_rk {
+            self.vec_len_root.insert(result, rk);
+        }
         match tracker.len_origin(v, cv) {
             Some(LenOrigin::Dynamic(dl)) => {
                 if meta_bits.is_none_or(|b| self.widths[dl] == Some(b)) {
@@ -1405,12 +2887,8 @@ impl Analysis {
             None => {}
         }
         // Check counted `0..N` unconditional push loop length on a Vec cell!
-        if let Some(&rk) = tracker
-            .val_vec_root
-            .get(&v)
-            .or_else(|| tracker.val_vec_root.get(&cv))
-        {
-            if let VecRootKey::Cell(c) = rk {
+        if let Some(rk) = root_rk {
+            if let Some(c) = rk.as_cell() {
                 if let Some(rdefs) = rdefs.filter(|_| tracker.cell_len_mutated.contains(&c)) {
                     if let Some(loop_n) = find_counted_push_loop_len(
                         ctx.func,
@@ -1429,7 +2907,7 @@ impl Analysis {
                     }
                 }
             }
-            if let Some(len_v) = tracker.unify_root_len(&self.canon, rk, result) {
+            if let Some(len_v) = tracker.unify_root_len(self, ctx, rk, result) {
                 if meta_bits.is_none_or(|b| self.widths[len_v] == Some(b)) {
                     self.canon[result] = len_v;
                     return None;

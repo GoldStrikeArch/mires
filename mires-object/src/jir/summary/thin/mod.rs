@@ -24,7 +24,7 @@ use self::scan::{
 };
 
 /// Wire schema version of [`ThinSummary`].
-pub const THIN_SUMMARY_FORMAT: u16 = 4;
+pub const THIN_SUMMARY_FORMAT: u16 = 6;
 
 /// Conservative bitset of whole-program facts for one JIR-S item.
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -50,6 +50,9 @@ impl ThinFlags {
     pub const IS_DIVERGING: Self = Self(1 << 15);
     pub const IS_PANIC_HOOK_INSTALL: Self = Self(1 << 16);
     pub const IS_PANIC_HAS_CUSTOM_HOOK: Self = Self(1 << 17);
+    /// Function contains an inline `HostPayload::Block` or unrecognized host marker (may forge
+    /// arbitrary JS objects / vtables; conservatively marks CHA globally incomplete).
+    pub const HAS_HOST_BLOCK: Self = Self(1 << 18);
 
     pub const fn empty() -> Self {
         Self::EMPTY

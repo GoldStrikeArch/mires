@@ -609,27 +609,22 @@ fn cold_diverging_callees_and_blocks_are_rejected_above_4kb_in_speed_first() {
         callee_func: &div_func,
     };
 
-    // Above 4 KiB under SpeedFirst: cold-diverging callee/block is rejected even if sole + tiny.
+    // Under SpeedFirst: cold-diverging callee/block is ALWAYS rejected (even for compact callers
+    // and tiny sole callees) so hot bodies never absorb cold panic/formatting paths.
     assert_eq!(
-        speed_cost
-            .evaluate_site(&mk_input(SPEED_COLD_DIVERGING_CALLER_CAP + 1, true))
-            .err(),
+        speed_cost.evaluate_site(&mk_input(4_097, true)).err(),
         Some(InlineDecline::CostRejected)
     );
-    // At or below 4 KiB under SpeedFirst: still allowed.
-    assert!(speed_cost
-        .evaluate_site(&mk_input(SPEED_COLD_DIVERGING_CALLER_CAP, true))
-        .is_ok());
+    assert_eq!(
+        speed_cost.evaluate_site(&mk_input(512, true)).err(),
+        Some(InlineDecline::CostRejected)
+    );
     // Non-diverging above 4 KiB under SpeedFirst: still allowed.
-    assert!(speed_cost
-        .evaluate_site(&mk_input(SPEED_COLD_DIVERGING_CALLER_CAP + 1_000, false))
-        .is_ok());
+    assert!(speed_cost.evaluate_site(&mk_input(5_096, false)).is_ok());
 
     // SizeFirst preserves net <= 0 sole-caller compression regardless of cold_diverging.
     let size_cost = CostModel::new(CostPolicy::SizeFirst, 100_000);
-    assert!(size_cost
-        .evaluate_site(&mk_input(SPEED_COLD_DIVERGING_CALLER_CAP + 1_000, true))
-        .is_ok());
+    assert!(size_cost.evaluate_site(&mk_input(5_096, true)).is_ok());
 }
 
 #[test]

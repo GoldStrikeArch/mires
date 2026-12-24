@@ -27,8 +27,12 @@ mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
+use std::ops::ControlFlow;
 use std::sync::OnceLock;
 
+use mires_jsast::jsast::{
+    try_walk_assign_target, try_walk_expr, AssignTarget, Expr, Stmt, TryVisit,
+};
 use mires_object::index_vec::{Idx, IndexVec};
 
 use crate::analysis::heap::{filter_live_for_repr, HeapPlan};
@@ -36,6 +40,7 @@ use crate::analysis::type_escape::{body_mentioned_types, func_referenced_types};
 use crate::item::{JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::jir::repr::Func;
+use crate::jir::semantic::DefinitionId;
 use crate::jir::types::{TypeId, TypeTable};
 use crate::opts::Opts;
 use crate::ptr_key::TypeTableKey;
@@ -56,15 +61,94 @@ pub trait ReprBodyAudit {
     /// Identifiers referenced by this replacement body, or `None` when the body is opaque and
     /// reachability must fall back conservatively to `LinkItem::refs`.
     fn referenced_idents(&self) -> Option<BTreeSet<String>>;
+
+    /// True iff this replacement body is an empty no-op function (`[]` or `[return;]`), proving
+    /// that a `DropGlue` or `RcDrop`/`BoxDrop` replacement performs zero observable drop work.
+    fn is_noop_drop_body(&self) -> bool {
+        false
+    }
+
+    /// True iff this replacement body reads/writes/constructs a `.buf` property or contains
+    /// opaque `Expr::Raw` JavaScript (fail-closed).
+    fn accesses_buf_prop(&self) -> bool {
+        true
+    }
+
+    /// True iff this replacement body mentions the `$rc` refcount property or contains opaque
+    /// `Expr::Raw` JavaScript (fail-closed), separating `rc_counted` from `rcfree` replacements.
+    fn mentions_rc_counter(&self) -> bool {
+        true
+    }
+}
+
+fn stmts_mention_prop_or_raw(stmts: &[Stmt], prop_name: &str) -> bool {
+    struct PropFinder<'a>(&'a str);
+    impl TryVisit for PropFinder<'_> {
+        type Break = ();
+
+        fn visit_assign_target(&mut self, target: &AssignTarget) -> ControlFlow<()> {
+            if let AssignTarget::Member { prop, .. } = target {
+                if prop.as_str() == self.0 {
+                    return ControlFlow::Break(());
+                }
+            }
+            try_walk_assign_target(self, target)
+        }
+
+        fn visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            match expr {
+                Expr::Member(_, prop) if prop == self.0 => return ControlFlow::Break(()),
+                Expr::Object(entries) if entries.iter().any(|(k, _)| k.as_str() == self.0) => {
+                    return ControlFlow::Break(());
+                }
+                Expr::Raw(_) => return ControlFlow::Break(()),
+                Expr::Num(_)
+                | Expr::BigInt(_)
+                | Expr::Str(_)
+                | Expr::Bool(_)
+                | Expr::Undefined
+                | Expr::Null
+                | Expr::Ident(_)
+                | Expr::Member(..)
+                | Expr::Index(..)
+                | Expr::Call(..)
+                | Expr::New(..)
+                | Expr::Unary(..)
+                | Expr::Binary(..)
+                | Expr::Assign(..)
+                | Expr::CompoundAssign(..)
+                | Expr::Cond(..)
+                | Expr::Object(_)
+                | Expr::Array(_)
+                | Expr::Arrow(..)
+                | Expr::Seq(_) => {}
+            }
+            try_walk_expr(self, expr)
+        }
+    }
+    PropFinder(prop_name).visit_stmts(stmts).is_break()
 }
 
 impl ReprBodyAudit for crate::plan::native_types::NativeBody {
     fn is_inert_stub(&self) -> bool {
         crate::plan::native_types::NativeBody::is_inert_stub(self)
+            || matches!(self.statements.as_slice(), [Stmt::Return(None)])
     }
 
     fn referenced_idents(&self) -> Option<BTreeSet<String>> {
         Some(crate::analysis::reach::native_body_idents(self))
+    }
+
+    fn is_noop_drop_body(&self) -> bool {
+        self.statements.is_empty() || matches!(self.statements.as_slice(), [Stmt::Return(None)])
+    }
+
+    fn accesses_buf_prop(&self) -> bool {
+        stmts_mention_prop_or_raw(&self.statements, "buf")
+    }
+
+    fn mentions_rc_counter(&self) -> bool {
+        stmts_mention_prop_or_raw(&self.statements, "$rc")
     }
 }
 
@@ -78,10 +162,10 @@ impl ReprBodyAudit for () {
     }
 }
 
-/// Minimum number of non-ZST scalar columns for an element type to benefit from SoA.
+/// Minimum number of non-ZST columns for an element type to benefit from SoA.
 pub(super) const MIN_SOA_FIELDS: usize = 2;
-/// Maximum number of non-ZST scalar columns for an element type to use SoA.
-pub(super) const MAX_SOA_FIELDS: usize = 12;
+/// Maximum number of non-ZST columns for an element type to use SoA.
+pub(super) const MAX_SOA_FIELDS: usize = 24;
 /// Maximum aggregate nesting depth flattened inline into SoA columns (root = 0, sub = 1, sub-sub = 2).
 pub(super) const MAX_SOA_DEPTH: usize = 3;
 /// Maximum compile-time `Vec<T>` length or constant capacity treated as a small constant-size
@@ -97,7 +181,8 @@ pub(super) fn soa_explain() -> bool {
     soa_debug() || crate::env::knob_enabled(crate::env::EnvKnob::ExplainRepr)
 }
 
-/// TypedArray column storage kind for one scalar field of an SoA element type.
+/// Column storage kind for one field of an SoA element type (typed numeric/bool TypedArray or
+/// packed JS `Array` `[]` for arbitrary drop-free JS values/references).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum SoaScalar {
     U8,
@@ -106,38 +191,60 @@ pub enum SoaScalar {
     I16,
     U32,
     I32,
-    /// `u32` struct field in `HeapPlan::smi_u32_fields`, stored in signed `Int32Array` so reads
-    /// and writes stay strictly aligned with `is_strict_i32_u32` (`-1` vs `=== -1`).
+    /// `u32` column stored in signed `Int32Array` (from `HeapPlan::smi_u32_fields`, where canonical
+    /// struct fields also store signed i32 for high-bit sentinels). Plain `u32` / `NonZeroU32`
+    /// columns stay [`SoaScalar::U32`] (`Uint32Array`) so reads return exact `0..=u32::MAX` with
+    /// zero `>>> 0` masking.
     SmiU32,
     F32,
     F64,
     /// `bool` stored in `Uint8Array` (`0` / `1`), decoded on read as `col[off] !== 0` and encoded
     /// on write as `val ? 1 : 0`.
     Bool,
+    /// `NullNiche` 2-variant enum whose single non-null payload peels to `NonZero<u32>` (e.g.
+    /// `Option<NonZeroU32>` / `Option<NodeId>`), stored in `Uint32Array` where `0 <-> null` and
+    /// non-zero `v <-> v | 0` (wrapping mod 2^32 on `Uint32Array` write), decoded on read as
+    /// `col[off] || null` with zero `>>> 0` overhead.
+    ZeroNicheU32,
+    /// Packed JS `Array` (`[]`, NEVER `new Array(n)` so V8 keeps `PACKED_ELEMENTS`) holding
+    /// canonical JS values for drop-free non-TypedArray fields (object references,
+    /// `Option<NonZeroU32>` with escaping borrows, enums, `String`, `Vec`, `Box`, `rcfree`
+    /// `Rc`/`Arc`, closures, or non-flattened structs).
+    JsRef,
 }
 
 impl SoaScalar {
-    /// JavaScript `TypedArray` constructor name backing this column.
+    /// JavaScript `TypedArray` constructor name backing this column (returns `"Array"` for
+    /// [`SoaScalar::JsRef`], though `JsRef` allocations always use `[]` to stay `PACKED_ELEMENTS`).
     pub const fn ta_ctor(self) -> &'static str {
         match self {
             SoaScalar::U8 | SoaScalar::Bool => "Uint8Array",
             SoaScalar::I8 => "Int8Array",
             SoaScalar::U16 => "Uint16Array",
             SoaScalar::I16 => "Int16Array",
-            SoaScalar::U32 => "Uint32Array",
+            SoaScalar::U32 | SoaScalar::ZeroNicheU32 => "Uint32Array",
             SoaScalar::I32 | SoaScalar::SmiU32 => "Int32Array",
             SoaScalar::F32 => "Float32Array",
             SoaScalar::F64 => "Float64Array",
+            SoaScalar::JsRef => "Array",
         }
     }
 
     pub const fn is_bool(self) -> bool {
         matches!(self, SoaScalar::Bool)
     }
+
+    pub const fn is_zero_niche_u32(self) -> bool {
+        matches!(self, SoaScalar::ZeroNicheU32)
+    }
+
+    pub const fn is_js_ref(self) -> bool {
+        matches!(self, SoaScalar::JsRef)
+    }
 }
 
-/// One non-ZST leaf scalar column of an SoA element type (either a direct field or a flattened
-/// nested flat struct/tuple field).
+/// One non-ZST leaf column of an SoA element type (either a direct field or a flattened nested
+/// flat struct/tuple field).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SoaField {
     /// Declaration field path from the root SoA element down to this leaf column
@@ -153,6 +260,14 @@ pub struct SoaField {
     /// for this column maps to a non-zero number (e.g. a fieldless `IntTag` enum whose zero-byte
     /// variant has index `!= 0`); `None` when numeric `0` is exact.
     pub non_zero_zeroed: Option<i64>,
+    /// True iff `scalar == SoaScalar::SmiU32` originated from `HeapPlan::smi_u32_fields` (where
+    /// canonical struct fields also use signed i32), rather than post-audit `U32 -> SmiU32`
+    /// promotion (where full-struct materialization applies `>>> 0`).
+    pub is_heap_smi_u32: bool,
+    /// True iff `scalar == SoaScalar::JsRef` and all-zero bytes for this field maps canonically
+    /// to JS `null` with `!needs_clone` (e.g. `Option<NonZeroU32>` / `NullNiche`), allowing
+    /// `NativeVecFromElemZeroed` to populate the packed array with `null`.
+    pub null_zeroed: bool,
 }
 
 /// Typed column index into [`SoaLayout::fields`].
@@ -357,6 +472,28 @@ impl SoaLayout {
         self.root.aggregate_at(sub_path)
     }
 
+    /// Property name of the first TypedArray column, whose `.length` tracks the `Vec` capacity
+    /// even when earlier columns are packed JS `Array`s (`SoaScalar::JsRef`) tracking `len`.
+    pub fn cap_col_name(&self) -> &str {
+        self.fields
+            .iter()
+            .find(|f| !f.scalar.is_js_ref())
+            .map_or("f0", |f| f.col_name.as_str())
+    }
+
+    /// Whether this layout contains at least one packed JS `Array` (`SoaScalar::JsRef`) column.
+    pub fn has_js_ref_cols(&self) -> bool {
+        self.fields.iter().any(|f| f.scalar.is_js_ref())
+    }
+
+    /// Whether `Vec::resize` can safely replicate a single element value across all columns
+    /// without invoking custom `Clone` or duplicating mutable indirect JS object references.
+    pub fn supports_soa_vec_resize(&self, types: &TypeTable) -> bool {
+        self.fields.iter().all(|f| {
+            !f.scalar.is_js_ref() || (!types.needs_clone(f.ty) && !types.is_indirect(f.ty))
+        })
+    }
+
     /// All linker-synthesized helper names owned by this layout.
     pub fn helper_names(&self) -> [&JsName; 8] {
         [
@@ -405,6 +542,10 @@ impl SoaPlan {
     }
 
     pub fn is_noop_drop_fn(&self, name: &JsName) -> bool {
+        !self.noop_drop_fns.is_empty() && self.noop_drop_fns.contains(name)
+    }
+
+    pub fn is_noop_drop_fn_str(&self, name: &str) -> bool {
         !self.noop_drop_fns.is_empty() && self.noop_drop_fns.contains(name)
     }
 
@@ -484,11 +625,31 @@ pub(super) struct CandidateShape {
     pub(super) elem_size: NonZeroU64,
 }
 
+impl CandidateShape {
+    pub(super) fn has_js_ref_cols(&self) -> bool {
+        self.fields.iter().any(|f| f.scalar.is_js_ref())
+    }
+
+    pub(super) fn supports_soa_vec_resize(&self, types: &TypeTable) -> bool {
+        self.fields.iter().all(|f| {
+            !f.scalar.is_js_ref() || (!types.needs_clone(f.ty) && !types.is_indirect(f.ty))
+        })
+    }
+
+    pub(super) fn supports_zeroed(&self) -> bool {
+        self.fields
+            .iter()
+            .all(|f| !f.scalar.is_js_ref() || f.null_zeroed)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct CandidateSet {
     pub(super) candidates: BTreeMap<TypeId, CandidateShape>,
     pub(super) disqualified: BTreeSet<TypeId>,
     pub(super) noop_drop_fns: BTreeMap<JsName, TypeId>,
+    pub(super) noop_drop_types: BTreeSet<TypeId>,
+    pub(super) noop_drop_dyn_principals: BTreeSet<DefinitionId>,
 }
 
 impl CandidateSet {
@@ -563,10 +724,11 @@ pub fn plan_with_pod_flat<F: std::borrow::Borrow<Func>, V: ReprBodyAudit>(
             funcs,
             repr_bodies,
             &effective_live,
+            opts,
             heap,
             pod_flat,
         ),
-        None => discover_candidates(table, funcs, repr_bodies, &effective_live, heap),
+        None => discover_candidates(table, funcs, repr_bodies, &effective_live, opts, heap),
     };
     if state.candidates.is_empty() {
         if debug {

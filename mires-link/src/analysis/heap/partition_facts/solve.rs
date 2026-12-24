@@ -25,7 +25,8 @@ use super::dense_index::{
 use super::{
     CompactBoxScanAcc, CompactBoxedSet, CompactTrackedZsts, HashFieldSlotKey, HashZstKey,
     ItemHeapFact, PartFieldRefCallDep, PartFieldRefParamSummary, PartitionHeapFacts,
-    PartitionHeapSolveResult, FLAG_FB_SATURATE_PACKED_ARR,
+    PartitionHeapSolveResult, FLAG_FB_SATURATE_PACKED_ARR, FLAG_FB_SATURATE_UNBOXED_BOX,
+    FLAG_HAS_REACT_MEMO_ANCHOR,
 };
 use crate::analysis::heap::addr_free::{
     solve_addr_free_ref_params_from_summaries_with_vtables,
@@ -208,6 +209,42 @@ struct FinalizePartitionInput<'a> {
     str_prov: PartitionStrProv,
 }
 
+fn solve_packed_and_smi_vecs_dense(
+    facts: &[&PartitionHeapFacts],
+    index: &DenseHeapIndex<'_>,
+    scratch: &DenseReachScratch,
+    next_vec: bool,
+    proxy_free_no_fb: bool,
+    next_disq_vecs: &BTreeSet<TypeId>,
+) -> (BTreeSet<TypeId>, BTreeSet<TypeId>) {
+    let packed = if next_vec {
+        solve_packed_arr_vec_types_dense(
+            index,
+            &scratch.reachable_jir_list,
+            &scratch.fallback_items_list,
+        )
+        .into_iter()
+        .filter(|ty| !next_disq_vecs.contains(ty))
+        .collect()
+    } else {
+        BTreeSet::new()
+    };
+    let smi = if next_vec && proxy_free_no_fb {
+        solve_smi_arr_vec_types_dense(
+            facts,
+            index,
+            &scratch.reachable_jir_list,
+            &scratch.fallback_items_list,
+        )
+        .into_iter()
+        .filter(|ty| !next_disq_vecs.contains(ty))
+        .collect()
+    } else {
+        BTreeSet::new()
+    };
+    (packed, smi)
+}
+
 fn finalize_partition_heap_solve(
     input: FinalizePartitionInput<'_>,
     conv: ReachFixpointConverged,
@@ -295,15 +332,39 @@ fn finalize_partition_heap_solve(
         byte_views,
         has_fallback_fn,
     });
-    let packed_arr_vec_types = if next_vec {
-        solve_packed_arr_vec_types_dense(
+    let (packed_arr_vec_types, smi_arr_vec_types) = solve_packed_and_smi_vecs_dense(
+        facts,
+        index,
+        scratch,
+        next_vec,
+        byte_views.proxy_free() && !has_fallback_fn,
+        &next_disq_vecs,
+    );
+    let bare_arr_vec_types = if next_vec && !has_fallback_fn {
+        solve_bare_arr_vec_types_dense(
+            facts,
             index,
             &scratch.reachable_jir_list,
             &scratch.fallback_items_list,
+            &packed_arr_vec_types,
+            &smi_arr_vec_types,
         )
-        .into_iter()
-        .filter(|ty| !next_disq_vecs.contains(ty))
-        .collect()
+    } else {
+        BTreeSet::new()
+    };
+    let unboxed_box_types = if typed_heap_mode.is_unregistered()
+        && !effective_raw_alloc.any()
+        && !has_fallback_fn
+        && !reach.has(HeapReachFlags::NATIVE_VEC_FROM_RAW_PARTS)
+    {
+        solve_unboxed_box_types_dense(
+            facts,
+            index,
+            &scratch.reachable_jir_list,
+            &scratch.fallback_items_list,
+            &boxes.boxed_defs,
+            &boxes.raw_field_projected_defs,
+        )
     } else {
         BTreeSet::new()
     };
@@ -405,6 +466,9 @@ fn finalize_partition_heap_solve(
         smi_u32_fields: BTreeSet::new(),
         split_i64_fields: BTreeSet::new(),
         packed_arr_vec_types,
+        smi_arr_vec_types,
+        bare_arr_vec_types,
+        unboxed_box_types,
         identity_free_array_params: BTreeMap::new(),
         addr_free_ref_params,
         unsize_vtables,
@@ -1529,4 +1593,143 @@ fn solve_packed_arr_vec_types_dense(
         .into_iter()
         .filter(|ty| !disq.contains(ty))
         .collect()
+}
+
+fn solve_smi_arr_vec_types_dense(
+    facts: &[&PartitionHeapFacts],
+    index: &DenseHeapIndex<'_>,
+    reachable_jir_list: &[u32],
+    fallback_items_list: &[u32],
+) -> BTreeSet<TypeId> {
+    let mut disq: LookupSet<TypeId> = LookupSet::new();
+    for &idx in fallback_items_list {
+        let item = &index.items[idx as usize];
+        let fact = item.fact;
+        if fact.kind == ItemKind::Fn {
+            return BTreeSet::new();
+        }
+        if fact.kind == ItemKind::Static {
+            if fact.has_flag(FLAG_FB_SATURATE_PACKED_ARR) {
+                return BTreeSet::new();
+            }
+            if let Some(tys) = facts[item.part_idx as usize]
+                .smi_arr_disqualified
+                .get(&item.local_idx)
+            {
+                disq.extend(tys.iter().copied());
+            }
+        }
+    }
+    let mut adt_contained: LookupSet<TypeId> = LookupSet::new();
+    let mut cloned: LookupSet<TypeId> = LookupSet::new();
+    for &idx in reachable_jir_list {
+        let item = &index.items[idx as usize];
+        let pf = facts[item.part_idx as usize];
+        if let Some(tys) = pf.smi_arr_adt_contained.get(&item.local_idx) {
+            adt_contained.extend(tys.iter().copied());
+        }
+        if let Some(tys) = pf.smi_arr_cloned.get(&item.local_idx) {
+            cloned.extend(tys.iter().copied());
+        }
+        if let Some(tys) = pf.smi_arr_disqualified.get(&item.local_idx) {
+            disq.extend(tys.iter().copied());
+        }
+    }
+    adt_contained
+        .into_sorted_vec()
+        .into_iter()
+        .filter(|ty| cloned.contains(ty) && !disq.contains(ty))
+        .collect()
+}
+
+fn solve_bare_arr_vec_types_dense(
+    facts: &[&PartitionHeapFacts],
+    index: &DenseHeapIndex<'_>,
+    reachable_jir_list: &[u32],
+    fallback_items_list: &[u32],
+    packed_arr_vec_types: &BTreeSet<TypeId>,
+    smi_arr_vec_types: &BTreeSet<TypeId>,
+) -> BTreeSet<TypeId> {
+    if packed_arr_vec_types.is_empty() && smi_arr_vec_types.is_empty() {
+        return BTreeSet::new();
+    }
+    let mut disq: LookupSet<TypeId> = LookupSet::new();
+    for &idx in fallback_items_list {
+        let item = &index.items[idx as usize];
+        let fact = item.fact;
+        if fact.kind == ItemKind::Fn {
+            return BTreeSet::new();
+        }
+        if fact.kind == ItemKind::Static && fact.has_flag(FLAG_FB_SATURATE_PACKED_ARR) {
+            return BTreeSet::new();
+        }
+        if let Some(tys) = facts[item.part_idx as usize]
+            .bare_arr_disqualified
+            .get(&item.local_idx)
+        {
+            disq.extend(tys.iter().copied());
+        }
+    }
+    for &idx in reachable_jir_list {
+        let item = &index.items[idx as usize];
+        let _ = item.fact.has_flag(FLAG_HAS_REACT_MEMO_ANCHOR);
+        if let Some(tys) = facts[item.part_idx as usize]
+            .bare_arr_disqualified
+            .get(&item.local_idx)
+        {
+            disq.extend(tys.iter().copied());
+        }
+    }
+    packed_arr_vec_types
+        .iter()
+        .chain(smi_arr_vec_types.iter())
+        .copied()
+        .filter(|ty| !disq.contains(ty))
+        .collect()
+}
+
+fn solve_unboxed_box_types_dense(
+    facts: &[&PartitionHeapFacts],
+    index: &DenseHeapIndex<'_>,
+    reachable_jir_list: &[u32],
+    fallback_items_list: &[u32],
+    boxed_defs: &TrackedSet<DefinitionId>,
+    raw_field_projected_defs: &BTreeSet<DefinitionId>,
+) -> BTreeSet<TypeId> {
+    if boxed_defs.is_all() {
+        return BTreeSet::new();
+    }
+    let mut disq = TrackedSet::empty();
+    for &idx in fallback_items_list {
+        let item = &index.items[idx as usize];
+        let fact = item.fact;
+        if fact.has_flag(FLAG_FB_SATURATE_UNBOXED_BOX) {
+            return BTreeSet::new();
+        }
+        if let Some(tys) = facts[item.part_idx as usize]
+            .unboxed_box_disqualified
+            .get(&item.local_idx)
+        {
+            disq.extend_exact(tys.iter().copied());
+        }
+    }
+    let mut cands = BTreeMap::new();
+    for &idx in reachable_jir_list {
+        let item = &index.items[idx as usize];
+        let pf = facts[item.part_idx as usize];
+        if let Some(entries) = pf.unboxed_box_candidates.get(&item.local_idx) {
+            for (box_ty, meta) in entries {
+                cands.entry(*box_ty).or_insert_with(|| meta.clone());
+            }
+        }
+        if let Some(tys) = pf.unboxed_box_disqualified.get(&item.local_idx) {
+            disq.extend_exact(tys.iter().copied());
+        }
+    }
+    super::super::unboxed_box::solve_unboxed_box_types(
+        &cands,
+        &disq,
+        boxed_defs,
+        raw_field_projected_defs,
+    )
 }

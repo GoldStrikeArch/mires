@@ -7,13 +7,13 @@ use mires_marker_abi::host::{HostIntrinsic, MapIntrinsic};
 use mires_object::jir::interns::Interns;
 use mires_object::jir::semantic::{
     BlockId, Body, BodySemantic, BorrowKind, Call, CallSemantic, Callee, CastKind, ConstTree,
-    Constant, DropGlue, FnBody, GlobalReference, HostPayload, ItemId, LocalId, Operand,
-    OperandKind, Place, Projection, Rvalue, Statement, StatementKind, StaticRef, StaticStep,
-    Terminator, TypeId, Unwind,
+    Constant, DropGlue, FnBody, GlobalReference, HostPayload, ItemId, LocalId, LocalRole, Operand,
+    OperandKind, Place, Projection, Rvalue, StandardOperation, Statement, StatementKind, StaticRef,
+    StaticStep, Terminator, TypeId, Unwind,
 };
 use mires_object::jir::types::{
-    AdtKind, BoundaryKind, FieldKey, IteratorIdentity, PinnedBoundary, TypeDescriptor, TypeKind,
-    TypeTable, WireEnumRepr,
+    AdtKind, BoundaryKind, FieldKey, IntWidth, IteratorIdentity, PinnedBoundary, TypeDescriptor,
+    TypeKind, TypeTable, WireEnumRepr,
 };
 use mires_object::object::ItemKind;
 
@@ -24,12 +24,14 @@ use crate::analysis::type_escape::{
 use crate::item::{JsName, LinkItem};
 use crate::opt::pass_config::PassConfig;
 use crate::opts::Opts;
-use crate::plan::smi_fields::{SmiEscapeSink, SmiFuncScanner, SmiScanState};
+use crate::plan::smi_fields::{
+    check_smi_cast_safety, SmiCastSafety, SmiEscapeSink, SmiFuncScanner, SmiScanState,
+};
 use crate::ptr_key::InternsKey;
 
 use super::analyze::{is_zst_global, single_non_zst_field};
 
-const FLAG_BITS: [(u32, TypeEscapeFlags); 11] = [
+const FLAG_BITS: [(u32, TypeEscapeFlags); 13] = [
     (1 << 0, TypeEscapeFlags::EXPORTED),
     (1 << 1, TypeEscapeFlags::HOST_BOUNDARY),
     (1 << 2, TypeEscapeFlags::REPR_C),
@@ -41,6 +43,8 @@ const FLAG_BITS: [(u32, TypeEscapeFlags); 11] = [
     (1 << 8, TypeEscapeFlags::UNLOWERED_REF),
     (1 << 9, TypeEscapeFlags::MUTATED),
     (1 << 10, TypeEscapeFlags::NEWTYPE_PINNED),
+    (1 << 11, TypeEscapeFlags::TAGGED_INT_DISQUALIFIED),
+    (1 << 12, TypeEscapeFlags::REF_ADDR_OBSERVED),
 ];
 
 /// Encodes [`TypeEscapeFlags`] into a stable wire bitmask (`u32`).
@@ -80,30 +84,48 @@ pub(super) fn build_items_by_id(table: &BTreeMap<JsName, LinkItem>) -> BTreeMap<
         .collect()
 }
 
-/// Builds `peeled_dropped_ty -> drop_glue name` using S2 `ThinSummary::drop_glue_ty` when present
+/// Builds `dropped_ty -> drop_glue name` using S2 `ThinSummary::drop_glue_ty` when present
 /// and falling back to decoded `BodySemantic::DropGlue`.
+///
+/// Indexes both raw `ty` and `peel_global(ty, global_types)`, preferring items in `offered_set`
+/// so a non-offered dead drop glue never shadows an offered one for the same type.
 pub(super) fn build_drop_glue_by_ty<'a>(
     table: &'a BTreeMap<JsName, LinkItem>,
+    offered_set: &BTreeSet<&str>,
     global_types: &BTreeMap<TypeId, TypeDescriptor>,
 ) -> BTreeMap<TypeId, &'a str> {
-    table
-        .values()
-        .filter_map(|item| {
-            let ty = item
-                .jir
-                .summary()
-                .and_then(|s| s.thin())
-                .and_then(|t| t.drop_glue_ty())
-                .or_else(|| {
-                    if let BodySemantic::DropGlue { ty, .. } = item.jir.semantic()? {
-                        Some(ty)
-                    } else {
-                        None
-                    }
-                })?;
-            Some((peel_global(ty, global_types), item.name.as_str()))
-        })
-        .collect()
+    let mut out: BTreeMap<TypeId, &'a str> = BTreeMap::new();
+    let mut insert_pref = |key: TypeId, name: &'a str, is_offered: bool| match out.get(&key) {
+        Some(&prev) if offered_set.contains(prev) && !is_offered => {}
+        _ => {
+            out.insert(key, name);
+        }
+    };
+    for item in table.values() {
+        let Some(ty) = item
+            .jir
+            .summary()
+            .and_then(|s| s.thin())
+            .and_then(|t| t.drop_glue_ty())
+            .or_else(|| {
+                if let BodySemantic::DropGlue { ty, .. } = item.jir.semantic()? {
+                    Some(ty)
+                } else {
+                    None
+                }
+            })
+        else {
+            continue;
+        };
+        let name = item.name.as_str();
+        let is_offered = offered_set.contains(name);
+        let peeled = peel_global(ty, global_types);
+        insert_pref(peeled, name, is_offered);
+        if ty != peeled {
+            insert_pref(ty, name, is_offered);
+        }
+    }
+    out
 }
 
 /// Extracts `(fn_ty -> [input_tys..., output_ty])` edges from every `FnDef`/`FnPtr` descriptor in
@@ -309,21 +331,28 @@ pub(super) fn apply_global_descriptor_pins(
     }
 }
 
+/// Whether `desc` is a representation-opaque host handle wrapper whose generic arguments /
+/// `PhantomData` fields are never exposed across `EXPORTED` or `HOST_BOUNDARY` edges:
+/// - `BoundaryKind::HostBox` (`mires::HostBox<T>`), or
+/// - `BoundaryKind::Opaque` (`#[js_opaque]`, e.g. `Component<P>`, `Context<T>`, `NodeRef<T>`)
+///   when `#[repr(transparent)]` over a `PinnedBoundary::Host` handle (`HostHandle`), so all
+///   remaining fields and generic arguments are zero-sized phantom data.
+#[inline]
+pub(super) fn is_host_opaque_boundary(desc: &TypeDescriptor) -> bool {
+    desc.boundary_kind() == BoundaryKind::HostBox
+        || (desc.boundary_kind() == BoundaryKind::Opaque
+            && desc.boundary() == PinnedBoundary::Host
+            && desc.js.transparent.is_some())
+}
+
 /// Propagates `seeds` transitively across `global_types` AND `fn_sig_edges`, populating both
-/// `audit.flags` and `audit.closure_done` identically to per-`Interns` `mark_closure` walks.
+/// `audit.flags` and `audit.closure_done` identically to ThinLTO `propagate_closure_seeds_dense`.
 pub(super) fn propagate_closure_seeds(
     global_types: &BTreeMap<TypeId, TypeDescriptor>,
     fn_sig_edges: &BTreeMap<TypeId, BTreeSet<TypeId>>,
     seeds: &BTreeMap<TypeId, TypeEscapeFlags>,
     audit: &mut TypeEscapeAudit,
 ) {
-    if fn_sig_edges.is_empty() {
-        for (&ty, &flags) in seeds {
-            audit.mark_closure_global(ty, flags, global_types);
-        }
-        return;
-    }
-
     let mut visited_bits: BTreeMap<TypeId, u32> = BTreeMap::new();
     let mut stack: Vec<(TypeId, u32)> = seeds
         .iter()
@@ -332,7 +361,6 @@ pub(super) fn propagate_closure_seeds(
             (bits != 0).then_some((ty, bits))
         })
         .collect();
-    let mut extra_seed_bits: BTreeMap<TypeId, u32> = BTreeMap::new();
 
     while let Some((ty, bits)) = stack.pop() {
         let seen = visited_bits.entry(ty).or_insert(0);
@@ -342,7 +370,13 @@ pub(super) fn propagate_closure_seeds(
         }
         *seen |= new_bits;
         if let Some(desc) = global_types.get(&ty) {
-            let child_bits = flags_to_bits(child_escape_flags(desc, bits_to_flags(new_bits)));
+            let new_flags = bits_to_flags(new_bits);
+            let child_flags = if is_host_opaque_boundary(desc) {
+                new_flags.difference(TypeEscapeFlags::HOST_BOX_OPAQUE_MASK)
+            } else {
+                child_escape_flags(desc, new_flags)
+            };
+            let child_bits = flags_to_bits(child_flags);
             if child_bits != 0 {
                 for_each_child_type(desc, None, ChildTypeMode::Full, |child| {
                     let child_seen = visited_bits.get(&child).copied().unwrap_or(0);
@@ -354,7 +388,6 @@ pub(super) fn propagate_closure_seeds(
         }
         if let Some(sig_children) = fn_sig_edges.get(&ty) {
             for &child in sig_children {
-                *extra_seed_bits.entry(child).or_insert(0) |= new_bits;
                 let child_seen = visited_bits.get(&child).copied().unwrap_or(0);
                 if (new_bits & !child_seen) != 0 {
                     stack.push((child, new_bits));
@@ -363,11 +396,8 @@ pub(super) fn propagate_closure_seeds(
         }
     }
 
-    for (&ty, &flags) in seeds {
-        audit.mark_closure_global(ty, flags, global_types);
-    }
-    for (ty, bits) in extra_seed_bits {
-        audit.mark_closure_global(ty, bits_to_flags(bits), global_types);
+    for (ty, bits) in visited_bits {
+        audit.mark_closure_with([ty], bits_to_flags(bits), |_| None, None);
     }
 }
 
@@ -464,6 +494,8 @@ pub(super) enum OpaqueHostMarker {
     BoxBorrow,
     BoxVal,
     BoxUnary,
+    OpaqueCarrier,
+    HostTry,
     CallbackScoped,
     SingleClosure {
         closure_idx: usize,
@@ -484,6 +516,8 @@ pub(super) fn classify_opaque_host_intrinsic(intrinsic: HostIntrinsic) -> Option
         H::BoxRef | H::BoxMut => Some(OpaqueHostMarker::BoxBorrow),
         H::BoxVal => Some(OpaqueHostMarker::BoxVal),
         H::BoxTake | H::BoxDrop | H::BoxAlive => Some(OpaqueHostMarker::BoxUnary),
+        H::OpaqueToJs | H::OpaqueFromJs => Some(OpaqueHostMarker::OpaqueCarrier),
+        H::Try => Some(OpaqueHostMarker::HostTry),
         H::CallbackScoped | H::CallbackScopedMut | H::CallbackScopedOnce => {
             Some(OpaqueHostMarker::CallbackScoped)
         }
@@ -493,8 +527,7 @@ pub(super) fn classify_opaque_host_intrinsic(intrinsic: HostIntrinsic) -> Option
         | H::Callback3
         | H::Callback4
         | H::CallbackOnce
-        | H::CallbackDisposable
-        | H::Try => Some(OpaqueHostMarker::SingleClosure {
+        | H::CallbackDisposable => Some(OpaqueHostMarker::SingleClosure {
             closure_idx: 0,
             expected_args: 1,
             check_drop: true,
@@ -512,7 +545,8 @@ pub(super) fn classify_opaque_host_intrinsic(intrinsic: HostIntrinsic) -> Option
         H::FuturePromise => Some(OpaqueHostMarker::AsyncDriver { is_promise: true }),
         H::Spawn => Some(OpaqueHostMarker::AsyncDriver { is_promise: false }),
         // Non-opaque host intrinsics (including `RawToJs`/`RawFromJs`, which pass raw Rust values
-        // directly as `JsValue`, and `Map(_)`, which is handled separately above) fail closed.
+        // directly as `JsValue` for JS inspection, and `Map(_)`, which is handled separately
+        // above) fail closed.
         H::Undefined
         | H::Null
         | H::IsUndefined
@@ -570,11 +604,13 @@ impl<'a> ScanSharedCtx<'a> {
         global_types: &'a BTreeMap<TypeId, TypeDescriptor>,
         opts: &'a Opts,
     ) -> Self {
+        let offered_set: BTreeSet<&'a str> = offered.iter().map(JsName::as_str).collect();
+        let drop_glue_by_ty = build_drop_glue_by_ty(table, &offered_set, global_types);
         Self {
             table,
-            offered_set: offered.iter().map(JsName::as_str).collect(),
+            offered_set,
             items_by_id: build_items_by_id(table),
-            drop_glue_by_ty: build_drop_glue_by_ty(table, global_types),
+            drop_glue_by_ty,
             global_types,
             opts,
         }
@@ -589,6 +625,8 @@ pub(super) struct RawScanOutput {
     pub(super) closure_seeds: BTreeMap<TypeId, TypeEscapeFlags>,
     pub(super) fn_sig_edges: BTreeMap<TypeId, BTreeSet<TypeId>>,
     pub(super) cast_pairs: Vec<(TypeId, TypeId)>,
+    pub(super) ref_field_edges: BTreeSet<(TypeId, TypeId)>,
+    pub(super) tagged_int_payload_refs: BTreeSet<(TypeId, TypeId)>,
     pub(super) smi: SmiScanState,
 }
 
@@ -604,6 +642,9 @@ impl RawScanOutput {
             self.fn_sig_edges.entry(fn_ty).or_default().extend(children);
         }
         self.cast_pairs.extend(other.cast_pairs);
+        self.ref_field_edges.extend(other.ref_field_edges);
+        self.tagged_int_payload_refs
+            .extend(other.tagged_int_payload_refs);
         self.smi.merge(other.smi);
     }
 
@@ -847,13 +888,28 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
         };
         let locals = &fn_body.locals;
         let blocks = &fn_body.blocks;
+        for ty in collect_identity_mutated_local_types(fn_body) {
+            self.walk_mutated(ty, interns);
+        }
+        let is_typed_alloc_hook = is_offered_typed_alloc_hook(item, item_is_offered);
+        let is_vec_drop = is_offered_vec_drop_item(item, item_is_offered);
+        let local_only_deref = compute_local_only_deref(fn_body);
         let mut smi_fn = smi.for_function(local, locals.as_slice());
         for (block_id, block) in blocks.iter_enumerated() {
             if !reachable_blocks.contains(&block_id) {
                 continue;
             }
             for stmt in &block.statements {
-                self.scan_stmt(stmt, locals.as_slice(), local, interns, &mut smi_fn);
+                self.scan_stmt(
+                    stmt,
+                    is_typed_alloc_hook,
+                    is_vec_drop,
+                    locals.as_slice(),
+                    &local_only_deref,
+                    local,
+                    interns,
+                    &mut smi_fn,
+                );
             }
             self.scan_terminator(
                 &block.terminator,
@@ -866,10 +922,17 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "MIR statement scanner threads offered-hook flags, locals, type table, interns, and SMI scanner"
+    )]
     fn scan_stmt(
         &mut self,
         stmt: &Statement,
+        is_typed_alloc_hook: bool,
+        is_vec_drop: bool,
         locals: &[crate::jir::semantic::Local],
+        local_only_deref: &[bool],
         local: &TypeTable,
         interns: &'a Interns,
         smi: &mut SmiFuncScanner<'_>,
@@ -920,10 +983,28 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
                         }
                         if matches!(
                             kind,
-                            CastKind::Transmute | CastKind::PtrToPtr | CastKind::PointerCoercion
+                            CastKind::Transmute
+                                | CastKind::PtrToPtr
+                                | CastKind::PointerCoercion
+                                | CastKind::PointerWithExposedProvenance
                         ) {
                             self.walk_mutated(op.ty, interns);
                             self.walk_mutated(*result, interns);
+                        }
+                        {
+                            let mut ti_sink = ChunkTaggedIntSink {
+                                out: self.out,
+                                global_types: self.ctx.global_types,
+                            };
+                            scan_tagged_int_cast(
+                                *kind,
+                                op.ty,
+                                *result,
+                                is_typed_alloc_hook,
+                                local,
+                                self.ctx.global_types,
+                                &mut ti_sink,
+                            );
                         }
                     }
                     Rvalue::Use(op) => {
@@ -972,10 +1053,11 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
                         place: ref_place,
                         kind,
                     } => {
-                        if !matches!(
+                        let is_shared = matches!(
                             kind,
                             BorrowKind::Shared | BorrowKind::FakeShallow | BorrowKind::FakeDeep
-                        ) {
+                        );
+                        if !is_shared {
                             self.mark_place_mutated(ref_place, locals, interns);
                         }
                         let mut sink = ChunkSmiSink {
@@ -983,6 +1065,26 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
                             closure_seeds: &mut self.out.closure_seeds,
                         };
                         smi.record_ref_place(ref_place, self.ctx.global_types, &mut sink);
+                        self.record_sig_edges(interns);
+                        let mut ti_sink = ChunkTaggedIntSink {
+                            out: self.out,
+                            global_types: self.ctx.global_types,
+                        };
+                        scan_tagged_int_ref_place(
+                            place,
+                            ref_place,
+                            if is_shared {
+                                RefPlaceMode::SharedRef
+                            } else {
+                                RefPlaceMode::MutRef
+                            },
+                            false,
+                            local_only_deref,
+                            locals,
+                            local,
+                            self.ctx.global_types,
+                            &mut ti_sink,
+                        );
                     }
                     Rvalue::Reborrow {
                         place: ref_place,
@@ -996,6 +1098,26 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
                             closure_seeds: &mut self.out.closure_seeds,
                         };
                         smi.record_ref_place(ref_place, self.ctx.global_types, &mut sink);
+                        self.record_sig_edges(interns);
+                        let mut ti_sink = ChunkTaggedIntSink {
+                            out: self.out,
+                            global_types: self.ctx.global_types,
+                        };
+                        scan_tagged_int_ref_place(
+                            place,
+                            ref_place,
+                            if *mutable {
+                                RefPlaceMode::MutRef
+                            } else {
+                                RefPlaceMode::SharedRef
+                            },
+                            false,
+                            local_only_deref,
+                            locals,
+                            local,
+                            self.ctx.global_types,
+                            &mut ti_sink,
+                        );
                     }
                     Rvalue::RawPointer {
                         place: ref_place, ..
@@ -1006,6 +1128,22 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
                             closure_seeds: &mut self.out.closure_seeds,
                         };
                         smi.record_ref_place(ref_place, self.ctx.global_types, &mut sink);
+                        self.record_sig_edges(interns);
+                        let mut ti_sink = ChunkTaggedIntSink {
+                            out: self.out,
+                            global_types: self.ctx.global_types,
+                        };
+                        scan_tagged_int_ref_place(
+                            place,
+                            ref_place,
+                            RefPlaceMode::RawPointer,
+                            is_vec_drop,
+                            local_only_deref,
+                            locals,
+                            local,
+                            self.ctx.global_types,
+                            &mut ti_sink,
+                        );
                     }
                     Rvalue::Discriminant(_) | Rvalue::CopyForDeref(_) => {}
                 }
@@ -1092,6 +1230,35 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
         }
         for arg in &call.arguments {
             self.scan_operand_consts(arg, local, interns);
+        }
+
+        if let Callee::Intrinsic { name, types, .. } = &call.callee {
+            if matches!(
+                interns.str(*name),
+                Some("transmute" | "transmute_unchecked")
+            ) {
+                for &ty in types {
+                    self.walk_mutated(ty, interns);
+                }
+                for arg in &call.arguments {
+                    self.walk_mutated(arg.ty, interns);
+                }
+                self.walk_mutated(call.destination.ty, interns);
+            }
+        }
+        {
+            self.record_sig_edges(interns);
+            let mut ti_sink = ChunkTaggedIntSink {
+                out: self.out,
+                global_types: self.ctx.global_types,
+            };
+            scan_tagged_int_call_intrinsic(
+                call,
+                local,
+                self.ctx.global_types,
+                interns,
+                &mut ti_sink,
+            );
         }
 
         let host_payload = call.semantic.host_payload();
@@ -1218,45 +1385,120 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
         }
     }
 
-    fn resolve_offered_closure(
+    fn resolve_offered_callable(
         &self,
         ty: TypeId,
         check_drop: bool,
-    ) -> Option<(&'a FnBody, &'a Interns)> {
-        let closure_peeled = peel_global(ty, self.ctx.global_types);
-        let closure_desc = self.ctx.global_types.get(&closure_peeled)?;
-        let TypeKind::Closure { def, .. } = closure_desc.kind else {
-            return None;
-        };
-        let closure_item_id = ItemId {
-            definition: def,
-            instantiation: closure_peeled.0,
-        };
-        let &closure_name = self.ctx.items_by_id.get(&closure_item_id)?;
-        if !self.ctx.offered_set.contains(closure_name) {
-            return None;
-        }
-        let closure_item = self.ctx.table.get(closure_name)?;
-        let (Some(c_body), Some(c_interns)) = (
-            closure_item.jir.body().and_then(Body::as_fn),
-            closure_item.jir.interns(),
-        ) else {
-            return None;
-        };
-        if check_drop && closure_desc.layout.needs_drop() {
-            let &glue_name = self
-                .ctx
-                .drop_glue_by_ty
-                .get(&closure_peeled)
-                .or_else(|| self.ctx.drop_glue_by_ty.get(&ty))?;
-            if !self.ctx.offered_set.contains(glue_name) {
-                return None;
+        interns: &'a Interns,
+    ) -> Option<(Vec<TypeId>, TypeId, &'a Interns, bool)> {
+        let callable_peeled = peel_global(ty, self.ctx.global_types);
+        let callable_desc = lookup_desc(callable_peeled, &interns.types, self.ctx.global_types)?;
+        match &callable_desc.kind {
+            TypeKind::Closure { def, .. } => {
+                let closure_item_id = ItemId {
+                    definition: *def,
+                    instantiation: callable_peeled.0,
+                };
+                let &closure_name = self.ctx.items_by_id.get(&closure_item_id)?;
+                if !self.ctx.offered_set.contains(closure_name) {
+                    return None;
+                }
+                let closure_item = self.ctx.table.get(closure_name)?;
+                let (Some(c_body), Some(c_interns)) = (
+                    closure_item.jir.body().and_then(Body::as_fn),
+                    closure_item.jir.interns(),
+                ) else {
+                    return None;
+                };
+                if check_drop && callable_desc.layout.needs_drop() {
+                    let &glue_name = self
+                        .ctx
+                        .drop_glue_by_ty
+                        .get(&callable_peeled)
+                        .or_else(|| self.ctx.drop_glue_by_ty.get(&ty))?;
+                    if !self.ctx.offered_set.contains(glue_name) {
+                        return None;
+                    }
+                }
+                Some((
+                    c_body.signature.arguments.clone(),
+                    c_body.signature.result,
+                    c_interns,
+                    true,
+                ))
             }
+            TypeKind::FnDef { def, sig, instance } => {
+                let item_id = instance.map(|direct| direct.item).unwrap_or(ItemId {
+                    definition: *def,
+                    instantiation: callable_peeled.0,
+                });
+                let target_name = self.ctx.items_by_id.get(&item_id).copied().or_else(|| {
+                    interns.types.get(callable_peeled).and_then(|local_desc| {
+                        let TypeKind::FnDef {
+                            instance: Some(direct),
+                            ..
+                        } = &local_desc.kind
+                        else {
+                            return None;
+                        };
+                        interns.str(direct.link_name)
+                    })
+                })?;
+                if !self.ctx.offered_set.contains(target_name) {
+                    return None;
+                }
+                if let Some(target_item) = self.ctx.table.get(target_name) {
+                    if let (Some(fn_body), Some(fn_interns)) = (
+                        target_item.jir.body().and_then(Body::as_fn),
+                        target_item.jir.interns(),
+                    ) {
+                        return Some((
+                            fn_body.signature.arguments.clone(),
+                            fn_body.signature.result,
+                            fn_interns,
+                            false,
+                        ));
+                    }
+                }
+                let fn_sig = interns.sig(*sig)?;
+                Some((fn_sig.inputs.clone(), fn_sig.output, interns, false))
+            }
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Str
+            | TypeKind::Never
+            | TypeKind::Tuple(_)
+            | TypeKind::Array { .. }
+            | TypeKind::Slice(_)
+            | TypeKind::Reference { .. }
+            | TypeKind::RawPointer { .. }
+            | TypeKind::Adt { .. }
+            | TypeKind::Pattern(_)
+            | TypeKind::Opaque
+            | TypeKind::FnPtr { .. }
+            | TypeKind::Dynamic { .. }
+            | TypeKind::Coroutine(_)
+            | TypeKind::CoroutineClosure { .. }
+            | TypeKind::Foreign(_) => None,
         }
-        Some((c_body, c_interns))
     }
 
-    fn is_offered_module_init_callee(&self, ty: TypeId, interns: &Interns) -> bool {
+    fn resolve_offered_closure(&self, ty: TypeId, check_drop: bool, interns: &'a Interns) -> bool {
+        let callable_peeled = peel_global(ty, self.ctx.global_types);
+        let Some(callable_desc) =
+            lookup_desc(callable_peeled, &interns.types, self.ctx.global_types)
+        else {
+            return false;
+        };
+        matches!(callable_desc.kind, TypeKind::Closure { .. })
+            && self
+                .resolve_offered_callable(ty, check_drop, interns)
+                .is_some()
+    }
+
+    fn is_offered_module_init_callee(&self, ty: TypeId, interns: &'a Interns) -> bool {
         let peeled = peel_global(ty, self.ctx.global_types);
         let Some(desc) = lookup_desc(peeled, &interns.types, self.ctx.global_types) else {
             return false;
@@ -1266,7 +1508,7 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
                 upvars
                     .iter()
                     .all(|&u| is_zst_global(u, self.ctx.global_types))
-                    && self.resolve_offered_closure(ty, false).is_some()
+                    && self.resolve_offered_closure(ty, false, interns)
             }
             TypeKind::FnDef { def, instance, .. } => {
                 let item_id = instance.map(|direct| direct.item).unwrap_or(ItemId {
@@ -1309,13 +1551,13 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
         }
     }
 
-    fn is_offered_box_borrow_callee(&self, ty: TypeId, interns: &Interns) -> bool {
+    fn is_offered_box_borrow_callee(&self, ty: TypeId, interns: &'a Interns) -> bool {
         let peeled = peel_global(ty, self.ctx.global_types);
         let Some(desc) = lookup_desc(peeled, &interns.types, self.ctx.global_types) else {
             return false;
         };
         match &desc.kind {
-            TypeKind::Closure { .. } => self.resolve_offered_closure(ty, false).is_some(),
+            TypeKind::Closure { .. } => self.resolve_offered_closure(ty, false, interns),
             TypeKind::FnDef { def, instance, .. } => {
                 let item_id = instance.map(|direct| direct.item).unwrap_or(ItemId {
                     definition: *def,
@@ -1402,20 +1644,42 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
         true
     }
 
-    fn handle_scoped_two_closure_marker(&mut self, call: &Call) -> bool {
-        let Some((f_body, f_interns)) = self.resolve_offered_closure(call.arguments[0].ty, false)
+    fn handle_host_try_marker(&mut self, call: &Call, interns: &'a Interns) -> bool {
+        if self
+            .resolve_offered_callable(call.arguments[0].ty, true, interns)
+            .is_none()
+        {
+            return false;
+        }
+        // `__rt.host_try` wraps `f()` into `{ TAG: "Ok", _0: v }` / `{ TAG: "Err", _0: err }`
+        // without inspecting `v` (`lower/js/host.rs`: `convert_result_out = false`). Pin only the
+        // returned `Result<R, JsValue>` enum directly so `R` (e.g. `Rc<T>`) is not transitively
+        // tainted with `HOST_BOUNDARY`.
+        let dest_ty = call.destination.ty;
+        let dest_peeled = peel_global(dest_ty, self.ctx.global_types);
+        self.out
+            .mark_direct(dest_ty, TypeEscapeFlags::HOST_BOUNDARY);
+        self.out
+            .mark_direct(dest_peeled, TypeEscapeFlags::HOST_BOUNDARY);
+        true
+    }
+
+    fn handle_scoped_two_closure_marker(&mut self, call: &Call, interns: &'a Interns) -> bool {
+        let Some((f_args, f_res, f_interns, f_has_env)) =
+            self.resolve_offered_callable(call.arguments[0].ty, false, interns)
         else {
             return false;
         };
-        let Some((s_body, s_interns)) = self.resolve_offered_closure(call.arguments[1].ty, false)
+        let Some((s_args, _, s_interns, s_has_env)) =
+            self.resolve_offered_callable(call.arguments[1].ty, false, interns)
         else {
             return false;
         };
-        for &inp in f_body.signature.arguments.iter().skip(1) {
+        for &inp in f_args.iter().skip(usize::from(f_has_env)) {
             self.walk_both(inp, f_interns);
         }
-        self.walk_both(f_body.signature.result, f_interns);
-        for &inp in s_body.signature.arguments.iter().skip(1) {
+        self.walk_both(f_res, f_interns);
+        for &inp in s_args.iter().skip(usize::from(s_has_env)) {
             self.walk_both(inp, s_interns);
         }
         true
@@ -1428,8 +1692,8 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
         check_drop: bool,
         interns: &'a Interns,
     ) -> bool {
-        let Some((c_body, c_interns)) =
-            self.resolve_offered_closure(call.arguments[closure_idx].ty, check_drop)
+        let Some((c_args, c_res, c_interns, has_env)) =
+            self.resolve_offered_callable(call.arguments[closure_idx].ty, check_drop, interns)
         else {
             return false;
         };
@@ -1439,10 +1703,10 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
             }
         }
         self.walk_both(call.destination.ty, interns);
-        for &inp in c_body.signature.arguments.iter().skip(1) {
+        for &inp in c_args.iter().skip(usize::from(has_env)) {
             self.walk_both(inp, c_interns);
         }
-        self.walk_both(c_body.signature.result, c_interns);
+        self.walk_both(c_res, c_interns);
         true
     }
 
@@ -1492,7 +1756,12 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
             return false;
         };
         if future_desc.layout.needs_drop() {
-            let Some(&glue_name) = self.ctx.drop_glue_by_ty.get(&future_peeled) else {
+            let Some(&glue_name) = self
+                .ctx
+                .drop_glue_by_ty
+                .get(&future_peeled)
+                .or_else(|| self.ctx.drop_glue_by_ty.get(&call.arguments[0].ty))
+            else {
                 return false;
             };
             if !self.ctx.offered_set.contains(glue_name) {
@@ -1548,8 +1817,12 @@ impl<'a> EnumBoundaryScanner<'a, '_> {
                 call.arguments.len() == 1 && self.check_host_box_val(call, interns)
             }
             OpaqueHostMarker::BoxUnary => call.arguments.len() == 1,
+            OpaqueHostMarker::OpaqueCarrier => call.arguments.len() == 1,
+            OpaqueHostMarker::HostTry => {
+                call.arguments.len() == 1 && self.handle_host_try_marker(call, interns)
+            }
             OpaqueHostMarker::CallbackScoped => {
-                call.arguments.len() == 2 && self.handle_scoped_two_closure_marker(call)
+                call.arguments.len() == 2 && self.handle_scoped_two_closure_marker(call, interns)
             }
             OpaqueHostMarker::SingleClosure {
                 closure_idx,
@@ -2222,4 +2495,904 @@ pub(super) fn reachable_mir_blocks(body: &Body, fold_runtime_checks: bool) -> BT
         }
     }
     visited
+}
+
+struct IdentityLocalScan {
+    bare_writes: Vec<u32>,
+    single_write: Vec<Option<(BlockId, usize)>>,
+    bare_borrowed: Vec<bool>,
+    has_move: Vec<bool>,
+    uses: Vec<Vec<(BlockId, usize)>>,
+}
+
+impl IdentityLocalScan {
+    fn of(fn_body: &FnBody) -> Self {
+        let n_locals = fn_body.locals.len();
+        let mut scan = Self {
+            bare_writes: fn_body
+                .locals
+                .iter()
+                .map(|decl| u32::from(decl.role == LocalRole::Argument))
+                .collect(),
+            single_write: vec![None; n_locals],
+            bare_borrowed: vec![false; n_locals],
+            has_move: vec![false; n_locals],
+            uses: vec![Vec::new(); n_locals],
+        };
+        for (bb, block) in fn_body.blocks.iter_enumerated() {
+            for (stmt_idx, stmt) in block.statements.iter().enumerate() {
+                scan.scan_stmt(stmt, bb, stmt_idx * 2);
+            }
+            scan.scan_terminator(&block.terminator, bb, block.statements.len() * 2);
+        }
+        scan
+    }
+
+    fn record_place_use(
+        &mut self,
+        place: &Place,
+        bb: BlockId,
+        pos: usize,
+        is_borrow: bool,
+        is_move: bool,
+    ) {
+        if place
+            .projection
+            .iter()
+            .any(|p| matches!(p, Projection::Deref))
+        {
+            return;
+        }
+        let idx = place.local.0 as usize;
+        if idx >= self.uses.len() {
+            return;
+        }
+        if is_borrow {
+            self.bare_borrowed[idx] = true;
+        }
+        if is_move {
+            self.has_move[idx] = true;
+        }
+        self.uses[idx].push((bb, pos));
+    }
+
+    fn record_operand(&mut self, op: &Operand, bb: BlockId, pos: usize) {
+        match &op.kind {
+            OperandKind::Copy(place) => self.record_place_use(place, bb, pos, false, false),
+            OperandKind::Move(place) => self.record_place_use(place, bb, pos, false, true),
+            OperandKind::Constant(_) | OperandKind::RuntimeCheck(_) => {}
+        }
+    }
+
+    fn record_bare_write(&mut self, dest: &Place, bb: BlockId, write_pos: usize) {
+        if dest.projection.is_empty() {
+            let idx = dest.local.0 as usize;
+            if idx < self.bare_writes.len() {
+                self.bare_writes[idx] = self.bare_writes[idx].saturating_add(1);
+                if self.bare_writes[idx] == 1 {
+                    self.single_write[idx] = Some((bb, write_pos));
+                }
+            }
+        }
+    }
+
+    fn scan_stmt(&mut self, stmt: &Statement, bb: BlockId, read_pos: usize) {
+        let write_pos = read_pos + 1;
+        match &stmt.kind {
+            StatementKind::Assign { destination, value } => {
+                match value {
+                    Rvalue::Use(op)
+                    | Rvalue::Repeat { value: op, .. }
+                    | Rvalue::Cast { value: op, .. }
+                    | Rvalue::Unary { value: op, .. }
+                    | Rvalue::WrapUnsafeBinder(op) => self.record_operand(op, bb, read_pos),
+                    Rvalue::Binary { left, right, .. } => {
+                        self.record_operand(left, bb, read_pos);
+                        self.record_operand(right, bb, read_pos);
+                    }
+                    Rvalue::Aggregate { operands, .. } => {
+                        for op in operands {
+                            self.record_operand(op, bb, read_pos);
+                        }
+                    }
+                    Rvalue::Reference { place, .. }
+                    | Rvalue::RawPointer { place, .. }
+                    | Rvalue::Reborrow { place, .. } => {
+                        self.record_place_use(place, bb, read_pos, true, false);
+                    }
+                    Rvalue::Discriminant(place) | Rvalue::CopyForDeref(place) => {
+                        self.record_place_use(place, bb, read_pos, false, false);
+                    }
+                }
+                self.record_bare_write(destination, bb, write_pos);
+            }
+            StatementKind::Assume(op) => self.record_operand(op, bb, read_pos),
+            StatementKind::CopyNonOverlapping {
+                source,
+                destination,
+                count,
+            } => {
+                for op in [source, destination, count] {
+                    self.record_operand(op, bb, read_pos);
+                }
+            }
+            StatementKind::SetDiscriminant { place, .. } => {
+                self.record_place_use(place, bb, read_pos, !place.projection.is_empty(), false);
+            }
+            StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop => {}
+        }
+    }
+
+    fn scan_terminator(&mut self, term: &Terminator, bb: BlockId, read_pos: usize) {
+        let write_pos = read_pos + 1;
+        match term {
+            Terminator::Call(call) => {
+                if let Some(f) = call.callee.indirect_function() {
+                    self.record_operand(f, bb, read_pos);
+                }
+                for arg in &call.arguments {
+                    self.record_operand(arg, bb, read_pos);
+                }
+                self.record_bare_write(&call.destination, bb, write_pos);
+            }
+            Terminator::Drop { place, glue, .. } => {
+                self.record_place_use(place, bb, read_pos, !matches!(glue, DropGlue::None), false);
+            }
+            Terminator::Switch { discriminant, .. } => {
+                self.record_operand(discriminant, bb, read_pos);
+            }
+            Terminator::Assert { condition, .. } => {
+                self.record_operand(condition, bb, read_pos);
+            }
+            Terminator::Goto(_)
+            | Terminator::Return
+            | Terminator::Unreachable
+            | Terminator::UnwindResume
+            | Terminator::UnwindTerminate(_)
+            | Terminator::FalseEdge { .. }
+            | Terminator::FalseUnwind { .. } => {}
+        }
+    }
+}
+
+fn push_mir_block_succs(fn_body: &FnBody, bb: BlockId, out: &mut Vec<BlockId>) {
+    let Some(block) = fn_body.blocks.get(bb) else {
+        return;
+    };
+    let push_unwind = |u: Unwind, out: &mut Vec<BlockId>| {
+        if let Unwind::Cleanup(b) = u {
+            out.push(b);
+        }
+    };
+    match &block.terminator {
+        Terminator::Goto(b)
+        | Terminator::FalseEdge { real: b, .. }
+        | Terminator::FalseUnwind { real: b, .. } => out.push(*b),
+        Terminator::Switch {
+            targets, otherwise, ..
+        } => {
+            out.push(*otherwise);
+            for &(_, b) in targets {
+                out.push(b);
+            }
+        }
+        Terminator::Call(call) => {
+            if let Some(t) = call.target {
+                out.push(t);
+            }
+            push_unwind(call.unwind, out);
+        }
+        Terminator::Drop {
+            target,
+            unwind,
+            async_drop,
+            ..
+        } => {
+            out.push(*target);
+            push_unwind(*unwind, out);
+            if let Some(b) = async_drop {
+                out.push(*b);
+            }
+        }
+        Terminator::Assert { target, unwind, .. } => {
+            out.push(*target);
+            push_unwind(*unwind, out);
+        }
+        Terminator::Return
+        | Terminator::Unreachable
+        | Terminator::UnwindResume
+        | Terminator::UnwindTerminate(_) => {}
+    }
+}
+
+/// Collects local types that may undergo in-place identity-preserving overwrites
+/// (`ssa::Analysis::identity_preserved_locals` or `emit/places.rs::cell_preserves_identity`)
+/// despite only ever taking shared borrows (`&x`) and bare local reassignments (`x = ...`).
+///
+/// Both SSA construction (`Analysis::of`) and JS cell emission scan all blocks of `fn_body` and
+/// may emit `StoreThrough` / `overwrite_indirect` in place whenever a bare-borrowed local is
+/// written more than once or demoted to a `Cell` inside a loop. Shared between monolithic
+/// `scan.rs` and ThinLTO `partition_facts.rs` so both pipelines fail closed identically.
+pub(super) fn collect_identity_mutated_local_types(fn_body: &FnBody) -> Vec<TypeId> {
+    if fn_body.locals.is_empty() {
+        return Vec::new();
+    }
+    let scan = IdentityLocalScan::of(fn_body);
+    let n_blocks = fn_body.blocks.len();
+    let mut reach_avoid_cache: BTreeMap<BlockId, Vec<bool>> = BTreeMap::new();
+    let mut in_cycle_cache: BTreeMap<BlockId, bool> = BTreeMap::new();
+    let mut out = Vec::new();
+
+    for (local_id, decl) in fn_body.locals.iter_enumerated() {
+        let idx = local_id.0 as usize;
+        if !scan.bare_borrowed[idx] {
+            continue;
+        }
+        if scan.bare_writes[idx] != 1 {
+            out.push(decl.ty);
+            continue;
+        }
+        let Some((wb, wpos)) = scan.single_write[idx] else {
+            // Argument with 0 MIR writes: entry-dominated and at most 1 store total.
+            continue;
+        };
+        if scan.has_move[idx] {
+            let in_cycle = *in_cycle_cache.entry(wb).or_insert_with(|| {
+                let mut seen = vec![false; n_blocks];
+                let mut work = Vec::new();
+                push_mir_block_succs(fn_body, wb, &mut work);
+                while let Some(b) = work.pop() {
+                    if b == wb {
+                        return true;
+                    }
+                    let bi = b.0 as usize;
+                    if bi < seen.len() && !seen[bi] {
+                        seen[bi] = true;
+                        push_mir_block_succs(fn_body, b, &mut work);
+                    }
+                }
+                false
+            });
+            if in_cycle {
+                out.push(decl.ty);
+                continue;
+            }
+        }
+        let mut undominated = false;
+        for &(ub, upos) in &scan.uses[idx] {
+            if ub == wb {
+                if upos < wpos {
+                    undominated = true;
+                    break;
+                }
+            } else {
+                let reached_without_wb = reach_avoid_cache.entry(wb).or_insert_with(|| {
+                    let mut seen = vec![false; n_blocks];
+                    if wb != BlockId(0) && n_blocks > 0 {
+                        let mut work = vec![BlockId(0)];
+                        seen[0] = true;
+                        while let Some(b) = work.pop() {
+                            let mut succs = Vec::new();
+                            push_mir_block_succs(fn_body, b, &mut succs);
+                            for s in succs {
+                                if s == wb {
+                                    continue;
+                                }
+                                let si = s.0 as usize;
+                                if si < seen.len() && !seen[si] {
+                                    seen[si] = true;
+                                    work.push(s);
+                                }
+                            }
+                        }
+                    }
+                    seen
+                });
+                let ui = ub.0 as usize;
+                if ui >= reached_without_wb.len() || reached_without_wb[ui] {
+                    undominated = true;
+                    break;
+                }
+            }
+        }
+        if undominated {
+            out.push(decl.ty);
+        }
+    }
+
+    out
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum RefPlaceMode {
+    SharedRef,
+    MutRef,
+    RawPointer,
+}
+
+/// Whether `item` is an offered typed-heap allocator hook (`mires_typed_alloc`,
+/// `mires_typed_realloc`, `mires_typed_dealloc`, `mires_typed_dealloc_raw`, `mires_box_new`) or
+/// an offered standard container drop (`BodySemantic::StdContainerDrop`: `alloc::{vec,raw_vec,boxed}::Drop`).
+///
+/// Their fallback bodies cast `*mut u8`/`NonNull<u8>`/`NonNull<[u8]>` <-> `*mut T` strictly for
+/// allocator plumbing without observing or byte-reinterpreting `TaggedInt` payloads (and `pod_codec`
+/// explicitly rejects `TaggedInt`, so fallback byte unscaling always allocates typed JS slots).
+#[inline]
+pub(super) fn is_offered_typed_alloc_hook(item: &LinkItem, item_is_offered: bool) -> bool {
+    item_is_offered
+        && matches!(
+            item.jir.semantic(),
+            Some(
+                BodySemantic::StdContainerDrop
+                    | BodySemantic::Standard(
+                        StandardOperation::TypedAlloc
+                            | StandardOperation::TypedRealloc
+                            | StandardOperation::TypedDealloc
+                            | StandardOperation::TypedDeallocRaw
+                            | StandardOperation::BoxNew
+                    )
+            )
+        )
+}
+
+/// Whether `item` is an offered `Vec<T>::drop` (`StandardOperation::VecDrop`).
+///
+/// `Vec::drop` takes `&raw mut (*slice)` solely to invoke `ptr::drop_in_place`, which is a no-op
+/// for `!needs_drop()` `TaggedInt` enums (and replaced natively under `NativeVec`).
+#[inline]
+pub(super) fn is_offered_vec_drop_item(item: &LinkItem, item_is_offered: bool) -> bool {
+    item_is_offered
+        && matches!(
+            item.jir.semantic(),
+            Some(BodySemantic::Standard(StandardOperation::VecDrop))
+        )
+}
+
+pub(super) trait TaggedIntScanSink {
+    fn mark_tagged_int_disqualified(&mut self, ty: TypeId);
+    fn seed_tagged_int_disqualified_closure(&mut self, ty: TypeId);
+    fn seed_ref_addr_observed(&mut self, ty: TypeId);
+    fn record_ref_field_edge(&mut self, owner: TypeId, field: TypeId);
+    fn record_tagged_int_payload_ref(&mut self, enum_ty: TypeId, ref_ty: TypeId);
+}
+
+struct ChunkTaggedIntSink<'a> {
+    out: &'a mut RawScanOutput,
+    global_types: &'a BTreeMap<TypeId, TypeDescriptor>,
+}
+
+impl TaggedIntScanSink for ChunkTaggedIntSink<'_> {
+    fn mark_tagged_int_disqualified(&mut self, ty: TypeId) {
+        self.out
+            .mark_direct(ty, TypeEscapeFlags::TAGGED_INT_DISQUALIFIED);
+        let peeled = peel_global(ty, self.global_types);
+        if peeled != ty {
+            self.out
+                .mark_direct(peeled, TypeEscapeFlags::TAGGED_INT_DISQUALIFIED);
+        }
+    }
+
+    fn seed_tagged_int_disqualified_closure(&mut self, ty: TypeId) {
+        self.out
+            .seed_closure(ty, TypeEscapeFlags::TAGGED_INT_DISQUALIFIED);
+    }
+
+    fn seed_ref_addr_observed(&mut self, ty: TypeId) {
+        self.out
+            .seed_closure(ty, TypeEscapeFlags::REF_ADDR_OBSERVED);
+    }
+
+    fn record_ref_field_edge(&mut self, owner: TypeId, field: TypeId) {
+        if owner != field {
+            self.out.ref_field_edges.insert((owner, field));
+        }
+    }
+
+    fn record_tagged_int_payload_ref(&mut self, enum_ty: TypeId, ref_ty: TypeId) {
+        self.out.tagged_int_payload_refs.insert((enum_ty, ref_ty));
+    }
+}
+
+/// Computes which locals in `fn_body` are single-assignment temporaries whose ONLY reads are
+/// direct dereferences (`*local` or `(*local).field...`) without reborrowing, raw pointers,
+/// calls, casts, returns, or writes through `*local`.
+///
+/// Shared between whole-program `scan.rs` and ThinLTO `partition_facts.rs`.
+pub(super) fn compute_local_only_deref(fn_body: &FnBody) -> Vec<bool> {
+    let n = fn_body.locals.len();
+    let mut ok: Vec<bool> = fn_body
+        .locals
+        .iter()
+        .map(|decl| !matches!(decl.role, LocalRole::Return | LocalRole::Argument))
+        .collect();
+    let mut writes: Vec<u32> = vec![0; n];
+
+    let check_place = |place: &Place, allow_deref_read: bool, ok: &mut [bool]| {
+        let idx = place.local.0 as usize;
+        if idx < ok.len()
+            && (!allow_deref_read || !matches!(place.projection.first(), Some(Projection::Deref)))
+        {
+            ok[idx] = false;
+        }
+        for step in &place.projection {
+            if let Projection::Index(index_local) = step {
+                if let Some(slot) = ok.get_mut(index_local.0 as usize) {
+                    *slot = false;
+                }
+            }
+        }
+    };
+    let check_operand = |op: &Operand, ok: &mut [bool]| match &op.kind {
+        OperandKind::Copy(place) | OperandKind::Move(place) => check_place(place, true, ok),
+        OperandKind::Constant(_) | OperandKind::RuntimeCheck(_) => {}
+    };
+
+    for block in &fn_body.blocks {
+        for stmt in &block.statements {
+            match &stmt.kind {
+                StatementKind::Assign { destination, value } => {
+                    match value {
+                        Rvalue::Use(op)
+                        | Rvalue::Repeat { value: op, .. }
+                        | Rvalue::Cast { value: op, .. }
+                        | Rvalue::Unary { value: op, .. }
+                        | Rvalue::WrapUnsafeBinder(op) => check_operand(op, &mut ok),
+                        Rvalue::Binary { left, right, .. } => {
+                            check_operand(left, &mut ok);
+                            check_operand(right, &mut ok);
+                        }
+                        Rvalue::Aggregate { operands, .. } => {
+                            for op in operands {
+                                check_operand(op, &mut ok);
+                            }
+                        }
+                        Rvalue::Reference { place, .. }
+                        | Rvalue::Reborrow { place, .. }
+                        | Rvalue::RawPointer { place, .. } => check_place(place, false, &mut ok),
+                        Rvalue::Discriminant(place) | Rvalue::CopyForDeref(place) => {
+                            check_place(place, true, &mut ok);
+                        }
+                    }
+                    if destination.projection.is_empty() {
+                        let idx = destination.local.0 as usize;
+                        if idx < writes.len() {
+                            writes[idx] = writes[idx].saturating_add(1);
+                            if writes[idx] > 1 {
+                                ok[idx] = false;
+                            }
+                        }
+                    } else {
+                        check_place(destination, false, &mut ok);
+                    }
+                }
+                StatementKind::Assume(op) => check_operand(op, &mut ok),
+                StatementKind::CopyNonOverlapping {
+                    source,
+                    destination,
+                    count,
+                } => {
+                    check_operand(source, &mut ok);
+                    check_operand(destination, &mut ok);
+                    check_operand(count, &mut ok);
+                }
+                StatementKind::SetDiscriminant { place, .. } => {
+                    check_place(place, false, &mut ok);
+                }
+                StatementKind::StorageLive(_)
+                | StatementKind::StorageDead(_)
+                | StatementKind::Nop => {}
+            }
+        }
+        match &block.terminator {
+            Terminator::Call(call) => {
+                if let Some(f) = call.callee.indirect_function() {
+                    check_operand(f, &mut ok);
+                }
+                for arg in &call.arguments {
+                    check_operand(arg, &mut ok);
+                }
+                check_place(&call.destination, false, &mut ok);
+            }
+            Terminator::Drop { place, glue, .. } => {
+                check_place(place, matches!(glue, DropGlue::None), &mut ok);
+            }
+            Terminator::Switch { discriminant, .. } => check_operand(discriminant, &mut ok),
+            Terminator::Assert { condition, .. } => check_operand(condition, &mut ok),
+            Terminator::Goto(_)
+            | Terminator::Return
+            | Terminator::Unreachable
+            | Terminator::UnwindResume
+            | Terminator::UnwindTerminate(_)
+            | Terminator::FalseEdge { .. }
+            | Terminator::FalseUnwind { .. } => {}
+        }
+    }
+    ok
+}
+
+fn peel_local_or_global_scan(
+    mut ty: TypeId,
+    local: &TypeTable,
+    global: &BTreeMap<TypeId, TypeDescriptor>,
+) -> TypeId {
+    let mut seen = crate::analysis::type_escape::TypeCycleGuard::default();
+    while seen.insert(ty) {
+        let Some(desc) = lookup_desc(ty, local, global) else {
+            break;
+        };
+        if desc.js.peeled == ty {
+            break;
+        }
+        ty = desc.js.peeled;
+    }
+    ty
+}
+
+/// Audits `Reference`, `Reborrow`, and `RawPointer` places for `TaggedInt` eligibility:
+/// - Any `RawPointer` targeting an enum or descending through `Downcast` disqualifies `TaggedInt`.
+/// - Any mutable `Reference`/`Reborrow` descending through `Downcast` + non-ZST `Field`
+///   disqualifies `TaggedInt`.
+/// - A shared `Reference`/`Reborrow` descending through `Downcast` + non-ZST `Field` is allowed
+///   unconditionally when assigned to a `local_only_deref` temp; otherwise records `(enum_ty,
+///   place.ty)` so `resolve_tagged_int_payload_ref_disqualifications` fails closed if the
+///   borrowed reference type's address is ever observed.
+/// - Records `ref_field_edges` for `[Deref, Field...]` chains and `REF_ADDR_OBSERVED` when
+///   `RawPointer` dereferences a Rust reference (`&raw const *r`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared place auditor across whole-program and ThinLTO scanners"
+)]
+pub(super) fn scan_tagged_int_ref_place(
+    dest: &Place,
+    place: &Place,
+    mode: RefPlaceMode,
+    allow_whole_raw_ptr: bool,
+    local_only_deref: &[bool],
+    locals: &[crate::jir::semantic::Local],
+    local: &TypeTable,
+    global: &BTreeMap<TypeId, TypeDescriptor>,
+    sink: &mut impl TaggedIntScanSink,
+) {
+    if mode == RefPlaceMode::RawPointer
+        && (!allow_whole_raw_ptr
+            || place
+                .projection
+                .iter()
+                .any(|step| matches!(step, Projection::Downcast { .. })))
+    {
+        sink.mark_tagged_int_disqualified(place.ty);
+    }
+    let Some(root_local) = locals.get(place.local.0 as usize) else {
+        if mode == RefPlaceMode::RawPointer {
+            sink.seed_ref_addr_observed(place.ty);
+        }
+        return;
+    };
+    let mut cur_ty = root_local.ty;
+    let mut pending_downcast_enum: Option<TypeId> = None;
+    let mut deref_pointee: Option<TypeId> = None;
+    let mut passed_downcast_enum: Option<TypeId> = None;
+
+    for step in &place.projection {
+        match step {
+            Projection::Deref => {
+                if let Some(enum_ty) = pending_downcast_enum.take().or(passed_downcast_enum.take())
+                {
+                    sink.mark_tagged_int_disqualified(enum_ty);
+                }
+                let peeled = peel_local_or_global_scan(cur_ty, local, global);
+                match lookup_desc(peeled, local, global).map(|d| &d.kind) {
+                    Some(TypeKind::Reference { pointee, .. }) => {
+                        if mode == RefPlaceMode::RawPointer {
+                            sink.seed_ref_addr_observed(*pointee);
+                        }
+                        deref_pointee = Some(*pointee);
+                        cur_ty = *pointee;
+                    }
+                    Some(TypeKind::RawPointer { pointee, .. }) => {
+                        deref_pointee = None;
+                        cur_ty = *pointee;
+                    }
+                    _ => {
+                        if mode == RefPlaceMode::RawPointer {
+                            sink.seed_ref_addr_observed(cur_ty);
+                            sink.seed_ref_addr_observed(place.ty);
+                        }
+                        return;
+                    }
+                }
+            }
+            Projection::Downcast { .. } => {
+                pending_downcast_enum = Some(cur_ty);
+                if mode == RefPlaceMode::RawPointer {
+                    sink.mark_tagged_int_disqualified(cur_ty);
+                }
+            }
+            Projection::Field { ty: field_ty, .. } => {
+                if let Some(enum_ty) = pending_downcast_enum.take() {
+                    let known_zst =
+                        lookup_desc(*field_ty, local, global).is_some_and(|d| d.layout.is_zst());
+                    if !known_zst {
+                        match mode {
+                            RefPlaceMode::RawPointer | RefPlaceMode::MutRef => {
+                                sink.mark_tagged_int_disqualified(enum_ty);
+                            }
+                            RefPlaceMode::SharedRef => {
+                                let is_local_only = dest.projection.is_empty()
+                                    && local_only_deref
+                                        .get(dest.local.0 as usize)
+                                        .copied()
+                                        .unwrap_or(false);
+                                if !is_local_only {
+                                    sink.record_tagged_int_payload_ref(enum_ty, place.ty);
+                                    if *field_ty != place.ty {
+                                        sink.record_tagged_int_payload_ref(enum_ty, *field_ty);
+                                    }
+                                    passed_downcast_enum = Some(enum_ty);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(owner_ty) = deref_pointee {
+                    sink.record_ref_field_edge(owner_ty, *field_ty);
+                    deref_pointee = Some(*field_ty);
+                }
+                cur_ty = *field_ty;
+            }
+            Projection::Index(_)
+            | Projection::ConstantIndex { .. }
+            | Projection::Subslice { .. } => {
+                if let Some(enum_ty) = pending_downcast_enum.take() {
+                    sink.mark_tagged_int_disqualified(enum_ty);
+                }
+                let peeled = peel_local_or_global_scan(cur_ty, local, global);
+                let elem_ty = match lookup_desc(peeled, local, global).map(|d| &d.kind) {
+                    Some(TypeKind::Array { element, .. } | TypeKind::Slice(element)) => {
+                        Some(*element)
+                    }
+                    _ => None,
+                };
+                if let Some(elem) = elem_ty {
+                    if let Some(owner_ty) = deref_pointee {
+                        sink.record_ref_field_edge(owner_ty, elem);
+                        deref_pointee = Some(elem);
+                    }
+                    cur_ty = elem;
+                } else {
+                    if mode == RefPlaceMode::RawPointer {
+                        sink.seed_ref_addr_observed(place.ty);
+                    }
+                    return;
+                }
+            }
+            Projection::OpaqueCast(ty) | Projection::UnwrapUnsafeBinder(ty) => {
+                if let Some(enum_ty) = pending_downcast_enum.take() {
+                    sink.mark_tagged_int_disqualified(enum_ty);
+                }
+                cur_ty = *ty;
+            }
+        }
+    }
+}
+
+/// Returns `true` when `from_ty -> to_ty` is a raw/reference pointer cast where at least one
+/// peeled pointee is `u8` or `[u8]` (used strictly inside offered typed-heap allocator hooks).
+fn is_alloc_byte_ptr_cast(
+    from_ty: TypeId,
+    to_ty: TypeId,
+    local: &TypeTable,
+    global: &BTreeMap<TypeId, TypeDescriptor>,
+) -> bool {
+    let pointee = |ty: TypeId| -> Option<TypeId> {
+        let p = peel_local_or_global_scan(ty, local, global);
+        match lookup_desc(p, local, global).map(|d| &d.kind) {
+            Some(TypeKind::RawPointer { pointee, .. } | TypeKind::Reference { pointee, .. }) => {
+                Some(*pointee)
+            }
+            _ => None,
+        }
+    };
+    let is_byte_pointee = |pt: TypeId| -> bool {
+        let p = peel_local_or_global_scan(pt, local, global);
+        match lookup_desc(p, local, global).map(|d| &d.kind) {
+            Some(TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            }) => true,
+            Some(TypeKind::Slice(el)) => {
+                let ep = peel_local_or_global_scan(*el, local, global);
+                matches!(
+                    lookup_desc(ep, local, global).map(|d| &d.kind),
+                    Some(TypeKind::Integer {
+                        signed: false,
+                        width: IntWidth::W8,
+                    })
+                )
+            }
+            _ => false,
+        }
+    };
+    let (Some(fp), Some(tp)) = (pointee(from_ty), pointee(to_ty)) else {
+        return false;
+    };
+    is_byte_pointee(fp) || is_byte_pointee(tp)
+}
+
+/// Audits `Rvalue::Cast` for pointer-address observation (`REF_ADDR_OBSERVED`) on `&T` pointees
+/// and unsafe transmute / pointer-reinterpretation disqualification (`TAGGED_INT_DISQUALIFIED`).
+pub(super) fn scan_tagged_int_cast(
+    kind: CastKind,
+    op_ty: TypeId,
+    result_ty: TypeId,
+    is_offered_typed_alloc_hook: bool,
+    local: &TypeTable,
+    global: &BTreeMap<TypeId, TypeDescriptor>,
+    sink: &mut impl TaggedIntScanSink,
+) {
+    if matches!(kind, CastKind::Transmute | CastKind::PtrToPtr) {
+        let is_transmute = kind == CastKind::Transmute;
+        let skip_alloc_byte_cast =
+            is_offered_typed_alloc_hook && is_alloc_byte_ptr_cast(op_ty, result_ty, local, global);
+        if !skip_alloc_byte_cast {
+            match check_smi_cast_safety(is_transmute, op_ty, result_ty, local, global) {
+                SmiCastSafety::Safe => {}
+                SmiCastSafety::Unsafe => {
+                    sink.seed_tagged_int_disqualified_closure(op_ty);
+                    sink.seed_tagged_int_disqualified_closure(result_ty);
+                }
+                SmiCastSafety::MissingDescriptor => {
+                    // When `global` is empty (ThinLTO partition scan), `smi.record_cast` defers
+                    // the pair into `deferred_smi_casts`, which resolves both `BIT_TRANSMUTED`
+                    // and `BIT_TAGGED_INT_DISQUALIFIED` once `DenseTypeGraph` is assembled.
+                    if !global.is_empty() {
+                        sink.seed_tagged_int_disqualified_closure(op_ty);
+                        sink.seed_tagged_int_disqualified_closure(result_ty);
+                    }
+                }
+            }
+        }
+    }
+    match kind {
+        CastKind::Transmute
+        | CastKind::PointerExposeProvenance
+        | CastKind::PointerWithExposedProvenance => {
+            sink.seed_ref_addr_observed(op_ty);
+            sink.seed_ref_addr_observed(result_ty);
+        }
+        CastKind::PtrToPtr
+        | CastKind::PointerCoercion
+        | CastKind::FnPtrToPtr
+        | CastKind::DynUpcast { .. } => {
+            let op_peeled = peel_local_or_global_scan(op_ty, local, global);
+            match lookup_desc(op_peeled, local, global).map(|d| &d.kind) {
+                Some(TypeKind::Reference { pointee, .. }) => {
+                    sink.seed_ref_addr_observed(*pointee);
+                }
+                None => {
+                    sink.seed_ref_addr_observed(op_ty);
+                }
+                _ => {}
+            }
+        }
+        CastKind::IntToInt
+        | CastKind::FloatToInt
+        | CastKind::FloatToFloat
+        | CastKind::IntToFloat
+        | CastKind::Subtype => {}
+    }
+}
+
+/// Audits `Callee::Intrinsic` calls for pointer-address observation (`REF_ADDR_OBSERVED`) on
+/// reference arguments and unsafe `transmute`/`transmute_unchecked` disqualification.
+pub(super) fn scan_tagged_int_call_intrinsic(
+    call: &Call,
+    local: &TypeTable,
+    global: &BTreeMap<TypeId, TypeDescriptor>,
+    interns: &Interns,
+    sink: &mut impl TaggedIntScanSink,
+) {
+    let Callee::Intrinsic { name, types, .. } = &call.callee else {
+        return;
+    };
+    let intr = interns.str(*name);
+    if matches!(intr, Some("transmute" | "transmute_unchecked")) {
+        for &ty in types {
+            sink.seed_ref_addr_observed(ty);
+        }
+        for arg in &call.arguments {
+            sink.seed_ref_addr_observed(arg.ty);
+        }
+        sink.seed_ref_addr_observed(call.destination.ty);
+        if call.arguments.len() != 1 {
+            for &ty in types {
+                sink.seed_tagged_int_disqualified_closure(ty);
+            }
+            for arg in &call.arguments {
+                sink.seed_tagged_int_disqualified_closure(arg.ty);
+            }
+            sink.seed_tagged_int_disqualified_closure(call.destination.ty);
+        } else {
+            let from_ty = call.arguments[0].ty;
+            let to_ty = call.destination.ty;
+            match check_smi_cast_safety(true, from_ty, to_ty, local, global) {
+                SmiCastSafety::Safe => {}
+                SmiCastSafety::Unsafe => {
+                    sink.seed_tagged_int_disqualified_closure(from_ty);
+                    sink.seed_tagged_int_disqualified_closure(to_ty);
+                }
+                SmiCastSafety::MissingDescriptor => {
+                    if !global.is_empty() {
+                        sink.seed_tagged_int_disqualified_closure(from_ty);
+                        sink.seed_tagged_int_disqualified_closure(to_ty);
+                    }
+                }
+            }
+        }
+        return;
+    }
+    if matches!(
+        intr,
+        Some("size_of_val" | "min_align_of_val" | "likely" | "unlikely" | "assume")
+    ) {
+        return;
+    }
+    for arg in &call.arguments {
+        let peeled = peel_local_or_global_scan(arg.ty, local, global);
+        match lookup_desc(peeled, local, global).map(|d| &d.kind) {
+            Some(TypeKind::Reference { pointee, .. }) => {
+                sink.seed_ref_addr_observed(*pointee);
+            }
+            None => {
+                sink.seed_ref_addr_observed(arg.ty);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Propagates `REF_ADDR_OBSERVED` backwards along `ref_field_edges` and marks any enum whose
+/// non-local shared payload borrow reaches an address-observed / boundary-escaping type with
+/// [`TypeEscapeFlags::TAGGED_INT_DISQUALIFIED`].
+pub(super) fn resolve_tagged_int_payload_ref_disqualifications(
+    global_types: &BTreeMap<TypeId, TypeDescriptor>,
+    ref_field_edges: &BTreeSet<(TypeId, TypeId)>,
+    tagged_int_payload_refs: &BTreeSet<(TypeId, TypeId)>,
+    audit: &mut TypeEscapeAudit,
+) {
+    if tagged_int_payload_refs.is_empty() {
+        return;
+    }
+    let bad_mask = TypeEscapeFlags::REF_ADDR_OBSERVED
+        | TypeEscapeFlags::EXPORTED
+        | TypeEscapeFlags::HOST_BOUNDARY
+        | TypeEscapeFlags::UNLOWERED_REF;
+    let mut rev_edges: BTreeMap<TypeId, Vec<TypeId>> = BTreeMap::new();
+    let mut work: Vec<TypeId> = Vec::new();
+    for &(owner, field) in ref_field_edges {
+        rev_edges.entry(field).or_default().push(owner);
+        if audit.intersects(field, bad_mask) {
+            work.push(field);
+        }
+    }
+    let mut observed: BTreeSet<TypeId> = work.iter().copied().collect();
+    while let Some(child) = work.pop() {
+        if let Some(owners) = rev_edges.get(&child) {
+            for &owner in owners {
+                if observed.insert(owner) {
+                    audit.mark_direct(owner, TypeEscapeFlags::REF_ADDR_OBSERVED);
+                    work.push(owner);
+                }
+            }
+        }
+    }
+    for &(enum_ty, ref_ty) in tagged_int_payload_refs {
+        if observed.contains(&ref_ty) || audit.intersects(ref_ty, bad_mask) {
+            audit.mark_direct(enum_ty, TypeEscapeFlags::TAGGED_INT_DISQUALIFIED);
+            let peeled = peel_global(enum_ty, global_types);
+            if peeled != enum_ty {
+                audit.mark_direct(peeled, TypeEscapeFlags::TAGGED_INT_DISQUALIFIED);
+            }
+        }
+    }
 }

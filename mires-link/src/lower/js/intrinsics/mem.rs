@@ -53,6 +53,26 @@ fn bare_swap_access_for(cx: &JsCx<'_>, pointee: TypeId) -> Option<BareSwapAccess
     if let Some(layout) = cx.pod_flat_layout(peeled) {
         return Some(BareSwapAccess::FlatBytes(layout.len));
     }
+    if let Some(entry) = cx.flat_fields_plan().and_then(|p| p.get(table, pointee)) {
+        let raw_keys: Vec<String> = match entry {
+            crate::plan::flat_fields::FlatFieldsEntry::StandaloneArray(arr) => arr.keys.clone(),
+            crate::plan::flat_fields::FlatFieldsEntry::FlattenedStruct(st) => {
+                st.all_leaf_keys().into_iter().map(|(k, _)| k).collect()
+            }
+        };
+        if raw_keys.is_empty() || raw_keys.len() > crate::plan::flat_fields::MAX_FLAT_STRUCT_KEYS {
+            return None;
+        }
+        let mut keys = Vec::with_capacity(raw_keys.len());
+        for k in raw_keys {
+            let prop = jsast::PropName::try_new(k)?;
+            if keys.contains(&prop) {
+                return None;
+            }
+            keys.push(prop);
+        }
+        return Some(BareSwapAccess::Props(keys));
+    }
     let desc = table.get(peeled)?;
     match &desc.kind {
         TypeKind::Adt {
@@ -144,13 +164,24 @@ fn bare_swap_access_for(cx: &JsCx<'_>, pointee: TypeId) -> Option<BareSwapAccess
                 )
             ) =>
         {
-            if let Some(payload_keys) = value::uniform_int_tag_keys(table, cx.interns, peeled) {
-                let mut keys = Vec::with_capacity(1 + payload_keys.len());
-                keys.push(jsast::PropName::from_static(value::TAG));
-                for pk in payload_keys {
-                    keys.push(jsast::PropName::try_new(pk)?);
+            if let Some(shape) = value::int_tag_shape(table, cx.interns, peeled) {
+                match shape {
+                    value::IntTagShape::Uniform(payload_keys) => {
+                        let mut keys = Vec::with_capacity(1 + payload_keys.len());
+                        keys.push(jsast::PropName::from_static(value::TAG));
+                        for pk in payload_keys {
+                            keys.push(jsast::PropName::try_new(pk)?);
+                        }
+                        return Some(BareSwapAccess::Props(keys));
+                    }
+                    value::IntTagShape::CompactPerVariant { .. } => {
+                        // Decline `BareSwapAccess::Overwrite` (`Object.assign` + `__rt.overwrite`)
+                        // so `typed_swap` falls through to `clone_value` + `write_indirect`
+                        // (`try_inline_overwrite_compact_enum`), keeping per-variant shapes compact
+                        // and preserving any intrusive `$rc` field on the swapped enum objects.
+                        return None;
+                    }
                 }
-                return Some(BareSwapAccess::Props(keys));
             }
             let mut keys: Vec<jsast::PropName> = vec![jsast::PropName::from_static(value::TAG)];
             let mut valid_keys = true;
@@ -530,7 +561,25 @@ fn validate_field_projected_raw_view(
                 ty = pt;
             }
             Proj::Downcast { .. } => {}
-            Proj::Field { ty: field_ty, .. } => {
+            Proj::Field {
+                field,
+                ty: field_ty,
+            } => {
+                if cx
+                    .flat_fields_plan()
+                    .and_then(|p| p.struct_layout(table, ty))
+                    .and_then(|l| l.field(*field))
+                    .is_some_and(|f| {
+                        matches!(
+                            f,
+                            crate::plan::flat_fields::FlatStructField::FlatArray { .. }
+                                | crate::plan::flat_fields::FlatStructField::FlatStruct { .. }
+                                | crate::plan::flat_fields::FlatStructField::UnboxedString { .. }
+                        )
+                    })
+                {
+                    return None;
+                }
                 if table.is_indirect(ty)
                     && cx
                         .classify_pod_elem_dag(ty, to_pt, true)
@@ -1215,21 +1264,30 @@ impl Intrinsic<'_, '_> {
                 if !is_enum {
                     Outcome::Value(jsast::num(0))
                 } else {
-                    // The value is read through the pointer the intrinsic takes.
+                    // The value is read through the pointer the intrinsic takes. Capture into a
+                    // temp so multi-check discriminant chains (such as `TypeofUnion` or tagged
+                    // enums) evaluate `read` exactly once.
                     let arg0 = self.arg(0)?;
                     let read = self.cx.deref_read(ty, arg0);
                     let repr = self
                         .result_ty
                         .map_or(IntRepr::Number, |result| table.int_repr(result));
+                    let (setup, mut ops) = mires_jsast::evaluation::OperandEvaluation::Materialize
+                        .capture(vec![read], |v| self.cx.temp(v));
+                    let captured = ops.pop().expect("one discriminant operand");
                     match value::discriminant_number_for(
                         table,
                         self.cx.interns,
                         ty,
-                        read,
+                        captured,
                         self.result_ty,
                         repr,
                     ) {
-                        Some(number) => Outcome::Value(number),
+                        Some(number) => Outcome::Value(
+                            super::Lowered::Value(setup, number)
+                                .into_expr()
+                                .expect("operand captures are assignments"),
+                        ),
                         None => Outcome::Value(jsast::num(0)),
                     }
                 }
@@ -1660,6 +1718,19 @@ impl Intrinsic<'_, '_> {
                     pointee
                 };
                 let ptr_val = self.args.first().copied();
+                if self
+                    .cx
+                    .ptr_summary_of_val_or_expr(ptr_val, &pointer)
+                    .world
+                    .is_world2_linear()
+                    && crate::analysis::ptr_world::w2_byte_array_shape(self.cx.table, pointee)
+                        .is_some()
+                {
+                    return Ok(Some(Outcome::Done(
+                        self.cx
+                            .emit_world2_byte_array_write(pointer, pointee, value),
+                    )));
+                }
                 Outcome::Done(self.cx.deref_write_val(store_ty, pointer, ptr_val, value)?)
             }
             "typed_swap_nonoverlapping" => self.typed_swap()?,
@@ -1703,6 +1774,16 @@ impl Intrinsic<'_, '_> {
         let ptr_val = self.args.first().copied();
         let is_direct = ptr_val.is_some_and(|v| self.cx.is_direct_ref_copy_cast(v));
         let ptr = self.arg(0)?;
+        if !is_direct
+            && self
+                .cx
+                .ptr_summary_of_val_or_expr(ptr_val, &ptr)
+                .world
+                .is_world2_linear()
+            && crate::analysis::ptr_world::w2_byte_array_shape(self.cx.table, pointee).is_some()
+        {
+            return Ok(self.cx.emit_world2_byte_array_read(ptr, pointee));
+        }
         if !is_direct {
             if let Some(inlined) = self.cx.deref_read_copy_pod_flat(pointee, ptr.clone()) {
                 return Ok(inlined);
@@ -1728,24 +1809,163 @@ impl Intrinsic<'_, '_> {
         let x_direct = x_val.is_some_and(|v| self.cx.is_direct_ref_copy_cast(v));
         let y_direct = y_val.is_some_and(|v| self.cx.is_direct_ref_copy_cast(v));
         let (mut x, mut y) = (self.arg(0)?, self.arg(1)?);
+        let both_w2 = !x_direct
+            && !y_direct
+            && self
+                .cx
+                .ptr_summary_of_val_or_expr(x_val, &x)
+                .world
+                .is_world2_linear()
+            && self
+                .cx
+                .ptr_summary_of_val_or_expr(y_val, &y)
+                .world
+                .is_world2_linear();
+        if both_w2 {
+            if self.cx.table.is_zst(pointee) {
+                return Ok(Outcome::Done(Vec::new()));
+            }
+            let byte_swap_len =
+                crate::analysis::ptr_world::w2_byte_array_shape(self.cx.table, pointee)
+                    .map(|(_signed, len)| len)
+                    .or_else(|| {
+                        matches!(
+                            value::kind(self.cx.table, self.cx.table.peeled(pointee)),
+                            Some(TypeKind::Bool)
+                        )
+                        .then_some(1)
+                    });
+            if let Some(len) = byte_swap_len {
+                let mut stmts = Vec::new();
+                let xo = self.cx.bind_temp_if_needed(
+                    jsast::binary(BinOp::BitAnd, x, jsast::num(0x7fff_ffff_u32)),
+                    &mut stmts,
+                );
+                let yo = self.cx.bind_temp_if_needed(
+                    jsast::binary(BinOp::BitAnd, y, jsast::num(0x7fff_ffff_u32)),
+                    &mut stmts,
+                );
+                let w2_u8 = || jsast::member(jsast::id("__rt"), ShimHelper::W2U8.name());
+                match len {
+                    1 => {
+                        let (bind_t, t) = self.cx.temp(jsast::index(w2_u8(), xo.clone()));
+                        stmts.push(bind_t);
+                        stmts.push(jsast::assign_stmt(
+                            jsast::AssignTarget::index(w2_u8(), xo),
+                            jsast::index(w2_u8(), yo.clone()),
+                        ));
+                        stmts.push(jsast::assign_stmt(
+                            jsast::AssignTarget::index(w2_u8(), yo),
+                            t,
+                        ));
+                    }
+                    2 => {
+                        let xo1 = jsast::binary(BinOp::Add, xo.clone(), jsast::num(1));
+                        let yo1 = jsast::binary(BinOp::Add, yo.clone(), jsast::num(1));
+                        let (bind_t0, t0) = self.cx.temp(jsast::index(w2_u8(), xo.clone()));
+                        let (bind_t1, t1) = self.cx.temp(jsast::index(w2_u8(), xo1.clone()));
+                        stmts.push(bind_t0);
+                        stmts.push(bind_t1);
+                        stmts.push(jsast::assign_stmt(
+                            jsast::AssignTarget::index(w2_u8(), xo),
+                            jsast::index(w2_u8(), yo.clone()),
+                        ));
+                        stmts.push(jsast::assign_stmt(
+                            jsast::AssignTarget::index(w2_u8(), xo1),
+                            jsast::index(w2_u8(), yo1.clone()),
+                        ));
+                        stmts.push(jsast::assign_stmt(
+                            jsast::AssignTarget::index(w2_u8(), yo),
+                            t0,
+                        ));
+                        stmts.push(jsast::assign_stmt(
+                            jsast::AssignTarget::index(w2_u8(), yo1),
+                            t1,
+                        ));
+                    }
+                    4 => {
+                        let w2_dv = || jsast::member(jsast::id("__rt"), ShimHelper::W2Dv.name());
+                        let (bind_t, t) = self.cx.temp(jsast::method_call(
+                            w2_dv(),
+                            "getUint32",
+                            vec![xo.clone(), Expr::Bool(true)],
+                        ));
+                        stmts.push(bind_t);
+                        stmts.push(jsast::expr_stmt(jsast::method_call(
+                            w2_dv(),
+                            "setUint32",
+                            vec![
+                                xo,
+                                jsast::method_call(
+                                    w2_dv(),
+                                    "getUint32",
+                                    vec![yo.clone(), Expr::Bool(true)],
+                                ),
+                                Expr::Bool(true),
+                            ],
+                        )));
+                        stmts.push(jsast::expr_stmt(jsast::method_call(
+                            w2_dv(),
+                            "setUint32",
+                            vec![yo, t, Expr::Bool(true)],
+                        )));
+                    }
+                    _ => {
+                        let (bind_t, t) = self.cx.temp(jsast::method_call(
+                            w2_u8(),
+                            "slice",
+                            vec![
+                                xo.clone(),
+                                jsast::binary(BinOp::Add, xo.clone(), jsast::num(len as f64)),
+                            ],
+                        ));
+                        stmts.push(bind_t);
+                        stmts.push(jsast::expr_stmt(jsast::method_call(
+                            w2_u8(),
+                            "copyWithin",
+                            vec![
+                                xo,
+                                yo.clone(),
+                                jsast::binary(BinOp::Add, yo.clone(), jsast::num(len as f64)),
+                            ],
+                        )));
+                        stmts.push(jsast::expr_stmt(jsast::method_call(
+                            w2_u8(),
+                            "set",
+                            vec![t, yo],
+                        )));
+                    }
+                }
+                return Ok(Outcome::Done(stmts));
+            }
+            if !matches!(x, Expr::Ident(_)) {
+                x = self.temp(x);
+            }
+            if !matches!(y, Expr::Ident(_)) {
+                y = self.temp(y);
+            }
+            let read = self.cx.deref_read_val(pointee, x.clone(), x_val);
+            let saved = self.temp(read);
+            let y_read = self.cx.deref_read_val(pointee, y.clone(), y_val);
+            let mut statements = self.cx.deref_write_val(pointee, x, x_val, y_read)?;
+            statements.extend(self.cx.deref_write_val(pointee, y, y_val, saved)?);
+            return Ok(Outcome::Done(statements));
+        }
         let x_world = self.cx.ptr_summary_of_val_or_expr(x_val, &x).world;
         let y_world = self.cx.ptr_summary_of_val_or_expr(y_val, &y).world;
-        let both_w2 =
-            !x_direct && !y_direct && x_world.is_world2_linear() && y_world.is_world2_linear();
-        let any_w2_guarded = !x_direct
+        if !x_direct
             && !y_direct
             && (x_world.is_world2_linear()
                 || x_world.needs_w2_guard()
                 || y_world.is_world2_linear()
-                || y_world.needs_w2_guard());
-        if any_w2_guarded
+                || y_world.needs_w2_guard())
             && matches!(
                 value::kind(self.cx.table, self.cx.table.peeled(pointee)),
                 Some(TypeKind::Bool)
             )
         {
             return Ok(Outcome::Done(
-                self.typed_swap_bool_w2(x, y, x_world, y_world, both_w2),
+                self.typed_swap_bool_w2(x, y, x_world, y_world, false),
             ));
         }
         if x_direct && !matches!(x, Expr::Ident(_)) {
@@ -1888,9 +2108,7 @@ impl Intrinsic<'_, '_> {
             let (mut w1_stmts, target) =
                 super::super::ptr::SlotExpr::from_expr(p.clone()).element_target(cx);
             if let jsast::AssignTarget::Member { object: parent, .. } = &target {
-                w1_stmts.extend(super::super::emit::places::raw_slot_parent_init_guards(
-                    parent.as_ref(),
-                ));
+                w1_stmts.extend(cx.raw_slot_parent_init_guards(parent.as_ref()));
             }
             w1_stmts.push(super::super::place::assign_slot_target_stmt(target, w1_val));
             if world.needs_w2_guard() {
@@ -1953,16 +2171,75 @@ impl Intrinsic<'_, '_> {
                 ),
                 jsast::expr_stmt(jsast::compound_assign(
                     jsast::CompoundOp::Add,
-                    jsast::AssignTarget::ident(idx_name),
+                    jsast::AssignTarget::ident(idx_name.clone()),
                     jsast::num(1),
                 )),
             ];
+            let mut cmp_stmts = vec![bind_i];
+            if self.cx.opts.is_optimized()
+                && self.cx.opts.profile() != Some(mires_object::opts::Profile::ReleaseSize)
+                && self.constant_u32(2).is_none_or(|c| c >= 8)
+            {
+                let (bind_words, words) =
+                    self.cx
+                        .temp(jsast::binary(BinOp::UShr, n.clone(), jsast::num(2)));
+                let (bind_ai, ai) =
+                    self.cx
+                        .temp(jsast::binary(BinOp::UShr, ao.clone(), jsast::num(2)));
+                let (bind_bi, bi) =
+                    self.cx
+                        .temp(jsast::binary(BinOp::UShr, bo.clone(), jsast::num(2)));
+                let (bind_w, w_name) = self.cx.temp_var(jsast::num(0));
+                let w = jsast::id(w_name.clone());
+                let w2_u32 = || jsast::member(jsast::id("__rt"), ShimHelper::W2U32.name());
+                let word_cond = jsast::binary(
+                    BinOp::And,
+                    jsast::binary(BinOp::Lt, w.clone(), words),
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::index(w2_u32(), jsast::binary(BinOp::Add, ai, w.clone())),
+                        jsast::index(w2_u32(), jsast::binary(BinOp::Add, bi, w.clone())),
+                    ),
+                );
+                let word_scan = jsast::if_(
+                    jsast::binary(
+                        BinOp::And,
+                        jsast::binary(BinOp::Ge, n.clone(), jsast::num(8)),
+                        jsast::binary(
+                            BinOp::StrictEq,
+                            jsast::binary(
+                                BinOp::BitAnd,
+                                jsast::binary(BinOp::BitOr, ao.clone(), bo.clone()),
+                                jsast::num(3),
+                            ),
+                            jsast::num(0),
+                        ),
+                    ),
+                    vec![
+                        bind_words,
+                        bind_ai,
+                        bind_bi,
+                        bind_w,
+                        jsast::while_(
+                            word_cond,
+                            vec![jsast::expr_stmt(jsast::compound_assign(
+                                jsast::CompoundOp::Add,
+                                jsast::AssignTarget::ident(w_name),
+                                jsast::num(1),
+                            ))],
+                        ),
+                        jsast::assign_stmt(
+                            jsast::AssignTarget::ident(idx_name),
+                            jsast::binary(BinOp::Shl, w, jsast::num(2)),
+                        ),
+                    ],
+                );
+                cmp_stmts.push(word_scan);
+            }
+            cmp_stmts.push(jsast::while_(jsast::binary(BinOp::Lt, idx, n), loop_body));
             self.prelude.push(jsast::if_(
                 jsast::binary(BinOp::StrictNe, ao, bo),
-                vec![
-                    bind_i,
-                    jsast::while_(jsast::binary(BinOp::Lt, idx, n), loop_body),
-                ],
+                cmp_stmts,
             ));
             return Ok(Outcome::Value(jsast::id(res)));
         }
@@ -2121,17 +2398,24 @@ impl Intrinsic<'_, '_> {
             if count == jsast::num(0) {
                 return Vec::new();
             }
+            let count_is_nonzero_lit = matches!(count, Expr::Num(n) if n.is_finite() && n > 0.0);
+            let mut stmts = Vec::new();
+            let count_ref = if count_is_nonzero_lit {
+                count
+            } else {
+                self.cx.bind_temp_if_needed(count, &mut stmts)
+            };
             let (bind_d, doff) = self.cx.temp(jsast::binary(
                 BinOp::BitAnd,
                 dst,
                 jsast::num(0x7fff_ffff_u32),
             ));
             let bytes = if size == 1 {
-                count
+                count_ref.clone()
             } else {
                 jsast::call(
                     jsast::member(jsast::id("Math"), "imul"),
-                    vec![count, jsast::num(size as f64)],
+                    vec![count_ref.clone(), jsast::num(size as f64)],
                 )
             };
             let fill = jsast::expr_stmt(jsast::method_call(
@@ -2143,7 +2427,16 @@ impl Intrinsic<'_, '_> {
                     jsast::binary(BinOp::Add, doff, bytes),
                 ],
             ));
-            return vec![bind_d, fill];
+            if count_is_nonzero_lit {
+                stmts.push(bind_d);
+                stmts.push(fill);
+            } else {
+                stmts.push(jsast::if_(
+                    jsast::binary(BinOp::StrictNe, count_ref, jsast::num(0)),
+                    vec![bind_d, fill],
+                ));
+            }
+            return stmts;
         }
         let one_byte =
             size == 1 && (table.int_info(peeled).is_some() || value::is_bool(table, peeled));
@@ -3145,6 +3438,269 @@ mod tests {
     }
 
     #[test]
+    fn flat_fields_bare_swap_swaps_flattened_leaf_props_in_node() {
+        use std::collections::BTreeMap;
+        use std::num::NonZeroU64;
+
+        use mires_jir_ssa::repr::{Carrier, Func, Op, OpKind, RBlock, RTerm, Root, ValueDef};
+        use mires_jsast::jsast;
+        use mires_object::index_vec::IndexVec;
+        use mires_object::item::{ItemSummary, JsName};
+        use mires_object::jir::interns::Interns;
+        use mires_object::jir::origin::OriginId;
+        use mires_object::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature};
+        use mires_object::jir::types::{
+            AdtKind, FieldDescriptor, FieldKey, FloatWidth, JsFacts, JsShape, LayoutFacts,
+            NominalAbi, PinnedBoundary, PointerForm, StructMeta, TypeDescriptor, TypeId, TypeKind,
+        };
+        use mires_object::opts::{OptimizerConfig, Opts};
+
+        use super::{bare_swap_access_for, try_lower_bare_swap, BareSwapAccess};
+        use crate::lower::js::{host, JsCx};
+        use crate::lower::plan::Plan;
+        use crate::plan::flat_fields::{
+            FlatArrayLayout, FlatFieldsEntry, FlatFieldsPlan, FlatLeafKind, FlatStructField,
+            FlatStructLayout,
+        };
+
+        let mut interns = Interns::default();
+        let f64_ty = TypeId(1);
+        let arr2_ty = TypeId(2);
+        let aabb_ty = TypeId(3);
+        let mut_ptr_aabb = TypeId(4);
+        let mut_ptr_arr2 = TypeId(5);
+        let s_lower = interns.intern_str("lower");
+        let s_upper = interns.intern_str("upper");
+        let s_aabb = interns.intern_str("AABB");
+
+        interns.types.insert(TypeDescriptor {
+            id: f64_ty,
+            name: None,
+            kind: TypeKind::Float(FloatWidth::F64),
+            layout: LayoutFacts::sized(8, NonZeroU64::new(8).unwrap()),
+            js: JsFacts::plain(f64_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: arr2_ty,
+            name: None,
+            kind: TypeKind::Array {
+                element: f64_ty,
+                length: 2,
+            },
+            layout: LayoutFacts::sized(16, NonZeroU64::new(8).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(arr2_ty)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: aabb_ty,
+            name: Some(s_aabb),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 11,
+                    local_hash: 1,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_aabb,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_lower),
+                            ty: arr2_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_upper),
+                            ty: arr2_ty,
+                            offset: 16,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(32, NonZeroU64::new(8).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(aabb_ty)
+            },
+        });
+        for (pid, pt) in [(mut_ptr_aabb, aabb_ty), (mut_ptr_arr2, arr2_ty)] {
+            let mut js = JsFacts::plain(pid);
+            js.shape = JsShape::Pointer(PointerForm::Slot);
+            interns.types.insert(TypeDescriptor {
+                id: pid,
+                name: None,
+                kind: TypeKind::RawPointer {
+                    pointee: pt,
+                    mutable: true,
+                },
+                layout: LayoutFacts::sized(8, NonZeroU64::new(8).unwrap()),
+                js,
+            });
+        }
+
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            arr2_ty,
+            FlatFieldsEntry::StandaloneArray(FlatArrayLayout {
+                len: 2,
+                elem_ty: f64_ty,
+                elem_kind: FlatLeafKind::DirectScalar,
+                keys: vec!["_0".to_owned(), "_1".to_owned()],
+            }),
+        );
+        entries.insert(
+            aabb_ty,
+            FlatFieldsEntry::FlattenedStruct(FlatStructLayout {
+                fields: vec![
+                    FlatStructField::FlatArray {
+                        prefix: "lower".to_owned(),
+                        array_ty: arr2_ty,
+                        len: 2,
+                        elem_ty: f64_ty,
+                        elem_kind: FlatLeafKind::DirectScalar,
+                        keys: vec!["lower$0".to_owned(), "lower$1".to_owned()],
+                    },
+                    FlatStructField::FlatArray {
+                        prefix: "upper".to_owned(),
+                        array_ty: arr2_ty,
+                        len: 2,
+                        elem_ty: f64_ty,
+                        elem_kind: FlatLeafKind::DirectScalar,
+                        keys: vec!["upper$0".to_owned(), "upper$1".to_owned()],
+                    },
+                ],
+                total_js_keys: 4,
+            }),
+        );
+        let ff_plan = FlatFieldsPlan::from_entries(entries);
+
+        let mk_val = |ty: TypeId| ValueDef {
+            ty,
+            carrier: Carrier::Baseline,
+            origin: OriginId(0),
+        };
+        let mut values = IndexVec::new();
+        let v_a0 = values.push(mk_val(aabb_ty));
+        let v_a1 = values.push(mk_val(aabb_ty));
+        let v_p0 = values.push(mk_val(mut_ptr_aabb));
+        let v_p1 = values.push(mk_val(mut_ptr_aabb));
+
+        let func = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 11,
+                    local_hash: 2,
+                },
+                instantiation: 0,
+            },
+            sig: Signature {
+                arguments: vec![aabb_ty, aabb_ty],
+                result: f64_ty,
+                abi: AbiSignature::default(),
+            },
+            cells: IndexVec::new(),
+            values,
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![v_a0, v_a1],
+                plain_ops: vec![
+                    Op {
+                        result: Some(v_p0),
+                        origin: OriginId(0),
+                        kind: OpKind::RawView {
+                            root: Root::Value(v_a0),
+                            path: Vec::new(),
+                            mutable: true,
+                        },
+                    },
+                    Op {
+                        result: Some(v_p1),
+                        origin: OriginId(0),
+                        kind: OpKind::RawView {
+                            root: Root::Value(v_a1),
+                            path: Vec::new(),
+                            mutable: true,
+                        },
+                    },
+                ],
+                term: RTerm::Return(None),
+            }]),
+        };
+
+        let mut plan = Plan::default();
+        plan.names.insert(v_a0, "a0".to_owned());
+        plan.names.insert(v_a1, "a1".to_owned());
+        plan.names.insert(v_p0, "p0".to_owned());
+        plan.names.insert(v_p1, "p1".to_owned());
+        let opts = Opts::default().with_optimizer(OptimizerConfig::on());
+        let summary = ItemSummary::synthetic_available(JsName::from("ff_swap"), None);
+        let wp = crate::lower::WholeProgramPlans {
+            items: host::EMPTY_ITEMS,
+            flat_fields: Some(&ff_plan),
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let mut cx = JsCx::for_test(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            crate::lower::js::TestLowerConfig {
+                plans: &wp,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+
+        assert!(matches!(
+            bare_swap_access_for(&cx, arr2_ty),
+            Some(BareSwapAccess::Props(ref ks)) if ks.len() == 2 && ks[0].as_str() == "_0" && ks[1].as_str() == "_1"
+        ));
+        assert!(matches!(
+            bare_swap_access_for(&cx, aabb_ty),
+            Some(BareSwapAccess::Props(ref ks))
+                if ks.iter().map(jsast::PropName::as_str).collect::<Vec<_>>()
+                    == ["lower$0", "lower$1", "upper$0", "upper$1"]
+        ));
+
+        let swap_stmts = try_lower_bare_swap(&mut cx, aabb_ty, &[v_p0, v_p1])
+            .unwrap()
+            .expect("FlatFields bare swap must inline leaf props");
+        let swap_js = jsast::stmt_to_string(&jsast::Stmt::Block(swap_stmts));
+        assert!(
+            swap_js.contains("a0.lower$0")
+                && swap_js.contains("a1.upper$1")
+                && !swap_js.contains("a0.lower;"),
+            "FlatFields bare swap must swap flattened leaf keys:\n{swap_js}"
+        );
+
+        let script = format!(
+            "const assert = require('assert');\n\
+             const a0 = {{ lower$0: 1, lower$1: 2, upper$0: 3, upper$1: 4 }};\n\
+             const a1 = {{ lower$0: 5, lower$1: 6, upper$0: 7, upper$1: 8 }};\n\
+             {swap_js}\n\
+             assert.deepStrictEqual(a0, {{ lower$0: 5, lower$1: 6, upper$0: 7, upper$1: 8 }});\n\
+             assert.deepStrictEqual(a1, {{ lower$0: 1, lower$1: 2, upper$0: 3, upper$1: 4 }});\n"
+        );
+        let output = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node executable must be available");
+        assert!(
+            output.status.success(),
+            "Node execution failed:\n{script}\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    #[test]
     #[expect(
         clippy::too_many_lines,
         reason = "end-to-end positive and fail-closed test matrix for scalar compare_bytes equality"
@@ -3748,5 +4304,727 @@ mod tests {
             },
         );
         assert!(cx_with_heap.is_skipped_ptr_to_int_decl(ValueId(2)));
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "builds and runs a complete World-2 linear compare_bytes Node verification fixture"
+    )]
+    fn world2_linear_compare_bytes_word_scan_executes_in_node() {
+        use crate::analysis::byte_views::ByteViewMode;
+        use crate::analysis::heap::{HeapPlan, World2Mode};
+        use crate::analysis::ptr_world::{analyze_ptr_world, PtrSkipContext, PtrWorldSolveConfig};
+        use crate::item::LinkItem;
+        use mires_jir_ssa::repr::RCallee;
+        use mires_object::item::{AllocatorProvider, LinkJir, OptimizationInfo};
+        use mires_object::jir::semantic::{BinaryOp, Body, BodySemantic, CallSemantic, FnBody};
+        use mires_object::jir::types::JsShape;
+        use mires_object::object::{ItemKind, ItemMap, Linkage};
+        use mires_object::opts::{Opts, Profile};
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::sync::Arc;
+
+        let mut interns = Interns::default();
+        let u8_ty = TypeId(1);
+        let usize_ty = TypeId(2);
+        let i32_ty = TypeId(3);
+        let ptr_u8 = TypeId(4);
+        interns.types.insert(mk_desc(
+            1,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            1,
+        ));
+        interns.types.insert(mk_desc(
+            2,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+        ));
+        interns.types.insert(mk_desc(
+            3,
+            TypeKind::Integer {
+                signed: true,
+                width: IntWidth::W32,
+            },
+            4,
+        ));
+        let mut p_desc = mk_desc(
+            4,
+            TypeKind::RawPointer {
+                pointee: u8_ty,
+                mutable: true,
+            },
+            4,
+        );
+        p_desc.js.shape = JsShape::Pointer(PointerForm::Slot);
+        interns.types.insert(p_desc);
+
+        let s_alloc = interns.intern_str("__rust_alloc");
+        let s_cmp = interns.intern_str("compare_bytes");
+        let interns = Arc::new(interns);
+
+        let f_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 99,
+                local_hash: 77,
+            },
+            instantiation: 1,
+        };
+        let vdef = |ty: TypeId| ValueDef {
+            ty,
+            carrier: Carrier::Baseline,
+            origin: OriginId(0),
+        };
+        let mk_op = |result: Option<ValueId>, kind: OpKind| Op {
+            result,
+            kind,
+            origin: OriginId(0),
+        };
+        // Allocates two over-aligned World-2 buffers, fills them from params (via offset), and compares.
+        let func = Func {
+            item: f_id,
+            sig: Signature {
+                arguments: vec![usize_ty, usize_ty, usize_ty],
+                result: i32_ty,
+                abi: AbiSignature {
+                    parameters: 3,
+                    ..AbiSignature::default()
+                },
+            },
+            values: IndexVec::from(vec![
+                vdef(usize_ty),
+                vdef(usize_ty),
+                vdef(usize_ty),
+                vdef(usize_ty),
+                vdef(usize_ty),
+                vdef(ptr_u8),
+                vdef(ptr_u8),
+                vdef(ptr_u8),
+                vdef(ptr_u8),
+                vdef(i32_ty),
+            ]),
+            cells: IndexVec::new(),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0), ValueId(1), ValueId(2)],
+                plain_ops: vec![
+                    mk_op(
+                        Some(ValueId(3)),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 64,
+                            width: IntWidth::W32,
+                        }),
+                    ),
+                    mk_op(
+                        Some(ValueId(4)),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 32,
+                            width: IntWidth::W32,
+                        }),
+                    ),
+                    mk_op(
+                        Some(ValueId(5)),
+                        OpKind::Call {
+                            callee: RCallee::Foreign {
+                                definition: DefinitionId {
+                                    crate_id: 0,
+                                    local_hash: 99,
+                                },
+                                symbol: s_alloc,
+                            },
+                            args: vec![ValueId(3), ValueId(4)],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                    ),
+                    mk_op(
+                        Some(ValueId(6)),
+                        OpKind::Call {
+                            callee: RCallee::Foreign {
+                                definition: DefinitionId {
+                                    crate_id: 0,
+                                    local_hash: 99,
+                                },
+                                symbol: s_alloc,
+                            },
+                            args: vec![ValueId(3), ValueId(4)],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                    ),
+                    mk_op(
+                        Some(ValueId(7)),
+                        OpKind::Binary {
+                            op: BinaryOp::Offset,
+                            l: ValueId(5),
+                            r: ValueId(0),
+                            ty: ptr_u8,
+                        },
+                    ),
+                    mk_op(
+                        Some(ValueId(8)),
+                        OpKind::Binary {
+                            op: BinaryOp::Offset,
+                            l: ValueId(6),
+                            r: ValueId(1),
+                            ty: ptr_u8,
+                        },
+                    ),
+                    mk_op(
+                        Some(ValueId(9)),
+                        OpKind::Intrinsic {
+                            name: s_cmp,
+                            types: Vec::new(),
+                            fallback: None,
+                            args: vec![ValueId(7), ValueId(8), ValueId(2)],
+                            track_caller: CallerLocation::None,
+                        },
+                    ),
+                ],
+                term: RTerm::Return(Some(ValueId(9))),
+            }]),
+        };
+
+        let fname = JsName::from("w2_cmp_test");
+        let fb = FnBody {
+            item: f_id,
+            signature: func.sig.clone(),
+            semantic: BodySemantic::Ordinary,
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
+        };
+        let summary = ItemSummary::synthetic_available(fname.clone(), Some(f_id));
+        let item = LinkItem {
+            name: fname.clone(),
+            kind: ItemKind::Fn,
+            js: String::new(),
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: Linkage::internal(),
+            debug_path: "w2_cmp_test".to_owned(),
+            crate_name: "test".to_owned(),
+            map: ItemMap::default(),
+            dts: None,
+            optimization: OptimizationInfo::default(),
+            allocator_provider: AllocatorProvider::Default,
+            synthesized: None,
+            jir: LinkJir::from_decoded(
+                summary.clone(),
+                Body::Function(fb),
+                mires_object::jir::origin::OriginTable::empty(mires_object::jir::interns::StrId(0)),
+                Arc::clone(&interns),
+            ),
+        };
+        let mut items = BTreeMap::new();
+        let mut funcs = BTreeMap::new();
+        items.insert(fname.clone(), item);
+        funcs.insert(fname.clone(), Ok(func.clone()));
+        let reach: BTreeSet<JsName> = items.keys().cloned().collect();
+        let ptr_plan = analyze_ptr_world(
+            &items,
+            &funcs,
+            &reach,
+            &BTreeSet::new(),
+            &PtrSkipContext::baseline(),
+            PtrWorldSolveConfig::from_modes(
+                true,
+                true,
+                World2Mode::Off,
+                ByteViewMode::RawByteDerefs,
+                true,
+                false,
+            ),
+        );
+        let mut heap = HeapPlan::default();
+        heap.set_ptr_world(ptr_plan);
+        let opts = Opts::for_profile(Profile::ReleaseSpeed);
+        let verified = func
+            .into_verified_with_interns::<mires_jir_ssa::repr::PreAbi>(&interns)
+            .expect("valid SSA");
+        let item_index = crate::lower::js::host::ItemIndex::default();
+        let drop_glue = crate::lower::js::host::DropGlueIndex::default();
+        let vtables = crate::lower::js::unsize::VtableIndex::default();
+        let plans = crate::lower::WholeProgramPlans {
+            items: &item_index,
+            drop_glue: &drop_glue,
+            vtables: &vtables,
+            heap: &heap,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let input = crate::lower::LowerInput {
+            name: &fname,
+            summary: &summary,
+            body: items[&fname].jir.body_ref().expect("body"),
+            origins: None,
+            origin_object: None,
+            interns: &interns,
+            table: &interns.types,
+            opts: &opts,
+            plans: &plans,
+            call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+            str_repr: crate::lower::StrWireRepr::Bytes,
+            ascii: None,
+        };
+        let lowered = crate::lower::lower_func_probe(&input, &verified).expect("lower ok");
+        let js = mires_jsast::jsast::stmt_to_string(&lowered.decl);
+        assert!(
+            js.contains("__rt._w2_u32[") && js.contains("__rt._w2_u8["),
+            "World2Linear compare_bytes must emit aligned _w2_u32 word scan + _w2_u8 byte tail:\n{js}"
+        );
+        assert!(
+            !js.contains("__rt.compare_bytes("),
+            "World2Linear compare_bytes must not call __rt.compare_bytes:\n{js}"
+        );
+
+        let script = format!(
+            "{shim}\n\
+             const origAlloc = __rt.w2_alloc;\n\
+             {js}\n\
+             const pA = origAlloc(64, 32);\n\
+             const pB = origAlloc(64, 32);\n\
+             let idx = 0;\n\
+             __rt.w2_alloc = () => (idx++ % 2 === 0 ? pA : pB);\n\
+             __rt.write_bytes(pA, 0x33, 64);\n\
+             __rt.write_bytes(pB, 0x33, 64);\n\
+             if (w2_cmp_test(0, 0, 32) !== 0) throw new Error('equal aligned');\n\
+             __rt.w2_store_i8((pB + 19) >>> 0, 0x35);\n\
+             if (w2_cmp_test(0, 0, 20) >= 0) throw new Error('tail diff');\n\
+             __rt.w2_store_i8((pA + 12) >>> 0, 0x80);\n\
+             __rt.w2_store_i8((pB + 12) >>> 0, 0x7f);\n\
+             if (w2_cmp_test(0, 0, 20) <= 0) throw new Error('unsigned high-bit diff');\n\
+             if (w2_cmp_test(1, 1, 20) <= 0) throw new Error('unaligned diff');\n\
+             console.log('OK');\n",
+            shim = crate::runtime_shim::SHIM,
+        );
+        let output = std::process::Command::new("node")
+            .arg("-e")
+            .arg(script)
+            .output()
+            .expect("node runs");
+        assert!(
+            output.status.success(),
+            "Node execution failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end World2Linear lowering + Node execution for write_bytes, *mut [u8] -> *mut u8 cast, and [u8; 4] typed_swap/read/write"
+    )]
+    fn world2_linear_write_bytes_byte_slice_cast_and_byte_array_swap_execute_in_node() {
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::sync::Arc;
+
+        use crate::analysis::byte_views::ByteViewMode;
+        use crate::analysis::heap::{HeapPlan, World2Mode};
+        use crate::analysis::ptr_world::{analyze_ptr_world, PtrSkipContext, PtrWorldSolveConfig};
+        use crate::item::LinkItem;
+        use mires_jir_ssa::repr::RCallee;
+        use mires_object::item::{AllocatorProvider, LinkJir, OptimizationInfo};
+        use mires_object::jir::semantic::{
+            BinaryOp, Body, BodySemantic, CallSemantic, CastKind, FnBody,
+        };
+        use mires_object::jir::types::{DropKind, JsShape, LayoutShape};
+        use mires_object::object::{ItemKind, ItemMap, Linkage};
+        use mires_object::opts::{Opts, Profile};
+
+        let mut interns = Interns::default();
+        let u8_ty = TypeId(1);
+        let usize_ty = TypeId(2);
+        let ptr_u8 = TypeId(3);
+        let slice_u8 = TypeId(4);
+        let ptr_slice_u8 = TypeId(5);
+        let arr4_u8 = TypeId(6);
+        let ptr_arr4_u8 = TypeId(7);
+
+        interns.types.insert(mk_desc(
+            u8_ty.0,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            1,
+        ));
+        interns.types.insert(mk_desc(
+            usize_ty.0,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+        ));
+        let mut p_u8_desc = mk_desc(
+            ptr_u8.0,
+            TypeKind::RawPointer {
+                pointee: u8_ty,
+                mutable: true,
+            },
+            4,
+        );
+        p_u8_desc.js.shape = JsShape::Pointer(PointerForm::Slot);
+        interns.types.insert(p_u8_desc);
+
+        let mut slice_desc = mk_desc(slice_u8.0, TypeKind::Slice(u8_ty), 0);
+        slice_desc.layout = LayoutFacts {
+            shape: LayoutShape::Unsized {
+                prefix_size: 0,
+                align: std::num::NonZeroU64::new(1).unwrap(),
+            },
+            drop: DropKind::None,
+        };
+        slice_desc.js.is_indirect = true;
+        interns.types.insert(slice_desc);
+
+        let mut p_slice_desc = mk_desc(
+            ptr_slice_u8.0,
+            TypeKind::RawPointer {
+                pointee: slice_u8,
+                mutable: true,
+            },
+            8,
+        );
+        p_slice_desc.js.shape = JsShape::Pointer(PointerForm::FatSlice);
+        interns.types.insert(p_slice_desc);
+
+        let mut arr4_desc = mk_desc(
+            arr4_u8.0,
+            TypeKind::Array {
+                element: u8_ty,
+                length: 4,
+            },
+            4,
+        );
+        arr4_desc.js.is_indirect = true;
+        interns.types.insert(arr4_desc);
+
+        let mut p_arr4_desc = mk_desc(
+            ptr_arr4_u8.0,
+            TypeKind::RawPointer {
+                pointee: arr4_u8,
+                mutable: true,
+            },
+            4,
+        );
+        p_arr4_desc.js.shape = JsShape::Pointer(PointerForm::Slot);
+        interns.types.insert(p_arr4_desc);
+
+        let s_alloc = interns.intern_str("__rust_alloc");
+        let s_write_bytes = interns.intern_str("write_bytes");
+        let s_typed_swap = interns.intern_str("typed_swap_nonoverlapping");
+        let s_read = interns.intern_str("read_via_copy");
+        let s_write = interns.intern_str("write_via_move");
+        let interns = Arc::new(interns);
+
+        let f_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 42,
+                local_hash: 2,
+            },
+            instantiation: 0,
+        };
+        let vdef = |ty: TypeId| ValueDef {
+            ty,
+            carrier: Carrier::Baseline,
+            origin: OriginId(0),
+        };
+        let mk_op = |result: Option<ValueId>, kind: OpKind| Op {
+            result,
+            kind,
+            origin: OriginId(0),
+        };
+        let mut values = IndexVec::new();
+        for ty in [
+            usize_ty,     // 0: fill_len
+            u8_ty,        // 1: fill_byte
+            usize_ty,     // 2: 16
+            usize_ty,     // 3: 8
+            ptr_u8,       // 4: alloc ptr
+            ptr_slice_u8, // 5: SliceView *mut [u8]
+            ptr_u8,       // 6: Cast *mut [u8] -> *mut u8
+            usize_ty,     // 7: 4
+            ptr_u8,       // 8: p + 4
+            ptr_arr4_u8,  // 9: p as *mut [u8; 4]
+            ptr_arr4_u8,  // 10: (p + 4) as *mut [u8; 4]
+            arr4_u8,      // 11: read_via_copy(p)
+            u8_ty,        // 12: 0xab
+            u8_ty,        // 13: *p after swap
+        ] {
+            values.push(vdef(ty));
+        }
+        let func = Func {
+            item: f_id,
+            sig: Signature {
+                arguments: vec![usize_ty, u8_ty],
+                result: u8_ty,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+            values,
+            cells: IndexVec::new(),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0), ValueId(1)],
+                plain_ops: vec![
+                    mk_op(
+                        Some(ValueId(2)),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 16,
+                            width: IntWidth::W32,
+                        }),
+                    ),
+                    mk_op(
+                        Some(ValueId(3)),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 8,
+                            width: IntWidth::W32,
+                        }),
+                    ),
+                    mk_op(
+                        Some(ValueId(4)),
+                        OpKind::Call {
+                            callee: RCallee::Foreign {
+                                definition: DefinitionId {
+                                    crate_id: 0,
+                                    local_hash: 99,
+                                },
+                                symbol: s_alloc,
+                            },
+                            args: vec![ValueId(2), ValueId(3)],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                    ),
+                    mk_op(
+                        Some(ValueId(5)),
+                        OpKind::SliceView {
+                            ptr: ValueId(4),
+                            len: ValueId(2),
+                        },
+                    ),
+                    mk_op(
+                        Some(ValueId(6)),
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(5),
+                            from: ptr_slice_u8,
+                            to: ptr_u8,
+                        },
+                    ),
+                    mk_op(
+                        None,
+                        OpKind::Intrinsic {
+                            name: s_write_bytes,
+                            types: vec![u8_ty],
+                            fallback: None,
+                            args: vec![ValueId(6), ValueId(1), ValueId(0)],
+                            track_caller: CallerLocation::None,
+                        },
+                    ),
+                    mk_op(
+                        Some(ValueId(7)),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 4,
+                            width: IntWidth::W32,
+                        }),
+                    ),
+                    mk_op(
+                        Some(ValueId(8)),
+                        OpKind::Binary {
+                            op: BinaryOp::Offset,
+                            l: ValueId(6),
+                            r: ValueId(7),
+                            ty: ptr_u8,
+                        },
+                    ),
+                    mk_op(
+                        Some(ValueId(9)),
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(6),
+                            from: ptr_u8,
+                            to: ptr_arr4_u8,
+                        },
+                    ),
+                    mk_op(
+                        Some(ValueId(10)),
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(8),
+                            from: ptr_u8,
+                            to: ptr_arr4_u8,
+                        },
+                    ),
+                    mk_op(
+                        Some(ValueId(11)),
+                        OpKind::Intrinsic {
+                            name: s_read,
+                            types: vec![arr4_u8],
+                            fallback: None,
+                            args: vec![ValueId(9)],
+                            track_caller: CallerLocation::None,
+                        },
+                    ),
+                    mk_op(
+                        None,
+                        OpKind::Intrinsic {
+                            name: s_write,
+                            types: vec![arr4_u8],
+                            fallback: None,
+                            args: vec![ValueId(10), ValueId(11)],
+                            track_caller: CallerLocation::None,
+                        },
+                    ),
+                    mk_op(
+                        Some(ValueId(12)),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: 0xab,
+                            width: IntWidth::W8,
+                        }),
+                    ),
+                    mk_op(
+                        None,
+                        OpKind::StoreThrough {
+                            ptr: ValueId(8),
+                            v: ValueId(12),
+                        },
+                    ),
+                    mk_op(
+                        None,
+                        OpKind::Intrinsic {
+                            name: s_typed_swap,
+                            types: vec![arr4_u8],
+                            fallback: None,
+                            args: vec![ValueId(9), ValueId(10)],
+                            track_caller: CallerLocation::None,
+                        },
+                    ),
+                    mk_op(Some(ValueId(13)), OpKind::Deref(ValueId(6))),
+                ],
+                term: RTerm::Return(Some(ValueId(13))),
+            }]),
+        };
+
+        let fname = JsName::from("w2_ops");
+        let fb = FnBody {
+            item: f_id,
+            signature: func.sig.clone(),
+            semantic: BodySemantic::Ordinary,
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
+        };
+        let summary = ItemSummary::synthetic_available(fname.clone(), Some(f_id));
+        let item = LinkItem {
+            name: fname.clone(),
+            kind: ItemKind::Fn,
+            js: String::new(),
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: Linkage::internal(),
+            debug_path: "w2_ops".to_owned(),
+            crate_name: "test".to_owned(),
+            map: ItemMap::default(),
+            dts: None,
+            optimization: OptimizationInfo::default(),
+            allocator_provider: AllocatorProvider::Default,
+            synthesized: None,
+            jir: LinkJir::from_decoded(
+                summary.clone(),
+                Body::Function(fb),
+                mires_object::jir::origin::OriginTable::empty(mires_object::jir::interns::StrId(0)),
+                Arc::clone(&interns),
+            ),
+        };
+        let mut items = BTreeMap::new();
+        let mut funcs = BTreeMap::new();
+        items.insert(fname.clone(), item);
+        funcs.insert(fname.clone(), Ok(func.clone()));
+        let reach: BTreeSet<JsName> = items.keys().cloned().collect();
+        let ptr_plan = analyze_ptr_world(
+            &items,
+            &funcs,
+            &reach,
+            &BTreeSet::new(),
+            &PtrSkipContext::baseline(),
+            PtrWorldSolveConfig::from_modes(
+                true,
+                true,
+                World2Mode::Active { all_raw: false },
+                ByteViewMode::RawByteDerefs,
+                true,
+                false,
+            ),
+        );
+        let mut heap = HeapPlan::default();
+        heap.set_ptr_world(ptr_plan);
+        let opts = Opts::for_profile(Profile::ReleaseSpeed);
+        let verified = func
+            .into_verified_with_interns::<mires_jir_ssa::repr::PreAbi>(&interns)
+            .expect("valid SSA");
+        let item_index = crate::lower::js::host::ItemIndex::default();
+        let drop_glue = crate::lower::js::host::DropGlueIndex::default();
+        let vtables = crate::lower::js::unsize::VtableIndex::default();
+        let plans = crate::lower::WholeProgramPlans {
+            items: &item_index,
+            drop_glue: &drop_glue,
+            vtables: &vtables,
+            heap: &heap,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let input = crate::lower::LowerInput {
+            name: &fname,
+            summary: &summary,
+            body: items[&fname].jir.body_ref().expect("body"),
+            origins: None,
+            origin_object: None,
+            interns: &interns,
+            table: &interns.types,
+            opts: &opts,
+            plans: &plans,
+            call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+            str_repr: crate::lower::StrWireRepr::Bytes,
+            ascii: None,
+        };
+        let lowered = crate::lower::lower_func_probe(&input, &verified).expect("lower ok");
+        let js = mires_jsast::jsast::stmt_to_string(&lowered.decl);
+        assert!(
+            js.contains("__rt._w2_u8.fill(")
+                && js.contains("__rt._w2_dv.getUint32(")
+                && js.contains("__rt._w2_u8.slice(")
+                && js.contains("__rt._w2_u8.set("),
+            "World2Linear write_bytes + [u8; 4] swap/read/write must emit direct _w2_u8/_w2_dv ops:\n{js}"
+        );
+        assert!(
+            !js.contains("__rt.write_bytes(")
+                && !js.contains("__rt.read_array(")
+                && !js.contains("__rt.write_array("),
+            "World2Linear must not fall back to World-1 write_bytes/read_array/write_array:\n{js}"
+        );
+
+        let script = format!(
+            "{shim}\n\
+             {js}\n\
+             if (w2_ops(16, 0x55) !== 0xab) throw new Error('expected swapped 0xab byte');\n\
+             if (w2_ops(0, 0x77) !== 0xab) throw new Error('zero-count write_bytes must stay safe');\n\
+             console.log('OK');\n",
+            shim = crate::runtime_shim::SHIM,
+        );
+        let output = std::process::Command::new("node")
+            .arg("-e")
+            .arg(script)
+            .output()
+            .expect("node runs");
+        assert!(
+            output.status.success(),
+            "Node execution failed: {}\nJS:\n{js}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

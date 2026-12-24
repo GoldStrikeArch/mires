@@ -16,9 +16,9 @@ use crate::opt::dynamic_witness::{
 
 use super::plan::AbiPlan;
 use super::shapes::{
-    default_const_tree, is_flattenable_scalar, mut_enum_shape, store_view_ty, ClosureNode,
-    FlatParamKind, FlatResultKind, FlatReturnModeRef, FlatSig, MutEnumShape, ParamAccess,
-    ScalarRefAccess,
+    default_const_tree, is_direct_rc_ty, is_flattenable_scalar, is_thin_indirect_ref_ty,
+    mut_enum_shape, store_view_ty, ClosureNode, FlatParamKind, FlatResultKind, FlatReturnModeRef,
+    FlatSig, MutEnumShape, ParamAccess, ScalarRefAccess,
 };
 
 struct MutEnumEntry {
@@ -137,6 +137,35 @@ fn rewrite_callee_params(
             | FlatParamKind::Recursive(_) => {
                 // Physical-only parameters remain one semantic JIR parameter; Phase C expands them.
                 params.push(*param);
+            }
+            FlatParamKind::DirectRef { mutable } => {
+                let v_in = define(func, flat.ty, origin);
+                params.push(v_in);
+                let cell = func.cells.push(CellDef {
+                    ty: flat.ty,
+                    boxed: true,
+                    origin,
+                });
+                entry_ops.push(Op {
+                    result: None,
+                    origin,
+                    kind: OpKind::CellAlloc(cell),
+                });
+                entry_ops.push(Op {
+                    result: None,
+                    origin,
+                    kind: OpKind::CellStore { cell, v: v_in },
+                });
+                entry_ops.push(Op {
+                    result: Some(*param),
+                    origin,
+                    kind: OpKind::BorrowView {
+                        root: Root::Cell(cell),
+                        path: Vec::new(),
+                        mutable: *mutable,
+                    },
+                });
+                state.scalar_cells.insert(position, cell);
             }
             FlatParamKind::ScalarRef { access } => {
                 let v_in = define(func, flat.ty, origin);
@@ -1309,7 +1338,7 @@ fn rewrite_call_args(
             | FlatParamKind::Recursive(_) => {
                 flat_args.push(*arg);
             }
-            FlatParamKind::ScalarRef { .. } => {
+            FlatParamKind::ScalarRef { .. } | FlatParamKind::DirectRef { .. } => {
                 let val = define(func, flat.ty, origin);
                 func.blocks[*cur_block].plain_ops.push(Op {
                     result: Some(val),
@@ -1653,7 +1682,11 @@ pub(super) fn unbox_scalar_ref_cells(func: &mut Func, types: &TypeTable) {
     let cell_ids: Vec<CellId> = func.cells.indices().collect();
     for cell_id in cell_ids {
         let cell = func.cells[cell_id];
-        if !cell.boxed || !is_flattenable_scalar(types, cell.ty) {
+        if !cell.boxed
+            || !(is_flattenable_scalar(types, cell.ty)
+                || is_thin_indirect_ref_ty(types, cell.ty)
+                || is_direct_rc_ty(types, cell.ty))
+        {
             continue;
         }
         let mut views = BTreeSet::new();
@@ -1759,6 +1792,11 @@ pub(super) fn unbox_scalar_ref_cells(func: &mut Func, types: &TypeTable) {
                     {
                         true
                     }
+                    OpKind::Drop {
+                        root: Root::Value(ptr),
+                        path,
+                        glue: crate::jir::semantic::DropGlue::None,
+                    } if views.contains(ptr) && path.is_empty() => true,
                     _ => false,
                 };
                 if !allowed {
@@ -1782,6 +1820,16 @@ pub(super) fn unbox_scalar_ref_cells(func: &mut Func, types: &TypeTable) {
                     dead_views.insert(r);
                     continue;
                 }
+                if matches!(
+                    &op.kind,
+                    OpKind::Drop {
+                        root: Root::Value(ptr),
+                        path,
+                        glue: crate::jir::semantic::DropGlue::None,
+                    } if views.contains(ptr) && path.is_empty()
+                ) {
+                    continue;
+                }
                 match &op.kind {
                     OpKind::Deref(ptr) if views.contains(ptr) => {
                         op.kind = OpKind::CellLoad(cell_id);
@@ -1799,6 +1847,88 @@ pub(super) fn unbox_scalar_ref_cells(func: &mut Func, types: &TypeTable) {
             block.plain_ops = new_ops;
         }
     }
+
+    // Fold `Deref(v)` over pure reborrows (`v = BorrowView { root: Root::Value(p), path: [Proj::Deref], .. }`)
+    // with matching pointee type and `Carrier::Baseline` directly to `Deref(p)`, deleting `v`
+    // whenever zero remaining uses exist. This lets caller-side `&*p` reborrows feeding `DirectRef`
+    // or `ScalarRef` calls disappear immediately during ABI rewriting and local cost screening.
+    let mut reborrows: BTreeMap<ValueId, ValueId> = BTreeMap::new();
+    for block in &func.blocks {
+        for op in &block.plain_ops {
+            let Some(res) = op.result else {
+                continue;
+            };
+            if let OpKind::BorrowView {
+                root: Root::Value(p),
+                path,
+                ..
+            } = &op.kind
+            {
+                if path.as_slice() == [Proj::Deref]
+                    && func.values[res].carrier == Carrier::Baseline
+                    && func.values[*p].carrier == Carrier::Baseline
+                {
+                    let res_pointee = types.pointee(func.values[res].ty);
+                    let p_pointee = types.pointee(func.values[*p].ty);
+                    if res_pointee.is_some() && res_pointee == p_pointee {
+                        reborrows.insert(res, *p);
+                    }
+                }
+            }
+        }
+    }
+    if !reborrows.is_empty() {
+        let mut rewrote = false;
+        for block in &mut func.blocks {
+            for op in &mut block.plain_ops {
+                if let OpKind::Deref(ptr) = &mut op.kind {
+                    let mut cur = *ptr;
+                    for _ in 0..8 {
+                        let Some(&next) = reborrows.get(&cur) else {
+                            break;
+                        };
+                        if next == cur {
+                            break;
+                        }
+                        cur = next;
+                    }
+                    if cur != *ptr {
+                        *ptr = cur;
+                        rewrote = true;
+                    }
+                }
+            }
+        }
+        if rewrote {
+            let mut used: BTreeSet<ValueId> = BTreeSet::new();
+            for block in &func.blocks {
+                for op in block.all_ops() {
+                    op.kind.for_each_use(|u| {
+                        if reborrows.contains_key(&u) {
+                            used.insert(u);
+                        }
+                    });
+                }
+                block.term.for_each_use(|u| {
+                    if reborrows.contains_key(&u) {
+                        used.insert(u);
+                    }
+                });
+            }
+            for block in &mut func.blocks {
+                block.plain_ops.retain(|op| {
+                    if let Some(res) = op.result {
+                        if reborrows.contains_key(&res) && !used.contains(&res) {
+                            dead_views.insert(res);
+                            return false;
+                        }
+                    }
+                    true
+                });
+            }
+        }
+    }
+
     crate::lower::ssa::compact_values(func, &dead_views);
 }
 

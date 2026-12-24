@@ -307,29 +307,123 @@ impl JsCx<'_> {
         Ok(Some(Lowered::Value(setup, r_id)))
     }
 
+    fn native_str_obj(&self, s: jsast::Expr, cap: jsast::Expr) -> jsast::Expr {
+        if self.heap().string_capacity_observed() {
+            jsast::object_of(vec![("s", s), ("cap", cap)])
+        } else {
+            jsast::object_of(vec![("s", s)])
+        }
+    }
+
+    fn native_str_obj_from_expr(
+        &mut self,
+        s: jsast::Expr,
+        setup: &mut Vec<jsast::Stmt>,
+    ) -> jsast::Expr {
+        if self.heap().string_capacity_observed() {
+            let s = self.bind_atom(setup, s).into_expr();
+            jsast::object_of(vec![("s", s.clone()), ("cap", jsast::member(s, "length"))])
+        } else {
+            jsast::object_of(vec![("s", s)])
+        }
+    }
+
+    fn is_known_ascii_nstr_ref(&self, mut s_v: ValueId) -> bool {
+        if self.is_known_ascii(s_v) {
+            return true;
+        }
+        for _ in 0..6 {
+            let Some(def) = self.def_of(s_v) else {
+                return false;
+            };
+            match &def.kind {
+                mires_jir_ssa::repr::OpKind::Copy(src) | mires_jir_ssa::repr::OpKind::Move(src) => {
+                    s_v = *src;
+                    if self.is_known_ascii(s_v) {
+                        return true;
+                    }
+                }
+                mires_jir_ssa::repr::OpKind::BorrowView {
+                    root: mires_jir_ssa::repr::Root::Value(owned),
+                    path,
+                    mutable: false,
+                } if path.is_empty() => {
+                    return self.is_known_ascii(*owned);
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// True when at least one `NativeStrLen(s_v)` call exists in `self.func` and EVERY such call
+    /// only observes emptiness (`== 0` / `!= 0` / `> 0` / `<= 0` / unused), allowing `s.s.length`
+    /// under `HostUtf16` with zero UTF-8 scan helper call.
+    fn native_str_len_only_empty_checked(&self, s_v: ValueId) -> bool {
+        let mut found = false;
+        for block in &self.func.blocks {
+            for op in block.all_ops() {
+                if let mires_jir_ssa::repr::OpKind::Call {
+                    args,
+                    semantic:
+                        mires_object::jir::semantic::CallSemantic::Standard(
+                            StandardOperation::NativeStrLen,
+                        ),
+                    ..
+                } = &op.kind
+                {
+                    if args.as_slice() == [s_v] {
+                        found = true;
+                        if let Some(res) = op.result {
+                            if !crate::analysis::host_str_region::len_used_only_for_empty_check(
+                                self.func, res,
+                            ) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        found
+    }
+
     fn lower_native_str_construct_and_query(
         &mut self,
         operation: StandardOperation,
         args: &[ValueId],
     ) -> Res<Option<Lowered>> {
         match operation {
-            StandardOperation::NativeStrNew => Ok(Some(Lowered::value(jsast::object_of(vec![
-                ("s", jsast::string("")),
-                ("cap", jsast::num(0)),
-            ])))),
+            StandardOperation::NativeStrNew => Ok(Some(Lowered::value(
+                self.native_str_obj(jsast::string(""), jsast::num(0)),
+            ))),
             StandardOperation::NativeStrWithCapacity => {
                 let [cap_v] = args else {
                     return Ok(None);
                 };
                 if let Some(c) = self.const_scalar_u128(*cap_v) {
                     if c <= 2_147_483_647 {
-                        return Ok(Some(Lowered::value(jsast::object_of(vec![
-                            ("s", jsast::string("")),
-                            ("cap", jsast::num(c as f64)),
-                        ]))));
+                        return Ok(Some(Lowered::value(
+                            self.native_str_obj(jsast::string(""), jsast::num(c as f64)),
+                        )));
                     }
                 }
                 let cap = self.expr_of(*cap_v)?;
+                if !self.heap().string_capacity_observed() {
+                    let mut setup = Vec::new();
+                    let cap = self.bind_atom(&mut setup, cap).into_expr();
+                    setup.push(jsast::if_(
+                        jsast::binary(jsast::BinOp::Gt, cap.clone(), jsast::num(2_147_483_647.0)),
+                        vec![jsast::expr_stmt(shim_call(
+                            ShimHelper::NstrWithCap,
+                            vec![cap],
+                        ))],
+                    ));
+                    return Ok(Some(Lowered::Value(
+                        setup,
+                        jsast::object_of(vec![("s", jsast::string(""))]),
+                    )));
+                }
                 Ok(Some(Lowered::value(shim_call(
                     ShimHelper::NstrWithCap,
                     vec![cap],
@@ -341,9 +435,7 @@ impl JsCx<'_> {
                 };
                 let mut setup = Vec::new();
                 let s_expr = self.expr_of(*s_v)?;
-                let s = self.bind_atom(&mut setup, s_expr).into_expr();
-                let obj =
-                    jsast::object_of(vec![("s", s.clone()), ("cap", jsast::member(s, "length"))]);
+                let obj = self.native_str_obj_from_expr(s_expr, &mut setup);
                 Ok(Some(Lowered::Value(setup, obj)))
             }
             StandardOperation::NativeStrAsStr => {
@@ -358,10 +450,16 @@ impl JsCx<'_> {
                     return Ok(None);
                 };
                 let s = self.expr_of(*s_v)?;
-                Ok(Some(Lowered::value(jsast::member(
-                    jsast::member(s, "s"),
-                    "length",
-                ))))
+                let s_field = jsast::member(s, "s");
+                let expr = if self.is_host_utf16()
+                    && !self.is_known_ascii_nstr_ref(*s_v)
+                    && !self.native_str_len_only_empty_checked(*s_v)
+                {
+                    self.str_len(s_field)
+                } else {
+                    jsast::member(s_field, "length")
+                };
+                Ok(Some(Lowered::value(expr)))
             }
             StandardOperation::NativeStrCapacity => {
                 let [s_v] = args else {
@@ -562,29 +660,23 @@ impl JsCx<'_> {
                 let [dst_v, src_v] = args else {
                     return Ok(None);
                 };
-                let mut setup = Vec::new();
                 let dst_expr = self.expr_of(*dst_v)?;
-                let dst = self.bind_atom(&mut setup, dst_expr).into_expr();
                 let src_expr = self.expr_of(*src_v)?;
+                if !self.heap().string_capacity_observed() {
+                    return Ok(Some(Lowered::Done(vec![jsast::assign_stmt(
+                        jsast::AssignTarget::member(dst_expr, "s"),
+                        jsast::member(src_expr, "s"),
+                    )])));
+                }
+                let mut setup = Vec::new();
+                let dst = self.bind_atom(&mut setup, dst_expr).into_expr();
                 let src = self.bind_atom(&mut setup, src_expr).into_expr();
                 let src_s = jsast::member(src, "s");
                 setup.push(jsast::assign_stmt(
                     jsast::AssignTarget::member(dst.clone(), "s"),
-                    src_s.clone(),
+                    src_s,
                 ));
-                if self.heap().string_capacity_observed() {
-                    setup.push(jsast::expr_stmt(shim_call(ShimHelper::NstrGrow, vec![dst])));
-                } else {
-                    let dst_cap = jsast::member(dst.clone(), "cap");
-                    let src_len = jsast::member(src_s, "length");
-                    setup.push(jsast::if_(
-                        jsast::binary(jsast::BinOp::Gt, src_len.clone(), dst_cap),
-                        vec![jsast::assign_stmt(
-                            jsast::AssignTarget::member(dst, "cap"),
-                            src_len,
-                        )],
-                    ));
-                }
+                setup.push(jsast::expr_stmt(shim_call(ShimHelper::NstrGrow, vec![dst])));
                 Ok(Some(Lowered::Done(setup)))
             }
             _ => unreachable!("matched in lower_native_string_call"),
@@ -603,6 +695,52 @@ impl JsCx<'_> {
                     return Ok(None);
                 };
                 let s = self.expr_of(*s_v)?;
+                if !self.heap().string_capacity_observed() {
+                    if self.is_const_zero_val(*add_v) {
+                        let stmts = if jsast::is_droppable(&s) {
+                            Vec::new()
+                        } else {
+                            vec![jsast::expr_stmt(s)]
+                        };
+                        return Ok(Some(Lowered::Done(stmts)));
+                    }
+                    let add = self.expr_of(*add_v)?;
+                    let mut setup = Vec::new();
+                    let s = self.bind_atom(&mut setup, s).into_expr();
+                    let add = self.bind_atom(&mut setup, add).into_expr();
+                    let s_field = jsast::member(s, "s");
+                    let u16_len = jsast::member(s_field.clone(), "length");
+                    let overflow_guard = if self.is_host_utf16() {
+                        // Every UTF-16 code unit encodes to at most 3 UTF-8 bytes, so
+                        // `s.s.length * 3 + add <= i32::MAX` rules out overflow in O(1) without
+                        // scanning the string, falling back to exact `utf8_byte_len` only near 2GiB.
+                        let upper = jsast::binary(
+                            jsast::BinOp::Add,
+                            jsast::binary(jsast::BinOp::Mul, u16_len, jsast::num(3)),
+                            add.clone(),
+                        );
+                        let exact = jsast::binary(jsast::BinOp::Add, self.str_len(s_field), add);
+                        jsast::binary(
+                            jsast::BinOp::And,
+                            jsast::binary(jsast::BinOp::Gt, upper, jsast::num(2_147_483_647.0)),
+                            jsast::binary(jsast::BinOp::Gt, exact, jsast::num(2_147_483_647.0)),
+                        )
+                    } else {
+                        jsast::binary(
+                            jsast::BinOp::Gt,
+                            jsast::binary(jsast::BinOp::Add, u16_len, add),
+                            jsast::num(2_147_483_647.0),
+                        )
+                    };
+                    setup.push(jsast::if_(
+                        overflow_guard,
+                        vec![jsast::expr_stmt(shim_call(
+                            ShimHelper::NstrWithCap,
+                            vec![jsast::num(2_147_483_648.0)],
+                        ))],
+                    ));
+                    return Ok(Some(Lowered::Done(setup)));
+                }
                 let add = self.expr_of(*add_v)?;
                 Ok(Some(Lowered::Done(vec![jsast::expr_stmt(shim_call(
                     ShimHelper::NstrReserve,
@@ -613,10 +751,20 @@ impl JsCx<'_> {
                 let [s_v, min_v] = args else {
                     return Ok(None);
                 };
-                let mut setup = Vec::new();
                 let s_expr = self.expr_of(*s_v)?;
-                let s = self.bind_atom(&mut setup, s_expr).into_expr();
                 let min_cap_expr = self.expr_of(*min_v)?;
+                if !self.heap().string_capacity_observed() {
+                    let mut stmts = Vec::new();
+                    if !jsast::is_droppable(&s_expr) {
+                        stmts.push(jsast::expr_stmt(s_expr));
+                    }
+                    if !jsast::is_droppable(&min_cap_expr) {
+                        stmts.push(jsast::expr_stmt(min_cap_expr));
+                    }
+                    return Ok(Some(Lowered::Done(stmts)));
+                }
+                let mut setup = Vec::new();
+                let s = self.bind_atom(&mut setup, s_expr).into_expr();
                 let min_cap = self.bind_atom(&mut setup, min_cap_expr).into_expr();
                 let (b_len, len) =
                     self.temp(jsast::member(jsast::member(s.clone(), "s"), "length"));
@@ -655,10 +803,7 @@ impl JsCx<'_> {
                         jsast::string(""),
                         shim_call(ShimHelper::BstrOf, vec![buf.clone(), jsast::num(0), len]),
                     );
-                    let obj = jsast::object_of(vec![
-                        ("s", s_expr),
-                        ("cap", jsast::member(buf, "length")),
-                    ]);
+                    let obj = self.native_str_obj(s_expr, jsast::member(buf, "length"));
                     return Ok(Some(Lowered::Value(setup, obj)));
                 }
                 let (b_inner, inner) =
@@ -726,7 +871,7 @@ impl JsCx<'_> {
                     jsast::binary(jsast::BinOp::StrictNe, len, jsast::num(0)),
                     branch,
                 ));
-                let obj = jsast::object_of(vec![("s", s_id), ("cap", jsast::member(inner, "cap"))]);
+                let obj = self.native_str_obj(s_id, jsast::member(inner, "cap"));
                 Ok(Some(Lowered::Value(setup, obj)))
             }
             StandardOperation::NativeStrIntoBytes => {
@@ -753,6 +898,63 @@ impl JsCx<'_> {
         }
     }
 
+    fn is_known_ascii_str_val(&self, mut s_v: ValueId) -> bool {
+        if self.is_known_ascii(s_v) {
+            return true;
+        }
+        for _ in 0..6 {
+            let Some(def) = self.def_of(s_v) else {
+                return false;
+            };
+            match &def.kind {
+                mires_jir_ssa::repr::OpKind::Copy(src)
+                | mires_jir_ssa::repr::OpKind::Move(src)
+                | mires_jir_ssa::repr::OpKind::Cast {
+                    kind: mires_object::jir::semantic::CastKind::Subtype,
+                    v: src,
+                    ..
+                } => {
+                    s_v = *src;
+                    if self.is_known_ascii(s_v) {
+                        return true;
+                    }
+                }
+                mires_jir_ssa::repr::OpKind::BorrowView {
+                    root: mires_jir_ssa::repr::Root::Value(src),
+                    path,
+                    mutable: false,
+                } if path.is_empty() => {
+                    s_v = *src;
+                    if self.is_known_ascii(s_v) {
+                        return true;
+                    }
+                }
+                mires_jir_ssa::repr::OpKind::Call {
+                    args,
+                    semantic:
+                        mires_object::jir::semantic::CallSemantic::Standard(
+                            StandardOperation::NativeStrAsStr,
+                        ),
+                    ..
+                } if args.len() == 1 => {
+                    return self.is_known_ascii_nstr_ref(args[0]);
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn fold_const_native_str(&self, folded: String) -> Lowered {
+        let encoded = if self.is_host_utf16() {
+            folded
+        } else {
+            crate::lower::bstr::byte_string(&folded)
+        };
+        let cap_len = encoded.encode_utf16().count();
+        Lowered::value(self.native_str_obj(jsast::string(encoded), jsast::num(cap_len as f64)))
+    }
+
     fn lower_native_str_transform(
         &mut self,
         operation: StandardOperation,
@@ -763,7 +965,16 @@ impl JsCx<'_> {
                 let [s_v] = args else {
                     return Ok(None);
                 };
+                if let Some(text) = self.const_utf8_str(*s_v) {
+                    return Ok(Some(self.fold_const_native_str(text.to_ascii_lowercase())));
+                }
                 let s = self.expr_of(*s_v)?;
+                if self.is_known_ascii_str_val(*s_v) {
+                    let mut setup = Vec::new();
+                    let converted = jsast::method_call(s, "toLowerCase", Vec::new());
+                    let obj = self.native_str_obj_from_expr(converted, &mut setup);
+                    return Ok(Some(Lowered::Value(setup, obj)));
+                }
                 Ok(Some(Lowered::value(shim_call(
                     ShimHelper::NstrAsciiLower,
                     vec![s],
@@ -773,7 +984,16 @@ impl JsCx<'_> {
                 let [s_v] = args else {
                     return Ok(None);
                 };
+                if let Some(text) = self.const_utf8_str(*s_v) {
+                    return Ok(Some(self.fold_const_native_str(text.to_ascii_uppercase())));
+                }
                 let s = self.expr_of(*s_v)?;
+                if self.is_known_ascii_str_val(*s_v) {
+                    let mut setup = Vec::new();
+                    let converted = jsast::method_call(s, "toUpperCase", Vec::new());
+                    let obj = self.native_str_obj_from_expr(converted, &mut setup);
+                    return Ok(Some(Lowered::Value(setup, obj)));
+                }
                 Ok(Some(Lowered::value(shim_call(
                     ShimHelper::NstrAsciiUpper,
                     vec![s],
@@ -794,8 +1014,16 @@ impl JsCx<'_> {
                 let [s_v] = args else {
                     return Ok(None);
                 };
+                if let Some(text) = self.const_utf8_str(*s_v) {
+                    let folded = if operation == StandardOperation::StrToLowercase {
+                        text.to_lowercase()
+                    } else {
+                        text.to_uppercase()
+                    };
+                    return Ok(Some(self.fold_const_native_str(folded)));
+                }
                 let s = self.expr_of(*s_v)?;
-                let converted = if self.is_host_utf16() || self.is_known_ascii(*s_v) {
+                let converted = if self.is_host_utf16() || self.is_known_ascii_str_val(*s_v) {
                     let method = if operation == StandardOperation::StrToLowercase {
                         "toLowerCase"
                     } else {
@@ -810,10 +1038,9 @@ impl JsCx<'_> {
                     };
                     shim_call(helper, vec![s])
                 };
-                let (bind, t) = self.temp(converted);
-                let obj =
-                    jsast::object_of(vec![("s", t.clone()), ("cap", jsast::member(t, "length"))]);
-                Ok(Some(Lowered::Value(vec![bind], obj)))
+                let mut setup = Vec::new();
+                let obj = self.native_str_obj_from_expr(converted, &mut setup);
+                Ok(Some(Lowered::Value(setup, obj)))
             }
             _ => unreachable!("matched in lower_native_string_call"),
         }
@@ -906,10 +1133,7 @@ impl JsCx<'_> {
         let sl = self.bind_atom(&mut setup, slice_expr).into_expr();
         if self.utf16_str_enabled() {
             let ok_val = if self.is_host_utf16() {
-                let nstr = jsast::object_of(vec![
-                    ("s", sl.clone()),
-                    ("cap", jsast::member(sl.clone(), "length")),
-                ]);
+                let nstr = self.native_str_obj(sl.clone(), jsast::member(sl.clone(), "length"));
                 let Some(v) = value::enum_value(
                     self.table,
                     self.interns,
@@ -922,10 +1146,7 @@ impl JsCx<'_> {
                 v
             } else {
                 let (bind_b, b_id) = self.temp(shim_call(ShimHelper::BstrIn, vec![sl.clone()]));
-                let nstr = jsast::object_of(vec![
-                    ("s", b_id.clone()),
-                    ("cap", jsast::member(b_id, "length")),
-                ]);
+                let nstr = self.native_str_obj(b_id.clone(), jsast::member(b_id, "length"));
                 let Some(ok_e) = value::enum_value(
                     self.table,
                     self.interns,
@@ -990,10 +1211,7 @@ impl JsCx<'_> {
         );
         let (bind_s, s_id) = self.temp(call);
         setup.push(bind_s);
-        let nstr = jsast::object_of(vec![
-            ("s", s_id.clone()),
-            ("cap", jsast::member(s_id.clone(), "length")),
-        ]);
+        let nstr = self.native_str_obj(s_id.clone(), jsast::member(s_id.clone(), "length"));
         let Some(ok_val) = value::enum_value(
             self.table,
             self.interns,
@@ -1445,12 +1663,7 @@ impl JsCx<'_> {
             } else {
                 shim_call(ShimHelper::BstrIn, vec![wf])
             };
-            let (bind_s, s_id) = self.temp(call);
-            setup.push(bind_s);
-            let nstr = jsast::object_of(vec![
-                ("s", s_id.clone()),
-                ("cap", jsast::member(s_id, "length")),
-            ]);
+            let nstr = self.native_str_obj_from_expr(call, &mut setup);
             return Ok(Some(Lowered::Value(setup, nstr)));
         }
         let helper = if self.is_host_utf16() {
@@ -1466,12 +1679,7 @@ impl JsCx<'_> {
                 mires_jsast::ptr::slot_len(sl),
             ],
         );
-        let (bind_s, s_id) = self.temp(call);
-        setup.push(bind_s);
-        let nstr = jsast::object_of(vec![
-            ("s", s_id.clone()),
-            ("cap", jsast::member(s_id, "length")),
-        ]);
+        let nstr = self.native_str_obj_from_expr(call, &mut setup);
         Ok(Some(Lowered::Value(setup, nstr)))
     }
 
@@ -1504,13 +1712,8 @@ impl JsCx<'_> {
             Some(cnt) => self.expr_of(cnt)?,
             None => jsast::num(-1),
         };
-        let (bind_out, out_id) =
-            self.temp(shim_call(ShimHelper::HstrReplace, vec![s, pat, to, limit]));
-        setup.push(bind_out);
-        let nstr = jsast::object_of(vec![
-            ("s", out_id.clone()),
-            ("cap", jsast::member(out_id, "length")),
-        ]);
+        let replaced = shim_call(ShimHelper::HstrReplace, vec![s, pat, to, limit]);
+        let nstr = self.native_str_obj_from_expr(replaced, &mut setup);
         Ok(Some(Lowered::Value(setup, nstr)))
     }
 
@@ -2951,6 +3154,931 @@ mod tests {
                 && bytes_unused.contains("< 128")
                 && bytes_unused.contains("__rt.bstr_pop_non_ascii("),
             "Unused Bytes NativeStrPop must mutate .s with ASCII fast path:\n{bytes_unused}"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies zero cap writes across NativeString constructors/mutators and HostUtf16 NativeStrLen"
+    )]
+    fn native_str_omits_cap_when_unobserved_and_lowers_host_utf16_len() {
+        let build_interns = || {
+            let mut interns = Interns::new();
+            let s_name = interns.intern_str("String");
+            let len_key = interns.intern_str("len");
+            let unit_ty = TypeId(1);
+            let usize_ty = TypeId(2);
+            let bool_ty = TypeId(3);
+            let str_ty = TypeId(4);
+            let ref_str_ty = TypeId(5);
+            let string_ty = TypeId(6);
+            let ref_string_ty = TypeId(7);
+            let ref_mut_string_ty = TypeId(8);
+
+            interns
+                .types
+                .insert(mk_desc(1, TypeKind::Tuple(Vec::new()), 0, false));
+            interns.types.insert(mk_desc(
+                2,
+                TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W32,
+                },
+                4,
+                false,
+            ));
+            interns.types.insert(mk_desc(3, TypeKind::Bool, 1, false));
+            interns.types.insert(mk_desc(4, TypeKind::Str, 0, true));
+            interns.types.insert(mk_desc(
+                5,
+                TypeKind::Reference {
+                    pointee: str_ty,
+                    mutable: false,
+                },
+                8,
+                false,
+            ));
+            let mut str_desc = mk_desc(
+                6,
+                TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 11,
+                    },
+                    args: Vec::new(),
+                    abi: mires_object::jir::types::NominalAbi::Rust,
+                    boundary: mires_object::jir::types::PinnedBoundary::None,
+                    kind: mires_object::jir::types::AdtKind::Struct {
+                        name: s_name,
+                        fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(len_key),
+                            ty: usize_ty,
+                            offset: 0,
+                        }]),
+                        meta: mires_object::jir::types::StructMeta::default(),
+                    },
+                },
+                12,
+                true,
+            );
+            str_desc.struct_meta_mut().unwrap().candidate = StructCandidate::String;
+            interns.types.insert(str_desc);
+            interns.types.insert(mk_desc(
+                7,
+                TypeKind::Reference {
+                    pointee: string_ty,
+                    mutable: false,
+                },
+                4,
+                false,
+            ));
+            interns.types.insert(mk_desc(
+                8,
+                TypeKind::Reference {
+                    pointee: string_ty,
+                    mutable: true,
+                },
+                4,
+                false,
+            ));
+            (
+                interns,
+                unit_ty,
+                usize_ty,
+                bool_ty,
+                ref_str_ty,
+                string_ty,
+                ref_string_ty,
+                ref_mut_string_ty,
+            )
+        };
+
+        let lower_single = |op: StandardOperation,
+                            arg_tys: Vec<TypeId>,
+                            res_ty: TypeId,
+                            str_repr: crate::lower::StrWireRepr,
+                            track_cap: bool|
+         -> String {
+            let (mut interns, unit_ty, ..) = build_interns();
+            let sym = interns.intern_str("nstr_op");
+            let params: Vec<ValueId> = (0..arg_tys.len()).map(|i| ValueId(i as u32)).collect();
+            let mut values: Vec<ValueDef> = arg_tys
+                .iter()
+                .map(|&ty| ValueDef {
+                    ty,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                })
+                .collect();
+            let res_val = (res_ty != unit_ty).then(|| {
+                let id = ValueId(values.len() as u32);
+                values.push(ValueDef {
+                    ty: res_ty,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                });
+                id
+            });
+            let func = Func {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 9,
+                        local_hash: 40,
+                    },
+                    instantiation: 1,
+                },
+                sig: Signature {
+                    arguments: arg_tys,
+                    result: res_ty,
+                    abi: AbiSignature {
+                        parameters: params.len() as u16,
+                        ..AbiSignature::default()
+                    },
+                },
+                cells: IndexVec::new(),
+                values: IndexVec::from(values),
+                blocks: IndexVec::from(vec![RBlock {
+                    params: params.clone(),
+                    plain_ops: vec![Op {
+                        result: res_val,
+                        origin: OriginId(0),
+                        kind: OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: ItemId {
+                                    definition: DefinitionId {
+                                        crate_id: 2,
+                                        local_hash: 41,
+                                    },
+                                    instantiation: 1,
+                                },
+                                link_name: sym,
+                            },
+                            args: params,
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Standard(op),
+                        },
+                    }],
+                    term: RTerm::Return(res_val),
+                }]),
+            };
+            let heap = HeapPlan::test_unregistered().with_string_capacity_observed(track_cap);
+            let body = Body::Function(FnBody {
+                item: func.item,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+                signature: func.sig.clone(),
+            });
+            let summary = ItemSummary::synthetic_available(JsName::from("test_cap"), None);
+            let js_name = JsName::new("test_cap".to_owned());
+            let opts = crate::opts::Opts::default()
+                .with_optimizer(crate::opts::OptimizerConfig::on())
+                .with_profile(Some(Profile::ReleaseSpeed));
+            let items = host::ItemIndex::new();
+            let vtables = unsize::VtableIndex::new();
+            let plans = crate::lower::WholeProgramPlans {
+                items: &items,
+                drop_glue: host::EMPTY_DROP_GLUE,
+                vtables: &vtables,
+                byte_views: ByteViewPlan::ProxyFreeElideScalar,
+                heap: &heap,
+                track_panic_unwind: false,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            let input = LowerInput {
+                name: &js_name,
+                summary: &summary,
+                body: crate::item::BodyRef::Decoded(&body),
+                origins: None,
+                interns: &interns,
+                table: &interns.types,
+                opts: &opts,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                str_repr,
+                origin_object: None,
+                plans: &plans,
+                ascii: None,
+            };
+            let verified = func
+                .into_verified::<crate::jir::repr::AnyStage>(input.table)
+                .expect("valid test func");
+            jsast::stmt_to_string(
+                &crate::lower::lower_func_probe(&input, &verified)
+                    .expect("lower")
+                    .decl,
+            )
+        };
+
+        let (
+            _,
+            unit_ty,
+            usize_ty,
+            bool_ty,
+            ref_str_ty,
+            string_ty,
+            ref_string_ty,
+            ref_mut_string_ty,
+        ) = build_interns();
+
+        // 1. Constructors & mutators emit ZERO `cap` writes when `string_capacity_observed == false`.
+        for (op, args, res) in [
+            (StandardOperation::NativeStrNew, vec![], string_ty),
+            (
+                StandardOperation::NativeStrWithCapacity,
+                vec![usize_ty],
+                string_ty,
+            ),
+            (
+                StandardOperation::NativeStrFromStr,
+                vec![ref_str_ty],
+                string_ty,
+            ),
+            (
+                StandardOperation::NativeStrCloneFrom,
+                vec![ref_mut_string_ty, ref_string_ty],
+                unit_ty,
+            ),
+            (
+                StandardOperation::NativeStrShrinkTo,
+                vec![ref_mut_string_ty, usize_ty],
+                unit_ty,
+            ),
+            (
+                StandardOperation::StrToLowercase,
+                vec![ref_str_ty],
+                string_ty,
+            ),
+        ] {
+            let host_fast = lower_single(
+                op,
+                args.clone(),
+                res,
+                crate::lower::StrWireRepr::HostUtf16,
+                false,
+            );
+            assert!(
+                !host_fast.contains("cap:") && !host_fast.contains(".cap"),
+                "{op:?} (HostUtf16, track_cap=false) must emit zero cap properties:\n{host_fast}"
+            );
+            assert!(
+                !host_fast.contains("bstr_in") && !host_fast.contains("_bstr_is_ascii"),
+                "{op:?} (HostUtf16) must not call bstr_in/_bstr_is_ascii:\n{host_fast}"
+            );
+
+            let bytes_fast = lower_single(
+                op,
+                args.clone(),
+                res,
+                crate::lower::StrWireRepr::Bytes,
+                false,
+            );
+            assert!(
+                !bytes_fast.contains("cap:") && !bytes_fast.contains(".cap"),
+                "{op:?} (Bytes, track_cap=false) must emit zero cap properties:\n{bytes_fast}"
+            );
+
+            let tracked = lower_single(op, args, res, crate::lower::StrWireRepr::Bytes, true);
+            assert!(
+                tracked.contains("cap")
+                    || tracked.contains("nstr_with_cap")
+                    || tracked.contains("nstr_grow")
+                    || tracked.contains("nstr_shrink"),
+                "{op:?} (track_cap=true) must still track capacity:\n{tracked}"
+            );
+        }
+
+        // 2. `NativeStrLen`: HostUtf16 general -> `__rt.utf8_byte_len`, Bytes -> `.s.length`.
+        let host_len = lower_single(
+            StandardOperation::NativeStrLen,
+            vec![ref_string_ty],
+            usize_ty,
+            crate::lower::StrWireRepr::HostUtf16,
+            false,
+        );
+        assert!(
+            host_len.contains("__rt.utf8_byte_len("),
+            "HostUtf16 NativeStrLen must compute exact UTF-8 byte length:\n{host_len}"
+        );
+        let bytes_len = lower_single(
+            StandardOperation::NativeStrLen,
+            vec![ref_string_ty],
+            usize_ty,
+            crate::lower::StrWireRepr::Bytes,
+            false,
+        );
+        assert!(
+            bytes_len.contains(".s.length") && !bytes_len.contains("utf8_byte_len"),
+            "Bytes NativeStrLen must read .s.length directly:\n{bytes_len}"
+        );
+
+        // 3. `NativeStrLen` used solely in `len == 0` empty check lowers directly to `.s.length` in HostUtf16.
+        let (mut interns, ..) = build_interns();
+        let sym = interns.intern_str("nstr_len");
+        let empty_func = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 42,
+                },
+                instantiation: 1,
+            },
+            sig: Signature {
+                arguments: vec![ref_string_ty],
+                result: bool_ty,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![
+                ValueDef {
+                    ty: ref_string_ty,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                },
+                ValueDef {
+                    ty: usize_ty,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                },
+                ValueDef {
+                    ty: usize_ty,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                },
+                ValueDef {
+                    ty: bool_ty,
+                    origin: OriginId(0),
+                    carrier: Carrier::Baseline,
+                },
+            ]),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0)],
+                plain_ops: vec![
+                    Op {
+                        result: Some(ValueId(1)),
+                        origin: OriginId(0),
+                        kind: OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: ItemId {
+                                    definition: DefinitionId {
+                                        crate_id: 2,
+                                        local_hash: 43,
+                                    },
+                                    instantiation: 1,
+                                },
+                                link_name: sym,
+                            },
+                            args: vec![ValueId(0)],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Standard(StandardOperation::NativeStrLen),
+                        },
+                    },
+                    Op {
+                        result: Some(ValueId(2)),
+                        origin: OriginId(0),
+                        kind: OpKind::Const(mires_object::jir::semantic::ConstTree::Scalar {
+                            bits: 0,
+                            width: IntWidth::W32,
+                        }),
+                    },
+                    Op {
+                        result: Some(ValueId(3)),
+                        origin: OriginId(0),
+                        kind: OpKind::Binary {
+                            op: mires_object::jir::semantic::BinaryOp::Eq,
+                            l: ValueId(1),
+                            r: ValueId(2),
+                            ty: usize_ty,
+                        },
+                    },
+                ],
+                term: RTerm::Return(Some(ValueId(3))),
+            }]),
+        };
+        let heap = HeapPlan::test_unregistered().with_string_capacity_observed(false);
+        let body = Body::Function(FnBody {
+            item: empty_func.item,
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
+            semantic: BodySemantic::Ordinary,
+            signature: empty_func.sig.clone(),
+        });
+        let summary = ItemSummary::synthetic_available(JsName::from("test_empty"), None);
+        let js_name = JsName::new("test_empty".to_owned());
+        let opts = crate::opts::Opts::default()
+            .with_optimizer(crate::opts::OptimizerConfig::on())
+            .with_profile(Some(Profile::ReleaseSpeed));
+        let items = host::ItemIndex::new();
+        let vtables = unsize::VtableIndex::new();
+        let plans = crate::lower::WholeProgramPlans {
+            items: &items,
+            drop_glue: host::EMPTY_DROP_GLUE,
+            vtables: &vtables,
+            byte_views: ByteViewPlan::ProxyFreeElideScalar,
+            heap: &heap,
+            track_panic_unwind: false,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let input = LowerInput {
+            name: &js_name,
+            summary: &summary,
+            body: crate::item::BodyRef::Decoded(&body),
+            origins: None,
+            interns: &interns,
+            table: &interns.types,
+            opts: &opts,
+            call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+            str_repr: crate::lower::StrWireRepr::HostUtf16,
+            origin_object: None,
+            plans: &plans,
+            ascii: None,
+        };
+        let verified = empty_func
+            .into_verified::<crate::jir::repr::AnyStage>(input.table)
+            .expect("valid test func");
+        let empty_js = jsast::stmt_to_string(
+            &crate::lower::lower_func_probe(&input, &verified)
+                .expect("lower")
+                .decl,
+        );
+        assert!(
+            empty_js.contains(".s.length") && !empty_js.contains("utf8_byte_len"),
+            "HostUtf16 NativeStrLen used only in == 0 must lower to .s.length without utf8_byte_len:\n{empty_js}"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end Unicode const-folding and ASCII fast-path Node test constructs Bytes and HostUtf16 fixtures"
+    )]
+    fn str_case_transforms_const_fold_unicode_and_accelerate_known_ascii() {
+        use std::collections::BTreeSet;
+
+        use mires_jir_ssa::repr::{Carrier, Func, Op, OpKind, RBlock, RCallee, RTerm, ValueDef};
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::interns::Interns;
+        use mires_object::jir::origin::{CallerLocation, OriginId};
+        use mires_object::jir::semantic::{
+            AbiSignature, Body, BodySemantic, CallSemantic, ConstTree, DefinitionId, FnBody,
+            ItemId, Signature,
+        };
+        use mires_object::jir::summary::ItemSummary;
+        use mires_object::jir::types::{
+            FieldDescriptor, FieldKey, IntWidth, JsFacts, LayoutFacts, StructCandidate,
+            TypeDescriptor, TypeKind,
+        };
+        use mires_object::opts::Profile;
+
+        use crate::analysis::ascii::FuncAsciiFacts;
+        use crate::analysis::byte_views::ByteViewPlan;
+        use crate::analysis::heap::HeapPlan;
+        use crate::item::JsName;
+        use crate::lower::js::{host, unsize};
+        use crate::lower::LowerInput;
+
+        let mk_desc = |id: u128, kind: TypeKind, size: u64, is_indirect: bool| TypeDescriptor {
+            id: TypeId(id),
+            name: None,
+            kind,
+            layout: LayoutFacts::sized(size, std::num::NonZeroU64::new(1).unwrap()),
+            js: JsFacts {
+                is_indirect,
+                ..JsFacts::plain(TypeId(id))
+            },
+        };
+        let build_interns = || {
+            let mut interns = Interns::new();
+            let s_name = interns.intern_str("String");
+            let len_key = interns.intern_str("len");
+            let usize_ty = TypeId(1);
+            let str_ty = TypeId(2);
+            let ref_str_ty = TypeId(3);
+            let string_ty = TypeId(4);
+            let ref_string_ty = TypeId(5);
+            interns.types.insert(mk_desc(
+                1,
+                TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W32,
+                },
+                4,
+                false,
+            ));
+            interns.types.insert(mk_desc(2, TypeKind::Str, 0, true));
+            interns.types.insert(mk_desc(
+                3,
+                TypeKind::Reference {
+                    pointee: str_ty,
+                    mutable: false,
+                },
+                8,
+                false,
+            ));
+            let mut str_desc = mk_desc(
+                4,
+                TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 71,
+                    },
+                    args: Vec::new(),
+                    abi: mires_object::jir::types::NominalAbi::Rust,
+                    boundary: mires_object::jir::types::PinnedBoundary::None,
+                    kind: mires_object::jir::types::AdtKind::Struct {
+                        name: s_name,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(len_key),
+                            ty: usize_ty,
+                            offset: 0,
+                        }]),
+                        meta: mires_object::jir::types::StructMeta::default(),
+                    },
+                },
+                12,
+                true,
+            );
+            str_desc.struct_meta_mut().unwrap().candidate = StructCandidate::String;
+            interns.types.insert(str_desc);
+            interns.types.insert(mk_desc(
+                5,
+                TypeKind::Reference {
+                    pointee: string_ty,
+                    mutable: false,
+                },
+                4,
+                false,
+            ));
+            (interns, ref_str_ty, string_ty, ref_string_ty)
+        };
+
+        let lower_const_op = |fn_name: &str,
+                              op: StandardOperation,
+                              lit: &str,
+                              str_repr: crate::lower::StrWireRepr|
+         -> String {
+            let (mut interns, ref_str_ty, string_ty, _) = build_interns();
+            let sym = interns.intern_str("str_case_op");
+            let lit_id = interns.intern_str(lit);
+            let func = Func {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 9,
+                        local_hash: 72,
+                    },
+                    instantiation: 1,
+                },
+                sig: Signature {
+                    arguments: Vec::new(),
+                    result: string_ty,
+                    abi: AbiSignature::default(),
+                },
+                cells: IndexVec::new(),
+                values: IndexVec::from(vec![
+                    ValueDef {
+                        ty: ref_str_ty,
+                        origin: OriginId(0),
+                        carrier: Carrier::Baseline,
+                    },
+                    ValueDef {
+                        ty: string_ty,
+                        origin: OriginId(0),
+                        carrier: Carrier::Baseline,
+                    },
+                ]),
+                blocks: IndexVec::from(vec![RBlock {
+                    params: Vec::new(),
+                    plain_ops: vec![
+                        Op {
+                            result: Some(ValueId(0)),
+                            origin: OriginId(0),
+                            kind: OpKind::Const(ConstTree::Reference(Box::new(ConstTree::Str(
+                                lit_id,
+                            )))),
+                        },
+                        Op {
+                            result: Some(ValueId(1)),
+                            origin: OriginId(0),
+                            kind: OpKind::Call {
+                                callee: RCallee::Direct {
+                                    item: ItemId {
+                                        definition: DefinitionId {
+                                            crate_id: 2,
+                                            local_hash: 73,
+                                        },
+                                        instantiation: 1,
+                                    },
+                                    link_name: sym,
+                                },
+                                args: vec![ValueId(0)],
+                                track_caller: CallerLocation::None,
+                                semantic: CallSemantic::Standard(op),
+                            },
+                        },
+                    ],
+                    term: RTerm::Return(Some(ValueId(1))),
+                }]),
+            };
+            let heap = HeapPlan::test_unregistered().with_string_capacity_observed(false);
+            let body = Body::Function(FnBody {
+                item: func.item,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+                signature: func.sig.clone(),
+            });
+            let js_name = JsName::new(fn_name.to_owned());
+            let summary = ItemSummary::synthetic_available(js_name.clone(), None);
+            let opts = crate::opts::Opts::default()
+                .with_optimizer(crate::opts::OptimizerConfig::on())
+                .with_profile(Some(Profile::ReleaseSpeed));
+            let items = host::ItemIndex::new();
+            let vtables = unsize::VtableIndex::new();
+            let plans = crate::lower::WholeProgramPlans {
+                items: &items,
+                drop_glue: host::EMPTY_DROP_GLUE,
+                vtables: &vtables,
+                byte_views: ByteViewPlan::ProxyFreeElideScalar,
+                heap: &heap,
+                track_panic_unwind: false,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            let input = LowerInput {
+                name: &js_name,
+                summary: &summary,
+                body: crate::item::BodyRef::Decoded(&body),
+                origins: None,
+                interns: &interns,
+                table: &interns.types,
+                opts: &opts,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                str_repr,
+                origin_object: None,
+                plans: &plans,
+                ascii: None,
+            };
+            let verified = func
+                .into_verified::<crate::jir::repr::AnyStage>(input.table)
+                .expect("valid test func");
+            jsast::stmt_to_string(
+                &crate::lower::lower_func_probe(&input, &verified)
+                    .expect("lower")
+                    .decl,
+            )
+        };
+
+        // 1. Unicode edge cases const-fold to exact Rust to_lowercase / to_uppercase / to_ascii_lowercase.
+        let mut js_fns = Vec::new();
+        for (idx, (op, input_s, expected_s)) in [
+            (StandardOperation::StrToLowercase, "İ", "i\u{0307}"),
+            (StandardOperation::StrToLowercase, "Σ", "σ"),
+            (StandardOperation::StrToLowercase, "ΟΔΥΣΣΕΥΣ", "οδυσσευς"),
+            (StandardOperation::StrToLowercase, "ẞ", "ß"),
+            (StandardOperation::StrToUppercase, "ß", "SS"),
+            (StandardOperation::StrToLowercase, "É", "é"),
+            (StandardOperation::NativeStrToAsciiLowercase, "ÉAbC", "Éabc"),
+            (StandardOperation::NativeStrToAsciiUppercase, "éaBc", "éABC"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let host_fn = format!("cf_host_{idx}");
+            let bytes_fn = format!("cf_bytes_{idx}");
+            let host_js =
+                lower_const_op(&host_fn, *op, input_s, crate::lower::StrWireRepr::HostUtf16);
+            let bytes_js =
+                lower_const_op(&bytes_fn, *op, input_s, crate::lower::StrWireRepr::Bytes);
+            assert!(
+                !host_js.contains("toLowerCase")
+                    && !host_js.contains("toUpperCase")
+                    && !host_js.contains("bstr_")
+                    && !host_js.contains("nstr_ascii"),
+                "const {op:?}({input_s:?}) in HostUtf16 must fold to literal:\n{host_js}"
+            );
+            assert!(
+                !bytes_js.contains("toLowerCase")
+                    && !bytes_js.contains("toUpperCase")
+                    && !bytes_js.contains("bstr_")
+                    && !bytes_js.contains("nstr_ascii"),
+                "const {op:?}({input_s:?}) in Bytes must fold to literal:\n{bytes_js}"
+            );
+            let exp_bytes = crate::lower::bstr::byte_string(expected_s);
+            js_fns.push(format!(
+                "{host_js}\n{bytes_js}\n\
+                 assert.strictEqual({host_fn}().s, {exp_host:?});\n\
+                 assert.strictEqual({bytes_fn}().s, {exp_bytes:?});\n",
+                exp_host = expected_s,
+            ));
+        }
+
+        // 2. Dynamic `Bytes` mode: known ASCII via `NativeStrAsStr` uses direct `.toLowerCase()`,
+        //    unknown ASCII calls `__rt.bstr_to_lowercase`, and `NativeStrToAsciiLowercase` in
+        //    `HostUtf16` with unknown ASCII MUST still call `__rt.nstr_ascii_lower` (never `.toLowerCase()`!).
+        let lower_dyn_via_as_str = |op: StandardOperation,
+                                    str_repr: crate::lower::StrWireRepr,
+                                    mark_ascii: bool|
+         -> String {
+            let (mut interns, ref_str_ty, string_ty, ref_string_ty) = build_interns();
+            let sym_as = interns.intern_str("as_str");
+            let sym_op = interns.intern_str("case_op");
+            let func = Func {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 9,
+                        local_hash: 74,
+                    },
+                    instantiation: 1,
+                },
+                sig: Signature {
+                    arguments: vec![ref_string_ty],
+                    result: string_ty,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                },
+                cells: IndexVec::new(),
+                values: IndexVec::from(vec![
+                    ValueDef {
+                        ty: ref_string_ty,
+                        origin: OriginId(0),
+                        carrier: Carrier::Baseline,
+                    },
+                    ValueDef {
+                        ty: ref_str_ty,
+                        origin: OriginId(0),
+                        carrier: Carrier::Baseline,
+                    },
+                    ValueDef {
+                        ty: ref_str_ty,
+                        origin: OriginId(0),
+                        carrier: Carrier::Baseline,
+                    },
+                    ValueDef {
+                        ty: string_ty,
+                        origin: OriginId(0),
+                        carrier: Carrier::Baseline,
+                    },
+                ]),
+                blocks: IndexVec::from(vec![RBlock {
+                    params: vec![ValueId(0)],
+                    plain_ops: vec![
+                        Op {
+                            result: Some(ValueId(1)),
+                            origin: OriginId(0),
+                            kind: OpKind::Call {
+                                callee: RCallee::Direct {
+                                    item: ItemId {
+                                        definition: DefinitionId {
+                                            crate_id: 2,
+                                            local_hash: 75,
+                                        },
+                                        instantiation: 1,
+                                    },
+                                    link_name: sym_as,
+                                },
+                                args: vec![ValueId(0)],
+                                track_caller: CallerLocation::None,
+                                semantic: CallSemantic::Standard(StandardOperation::NativeStrAsStr),
+                            },
+                        },
+                        Op {
+                            result: Some(ValueId(2)),
+                            origin: OriginId(0),
+                            kind: OpKind::Copy(ValueId(1)),
+                        },
+                        Op {
+                            result: Some(ValueId(3)),
+                            origin: OriginId(0),
+                            kind: OpKind::Call {
+                                callee: RCallee::Direct {
+                                    item: ItemId {
+                                        definition: DefinitionId {
+                                            crate_id: 2,
+                                            local_hash: 76,
+                                        },
+                                        instantiation: 1,
+                                    },
+                                    link_name: sym_op,
+                                },
+                                args: vec![ValueId(2)],
+                                track_caller: CallerLocation::None,
+                                semantic: CallSemantic::Standard(op),
+                            },
+                        },
+                    ],
+                    term: RTerm::Return(Some(ValueId(3))),
+                }]),
+            };
+            let heap = HeapPlan::test_unregistered().with_string_capacity_observed(false);
+            let body = Body::Function(FnBody {
+                item: func.item,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+                signature: func.sig.clone(),
+            });
+            let js_name = JsName::new("dyn_case".to_owned());
+            let summary = ItemSummary::synthetic_available(js_name.clone(), None);
+            let opts = crate::opts::Opts::default()
+                .with_optimizer(crate::opts::OptimizerConfig::on())
+                .with_profile(Some(Profile::ReleaseSpeed));
+            let items = host::ItemIndex::new();
+            let vtables = unsize::VtableIndex::new();
+            let plans = crate::lower::WholeProgramPlans {
+                items: &items,
+                drop_glue: host::EMPTY_DROP_GLUE,
+                vtables: &vtables,
+                byte_views: ByteViewPlan::ProxyFreeElideScalar,
+                heap: &heap,
+                track_panic_unwind: false,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            let known_set = BTreeSet::from([ValueId(0)]);
+            let func_ascii = FuncAsciiFacts {
+                known: mark_ascii.then_some(&known_set),
+                ..FuncAsciiFacts::default()
+            };
+            let input = LowerInput {
+                name: &js_name,
+                summary: &summary,
+                body: crate::item::BodyRef::Decoded(&body),
+                origins: None,
+                interns: &interns,
+                table: &interns.types,
+                opts: &opts,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                str_repr,
+                origin_object: None,
+                plans: &plans,
+                ascii: Some(func_ascii),
+            };
+            let verified = func
+                .into_verified::<crate::jir::repr::AnyStage>(input.table)
+                .expect("valid test func");
+            jsast::stmt_to_string(
+                &crate::lower::lower_func_probe(&input, &verified)
+                    .expect("lower")
+                    .decl,
+            )
+        };
+
+        let bytes_known_ascii = lower_dyn_via_as_str(
+            StandardOperation::StrToLowercase,
+            crate::lower::StrWireRepr::Bytes,
+            true,
+        );
+        assert!(
+            bytes_known_ascii.contains(".toLowerCase()")
+                && !bytes_known_ascii.contains("bstr_to_lowercase"),
+            "Bytes StrToLowercase on Copy(NativeStrAsStr(known_ascii)) must emit direct .toLowerCase():\n{bytes_known_ascii}"
+        );
+        let bytes_unknown = lower_dyn_via_as_str(
+            StandardOperation::StrToLowercase,
+            crate::lower::StrWireRepr::Bytes,
+            false,
+        );
+        assert!(
+            bytes_unknown.contains("bstr_to_lowercase"),
+            "Bytes StrToLowercase on unknown string MUST keep bstr_to_lowercase:\n{bytes_unknown}"
+        );
+        let host_ascii_unknown = lower_dyn_via_as_str(
+            StandardOperation::NativeStrToAsciiLowercase,
+            crate::lower::StrWireRepr::HostUtf16,
+            false,
+        );
+        assert!(
+            host_ascii_unknown.contains("nstr_ascii_lower")
+                && !host_ascii_unknown.contains(".toLowerCase()"),
+            "HostUtf16 NativeStrToAsciiLowercase on unknown string MUST keep nstr_ascii_lower (cannot lowercase non-ASCII):\n{host_ascii_unknown}"
+        );
+        let host_ascii_known = lower_dyn_via_as_str(
+            StandardOperation::NativeStrToAsciiLowercase,
+            crate::lower::StrWireRepr::HostUtf16,
+            true,
+        );
+        assert!(
+            host_ascii_known.contains(".toLowerCase()")
+                && !host_ascii_known.contains("nstr_ascii_lower"),
+            "NativeStrToAsciiLowercase on proven ASCII must emit direct .toLowerCase():\n{host_ascii_known}"
+        );
+
+        let script = format!(
+            "'use strict';\nconst assert = require('node:assert/strict');\n{}",
+            js_fns.join("\n")
+        );
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node must execute");
+        assert!(
+            out.status.success(),
+            "Node Unicode case const-folding test failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
         );
     }
 }

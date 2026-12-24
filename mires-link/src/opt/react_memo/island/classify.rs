@@ -1963,7 +1963,7 @@ impl<'a> ForeignUseAuditor<'a> {
                 }
             }
             HostIntrinsic::StrictEq | HostIntrinsic::IsUndefined | HostIntrinsic::IsNull => {}
-            HostIntrinsic::RawToJs => {
+            HostIntrinsic::RawToJs | HostIntrinsic::OpaqueToJs => {
                 if let Some(res) = op.result {
                     if !is_used_only_in_memo_cache_stores(self.func, self.interns, self.du, res) {
                         self.result.set(ForeignAuditResult::HAS_UNSAFE_FOREIGN);

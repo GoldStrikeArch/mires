@@ -1466,10 +1466,13 @@ fn coalesce_disjoint_locals_inner(
     } else {
         HashMap::new()
     };
+    let mut changed = false;
     if !rename.is_empty() || !cands.unused_decls.is_empty() {
         apply_renames_and_prune(body, cands.prefix_end, &rename, &cands.unused_decls);
-        true
-    } else {
-        false
+        changed = true;
     }
+    if super::dce_copy::collapse_overwritten_ephemeral_rt_box(params, body) {
+        changed = true;
+    }
+    changed
 }

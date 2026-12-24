@@ -3130,6 +3130,18 @@ fn raw_single_field_cast_std_ops_offset0_only_and_copy_maps_soundness() {
         StdOpArgAddrMode::NoAddrNoRet
     );
     assert_eq!(
+        std_op_addr_free_arg_mode(S::RcPtrEq, 0),
+        StdOpArgAddrMode::NoAddrNoRet
+    );
+    assert_eq!(
+        std_op_addr_free_arg_mode(S::RcPtrEq, 1),
+        StdOpArgAddrMode::NoAddrNoRet
+    );
+    assert_eq!(
+        std_op_addr_free_arg_mode(S::RcPtrEq, 2),
+        StdOpArgAddrMode::MayObserveOrEscape
+    );
+    assert_eq!(
         std_op_addr_free_arg_mode(S::RwLockReadGuardDeref, 0),
         StdOpArgAddrMode::NoAddrMayRet
     );
@@ -3532,4 +3544,316 @@ fn raw_single_field_cast_std_ops_offset0_only_and_copy_maps_soundness() {
         Some(true)
     );
     assert!(dst.std_crate_ids().contains(&777));
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies host intrinsic addr-free table and end-to-end collector across map, marker, and block payloads"
+)]
+fn host_intrinsic_addr_free_allows_map_and_predicates_and_fails_closed() {
+    use mires_marker_abi::host::{HostIntrinsic as H, MapIntrinsic as Map};
+    use mires_object::jir::interns::BytesId;
+    use mires_object::jir::semantic::HostPayload;
+
+    // 1. Direct table checks across map intrinsics, predicates, byte crossings, and fail-closed ops.
+    assert_eq!(
+        host_intrinsic_addr_free_arg_mode(H::Map(Map::Len), 0),
+        StdOpArgAddrMode::NoAddrNoRet
+    );
+    assert_eq!(
+        host_intrinsic_addr_free_arg_mode(H::Map(Map::Has), 1),
+        StdOpArgAddrMode::NoAddrNoRet
+    );
+    assert_eq!(
+        host_intrinsic_addr_free_arg_mode(H::Map(Map::Del), 1),
+        StdOpArgAddrMode::NoAddrNoRet
+    );
+    assert_eq!(
+        host_intrinsic_addr_free_arg_mode(H::Map(Map::TryGet), 1),
+        StdOpArgAddrMode::NoAddrNoRet
+    );
+    assert_eq!(
+        host_intrinsic_addr_free_arg_mode(H::Map(Map::TryGetMut), 1),
+        StdOpArgAddrMode::NoAddrNoRet
+    );
+    assert_eq!(
+        host_intrinsic_addr_free_arg_mode(H::Map(Map::Set), 0),
+        StdOpArgAddrMode::NoAddrNoRet
+    );
+    assert_eq!(
+        host_intrinsic_addr_free_arg_mode(H::Map(Map::Set), 1),
+        StdOpArgAddrMode::NoAddrNoRet
+    );
+    assert_eq!(
+        host_intrinsic_addr_free_arg_mode(H::Map(Map::Set), 2),
+        StdOpArgAddrMode::MayObserveOrEscape
+    );
+    assert_eq!(
+        host_intrinsic_addr_free_arg_mode(H::IsNull, 0),
+        StdOpArgAddrMode::NoAddrNoRet
+    );
+    assert_eq!(
+        host_intrinsic_addr_free_arg_mode(H::Uint8ArrayFromBytes, 0),
+        StdOpArgAddrMode::NoAddrNoRet
+    );
+    assert_eq!(
+        host_intrinsic_addr_free_arg_mode(H::Uint8ArrayIntoBytes, 1),
+        StdOpArgAddrMode::NoAddrNoRet
+    );
+    for fail_closed in [
+        H::StrictEq,
+        H::Invoke,
+        H::Construct,
+        H::BoxNew,
+        H::RawToJs,
+        H::RawFromJs,
+        H::OpaqueToJs,
+        H::OpaqueFromJs,
+        H::ObjLit,
+        H::Erase,
+    ] {
+        assert_eq!(
+            host_intrinsic_addr_free_arg_mode(fail_closed, 0),
+            StdOpArgAddrMode::MayObserveOrEscape,
+            "{fail_closed:?} must fail closed"
+        );
+    }
+
+    // 2. End-to-end collector checks on `HostPayload::Map`, `HostPayload::Marker`, and
+    //    `HostPayload::Block`.
+    let mut interns = Interns::default();
+    let s_try_get = interns.intern_str("try_get");
+    let s_set = interns.intern_str("set");
+    let s_rawtojs = interns.intern_str("mires.host.rawtojs");
+    let s_u8from = interns.intern_str("mires.host.u8arrayfrombytes");
+    let s_callee = interns.intern_str("host_callee");
+
+    let t_unit = TypeId(1);
+    let t_u32 = TypeId(2);
+    let t_ref_u32 = TypeId(3);
+    let sized = |sz: u64, al: u64| LayoutFacts::sized(sz, NonZeroU64::new(al).unwrap());
+    let mk_ty = |id, kind, sz, shape| TypeDescriptor {
+        id,
+        name: None,
+        kind,
+        layout: sized(sz, sz.max(1)),
+        js: JsFacts {
+            is_indirect: false,
+            shape,
+            ..JsFacts::plain(id)
+        },
+    };
+    interns.types.insert(mk_ty(
+        t_unit,
+        TypeKind::Tuple(Vec::new()),
+        0,
+        JsShape::Plain,
+    ));
+    interns.types.insert(mk_ty(
+        t_u32,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        4,
+        JsShape::Int(IntFacts {
+            signed: false,
+            width: IntWidth::W32,
+        }),
+    ));
+    interns.types.insert(mk_ty(
+        t_ref_u32,
+        TypeKind::Reference {
+            pointee: t_u32,
+            mutable: false,
+        },
+        4,
+        JsShape::Pointer(PointerForm::Slot),
+    ));
+    let interns = Arc::new(interns);
+    let direct_callee = RCallee::Direct {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 7,
+                local_hash: 999,
+            },
+            instantiation: 0,
+        },
+        link_name: s_callee,
+    };
+
+    // (a) `map_try_get(raw, key: &u32)` via `HostPayload::Map`: `param 1` (`key`) is addr-free.
+    let f_map_get = mk_fn(
+        801,
+        vec![t_u32, t_ref_u32],
+        t_unit,
+        vec![],
+        vec![vdef(t_u32), vdef(t_ref_u32), vdef(t_unit)],
+        vec![Op {
+            result: Some(ValueId(2)),
+            kind: OpKind::Call {
+                callee: direct_callee,
+                args: vec![ValueId(0), ValueId(1)],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Map { marker: s_try_get }),
+            },
+            origin: O,
+        }],
+        RTerm::Return(None),
+    );
+    // (b) `map_set(raw, key: &u32, val: &u32)`: `param 1` (`key`) is addr-free, `param 2` (`val`) escapes.
+    let f_map_set = mk_fn(
+        802,
+        vec![t_u32, t_ref_u32, t_ref_u32],
+        t_unit,
+        vec![],
+        vec![vdef(t_u32), vdef(t_ref_u32), vdef(t_ref_u32), vdef(t_unit)],
+        vec![Op {
+            result: Some(ValueId(3)),
+            kind: OpKind::Call {
+                callee: direct_callee,
+                args: vec![ValueId(0), ValueId(1), ValueId(2)],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Map { marker: s_set }),
+            },
+            origin: O,
+        }],
+        RTerm::Return(None),
+    );
+    // (c) `mires.host.u8arrayfrombytes(p)` via `HostPayload::Marker`: `param 0` is addr-free.
+    let f_u8_from = mk_fn(
+        803,
+        vec![t_ref_u32],
+        t_unit,
+        vec![],
+        vec![vdef(t_ref_u32), vdef(t_unit)],
+        vec![Op {
+            result: Some(ValueId(1)),
+            kind: OpKind::Call {
+                callee: direct_callee,
+                args: vec![ValueId(0)],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Marker {
+                    section: s_u8from,
+                    def: DefinitionId {
+                        crate_id: 7,
+                        local_hash: 880,
+                    },
+                    helpers: Vec::new(),
+                }),
+            },
+            origin: O,
+        }],
+        RTerm::Return(None),
+    );
+    // (d) `mires.host.rawtojs(p)` fails closed: `param 0` NOT addr-free.
+    let f_rawtojs = mk_fn(
+        804,
+        vec![t_ref_u32],
+        t_unit,
+        vec![],
+        vec![vdef(t_ref_u32), vdef(t_unit)],
+        vec![Op {
+            result: Some(ValueId(1)),
+            kind: OpKind::Call {
+                callee: direct_callee,
+                args: vec![ValueId(0)],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Marker {
+                    section: s_rawtojs,
+                    def: DefinitionId {
+                        crate_id: 7,
+                        local_hash: 881,
+                    },
+                    helpers: Vec::new(),
+                }),
+            },
+            origin: O,
+        }],
+        RTerm::Return(None),
+    );
+    // (e) `HostPayload::Block` fails closed: `param 0` NOT addr-free.
+    let f_host_block = mk_fn(
+        805,
+        vec![t_ref_u32],
+        t_unit,
+        vec![],
+        vec![vdef(t_ref_u32), vdef(t_unit)],
+        vec![Op {
+            result: Some(ValueId(1)),
+            kind: OpKind::Call {
+                callee: direct_callee,
+                args: vec![ValueId(0)],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Block(BytesId(0))),
+            },
+            origin: O,
+        }],
+        RTerm::Return(None),
+    );
+
+    let entries = [
+        (
+            JsName::from("host_map_get"),
+            mk_item("host_map_get", interns.clone(), 801),
+            f_map_get,
+        ),
+        (
+            JsName::from("host_map_set"),
+            mk_item("host_map_set", interns.clone(), 802),
+            f_map_set,
+        ),
+        (
+            JsName::from("host_u8_from"),
+            mk_item("host_u8_from", interns.clone(), 803),
+            f_u8_from,
+        ),
+        (
+            JsName::from("host_rawtojs"),
+            mk_item("host_rawtojs", interns.clone(), 804),
+            f_rawtojs,
+        ),
+        (
+            JsName::from("host_block"),
+            mk_item("host_block", interns.clone(), 805),
+            f_host_block,
+        ),
+    ];
+    let refs: Vec<(&JsName, &LinkItem, &Func, &Interns)> = entries
+        .iter()
+        .map(|(n, it, f)| (n, it, f, interns.as_ref()))
+        .collect();
+    let solved = compute_addr_free_ref_params(&refs);
+
+    assert_eq!(
+        solved.lookup("host_map_get", 1),
+        StdOpArgAddrMode::NoAddrNoRet,
+        "mires.map.try_get key arg 1 must be addr-free no-ret"
+    );
+    assert_eq!(
+        solved.lookup("host_map_set", 1),
+        StdOpArgAddrMode::NoAddrNoRet,
+        "mires.map.set key arg 1 must be addr-free no-ret"
+    );
+    assert_eq!(
+        solved.lookup("host_map_set", 2),
+        StdOpArgAddrMode::MayObserveOrEscape,
+        "mires.map.set value arg 2 stores into map and MUST fail closed"
+    );
+    assert_eq!(
+        solved.lookup("host_u8_from", 0),
+        StdOpArgAddrMode::NoAddrNoRet,
+        "mires.host.u8arrayfrombytes byte-slice arg 0 must be addr-free no-ret"
+    );
+    assert_eq!(
+        solved.lookup("host_rawtojs", 0),
+        StdOpArgAddrMode::MayObserveOrEscape,
+        "mires.host.rawtojs must fail closed"
+    );
+    assert_eq!(
+        solved.lookup("host_block", 0),
+        StdOpArgAddrMode::MayObserveOrEscape,
+        "HostPayload::Block must fail closed"
+    );
 }

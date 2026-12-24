@@ -7,6 +7,8 @@
 //! directly across collection call boundaries while deferring physical key encoding (`HostUtf16`
 //! vs `Bytes` vs `FatSlice`, `NativeString` vs baseline) to Phase C.
 
+use std::collections::BTreeSet;
+
 use mires_jir_ssa::repr::{
     BlockTarget, Carrier, CarrierPolicy, FuncBuilder, NativeMapAction, NativeMapKey, NativeMapMeta,
     NativeMapOp, NativeMapStorage, OpKind, PreAbi, RBlockId, RTerm, SwitchCase, ValueId,
@@ -19,9 +21,9 @@ use mires_object::jir::types::{TypeDescriptor, TypeId, TypeKind, TypeTable};
 use crate::lower::semantic_ops::{slot_type, type_get, LowerCx, SignatureSlot};
 
 use super::classify::{
-    collection_kind_of, collection_ty_from_sig, validate_collection_desc, KeyKind,
+    collection_kind_of, collection_ty_from_sig, validate_collection_desc_with_proofs, KeyKind,
 };
-use super::{MapLowerConfig, MapOp, MapStorage, NativeCollectionKind};
+use super::{MapLowerConfig, MapOp, MapProofs, MapStorage, NativeCollectionKind};
 
 const NO_ORIGIN: OriginId = OriginId(0);
 
@@ -80,6 +82,7 @@ fn build_meta(
             preserve_key: cfg.preserve_key,
             is_btree_str,
         },
+        (_, MapStorage::Tier1I64 { .. } | MapStorage::NestedStrMap { .. }) => return None,
     };
     let checks_hash_capacity = matches!(
         kind,
@@ -118,6 +121,7 @@ fn emit_ssa_lookup_key(
     let q_ty = table.peeled(pointee);
     let q_desc = table.get(q_ty)?;
     match k_kind {
+        KeyKind::StrPair { .. } => None,
         KeyKind::Primitive => {
             if q_ty != k_desc.id {
                 return None;
@@ -270,6 +274,7 @@ fn emit_ssa_owned_key(
     }
     let preserve_orig = arg.preserve.then_some(arg.val);
     match k_kind {
+        KeyKind::StrPair { .. } => None,
         KeyKind::Primitive => Some(NativeMapKey::Direct {
             val: arg.val,
             is_bool: k_desc.kind == TypeKind::Bool,
@@ -350,10 +355,6 @@ fn emit_ssa_map_recv(
 ///
 /// Returns `None` for operations that remain on `NativeBody` (iterators, `Clone`, `Entry`,
 /// `GetKeyValue`, `RemoveEntry`, or `Clear`/`Drop` requiring an element drop-glue loop).
-#[expect(
-    clippy::too_many_lines,
-    reason = "single exhaustive MapOp to typed OpKind::NativeMap SSA body builder"
-)]
 pub(crate) fn try_build_ssa_op(
     item_id: ItemId,
     cx: &LowerCx<'_>,
@@ -362,6 +363,39 @@ pub(crate) fn try_build_ssa_op(
     storage: MapStorage,
     cfg: MapLowerConfig,
 ) -> Option<VerifiedFunc<PreAbi>> {
+    try_build_ssa_op_with_proofs(
+        item_id,
+        cx,
+        kind,
+        op,
+        storage,
+        cfg,
+        &BTreeSet::new(),
+        &MapProofs::default(),
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "single exhaustive MapOp to typed OpKind::NativeMap SSA body builder"
+)]
+pub(crate) fn try_build_ssa_op_with_proofs(
+    item_id: ItemId,
+    cx: &LowerCx<'_>,
+    kind: NativeCollectionKind,
+    op: MapOp,
+    storage: MapStorage,
+    cfg: MapLowerConfig,
+    committed_rcfree: &BTreeSet<TypeId>,
+    proofs: &MapProofs,
+) -> Option<VerifiedFunc<PreAbi>> {
+    if matches!(
+        storage,
+        MapStorage::Tier1I64 { .. } | MapStorage::NestedStrMap { .. }
+    ) {
+        return None;
+    }
     // Only lift core collection ops; `Clear`/`Drop` with non-trivial element drop glues stay on
     // `NativeBody`'s try/catch drop-guard loop.
     match op {
@@ -384,7 +418,13 @@ pub(crate) fn try_build_ssa_op(
     }
 
     let (map_ty, _) = collection_ty_from_sig(cx, op).ok()?;
-    let validated = validate_collection_desc(cx, kind, map_ty).ok()?;
+    let validated =
+        validate_collection_desc_with_proofs(cx, kind, map_ty, committed_rcfree, proofs).ok()?;
+    if validated.newtype_wrapper_prop().is_some()
+        || matches!(validated.k_kind, KeyKind::StrPair { .. })
+    {
+        return None;
+    }
     // Preserve unpeeled `#[repr(transparent)]` `HostHashMap` identity while still peeling
     // transparent wrappers around `BTreeMap` / `StdHashMap` / `StdHashSet`, matching
     // `plan::native_types::audit` and `baked_native_map_meta`.

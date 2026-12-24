@@ -63,6 +63,7 @@ pub(super) fn rewrite_subset_interns(
     if plan.decisions.is_empty()
         && plan.newtype_erasures.is_empty()
         && plan.immutable_int_tag_enums.is_empty()
+        && plan.immutable_structs.is_empty()
         && !plan.has_synthesized_items()
     {
         return;
@@ -119,6 +120,7 @@ fn rewrite_shared_interns_inner(
                 &plan.newtype_erasures,
                 &plan.decisions,
                 &plan.immutable_int_tag_enums,
+                &plan.immutable_structs,
                 sentinel_str,
                 err_box_str,
             );
@@ -501,9 +503,12 @@ fn rewrite_const_tree(
 #[derive(Default)]
 struct TableDecisionBuckets {
     fieldless_int_tags: Vec<(TypeId, SpecializedEnumRepr)>,
+    zero_niches: Vec<(TypeId, SpecializedEnumRepr)>,
+    tagged_ints: Vec<(TypeId, SpecializedEnumRepr)>,
     null_niches: Vec<(TypeId, SpecializedEnumRepr, TypeId)>,
     sentinel_niches: Vec<(TypeId, SpecializedEnumRepr, TypeId)>,
     err_boxes: Vec<(TypeId, SpecializedEnumRepr, TypeId, TypeId)>,
+    typeof_unions: Vec<(TypeId, SpecializedEnumRepr, Option<TypeId>)>,
     payload_int_tags: Vec<(TypeId, SpecializedEnumRepr)>,
 }
 
@@ -517,6 +522,12 @@ impl TableDecisionBuckets {
         {
             SpecializedEnumRepr::IntTag { fieldless: true } => {
                 out.fieldless_int_tags.push((id, repr));
+            }
+            SpecializedEnumRepr::ZeroNicheU32 { .. } => {
+                out.zero_niches.push((id, repr));
+            }
+            SpecializedEnumRepr::TaggedInt(_) => {
+                out.tagged_ints.push((id, repr));
             }
             SpecializedEnumRepr::NullNiche { some_variant, .. } => {
                 if let TypeKind::Adt {
@@ -577,6 +588,21 @@ impl TableDecisionBuckets {
                     }
                 }
             }
+            SpecializedEnumRepr::TypeofUnion(tu) => {
+                if let TypeKind::Adt {
+                    kind: AdtKind::Enum { variants, .. },
+                    ..
+                } = &desc.kind
+                {
+                    let obj_ty = tu.object_variant().and_then(|(ov, of)| {
+                        variants
+                            .get(ov)
+                            .and_then(|v| v.fields.get(of))
+                            .map(|f| f.ty)
+                    });
+                    out.typeof_unions.push((id, repr, obj_ty));
+                }
+            }
             SpecializedEnumRepr::IntTag { fieldless: false } => {
                 out.payload_int_tags.push((id, repr));
             }
@@ -598,14 +624,15 @@ impl TableDecisionBuckets {
     }
 }
 
-/// Applies `newtype_erasures`, `decisions`, and `immutable_int_tag_enums` to one `TypeTable`,
-/// cascading to transparent/pattern wrappers and references whose pointee transitioned from
-/// `is_indirect = true` to `false`.
+/// Applies `newtype_erasures`, `decisions`, `immutable_int_tag_enums`, and `immutable_structs` to
+/// one `TypeTable`, cascading to transparent/pattern wrappers and references whose pointee
+/// transitioned from `is_indirect = true` to `false`.
 fn apply_decisions_to_table(
     table: &mut TypeTable,
     newtype_erasures: &BTreeMap<TypeId, TransparentField>,
     decisions: &BTreeMap<TypeId, SpecializedEnumRepr>,
     immutable_int_tag_enums: &BTreeSet<TypeId>,
+    immutable_structs: &BTreeSet<TypeId>,
     sentinel_none: Option<&str>,
     err_box_ctor: Option<&str>,
 ) {
@@ -670,12 +697,27 @@ fn apply_decisions_to_table(
 
     let buckets = TableDecisionBuckets::collect(table, decisions);
 
-    // Pass 1a: `IntTag { fieldless: true }` first so `needs_clone` is false when `NullNiche` /
-    // `SentinelNiche` queries its payload.
-    for (id, repr) in buckets.fieldless_int_tags {
+    // Pass 1a: Primitive numeric enums (`IntTag { fieldless: true }`, `ZeroNicheU32`,
+    // `TaggedInt`) first so `is_indirect = false` and `needs_clone = false` are visible when
+    // outer `NullNiche` / `SentinelNiche` / `ErrBox` / `TypeofUnion` query their payloads.
+    for (id, repr) in buckets
+        .fieldless_int_tags
+        .into_iter()
+        .chain(buckets.zero_niches)
+        .chain(buckets.tagged_ints)
+    {
         table.set_specialized_enum_repr(id, repr);
         if let Some(desc) = table.get_mut(id) {
             desc.js.is_indirect = false;
+            desc.js.needs_clone = false;
+        }
+    }
+
+    // Pass 1a.5: Deeply immutable structs and tuples (`needs_clone = false`) BEFORE Pass 1b's
+    // `NullNiche`/`SentinelNiche`/`ErrBox` fixed-point loop so `Option<ImmutStruct>` /
+    // `Result<ImmutStruct, E>` immediately inherit `needs_clone = false`.
+    for &id in immutable_structs {
+        if let Some(desc) = table.get_mut(id) {
             desc.js.needs_clone = false;
         }
     }
@@ -703,6 +745,13 @@ fn apply_decisions_to_table(
         if let Some(desc) = table.get_mut(id) {
             desc.js.is_indirect = false;
             desc.js.needs_clone = init_clone;
+        }
+    }
+    for &(id, repr, _) in &buckets.typeof_unions {
+        table.set_specialized_enum_repr(id, repr);
+        if let Some(desc) = table.get_mut(id) {
+            desc.js.is_indirect = false;
+            desc.js.needs_clone = false;
         }
     }
     for (id, repr) in buckets.payload_int_tags {
@@ -735,17 +784,30 @@ fn apply_decisions_to_table(
                 }
             }
         }
+        for &(id, _, obj_ty) in &buckets.typeof_unions {
+            if let Some(obj_ty) = obj_ty {
+                if !table.needs_clone(id) && table.needs_clone(table.peeled(obj_ty)) {
+                    if let Some(desc) = table.get_mut(id) {
+                        desc.js.needs_clone = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
     }
     table.set_sentinel_none(sentinel_none.map(str::to_owned));
     table.set_err_box_ctor(err_box_ctor.map(str::to_owned));
 
-    // Pass 2: Cascade enum facts to transparent and `Pattern` wrappers whose `peeled` changed.
+    // Pass 2: Cascade enum & immutability facts to transparent and `Pattern` wrappers whose
+    // `peeled` changed.
     let wrapper_updates: Vec<(TypeId, Option<SpecializedEnumRepr>, bool, bool)> = table
         .iter()
         .filter_map(|desc| {
             let peeled = desc.js.peeled;
             if peeled == desc.id
-                || (!decisions.contains_key(&peeled) && !immutable_int_tag_enums.contains(&peeled))
+                || (!decisions.contains_key(&peeled)
+                    && !immutable_int_tag_enums.contains(&peeled)
+                    && !immutable_structs.contains(&peeled))
             {
                 return None;
             }

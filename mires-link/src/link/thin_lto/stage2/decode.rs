@@ -185,6 +185,33 @@ pub(super) fn decode_for_miss_partitions(
         for dep in &slice.external_deps {
             if let Some(dep_item) = table.get(dep) {
                 queue_if_undecoded(dep, dep_item);
+                // Decode `Vec::{remove,swap_remove,insert,split_off}` cold `assert_failed`
+                // helpers (and `insert_mut` for `VecInsert`) so `VecOobAssertIndex` stays
+                // identical across ThinLTO partitions and monolithic links.
+                if let Some(mires_object::jir::semantic::BodySemantic::Standard(op)) =
+                    dep_item.jir.semantic()
+                {
+                    if matches!(
+                        op,
+                        mires_object::jir::semantic::StandardOperation::VecRemove
+                            | mires_object::jir::semantic::StandardOperation::VecSwapRemove
+                            | mires_object::jir::semantic::StandardOperation::VecInsert
+                            | mires_object::jir::semantic::StandardOperation::VecSplitOff
+                    ) {
+                        for hop in &dep_item.refs {
+                            if let Some(hop_item) = table.get(hop) {
+                                queue_if_undecoded(hop, hop_item);
+                                if op == mires_object::jir::semantic::StandardOperation::VecInsert {
+                                    for hop2 in &hop_item.refs {
+                                        if let Some(hop2_item) = table.get(hop2) {
+                                            queue_if_undecoded(hop2, hop2_item);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         for target in slice.relevant_cha.values() {

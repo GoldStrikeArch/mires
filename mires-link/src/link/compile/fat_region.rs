@@ -234,13 +234,14 @@ pub(crate) enum B1Step {
     StrRegion,
     TailCallOpt,
     FlatI64Array,
+    FlatFields,
     PostAbiErasedCast,
     SoaPlan,
 }
 
 impl B1Step {
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 17] = [
+    pub(crate) const ALL: [Self; 18] = [
         Self::PreReprOGroup,
         Self::DeadStaticOnce,
         Self::PodFlat,
@@ -256,6 +257,7 @@ impl B1Step {
         Self::StrRegion,
         Self::TailCallOpt,
         Self::FlatI64Array,
+        Self::FlatFields,
         Self::PostAbiErasedCast,
         Self::SoaPlan,
     ];
@@ -305,6 +307,7 @@ impl LaneStrategy {
                 | B1Step::Utf16StrPlan
                 | B1Step::StrRegion
                 | B1Step::FlatI64Array
+                | B1Step::FlatFields
                 | B1Step::PostAbiErasedCast
                 | B1Step::SoaPlan => B1Disposition::Skipped,
             },
@@ -323,7 +326,8 @@ impl LaneStrategy {
                 | B1Step::Utf16StrPlan
                 | B1Step::StrRegion
                 | B1Step::TailCallOpt
-                | B1Step::FlatI64Array => B1Disposition::WholeProgram,
+                | B1Step::FlatI64Array
+                | B1Step::FlatFields => B1Disposition::WholeProgram,
                 B1Step::PostAbiErasedCast | B1Step::SoaPlan => B1Disposition::PhaseC,
             },
             Self::ThinLtoWholeProgramB1 => match step {
@@ -342,6 +346,7 @@ impl LaneStrategy {
                 | B1Step::StrRegion
                 | B1Step::TailCallOpt
                 | B1Step::FlatI64Array
+                | B1Step::FlatFields
                 | B1Step::PostAbiErasedCast
                 | B1Step::SoaPlan => B1Disposition::WholeProgram,
             },
@@ -361,6 +366,7 @@ impl LaneStrategy {
                 | B1Step::Utf16StrPlan
                 | B1Step::StrRegion
                 | B1Step::FlatI64Array
+                | B1Step::FlatFields
                 | B1Step::PostAbiErasedCast
                 | B1Step::SoaPlan => B1Disposition::Skipped,
             },
@@ -1972,7 +1978,11 @@ fn install_nstr_bridges<S>(
 /// Builds a thin `$h2b` boundary adapter `NativeBody` converting bare `&str`/`String`/`&String`
 /// arguments from `HostUtf16` to `Bytes` (via `__rt.bstr_in`) before invoking `target_name`, and
 /// converting any bare `&str`/`String` return value back to `HostUtf16` (via `__rt.bstr_out`).
-fn build_host_to_bytes_adapter_body(target_name: &JsName, spec: &HostToBytesAdapter) -> NativeBody {
+fn build_host_to_bytes_adapter_body(
+    target_name: &JsName,
+    spec: &HostToBytesAdapter,
+    track_string_capacity: bool,
+) -> NativeBody {
     let mut parameters: Vec<String> = (0..spec.params.len()).map(|i| format!("$p{i}")).collect();
     let mut statements = Vec::new();
     let mut call_args = Vec::with_capacity(spec.params.len() + usize::from(spec.caller_location));
@@ -1984,16 +1994,18 @@ fn build_host_to_bytes_adapter_body(target_name: &JsName, spec: &HostToBytesAdap
                 call_args.push(jsast::rt_call("bstr_in", vec![p]));
             }
             HostBridgeKind::OwnedString | HostBridgeKind::SharedStringRef => {
-                let s_name = format!("$hs{i}");
-                let s_id = jsast::id(s_name.clone());
-                statements.push(jsast::const_(
-                    s_name,
-                    jsast::rt_call("bstr_in", vec![jsast::member(p, "s")]),
-                ));
-                call_args.push(jsast::object_of(vec![
-                    ("s", s_id.clone()),
-                    ("cap", jsast::member(s_id, "length")),
-                ]));
+                let converted = jsast::rt_call("bstr_in", vec![jsast::member(p, "s")]);
+                if track_string_capacity {
+                    let s_name = format!("$hs{i}");
+                    let s_id = jsast::id(s_name.clone());
+                    statements.push(jsast::const_(s_name, converted));
+                    call_args.push(jsast::object_of(vec![
+                        ("s", s_id.clone()),
+                        ("cap", jsast::member(s_id, "length")),
+                    ]));
+                } else {
+                    call_args.push(jsast::object_of(vec![("s", converted)]));
+                }
             }
         }
     }
@@ -2012,17 +2024,19 @@ fn build_host_to_bytes_adapter_body(target_name: &JsName, spec: &HostToBytesAdap
         HostBridgeKind::OwnedString | HostBridgeKind::SharedStringRef => {
             let r_name = "$hr".to_owned();
             let r_id = jsast::id(r_name.clone());
-            let s_name = "$hrs".to_owned();
-            let s_id = jsast::id(s_name.clone());
             statements.push(jsast::const_(r_name, call));
-            statements.push(jsast::const_(
-                s_name,
-                jsast::rt_call("bstr_out", vec![jsast::member(r_id, "s")]),
-            ));
-            statements.push(jsast::ret(jsast::object_of(vec![
-                ("s", s_id.clone()),
-                ("cap", jsast::member(s_id, "length")),
-            ])));
+            let converted = jsast::rt_call("bstr_out", vec![jsast::member(r_id, "s")]);
+            if track_string_capacity {
+                let s_name = "$hrs".to_owned();
+                let s_id = jsast::id(s_name.clone());
+                statements.push(jsast::const_(s_name, converted));
+                statements.push(jsast::ret(jsast::object_of(vec![
+                    ("s", s_id.clone()),
+                    ("cap", jsast::member(s_id, "length")),
+                ])));
+            } else {
+                statements.push(jsast::ret(jsast::object_of(vec![("s", converted)])));
+            }
         }
     }
     NativeBody {
@@ -2043,6 +2057,7 @@ pub(crate) fn install_host_region_and_bodies(
         HostStrRegion::Disabled => InstalledStrRegion::UniformBytes,
         HostStrRegion::WholeProgram => InstalledStrRegion::HostUtf16Whole,
         HostStrRegion::Partitioned(active_plan) => {
+            let track_string_capacity = env.heap.string_capacity_observed();
             let mut installed = Box::new(ActiveHostRegionInstalled {
                 host_items: active_plan.host_items.clone(),
                 ..ActiveHostRegionInstalled::default()
@@ -2062,7 +2077,8 @@ pub(crate) fn install_host_region_and_bodies(
                 }
                 let adapter_item =
                     crate::plan::native_types::clone_link_item(callee_item, &adapter_name);
-                let adapter_body = build_host_to_bytes_adapter_body(callee_name, spec);
+                let adapter_body =
+                    build_host_to_bytes_adapter_body(callee_name, spec, track_string_capacity);
                 table.insert(adapter_name.clone(), adapter_item);
                 env.defined.insert(adapter_name.clone());
                 env.live.insert(adapter_name.clone());
@@ -2323,5 +2339,52 @@ mod tests {
                 "ThinLtoWholeProgramB1 must account for every B1Step ({step:?})"
             );
         }
+    }
+
+    #[test]
+    fn host_to_bytes_adapter_omits_cap_when_string_capacity_unobserved() {
+        let target = JsName::new("bytes_fn".to_owned());
+        let spec = HostToBytesAdapter {
+            params: vec![
+                HostBridgeKind::Pass,
+                HostBridgeKind::StrRef,
+                HostBridgeKind::OwnedString,
+                HostBridgeKind::SharedStringRef,
+            ],
+            result: HostBridgeKind::OwnedString,
+            caller_location: true,
+        };
+        let render = |body: &NativeBody| -> String {
+            body.statements
+                .iter()
+                .map(jsast::stmt_to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let no_cap = build_host_to_bytes_adapter_body(&target, &spec, false);
+        assert_eq!(no_cap.parameters, vec!["$p0", "$p1", "$p2", "$p3", "$loc"]);
+        let js_no_cap = render(&no_cap);
+        assert!(
+            !js_no_cap.contains("cap:"),
+            "unobserved capacity $h2b adapter must omit cap writes:\n{js_no_cap}"
+        );
+        assert!(
+            js_no_cap.contains("__rt.bstr_in($p1)")
+                && js_no_cap.contains("{ s: __rt.bstr_in($p2.s) }")
+                && js_no_cap.contains("{ s: __rt.bstr_in($p3.s) }")
+                && js_no_cap.contains("const $hr = bytes_fn(")
+                && js_no_cap.contains("return { s: __rt.bstr_out($hr.s) };"),
+            "unexpected cap-free $h2b adapter body:\n{js_no_cap}"
+        );
+
+        let with_cap = build_host_to_bytes_adapter_body(&target, &spec, true);
+        let js_with_cap = render(&with_cap);
+        assert!(
+            js_with_cap.contains("cap: $hs2.length")
+                && js_with_cap.contains("cap: $hs3.length")
+                && js_with_cap.contains("cap: $hrs.length"),
+            "observed capacity $h2b adapter must preserve cap fields:\n{js_with_cap}"
+        );
     }
 }

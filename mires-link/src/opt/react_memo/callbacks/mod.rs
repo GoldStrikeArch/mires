@@ -7,9 +7,9 @@ mod private_cache;
 mod stabilize;
 
 pub(super) use helpers::{
-    is_direct_react_element_objlit, is_fresh_detached_array_val, is_js_arg_prop_get,
-    is_new_js_map_call, js_arg_method_name, static_str_of, unique_block_param_arg,
-    unique_cell_store_val, unwrap_trivial_value,
+    is_callable_box_payload, is_direct_react_element_objlit, is_fresh_detached_array_val,
+    is_js_arg_prop_get, is_new_js_map_call, js_arg_method_name, static_str_of,
+    unique_block_param_arg, unique_cell_store_val, unwrap_trivial_value,
 };
 pub(super) use inner_cache::{
     collect_local_slot_array_aliases, is_entry_inner_cache_helper_call,

@@ -127,14 +127,18 @@ pub(crate) fn intercept(cx: &mut JsCx<'_>, op: &Op) -> Res<Option<Lowered>> {
             let text = cx.expr_of(*arguments)?;
             match cx.func.values[result].carrier {
                 Carrier::Baseline if cx.heap().native_string_enabled() => {
-                    let (bind, name) = cx.temp(text);
-                    Ok(Some(Lowered::Value(
-                        vec![bind],
-                        jsast::object_of(vec![
-                            ("s", name.clone()),
-                            ("cap", jsast::member(name, "length")),
-                        ]),
-                    )))
+                    if cx.heap().string_capacity_observed() {
+                        let (bind, name) = cx.temp(text);
+                        Ok(Some(Lowered::Value(
+                            vec![bind],
+                            jsast::object_of(vec![
+                                ("s", name.clone()),
+                                ("cap", jsast::member(name, "length")),
+                            ]),
+                        )))
+                    } else {
+                        Ok(Some(Lowered::value(jsast::object_of(vec![("s", text)]))))
+                    }
                 }
                 _ => Err(kernel_decline("marked format! destination is not native")),
             }
@@ -466,10 +470,7 @@ fn format_text(
                     jsast::boolean(spec.sign_plus),
                 ],
             ),
-            None => jsast::member(
-                jsast::rt_call(ShimHelper::NativeF64ToString.name(), vec![loaded]),
-                "text",
-            ),
+            None => jsast::rt_call(ShimHelper::F64DisplayStr.name(), vec![loaded]),
         },
         (ArgFormat::Display, DisplayKind::F32) => match spec.precision {
             Some(prec) => jsast::rt_call(
@@ -480,10 +481,7 @@ fn format_text(
                     jsast::boolean(spec.sign_plus),
                 ],
             ),
-            None => jsast::member(
-                jsast::rt_call(ShimHelper::NativeF32ToString.name(), vec![loaded]),
-                "text",
-            ),
+            None => jsast::rt_call(ShimHelper::F32DisplayStr.name(), vec![loaded]),
         },
         (ArgFormat::Display, DisplayKind::String) => match mark {
             Carrier::FmtKernel if cx.heap().native_string_enabled() => jsast::member(loaded, "s"),

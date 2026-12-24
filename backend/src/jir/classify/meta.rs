@@ -196,7 +196,7 @@ fn well_known_adt(tcx: TyCtxt<'_>, did: DefId) -> Option<WellKnownAdt> {
     }
 }
 
-fn impl_is_automatically_derived<'tcx>(
+pub(super) fn impl_is_automatically_derived<'tcx>(
     tcx: TyCtxt<'tcx>,
     trait_def: DefId,
     args: &[ty::GenericArg<'tcx>],

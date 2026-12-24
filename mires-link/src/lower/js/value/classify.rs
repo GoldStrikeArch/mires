@@ -265,7 +265,15 @@ pub fn is_u8(table: &TypeTable, ty: TypeId) -> bool {
 /// Whether `===` on two values of this type answers the question Rust's `==` asks
 /// (`rvalue.rs:775-789`).
 pub fn compares_by_value(table: &TypeTable, ty: TypeId) -> bool {
-    if table.is_primitive_enum(ty) {
+    if table.is_primitive_enum(ty)
+        || matches!(
+            table.enum_repr(ty),
+            Some(mires_object::jir::types::EnumRepr::Specialized(
+                mires_object::jir::types::SpecializedEnumRepr::ZeroNicheU32 { .. }
+                    | mires_object::jir::types::SpecializedEnumRepr::TaggedInt(_)
+            ))
+        )
+    {
         return true;
     }
     matches!(

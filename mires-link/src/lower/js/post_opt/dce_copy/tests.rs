@@ -2470,3 +2470,279 @@ if (r1 !== 103 || r2 !== 103) throw new Error(`expected 4+99=103, got ${{r1}} vs
         );
     }
 }
+
+#[test]
+fn drops_dead_pure_expr_stmts_and_redundant_entry_undef_assigns() {
+    // 1. Dead pure object-literal slice descriptor + proven-non-null member read + redundant
+    //    entry `x = void 0;` assignments are eliminated while side-effecting and unproven
+    //    expressions / post-write `void 0` assignments are preserved.
+    let mut decl = Stmt::FunctionDecl {
+        name: "cleanup_test".to_owned(),
+        params: vec!["e".to_owned(), "maybe_null".to_owned()],
+        body: vec![
+            jsast::lets(vec![
+                ("q".to_owned(), None),
+                ("i".to_owned(), None),
+                ("d".to_owned(), None),
+                ("z".to_owned(), None),
+                ("w".to_owned(), Some(jsast::num(1.0))),
+            ]),
+            // Redundant entry `void 0` writes on uninit `d` (multiple consecutive) and `z`.
+            jsast::assign_stmt(AssignTarget::ident("d"), Expr::Undefined),
+            jsast::assign_stmt(AssignTarget::ident("d"), Expr::Undefined),
+            jsast::assign_stmt(AssignTarget::ident("z"), Expr::Undefined),
+            // Non-redundant `w = void 0` (`w` was initialized to 1) MUST survive!
+            jsast::assign_stmt(AssignTarget::ident("w"), Expr::Undefined),
+            // Non-redundant `z = 2; z = void 0;` MUST survive!
+            jsast::assign_stmt(AssignTarget::ident("z"), jsast::num(2.0)),
+            jsast::assign_stmt(AssignTarget::ident("z"), Expr::Undefined),
+            // Dead Mires slice descriptor `({ $b: q.buf, $o: 0, $l: q.len });` MUST be dropped!
+            jsast::assign_stmt(
+                AssignTarget::ident("q"),
+                jsast::member(jsast::id("e"), "column_filters"),
+            ),
+            Stmt::ExprStmt(jsast::object_of(vec![
+                ("$b", jsast::member(jsast::id("q"), "buf")),
+                ("$o", jsast::num(0.0)),
+                ("$l", jsast::member(jsast::id("q"), "len")),
+            ])),
+            // Proven non-null `i = { s: "ok" }; i.s;` -> dead `i.s;` MUST be dropped!
+            jsast::assign_stmt(
+                AssignTarget::ident("i"),
+                jsast::object_of(vec![("s", jsast::string("ok"))]),
+            ),
+            Stmt::ExprStmt(jsast::member(jsast::id("i"), "s")),
+            // Side-effecting object literal `({ a: effect() });` MUST survive!
+            Stmt::ExprStmt(jsast::object_of(vec![(
+                "a",
+                jsast::call(jsast::id("effect"), vec![]),
+            )])),
+            // Unproven possibly-null member access `maybe_null.prop;` MUST survive!
+            Stmt::ExprStmt(jsast::member(jsast::id("maybe_null"), "prop")),
+            Stmt::Return(Some(jsast::array(vec![
+                jsast::id("d"),
+                jsast::id("z"),
+                jsast::id("w"),
+                jsast::id("i"),
+            ]))),
+        ],
+    };
+    super::super::run_speed_post_opts(&mut decl);
+    let js = jsast::stmt_to_string(&decl);
+    assert!(
+        !js.contains("d = undefined"),
+        "redundant entry `d = undefined` must be dropped:\n{js}"
+    );
+    assert!(
+        js.contains("w = undefined"),
+        "non-redundant `w = undefined` after init 1 must survive:\n{js}"
+    );
+    assert!(
+        js.contains("z = 2;") && js.contains("z = undefined;"),
+        "post-write `z = undefined` must survive:\n{js}"
+    );
+    assert!(
+        !js.contains("$b: q.buf"),
+        "dead pure slice descriptor expression statement must be dropped:\n{js}"
+    );
+    assert!(
+        !js.contains("i.s;"),
+        "dead proven-non-null `i.s;` must be dropped:\n{js}"
+    );
+    assert!(
+        js.contains("effect()"),
+        "side-effecting object literal expression statement must survive:\n{js}"
+    );
+    assert!(
+        js.contains("maybe_null.prop;"),
+        "unproven possibly-null bare member access must survive:\n{js}"
+    );
+}
+
+#[test]
+fn fuses_hoisted_slot_aliases_across_sibling_escape_and_folds_slice_offset_ternary() {
+    use super::super::PostOptMode;
+
+    // 1. Positive (sibling-branch escape, WITHOUT slice_facts):
+    //    `if (c >= n) { R = escape(b); } else { T = b.$b; U = b.$o; for (;;) { ... g = l === 0 ? b : { $b: T, $o: U + l }; y = g.$b[g.$o]; } }`
+    //    Must fuse `g` into `T[U + l]` because `b` does not escape in the `else` branch!
+    let mk_sibling_escape = |escape_in_loop: bool| {
+        let mut loop_body = vec![
+            jsast::if_(
+                jsast::binary(BinOp::StrictEq, jsast::id("l"), jsast::id("n")),
+                vec![Stmt::Break(None)],
+            ),
+            jsast::assign_stmt(
+                AssignTarget::ident("g"),
+                jsast::cond(
+                    jsast::binary(BinOp::StrictEq, jsast::id("l"), jsast::num(0.0)),
+                    jsast::id("b"),
+                    jsast::object_of(vec![
+                        ("$b", jsast::id("T")),
+                        (
+                            "$o",
+                            jsast::binary(BinOp::Add, jsast::id("U"), jsast::id("l")),
+                        ),
+                    ]),
+                ),
+            ),
+        ];
+        if escape_in_loop {
+            loop_body.push(Stmt::ExprStmt(jsast::call(
+                jsast::id("mutate_slot"),
+                vec![jsast::id("b")],
+            )));
+        }
+        loop_body.push(jsast::assign_stmt(
+            AssignTarget::ident("y"),
+            jsast::index(
+                jsast::member(jsast::id("g"), "$b"),
+                jsast::member(jsast::id("g"), "$o"),
+            ),
+        ));
+        loop_body.push(jsast::assign_stmt(
+            AssignTarget::ident("l"),
+            jsast::binary(
+                BinOp::UShr,
+                jsast::binary(BinOp::Add, jsast::id("l"), jsast::num(1.0)),
+                jsast::num(0.0),
+            ),
+        ));
+        Stmt::FunctionDecl {
+            name: "hoisted_slot".to_owned(),
+            params: vec!["b".to_owned(), "c".to_owned(), "n".to_owned()],
+            body: vec![
+                jsast::lets(vec![
+                    ("T".to_owned(), None),
+                    ("U".to_owned(), None),
+                    ("l".to_owned(), None),
+                    ("g".to_owned(), None),
+                    ("y".to_owned(), None),
+                ]),
+                jsast::if_else(
+                    jsast::binary(BinOp::Ge, jsast::id("c"), jsast::id("n")),
+                    vec![Stmt::Return(Some(jsast::call(
+                        jsast::id("escape"),
+                        vec![jsast::id("b")],
+                    )))],
+                    vec![
+                        jsast::assign_stmt(
+                            AssignTarget::ident("T"),
+                            jsast::member(jsast::id("b"), "$b"),
+                        ),
+                        jsast::assign_stmt(
+                            AssignTarget::ident("U"),
+                            jsast::member(jsast::id("b"), "$o"),
+                        ),
+                        jsast::assign_stmt(AssignTarget::ident("l"), jsast::num(0.0)),
+                        Stmt::LoopForever(loop_body),
+                        Stmt::Return(Some(jsast::id("y"))),
+                    ],
+                ),
+            ],
+        }
+    };
+
+    let mut pos = mk_sibling_escape(false);
+    super::super::run_speed_post_opts(&mut pos);
+    let pos_js = jsast::stmt_to_string(&pos);
+    assert!(
+        !pos_js.contains("$b: T") && pos_js.contains("T[U + l]"),
+        "sibling-branch escape must still fuse hoisted T/U slot derefs:\n{pos_js}"
+    );
+
+    // Negative: when `b` escapes inside the SAME loop and `b` is NOT in `immutable_slices`,
+    // `mutate_slot(b)` could mutate `b.$b`/`b.$o` so `g` MUST fail closed!
+    let mut neg = mk_sibling_escape(true);
+    super::super::run_speed_post_opts(&mut neg);
+    let neg_js = jsast::stmt_to_string(&neg);
+    assert!(
+        neg_js.contains("$b: T"),
+        "same-loop escape without immutable_slices must fail closed:\n{neg_js}"
+    );
+
+    // 2. Positive & Negative for `t[j === 0 ? v : v + j]` where `v = d.$o` inside an `if` block:
+    //    - When `d` IS in `immutable_slices` (typed-SSA slice descriptor), folds to `t[v + j]`.
+    //    - When `d` is NOT in `immutable_slices` (unknown param, `$o` could be a string field key),
+    //      MUST preserve `j === 0 ? v : v + j`.
+    let mk_ternary_fn = || Stmt::FunctionDecl {
+        name: "slice_off_ternary".to_owned(),
+        params: vec!["d".to_owned(), "cond".to_owned()],
+        body: vec![
+            jsast::lets(vec![
+                ("t".to_owned(), None),
+                ("v".to_owned(), None),
+                ("j".to_owned(), None),
+                ("r".to_owned(), None),
+            ]),
+            jsast::if_(
+                jsast::id("cond"),
+                vec![
+                    jsast::assign_stmt(
+                        AssignTarget::ident("t"),
+                        jsast::member(jsast::id("d"), "$b"),
+                    ),
+                    jsast::assign_stmt(
+                        AssignTarget::ident("v"),
+                        jsast::member(jsast::id("d"), "$o"),
+                    ),
+                    jsast::assign_stmt(AssignTarget::ident("j"), jsast::num(0.0)),
+                    Stmt::LoopForever(vec![
+                        jsast::assign_stmt(
+                            AssignTarget::ident("r"),
+                            jsast::index(
+                                jsast::id("t"),
+                                jsast::cond(
+                                    jsast::binary(BinOp::StrictEq, jsast::id("j"), jsast::num(0.0)),
+                                    jsast::id("v"),
+                                    jsast::binary(BinOp::Add, jsast::id("v"), jsast::id("j")),
+                                ),
+                            ),
+                        ),
+                        jsast::assign_stmt(
+                            AssignTarget::ident("j"),
+                            jsast::binary(
+                                BinOp::UShr,
+                                jsast::binary(BinOp::Add, jsast::id("j"), jsast::num(1.0)),
+                                jsast::num(0.0),
+                            ),
+                        ),
+                        jsast::if_(
+                            jsast::binary(BinOp::StrictEq, jsast::id("j"), jsast::num(4.0)),
+                            vec![Stmt::Break(None)],
+                        ),
+                    ]),
+                ],
+            ),
+            Stmt::Return(Some(jsast::id("r"))),
+        ],
+    };
+
+    let mut with_slice = mk_ternary_fn();
+    let slices: HashSet<String> = ["d".to_owned()].into_iter().collect();
+    super::super::run_speed_post_opts_with_mode(
+        &mut with_slice,
+        PostOptMode::SpeedFirst,
+        &slices,
+        None,
+    );
+    let with_slice_js = jsast::stmt_to_string(&with_slice);
+    assert!(
+        !with_slice_js.contains("j === 0 ?") && with_slice_js.contains("t[v + j]"),
+        "proven immutable slice descriptor `$o` must fold `j === 0 ? v : v + j` to `v + j`:\n{with_slice_js}"
+    );
+
+    let mut without_slice = mk_ternary_fn();
+    let empty_slices: HashSet<String> = HashSet::new();
+    super::super::run_speed_post_opts_with_mode(
+        &mut without_slice,
+        PostOptMode::SpeedFirst,
+        &empty_slices,
+        None,
+    );
+    let without_slice_js = jsast::stmt_to_string(&without_slice);
+    assert!(
+        without_slice_js.contains("j === 0 ? v : v + j"),
+        "unknown param `$o` (could be string field key) must fail closed:\n{without_slice_js}"
+    );
+}

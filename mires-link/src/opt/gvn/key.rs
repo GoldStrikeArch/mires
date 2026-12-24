@@ -7,7 +7,9 @@ use crate::jir::repr::{Carrier, CellId, RCallee, ValueDef, ValueId};
 use crate::jir::semantic::{
     BinaryOp, CallSemantic, CastKind, HostPayload, StandardOperation, TypeId, UnaryOp,
 };
-use crate::jir::types::{TypeDescriptor, TypeKind};
+use crate::jir::types::{
+    AdtKind, EnumRepr, SpecializedEnumRepr, TypeDescriptor, TypeKind, WireEnumRepr,
+};
 use crate::jir::TypeTable;
 
 use crate::opt::cfg::{mask, mask_bits};
@@ -40,6 +42,8 @@ pub(super) enum PureBinOp {
     SubUnchecked,
     Mul,
     MulUnchecked,
+    FloatDiv,
+    FloatRem,
     BitXor,
     BitAnd,
     BitOr,
@@ -87,6 +91,29 @@ impl PureBinOp {
             | BinaryOp::SubWithOverflow
             | BinaryOp::MulWithOverflow => return None,
         })
+    }
+
+    /// Type-aware pure binary op classification: additionally admits IEEE-754 float `Div`/`Rem`,
+    /// which never trap in Rust or JavaScript.
+    pub(super) fn from_binary_typed(
+        table: &TypeTable,
+        op: BinaryOp,
+        op_ty: TypeId,
+    ) -> Option<Self> {
+        if let Some(p) = Self::from_binary(op) {
+            return Some(p);
+        }
+        if matches!(
+            peeled_desc(table, op_ty).map(|d| &d.kind),
+            Some(TypeKind::Float(_))
+        ) {
+            return match op {
+                BinaryOp::Div => Some(Self::FloatDiv),
+                BinaryOp::Rem => Some(Self::FloatRem),
+                _ => None,
+            };
+        }
+        None
     }
 
     pub(super) fn is_commutative(self) -> bool {
@@ -143,6 +170,25 @@ pub(super) enum PureCastKind {
     IntToFloat,
     Subtype,
     StrToBytes,
+    IntTransmute,
+}
+
+/// Whether `kind` is a pure, non-trapping integer-to-integer `Transmute` (such as unwrapping a
+/// `#[repr(transparent)]` integer newtype like `NonZeroU32 -> u32`) with equal bit widths and no
+/// union crossing.
+pub(in crate::opt) fn is_pure_int_transmute(
+    table: &TypeTable,
+    kind: CastKind,
+    from: TypeId,
+    to: TypeId,
+) -> bool {
+    kind == CastKind::Transmute
+        && matches!(
+            (table.int_info(from), table.int_info(to)),
+            (Some((_, fb)), Some((_, tb))) if fb == tb
+        )
+        && !table.crosses_transparent_union(from)
+        && !table.crosses_transparent_union(to)
 }
 
 /// Whether `kind` converts an immutable `&str` reference into an immutable byte-slice or raw byte
@@ -205,6 +251,9 @@ impl PureCastKind {
             {
                 Self::StrToBytes
             }
+            CastKind::Transmute if is_pure_int_transmute(table, kind, from, to) => {
+                Self::IntTransmute
+            }
             CastKind::PointerExposeProvenance
             | CastKind::PointerWithExposedProvenance
             | CastKind::PointerCoercion
@@ -255,6 +304,21 @@ pub(super) enum ExprKey {
         vtable: StrId,
         res_ty: TypeId,
     },
+    /// Pure projection from an immutable, non-indirect SSA aggregate/newtype value (e.g.
+    /// `NonZeroU32` unwrap or `AddWithOverflow` tuple element), surviving calls and merges.
+    PureField {
+        base: OperandKey,
+        variant: Option<u32>,
+        field: u32,
+        res_ty: TypeId,
+    },
+    /// Pure 1-arg or 2-arg arithmetic/bit/float compiler intrinsic.
+    PureIntrinsic {
+        name: StrId,
+        args: [OperandKey; 2],
+        arity: u8,
+        res_ty: TypeId,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -293,6 +357,9 @@ pub(in crate::opt) enum StdReadOp {
     VecCapacity,
     VecIsEmpty,
     VecAsSlice,
+    VecAsMutSlice,
+    VecAsPtr,
+    VecAsMutPtr,
     StringLen,
     StringCapacity,
     StringAsStr,
@@ -306,18 +373,41 @@ impl StdReadOp {
     pub(in crate::opt) fn from_standard(op: StandardOperation) -> Option<Self> {
         Some(match op {
             StandardOperation::VecLen => Self::VecLen,
-            StandardOperation::VecCapacity => Self::VecCapacity,
+            StandardOperation::VecCapacity | StandardOperation::NativeVecCapacity => {
+                Self::VecCapacity
+            }
             StandardOperation::VecIsEmpty => Self::VecIsEmpty,
-            StandardOperation::VecAsSlice => Self::VecAsSlice,
-            StandardOperation::StringLen => Self::StringLen,
-            StandardOperation::StringCapacity => Self::StringCapacity,
-            StandardOperation::StringAsStr => Self::StringAsStr,
+            StandardOperation::VecAsSlice | StandardOperation::NativeVecAsSlice => Self::VecAsSlice,
+            StandardOperation::VecAsMutSlice | StandardOperation::NativeVecAsMutSlice => {
+                Self::VecAsMutSlice
+            }
+            StandardOperation::NativeVecAsPtr => Self::VecAsPtr,
+            StandardOperation::NativeVecAsMutPtr => Self::VecAsMutPtr,
+            StandardOperation::StringLen | StandardOperation::NativeStrLen => Self::StringLen,
+            StandardOperation::StringCapacity | StandardOperation::NativeStrCapacity => {
+                Self::StringCapacity
+            }
+            StandardOperation::StringAsStr | StandardOperation::NativeStrAsStr => Self::StringAsStr,
             StandardOperation::StrLen => Self::StrLen,
             StandardOperation::StrIsAscii => Self::StrIsAscii,
             StandardOperation::BTreeMapLen => Self::BTreeMapLen,
             StandardOperation::BTreeMapIsEmpty => Self::BTreeMapIsEmpty,
             _ => return None,
         })
+    }
+
+    #[inline]
+    pub(in crate::opt) const fn is_vec_read(self) -> bool {
+        matches!(
+            self,
+            Self::VecLen
+                | Self::VecCapacity
+                | Self::VecIsEmpty
+                | Self::VecAsSlice
+                | Self::VecAsMutSlice
+                | Self::VecAsPtr
+                | Self::VecAsMutPtr
+        )
     }
 }
 
@@ -406,6 +496,22 @@ pub(super) enum LoadKey {
         slot: ValueId,
         ty: TypeId,
     },
+    /// Canonical thin reference borrow to an indirect field/container (e.g. `a.graph.nodes.slots`
+    /// or SoA column object `f.f5[c]`).
+    ThinBorrow {
+        root: PlaceRoot,
+        path: Vec<ProjKey>,
+        ty: TypeId,
+    },
+    /// Read-only field projection yielding a canonical tagged-object JS enum (`{ TAG, ... }`)
+    /// whose uses are strictly `Discriminant` / `Field` projections. Shares the JS object
+    /// reference across repeated reads and survives strictly deeper subfield `StoreThrough`s
+    /// into variant fields (which mutate properties inside the same object).
+    IndirectObjectField {
+        root: PlaceRoot,
+        path: Vec<ProjKey>,
+        ty: TypeId,
+    },
     NativeMapTier1Field {
         recv: RecvKey,
         field: mires_jir_ssa::repr::Tier1ArrayField,
@@ -421,6 +527,54 @@ pub(in crate::opt) fn is_cse_result_ty(table: &TypeTable, def: ValueDef) -> bool
         && table
             .get(def.ty)
             .is_none_or(|d| !d.js.is_indirect && !d.js.needs_clone && !d.layout.is_zst())
+}
+
+/// Whether `def` is a canonical tagged-object JS enum (`{ TAG, ... }`, never niche-specialized
+/// and never a flattened struct/tuple aggregate) whose by-value `OpKind::Field` read yields a
+/// live JS object reference without cloning or materializing.
+#[inline]
+pub(super) fn is_tagged_object_enum_ty(table: &TypeTable, def: ValueDef) -> bool {
+    if def.carrier != Carrier::Baseline || table.crosses_transparent_union(def.ty) {
+        return false;
+    }
+    let peeled = table.peeled(def.ty);
+    let Some(desc) = table.get(peeled) else {
+        return false;
+    };
+    if !desc.js.is_indirect || desc.layout.is_zst() {
+        return false;
+    }
+    if !matches!(
+        desc.kind,
+        TypeKind::Adt {
+            kind: AdtKind::Enum { .. },
+            ..
+        }
+    ) {
+        return false;
+    }
+    matches!(
+        table.enum_repr(peeled),
+        Some(
+            EnumRepr::Wire(WireEnumRepr::Tag { fieldless: false })
+                | EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: false })
+        )
+    )
+}
+
+/// Strict variant of [`is_cse_result_ty`] requiring a known non-indirect, non-cloned, non-ZST,
+/// non-`&mut` `Baseline` descriptor so rewriting `OpKind::Move(v)` -> `OpKind::Copy(v)` is
+/// guaranteed to produce an identical JS value without cloning or aliasing a unique reference.
+#[inline]
+pub(in crate::opt) fn is_move_to_copy_safe(table: &TypeTable, def: ValueDef) -> bool {
+    def.carrier == Carrier::Baseline
+        && table
+            .get(def.ty)
+            .is_some_and(|d| !d.js.is_indirect && !d.js.needs_clone && !d.layout.is_zst())
+        && !matches!(
+            peeled_desc(table, def.ty).map(|d| &d.kind),
+            Some(TypeKind::Reference { mutable: true, .. })
+        )
 }
 
 #[inline]

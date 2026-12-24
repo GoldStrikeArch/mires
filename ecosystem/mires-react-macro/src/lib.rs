@@ -5,6 +5,7 @@ mod component;
 mod extern_components;
 mod props_common;
 mod rsx;
+#[cfg(feature = "ssr")]
 mod ssr;
 
 use proc_macro::TokenStream;

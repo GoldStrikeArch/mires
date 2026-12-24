@@ -487,6 +487,54 @@ pub fn raw_from_js<T: 'static>(raw: JsValue) -> core::mem::ManuallyDrop<T> {
     }
 }
 
+/// Representation-opaque Rust-to-Rust carrier passing `value` through a `JsValue` envelope
+/// (e.g. React component props `{ __p }`). Unlike [`raw_into_js`], JavaScript must NEVER inspect
+/// the representation of the returned `JsValue`; it may only pass it back to [`opaque_from_js`]
+/// with the exact same `T`.
+#[doc(hidden)]
+#[must_use]
+#[cfg_attr(
+    mires,
+    allow(unsafe_code, reason = "host box marker link_section lowered by mires")
+)]
+#[cfg_attr(mires, unsafe(link_section = "mires.host.opaquetojs"))]
+#[cfg_attr(mires, inline(never))]
+pub fn opaque_into_js<T: 'static>(value: T) -> JsValue {
+    #[cfg(mires)]
+    {
+        core::mem::forget(value);
+        unreachable!("mires opaque_into_js marker is only meaningful to mires")
+    }
+    #[cfg(not(mires))]
+    {
+        let _ = value;
+        panic!("mires::opaque_into_js is only available on the mires JS target")
+    }
+}
+
+/// Recovers a value previously wrapped by [`opaque_into_js`] without pinning `T`'s internal
+/// compiler representation to a JS boundary shape.
+#[doc(hidden)]
+#[must_use]
+#[cfg_attr(
+    mires,
+    allow(unsafe_code, reason = "host box marker link_section lowered by mires")
+)]
+#[cfg_attr(mires, unsafe(link_section = "mires.host.opaquefromjs"))]
+#[cfg_attr(mires, inline(never))]
+pub fn opaque_from_js<T: 'static>(raw: JsValue) -> core::mem::ManuallyDrop<T> {
+    #[cfg(mires)]
+    {
+        let _ = raw;
+        unreachable!("mires opaque_from_js marker is only meaningful to mires")
+    }
+    #[cfg(not(mires))]
+    {
+        let _ = raw;
+        panic!("mires::opaque_from_js is only available on the mires JS target")
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // `mires` target markers lowered by `mires-link/src/lower/js/host_box.rs`
 // ---------------------------------------------------------------------------------------------
@@ -865,5 +913,17 @@ mod tests {
     #[should_panic(expected = "only available on the mires JS target")]
     fn raw_from_js_panics_on_native_host() {
         let _ = super::raw_from_js::<i32>(crate::JsValue::from_raw(0));
+    }
+
+    #[test]
+    #[should_panic(expected = "only available on the mires JS target")]
+    fn opaque_into_js_panics_on_native_host() {
+        let _ = super::opaque_into_js(42_i32);
+    }
+
+    #[test]
+    #[should_panic(expected = "only available on the mires JS target")]
+    fn opaque_from_js_panics_on_native_host() {
+        let _ = super::opaque_from_js::<i32>(crate::JsValue::from_raw(0));
     }
 }

@@ -65,6 +65,7 @@ pub(super) fn plan_and_screen_miss_partitions(
     let opaque_types: Option<BTreeSet<TypeId>> = if committed_native_types.is_empty()
         && plan.pod_flat.is_empty()
         && env.flat_i64_array.is_empty()
+        && env.flat_fields.is_empty()
         && env.heap.split_i64_fields().is_empty()
         && !env.heap.utf16_str_enabled()
     {
@@ -73,6 +74,7 @@ pub(super) fn plan_and_screen_miss_partitions(
         let mut set = committed_native_types.clone();
         set.extend(plan.pod_flat.types());
         set.extend(env.flat_i64_array.types());
+        set.extend(env.flat_fields.types());
         set.extend(env.heap.split_i64_fields().iter().map(|&(ty, _)| ty));
         if env.heap.utf16_str_enabled() {
             crate::analysis::utf16_str::collect_abi_opaque_types(

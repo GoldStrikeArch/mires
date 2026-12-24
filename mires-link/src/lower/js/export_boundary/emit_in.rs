@@ -288,18 +288,24 @@ impl MarshalEmitter<'_, '_> {
 
     fn string_js_to_rust_unchecked(&mut self, expr: Expr, str_ty: TypeId) -> Expr {
         if self.cx.heap.native_string_enabled() {
-            return self.iife_block("v", expr, |this, v_id| {
-                let s_name = this.fresh("s");
-                let s_id = jsast::id(s_name.clone());
-                let s_init = if this.cx.str_repr.is_host_utf16() {
-                    HostStrExpr::from_host(v_id)
+            let is_host_utf16 = self.cx.str_repr.is_host_utf16();
+            let convert = |v: Expr| {
+                if is_host_utf16 {
+                    HostStrExpr::from_host(v)
                         .sanitize_for_host_utf16()
                         .into_expr()
                 } else {
-                    HostStrExpr::from_host(v_id).encode_to_bytes().into_expr()
-                };
+                    HostStrExpr::from_host(v).encode_to_bytes().into_expr()
+                }
+            };
+            if !self.cx.heap.string_capacity_observed() {
+                return jsast::object_of(vec![("s", convert(expr))]);
+            }
+            return self.iife_block("v", expr, |this, v_id| {
+                let s_name = this.fresh("s");
+                let s_id = jsast::id(s_name.clone());
                 vec![
-                    jsast::const_(s_name, s_init),
+                    jsast::const_(s_name, convert(v_id)),
                     jsast::ret(jsast::object_of(vec![
                         ("s", s_id.clone()),
                         ("cap", jsast::member(s_id, "length")),
@@ -1822,5 +1828,99 @@ mod tests {
             ]);
             "#
         ));
+    }
+
+    #[test]
+    fn native_string_js_to_rust_omits_cap_when_capacity_unobserved() {
+        use mires_object::jir::types::{StructBoundaryKind, StructCandidate, StructMeta};
+
+        let mut interns = Interns::new();
+        let u32_ty = mk_u32(&mut interns, 20);
+        let str_ty = TypeId(21);
+        let s_string = interns.intern_str("String");
+        let s_vec = interns.intern_str("vec");
+        interns.intern_type(TypeDescriptor {
+            id: str_ty,
+            name: Some(s_string),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 21,
+                },
+                args: Vec::new(),
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
+                    name: s_string,
+                    fields: mires_object::index_vec::IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_vec),
+                        ty: u32_ty,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta {
+                        candidate: StructCandidate::String,
+                        boundary_kind: StructBoundaryKind::String,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(12, std::num::NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: str_ty,
+                byte_element: false,
+                shape: mires_object::jir::types::JsShape::Plain,
+            },
+        });
+        let sig = Signature {
+            arguments: vec![str_ty],
+            result: u32_ty,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        };
+
+        for str_repr in [
+            crate::lower::StrWireRepr::HostUtf16,
+            crate::lower::StrWireRepr::Bytes,
+        ] {
+            let heap_no_cap = HeapPlan::default()
+                .with_native_string(true)
+                .with_string_capacity_observed(false);
+            let cx_no_cap = BoundaryCx {
+                table: &interns.types,
+                interns: &interns,
+                heap: &heap_no_cap,
+                str_repr,
+            };
+            let w_no_cap = build_js_export_wrapper(&cx_no_cap, "take_s", "inner_s", &sig, None)
+                .expect("wrapper");
+            let js_no_cap = format!("{w_no_cap}");
+            assert!(
+                js_no_cap.contains("s:") && !js_no_cap.contains("cap:"),
+                "{str_repr:?} with !string_capacity_observed must emit {{ s }} without cap:\n{js_no_cap}"
+            );
+
+            let heap_cap = HeapPlan::default()
+                .with_native_string(true)
+                .with_string_capacity_observed(true);
+            let cx_cap = BoundaryCx {
+                table: &interns.types,
+                interns: &interns,
+                heap: &heap_cap,
+                str_repr,
+            };
+            let w_cap =
+                build_js_export_wrapper(&cx_cap, "take_s", "inner_s", &sig, None).expect("wrapper");
+            let js_cap = format!("{w_cap}");
+            assert!(
+                js_cap.contains("s:") && js_cap.contains("cap:"),
+                "{str_repr:?} with string_capacity_observed must emit {{ s, cap }}:\n{js_cap}"
+            );
+        }
     }
 }

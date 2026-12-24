@@ -1,6 +1,6 @@
 //! Implementation of the `#[component]` procedural attribute macro for `mires-react`.
 
-mod analyze;
+pub(crate) mod analyze;
 mod emit;
 mod export;
 mod parse;
@@ -10,14 +10,20 @@ mod tests;
 
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
-use syn::{Attribute, ItemFn, Type};
+#[cfg(feature = "ssr")]
+use syn::Type;
+use syn::{Attribute, ItemFn};
 
 use crate::props_common::{strip_raw_ident, ParsedGenerics};
 
-use self::analyze::{block_has_hook, build_flatten_plan, collect_hook_signature_hash};
+use self::analyze::{
+    block_has_hook, build_flatten_plan, collect_hook_signature_hash, contains_early_return,
+    is_diverging_tail,
+};
+#[cfg(feature = "ssr")]
+use self::emit::SsrPlan;
 use self::emit::{
     emit_props_support, emit_ssa_memo_anchor_tokens, emit_zero_param_support, ComponentEmitCtx,
-    SsrPlan,
 };
 use self::export::{
     build_js_export_attr, emit_export_props_wrapper, emit_zero_param_export_body, ExportWrapperCtx,
@@ -58,32 +64,38 @@ pub(crate) fn expand_component(attr: TokenStream, item: TokenStream) -> syn::Res
             .filter(|a| a.path().is_ident("doc"))
             .collect();
 
-        let param_tys: Vec<&Type> = params.iter().map(|p| p.value_type()).collect();
-        let has_rest = params.iter().any(|p| p.is_rest());
         let has_declared_params = params.iter().any(|p| !p.is_rest());
-        let (ssr_plan, ssr_companion) = if crate::ssr::is_ssr_eligible(&orig_fn) {
-            let ssr_fn_ident = format_ident!("__mires_ssr_{fn_raw_name}");
-            let register_root_ssr =
-                !has_rest && crate::ssr::can_register_root_ssr(&orig_fn, &param_tys);
-            let companion = crate::ssr::generate_ssr_companion(&orig_fn, &ssr_fn_ident, &cfg_attrs);
-            (
-                Some(SsrPlan {
-                    register_root_ssr,
-                    ssr_fn_ident,
-                }),
-                companion,
-            )
-        } else {
-            (None, quote! {})
+        #[cfg(feature = "ssr")]
+        let (ssr_plan, ssr_companion) = {
+            let param_tys: Vec<&Type> = params.iter().map(|p| p.value_type()).collect();
+            let has_rest = params.iter().any(|p| p.is_rest());
+            if crate::ssr::is_ssr_eligible(&orig_fn) {
+                let ssr_fn_ident = format_ident!("__mires_ssr_{fn_raw_name}");
+                let register_root_ssr =
+                    !has_rest && crate::ssr::can_register_root_ssr(&orig_fn, &param_tys);
+                let companion =
+                    crate::ssr::generate_ssr_companion(&orig_fn, &ssr_fn_ident, &cfg_attrs);
+                (
+                    Some(SsrPlan {
+                        register_root_ssr,
+                        ssr_fn_ident,
+                    }),
+                    companion,
+                )
+            } else {
+                (None, quote! {})
+            }
         };
+        #[cfg(not(feature = "ssr"))]
+        let ssr_companion = quote! {};
 
         let can_flatten = !parsed_attr.is_exported()
             && !parsed_attr.no_memo
             && !parsed_attr.explicit_react()
             && !orig_fn.block.stmts.is_empty()
             && !block_has_hook(&orig_fn.block)
-            && !crate::ssr::contains_early_return(&orig_fn.block)
-            && !crate::ssr::is_diverging_tail(&orig_fn.block.stmts);
+            && !contains_early_return(&orig_fn.block)
+            && !is_diverging_tail(&orig_fn.block.stmts);
 
         let flatten_plan = can_flatten.then(|| build_flatten_plan(&orig_fn));
         is_flattened = flatten_plan.is_some();
@@ -134,6 +146,7 @@ pub(crate) fn expand_component(attr: TokenStream, item: TokenStream) -> syn::Res
             generics: &generics,
             cfg_attrs: &cfg_attrs,
             flatten: flatten_plan.as_ref(),
+            #[cfg(feature = "ssr")]
             ssr: ssr_plan.as_ref(),
             standalone_fiber_anchor: !parsed_attr.no_memo && is_flattened,
             force_react: parsed_attr.explicit_react(),

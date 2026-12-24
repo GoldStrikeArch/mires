@@ -10,7 +10,7 @@ use mires_object::jir::interns::{Interns, StrId};
 use mires_object::jir::semantic::{
     BinaryOp, CallSemantic, CastKind, ConstTree, DropGlue, GlobalReference, ItemId,
 };
-use mires_object::jir::types::{AdtKind, TypeId, TypeKind, TypeTable};
+use mires_object::jir::types::{AdtKind, FieldIdx, TypeId, TypeKind, TypeTable, VariantIdx};
 
 use crate::analysis::byte_views::reachable_blocks;
 use crate::analysis::std_index::{visit_const_tree_refs, ConstTreeRef};
@@ -18,11 +18,13 @@ use crate::lower::js::value;
 
 use super::super::{ComponentByteView, ComponentFlags, IndirectSlot, PtrNode};
 use super::types::{
-    collect_contained_ptr_field_nodes, collect_struct_defs_in_ty, const_tree_is_pure_scalar,
-    field_node_for_type, is_byte_scalar_ty, is_direct_ptr_or_ref, is_u16_ptr_ty, is_wide_scalar_ty,
-    sig_structural_hash, sig_types_structural_hash, single_ptr_field_tuple, static_name_hash,
-    ty_is_linear_storable_pointee, ty_is_numeric_raw_u8_pointee, ty_is_thin_raw_ptr,
-    ty_may_carry_ptr, type_structural_hash,
+    collect_contained_ptr_field_nodes, collect_struct_defs_in_ty, const_slot_static_hash,
+    const_tree_is_pure_scalar, deref_view_is_numeric_raw_u8_safe, field_node_for_type,
+    is_byte_scalar_ty, is_direct_ptr_or_ref, is_u16_ptr_ty, is_w2_direct_scalar_ref,
+    is_w2_metadata_or_addr_only_byte_slice_ref, is_wide_scalar_ty, sig_structural_hash,
+    sig_types_structural_hash, single_ptr_field_enum, single_ptr_field_tuple, static_name_hash,
+    static_path_w2_byte_offset, ty_is_linear_storable_pointee, ty_is_numeric_raw_u8_pointee,
+    ty_is_thin_raw_ptr, ty_is_w2_byte_slice_raw_ptr, ty_may_carry_ptr, type_structural_hash,
 };
 use super::uf::{LocalNodeId, LocalUf, PointeeTarget};
 use super::{classify_raw_alloc_call, PtrItemLookup, PtrSkipContext, RawAllocOpKind};
@@ -32,6 +34,7 @@ use super::{classify_raw_alloc_call, PtrItemLookup, PtrSkipContext, RawAllocOpKi
 pub(super) struct LocalUfOutput {
     pub(super) uf: LocalUf,
     pub(super) stored_ptr_deps: Vec<(LocalNodeId, LocalNodeId)>,
+    pub(super) w2_const_slot_statics: BTreeSet<PtrNode>,
 }
 
 /// Single-pass exhaustive SSA pointer-equivalence extractor for one function.
@@ -45,6 +48,7 @@ pub(super) struct LocalUfBuilder<'a, I> {
     param_nodes_aligned: bool,
     uf: LocalUf,
     stored_ptr_deps: Vec<(LocalNodeId, LocalNodeId)>,
+    w2_const_slot_statics: BTreeSet<PtrNode>,
     pointee_targets: BTreeMap<ValueId, PointeeTarget>,
 }
 
@@ -68,12 +72,14 @@ impl<'a, I: PtrItemLookup> LocalUfBuilder<'a, I> {
             param_nodes_aligned,
             uf: LocalUf::new(func.values.len(), func.cells.len()),
             stored_ptr_deps: Vec::new(),
+            w2_const_slot_statics: BTreeSet::new(),
             pointee_targets: BTreeMap::new(),
         };
         builder.run();
         LocalUfOutput {
             uf: builder.uf,
             stored_ptr_deps: builder.stored_ptr_deps,
+            w2_const_slot_statics: builder.w2_const_slot_statics,
         }
     }
 
@@ -186,7 +192,7 @@ impl<'a, I: PtrItemLookup> LocalUfBuilder<'a, I> {
                     .skip
                     .call_is_intercepted(op, func, self.interns, self.items)
                     && classify_raw_alloc_call(callee, self.interns, args.len()).is_none()
-                    && !matches!(semantic, CallSemantic::RawParts | CallSemantic::Host(_))
+                    && !matches!(semantic, CallSemantic::Host(_))
                 {
                     if let Some(pt) = func.ty(res).and_then(|t| value::pointee_of(table, t)) {
                         if ty_may_carry_ptr(table, pt, self.memo) {
@@ -401,32 +407,13 @@ impl<'a, I: PtrItemLookup> LocalUfBuilder<'a, I> {
         }
     }
 
-    fn visit_const(&mut self, tree: &ConstTree, result: Option<ValueId>) {
-        let Some(res) = result else { return };
-        let r = self.uf.val(res);
-        // Numeric scalar / unit pointer constants (null `0`, dangling alignment constants
-        // `< 0x8000_0000`, `NonNull::dangling()`) are plain numbers and do NOT force a World-1
-        // backing source.
-        if self.value_carries_ptr(res) && !const_tree_is_pure_scalar(tree) {
-            self.uf
-                .add_flag(r, |f| f.set(ComponentFlags::HAS_W1_SOURCE));
-        }
+    fn wire_const_fn_ptrs(&mut self, tree: &ConstTree) {
         let table = self.table();
         let interns = self.interns;
         let items = self.items;
         let uf = &mut self.uf;
         let _ = visit_const_tree_refs(tree, &mut |cref| {
             match cref {
-                ConstTreeRef::Global(GlobalReference::Static(sref))
-                | ConstTreeRef::StaticAccess(sref) => {
-                    if let Some(name) = interns.str(sref.link_name) {
-                        let snode = PtrNode::Static {
-                            name_hash: static_name_hash(name),
-                        };
-                        uf.link_node(r, snode);
-                        uf.add_flag(r, |f| f.set(ComponentFlags::HAS_W1_SOURCE));
-                    }
-                }
                 ConstTreeRef::Global(GlobalReference::Function(fref)) => {
                     if let Some(fname) = interns.str(fref.link_name) {
                         if let Some((target_table, sig_args, sig_ret)) =
@@ -442,10 +429,296 @@ impl<'a, I: PtrItemLookup> LocalUfBuilder<'a, I> {
                         }
                     }
                 }
-                ConstTreeRef::Global(GlobalReference::Type(_)) | ConstTreeRef::Vtable(_) => {}
+                ConstTreeRef::Global(GlobalReference::Static(_) | GlobalReference::Type(_))
+                | ConstTreeRef::StaticAccess(_)
+                | ConstTreeRef::Vtable(_) => {}
             }
             ControlFlow::<()>::Continue(())
         });
+    }
+
+    fn visit_const_slot(
+        &mut self,
+        cur_ty: TypeId,
+        target: LocalNodeId,
+        index: u32,
+        elements: &[ConstTree],
+    ) {
+        let table = self.table();
+        let slot_hash = if ty_is_thin_raw_ptr(table, cur_ty) {
+            value::pointee_of(table, cur_ty).and_then(|pt| {
+                let (h, _, _) = const_slot_static_hash(table, pt, elements)?;
+                (usize::try_from(index).ok()? <= elements.len()).then_some(h)
+            })
+        } else {
+            None
+        };
+        if let Some(slot_hash) = slot_hash {
+            let snode = PtrNode::Static {
+                name_hash: slot_hash,
+            };
+            self.uf.link_node(target, snode);
+            self.w2_const_slot_statics.insert(snode);
+        } else {
+            self.uf
+                .add_flag(target, |f| f.set(ComponentFlags::HAS_W1_SOURCE));
+        }
+    }
+
+    fn visit_const(&mut self, tree: &ConstTree, result: Option<ValueId>) {
+        let Some(res) = result else { return };
+        let r = self.uf.val(res);
+        let table = self.table();
+        let interns = self.interns;
+
+        // First wire any function-pointer `IndirectSig` edges anywhere in `tree`.
+        self.wire_const_fn_ptrs(tree);
+
+        if !self.value_carries_ptr(res) {
+            return;
+        }
+        let Some(root_ty) = self.func.ty(res) else {
+            self.uf
+                .add_flag(r, |f| f.set(ComponentFlags::HAS_W1_SOURCE));
+            return;
+        };
+
+        // Iteratively walk pointer-carrying leaves of `(tree, root_ty)`:
+        // - Pure numeric scalar / unit / dangling constants (`< 0x8000_0000`): no W1 source.
+        // - Immutable scalar `ConstTree::ConstSlot`: link to a content-addressed `PtrNode::Static`
+        //   marked `W2_ELIGIBLE_STATIC` so pure World-2 components emit `__rt.w2_static` while any
+        //   World-1 reader sharing the slot downgrades the whole component cleanly.
+        // - `GlobalReference::Static` (offset 0) and locally-verifiable `StaticField` (single
+        //   scalar `StaticStep::Index`): link to `PtrNode::Static`; `solve.rs` enforces that the
+        //   static carries `W2_ELIGIBLE_STATIC` from `extract_static_into`.
+        // - Nested `Aggregate` / `Variant` fields route to their per-field `AdtField` / `AnonField`
+        //   (or straight to the parent node for single-ptr tuples / single-ptr enums).
+        // - Every other pointer-carrying constant sets `HAS_W1_SOURCE` (fail closed).
+        let mut stack: Vec<(&ConstTree, TypeId, LocalNodeId, u8)> = vec![(tree, root_ty, r, 0)];
+        while let Some((cur_tree, cur_ty, target, depth)) = stack.pop() {
+            if !ty_may_carry_ptr(table, cur_ty, self.memo) {
+                continue;
+            }
+            if depth > 24 {
+                self.uf
+                    .add_flag(target, |f| f.set(ComponentFlags::HAS_W1_SOURCE));
+                continue;
+            }
+            if const_tree_is_pure_scalar(cur_tree) {
+                continue;
+            }
+            let peeled = table.peeled(cur_ty);
+            match cur_tree {
+                ConstTree::Unit | ConstTree::Scalar { .. } | ConstTree::Address(_) => {
+                    self.uf
+                        .add_flag(target, |f| f.set(ComponentFlags::HAS_W1_SOURCE));
+                }
+                ConstTree::ConstSlot { index, elements } => {
+                    self.visit_const_slot(cur_ty, target, *index, elements);
+                }
+                ConstTree::Global {
+                    target: GlobalReference::Static(sref),
+                    offset,
+                } => {
+                    if let Some(sname) = interns.str(sref.link_name) {
+                        let snode = PtrNode::Static {
+                            name_hash: static_name_hash(sname),
+                        };
+                        self.uf.link_node(target, snode);
+                        if *offset != 0 || !ty_is_thin_raw_ptr(table, cur_ty) {
+                            self.uf
+                                .add_flag(target, |f| f.set(ComponentFlags::HAS_W1_SOURCE));
+                        }
+                    } else {
+                        self.uf
+                            .add_flag(target, |f| f.set(ComponentFlags::HAS_W1_SOURCE));
+                    }
+                }
+                ConstTree::StaticField { target: sref, path } => {
+                    if let Some(sname) = interns.str(sref.link_name) {
+                        let snode = PtrNode::Static {
+                            name_hash: static_name_hash(sname),
+                        };
+                        self.uf.link_node(target, snode);
+                        if static_path_w2_byte_offset(table, cur_ty, path).is_none() {
+                            self.uf
+                                .add_flag(target, |f| f.set(ComponentFlags::HAS_W1_SOURCE));
+                        }
+                    } else {
+                        self.uf
+                            .add_flag(target, |f| f.set(ComponentFlags::HAS_W1_SOURCE));
+                    }
+                }
+                ConstTree::StaticSlice { target: sref, .. } => {
+                    if let Some(sname) = interns.str(sref.link_name) {
+                        self.uf.link_node(
+                            target,
+                            PtrNode::Static {
+                                name_hash: static_name_hash(sname),
+                            },
+                        );
+                    }
+                    self.uf
+                        .add_flag(target, |f| f.set(ComponentFlags::HAS_W1_SOURCE));
+                }
+                ConstTree::Aggregate(fields) => {
+                    // Transparent single-field struct wrapping an aggregate constant.
+                    if let Some(desc) = table.get(cur_ty) {
+                        if let Some(inner) = desc.js.transparent {
+                            if let TypeKind::Adt {
+                                kind:
+                                    AdtKind::Struct {
+                                        fields: sfields, ..
+                                    },
+                                ..
+                            } = &desc.kind
+                            {
+                                if fields.len() == sfields.len() {
+                                    if let Some(sub) = fields.get(inner.field.as_usize()) {
+                                        stack.push((sub, inner.ty, target, depth + 1));
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(pf) = single_ptr_field_tuple(table, peeled, self.memo) {
+                        if let Some(TypeKind::Tuple(elems)) = table.get(peeled).map(|d| &d.kind) {
+                            if let (Some(ftree), Some(&fty)) =
+                                (fields.get(pf as usize), elems.get(pf as usize))
+                            {
+                                stack.push((ftree, fty, target, depth + 1));
+                                continue;
+                            }
+                        }
+                    }
+                    match table.get(peeled).map(|d| &d.kind) {
+                        Some(TypeKind::Adt {
+                            kind:
+                                AdtKind::Struct {
+                                    fields: sfields, ..
+                                },
+                            ..
+                        }) if fields.len() == sfields.len() => {
+                            for (fi, (ftree, sf)) in fields.iter().zip(sfields).enumerate() {
+                                if !ty_may_carry_ptr(table, sf.ty, self.memo) {
+                                    continue;
+                                }
+                                if let Some(fnode) =
+                                    field_node_for_type(table, peeled, None, fi as u32)
+                                {
+                                    let ft = self.uf.canonical(fnode);
+                                    stack.push((ftree, sf.ty, ft, depth + 1));
+                                } else {
+                                    stack.push((ftree, sf.ty, target, depth + 1));
+                                }
+                            }
+                        }
+                        Some(TypeKind::Tuple(elems)) if fields.len() == elems.len() => {
+                            for (fi, (ftree, &fty)) in fields.iter().zip(elems).enumerate() {
+                                if !ty_may_carry_ptr(table, fty, self.memo) {
+                                    continue;
+                                }
+                                if let Some(fnode) =
+                                    field_node_for_type(table, peeled, None, fi as u32)
+                                {
+                                    let ft = self.uf.canonical(fnode);
+                                    stack.push((ftree, fty, ft, depth + 1));
+                                } else {
+                                    stack.push((ftree, fty, target, depth + 1));
+                                }
+                            }
+                        }
+                        Some(TypeKind::Array { element, .. }) => {
+                            if ty_may_carry_ptr(table, *element, self.memo) {
+                                let ft = field_node_for_type(table, peeled, None, 0)
+                                    .map_or(target, |n| self.uf.canonical(n));
+                                for ftree in fields {
+                                    stack.push((ftree, *element, ft, depth + 1));
+                                }
+                            }
+                        }
+                        _ => {
+                            self.uf
+                                .add_flag(target, |f| f.set(ComponentFlags::HAS_W1_SOURCE));
+                        }
+                    }
+                }
+                ConstTree::Variant { variant, fields } => {
+                    let var_idx = variant.as_u32();
+                    if let Some(TypeKind::Adt {
+                        kind: AdtKind::Enum { variants, .. },
+                        ..
+                    }) = table.get(peeled).map(|d| &d.kind)
+                    {
+                        if let Some(vdesc) = variants.get(VariantIdx(var_idx)) {
+                            if fields.len() == vdesc.fields.len() {
+                                if let Some((pv, pf)) =
+                                    single_ptr_field_enum(table, peeled, self.memo)
+                                {
+                                    if pv == var_idx {
+                                        if let (Some(ftree), Some(sf)) = (
+                                            fields.get(pf as usize),
+                                            vdesc.fields.get(FieldIdx(pf)),
+                                        ) {
+                                            stack.push((ftree, sf.ty, target, depth + 1));
+                                        }
+                                    }
+                                    continue;
+                                }
+                                for (fi, (ftree, sf)) in
+                                    fields.iter().zip(&vdesc.fields).enumerate()
+                                {
+                                    if !ty_may_carry_ptr(table, sf.ty, self.memo) {
+                                        continue;
+                                    }
+                                    if let Some(fnode) =
+                                        field_node_for_type(table, peeled, Some(var_idx), fi as u32)
+                                    {
+                                        let ft = self.uf.canonical(fnode);
+                                        stack.push((ftree, sf.ty, ft, depth + 1));
+                                    } else {
+                                        stack.push((ftree, sf.ty, target, depth + 1));
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    self.uf
+                        .add_flag(target, |f| f.set(ComponentFlags::HAS_W1_SOURCE));
+                }
+                ConstTree::Str(_)
+                | ConstTree::Reference(_)
+                | ConstTree::Slice(_)
+                | ConstTree::SliceAddress { .. }
+                | ConstTree::Dyn { .. }
+                | ConstTree::Global {
+                    target: GlobalReference::Function(_) | GlobalReference::Type(_),
+                    ..
+                } => {
+                    // Preserve any nested static reference edges even on World-1 fallback.
+                    let uf = &mut self.uf;
+                    let _ = visit_const_tree_refs(cur_tree, &mut |cref| {
+                        if let ConstTreeRef::Global(GlobalReference::Static(sref))
+                        | ConstTreeRef::StaticAccess(sref) = cref
+                        {
+                            if let Some(sname) = interns.str(sref.link_name) {
+                                uf.link_node(
+                                    target,
+                                    PtrNode::Static {
+                                        name_hash: static_name_hash(sname),
+                                    },
+                                );
+                            }
+                        }
+                        ControlFlow::<()>::Continue(())
+                    });
+                    self.uf
+                        .add_flag(target, |f| f.set(ComponentFlags::HAS_W1_SOURCE));
+                }
+            }
+        }
     }
 
     fn visit_aggregate(
@@ -457,24 +730,42 @@ impl<'a, I: PtrItemLookup> LocalUfBuilder<'a, I> {
     ) {
         let table = self.table();
         let peeled = table.peeled(ty);
-        let is_raw_ptr_agg = matches!(
+        let is_ptr_or_ref_agg = matches!(
             table.get(peeled).map(|d| &d.kind),
-            Some(TypeKind::RawPointer { .. })
+            Some(TypeKind::RawPointer { .. } | TypeKind::Reference { .. })
         );
-        if is_raw_ptr_agg {
-            if let (Some(&first), Some(res)) = (fields.first(), result) {
-                self.uf.union(self.uf.val(first), self.uf.val(res));
-                if let Some(rty) = self.func.ty(res) {
-                    if !ty_is_thin_raw_ptr(table, rty) {
-                        self.uf.add_flag(self.uf.val(res), |f| {
-                            f.set(ComponentFlags::HAS_UNSUPPORTED_W2_OP);
-                        });
+        if is_ptr_or_ref_agg {
+            if let Some(res) = result {
+                let mut linked = false;
+                for &fv in fields {
+                    if self.value_carries_ptr(fv) {
+                        self.uf.union(self.uf.val(fv), self.uf.val(res));
+                        linked = true;
                     }
-                    if let Some(pt) = value::pointee_of(table, rty) {
-                        if !ty_is_numeric_raw_u8_pointee(table, pt) {
+                }
+                if !linked {
+                    if let Some(&first) = fields.first() {
+                        self.uf.union(self.uf.val(first), self.uf.val(res));
+                    }
+                }
+                if matches!(
+                    table.get(peeled).map(|d| &d.kind),
+                    Some(TypeKind::RawPointer { .. })
+                ) {
+                    if let Some(rty) = self.func.ty(res) {
+                        if !ty_is_thin_raw_ptr(table, rty)
+                            && !ty_is_w2_byte_slice_raw_ptr(table, rty)
+                        {
                             self.uf.add_flag(self.uf.val(res), |f| {
-                                f.set(ComponentFlags::HAS_NON_NUMERIC_RAW_U8_POINTEE);
+                                f.set(ComponentFlags::HAS_UNSUPPORTED_W2_OP);
                             });
+                        }
+                        if let Some(pt) = value::pointee_of(table, rty) {
+                            if !ty_is_numeric_raw_u8_pointee(table, pt) {
+                                self.uf.add_flag(self.uf.val(res), |f| {
+                                    f.set(ComponentFlags::HAS_NON_NUMERIC_RAW_U8_POINTEE);
+                                });
+                            }
                         }
                     }
                 }
@@ -485,6 +776,15 @@ impl<'a, I: PtrItemLookup> LocalUfBuilder<'a, I> {
         if let Some(ptr_field) = single_ptr_field_tuple(table, peeled, self.memo) {
             if let (Some(&fv), Some(res)) = (fields.get(ptr_field as usize), result) {
                 self.uf.union(self.uf.val(fv), self.uf.val(res));
+            }
+            return;
+        }
+
+        if let Some((ptr_var, ptr_field)) = single_ptr_field_enum(table, peeled, self.memo) {
+            if variant == ptr_var {
+                if let (Some(&fv), Some(res)) = (fields.get(ptr_field as usize), result) {
+                    self.uf.union(self.uf.val(fv), self.uf.val(res));
+                }
             }
             return;
         }
@@ -540,8 +840,17 @@ impl<'a, I: PtrItemLookup> LocalUfBuilder<'a, I> {
             return;
         };
         let table = self.table();
-        if single_ptr_field_tuple(table, bty, self.memo) == Some(field) {
+        let peeled_bty = table.peeled(bty);
+        if matches!(
+            table.get(peeled_bty).map(|d| &d.kind),
+            Some(TypeKind::RawPointer { .. } | TypeKind::Reference { .. })
+        ) || single_ptr_field_tuple(table, bty, self.memo) == Some(field)
+        {
             self.uf.union(self.uf.val(base), self.uf.val(val));
+        } else if let Some((pv, pf)) = single_ptr_field_enum(table, bty, self.memo) {
+            if variant == Some(pv) && field == pf {
+                self.uf.union(self.uf.val(base), self.uf.val(val));
+            }
         } else if let Some(fnode) = field_node_for_type(table, bty, variant, field) {
             self.uf.link_node(self.uf.val(val), fnode);
         }
@@ -551,15 +860,36 @@ impl<'a, I: PtrItemLookup> LocalUfBuilder<'a, I> {
         let Some(res) = result else { return };
         let r = self.uf.val(res);
         let has_deref = path.iter().any(|p| matches!(p, Proj::Deref));
+        let w2_scalar_borrow = is_borrow
+            && path == [Proj::Deref]
+            && (self
+                .func
+                .ty(res)
+                .is_some_and(|rty| is_w2_direct_scalar_ref(self.table(), rty))
+                || is_w2_metadata_or_addr_only_byte_slice_ref(
+                    self.func,
+                    self.interns,
+                    self.table(),
+                    res,
+                ));
         match root {
             Root::Value(v) => {
                 if has_deref {
                     self.uf.union(self.uf.val(v), r);
-                    if is_borrow || path.len() > 1 {
+                    if (is_borrow && !w2_scalar_borrow) || path.len() > 1 {
                         self.uf
                             .add_flag(r, |f| f.set(ComponentFlags::HAS_UNSUPPORTED_W2_OP));
                     }
-                    if path.len() > 1 {
+                    if path.len() > 1
+                        && !self.func.ty(v).is_some_and(|rt| {
+                            deref_view_is_numeric_raw_u8_safe(
+                                self.table(),
+                                rt,
+                                path,
+                                self.func.ty(res),
+                            )
+                        })
+                    {
                         self.uf.add_flag(r, |f| {
                             f.set(ComponentFlags::HAS_NON_NUMERIC_RAW_U8_POINTEE);
                         });
@@ -583,11 +913,20 @@ impl<'a, I: PtrItemLookup> LocalUfBuilder<'a, I> {
             Root::Cell(c) => {
                 if has_deref {
                     self.uf.union(self.uf.cell(c), r);
-                    if is_borrow || path.len() > 1 {
+                    if (is_borrow && !w2_scalar_borrow) || path.len() > 1 {
                         self.uf
                             .add_flag(r, |f| f.set(ComponentFlags::HAS_UNSUPPORTED_W2_OP));
                     }
-                    if path.len() > 1 {
+                    if path.len() > 1
+                        && !self.func.cells.get(c).is_some_and(|cd| {
+                            deref_view_is_numeric_raw_u8_safe(
+                                self.table(),
+                                cd.ty,
+                                path,
+                                self.func.ty(res),
+                            )
+                        })
+                    {
                         self.uf.add_flag(r, |f| {
                             f.set(ComponentFlags::HAS_NON_NUMERIC_RAW_U8_POINTEE);
                         });
@@ -606,11 +945,19 @@ impl<'a, I: PtrItemLookup> LocalUfBuilder<'a, I> {
     fn visit_slice_view(&mut self, ptr: ValueId, result: Option<ValueId>) {
         let Some(res) = result else { return };
         self.uf.union(self.uf.val(ptr), self.uf.val(res));
-        // Constructing a fat slice over World-2 memory is unsupported for pure W2
-        // (needs W1 slice carrier).
-        self.uf.add_flag(self.uf.val(res), |f| {
-            f.set(ComponentFlags::HAS_UNSUPPORTED_W2_OP)
-        });
+        // Constructing a raw byte slice (`*mut [u8]` / `*const [u8]` / `NonNull<[u8]>`) over
+        // World-2 memory is supported (`slice_from_parts` wraps `{ $b: _w2_u8, $o, $l }`, and
+        // `as_mut_ptr()` extracts the numeric address); non-byte slices and `&[u8]` references
+        // stay fail-closed.
+        let w2_byte_slice = self
+            .func
+            .ty(res)
+            .is_some_and(|rty| ty_is_w2_byte_slice_raw_ptr(self.table(), rty));
+        if !w2_byte_slice {
+            self.uf.add_flag(self.uf.val(res), |f| {
+                f.set(ComponentFlags::HAS_UNSUPPORTED_W2_OP)
+            });
+        }
         if let Some(pt) = self
             .func
             .ty(res)
@@ -839,13 +1186,15 @@ impl<'a, I: PtrItemLookup> LocalUfBuilder<'a, I> {
             return;
         }
 
-        // 3. `CallSemantic::RawParts`: `from_raw_parts` / `slice_from_raw_parts`.
+        // 3. `CallSemantic::RawParts`: non-standard calls whose Rust signature mentions raw
+        //    pointers (`*const T` / `*mut T`). Keep the `args[0] <-> result` edge and numeric
+        //    raw-u8 pointee guard required by `verify_call`, only allow `World2Linear` for direct
+        //    calls whose return type carries no fat pointers/references/opaque types, and ALWAYS
+        //    fall through to Step 5 so interprocedural `FnParam`/`FnRet` (or opaque/indirect)
+        //    edges are wired.
         if matches!(semantic, CallSemantic::RawParts) {
             if let (Some(&a0), Some(res)) = (args.first(), op.result) {
                 self.uf.union(self.uf.val(a0), self.uf.val(res));
-                self.uf.add_flag(self.uf.val(res), |f| {
-                    f.set(ComponentFlags::HAS_UNSUPPORTED_W2_OP);
-                });
                 if let Some(pt) = self
                     .func
                     .ty(res)
@@ -858,7 +1207,27 @@ impl<'a, I: PtrItemLookup> LocalUfBuilder<'a, I> {
                     }
                 }
             }
-            return;
+            let w2_safe = matches!(callee, RCallee::Direct { .. })
+                && op.result.is_none_or(|res| {
+                    self.func
+                        .ty(res)
+                        .is_some_and(|rty| ty_is_w2_safe_raw_parts_result(self.table(), rty))
+                });
+            if !w2_safe {
+                if let Some(res) = op.result {
+                    self.uf.add_flag(self.uf.val(res), |f| {
+                        f.set(ComponentFlags::HAS_UNSUPPORTED_W2_OP);
+                    });
+                } else {
+                    for &arg in args {
+                        if self.value_carries_ptr(arg) {
+                            self.uf.add_flag(self.uf.val(arg), |f| {
+                                f.set(ComponentFlags::HAS_UNSUPPORTED_W2_OP);
+                            });
+                        }
+                    }
+                }
+            }
         }
 
         // 4. `CallSemantic::Host`: opaque JS interop boundary.
@@ -1190,12 +1559,40 @@ impl<'a, I: PtrItemLookup> LocalUfBuilder<'a, I> {
                     }
                 }
             }
+            "ptr_metadata" | "size_of_val" | "align_of_val" | "min_align_of_val" => {
+                if let Some(&p) = args.first() {
+                    let w2_ok = self.func.ty(p).is_some_and(|pty| {
+                        let tp = self.table().peeled(pty);
+                        ty_is_thin_raw_ptr(self.table(), tp)
+                            || ty_is_w2_byte_slice_raw_ptr(self.table(), tp)
+                            || matches!(
+                                self.table().get(tp).map(|d| &d.kind),
+                                Some(TypeKind::Reference { pointee, .. })
+                                    if matches!(
+                                        self.table().get(self.table().peeled(*pointee)).map(|d| &d.kind),
+                                        Some(TypeKind::Slice(elem)) if is_byte_scalar_ty(self.table(), *elem)
+                                    )
+                            )
+                    });
+                    if !w2_ok {
+                        self.uf.add_flag(self.uf.val(p), |f| {
+                            f.set(ComponentFlags::HAS_UNSUPPORTED_W2_OP);
+                        });
+                    }
+                }
+            }
             "aggregate_raw_ptr" => {
                 if let (Some(&data), Some(res)) = (args.first(), result) {
                     self.uf.union(self.uf.val(data), self.uf.val(res));
-                    self.uf.add_flag(self.uf.val(res), |f| {
-                        f.set(ComponentFlags::HAS_UNSUPPORTED_W2_OP);
+                    let w2_ok = self.func.ty(res).is_some_and(|rty| {
+                        ty_is_thin_raw_ptr(self.table(), rty)
+                            || ty_is_w2_byte_slice_raw_ptr(self.table(), rty)
                     });
+                    if !w2_ok {
+                        self.uf.add_flag(self.uf.val(res), |f| {
+                            f.set(ComponentFlags::HAS_UNSUPPORTED_W2_OP);
+                        });
+                    }
                     if let Some(pt) = self
                         .func
                         .ty(res)
@@ -1283,34 +1680,56 @@ impl<'a, I: PtrItemLookup> LocalUfBuilder<'a, I> {
             return;
         };
         self.mark_pointee_type_hazards(self.uf.val(src), sty);
+        // Connect copied pointees without conflating the outer `*const T`/`*mut T` (e.g. a
+        // `Vec<Map>` buffer pointer) with pointer fields stored inside `T` (e.g. `RawTableInner.ctrl`),
+        // matching `visit_typed_swap_intrinsic`. If `sty` itself is linear-storable (a thin raw
+        // pointer), record `stored_ptr_deps` so a World-2 outer buffer cannot store World-1 pointers.
         if ty_may_carry_ptr(self.table(), sty, self.memo) {
-            let mut fields = Vec::new();
-            collect_contained_ptr_field_nodes(self.table(), sty, self.memo, &mut fields);
-            for fnod in fields {
-                self.uf.link_node(self.uf.val(src), fnod);
-            }
             self.connect_pointee_slots(src, dst, sty);
+            if ty_is_linear_storable_pointee(self.table(), sty) {
+                let pt_id = match self.pointee_targets.get(&src).copied() {
+                    Some(pt) => pt.uf_id(&mut self.uf),
+                    None => self.uf.canonical(PtrNode::IndirectPointee {
+                        pointee_hash: type_structural_hash(self.table(), sty),
+                    }),
+                };
+                self.stored_ptr_deps.push((self.uf.val(src), pt_id));
+            }
         }
     }
 
     fn visit_typed_swap_intrinsic(&mut self, src: ValueId, dst: ValueId) {
         self.uf.union(self.uf.val(src), self.uf.val(dst));
-        // Lowered via World-1 `deref_read`/`deref_write` in `lower/js/intrinsics/mem.rs`.
-        self.uf.add_flag(self.uf.val(src), |f| {
-            f.set(ComponentFlags::HAS_UNSUPPORTED_W2_OP);
-        });
         let Some(sty) = self
             .func
             .ty(src)
             .and_then(|t| value::pointee_of(self.table(), t))
         else {
+            self.uf.add_flag(self.uf.val(src), |f| {
+                f.set(ComponentFlags::HAS_UNSUPPORTED_W2_OP);
+            });
             return;
         };
         self.mark_pointee_type_hazards(self.uf.val(src), sty);
+        if !ty_is_linear_storable_pointee(self.table(), sty) {
+            // Non-linear pointees lower via World-1 `deref_read`/`deref_write`.
+            self.uf.add_flag(self.uf.val(src), |f| {
+                f.set(ComponentFlags::HAS_UNSUPPORTED_W2_OP);
+            });
+        }
         // Connect the swapped pointees directly without conflating
         // the outer `*mut T` with pointer fields stored inside `T`.
         if ty_may_carry_ptr(self.table(), sty, self.memo) {
             self.connect_pointee_slots(src, dst, sty);
+            if ty_is_linear_storable_pointee(self.table(), sty) {
+                let pt_id = match self.pointee_targets.get(&src).copied() {
+                    Some(pt) => pt.uf_id(&mut self.uf),
+                    None => self.uf.canonical(PtrNode::IndirectPointee {
+                        pointee_hash: type_structural_hash(self.table(), sty),
+                    }),
+                };
+                self.stored_ptr_deps.push((self.uf.val(src), pt_id));
+            }
         }
     }
 
@@ -1468,6 +1887,19 @@ impl<'a, I: PtrItemLookup> LocalUfBuilder<'a, I> {
         let t_wide = is_wide_scalar_ty(table, tp);
         let f_zst = table.is_zst(fp);
         let t_zst = table.is_zst(tp);
+        if ty_is_w2_byte_slice_raw_ptr(table, from) {
+            if ty_is_w2_byte_slice_raw_ptr(table, to) {
+                return;
+            }
+            if ty_is_thin_raw_ptr(table, to) && ty_is_linear_storable_pointee(table, tp) {
+                self.uf.add_flag(node, |f| {
+                    f.join_byte_view(ComponentByteView::RawByteDerefs);
+                    f.set(ComponentFlags::TOUCHES_RAW_BYTES);
+                    f.set_if(ComponentFlags::HAS_BYTE_TO_WIDE_CAST, t_wide);
+                });
+                return;
+            }
+        }
         // Casting from `*MaybeUninit<u8>` (transparent union over byte) lowers via `unscale_uninit`,
         // which expects a fresh retypable block rather than a fixed `es = 1` `alloc_raw_u8` Uint8Array.
         if f_byte && !t_byte && !t_zst && table.crosses_transparent_union(from_pt) {
@@ -1484,12 +1916,15 @@ impl<'a, I: PtrItemLookup> LocalUfBuilder<'a, I> {
             });
         } else if (f_wide && t_byte) || (f_byte && t_wide) {
             // Scalar <-> byte pointer cast (`scale_scalar` / `unscale_scalar`).
-            // Only wide -> byte (`scale_scalar`) demands World-2 linear memory on its own; a one-way
-            // `*mut u8 -> *mut T` cast is the standard fresh-block retype for every typed allocation
-            // and keeps World-1 `undefined`-tracking for uninitialized cross-width retype guards.
+            // Wide -> byte (`scale_scalar`) demands World-2 linear memory on its own.
+            // Byte -> wide (`unscale_scalar`) sets `HAS_BYTE_TO_WIDE_CAST`, which promotes to
+            // World-2 linear memory when the same component ALSO performs raw byte derefs
+            // (`HAS_BYTE_DEREF`), while keeping pure one-way unzeroed `*mut u8 -> *mut T`
+            // retypes in fresh World-1 so uninitialized cross-width retype guards stay active.
             self.uf.add_flag(node, |f| {
                 f.join_byte_view(ComponentByteView::DirectInline);
                 f.set_if(ComponentFlags::HAS_W2_DEMAND, f_wide && t_byte);
+                f.set_if(ComponentFlags::HAS_BYTE_TO_WIDE_CAST, f_byte && t_wide);
                 f.set(ComponentFlags::TOUCHES_RAW_BYTES);
             });
         } else if (f_byte && !t_zst) || (t_byte && !f_zst) {
@@ -1573,6 +2008,73 @@ impl<'a, I: PtrItemLookup> LocalUfBuilder<'a, I> {
     }
 }
 
+/// Iterative check whether a `CallSemantic::RawParts` direct-call return type carries only
+/// `World2Linear`-representable values (non-pointer scalars or thin raw pointers; never fat
+/// pointers, references, opaque/foreign/dynamic values, or unsized tails).
+fn ty_is_w2_safe_raw_parts_result(table: &TypeTable, ty: TypeId) -> bool {
+    let mut stack = vec![table.peeled(ty)];
+    let mut visited = BTreeSet::new();
+    while let Some(cur) = stack.pop() {
+        let p = table.peeled(cur);
+        if !visited.insert(p) {
+            continue;
+        }
+        match table.get(p).map(|d| &d.kind) {
+            Some(
+                TypeKind::Bool
+                | TypeKind::Char
+                | TypeKind::Integer { .. }
+                | TypeKind::Float(_)
+                | TypeKind::Never
+                | TypeKind::FnDef { .. }
+                | TypeKind::FnPtr { .. },
+            ) => {}
+            Some(TypeKind::RawPointer { .. }) => {
+                if !ty_is_thin_raw_ptr(table, p) && !ty_is_w2_byte_slice_raw_ptr(table, p) {
+                    return false;
+                }
+            }
+            Some(TypeKind::Pattern(inner)) => stack.push(*inner),
+            Some(TypeKind::Array { element, .. }) => stack.push(*element),
+            Some(TypeKind::Tuple(elems)) => stack.extend(elems.iter().copied()),
+            Some(TypeKind::Closure { upvars, .. } | TypeKind::CoroutineClosure { upvars, .. }) => {
+                stack.extend(upvars.iter().copied());
+            }
+            Some(TypeKind::Coroutine(desc)) => {
+                stack.extend(desc.upvars.iter().copied());
+                for saved in &desc.saved_locals {
+                    stack.push(saved.ty);
+                }
+            }
+            Some(TypeKind::Adt { kind, .. }) => match kind {
+                AdtKind::Struct { fields, .. } | AdtKind::Union { fields, .. } => {
+                    for f in fields {
+                        stack.push(f.ty);
+                    }
+                }
+                AdtKind::Enum { variants, .. } => {
+                    for v in variants {
+                        for f in &v.fields {
+                            stack.push(f.ty);
+                        }
+                    }
+                }
+                AdtKind::Opaque => return false,
+            },
+            Some(
+                TypeKind::Reference { .. }
+                | TypeKind::Slice(_)
+                | TypeKind::Str
+                | TypeKind::Dynamic { .. }
+                | TypeKind::Opaque
+                | TypeKind::Foreign(_),
+            )
+            | None => return false,
+        }
+    }
+    true
+}
+
 fn const_u64(func: &Func, v: ValueId) -> Option<u64> {
     for block in &func.blocks {
         for op in block.all_ops() {
@@ -1638,10 +2140,21 @@ fn resolve_borrow_pointee_target(
     let mut end = path.len();
     while end > 0 {
         if let Proj::Field { field, .. } = path[end - 1] {
-            let (base_ty, _, _) = step_parents[end - 1];
+            let (base_ty, variant, _) = step_parents[end - 1];
             if single_ptr_field_tuple(table, base_ty, memo) == Some(field) {
                 end -= 1;
                 continue;
+            }
+            if let Some((pv, pf)) = single_ptr_field_enum(table, base_ty, memo) {
+                if variant == Some(pv) && field == pf {
+                    end -= 1;
+                    if end > 0
+                        && matches!(path[end - 1], Proj::Downcast { variant: dv } if dv == pv)
+                    {
+                        end -= 1;
+                    }
+                    continue;
+                }
             }
         }
         break;

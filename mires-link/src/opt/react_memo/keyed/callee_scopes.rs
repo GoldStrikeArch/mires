@@ -15,7 +15,10 @@ use crate::jir::repr::{
 use crate::opt::cfg::Cfg;
 use crate::opt::memo_slots::{call_host_intrinsic, is_memo_cache_alloc};
 
-use super::super::analysis::{eq_class_of, is_raw_js_slot_storable, op_produces_jsx};
+use super::super::analysis::{
+    eq_class_of_with_rcfree, is_raw_js_slot_storable_with_rcfree, is_react_element_ctor_call,
+    op_produces_jsx, ElementCtorHelper,
+};
 use super::super::common::{
     build_defs_and_uses, can_reach_return, contains_mut_ref_or_mut_ptr, is_cacheable_result_ty,
     is_direct_react_hook_call, is_host_handle_like, is_jsx_element_creation_call,
@@ -24,8 +27,8 @@ use super::super::common::{
 use super::super::eq_synth::is_direct_strict_eq_slot_ty;
 use super::super::mutable_box::BoxReadCheckCtx;
 use super::super::read_only::{
-    are_read_only_gc_values, is_effectively_noop_drop, is_read_only_gc_result, ReadOnlyAuditEnv,
-    VecArrAuditEnv,
+    are_read_only_gc_values, is_effectively_noop_drop_with_rcfree, is_read_only_gc_result,
+    ReadOnlyAuditEnv, VecArrAuditEnv,
 };
 use super::discover::{build_func_mut_info, normal_post_dominators, peel_copy_move_wrappers};
 use super::slice::{
@@ -234,11 +237,12 @@ impl<'a> RegionPurityChecker<'a> {
             OpKind::StoreThrough { ptr, .. } => {
                 (self.is_val_in_r(*ptr) || self.mut_allowed_vals.contains(ptr)).then_some(())
             }
-            OpKind::Drop { root, path, glue } => is_effectively_noop_drop(
+            OpKind::Drop { root, path, glue } => is_effectively_noop_drop_with_rcfree(
                 func,
                 interns,
                 self.inp.env.funcs,
                 Some(self.inp.ctx.heap),
+                &self.inp.ctx.facts.committed_rcfree,
                 *root,
                 path,
                 glue,
@@ -277,6 +281,11 @@ impl<'a> RegionPurityChecker<'a> {
             call_host_intrinsic(dop, self.inp.ctx.interns),
             Some(HostIntrinsic::ObjLit | HostIntrinsic::ArrLit)
         ) || is_jsx_element_creation_call(dop, self.inp.ctx.interns)
+            || is_react_element_ctor_call(
+                dop,
+                self.inp.ctx.interns,
+                &self.inp.ctx.facts.element_ctors,
+            )
         {
             return true;
         }
@@ -348,6 +357,8 @@ impl<'a> RegionPurityChecker<'a> {
                 | HostIntrinsic::VecArr
                 | HostIntrinsic::RawToJs
                 | HostIntrinsic::RawFromJs
+                | HostIntrinsic::OpaqueToJs
+                | HostIntrinsic::OpaqueFromJs
                 | HostIntrinsic::Init
                 | HostIntrinsic::Once
                 | HostIntrinsic::Callback0
@@ -375,6 +386,7 @@ impl<'a> RegionPurityChecker<'a> {
         }
         if matches!(callee, RCallee::Nop)
             || is_jsx_element_creation_call(op, interns)
+            || is_react_element_ctor_call(op, interns, &self.inp.ctx.facts.element_ctors)
             || matches!(
                 semantic,
                 CallSemantic::GlobalAllocator | CallSemantic::Standard(_)
@@ -447,8 +459,14 @@ impl<'a> RegionPurityChecker<'a> {
 /// Returns `true` if `op` constructs a fresh JS object/element/closure whose `HandleStrictEq`
 /// (`===`) identity is brand new on every execution, so caching a sub-scope keyed on it would
 /// always miss.
-fn is_fresh_uncached_dep_op(op: &Op, interns: &Interns) -> bool {
-    if is_jsx_element_creation_call(op, interns) {
+fn is_fresh_uncached_dep_op(
+    op: &Op,
+    interns: &Interns,
+    element_ctors: &BTreeMap<JsName, ElementCtorHelper>,
+) -> bool {
+    if is_jsx_element_creation_call(op, interns)
+        || is_react_element_ctor_call(op, interns, element_ctors)
+    {
         return true;
     }
     matches!(
@@ -839,20 +857,24 @@ fn discover_form1_scopes(
             let out_ty = func.values[out_val].ty;
             let use_raw_js = if is_cacheable_result_ty(types, out_ty) {
                 !is_direct_strict_eq_slot_ty(types, out_ty)
-            } else if is_raw_js_slot_storable(types, env.heap, out_ty)
-                && is_read_only_gc_result(
-                    ReadOnlyAuditEnv {
-                        table: env.table,
-                        funcs: env.funcs,
-                        live: env.live,
-                        items: env.items,
-                        render_pure: &env.facts.render_pure,
-                        heap: Some(env.heap),
-                    },
-                    scope_ctx.fn_name,
-                    out_val,
-                )
-            {
+            } else if is_raw_js_slot_storable_with_rcfree(
+                interns,
+                env.heap,
+                &env.facts.committed_rcfree,
+                out_ty,
+            ) && is_read_only_gc_result(
+                ReadOnlyAuditEnv {
+                    table: env.table,
+                    funcs: env.funcs,
+                    live: env.live,
+                    items: env.items,
+                    render_pure: &env.facts.render_pure,
+                    heap: Some(env.heap),
+                    committed_rcfree: &env.facts.committed_rcfree,
+                },
+                scope_ctx.fn_name,
+                out_val,
+            ) {
                 true
             } else {
                 continue;
@@ -1029,11 +1051,12 @@ impl<'a> Form1ScopePlanner<'a> {
         matches!(
             &op.kind,
             OpKind::Drop { root, path, glue }
-                if is_effectively_noop_drop(
+                if is_effectively_noop_drop_with_rcfree(
                     func,
                     self.ctx.slice_ctx.interns,
                     self.ctx.env.funcs,
                     Some(self.ctx.slice_ctx.heap),
+                    &self.ctx.slice_ctx.facts.committed_rcfree,
                     *root,
                     path,
                     glue,
@@ -1116,11 +1139,12 @@ impl<'a> Form1ScopePlanner<'a> {
                 matches!(
                     &op.kind,
                     OpKind::Drop { root, path, glue }
-                        if is_effectively_noop_drop(
+                        if is_effectively_noop_drop_with_rcfree(
                             sctx.func,
                             sctx.interns,
                             self.ctx.env.funcs,
                             Some(sctx.heap),
+                            &sctx.facts.committed_rcfree,
                             *root,
                             path,
                             glue,
@@ -1272,7 +1296,14 @@ impl<'a> Form1ScopePlanner<'a> {
             && (sbi != self.anchor.bi || soi < self.anchor.anchor_oi)
         {
             let cell_ty = sctx.func.cells[cell].ty;
-            if eq_class_of(sctx.interns, sctx.heap, cell_ty).is_comparable() {
+            if eq_class_of_with_rcfree(
+                sctx.interns,
+                sctx.heap,
+                &sctx.facts.committed_rcfree,
+                cell_ty,
+            )
+            .is_comparable()
+            {
                 self.dep_set.insert(KeyedDep::CellLoad(cell, cell_ty));
             } else {
                 self.worklist.push(sv);
@@ -1295,7 +1326,14 @@ impl<'a> Form1ScopePlanner<'a> {
             return None;
         }
         let cell_ty = sctx.func.cells[cell].ty;
-        if eq_class_of(sctx.interns, sctx.heap, cell_ty).is_comparable() {
+        if eq_class_of_with_rcfree(
+            sctx.interns,
+            sctx.heap,
+            &sctx.facts.committed_rcfree,
+            cell_ty,
+        )
+        .is_comparable()
+        {
             self.dep_set.insert(KeyedDep::CellLoad(cell, cell_ty));
         } else {
             self.worklist.push(sv);
@@ -1411,10 +1449,9 @@ impl<'a> Form1ScopePlanner<'a> {
                     }
                     let peeled = peel_copy_move_wrappers(func, sctx.interns, &sctx.du.defs, v);
                     if let Some((pb, po)) = sctx.du.defs[peeled] {
-                        if func.blocks[pb]
-                            .op(po)
-                            .is_some_and(|op| is_fresh_uncached_dep_op(op, sctx.interns))
-                        {
+                        if func.blocks[pb].op(po).is_some_and(|op| {
+                            is_fresh_uncached_dep_op(op, sctx.interns, &sctx.facts.element_ctors)
+                        }) {
                             return None;
                         }
                     }
@@ -1894,11 +1931,12 @@ impl<'a> Form2SesePlanner<'a> {
             matches!(
                 &op.kind,
                 OpKind::Drop { root, path, glue }
-                    if is_effectively_noop_drop(
+                    if is_effectively_noop_drop_with_rcfree(
                         func,
                         sctx.interns,
                         self.ctx.env.funcs,
                         Some(sctx.heap),
+                        &sctx.facts.committed_rcfree,
                         *root,
                         path,
                         glue,
@@ -2073,7 +2111,9 @@ impl<'a> Form2SesePlanner<'a> {
         let mut seen: BTreeSet<ValueId> = BTreeSet::new();
         for c in ext_cells {
             let cty = func.cells[c].ty;
-            if eq_class_of(sctx.interns, sctx.heap, cty).is_comparable() {
+            if eq_class_of_with_rcfree(sctx.interns, sctx.heap, &sctx.facts.committed_rcfree, cty)
+                .is_comparable()
+            {
                 dep_set.insert(KeyedDep::CellLoad(c, cty));
             } else {
                 let (_, _, sv) = sctx.mut_info.cell_stores[c].first().copied()?;
@@ -2118,10 +2158,9 @@ impl<'a> Form2SesePlanner<'a> {
                     }
                     let peeled = peel_copy_move_wrappers(func, sctx.interns, &sctx.du.defs, v);
                     if let Some((pb, po)) = sctx.du.defs[peeled] {
-                        if func.blocks[pb]
-                            .op(po)
-                            .is_some_and(|op| is_fresh_uncached_dep_op(op, sctx.interns))
-                        {
+                        if func.blocks[pb].op(po).is_some_and(|op| {
+                            is_fresh_uncached_dep_op(op, sctx.interns, &sctx.facts.element_ctors)
+                        }) {
                             return None;
                         }
                     }
@@ -2175,6 +2214,7 @@ impl<'a> Form2SesePlanner<'a> {
                                 live: self.ctx.env.live,
                                 items: self.ctx.env.items,
                                 heap: Some(sctx.heap),
+                                committed_rcfree: &sctx.facts.committed_rcfree,
                             },
                             &mut du_cache,
                             self.ctx.fn_name,
@@ -2188,7 +2228,12 @@ impl<'a> Form2SesePlanner<'a> {
             return Some(!is_direct_strict_eq_slot_ty(types, out_ty));
         }
 
-        if is_raw_js_slot_storable(types, sctx.heap, out_ty) {
+        if is_raw_js_slot_storable_with_rcfree(
+            sctx.interns,
+            sctx.heap,
+            &sctx.facts.committed_rcfree,
+            out_ty,
+        ) {
             let mut ignored_ops: BTreeSet<(JsName, RBlockId, usize)> = BTreeSet::new();
             for &b in region_blocks {
                 let blk = &func.blocks[b];
@@ -2215,6 +2260,7 @@ impl<'a> Form2SesePlanner<'a> {
                     items: self.ctx.env.items,
                     render_pure: &sctx.facts.render_pure,
                     heap: Some(sctx.heap),
+                    committed_rcfree: &sctx.facts.committed_rcfree,
                 },
                 &[(self.ctx.fn_name.clone(), out_val, false)],
                 &ignored_ops,

@@ -1525,7 +1525,17 @@ fn standard_operation_iter_all_decodes_beyond_single_byte_varint() {
     assert!(all_ops.contains(&StandardOperation::SliceCmp));
     assert!(all_ops.contains(&StandardOperation::PtrSwapNonOverlapping));
     assert!(all_ops.contains(&StandardOperation::PartialOrdLt));
-    assert_eq!(all_ops.last(), Some(&StandardOperation::ZipNew));
+    assert!(all_ops.contains(&StandardOperation::ZipNew));
+    assert!(all_ops.contains(&StandardOperation::RcPtrEq));
+    assert!(all_ops.contains(&StandardOperation::RcStrongCount));
+    assert!(all_ops.contains(&StandardOperation::RcGetMut));
+    assert!(all_ops.contains(&StandardOperation::RcMakeMut));
+    assert!(all_ops.contains(&StandardOperation::RcTryUnwrap));
+    assert!(all_ops.contains(&StandardOperation::VecInsert));
+    assert!(all_ops.contains(&StandardOperation::VecSplitOff));
+    assert!(all_ops.contains(&StandardOperation::CellSwap));
+    assert!(all_ops.contains(&StandardOperation::VecAppend));
+    assert_eq!(all_ops.last(), Some(&StandardOperation::SliceCopyFromSlice));
 }
 
 impl Interns {

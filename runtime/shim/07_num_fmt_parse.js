@@ -150,27 +150,41 @@ globalThis.__rt._f32_shortest_dk = (mag) => {
 
 // Rust's default f64 Display uses the shortest round-tripping decimal in fixed
 // notation. JavaScript supplies the same shortest digits, but uses exponent
-// notation at its own thresholds and resolves an exact decimal midpoint toward
-// an even significand. Rust's Dragon fallback resolves that midpoint upward.
-// The BigInt check below changes only that one ambiguous case before rendering
-// the common shortest digits in fixed notation.
-globalThis.__rt.native_f64_to_string = (value) => {
-  let text;
-  if (Number.isNaN(value)) text = "NaN";
-  else if (value === Infinity) text = "inf";
-  else if (value === -Infinity) text = "-inf";
-  else if (Object.is(value, -0)) text = "-0";
-  else if (value === 0) text = "0";
-  else {
-    const negative = value < 0;
-    const dk = globalThis.__rt._f64_shortest_dk(negative ? -value : value);
-    const digits = dk[0];
-    const decimalAt = dk[1];
-    if (decimalAt <= 0) text = "0." + "0".repeat(-decimalAt) + digits;
-    else if (decimalAt >= digits.length) text = digits + "0".repeat(decimalAt - digits.length);
-    else text = digits.slice(0, decimalAt) + "." + digits.slice(decimalAt);
-    if (negative) text = "-" + text;
+// notation at its own thresholds (`< 1e-6` or `>= 1e21`) and resolves an exact
+// decimal midpoint toward an even significand. Rust's Dragon fallback resolves
+// that midpoint upward.
+//
+// In `[1e-6, 1e21)`, ECMA-262 `Number::toString` always formats in fixed
+// notation without trailing fractional zeros. An exact midpoint requires
+// `0.5 * 10^p <= half_ulp(mag) = 2^(e-1)`, so `significand + 0.5 >= 2^52`
+// (>= 16 significant digits) AND an even last significant digit. Any shorter
+// fixed string (`<= 15` chars) or string ending in an odd ASCII digit (`1,3,5,7,9`)
+// cannot be an ambiguous midpoint and matches Rust Display identically.
+globalThis.__rt.f64_display_str = (value) => {
+  if (Number.isNaN(value)) return "NaN";
+  if (value === Infinity) return "inf";
+  if (value === -Infinity) return "-inf";
+  if (Object.is(value, -0)) return "-0";
+  if (value === 0) return "0";
+  if (Number.isSafeInteger(value)) return String(value);
+  const negative = value < 0;
+  const mag = negative ? -value : value;
+  if (mag >= 1e-6 && mag < 1e21) {
+    const s = String(value);
+    if (s.length <= 15 || (s.charCodeAt(s.length - 1) & 1) === 1) return s;
   }
+  const dk = globalThis.__rt._f64_shortest_dk(mag);
+  const digits = dk[0];
+  const decimalAt = dk[1];
+  let text;
+  if (decimalAt <= 0) text = "0." + "0".repeat(-decimalAt) + digits;
+  else if (decimalAt >= digits.length) text = digits + "0".repeat(decimalAt - digits.length);
+  else text = digits.slice(0, decimalAt) + "." + digits.slice(decimalAt);
+  return negative ? "-" + text : text;
+};
+
+globalThis.__rt.native_f64_to_string = (value) => {
+  const text = globalThis.__rt.f64_display_str(value);
   // Every character of the rendering is ASCII: its UTF-16 length is its UTF-8
   // length, and an owned `String` built from it is exact-fit.
   return { text: text, cap: text.length, len: text.length };
@@ -178,23 +192,26 @@ globalThis.__rt.native_f64_to_string = (value) => {
 
 // Rust's default f32 Display: exact shortest round-tripping binary32 decimal in
 // fixed notation (matching core::num::imp::flt2dec).
-globalThis.__rt.native_f32_to_string = (value) => {
+globalThis.__rt.f32_display_str = (value) => {
+  if (Number.isNaN(value)) return "NaN";
+  if (value === Infinity) return "inf";
+  if (value === -Infinity) return "-inf";
+  if (Object.is(value, -0)) return "-0";
+  if (value === 0) return "0";
+  if (Number.isInteger(value) && value >= -16777216 && value <= 16777216) return String(value);
+  const negative = value < 0;
+  const dk = globalThis.__rt._f32_shortest_dk(negative ? -value : value);
+  const digits = dk[0];
+  const decimalAt = dk[1];
   let text;
-  if (Number.isNaN(value)) text = "NaN";
-  else if (value === Infinity) text = "inf";
-  else if (value === -Infinity) text = "-inf";
-  else if (Object.is(value, -0)) text = "-0";
-  else if (value === 0) text = "0";
-  else {
-    const negative = value < 0;
-    const dk = globalThis.__rt._f32_shortest_dk(negative ? -value : value);
-    const digits = dk[0];
-    const decimalAt = dk[1];
-    if (decimalAt <= 0) text = "0." + "0".repeat(-decimalAt) + digits;
-    else if (decimalAt >= digits.length) text = digits + "0".repeat(decimalAt - digits.length);
-    else text = digits.slice(0, decimalAt) + "." + digits.slice(decimalAt);
-    if (negative) text = "-" + text;
-  }
+  if (decimalAt <= 0) text = "0." + "0".repeat(-decimalAt) + digits;
+  else if (decimalAt >= digits.length) text = digits + "0".repeat(decimalAt - digits.length);
+  else text = digits.slice(0, decimalAt) + "." + digits.slice(decimalAt);
+  return negative ? "-" + text : text;
+};
+
+globalThis.__rt.native_f32_to_string = (value) => {
+  const text = globalThis.__rt.f32_display_str(value);
   return { text: text, cap: text.length, len: text.length };
 };
 

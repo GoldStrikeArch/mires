@@ -79,7 +79,7 @@ pub(crate) use self::buckets::{FastStrBuildHasher, FastStrMap};
 pub(crate) use self::repr_probe::specialize_enum_subset_once;
 
 /// Domain-separation tag for Stage 2 ThinLTO partition cache keys.
-pub(crate) const THIN_LTO_CACHE_TAG: &[u8] = b"mires.thin_lto.slice.v23\0";
+pub(crate) const THIN_LTO_CACHE_TAG: &[u8] = b"mires.thin_lto.slice.v24\0";
 
 /// Soft item cap per partition before oversized CGU partitions are deterministically sub-split
 /// into balanced module-aligned sub-partitions for multi-core scaling.
@@ -1295,7 +1295,7 @@ fn finalize_stage1_plan(input: Stage1FinalizeInput<'_>) -> ThinLtoPlan {
 
     if crate::env::knob_enabled(crate::env::EnvKnob::ExplainRepr) {
         eprintln!(
-            "[repr] thin-lto: typed_mode={:?} nvec={} nstr={} w2={:?} boxed_defs={} packed_vecs={} smi_u32={} split_i64={} fat_str={} pod_flat={} may_native={} may_soa={} cha_targets={}",
+            "[repr] thin-lto: typed_mode={:?} nvec={} nstr={} w2={:?} boxed_defs={} packed_vecs={} smi_u32={} split_i64={} fat_str={} pod_flat={} may_native={} may_soa={} cha_targets={} typeof_union={} zero_niche_u32={} tagged_int={}",
             globals.heap.typed_heap_mode(),
             globals.heap.native_vec_enabled(),
             globals.heap.native_string_enabled(),
@@ -1309,6 +1309,9 @@ fn finalize_stage1_plan(input: Stage1FinalizeInput<'_>) -> ThinLtoPlan {
             b1_plan.may_run_native_types(),
             b1_plan.may_run_soa(),
             globals.cha_targets.len(),
+            enum_repr.typeof_union_count(),
+            enum_repr.zero_niche_u32_count(),
+            enum_repr.tagged_int_count(),
         );
     }
 

@@ -137,7 +137,8 @@ impl JsCx<'_> {
     ) -> Res<Option<Lowered>> {
         let value = match (operation, args) {
             (StandardOperation::StrLen, [s]) if self.is_str_val(*s)? => {
-                jsast::member(self.hold_str_val(*s, prelude)?, "length")
+                let s = self.hold_str_val(*s, prelude)?;
+                self.str_len(s)
             }
             (StandardOperation::StrByteAt, [s, index]) if self.is_str_val(*s)? => {
                 let s = self.hold_str_val(*s, prelude)?;

@@ -10,11 +10,12 @@ use mires_jsast::ptr::{self, BUF, LEN, META, OFF, PTR};
 use mires_object::jir::interns::Interns;
 use mires_object::jir::semantic::{BinaryOp, CallSemantic, CastKind, StandardOperation};
 use mires_object::jir::types::{
-    AdtKind, FieldKey, IntWidth, RepresentationCandidate, TypeId, TypeKind, TypeTable,
+    AdtKind, FieldIdx, FieldKey, IntWidth, RepresentationCandidate, TypeId, TypeKind, TypeTable,
+    VariantIdx,
 };
 use mires_runtime::rt_helper::ShimHelper;
 
-use super::super::ast_util::is_zero_num;
+use super::super::ast_util::{expr_has_side_effect, is_zero_num};
 use super::super::value::{self, is_slot_pointee, size_of, CLONE_PARAM};
 use super::super::{decline, match_shim_member, shim_call, JsCx, Res};
 use super::cast::{type_fp, CAST_DEPTH};
@@ -253,6 +254,16 @@ impl<'a> JsCx<'a> {
         }
         let count_nonzero_const = matches!(count, Expr::Num(n) if n != 0.0);
         let keep_scale = size == Some(1) && !self.plans.byte_views.elide_scale_scalar();
+        let static_prefix_or_field =
+            !is_array && Self::is_statically_prefix_or_field_slot_expr(&ptr_expr);
+        let ident_val = ptr_val.or_else(|| match &ptr_expr {
+            Expr::Ident(name) => self.unique_ssa_ident_value(name),
+            _ => None,
+        });
+        let may_be_prefix_or_field = !is_array
+            && (static_prefix_or_field
+                || Self::is_maybe_prefix_expr(&ptr_expr)
+                || ident_val.is_some_and(|v| self.may_be_prefix_or_field_slot_val(v)));
         let reads: &[&str] = if is_array {
             &[BUF, OFF, ptr::WINDOW]
         } else if keep_scale {
@@ -260,13 +271,24 @@ impl<'a> JsCx<'a> {
         } else {
             &[BUF, OFF]
         };
-        let (p_setup, pointer) = if needs_w2_guard && !matches!(ptr_expr, Expr::Ident(_)) {
-            let (setup, id) = self.reread(ptr_expr, &[]);
-            (setup, id)
-        } else {
-            self.reread(ptr_expr, reads)
-        };
-        let (c_setup, count) = if count_nonzero_const {
+        let (p_setup, pointer) =
+            if (needs_w2_guard || may_be_prefix_or_field) && !matches!(ptr_expr, Expr::Ident(_)) {
+                let (setup, id) = self.reread(ptr_expr, &[]);
+                (setup, id)
+            } else {
+                self.reread(ptr_expr, reads)
+            };
+        let byte_view_free_for_ptr = self.plans.byte_views.proxy_free()
+            || (size != Some(1) && ptr_summary.byte_view.elide_scale_scalar());
+        let pointer_proven_numeric_slot = !is_array
+            && !keep_scale
+            && !needs_w2_guard
+            && !may_be_prefix_or_field
+            && byte_view_free_for_ptr
+            && ident_val.is_some_and(|v| self.is_proven_numeric_off_slot_val(v));
+        let (c_setup, count) = if count_nonzero_const
+            || (pointer_proven_numeric_slot && !expr_has_side_effect(&count))
+        {
             (None, count)
         } else {
             self.reread(count, &[])
@@ -292,24 +314,57 @@ impl<'a> JsCx<'a> {
                 .offset_elements(count.clone())
                 .into_raw()
         };
-        let pointer_proven_numeric_slot = !is_array
-            && !keep_scale
-            && !needs_w2_guard
-            && self.plans.byte_views.proxy_free()
-            && matches!(
-                &pointer,
-                Expr::Ident(name)
-                    if self
-                        .unique_ssa_ident_value(name)
-                        .is_some_and(|v| self.is_proven_numeric_off_slot_val(v))
+        let step_expr = if static_prefix_or_field {
+            RawPtrExpr::from_expr(pointer.clone())
+                .offset_wrapping(count.clone(), elem_size)
+                .into_expr()
+        } else if may_be_prefix_or_field {
+            let numeric_non_prefix = jsast::binary(
+                BinOp::And,
+                jsast::binary(
+                    BinOp::And,
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::unary(UnOp::TypeOf, ptr::slot_off(pointer.clone())),
+                        jsast::string("number"),
+                    ),
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::member(pointer.clone(), ptr::PtrProp::Provenance.as_str()),
+                        jsast::undefined(),
+                    ),
+                ),
+                jsast::binary(
+                    BinOp::And,
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::member(pointer.clone(), ptr::PtrProp::FieldParent.as_str()),
+                        jsast::undefined(),
+                    ),
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::member(pointer.clone(), ptr::PtrProp::ByteOff.as_str()),
+                        jsast::undefined(),
+                    ),
+                ),
             );
-        let w1_result = if count_nonzero_const || pointer_proven_numeric_slot {
+            jsast::cond(
+                numeric_non_prefix,
+                slot.into_expr(),
+                RawPtrExpr::from_expr(pointer.clone())
+                    .offset_wrapping(count.clone(), elem_size)
+                    .into_expr(),
+            )
+        } else {
             slot.into_expr()
+        };
+        let w1_result = if count_nonzero_const || pointer_proven_numeric_slot {
+            step_expr
         } else {
             jsast::cond(
                 jsast::binary(BinOp::StrictEq, count.clone(), jsast::num(0)),
                 pointer.clone(),
-                slot.into_expr(),
+                step_expr,
             )
         };
         let result = if needs_w2_guard {
@@ -2134,7 +2189,9 @@ impl<'a> JsCx<'a> {
                             StandardOperation::NativeVecAsSlice
                             | StandardOperation::NativeVecAsMutSlice
                             | StandardOperation::NativeVecAsPtr
-                            | StandardOperation::NativeVecAsMutPtr,
+                            | StandardOperation::NativeVecAsMutPtr
+                            | StandardOperation::VecAsSlice
+                            | StandardOperation::VecAsMutSlice,
                         ),
                     ..
                 } => {
@@ -2144,6 +2201,13 @@ impl<'a> JsCx<'a> {
                             _ => !table.is_zst(pt),
                         }
                     });
+                }
+                OpKind::Intrinsic { name, args, .. }
+                    if self.interns.str(*name) == Some("aggregate_raw_ptr")
+                        && args.len() == 2
+                        && is_non_zst_slice_ptr(self.func.values[v].ty) =>
+                {
+                    v = args[0];
                 }
                 OpKind::Binary {
                     op: BinaryOp::Offset,
@@ -2215,6 +2279,18 @@ impl<'a> JsCx<'a> {
                     }
                     v = *src;
                 }
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: src,
+                    from,
+                    to,
+                } => {
+                    if !self.is_non_unscaling_ptr_cast(*from, *to) || self.byte_view(*src).is_some()
+                    {
+                        return false;
+                    }
+                    v = *src;
+                }
                 OpKind::BorrowView {
                     root: Root::Value(src),
                     path,
@@ -2224,8 +2300,12 @@ impl<'a> JsCx<'a> {
                     root: Root::Value(src),
                     path,
                     ..
-                } if (path.is_empty() || matches!(path.as_slice(), [Proj::Deref]))
-                    && is_non_zst_slice_ptr(self.func.values[v].ty) =>
+                } if matches!(
+                    path.as_slice(),
+                    [] | [Proj::Deref]
+                        | [Proj::Subslice { .. }]
+                        | [Proj::Deref, Proj::Subslice { .. }]
+                ) && is_non_zst_slice_ptr(self.func.values[v].ty) =>
                 {
                     v = *src;
                 }
@@ -2355,6 +2435,213 @@ impl<'a> JsCx<'a> {
                     ..
                 } => return true,
                 _ => return false,
+            }
+        }
+        false
+    }
+
+    fn is_statically_prefix_or_field_slot_expr(expr: &Expr) -> bool {
+        let (_, tail) = peel_seq_ref(expr);
+        match tail {
+            Expr::Call(callee, _) => match_shim_member(callee) == Some(ShimHelper::Prefix),
+            Expr::Object(entries) => entries.iter().any(|(k, v)| {
+                (k == OFF && matches!(v, Expr::Str(_)))
+                    || k == ptr::PtrProp::Provenance.as_str()
+                    || k == ptr::PtrProp::FieldParent.as_str()
+                    || k == ptr::PtrProp::ByteOff.as_str()
+            }),
+            _ => false,
+        }
+    }
+
+    fn is_maybe_prefix_expr(expr: &Expr) -> bool {
+        let (_, tail) = peel_seq_ref(expr);
+        if Self::is_statically_prefix_or_field_slot_expr(tail) {
+            return true;
+        }
+        if let Expr::Call(callee, args) = tail {
+            match match_shim_member(callee) {
+                Some(ShimHelper::Scale) => return true,
+                Some(ShimHelper::UninitCast)
+                    if args
+                        .get(3)
+                        .and_then(jsast::ArgOrElem::as_value)
+                        .is_some_and(|e| !matches!(e, Expr::Null)) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// True iff SSA value `start` may evaluate at runtime to a `$pr` prefix pointer (from
+    /// `cast_aggregate` / `ShimHelper::Prefix` / `UninitCast` fallback / `ShimHelper::Thin`) or a
+    /// string-keyed struct field slot (`RawView` / `BorrowView` ending in a non-transparent
+    /// `Proj::Field`), so `ptr_add` must guard against string concatenation (`"length" + 1`) and
+    /// dropping `$pr` instead of blindly emitting `{ $b: p.$b, $o: p.$o + count }`.
+    fn may_be_prefix_or_field_slot_val(&self, start: ValueId) -> bool {
+        let table = self.table;
+        let mut work = vec![start];
+        let mut seen = BTreeSet::new();
+        let mut steps = 0usize;
+        while let Some(v) = work.pop() {
+            if !seen.insert(v) || steps >= 32 {
+                continue;
+            }
+            steps += 1;
+            if self.is_proven_numeric_off_slot_val(v) {
+                continue;
+            }
+            let Some(def) = self.def_of(v) else {
+                for (blk_id, blk) in self.func.blocks.iter_enumerated() {
+                    if blk_id.0 == 0 {
+                        continue;
+                    }
+                    if let Some(pos) = blk.params.iter().position(|&p| p == v) {
+                        for pred in &self.func.blocks {
+                            for (target, args) in pred.term.edges() {
+                                if target == blk_id {
+                                    if let Some(&arg) = args.get(pos) {
+                                        work.push(arg);
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+                continue;
+            };
+            match &def.kind {
+                OpKind::Copy(src)
+                | OpKind::Move(src)
+                | OpKind::Cast {
+                    kind: CastKind::Subtype,
+                    v: src,
+                    ..
+                } => work.push(*src),
+                OpKind::Binary {
+                    op: BinaryOp::Offset,
+                    l,
+                    ..
+                } => work.push(*l),
+                OpKind::Intrinsic { name, args, .. }
+                    if matches!(self.interns.str(*name), Some("offset" | "arith_offset")) =>
+                {
+                    if let Some(&a0) = args.first() {
+                        work.push(a0);
+                    }
+                }
+                OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. } => {
+                    let start_ty = match root {
+                        Root::Value(rv) => self.ty_of(*rv).ok(),
+                        Root::Cell(c) => self.cell_ty(*c).ok(),
+                    };
+                    if let Some(mut cur_ty) = start_ty {
+                        let mut variant: Option<u32> = None;
+                        let mut has_named_field = false;
+                        for step in path {
+                            match *step {
+                                Proj::Deref => {
+                                    has_named_field = false;
+                                    variant = None;
+                                    if let Some(pt) = value::pointee_of(table, cur_ty) {
+                                        cur_ty = pt;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                Proj::Downcast { variant: v } => variant = Some(v),
+                                Proj::Field { field, ty } => {
+                                    let is_named = table
+                                        .field(cur_ty, variant.map(VariantIdx), FieldIdx(field))
+                                        .is_some_and(|f| matches!(f.key, FieldKey::Name(_)));
+                                    if is_named {
+                                        has_named_field = true;
+                                    }
+                                    cur_ty = ty;
+                                    variant = None;
+                                }
+                                Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                                    has_named_field = false;
+                                    variant = None;
+                                    if let Some(
+                                        TypeKind::Array { element, .. } | TypeKind::Slice(element),
+                                    ) = value::kind(table, table.peeled(cur_ty))
+                                    {
+                                        cur_ty = *element;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                Proj::Subslice { .. } => {
+                                    has_named_field = false;
+                                    variant = None;
+                                }
+                            }
+                        }
+                        if has_named_field {
+                            return true;
+                        }
+                    }
+                    if matches!(path.as_slice(), [] | [Proj::Deref]) {
+                        if let Root::Value(src) = root {
+                            work.push(*src);
+                        }
+                    }
+                }
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Transmute,
+                    v: src,
+                    from,
+                    to,
+                } => {
+                    if let (Some(fp_raw), Some(tp_raw)) = (
+                        value::pointee_of(table, table.peeled(*from)),
+                        value::pointee_of(table, table.peeled(*to)),
+                    ) {
+                        let fp = table.peeled(fp_raw);
+                        let tp = table.peeled(tp_raw);
+                        if fp == tp {
+                            work.push(*src);
+                        } else if (size_of(table, fp) == Some(0)
+                            && size_of(table, tp).is_some_and(|s| s > 0))
+                            || self.zero_offset_field(fp, tp).is_some()
+                            || self
+                                .reproject_to_field(fp, tp, &jsast::id("_"), 0)
+                                .is_some()
+                            || self
+                                .cast_offset0_prefix(fp, tp, &jsast::id("_"), 0)
+                                .is_some()
+                            || (table.crosses_transparent_union(fp_raw) && table.is_indirect(fp))
+                        {
+                            return true;
+                        }
+                    }
+                }
+                OpKind::Field { base, field, .. } => {
+                    if let Some(OpKind::Aggregate { fields, .. }) =
+                        self.def_of(*base).map(|d| &d.kind)
+                    {
+                        if let Some(&fv) = fields.get(*field as usize) {
+                            work.push(fv);
+                        }
+                    }
+                }
+                OpKind::CellLoad(cell) => {
+                    for blk in &self.func.blocks {
+                        for op in blk.all_ops() {
+                            if let OpKind::CellStore { cell: c, v: sv } = &op.kind {
+                                if c == cell {
+                                    work.push(*sv);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         false
@@ -3209,5 +3496,351 @@ mod offset_tests {
         );
         let lit_js = jsast::expr_to_string(&lit_stepped);
         assert_eq!(lit_js, "{ $b: buf, $o: idx * 4, $w: 4 }");
+    }
+
+    #[test]
+    fn ptr_add_on_prefix_or_field_slot_routes_through_rt_offset_and_runs_in_node() {
+        use mires_jir_ssa::repr::{OpKind, Proj, Root};
+        use mires_object::index_vec::IndexVec;
+        use mires_object::jir::origin::OriginId;
+        use mires_object::jir::semantic::{BinaryOp, CastKind};
+        use mires_object::jir::types::{
+            AdtKind, FieldDescriptor, FieldKey, NominalAbi, PinnedBoundary, PointerForm, StructMeta,
+        };
+        use mires_runtime::rt_helper::ShimHelper;
+
+        const O: OriginId = OriginId(0);
+        let usize_ty = TypeId(1);
+        let agg_ty = TypeId(2);
+        let ptr_agg_ty = TypeId(3);
+        let ptr_usize_ty = TypeId(4);
+
+        let mut interns = Interns::new();
+        let s_agg = interns.intern_str("Header");
+        let f_len = interns.intern_str("length");
+        let f_cap = interns.intern_str("cap");
+        let mk_js =
+            |id: TypeId, is_indirect: bool, shape: mires_object::jir::types::JsShape| JsFacts {
+                is_indirect,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                byte_element: false,
+                shape,
+            };
+        interns.intern_type(TypeDescriptor {
+            id: usize_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: mk_js(
+                usize_ty,
+                false,
+                mires_object::jir::types::JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+            ),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: agg_ty,
+            name: Some(s_agg),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 800,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_agg,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_len),
+                            ty: usize_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_cap),
+                            ty: usize_ty,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
+            js: mk_js(agg_ty, true, mires_object::jir::types::JsShape::Plain),
+        });
+        for (id, pointee) in [(ptr_agg_ty, agg_ty), (ptr_usize_ty, usize_ty)] {
+            interns.intern_type(TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::RawPointer {
+                    pointee,
+                    mutable: false,
+                },
+                layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+                js: mk_js(
+                    id,
+                    false,
+                    mires_object::jir::types::JsShape::Pointer(PointerForm::Slot),
+                ),
+            });
+        }
+
+        // Build SSA function where `d = p as *const usize` (prefix cast) and `f = &raw const (*p).length`.
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 801,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![ptr_agg_ty],
+                result: ptr_usize_ty,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let p = b.param(ptr_agg_ty, O);
+        let d = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: p,
+                from: ptr_agg_ty,
+                to: ptr_usize_ty,
+            },
+            ptr_usize_ty,
+            O,
+        );
+        let f_ptr = b.op(
+            e,
+            OpKind::RawView {
+                root: Root::Value(p),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: usize_ty,
+                    },
+                ],
+                mutable: false,
+            },
+            ptr_usize_ty,
+            O,
+        );
+        let one = b.op(
+            e,
+            OpKind::Const(mires_object::jir::semantic::ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            usize_ty,
+            O,
+        );
+        let stepped_d = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Offset,
+                l: d,
+                r: one,
+                ty: ptr_usize_ty,
+            },
+            ptr_usize_ty,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(stepped_d)));
+        let func = b.finish();
+
+        let opts = Opts::default();
+        let plan = crate::lower::fuse::plan_raw(&func, None, &interns.types, &interns, &opts);
+        let summary = ItemSummary::synthetic_available(JsName::from("prefix_offset"), None);
+        let mut cx = JsCx::new(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            None,
+        );
+
+        // 1. Direct `__rt.prefix(...)` expression with `.add(1)` must route directly through `__rt.offset`.
+        let prefix_expr = super::super::super::shim_call(
+            ShimHelper::Prefix,
+            vec![jsast::id("p"), jsast::string("length"), jsast::num(8)],
+        );
+        let direct_js = jsast::expr_to_string(&cx.ptr_add(usize_ty, prefix_expr, jsast::num(1)));
+        assert!(
+            direct_js.contains("__rt.offset(") && !direct_js.contains("$o + 1"),
+            "direct __rt.prefix.add(1) must route through __rt.offset instead of $o + 1:\n{direct_js}"
+        );
+
+        // 2. Named SSA value `d` produced by prefix cast (`*const Header -> *const usize`) must
+        //    guard `typeof d.$o === "number" && d.$pr === undefined` with `__rt.offset` fallback.
+        let cast_js = jsast::expr_to_string(&cx.ptr_add_val(
+            usize_ty,
+            jsast::id("d"),
+            Some(d),
+            jsast::num(1),
+        ));
+        assert!(
+            cast_js.contains("typeof d.$o === \"number\"")
+                && cast_js.contains("d.$pr === undefined")
+                && cast_js.contains("__rt.offset(d, 1, 4)"),
+            "prefix-cast SSA ptr.add(1) must guard numeric non-$pr slot and fall back to __rt.offset:\n{cast_js}"
+        );
+
+        // 3. Named SSA field pointer `f_ptr` (`&raw const (*p).length`) must also guard with `__rt.offset`.
+        let field_val_js = jsast::expr_to_string(&cx.ptr_add_val(
+            usize_ty,
+            jsast::id("f"),
+            Some(f_ptr),
+            jsast::num(1),
+        ));
+        assert!(
+            field_val_js.contains("typeof f.$o === \"number\"")
+                && field_val_js.contains("__rt.offset(f, 1, 4)"),
+            "field-slot SSA ptr.add(1) must guard numeric offset:\n{field_val_js}"
+        );
+
+        // 4. Execute in Node against the real shim:
+        //    - `$pr` prefix pointer throws fail-closed abort instead of creating `"length1"`
+        //    - numeric-offset scratch slot takes fast inline `{ $b: d.$b, $o: d.$o + 1 }`.
+        let shim = mires_runtime::runtime_shim::SHIM;
+        let script = format!(
+            r#"'use strict';
+const assert = require('node:assert/strict');
+{shim}
+const stepCast = (d) => ({cast_js});
+const baseSlot = {{ $b: [{{ length: 10, cap: 20 }}], $o: 0 }};
+const pref = __rt.prefix(baseSlot, "length", 8);
+assert.throws(
+  () => stepCast(pref),
+  /pointer arithmetic cannot leave a zero-offset aggregate field/,
+  "prefix.add(1) must abort rather than silently concatenate 'length1'"
+);
+const numSlot = {{ $b: [11, 22, 33], $o: 0 }};
+const moved = stepCast(numSlot);
+assert.equal(moved.$o, 1);
+assert.equal(moved.$b[moved.$o], 22);
+"#
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+        assert!(
+            out.status.success(),
+            "node failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn proven_numeric_slice_ptr_add_skips_reread_temp_and_zero_guard() {
+        let u32_ty = TypeId(1);
+        let slice_u32_ty = TypeId(2);
+        let ref_slice_u32_ty = TypeId(3);
+        let mut interns = Interns::new();
+        interns.intern_type(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(u32_ty),
+        });
+        use crate::jir::types::{JsShape, PointerForm};
+        use crate::lower::plan::NO_ORIGIN;
+
+        interns.intern_type(TypeDescriptor {
+            id: slice_u32_ty,
+            name: None,
+            kind: TypeKind::Slice(u32_ty),
+            layout: LayoutFacts::unsized_layout(0, NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(slice_u32_ty),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: ref_slice_u32_ty,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: slice_u32_ty,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::FatSlice),
+                ..JsFacts::plain(ref_slice_u32_ty)
+            },
+        });
+        let sig = Signature {
+            arguments: vec![ref_slice_u32_ty, u32_ty],
+            result: u32_ty,
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+        };
+        let mut fb = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 99,
+                },
+                instantiation: 0,
+            },
+            sig,
+        );
+        let p_slice = fb.param(ref_slice_u32_ty, NO_ORIGIN);
+        let p_idx = fb.param(u32_ty, NO_ORIGIN);
+        fb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(p_idx)));
+        let func = fb.finish();
+
+        let opts = Opts::default();
+        let plan = crate::lower::fuse::plan_raw(&func, None, &interns.types, &interns, &opts);
+        let summary = ItemSummary::synthetic_available(JsName::from("slice_off"), None);
+        let plans = crate::lower::WholeProgramPlans {
+            byte_views: crate::analysis::byte_views::ByteViewPlan::ProxyFreeElideScalar,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let mut cx = JsCx::for_test(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            crate::lower::js::TestLowerConfig {
+                plans: &plans,
+                ..crate::lower::js::TestLowerConfig::default()
+            },
+        );
+
+        // Pure dynamic offset (`p >>> 0`) on a proven numeric-offset `&[u32]` must emit direct
+        // `{ $b: s.$b, $o: s.$o + (p >>> 0) }` with no temp reread Seq and no `=== 0 ?` branch.
+        let count = jsast::binary(jsast::BinOp::UShr, jsast::id("p"), jsast::num(0));
+        let expr = cx.ptr_add_val(u32_ty, jsast::id("s"), Some(p_slice), count);
+        let js = jsast::expr_to_string(&expr);
+        assert!(
+            !js.contains("=== 0 ?") && !js.contains(" = "),
+            "proven numeric slice offset must avoid zero guard and temp reread:\n{js}"
+        );
+        assert!(
+            js.contains("$b: s.$b") && js.contains("$o: s.$o + (p >>> 0)"),
+            "expected direct object literal with inlined pure count:\n{js}"
+        );
     }
 }

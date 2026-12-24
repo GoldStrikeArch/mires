@@ -39,7 +39,11 @@ impl JsCx<'_> {
         }
     }
 
-    pub(super) fn hold_str_val(&mut self, value: ValueId, prelude: &mut Vec<Stmt>) -> Res<Expr> {
+    pub(in super::super) fn hold_str_val(
+        &mut self,
+        value: ValueId,
+        prelude: &mut Vec<Stmt>,
+    ) -> Res<Expr> {
         let expr = self.expr_of(value)?;
         Ok(self.hold_str_atom(expr, prelude))
     }

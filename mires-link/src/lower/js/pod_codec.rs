@@ -548,7 +548,11 @@ fn classify_pod_enum(
     let repr = enum_repr?;
     if matches!(
         repr,
-        EnumRepr::Specialized(SpecializedEnumRepr::ErrBox { .. })
+        EnumRepr::Specialized(
+            SpecializedEnumRepr::ErrBox { .. }
+                | SpecializedEnumRepr::TypeofUnion(_)
+                | SpecializedEnumRepr::TaggedInt(_)
+        )
     ) {
         return None;
     }

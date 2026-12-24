@@ -12,7 +12,7 @@ use mires_object::jir::semantic::{
 };
 use mires_object::jir::types::{IntWidth, TypeKind, TypeTable};
 
-use crate::analysis::heap::{ty_effectively_needs_drop, HeapPlan};
+use crate::analysis::heap::HeapPlan;
 use crate::item::JsName;
 use crate::jir::interns::Interns;
 use crate::jir::repr::{
@@ -22,14 +22,17 @@ use crate::lower::js::host::ItemIndex;
 use crate::opt::cfg::Cfg;
 use crate::opt::memo_slots::{call_host_intrinsic, is_memo_cache_alloc};
 
-use super::super::analysis::{eq_class_of, EqClass, ProgramReactFacts};
+use super::super::analysis::{
+    eq_class_of_with_rcfree, is_react_element_ctor_call, ty_needs_effective_drop, EqClass,
+    ProgramReactFacts,
+};
 use super::super::callbacks::static_str_of;
 use super::super::common::{
     build_defs_and_uses, const_u32_val, is_direct_react_hook_call, is_jsx_element_creation_call,
     is_mut_ref_or_mut_ptr, single_non_zst_field, DefsAndUses,
 };
 use super::super::mutable_box::BoxReadCheckCtx;
-use super::super::read_only::is_effectively_noop_drop;
+use super::super::read_only::is_effectively_noop_drop_with_rcfree;
 use super::callee_scopes::{check_region_pure_and_collect_inputs, RegionPurityInput};
 use super::discover::peel_copy_move_wrappers;
 use super::{
@@ -571,7 +574,13 @@ pub(super) fn is_static_str_erase(ctx: &SliceFuncCtx<'_>, def_op: &Op) -> bool {
     let Some(res) = def_op.result else {
         return false;
     };
-    if eq_class_of(interns, ctx.heap, func.values[res].ty) != EqClass::HandleStrictEq {
+    if eq_class_of_with_rcfree(
+        interns,
+        ctx.heap,
+        &ctx.facts.committed_rcfree,
+        func.values[res].ty,
+    ) != EqClass::HandleStrictEq
+    {
         return false;
     }
     let OpKind::Call { args, .. } = &def_op.kind else {
@@ -665,32 +674,42 @@ pub(super) fn is_dep_leaf_projection(
         return true;
     }
 
-    let is_comparable_call_on_slice = eq_class_of(interns, ctx.heap, v_ty).is_comparable()
-        && matches!(
-            &def_op.kind,
-            OpKind::Call {
-                semantic: CallSemantic::Ordinary,
-                args,
-                ..
-            } if args.iter().any(|&a| matches!(
-                types.get(types.peeled(func.values[a].ty)).map(|d| &d.kind),
-                Some(TypeKind::Reference { pointee, .. })
-                    if matches!(
-                        types.get(types.peeled(*pointee)).map(|d| &d.kind),
-                        Some(TypeKind::Slice(_))
-                    )
-            ))
-        );
+    let is_comparable_call_on_slice =
+        eq_class_of_with_rcfree(interns, ctx.heap, &ctx.facts.committed_rcfree, v_ty)
+            .is_comparable()
+            && matches!(
+                &def_op.kind,
+                OpKind::Call {
+                    semantic: CallSemantic::Ordinary,
+                    args,
+                    ..
+                } if args.iter().any(|&a| matches!(
+                    types.get(types.peeled(func.values[a].ty)).map(|d| &d.kind),
+                    Some(TypeKind::Reference { pointee, .. })
+                        if matches!(
+                            types.get(types.peeled(*pointee)).map(|d| &d.kind),
+                            Some(TypeKind::Slice(_))
+                        )
+                ))
+            );
     if is_comparable_call_on_slice {
         return true;
     }
 
-    let is_dep_leaf_ty = eq_class_of(interns, ctx.heap, v_ty).is_comparable()
-        || matches!(
-            types.get(types.peeled(v_ty)).map(|d| &d.kind),
-            Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. })
-                if eq_class_of(interns, ctx.heap, *pointee).is_comparable()
-        );
+    let is_dep_leaf_ty =
+        eq_class_of_with_rcfree(interns, ctx.heap, &ctx.facts.committed_rcfree, v_ty)
+            .is_comparable()
+            || matches!(
+                types.get(types.peeled(v_ty)).map(|d| &d.kind),
+                Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. })
+                    if eq_class_of_with_rcfree(
+                        interns,
+                        ctx.heap,
+                        &ctx.facts.committed_rcfree,
+                        *pointee,
+                    )
+                    .is_comparable()
+            );
     if !is_dep_leaf_ty {
         return false;
     }
@@ -778,12 +797,7 @@ fn is_empty_container_alloc(ctx: &SliceFuncCtx<'_>, op: &Op) -> bool {
         return false;
     };
     let res_ty = func.values[res].ty;
-    if ty_effectively_needs_drop(
-        types,
-        res_ty,
-        ctx.heap.native_string_enabled(),
-        ctx.heap.native_vec_enabled() && !ctx.heap.non_rc_raw_alloc_reachable(),
-    ) {
+    if ty_needs_effective_drop(types, ctx.heap, &ctx.facts.committed_rcfree, res_ty) {
         return false;
     }
     match &op.kind {
@@ -884,11 +898,12 @@ impl<'a, F: Fn(RBlockId, usize) -> bool> SunkGuardedRegionPlanner<'a, F> {
         matches!(
             &op.kind,
             OpKind::Drop { root, path, glue }
-                if is_effectively_noop_drop(
+                if is_effectively_noop_drop_with_rcfree(
                     self.inp.ctx.func,
                     self.inp.ctx.interns,
                     self.inp.env.funcs,
                     Some(self.inp.ctx.heap),
+                    &self.inp.ctx.facts.committed_rcfree,
                     *root,
                     path,
                     glue,
@@ -1399,10 +1414,11 @@ pub(super) fn add_value_or_ref_dep(
     let types = &interns.types;
     let v_ty = func.values[v].ty;
 
-    let eq = eq_class_of(interns, ctx.heap, v_ty);
+    let eq = eq_class_of_with_rcfree(interns, ctx.heap, &ctx.facts.committed_rcfree, v_ty);
     if eq.is_comparable()
         && !ctx.mut_info.val_mut_fields.contains_key(&v)
-        && !(eq == EqClass::HandleStrictEq && !ctx.mut_info.val_mut_locs[v].is_empty())
+        && !(matches!(eq, EqClass::HandleStrictEq | EqClass::RcFreeStrictEq)
+            && !ctx.mut_info.val_mut_locs[v].is_empty())
     {
         dep_set.insert(KeyedDep::Val(v, v_ty));
         return Ok(());
@@ -1448,7 +1464,13 @@ pub(super) fn add_value_or_ref_dep(
                     {
                         let (sbi, soi, sv) = ctx.mut_info.cell_stores[*cell][0];
                         if doms.dominates(sbi, bi) && (sbi != bi || soi < anchor_oi) {
-                            if eq_class_of(interns, ctx.heap, func.cells[*cell].ty).is_comparable()
+                            if eq_class_of_with_rcfree(
+                                interns,
+                                ctx.heap,
+                                &ctx.facts.committed_rcfree,
+                                func.cells[*cell].ty,
+                            )
+                            .is_comparable()
                             {
                                 dep_set.insert(KeyedDep::CellLoad(*cell, func.cells[*cell].ty));
                             } else {
@@ -1492,7 +1514,9 @@ pub(super) fn add_value_or_ref_dep(
         types.get(types.peeled(v_ty)).map(|d| &d.kind)
     {
         let pty = *pointee;
-        if eq_class_of(interns, ctx.heap, pty).is_comparable() {
+        if eq_class_of_with_rcfree(interns, ctx.heap, &ctx.facts.committed_rcfree, pty)
+            .is_comparable()
+        {
             dep_set.insert(KeyedDep::RefDeref(v, pty));
             return Ok(());
         }
@@ -1515,7 +1539,9 @@ pub(super) fn add_value_or_ref_dep(
         }
         if !multi {
             if let Some((field, field_ty)) = single {
-                if eq_class_of(interns, ctx.heap, field_ty).is_comparable() {
+                if eq_class_of_with_rcfree(interns, ctx.heap, &ctx.facts.committed_rcfree, field_ty)
+                    .is_comparable()
+                {
                     dep_set.insert(KeyedDep::ClosureUpvar {
                         base: v,
                         field,
@@ -1535,7 +1561,14 @@ pub(super) fn add_value_or_ref_dep(
                     },
                 ) = types.get(types.peeled(field_ty)).map(|d| &d.kind)
                 {
-                    if eq_class_of(interns, ctx.heap, *pointee).is_comparable() {
+                    if eq_class_of_with_rcfree(
+                        interns,
+                        ctx.heap,
+                        &ctx.facts.committed_rcfree,
+                        *pointee,
+                    )
+                    .is_comparable()
+                    {
                         dep_set.insert(KeyedDep::ClosureUpvar {
                             base: v,
                             field,
@@ -1853,12 +1886,14 @@ fn is_zero_cost_leaf_op(op: &Op, interns: &Interns) -> bool {
 }
 
 pub(super) fn is_valid_map_key_ty(interns: &Interns, heap: &HeapPlan, ty: TypeId) -> bool {
+    let empty = BTreeSet::new();
     let mut cur = ty;
     for _ in 0..4 {
-        match eq_class_of(interns, heap, cur) {
+        match eq_class_of_with_rcfree(interns, heap, &empty, cur) {
             EqClass::ScalarEq
             | EqClass::FloatEq
             | EqClass::HandleStrictEq
+            | EqClass::StrStrictEq
             | EqClass::NativeString => return true,
             _ => {
                 if let Some((_, inner)) = single_non_zst_field(&interns.types, cur) {
@@ -1986,6 +2021,8 @@ pub(super) fn op_is_keyed_absorbable(op: &Op, ctx: &SliceFuncCtx<'_>) -> bool {
                     | HostIntrinsic::VecArr
                     | HostIntrinsic::RawToJs
                     | HostIntrinsic::RawFromJs
+                    | HostIntrinsic::OpaqueToJs
+                    | HostIntrinsic::OpaqueFromJs
                     | HostIntrinsic::Init
                     | HostIntrinsic::Once
                     | HostIntrinsic::Callback0
@@ -1996,7 +2033,9 @@ pub(super) fn op_is_keyed_absorbable(op: &Op, ctx: &SliceFuncCtx<'_>) -> bool {
                     _ => false,
                 };
             }
-            if is_jsx_element_creation_call(op, interns) {
+            if is_jsx_element_creation_call(op, interns)
+                || is_react_element_ctor_call(op, interns, &facts.element_ctors)
+            {
                 return true;
             }
             if matches!(semantic, CallSemantic::GlobalAllocator) {

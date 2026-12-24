@@ -11,6 +11,7 @@ pub mod byte_views;
 pub mod callgraph;
 pub mod dataflow;
 pub mod effects;
+pub mod field_effects;
 pub mod func_table;
 pub mod graph;
 pub mod heap;

@@ -19,7 +19,8 @@ use crate::ptr;
 
 use super::classify::{
     classify_key, is_u16_ty, is_u8_ty, native_vec_string_field, validate_kv, BaselineStringLayout,
-    CloneValKind, IterFamily, IterReceiver, KeyKind, KeyLowering, PackedTupleSpec,
+    CloneValKind, IterFamily, IterReceiver, KeyKind, KeyLowering, PackedTupleSpec, StrPairElem,
+    ValidatedCollection,
 };
 use super::{emit_rt_call, MapLowerConfig};
 
@@ -171,6 +172,7 @@ pub(super) fn check_ordered_config(
             }
         }
         KeyKind::PackedIntTuple(_)
+        | KeyKind::StrPair { .. }
         | KeyKind::U16SliceRef
         | KeyKind::OwnedU16Vec
         | KeyKind::U8SliceRef
@@ -218,20 +220,35 @@ pub(super) fn owned_key_lowering(
     owned_key_lowering_for(cx, k_desc, k_kind)
 }
 
-pub(super) fn owned_key_lowering_for(
+pub(super) fn owned_key_lowering_for_validated(
+    cx: &LowerCx<'_>,
+    validated: &ValidatedCollection<'_>,
+) -> Result<KeyLowering, SemanticDecline> {
+    if let Some(prop) = validated.newtype_wrapper_prop() {
+        let arg_ty = cx
+            .table
+            .peeled(slot_type(cx.sig, SignatureSlot::Argument(1))?);
+        if arg_ty != validated.k_sig_ty(cx.table) {
+            return Err(SemanticDecline::WrongArgumentType(1));
+        }
+        let inner = inner_key_lowering_from_value(cx, validated.k_desc, validated.k_kind)?;
+        return Ok(KeyLowering::NewtypeWrap {
+            prop: prop.to_owned(),
+            inner: Box::new(inner),
+        });
+    }
+    owned_key_lowering_for(cx, validated.k_desc, validated.k_kind)
+}
+
+fn inner_key_lowering_from_value(
     cx: &LowerCx<'_>,
     k_desc: &TypeDescriptor,
     k_kind: KeyKind,
 ) -> Result<KeyLowering, SemanticDecline> {
-    let arg_ty = cx
-        .table
-        .peeled(slot_type(cx.sig, SignatureSlot::Argument(1))?);
-    if arg_ty != k_desc.id {
-        return Err(SemanticDecline::WrongArgumentType(1));
-    }
     match k_kind {
         KeyKind::Primitive => Ok(KeyLowering::Direct),
         KeyKind::PackedIntTuple(spec) => Ok(KeyLowering::PackedTuple(spec)),
+        KeyKind::StrPair { .. } => Err(SemanticDecline::WrongArgumentType(1)),
         KeyKind::StrRef => {
             if cx.str_repr.is_fat() {
                 Ok(KeyLowering::FatStrRef)
@@ -285,12 +302,56 @@ pub(super) fn owned_key_lowering_for(
     }
 }
 
+pub(super) fn owned_key_lowering_for(
+    cx: &LowerCx<'_>,
+    k_desc: &TypeDescriptor,
+    k_kind: KeyKind,
+) -> Result<KeyLowering, SemanticDecline> {
+    let arg_ty = cx
+        .table
+        .peeled(slot_type(cx.sig, SignatureSlot::Argument(1))?);
+    if arg_ty != k_desc.id {
+        return Err(SemanticDecline::WrongArgumentType(1));
+    }
+    inner_key_lowering_from_value(cx, k_desc, k_kind)
+}
+
 pub(super) fn lookup_key_lowering(
     cx: &LowerCx<'_>,
     k_desc: &TypeDescriptor,
 ) -> Result<KeyLowering, SemanticDecline> {
     let k_kind = classify_key(cx.table, k_desc).ok_or(SemanticDecline::WrongArgumentType(1))?;
     lookup_key_lowering_for(cx, k_desc, k_kind)
+}
+
+pub(super) fn lookup_key_lowering_for_validated(
+    cx: &LowerCx<'_>,
+    validated: &ValidatedCollection<'_>,
+) -> Result<KeyLowering, SemanticDecline> {
+    if let Some(prop) = validated.newtype_wrapper_prop() {
+        let arg_ty = cx
+            .table
+            .peeled(slot_type(cx.sig, SignatureSlot::Argument(1))?);
+        let TypeKind::Reference {
+            pointee,
+            mutable: false,
+        } = type_get(cx.table, arg_ty)?.kind
+        else {
+            return Err(SemanticDecline::WrongArgumentType(1));
+        };
+        let q_ty = cx.table.peeled(pointee);
+        if q_ty == validated.k_sig_ty(cx.table) {
+            // Non-transparent indirect newtype `&Newtype` is already the JS object `{ [prop]: inner }`.
+            let inner = inner_key_lowering_from_value(cx, validated.k_desc, validated.k_kind)?;
+            return Ok(KeyLowering::NewtypeWrap {
+                prop: prop.to_owned(),
+                inner: Box::new(inner),
+            });
+        }
+        // Proven `Borrow<Inner>` or `Borrow<str>` lookup on a non-transparent newtype.
+        return lookup_key_lowering_for(cx, validated.k_desc, validated.k_kind);
+    }
+    lookup_key_lowering_for(cx, validated.k_desc, validated.k_kind)
 }
 
 pub(super) fn lookup_key_lowering_for(
@@ -311,6 +372,7 @@ pub(super) fn lookup_key_lowering_for(
     let q_ty = cx.table.peeled(pointee);
     let q_desc = type_get(cx.table, q_ty)?;
     match k_kind {
+        KeyKind::StrPair { .. } => Err(SemanticDecline::WrongArgumentType(1)),
         KeyKind::Primitive => {
             if q_ty != k_desc.id {
                 return Err(SemanticDecline::WrongArgumentType(1));
@@ -452,8 +514,18 @@ pub(super) fn emit_key(
     lowering: &KeyLowering,
     helpers: &mut BTreeSet<ShimHelper>,
 ) -> (Option<Stmt>, Expr) {
-    let arg = jsast::id("$native1");
+    emit_key_for_expr(jsast::id("$native1"), lowering, helpers)
+}
+
+pub(super) fn emit_key_for_expr(
+    arg: Expr,
+    lowering: &KeyLowering,
+    helpers: &mut BTreeSet<ShimHelper>,
+) -> (Option<Stmt>, Expr) {
     match lowering {
+        KeyLowering::NewtypeWrap { prop, inner } => {
+            emit_key_for_expr(jsast::member(arg, prop.clone()), inner, helpers)
+        }
         KeyLowering::Direct => (None, arg),
         KeyLowering::SlotDeref => (None, ptr::slot_element(arg)),
         KeyLowering::PackedTuple(spec) => (None, emit_pack_tuple(arg, *spec)),
@@ -728,6 +800,87 @@ pub(crate) fn emit_unpack_tuple(key_expr: Expr, spec: PackedTupleSpec) -> Expr {
     }
 }
 
+/// Lowering plan for a `(String, String)` / `(&str, &str)` / `(String, &str)` / `(&str, String)`
+/// 2-tuple key used by `MapStorage::NestedStrMap`.
+pub(super) struct StrPairKeyLowering {
+    pub(super) elem0: KeyLowering,
+    pub(super) elem1: KeyLowering,
+}
+
+fn str_elem_lowering(
+    cx: &LowerCx<'_>,
+    elem_ty: TypeId,
+    elem_kind: StrPairElem,
+) -> Result<KeyLowering, SemanticDecline> {
+    let desc = type_get(cx.table, elem_ty)?;
+    match elem_kind {
+        StrPairElem::StrRef => inner_key_lowering_from_value(cx, desc, KeyKind::StrRef),
+        StrPairElem::OwnedString => inner_key_lowering_from_value(cx, desc, KeyKind::OwnedString),
+    }
+}
+
+pub(super) fn str_pair_key_lowering(
+    cx: &LowerCx<'_>,
+    validated: &ValidatedCollection<'_>,
+    owned: bool,
+) -> Result<StrPairKeyLowering, SemanticDecline> {
+    let KeyKind::StrPair { a, b } = validated.k_kind else {
+        return Err(SemanticDecline::WrongArgumentType(1));
+    };
+    let TypeKind::Tuple(k_elems) = &validated.k_desc.kind else {
+        return Err(SemanticDecline::WrongArgumentType(1));
+    };
+    if k_elems.len() != 2 {
+        return Err(SemanticDecline::WrongArgumentType(1));
+    }
+    let arg_ty = cx
+        .table
+        .peeled(slot_type(cx.sig, SignatureSlot::Argument(1))?);
+    let tuple_ty = if owned {
+        arg_ty
+    } else {
+        let TypeKind::Reference {
+            pointee,
+            mutable: false,
+        } = type_get(cx.table, arg_ty)?.kind
+        else {
+            return Err(SemanticDecline::WrongArgumentType(1));
+        };
+        cx.table.peeled(pointee)
+    };
+    if tuple_ty != validated.k_desc.id {
+        return Err(SemanticDecline::WrongArgumentType(1));
+    }
+    Ok(StrPairKeyLowering {
+        elem0: str_elem_lowering(cx, k_elems[0], a)?,
+        elem1: str_elem_lowering(cx, k_elems[1], b)?,
+    })
+}
+
+pub(super) fn emit_str_pair_keys(
+    lowering: &StrPairKeyLowering,
+    helpers: &mut BTreeSet<ShimHelper>,
+) -> (Vec<Stmt>, Expr, Expr) {
+    let mut stmts = Vec::new();
+    let (s0, k0) = emit_key_for_expr(
+        jsast::index(jsast::id("$native1"), jsast::num(0)),
+        &lowering.elem0,
+        helpers,
+    );
+    if let Some(s) = s0 {
+        stmts.push(s);
+    }
+    let (s1, k1) = emit_key_for_expr(
+        jsast::index(jsast::id("$native1"), jsast::num(1)),
+        &lowering.elem1,
+        helpers,
+    );
+    if let Some(s) = s1 {
+        stmts.push(s);
+    }
+    (stmts, k0, k1)
+}
+
 /// Decodes a stored JS key back into a Rust owned key value (`None` for non-reconstructible keys
 /// like `Vec<u16>`/`Vec<u8>` or `OwnedString` without `preserve_key`).
 pub(super) fn emit_decode_owned_key(
@@ -747,6 +900,22 @@ pub(super) fn emit_decode_owned_key(
         KeyKind::PackedIntTuple(spec) => Some(emit_unpack_tuple(key_expr, spec)),
         KeyKind::StrRef if !cx.str_repr.is_fat() => Some(key_expr),
         _ => None,
+    }
+}
+
+/// Decodes a stored JS key back into a Rust owned key value, wrapping `{ [prop]: inner }` for
+/// proven non-transparent newtype keys.
+pub(super) fn emit_decode_owned_key_for_validated(
+    cx: &LowerCx<'_>,
+    key_expr: Expr,
+    validated: &ValidatedCollection<'_>,
+    key_is_bool: bool,
+) -> Option<Expr> {
+    let inner = emit_decode_owned_key(cx, key_expr, validated.k_kind, key_is_bool)?;
+    if let Some(prop) = validated.newtype_wrapper_prop() {
+        Some(jsast::object_of(vec![(prop, inner)]))
+    } else {
+        Some(inner)
     }
 }
 

@@ -271,6 +271,156 @@ pub(super) fn callee_may_unlock_payload_merge(callee: &Func) -> bool {
     })
 }
 
+/// Folds `Field { base, variant, field }` over transient non-escaping `Aggregate` constructors
+/// (such as rustc's tuple-packing at inlined `FnMut::call_mut` boundaries) into `Move(src)`.
+///
+/// Soundness: only folds when the aggregate is not a union (`active_field.is_none()` and not
+/// `AdtKind::Union`), has `Carrier::Baseline`, has no mutating/aliasing/escaping use (every use
+/// of the aggregate value is a matching `OpKind::Field` or a no-op `OpKind::Drop { glue: None }`),
+/// each `needs_clone` field is projected at most once, and the field result's exact `(ty, carrier)`
+/// matches the aggregate operand's `(ty, carrier)`.
+pub(super) fn fold_pure_aggregate_fields(func: &mut Func, table: &TypeTable) -> bool {
+    use crate::jir::repr::{Carrier, Root};
+
+    let mut aggs: BTreeMap<ValueId, (u32, Vec<ValueId>)> = BTreeMap::new();
+    for block in &func.blocks {
+        for op in &block.plain_ops {
+            let Some(res) = op.result else {
+                continue;
+            };
+            if let OpKind::Aggregate {
+                ty,
+                variant,
+                active_field: None,
+                fields,
+            } = &op.kind
+            {
+                if func.values[res].carrier != Carrier::Baseline {
+                    continue;
+                }
+                if matches!(
+                    table.get(table.peeled(*ty)).map(|d| &d.kind),
+                    Some(TypeKind::Adt {
+                        kind: AdtKind::Union { .. },
+                        ..
+                    }) | None
+                ) {
+                    continue;
+                }
+                aggs.insert(res, (*variant, fields.clone()));
+            }
+        }
+    }
+    if aggs.is_empty() {
+        return false;
+    }
+
+    let mut bad: BTreeSet<ValueId> = BTreeSet::new();
+    let mut seen_fields: BTreeMap<ValueId, BTreeSet<u32>> = BTreeMap::new();
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::Field {
+                    base,
+                    variant,
+                    field,
+                } if aggs.contains_key(base) => {
+                    let (agg_var, fields) = &aggs[base];
+                    let ok = op.result.is_some_and(|res| {
+                        *agg_var == variant.unwrap_or(0)
+                            && fields.get(*field as usize).is_some_and(|&src| {
+                                let src_def = func.values[src];
+                                let res_def = func.values[res];
+                                src_def.ty == res_def.ty
+                                    && src_def.carrier == res_def.carrier
+                                    && (!table.needs_clone(src_def.ty)
+                                        || seen_fields.entry(*base).or_default().insert(*field))
+                            })
+                    });
+                    if !ok {
+                        bad.insert(*base);
+                    }
+                }
+                OpKind::Drop {
+                    root: Root::Value(v),
+                    path,
+                    glue: DropGlue::None,
+                } if path.is_empty() && aggs.contains_key(v) => {}
+                _ => {
+                    op.kind.for_each_use(|u| {
+                        if aggs.contains_key(&u) {
+                            bad.insert(u);
+                        }
+                    });
+                }
+            }
+        }
+        block.term.for_each_use(|u| {
+            if aggs.contains_key(&u) {
+                bad.insert(u);
+            }
+        });
+    }
+
+    let mut subst: BTreeMap<ValueId, ValueId> = BTreeMap::new();
+    let mut dead_vals: BTreeSet<ValueId> = BTreeSet::new();
+    for block in &func.blocks {
+        for op in &block.plain_ops {
+            if let OpKind::Field { base, field, .. } = op.kind {
+                if !bad.contains(&base) {
+                    if let Some((_, fields)) = aggs.get(&base) {
+                        if let (Some(res), Some(&src)) = (op.result, fields.get(field as usize)) {
+                            subst.insert(res, src);
+                            dead_vals.insert(res);
+                            dead_vals.insert(base);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if subst.is_empty() {
+        return false;
+    }
+    let resolve = |mut v: ValueId| {
+        for _ in 0..16 {
+            let Some(&next) = subst.get(&v) else {
+                break;
+            };
+            if next == v {
+                break;
+            }
+            v = next;
+        }
+        v
+    };
+    for block in &mut func.blocks {
+        block.plain_ops.retain(|op| {
+            if let Some(res) = op.result {
+                if dead_vals.contains(&res) {
+                    return false;
+                }
+            }
+            !matches!(
+                &op.kind,
+                OpKind::Drop {
+                    root: Root::Value(v),
+                    path,
+                    glue: DropGlue::None,
+                } if path.is_empty() && dead_vals.contains(v)
+            )
+        });
+        block.visit_values_mut(|v| {
+            let mapped = resolve(*v);
+            if mapped != *v {
+                *v = mapped;
+            }
+        });
+    }
+    crate::lower::ssa::compact_values(func, &dead_vals);
+    true
+}
+
 pub(super) fn clean_candidate_scoped(
     mut candidate: Func,
     interns: &Interns,
@@ -281,7 +431,14 @@ pub(super) fn clean_candidate_scoped(
     dce_workspace: &mut crate::opt::dce::DceWorkspace,
 ) -> Result<CleanResult, InlineDecline> {
     let table = &interns.types;
-    crate::profile::time("clean.collapse", || collapse_forwarders(&mut candidate));
+    for _ in 0..4 {
+        crate::profile::time("clean.collapse", || collapse_forwarders(&mut candidate));
+        if !crate::profile::time("clean.fold_agg", || {
+            fold_pure_aggregate_fields(&mut candidate, table)
+        }) {
+            break;
+        }
+    }
     if !candidate.cells.is_empty() {
         crate::profile::time("clean.promote_cell", || {
             partial_escape::promote_cell_borrows(&mut candidate, table)
@@ -356,6 +513,16 @@ pub(super) fn is_inline_lowered_std_op(op: crate::jir::semantic::StandardOperati
                 | Std::VecAsMutSlice
                 | Std::VecLen
                 | Std::VecIsEmpty
+                | Std::VecClear
+                | Std::VecTruncate
+                | Std::VecRemove
+                | Std::VecSwapRemove
+                | Std::VecInsert
+                | Std::VecSplitOff
+                | Std::VecAppend
+                | Std::VecExtendFromSlice
+                | Std::VecClone
+                | Std::SliceToVec
                 | Std::StrFromUtf16
                 | Std::StrFromUtf16Lossy
                 | Std::StrEncodeUtf16
@@ -418,6 +585,250 @@ fn is_non_leaf_call(op: &Op) -> bool {
                 ..
             } if is_inline_lowered_std_op(std_op)
         )
+}
+
+/// Total JIR op count across all basic blocks of `callee`.
+#[inline]
+pub(super) fn callee_total_ops(callee: &Func) -> usize {
+    callee.blocks.iter().map(RBlock::op_count).sum()
+}
+
+/// Whether `callee` contains at least one natural or irreducible CFG cycle.
+pub(super) fn callee_has_loop(callee: &Func) -> bool {
+    callee.blocks.len() > 1 && !cfg_is_acyclic(&Cfg::of(callee))
+}
+
+/// Whether `callee` is a tiny acyclic helper/accessor or single-use wrapper (`<= 25` ops,
+/// `<= 3` blocks) allowed into recursive callers without risking TurboFan frame bloat.
+pub(super) fn callee_is_tiny_for_recursive_caller(callee: &Func) -> bool {
+    !callee.blocks.is_empty()
+        && callee.blocks.len() <= super::SPEED_RECURSIVE_TINY_BLOCKS
+        && !callee_always_diverges(callee)
+        && callee_total_ops(callee) <= super::SPEED_RECURSIVE_TINY_OPS
+        && !callee_has_loop(callee)
+}
+
+/// Whether `callee` is a tiny single-caller helper (including a compact 1-loop element-drop
+/// wrapper, `<= 25` ops, `<= 8` blocks) whose inlining into its sole caller turns mutual
+/// recursion into direct self-recursion with zero duplication.
+pub(super) fn callee_is_tiny_sole_mutual_helper(callee: &Func) -> bool {
+    !callee.blocks.is_empty()
+        && callee.blocks.len() <= 8
+        && !callee_always_diverges(callee)
+        && callee_total_ops(callee) <= super::SPEED_RECURSIVE_TINY_OPS
+}
+
+/// Whether `callee` is a post-representation `Vec<T, Global>` drop glue whose element type `T`
+/// genuinely needs drop (excluding `Copy` elements such as `u16` or SoA structs) and whose body
+/// no longer references raw allocator / `StdContainerDrop` / `TypedDealloc` / layout-size hooks.
+pub(super) fn is_post_repr_dropping_elem_vec_drop_glue(
+    callee_func: &Func,
+    callee_interns: InternsView<'_>,
+    vec_ty: TypeId,
+) -> bool {
+    let types = callee_interns.base_types();
+    let Some(vec_desc) = types.get(vec_ty) else {
+        return false;
+    };
+    if vec_desc.candidate() != mires_object::jir::types::RepresentationCandidate::Vec
+        || vec_desc.allocator() != mires_object::jir::types::AllocatorIdentity::Global
+    {
+        return false;
+    }
+    let TypeKind::Adt { args, .. } = &vec_desc.kind else {
+        return false;
+    };
+    let Some(&elem_ty) = args.first() else {
+        return false;
+    };
+    if !types.get(elem_ty).is_some_and(|ed| ed.layout.needs_drop()) {
+        return false;
+    }
+    !callee_func.blocks.iter().any(|b| {
+        b.all_ops().any(|op| match &op.kind {
+            OpKind::Call {
+                callee, semantic, ..
+            } => {
+                is_direct_alloc_call(callee, callee_interns)
+                    || matches!(
+                        semantic,
+                        CallSemantic::Standard(
+                            crate::jir::semantic::StandardOperation::TypedAlloc
+                                | crate::jir::semantic::StandardOperation::TypedRealloc
+                                | crate::jir::semantic::StandardOperation::TypedDealloc
+                                | crate::jir::semantic::StandardOperation::TypedDeallocRaw
+                                | crate::jir::semantic::StandardOperation::VecDrop
+                                | crate::jir::semantic::StandardOperation::BoxDrop
+                        )
+                    )
+            }
+            OpKind::Intrinsic { name, .. } => matches!(
+                callee_interns.str(*name),
+                Some("size_of_val" | "align_of_val" | "min_align_of_val")
+            ),
+            _ => false,
+        })
+    })
+}
+
+/// Whether `callee` is a compact acyclic leaf (`<= 25` ops, `<= 6` blocks, no hot calls, no
+/// invokes) suitable for shared-site inlining under `ReleaseSpeed`.
+pub(super) fn is_compact_acyclic_leaf(callee: &Func) -> bool {
+    !callee.blocks.is_empty()
+        && callee.blocks.len() <= 6
+        && !callee.has_invoke()
+        && !callee_always_diverges(callee)
+        && callee_total_ops(callee) <= super::SPEED_RECURSIVE_TINY_OPS
+        && !callee_has_loop(callee)
+        && callee_is_inline_leaf(callee)
+}
+
+/// Whether `callee` is an acyclic, non-diverging function possessing at least one call-free fast
+/// path from `ENTRY` to `RTerm::Return(_)` (all non-inline-std calls live on off-fast-path slow
+/// branches, e.g. cached `OnceCell` lookup or dirty-flag check).
+pub(super) fn callee_has_call_free_fast_path(callee: &Func) -> bool {
+    if callee.blocks.is_empty() || callee_always_diverges(callee) || callee_has_loop(callee) {
+        return false;
+    }
+    let mut visited = vec![false; callee.blocks.len()];
+    let mut stack = vec![RBlockId(0)];
+    visited[0] = true;
+    while let Some(cur) = stack.pop() {
+        let block = &callee.blocks[cur];
+        if let RTerm::Invoke { unwind, .. } = &block.term {
+            if !is_noop_rethrow_block(callee, unwind.block) {
+                continue;
+            }
+        }
+        if block.all_ops().any(is_non_leaf_call) {
+            continue;
+        }
+        if matches!(block.term, RTerm::Return(_)) {
+            return true;
+        }
+        for succ in block.term.successors() {
+            let idx = succ.0 as usize;
+            if idx < visited.len() && !visited[idx] {
+                visited[idx] = true;
+                stack.push(succ);
+            }
+        }
+    }
+    false
+}
+
+fn is_closure_ty(mut ty: TypeId, table: &TypeTable) -> bool {
+    for _ in 0..3 {
+        let Some(desc) = table.get(table.peeled(ty)) else {
+            break;
+        };
+        match &desc.kind {
+            TypeKind::Closure { .. } => return true,
+            TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
+                ty = *pointee;
+            }
+            _ => break,
+        }
+    }
+    false
+}
+
+/// Whether `callee`'s first entry parameter is a Rust closure (by value, reference, or raw pointer).
+pub(super) fn callee_is_closure(callee: &Func, table: &TypeTable) -> bool {
+    let Some(&p0) = callee.blocks.first().and_then(|b| b.params.first()) else {
+        return false;
+    };
+    is_closure_ty(callee.values[p0].ty, table)
+}
+
+/// Whether `callee` accepts a Rust closure (by value, reference, or raw pointer) in any non-`self`
+/// entry parameter (`params[1..]`), e.g. `OnceCell::get_or_init(&self, f: F)`,
+/// `Option::unwrap_or_else(self, f: F)`, or `Vec::retain(&mut self, f: F)`.
+pub(super) fn callee_takes_closure_param(callee: &Func, table: &TypeTable) -> bool {
+    callee.blocks.first().is_some_and(|b| {
+        b.params
+            .iter()
+            .skip(1)
+            .any(|&p| is_closure_ty(callee.values[p].ty, table))
+    })
+}
+
+fn is_small_flat_fields_struct(table: &TypeTable, ty: TypeId) -> bool {
+    let peeled = table.peeled(ty);
+    let Some(desc) = table.get(peeled) else {
+        return false;
+    };
+    if !desc.layout.is_sized() || desc.layout.is_zst() || desc.layout.needs_drop() {
+        return false;
+    }
+    let TypeKind::Adt {
+        kind: AdtKind::Struct { fields, .. },
+        ..
+    } = &desc.kind
+    else {
+        return false;
+    };
+    let mut live = 0usize;
+    for field in fields {
+        if table.is_zst(field.ty) {
+            continue;
+        }
+        live += 1;
+        if live > super::SPEED_REPR_SOLE_MAX_STRUCT_FIELDS {
+            return false;
+        }
+        let field_ok = super::is_scalar_leaf_ty(table, field.ty)
+            || table
+                .get(table.peeled(field.ty))
+                .is_some_and(|fd| match fd.kind {
+                    TypeKind::Array { element, length } => {
+                        (2..=4).contains(&length) && super::is_scalar_leaf_ty(table, element)
+                    }
+                    _ => false,
+                });
+        if !field_ok {
+            return false;
+        }
+    }
+    live >= 1
+}
+
+/// Whether `callee` is a small, acyclic, call-free leaf taking a `&mut SmallFlatStruct` parameter
+/// (`1..=8` direct scalar or `[scalar; 2..=4]` fields, `!needs_drop`). Inlining such mutators
+/// eliminates escaping `&mut parent.field` borrows and unlocks whole-program `FlatFieldsPlan`.
+pub(super) fn is_small_flat_struct_mutator(callee: &Func, table: &TypeTable) -> bool {
+    if callee.blocks.is_empty()
+        || callee.blocks.len() > super::SPEED_FLAT_MUTATOR_MAX_BLOCKS
+        || callee.has_invoke()
+        || callee_always_diverges(callee)
+        || callee_total_ops(callee) > super::SPEED_FLAT_MUTATOR_MAX_OPS
+        || callee_has_loop(callee)
+    {
+        return false;
+    }
+    let has_mut_flat_struct_param = callee.sig.arguments.iter().any(|&arg_ty| {
+        matches!(
+            table.get(table.peeled(arg_ty)).map(|d| &d.kind),
+            Some(TypeKind::Reference {
+                pointee,
+                mutable: true,
+            }) if is_small_flat_fields_struct(table, *pointee)
+        )
+    });
+    if !has_mut_flat_struct_param {
+        return false;
+    }
+    callee.blocks.iter().all(|b| {
+        matches!(b.term, RTerm::Unreachable)
+            || b.all_ops().all(|op| {
+                !is_non_leaf_call(op)
+                    && !matches!(op.kind, OpKind::Host { .. })
+                    && !matches!(
+                        op.kind,
+                        OpKind::Drop { glue, .. } if glue != DropGlue::None
+                    )
+            })
+    })
 }
 
 /// Whether `callee_func` is a leaf body: no non-noop `Invoke` terminators, and any non-inline-std
@@ -835,6 +1246,8 @@ fn is_pure_nonthrowing_host_call(op: &Op, interns: InternsView<'_>) -> bool {
                     | HostIntrinsic::SlotSet
                     | HostIntrinsic::RawToJs
                     | HostIntrinsic::RawFromJs
+                    | HostIntrinsic::OpaqueToJs
+                    | HostIntrinsic::OpaqueFromJs
                     | HostIntrinsic::Init
             )
         })
@@ -1084,9 +1497,192 @@ pub(super) fn is_ta_vec_resize_receiver(interns: &Interns, recv_ty: TypeId) -> b
     };
     table.is_primitive_enum(peeled)
         || matches!(
+            table.enum_repr(peeled),
+            Some(mires_object::jir::types::EnumRepr::Specialized(
+                mires_object::jir::types::SpecializedEnumRepr::ZeroNicheU32 { .. }
+                    | mires_object::jir::types::SpecializedEnumRepr::TaggedInt(_)
+            ))
+        )
+        || matches!(
             pdesc.kind,
             TypeKind::Bool | TypeKind::Char | TypeKind::Float(_) | TypeKind::Integer { .. }
         )
+}
+
+/// Whether `elem_ty` is an element type whose `Vec::clone` / `Vec::extend_from_slice` /
+/// `[T]::to_vec` is natively intercepted by `lower/js/call/native_vec.rs::classify_fast_vec_clone_elem`
+/// (trivial-copy primitive, direct `Rc`/`Arc`, or `NullNiche` `Option<Rc/Arc>`).
+fn is_fast_clone_native_vec_elem(
+    table: &crate::jir::types::TypeTable,
+    interns: &Interns,
+    elem_ty: TypeId,
+) -> bool {
+    use mires_object::jir::types::{
+        AdtKind, BoundaryKind, EnumRepr, RepresentationCandidate, SpecializedEnumRepr,
+    };
+    if crate::analysis::heap::is_trivial_copy_primitive_vec_elem(table, interns, elem_ty) {
+        return true;
+    }
+    if table.is_indirect(elem_ty) {
+        return false;
+    }
+    let is_direct_rc_or_arc = |ty: TypeId| {
+        !table.is_indirect(ty)
+            && table.get(ty).is_some_and(|d| {
+                matches!(
+                    d.candidate(),
+                    RepresentationCandidate::Rc | RepresentationCandidate::Arc
+                )
+            })
+    };
+    if is_direct_rc_or_arc(elem_ty) {
+        return true;
+    }
+    let Some(desc) = table.get(elem_ty) else {
+        return false;
+    };
+    if desc.boundary_kind() != BoundaryKind::Option {
+        return false;
+    }
+    let Some(EnumRepr::Specialized(SpecializedEnumRepr::NullNiche {
+        none_variant,
+        some_variant,
+    })) = table.enum_repr(elem_ty)
+    else {
+        return false;
+    };
+    let TypeKind::Adt {
+        kind: AdtKind::Enum { variants, .. },
+        ..
+    } = &desc.kind
+    else {
+        return false;
+    };
+    let (Some(none_v), Some(some_v)) = (variants.get(none_variant), variants.get(some_variant))
+    else {
+        return false;
+    };
+    if !none_v.fields.is_empty() || some_v.fields.len() != 1 {
+        return false;
+    }
+    some_v
+        .fields
+        .iter()
+        .next()
+        .is_some_and(|f| is_direct_rc_or_arc(f.ty))
+}
+
+/// Whether `(op, arg_tys, ret_ty)` matches one of the 9 `Vec<T, Global>` / `[T]::to_vec` methods
+/// directly intercepted by `lower/js/call/native_vec.rs::lower_native_vec_method_call`.
+///
+/// Keeping these sites intact across Phase O prevents splicing `alloc::vec::Vec` fallback bodies
+/// (`as_mut_ptr` / `set_len` / `ptr::copy`) that would disqualify `packed_arr_vec_types` and
+/// `smi_arr_vec_types` during post-O `HeapPlan` refresh, while declining to protect sites that
+/// actually fall back to Rust (custom allocators, non-std-container `needs_drop` `VecInsert`, or
+/// non-fast-clone `VecClone` / `SliceToVec` / `VecExtendFromSlice`).
+pub(super) fn is_intercepted_native_vec_method_site(
+    interns: &Interns,
+    op: crate::jir::semantic::StandardOperation,
+    arg_tys: &[TypeId],
+    ret_ty: Option<TypeId>,
+) -> bool {
+    use crate::jir::semantic::StandardOperation as Std;
+    let table = &interns.types;
+    let global_vec_elem = |arg_ty: TypeId| {
+        table
+            .pointee(arg_ty)
+            .and_then(|v| crate::analysis::heap::global_vec_elem_ty(table, v))
+    };
+    let slice_elem_of = |arg_ty: TypeId| {
+        let pt = table.peeled(table.pointee(arg_ty)?);
+        match table.get(pt).map(|d| &d.kind) {
+            Some(TypeKind::Slice(elem)) => Some(*elem),
+            _ => None,
+        }
+    };
+    match op {
+        Std::VecClear => arg_tys.len() == 1 && global_vec_elem(arg_tys[0]).is_some(),
+        Std::VecTruncate => arg_tys.len() == 2 && global_vec_elem(arg_tys[0]).is_some(),
+        Std::VecInsert => {
+            arg_tys.len() == 3
+                && global_vec_elem(arg_tys[0]).is_some_and(|elem_ty| {
+                    !crate::analysis::heap::ty_effectively_needs_drop(table, elem_ty, true, true)
+                        || crate::analysis::heap::ty_drop_is_std_container_only(
+                            table, elem_ty, true,
+                        )
+                })
+        }
+        Std::VecRemove | Std::VecSwapRemove | Std::VecSplitOff => {
+            arg_tys.len() == 2 && global_vec_elem(arg_tys[0]).is_some()
+        }
+        Std::VecAppend => {
+            arg_tys.len() == 2
+                && global_vec_elem(arg_tys[0]).is_some()
+                && global_vec_elem(arg_tys[1]).is_some()
+        }
+        Std::VecExtendFromSlice => {
+            if arg_tys.len() != 2 {
+                return false;
+            }
+            let Some(elem_ty) = global_vec_elem(arg_tys[0]) else {
+                return false;
+            };
+            is_fast_clone_native_vec_elem(table, interns, elem_ty)
+                && slice_elem_of(arg_tys[1])
+                    .is_some_and(|s_elem| table.peeled(s_elem) == table.peeled(elem_ty))
+        }
+        Std::VecClone => {
+            arg_tys.len() == 1
+                && global_vec_elem(arg_tys[0])
+                    .is_some_and(|elem_ty| is_fast_clone_native_vec_elem(table, interns, elem_ty))
+        }
+        Std::SliceToVec => {
+            if arg_tys.len() != 1 {
+                return false;
+            }
+            let Some(s_elem) = slice_elem_of(arg_tys[0]) else {
+                return false;
+            };
+            if !is_fast_clone_native_vec_elem(table, interns, s_elem) {
+                return false;
+            }
+            ret_ty.is_none_or(|rty| {
+                crate::analysis::heap::global_vec_elem_ty(table, rty)
+                    .is_some_and(|elem_ty| table.peeled(elem_ty) == table.peeled(s_elem))
+            })
+        }
+        Std::VecFromElem => {
+            arg_tys.len() == 2
+                && ret_ty.is_some_and(|rty| {
+                    crate::analysis::heap::global_vec_elem_ty(table, rty).is_some()
+                })
+        }
+        Std::VecResize => arg_tys.len() == 3 && global_vec_elem(arg_tys[0]).is_some(),
+        _ => false,
+    }
+}
+
+/// Call-site wrapper over [`is_intercepted_native_vec_method_site`] resolving argument and optional
+/// result types from `func`.
+pub(super) fn is_intercepted_native_vec_method_call(
+    interns: &Interns,
+    op: crate::jir::semantic::StandardOperation,
+    func: &Func,
+    args: &[ValueId],
+    result: Option<ValueId>,
+) -> bool {
+    if args.len() > 3 {
+        return false;
+    }
+    let mut arg_tys = [TypeId(0); 3];
+    for (dst, &arg) in arg_tys.iter_mut().zip(args) {
+        let Some(ty) = func.ty(arg) else {
+            return false;
+        };
+        *dst = ty;
+    }
+    let ret_ty = result.and_then(|r| func.ty(r));
+    is_intercepted_native_vec_method_site(interns, op, &arg_tys[..args.len()], ret_ty)
 }
 
 pub(super) fn has_16_hex_hash_or_clone(s: &str) -> bool {
@@ -2109,6 +2705,8 @@ pub(super) fn independent_host<'a>(
                         | "propset"
                         | "rawtojs"
                         | "rawfromjs"
+                        | "opaquetojs"
+                        | "opaquefromjs"
                         | "init"
                 )
                 || (speed

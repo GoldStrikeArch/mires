@@ -27,11 +27,12 @@ use super::remap::{
     WorkMeta,
 };
 use super::scratch::{CheckedOutUniverse, UniverseScratchPool};
-use super::sites::SiteCollector;
+use super::sites::{in_same_scc, SiteCollector};
 use super::worker::CallerWorker;
 use super::{
     caller_probe_budget, InlineConfig, InlineDecline, InlineStats, Site, SHARED_CALLEE_FOOTPRINT,
-    SPEED_EXEMPT_GROWTH_CAP, SPEED_HOT_LOOP_CALLER_CAP, SPEED_LOOP_CALLEE_FOOTPRINT,
+    SPEED_EXEMPT_GROWTH_CAP, SPEED_HOT_LOOP_CALLER_CAP, SPEED_LOOP_ACYCLIC_HELPER_FOOTPRINT,
+    SPEED_LOOP_CALLEE_FOOTPRINT, SPEED_RECURSIVE_LOOP_CALLER_CAP,
 };
 
 /// Stack size for DAG worker threads (8 MiB, matching `crate::par` and typical main-thread limits
@@ -955,12 +956,27 @@ impl<'a, 'm> InlineCx<'a, 'm> {
                 }
                 let callee = &nodes[callee_i];
                 let is_sole = (self.config.sole_referrer)(callee, caller);
-                if self.recursive.contains(callee)
-                    && !(speed
-                        && is_sole
-                        && direct_site_counts.get(callee_str).copied().unwrap_or(0) == 1)
-                {
-                    continue;
+                if self.recursive.contains(callee) {
+                    let allow_rec_edge = speed
+                        && (!in_same_scc(self.config.graph, caller, callee)
+                            || (is_sole
+                                && matches!(
+                                    direct_site_counts.get(callee_str).copied().unwrap_or(0),
+                                    1 | 2
+                                ))
+                            || {
+                                let caller_bytes =
+                                    self.config.sizes.get(caller).copied().unwrap_or(u64::MAX);
+                                let callee_bytes =
+                                    self.config.sizes.get(callee).copied().unwrap_or(u64::MAX);
+                                caller_bytes <= SPEED_RECURSIVE_LOOP_CALLER_CAP
+                                    && callee_bytes <= SPEED_LOOP_ACYCLIC_HELPER_FOOTPRINT
+                                    && (caller_bytes, caller.as_str())
+                                        > (callee_bytes, callee.as_str())
+                            });
+                    if !allow_rec_edge {
+                        continue;
+                    }
                 }
                 if !(self.config.zombie_free)(callee) {
                     continue;
@@ -989,6 +1005,7 @@ impl<'a, 'm> InlineCx<'a, 'm> {
                     callee_meta.origins.is_none(),
                     caller_requires_bytes,
                     semantic,
+                    is_sole,
                 ) || collector.is_protected_const_encode_utf8_site(
                     func,
                     block_id,

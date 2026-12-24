@@ -582,42 +582,59 @@ impl<'a> JsCx<'a> {
                 signed,
                 width: IntWidth::W64,
             } => {
+                let lo_var = self.alloc_temp();
+                let hi_var = self.alloc_temp();
                 let idx_var = self.alloc_temp();
                 let idx_id = jsast::id(idx_var.clone());
-                let pair = super::super::super::i64_pair::I64PairExpr::new(
-                    super::super::super::i64_pair::Int32Expr::int32_array_elem(
-                        w2_view(ShimHelper::W2I32),
-                        idx_id.clone(),
+                let off_var = self.alloc_temp();
+                let off_id = jsast::id(off_var.clone());
+                let aligned_load = jsast::seq(vec![
+                    jsast::assign(jsast::AssignTarget::ident(idx_var), idx_shift(3)),
+                    jsast::assign(
+                        jsast::AssignTarget::ident(lo_var.clone()),
+                        jsast::index(w2_view(ShimHelper::W2I32), idx_id.clone()),
                     ),
-                    super::super::super::i64_pair::Int32Expr::int32_array_elem(
-                        w2_view(ShimHelper::W2I32),
-                        jsast::binary(BinOp::Add, idx_id, jsast::num(1)),
+                    jsast::assign(
+                        jsast::AssignTarget::ident(hi_var.clone()),
+                        jsast::index(
+                            w2_view(ShimHelper::W2I32),
+                            jsast::binary(BinOp::Add, idx_id, jsast::num(1)),
+                        ),
                     ),
-                );
-                let fast = sequenced_vec(
-                    vec![jsast::assign(
-                        jsast::AssignTarget::ident(idx_var),
-                        idx_shift(3),
-                    )],
-                    pair.into_bigint(signed).into_expr(),
-                );
-                let slow = shim_call(
-                    if signed {
-                        ShimHelper::W2LoadI64
-                    } else {
-                        ShimHelper::W2LoadU64
-                    },
-                    vec![p.clone()],
-                );
-                jsast::cond(
+                ]);
+                let unaligned_load = jsast::seq(vec![
+                    jsast::assign(jsast::AssignTarget::ident(off_var), byte_off()),
+                    jsast::assign(
+                        jsast::AssignTarget::ident(lo_var.clone()),
+                        jsast::method_call(
+                            w2_view(ShimHelper::W2Dv),
+                            "getInt32",
+                            vec![off_id.clone(), Expr::Bool(true)],
+                        ),
+                    ),
+                    jsast::assign(
+                        jsast::AssignTarget::ident(hi_var.clone()),
+                        jsast::method_call(
+                            w2_view(ShimHelper::W2Dv),
+                            "getInt32",
+                            vec![
+                                jsast::binary(BinOp::Add, off_id, jsast::num(4)),
+                                Expr::Bool(true),
+                            ],
+                        ),
+                    ),
+                ]);
+                let load_pair = jsast::cond(
                     jsast::binary(
                         BinOp::StrictEq,
                         jsast::binary(BinOp::BitAnd, p.clone(), jsast::num(3)),
                         jsast::num(0),
                     ),
-                    fast,
-                    slow,
-                )
+                    aligned_load,
+                    unaligned_load,
+                );
+                let pair = super::super::super::i64_pair::I64PairExpr::from_names(lo_var, hi_var);
+                sequenced_vec(vec![load_pair], pair.into_bigint(signed).into_expr())
             }
             _ if is_thin_ptr => aligned_or_dv(3, ShimHelper::W2U32, 3, "getUint32"),
             _ => return None,

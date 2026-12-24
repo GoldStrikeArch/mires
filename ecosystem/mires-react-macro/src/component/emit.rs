@@ -14,6 +14,7 @@ use super::props::{
     emit_zero_param_props_and_builder, PropsBuilderCtx,
 };
 
+#[cfg(feature = "ssr")]
 pub(super) struct SsrPlan {
     pub(super) register_root_ssr: bool,
     pub(super) ssr_fn_ident: Ident,
@@ -29,6 +30,7 @@ pub(super) struct ComponentEmitCtx<'a> {
     pub(super) generics: &'a ParsedGenerics,
     pub(super) cfg_attrs: &'a [&'a Attribute],
     pub(super) flatten: Option<&'a FlattenPlan>,
+    #[cfg(feature = "ssr")]
     pub(super) ssr: Option<&'a SsrPlan>,
     pub(super) standalone_fiber_anchor: bool,
     pub(super) force_react: bool,
@@ -45,14 +47,32 @@ pub(super) fn emit_ssa_memo_anchor_tokens() -> TokenStream {
     }
 }
 
+fn emit_plain_register_call(ctx: &ComponentEmitCtx<'_>, unpacked_ty: &TokenStream) -> TokenStream {
+    let display_name = ctx.display_name;
+    let refresh_suffix = ctx.refresh_suffix;
+    let reg_fn = if ctx.force_react {
+        quote! { ::mires_react::__private::register_component_react }
+    } else {
+        quote! { ::mires_react::__private::register_component }
+    };
+    quote! {
+        #reg_fn::<#unpacked_ty>(
+            __mires_func,
+            #display_name,
+            ::core::concat!(::core::module_path!(), #refresh_suffix),
+        )
+    }
+}
+
 fn wrap_register_call(
     ctx: &ComponentEmitCtx<'_>,
     unpacked_ty: &TokenStream,
-    ssr_closure: Option<TokenStream>,
+    #[cfg(feature = "ssr")] ssr_closure: Option<TokenStream>,
 ) -> TokenStream {
-    let display_name = ctx.display_name;
-    let refresh_suffix = ctx.refresh_suffix;
+    #[cfg(feature = "ssr")]
     let raw_register = if let Some(ssr_func) = ssr_closure {
+        let display_name = ctx.display_name;
+        let refresh_suffix = ctx.refresh_suffix;
         let reg_fn = if ctx.force_react {
             quote! { ::mires_react::__private::register_component_react_with_ssr }
         } else {
@@ -68,19 +88,10 @@ fn wrap_register_call(
             )
         }}
     } else {
-        let reg_fn = if ctx.force_react {
-            quote! { ::mires_react::__private::register_component_react }
-        } else {
-            quote! { ::mires_react::__private::register_component }
-        };
-        quote! {
-            #reg_fn::<#unpacked_ty>(
-                __mires_func,
-                #display_name,
-                ::core::concat!(::core::module_path!(), #refresh_suffix),
-            )
-        }
+        emit_plain_register_call(ctx, unpacked_ty)
     };
+    #[cfg(not(feature = "ssr"))]
+    let raw_register = emit_plain_register_call(ctx, unpacked_ty);
     if let Some(sig) = ctx.hook_sig {
         quote! {
             ::mires_react::__private::register_component_sig(#raw_register, #sig)
@@ -181,23 +192,47 @@ pub(super) fn emit_zero_param_support(ctx: &ComponentEmitCtx<'_>) -> TokenStream
         &builder_ty,
     );
 
-    let ssr_closure = ctx.ssr.filter(|s| s.register_root_ssr).map(|ssr_plan| {
-        let ssr_fn_ident = &ssr_plan.ssr_fn_ident;
-        quote! {
-            ::mires_react::__private::mires::JsFn::<
-                (::mires_react::__private::mires::JsValue,),
-                ::mires_react::__private::mires::JsValue,
-            >::new(|_raw: ::mires_react::__private::mires::JsValue| #ssr_fn_ident #turbofish().as_value())
-        }
-    });
-    let register_call = wrap_register_call(ctx, &props_ty, ssr_closure);
-
-    let ssr_render_body = if let Some(ssr_plan) = ctx.ssr {
-        let ssr_fn_ident = &ssr_plan.ssr_fn_ident;
-        quote! { #ssr_fn_ident #turbofish() }
-    } else {
-        quote! { ::mires_react::__private::ssr_bailout() }
+    #[cfg(feature = "ssr")]
+    let register_call = {
+        let ssr_closure = ctx.ssr.filter(|s| s.register_root_ssr).map(|ssr_plan| {
+            let ssr_fn_ident = &ssr_plan.ssr_fn_ident;
+            quote! {
+                ::mires_react::__private::mires::JsFn::<
+                    (::mires_react::__private::mires::JsValue,),
+                    ::mires_react::__private::mires::JsValue,
+                >::new(|_raw: ::mires_react::__private::mires::JsValue| #ssr_fn_ident #turbofish().as_value())
+            }
+        });
+        wrap_register_call(ctx, &props_ty, ssr_closure)
     };
+    #[cfg(not(feature = "ssr"))]
+    let register_call = wrap_register_call(ctx, &props_ty);
+
+    #[cfg(feature = "ssr")]
+    let ssr_render_method = {
+        let ssr_render_body = if let Some(ssr_plan) = ctx.ssr {
+            let ssr_fn_ident = &ssr_plan.ssr_fn_ident;
+            quote! { #ssr_fn_ident #turbofish() }
+        } else {
+            quote! { ::mires_react::__private::ssr_bailout() }
+        };
+        quote! {
+            #[doc(hidden)]
+            #[inline]
+            #[allow(
+                dead_code,
+                unreachable_code,
+                reason = "called by compiled SSR expansion; ssr_bailout() may diverge"
+            )]
+            pub fn __mires_ssr_render #decl_gen(_props: #props_ty) -> ::mires_react::__private::SsrHtml
+            #where_clause
+            {
+                #ssr_render_body
+            }
+        }
+    };
+    #[cfg(not(feature = "ssr"))]
+    let ssr_render_method = quote! {};
 
     let (render_unkeyed_body, render_keyed_body) = emit_zero_param_render_bodies(ctx);
     let fiber_anchor = ctx
@@ -312,18 +347,7 @@ pub(super) fn emit_zero_param_support(ctx: &ComponentEmitCtx<'_>) -> TokenStream
                 }
             }
 
-            #[doc(hidden)]
-            #[inline]
-            #[allow(
-                dead_code,
-                unreachable_code,
-                reason = "called by compiled SSR expansion; ssr_bailout() may diverge"
-            )]
-            pub fn __mires_ssr_render #decl_gen(_props: #props_ty) -> ::mires_react::__private::SsrHtml
-            #where_clause
-            {
-                #ssr_render_body
-            }
+            #ssr_render_method
         }
     }
 }
@@ -387,43 +411,55 @@ fn emit_props_register_call(bctx: &PropsBuilderCtx<'_>) -> TokenStream {
     let generics = ctx.generics;
     let is_generic = !generics.is_empty();
     let arg_gen = generics.arg_tokens();
-    let turbofish = generics.turbofish_tokens();
-    let props_ty = quote! { #props_ident #arg_gen };
-    let unpacked_ty = if is_generic {
-        props_ty.clone()
-    } else {
-        quote! { __MiresP }
-    };
-    let convert_owned = if is_generic {
-        quote! {
-            let __mires_owned: #props_ty = ::core::clone::Clone::clone(__mires_p);
-        }
-    } else {
-        quote! {
-            let __mires_owned: #props_ident =
-                ::core::convert::Into::into(::core::clone::Clone::clone(__mires_p));
-        }
-    };
-    let ssr_closure = ctx.ssr.filter(|s| s.register_root_ssr).map(|ssr_plan| {
-        let ssr_fn_ident = &ssr_plan.ssr_fn_ident;
-        let param_idents = bctx.params.iter().map(|p| &p.ident);
-        quote! {
-            ::mires_react::__private::mires::JsFn::<
-                (::mires_react::__private::mires::JsValue,),
-                ::mires_react::__private::mires::JsValue,
-            >::new(|__mires_raw: ::mires_react::__private::mires::JsValue| {
-                ::mires_react::__private::unpack_rust_props::<
-                    #unpacked_ty,
-                    ::mires_react::__private::SsrHtml,
-                >(__mires_raw, |__mires_p: &#unpacked_ty| {
-                    #convert_owned
-                    #ssr_fn_ident #turbofish(#(__mires_owned.#param_idents),*)
+    #[cfg(feature = "ssr")]
+    {
+        let props_ty = quote! { #props_ident #arg_gen };
+        let unpacked_ty = if is_generic {
+            props_ty.clone()
+        } else {
+            quote! { __MiresP }
+        };
+        let turbofish = generics.turbofish_tokens();
+        let convert_owned = if is_generic {
+            quote! {
+                let __mires_owned: #props_ty = ::core::clone::Clone::clone(__mires_p);
+            }
+        } else {
+            quote! {
+                let __mires_owned: #props_ident =
+                    ::core::convert::Into::into(::core::clone::Clone::clone(__mires_p));
+            }
+        };
+        let ssr_closure = ctx.ssr.filter(|s| s.register_root_ssr).map(|ssr_plan| {
+            let ssr_fn_ident = &ssr_plan.ssr_fn_ident;
+            let param_idents = bctx.params.iter().map(|p| &p.ident);
+            quote! {
+                ::mires_react::__private::mires::JsFn::<
+                    (::mires_react::__private::mires::JsValue,),
+                    ::mires_react::__private::mires::JsValue,
+                >::new(|__mires_raw: ::mires_react::__private::mires::JsValue| {
+                    ::mires_react::__private::unpack_rust_props::<
+                        #unpacked_ty,
+                        ::mires_react::__private::SsrHtml,
+                    >(__mires_raw, |__mires_p: &#unpacked_ty| {
+                        #convert_owned
+                        #ssr_fn_ident #turbofish(#(__mires_owned.#param_idents),*)
+                    })
+                    .as_value()
                 })
-                .as_value()
-            })
-        }
-    });
-    wrap_register_call(ctx, &unpacked_ty, ssr_closure)
+            }
+        });
+        wrap_register_call(ctx, &unpacked_ty, ssr_closure)
+    }
+    #[cfg(not(feature = "ssr"))]
+    {
+        let unpacked_ty = if is_generic {
+            quote! { #props_ident #arg_gen }
+        } else {
+            quote! { __MiresP }
+        };
+        wrap_register_call(ctx, &unpacked_ty)
+    }
 }
 
 fn emit_props_marker_impl(bctx: &PropsBuilderCtx<'_>) -> TokenStream {
@@ -460,15 +496,34 @@ fn emit_props_marker_impl(bctx: &PropsBuilderCtx<'_>) -> TokenStream {
     }
 
     let register_call = emit_props_register_call(bctx);
-    let ssr_render_body = if let Some(ssr_plan) = ctx.ssr {
-        let ssr_fn_ident = &ssr_plan.ssr_fn_ident;
-        quote! { #ssr_fn_ident #turbofish(#(props.#param_idents),*) }
-    } else {
+    #[cfg(feature = "ssr")]
+    let ssr_render_method = {
+        let ssr_render_body = if let Some(ssr_plan) = ctx.ssr {
+            let ssr_fn_ident = &ssr_plan.ssr_fn_ident;
+            quote! { #ssr_fn_ident #turbofish(#(props.#param_idents),*) }
+        } else {
+            quote! {
+                let _ = props;
+                ::mires_react::__private::ssr_bailout()
+            }
+        };
         quote! {
-            let _ = props;
-            ::mires_react::__private::ssr_bailout()
+            #[doc(hidden)]
+            #[inline]
+            #[allow(
+                dead_code,
+                unreachable_code,
+                reason = "called by compiled SSR expansion; ssr_bailout() may diverge"
+            )]
+            pub fn __mires_ssr_render #decl_gen(props: #props_ty) -> ::mires_react::__private::SsrHtml
+            #where_clause
+            {
+                #ssr_render_body
+            }
         }
     };
+    #[cfg(not(feature = "ssr"))]
+    let ssr_render_method = quote! {};
 
     let (render_unkeyed_body, render_keyed_body) = emit_props_render_bodies(bctx);
     let fiber_anchor = ctx
@@ -499,7 +554,7 @@ fn emit_props_marker_impl(bctx: &PropsBuilderCtx<'_>) -> TokenStream {
                 let __mires_owned: #props_ty = ::core::clone::Clone::clone(__mires_p);
             },
             decl_gen.clone(),
-            props_ty.clone(),
+            props_ty,
             gen_where,
             turbofish.clone(),
         )
@@ -633,18 +688,7 @@ fn emit_props_marker_impl(bctx: &PropsBuilderCtx<'_>) -> TokenStream {
                 }
             }
 
-            #[doc(hidden)]
-            #[inline]
-            #[allow(
-                dead_code,
-                unreachable_code,
-                reason = "called by compiled SSR expansion; ssr_bailout() may diverge"
-            )]
-            pub fn __mires_ssr_render #decl_gen(props: #props_ty) -> ::mires_react::__private::SsrHtml
-            #where_clause
-            {
-                #ssr_render_body
-            }
+            #ssr_render_method
         }
     }
 }

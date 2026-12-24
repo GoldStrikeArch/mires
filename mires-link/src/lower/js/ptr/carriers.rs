@@ -676,10 +676,16 @@ impl RefExpr {
     /// Converts an indirect reference into a raw [`SlotExpr`]: direct index/member storage becomes
     /// `{ $b, $o }`, while bare object values box via `__rt.box`.
     pub(in super::super) fn into_raw_indirect(self) -> SlotExpr {
-        match self.0 {
-            Expr::Index(base, key) => SlotExpr::new(*base, *key),
-            Expr::Member(base, name) => SlotExpr::new(*base, jsast::string(name)),
-            reference => RefExpr(reference).box_into_slot(),
+        let (prefix, tail) = super::peel_seq(self.0);
+        match tail {
+            Expr::Index(base, key) => {
+                SlotExpr(super::sequenced_vec(prefix, ptr::slot(*base, *key)))
+            }
+            Expr::Member(base, name) => SlotExpr(super::sequenced_vec(
+                prefix,
+                ptr::slot(*base, jsast::string(name)),
+            )),
+            reference => RefExpr(super::sequenced_vec(prefix, reference)).box_into_slot(),
         }
     }
 }

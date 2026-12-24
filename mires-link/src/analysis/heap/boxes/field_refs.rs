@@ -3,14 +3,15 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use mires_jir_ssa::repr::{
-    CellId, Func, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
+    CellId, Func, Op, OpKind, Proj, RBlock, RBlockId, RCallee, RTerm, Root, ValueId,
 };
 use mires_object::jir::interns::Interns;
 use mires_object::jir::semantic::{
-    BinaryOp, BodySemantic, CallSemantic, CastKind, DefinitionId, DropGlue,
+    BinaryOp, BodySemantic, CallSemantic, CastKind, DefinitionId, DropGlue, StandardOperation,
 };
 use mires_object::jir::types::{
-    FieldIdx, FloatWidth, IntWidth, TypeId, TypeKind, TypeTable, VariantIdx,
+    AdtKind, AllocatorIdentity, FieldIdx, FieldKey, FloatWidth, HeapAllocator, IntWidth,
+    IteratorIdentity, StructCandidate, TypeId, TypeKind, TypeTable, VariantIdx,
 };
 use mires_object::object::ItemKind;
 
@@ -907,116 +908,934 @@ pub(crate) fn path_uses_value(path: &[Proj], v: ValueId) -> bool {
         .any(|p| matches!(p, Proj::Index(idx) if *idx == v))
 }
 
-/// Returns `true` iff `seed` (a raw pointer `*mut F` to a direct field slot produced from
-/// `&mut F` via `RawView([Proj::Deref])` or a same-pointee `PtrToPtr`/`PointerCoercion` cast)
-/// has at least one `typed_swap_nonoverlapping` use and NEVER escapes into any address/identity
-/// observation, call, return, or non-swap operation.
-pub(super) fn raw_field_ptr_only_in_place_swap(
+/// Classification of transitive uses of a direct-slot raw pointer `*const/*mut F`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RawFieldPtrUseKind {
+    /// Pointer may escape, cross a pointee-changing cast, or observe address/identity/ordering.
+    Escapes,
+    /// Every transitive use is strictly an in-place single-slot read, write, swap, or atomic RMW
+    /// (never observes `_boxes` or pointer identity), though uses may span blocks or interleave
+    /// with container mutations.
+    InPlaceOnly,
+    /// `InPlaceOnly`, AND every transitive use stays within the same basic block after the
+    /// producing `RawView` with zero intervening container-mutating operations — so no enclosing
+    /// container can be overwritten while the raw field pointer is live.
+    SameBlockInPlace,
+}
+
+fn is_in_place_direct_slot_intrinsic(
+    interns: &Interns,
+    name: mires_object::jir::interns::StrId,
+    args: &[ValueId],
+    p: ValueId,
+) -> bool {
+    match IntrinsicId::from_interns(interns, name) {
+        IntrinsicId::TypedSwapNonOverlapping => {
+            args.len() >= 2 && (args[0] == p || args[1] == p) && !args[2..].contains(&p)
+        }
+        IntrinsicId::ReadViaCopy | IntrinsicId::VolatileLoad => args.len() == 1 && args[0] == p,
+        IntrinsicId::WriteViaMove
+        | IntrinsicId::VolatileStore
+        | IntrinsicId::NontemporalStore
+        | IntrinsicId::AtomicStore
+        | IntrinsicId::AtomicRmw(_) => args.len() >= 2 && args[0] == p && !args[1..].contains(&p),
+        IntrinsicId::AtomicLoad => !args.is_empty() && args[0] == p && !args[1..].contains(&p),
+        IntrinsicId::AtomicCmpXchg { .. } => {
+            args.len() >= 3 && args[0] == p && !args[1..].contains(&p)
+        }
+        IntrinsicId::Copy
+        | IntrinsicId::CopyNonOverlapping
+        | IntrinsicId::WriteBytes
+        | IntrinsicId::VolatileMemOp
+        | IntrinsicId::PtrOffsetFrom
+        | IntrinsicId::PtrOffsetFromUnsigned
+        | IntrinsicId::SubPtr
+        | IntrinsicId::Transmute
+        | IntrinsicId::TransmuteUnchecked
+        | IntrinsicId::PtrGuaranteedCmp
+        | IntrinsicId::PtrMetadata
+        | IntrinsicId::PtrMask
+        | IntrinsicId::AggregateRawPtr
+        | IntrinsicId::SliceGetUnchecked
+        | IntrinsicId::AtomicFence
+        | IntrinsicId::AtomicSingleThreadFence
+        | IntrinsicId::AtomicOther
+        | IntrinsicId::CallerLocation
+        | IntrinsicId::ColdPath
+        | IntrinsicId::Prefetch
+        | IntrinsicId::RustcPeek
+        | IntrinsicId::Breakpoint
+        | IntrinsicId::AssertInhabited
+        | IntrinsicId::AssertZeroValid
+        | IntrinsicId::AssertMemUninitializedValid
+        | IntrinsicId::Assume
+        | IntrinsicId::Likely
+        | IntrinsicId::Unlikely
+        | IntrinsicId::BlackBox
+        | IntrinsicId::Forget
+        | IntrinsicId::SelectUnpredictable
+        | IntrinsicId::IsValStaticallyKnown
+        | IntrinsicId::UbChecks
+        | IntrinsicId::ContractChecks
+        | IntrinsicId::OverflowChecks
+        | IntrinsicId::CatchUnwind
+        | IntrinsicId::ConstEvalSelect
+        | IntrinsicId::Abort
+        | IntrinsicId::Unreachable
+        | IntrinsicId::SizeOf
+        | IntrinsicId::AlignOf
+        | IntrinsicId::PrefAlignOf
+        | IntrinsicId::SizeOfVal
+        | IntrinsicId::AlignOfVal
+        | IntrinsicId::MinAlignOfVal
+        | IntrinsicId::VtableSize
+        | IntrinsicId::VtableAlign
+        | IntrinsicId::NeedsDrop
+        | IntrinsicId::TypeId
+        | IntrinsicId::TypeIdEq
+        | IntrinsicId::TypeName
+        | IntrinsicId::ArithOffset
+        | IntrinsicId::Offset
+        | IntrinsicId::ExactDiv
+        | IntrinsicId::ThreeWayCompare
+        | IntrinsicId::CarryingMulAdd
+        | IntrinsicId::UncheckedArith(_)
+        | IntrinsicId::WrappingArith(_)
+        | IntrinsicId::SaturatingArith(_)
+        | IntrinsicId::OverflowingArith(_)
+        | IntrinsicId::BitOp(_)
+        | IntrinsicId::FloatOp(_)
+        | IntrinsicId::CompareBytes
+        | IntrinsicId::RawEq
+        | IntrinsicId::DiscriminantValue
+        | IntrinsicId::VariantCount
+        | IntrinsicId::Unknown => false,
+    }
+}
+
+fn intervening_op_preserves_containers(
+    op: &Op,
+    interns: &Interns,
+    derived_ptrs: &HashSet<ValueId>,
+) -> bool {
+    match &op.kind {
+        OpKind::Const(_)
+        | OpKind::Copy(_)
+        | OpKind::Move(_)
+        | OpKind::Aggregate { .. }
+        | OpKind::Repeat { .. }
+        | OpKind::Field { .. }
+        | OpKind::Discriminant(_)
+        | OpKind::CellAlloc(_)
+        | OpKind::CellLoad(_)
+        | OpKind::BorrowView { .. }
+        | OpKind::RawView { .. }
+        | OpKind::SliceView { .. }
+        | OpKind::Deref(_)
+        | OpKind::Binary { .. }
+        | OpKind::Unary { .. }
+        | OpKind::Cast { .. }
+        | OpKind::Assert { .. }
+        | OpKind::SpillRead(_)
+        | OpKind::VtableEq { .. } => true,
+        OpKind::Drop { glue, .. } => matches!(glue, DropGlue::None),
+        OpKind::StoreThrough { ptr, v } => derived_ptrs.contains(ptr) && !derived_ptrs.contains(v),
+        OpKind::Intrinsic { name, args, .. } => match IntrinsicId::from_interns(interns, *name) {
+            IntrinsicId::BlackBox
+            | IntrinsicId::ColdPath
+            | IntrinsicId::Prefetch
+            | IntrinsicId::RustcPeek
+            | IntrinsicId::Likely
+            | IntrinsicId::Unlikely
+            | IntrinsicId::Assume
+            | IntrinsicId::UbChecks
+            | IntrinsicId::ContractChecks
+            | IntrinsicId::OverflowChecks
+            | IntrinsicId::SizeOf
+            | IntrinsicId::AlignOf
+            | IntrinsicId::PrefAlignOf
+            | IntrinsicId::SizeOfVal
+            | IntrinsicId::AlignOfVal
+            | IntrinsicId::MinAlignOfVal
+            | IntrinsicId::NeedsDrop
+            | IntrinsicId::DiscriminantValue
+            | IntrinsicId::VariantCount
+            | IntrinsicId::TypeId
+            | IntrinsicId::TypeIdEq
+            | IntrinsicId::TypeName
+            | IntrinsicId::IsValStaticallyKnown
+            | IntrinsicId::SelectUnpredictable
+            | IntrinsicId::UncheckedArith(_)
+            | IntrinsicId::WrappingArith(_)
+            | IntrinsicId::SaturatingArith(_)
+            | IntrinsicId::OverflowingArith(_)
+            | IntrinsicId::BitOp(_)
+            | IntrinsicId::FloatOp(_)
+            | IntrinsicId::ThreeWayCompare
+            | IntrinsicId::ExactDiv
+            | IntrinsicId::CarryingMulAdd => true,
+            IntrinsicId::ReadViaCopy | IntrinsicId::VolatileLoad => {
+                args.len() == 1 && derived_ptrs.contains(&args[0])
+            }
+            IntrinsicId::WriteViaMove
+            | IntrinsicId::VolatileStore
+            | IntrinsicId::NontemporalStore
+            | IntrinsicId::AtomicStore
+            | IntrinsicId::AtomicRmw(_) => {
+                args.len() >= 2
+                    && derived_ptrs.contains(&args[0])
+                    && !args[1..].iter().any(|a| derived_ptrs.contains(a))
+            }
+            IntrinsicId::AtomicLoad => {
+                !args.is_empty()
+                    && derived_ptrs.contains(&args[0])
+                    && !args[1..].iter().any(|a| derived_ptrs.contains(a))
+            }
+            IntrinsicId::AtomicCmpXchg { .. } => {
+                args.len() >= 3
+                    && derived_ptrs.contains(&args[0])
+                    && !args[1..].iter().any(|a| derived_ptrs.contains(a))
+            }
+            IntrinsicId::TypedSwapNonOverlapping
+            | IntrinsicId::Copy
+            | IntrinsicId::CopyNonOverlapping
+            | IntrinsicId::WriteBytes
+            | IntrinsicId::VolatileMemOp
+            | IntrinsicId::PtrOffsetFrom
+            | IntrinsicId::PtrOffsetFromUnsigned
+            | IntrinsicId::SubPtr
+            | IntrinsicId::Transmute
+            | IntrinsicId::TransmuteUnchecked
+            | IntrinsicId::PtrGuaranteedCmp
+            | IntrinsicId::PtrMetadata
+            | IntrinsicId::PtrMask
+            | IntrinsicId::AggregateRawPtr
+            | IntrinsicId::SliceGetUnchecked
+            | IntrinsicId::AtomicFence
+            | IntrinsicId::AtomicSingleThreadFence
+            | IntrinsicId::AtomicOther
+            | IntrinsicId::CallerLocation
+            | IntrinsicId::Breakpoint
+            | IntrinsicId::AssertInhabited
+            | IntrinsicId::AssertZeroValid
+            | IntrinsicId::AssertMemUninitializedValid
+            | IntrinsicId::Forget
+            | IntrinsicId::CatchUnwind
+            | IntrinsicId::ConstEvalSelect
+            | IntrinsicId::Abort
+            | IntrinsicId::Unreachable
+            | IntrinsicId::VtableSize
+            | IntrinsicId::VtableAlign
+            | IntrinsicId::ArithOffset
+            | IntrinsicId::Offset
+            | IntrinsicId::CompareBytes
+            | IntrinsicId::RawEq
+            | IntrinsicId::Unknown => false,
+        },
+        OpKind::SetField { .. }
+        | OpKind::SetDiscriminant { .. }
+        | OpKind::CellStore { .. }
+        | OpKind::Call { .. }
+        | OpKind::Host { .. }
+        | OpKind::SpillWrite { .. }
+        | OpKind::NativeMap(_) => false,
+    }
+}
+
+enum DirectSlotOpStep {
+    Escapes,
+    Forward(ValueId),
+    Access,
+    NoOp,
+}
+
+fn step_direct_slot_raw_ptr_op(
+    op: &Op,
+    p: ValueId,
+    table: &TypeTable,
+    interns: &Interns,
+) -> DirectSlotOpStep {
+    match &op.kind {
+        OpKind::Copy(u) | OpKind::Move(u) => {
+            if *u == p {
+                op.result
+                    .map_or(DirectSlotOpStep::Escapes, DirectSlotOpStep::Forward)
+            } else {
+                DirectSlotOpStep::Escapes
+            }
+        }
+        OpKind::Deref(ptr) => {
+            if *ptr == p {
+                DirectSlotOpStep::Access
+            } else {
+                DirectSlotOpStep::Escapes
+            }
+        }
+        OpKind::StoreThrough { ptr, v } => {
+            if *ptr == p && *v != p {
+                DirectSlotOpStep::Access
+            } else {
+                DirectSlotOpStep::Escapes
+            }
+        }
+        OpKind::Drop { glue, .. } => {
+            if matches!(glue, DropGlue::None) {
+                DirectSlotOpStep::NoOp
+            } else {
+                DirectSlotOpStep::Escapes
+            }
+        }
+        OpKind::RawView { root, path, .. } | OpKind::BorrowView { root, path, .. } => {
+            if !matches!(root, Root::Value(rv) if *rv == p)
+                || path.first() != Some(&Proj::Deref)
+                || path_uses_value(path, p)
+            {
+                return DirectSlotOpStep::Escapes;
+            }
+            if matches!(path.as_slice(), [Proj::Deref]) {
+                op.result
+                    .map_or(DirectSlotOpStep::Escapes, DirectSlotOpStep::Forward)
+            } else if path[1..].iter().any(|pr| matches!(pr, Proj::Deref)) {
+                // First `Deref` loads the inner pointer stored in the direct field; the
+                // subsequent `Deref` targets the inner allocation, not this slot.
+                DirectSlotOpStep::Access
+            } else {
+                DirectSlotOpStep::Escapes
+            }
+        }
+        OpKind::Cast {
+            kind,
+            v: u,
+            from,
+            to,
+        } => {
+            if !matches!(
+                kind,
+                CastKind::Subtype | CastKind::PtrToPtr | CastKind::PointerCoercion
+            ) || *u != p
+                || target_is_dynamic(table, *to)
+                || !matches!(
+                    (
+                        value::pointee_of(table, *from),
+                        value::pointee_of(table, *to),
+                    ),
+                    (Some(fp), Some(tp)) if table.peeled(fp) == table.peeled(tp)
+                )
+            {
+                return DirectSlotOpStep::Escapes;
+            }
+            op.result
+                .map_or(DirectSlotOpStep::Escapes, DirectSlotOpStep::Forward)
+        }
+        OpKind::Intrinsic { name, args, .. } => {
+            if is_in_place_direct_slot_intrinsic(interns, *name, args, p) {
+                DirectSlotOpStep::Access
+            } else {
+                DirectSlotOpStep::Escapes
+            }
+        }
+        // Fail closed: any other use disqualifies in-place-only classification.
+        OpKind::Const(_)
+        | OpKind::Aggregate { .. }
+        | OpKind::Repeat { .. }
+        | OpKind::Field { .. }
+        | OpKind::SetField { .. }
+        | OpKind::Discriminant(_)
+        | OpKind::SetDiscriminant { .. }
+        | OpKind::CellAlloc(_)
+        | OpKind::CellLoad(_)
+        | OpKind::CellStore { .. }
+        | OpKind::SliceView { .. }
+        | OpKind::Binary { .. }
+        | OpKind::Unary { .. }
+        | OpKind::Call { .. }
+        | OpKind::Host { .. }
+        | OpKind::Assert { .. }
+        | OpKind::SpillRead(_)
+        | OpKind::SpillWrite { .. }
+        | OpKind::NativeMap(_)
+        | OpKind::VtableEq { .. } => DirectSlotOpStep::Escapes,
+    }
+}
+
+/// Classifies transitive uses of `seed` (a raw pointer `*const/*mut F` to a direct field slot).
+/// When `same_block_origin` is `Some((block, raw_op_idx))`, also proves whether all transitive
+/// uses remain in `block` strictly after `raw_op_idx` with zero intervening container writes.
+pub(super) fn classify_raw_field_ptr_uses(
     uses: &FnRefUses<'_>,
     table: &TypeTable,
     interns: &Interns,
     seed: ValueId,
-) -> bool {
+    same_block_origin: Option<(&RBlock, usize)>,
+) -> RawFieldPtrUseKind {
     let mut seen: HashSet<ValueId> = HashSet::new();
     let mut queue = vec![seed];
-    let mut swap_uses = 0u32;
+    let mut access_uses = 0u32;
+    let mut same_block_ok = same_block_origin.is_some();
+    let mut max_use_idx = same_block_origin.map_or(0, |(_, idx)| idx);
     while let Some(p) = queue.pop() {
         if !seen.insert(p) {
             continue;
         }
         let Some(p_uses) = uses.val_uses.get(p.0 as usize) else {
-            return false;
+            return RawFieldPtrUseKind::Escapes;
         };
         for &use_site in p_uses {
             match use_site {
-                FieldRefUse::EdgeArg(param) => queue.push(param),
-                FieldRefUse::Return | FieldRefUse::Escape => return false,
-                FieldRefUse::Op(op) => match &op.kind {
-                    OpKind::Copy(u) | OpKind::Move(u) => {
-                        if *u != p {
-                            return false;
-                        }
-                        let Some(r) = op.result else { return false };
-                        queue.push(r);
-                    }
-                    OpKind::Drop { glue, .. } => {
-                        if !matches!(glue, DropGlue::None) {
-                            return false;
-                        }
-                    }
-                    OpKind::RawView { root, path, .. } | OpKind::BorrowView { root, path, .. } => {
-                        if !matches!(root, Root::Value(rv) if *rv == p)
-                            || !matches!(path.as_slice(), [Proj::Deref])
-                        {
-                            return false;
-                        }
-                        let Some(r) = op.result else { return false };
-                        queue.push(r);
-                    }
-                    OpKind::Cast {
-                        kind,
-                        v: u,
-                        from,
-                        to,
-                    } => {
-                        if !matches!(
-                            kind,
-                            CastKind::Subtype | CastKind::PtrToPtr | CastKind::PointerCoercion
-                        ) || *u != p
-                            || target_is_dynamic(table, *to)
-                            || !matches!(
-                                (
-                                    value::pointee_of(table, *from),
-                                    value::pointee_of(table, *to),
-                                ),
-                                (Some(fp), Some(tp)) if table.peeled(fp) == table.peeled(tp)
-                            )
-                        {
-                            return false;
-                        }
-                        let Some(r) = op.result else { return false };
-                        queue.push(r);
-                    }
-                    OpKind::Intrinsic { name, args, .. } => {
-                        if IntrinsicId::from_interns(interns, *name)
-                            == IntrinsicId::TypedSwapNonOverlapping
-                            && args.len() >= 2
-                            && (args[0] == p || args[1] == p)
-                            && !args[2..].contains(&p)
-                        {
-                            swap_uses += 1;
-                        } else {
-                            return false;
+                FieldRefUse::EdgeArg(param) => {
+                    same_block_ok = false;
+                    queue.push(param);
+                }
+                FieldRefUse::Return | FieldRefUse::Escape => return RawFieldPtrUseKind::Escapes,
+                FieldRefUse::Op(op) => {
+                    if same_block_ok {
+                        if let Some((block, raw_idx)) = same_block_origin {
+                            match block.all_ops().position(|bo| std::ptr::eq(bo, op)) {
+                                Some(pos) if pos > raw_idx => {
+                                    if pos > max_use_idx {
+                                        max_use_idx = pos;
+                                    }
+                                }
+                                _ => same_block_ok = false,
+                            }
                         }
                     }
-                    // Fail closed: any other use disqualifies swap-only classification.
-                    OpKind::Const(_)
-                    | OpKind::Aggregate { .. }
-                    | OpKind::Repeat { .. }
-                    | OpKind::Field { .. }
-                    | OpKind::SetField { .. }
-                    | OpKind::Discriminant(_)
-                    | OpKind::SetDiscriminant { .. }
-                    | OpKind::CellAlloc(_)
-                    | OpKind::CellLoad(_)
-                    | OpKind::CellStore { .. }
-                    | OpKind::SliceView { .. }
-                    | OpKind::Deref(_)
-                    | OpKind::StoreThrough { .. }
-                    | OpKind::Binary { .. }
-                    | OpKind::Unary { .. }
-                    | OpKind::Call { .. }
-                    | OpKind::Host { .. }
-                    | OpKind::Assert { .. }
-                    | OpKind::SpillRead(_)
-                    | OpKind::SpillWrite { .. }
-                    | OpKind::NativeMap(_)
-                    | OpKind::VtableEq { .. } => return false,
-                },
+                    match step_direct_slot_raw_ptr_op(op, p, table, interns) {
+                        DirectSlotOpStep::Escapes => return RawFieldPtrUseKind::Escapes,
+                        DirectSlotOpStep::Forward(next) => queue.push(next),
+                        DirectSlotOpStep::Access => access_uses += 1,
+                        DirectSlotOpStep::NoOp => {}
+                    }
+                }
             }
         }
     }
-    swap_uses > 0
+    if access_uses == 0 {
+        return RawFieldPtrUseKind::Escapes;
+    }
+    if same_block_ok {
+        if let Some((block, raw_idx)) = same_block_origin {
+            if max_use_idx > raw_idx
+                && block
+                    .all_ops()
+                    .enumerate()
+                    .skip(raw_idx + 1)
+                    .take(max_use_idx - raw_idx - 1)
+                    .all(|(_, mid_op)| intervening_op_preserves_containers(mid_op, interns, &seen))
+            {
+                return RawFieldPtrUseKind::SameBlockInPlace;
+            }
+        }
+    }
+    RawFieldPtrUseKind::InPlaceOnly
+}
+
+/// Returns `true` iff `seed` (a raw pointer `*const/*mut F` to a direct field slot) has at least
+/// one in-place single-slot access use and NEVER escapes into any address/identity observation,
+/// call, return, or pointee-changing cast.
+pub(super) fn raw_field_ptr_only_in_place_access(
+    uses: &FnRefUses<'_>,
+    table: &TypeTable,
+    interns: &Interns,
+    seed: ValueId,
+) -> bool {
+    classify_raw_field_ptr_uses(uses, table, interns, seed, None) != RawFieldPtrUseKind::Escapes
+}
+
+/// Returns `true` when `val` is a reference to the built-in `Global` allocator (`&Global` or
+/// `&&Global`, or a field borrow from a `Box`/`Vec`/`Rc`/`Arc`/`BTreeMap` carrying
+/// `AllocatorIdentity::Global`), failing closed on any custom allocator.
+fn is_global_allocator_ref(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+    val_defs: &[Option<&OpKind>],
+    mut val: ValueId,
+) -> bool {
+    let Some(mut ty) = func.ty(val) else {
+        return false;
+    };
+    for _ in 0..2 {
+        let peeled = table.peeled(ty);
+        if let Some(TypeKind::Reference { pointee, .. }) = table.get(peeled).map(|d| &d.kind) {
+            ty = *pointee;
+        } else {
+            break;
+        }
+    }
+    let alloc_peeled = table.peeled(ty);
+    if !table.is_zst(alloc_peeled) {
+        return false;
+    }
+    if let Some(desc) = table.get(alloc_peeled) {
+        if matches!(
+            desc.name.and_then(|s| interns.str(s)),
+            Some("alloc::alloc::Global" | "std::alloc::Global")
+        ) {
+            return true;
+        }
+    }
+    for _ in 0..8 {
+        let Some(def) = val_defs.get(val.0 as usize).copied().flatten() else {
+            return false;
+        };
+        match def {
+            OpKind::Copy(inner) | OpKind::Move(inner) => val = *inner,
+            OpKind::BorrowView { root, path, .. } => {
+                if let Root::Value(base) = root {
+                    if matches!(path.as_slice(), [Proj::Deref]) {
+                        val = *base;
+                        continue;
+                    }
+                }
+                let mut cur = match root {
+                    Root::Cell(c) => match func.cells.get(*c) {
+                        Some(cell) => cell.ty,
+                        None => return false,
+                    },
+                    Root::Value(v) => match func.ty(*v) {
+                        Some(t) => t,
+                        None => return false,
+                    },
+                };
+                let mut container_is_global = false;
+                for proj in path {
+                    match proj {
+                        Proj::Deref => {
+                            let Some(pt) = value::pointee_of(table, cur) else {
+                                return false;
+                            };
+                            cur = pt;
+                        }
+                        Proj::Field { ty: field_ty, .. } => {
+                            // Check `cur` before peeling transparent wrappers: `Box<T, Global>`
+                            // peels to `*const T` because `Global` is a ZST, which would erase its
+                            // `StructCandidate::Box(Global)` allocator identity.
+                            container_is_global = table
+                                .get(cur)
+                                .or_else(|| table.get(table.peeled(cur)))
+                                .is_some_and(|d| d.allocator() == AllocatorIdentity::Global);
+                            cur = *field_ty;
+                        }
+                        Proj::Downcast { .. }
+                        | Proj::Index(_)
+                        | Proj::ConstantIndex { .. }
+                        | Proj::Subslice { .. } => {
+                            container_is_global = false;
+                        }
+                    }
+                }
+                return container_is_global;
+            }
+            OpKind::Const(_)
+            | OpKind::Aggregate { .. }
+            | OpKind::Repeat { .. }
+            | OpKind::Field { .. }
+            | OpKind::SetField { .. }
+            | OpKind::Discriminant(_)
+            | OpKind::SetDiscriminant { .. }
+            | OpKind::CellAlloc(_)
+            | OpKind::CellLoad(_)
+            | OpKind::CellStore { .. }
+            | OpKind::RawView { .. }
+            | OpKind::SliceView { .. }
+            | OpKind::Deref(_)
+            | OpKind::StoreThrough { .. }
+            | OpKind::Binary { .. }
+            | OpKind::Unary { .. }
+            | OpKind::Cast { .. }
+            | OpKind::Call { .. }
+            | OpKind::Intrinsic { .. }
+            | OpKind::Host { .. }
+            | OpKind::Drop { .. }
+            | OpKind::Assert { .. }
+            | OpKind::SpillRead(_)
+            | OpKind::SpillWrite { .. }
+            | OpKind::NativeMap(_)
+            | OpKind::VtableEq { .. } => return false,
+        }
+    }
+    false
+}
+
+fn step_raw_dyn_dealloc_op(
+    op: &Op,
+    v: ValueId,
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+    val_defs: &[Option<&OpKind>],
+) -> DirectSlotOpStep {
+    let is_thin_raw = |ty: TypeId| {
+        !target_is_dynamic(table, ty)
+            && value::is_raw(table, ty)
+            && value::pointee_of(table, ty).is_some()
+    };
+    match &op.kind {
+        OpKind::Copy(u) | OpKind::Move(u) => {
+            if *u == v {
+                op.result
+                    .map_or(DirectSlotOpStep::Escapes, DirectSlotOpStep::Forward)
+            } else {
+                DirectSlotOpStep::Escapes
+            }
+        }
+        OpKind::Drop { glue, .. } => {
+            if matches!(glue, DropGlue::None) {
+                DirectSlotOpStep::NoOp
+            } else {
+                DirectSlotOpStep::Escapes
+            }
+        }
+        OpKind::Cast { kind, v: u, to, .. } => {
+            if *u == v
+                && matches!(
+                    kind,
+                    CastKind::PtrToPtr
+                        | CastKind::PointerCoercion
+                        | CastKind::Transmute
+                        | CastKind::Subtype
+                )
+                && is_thin_raw(*to)
+            {
+                op.result
+                    .map_or(DirectSlotOpStep::Escapes, DirectSlotOpStep::Forward)
+            } else {
+                DirectSlotOpStep::Escapes
+            }
+        }
+        OpKind::Aggregate { ty, fields, .. } => {
+            let non_zst_count = fields
+                .iter()
+                .filter(|&&f| !func.ty(f).is_some_and(|ft| table.is_zst(ft)))
+                .count();
+            if non_zst_count == 1 && is_thin_raw(*ty) {
+                op.result
+                    .map_or(DirectSlotOpStep::Escapes, DirectSlotOpStep::Forward)
+            } else {
+                DirectSlotOpStep::Escapes
+            }
+        }
+        OpKind::Field { base, .. } => {
+            if *base == v {
+                op.result
+                    .filter(|&r| func.ty(r).is_some_and(is_thin_raw))
+                    .map_or(DirectSlotOpStep::Escapes, DirectSlotOpStep::Forward)
+            } else {
+                DirectSlotOpStep::Escapes
+            }
+        }
+        OpKind::Call {
+            callee,
+            semantic,
+            args,
+            ..
+        } => {
+            if matches!(
+                semantic,
+                CallSemantic::Standard(
+                    StandardOperation::TypedDealloc | StandardOperation::TypedDeallocRaw
+                )
+            ) && args.first() == Some(&v)
+                && !args[1..].contains(&v)
+            {
+                return DirectSlotOpStep::Access;
+            }
+            if let RCallee::Direct { link_name, .. } = callee {
+                let is_managed_dealloc = interns.str(*link_name).is_some_and(|s| {
+                    (s.starts_with("alloc$alloc$")
+                        || s.starts_with("std$alloc$")
+                        || s.starts_with("mires_std$alloc$"))
+                        && (s.contains("deallocate_managed") || s.contains("mires_typed_dealloc"))
+                });
+                if is_managed_dealloc
+                    && args.len() >= 2
+                    && args[1] == v
+                    && args[0] != v
+                    && !args[2..].contains(&v)
+                    && is_global_allocator_ref(func, table, interns, val_defs, args[0])
+                {
+                    return DirectSlotOpStep::Access;
+                }
+            }
+            DirectSlotOpStep::Escapes
+        }
+        OpKind::Const(_)
+        | OpKind::Repeat { .. }
+        | OpKind::SetField { .. }
+        | OpKind::Discriminant(_)
+        | OpKind::SetDiscriminant { .. }
+        | OpKind::CellAlloc(_)
+        | OpKind::CellLoad(_)
+        | OpKind::CellStore { .. }
+        | OpKind::BorrowView { .. }
+        | OpKind::RawView { .. }
+        | OpKind::SliceView { .. }
+        | OpKind::Deref(_)
+        | OpKind::StoreThrough { .. }
+        | OpKind::Binary { .. }
+        | OpKind::Unary { .. }
+        | OpKind::Intrinsic { .. }
+        | OpKind::Host { .. }
+        | OpKind::Assert { .. }
+        | OpKind::SpillRead(_)
+        | OpKind::SpillWrite { .. }
+        | OpKind::NativeMap(_)
+        | OpKind::VtableEq { .. } => DirectSlotOpStep::Escapes,
+    }
+}
+
+/// Returns `true` iff `seed` (the thin raw pointer produced by `*const/mut dyn Trait -> *const/mut u8`)
+/// flows exclusively into built-in `Global` deallocation (`TypedDealloc`, `TypedDeallocRaw`, or
+/// `<Global as ManagedDealloc>::deallocate_managed`) without escaping, exposing provenance,
+/// reading/writing memory, or passing to any other callee.
+pub(super) fn raw_dyn_cast_only_global_dealloc(
+    func: &Func,
+    uses: &FnRefUses<'_>,
+    table: &TypeTable,
+    interns: &Interns,
+    val_defs: &[Option<&OpKind>],
+    seed: ValueId,
+) -> bool {
+    let mut seen: HashSet<ValueId> = HashSet::new();
+    let mut queue = vec![seed];
+    let mut dealloc_uses = 0u32;
+    while let Some(v) = queue.pop() {
+        if !seen.insert(v) {
+            continue;
+        }
+        let Some(v_uses) = uses.val_uses.get(v.0 as usize) else {
+            return false;
+        };
+        for &use_site in v_uses {
+            match use_site {
+                FieldRefUse::EdgeArg(param) => queue.push(param),
+                FieldRefUse::Return | FieldRefUse::Escape => return false,
+                FieldRefUse::Op(op) => {
+                    match step_raw_dyn_dealloc_op(op, v, func, table, interns, val_defs) {
+                        DirectSlotOpStep::Escapes => return false,
+                        DirectSlotOpStep::Forward(next) => queue.push(next),
+                        DirectSlotOpStep::Access => dealloc_uses += 1,
+                        DirectSlotOpStep::NoOp => {}
+                    }
+                }
+            }
+        }
+    }
+    dealloc_uses > 0
+}
+
+/// Returns `true` when `ty` is `alloc::vec::into_iter::IntoIter<T, A>` (pinned structurally by its
+/// `buf`/`cap`/`end`/`pos|ptr` fields AND crate identity matching a `Vec<_, Global>` in `table`)
+/// and `field` selects its backing buffer pointer `buf`.
+fn is_vec_into_iter_buf_field(
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+    field_idx: u32,
+) -> bool {
+    let peeled = table.peeled(ty);
+    let Some(TypeKind::Adt {
+        def,
+        kind: AdtKind::Struct { name, fields, .. },
+        ..
+    }) = table.get(peeled).map(|d| &d.kind)
+    else {
+        return false;
+    };
+    if interns.str(*name) != Some("IntoIter") {
+        return false;
+    }
+    let mut buf_idx = None;
+    let mut has_cap = false;
+    let mut has_cursor = false;
+    let mut has_end = false;
+    for (idx, f) in fields.iter().enumerate() {
+        let FieldKey::Name(sym) = f.key else {
+            continue;
+        };
+        match interns.str(sym) {
+            Some("buf") => buf_idx = Some(idx as u32),
+            Some("cap") => has_cap = true,
+            Some("pos" | "ptr") => has_cursor = true,
+            Some("end") => has_end = true,
+            _ => {}
+        }
+    }
+    if buf_idx != Some(field_idx) || !has_cap || !has_cursor || !has_end {
+        return false;
+    }
+    // Pin `def.crate_id` against a `Vec<_, Global>` descriptor in the same `TypeTable` so no
+    // user-defined struct named `IntoIter` in another crate can match.
+    table.iter().any(|desc| {
+        matches!(
+            &desc.kind,
+            TypeKind::Adt {
+                def: vdef,
+                kind: AdtKind::Struct { meta, .. },
+                ..
+            } if vdef.crate_id == def.crate_id
+                && meta.candidate == StructCandidate::Vec(HeapAllocator::Global)
+        )
+    })
+}
+
+/// Returns `true` when a raw pointer `v` used as the base of `BinaryOp::Offset` is locally proven
+/// to originate from a slice, array, `Vec`, `slice::Iter`/`IterMut`, or `Vec::IntoIter` backing
+/// buffer (never from `&T -> *const T` single-object boxing). Any `SliceView` or
+/// `array::from_ref` that could wrap a single `&T` already marks `T` in `needs_weakmap_box` at its
+/// own site.
+pub(super) fn is_known_buffer_elem_ptr(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+    val_defs: &[Option<&OpKind>],
+    mut v: ValueId,
+) -> bool {
+    let mut seen: HashSet<ValueId> = HashSet::new();
+    for _ in 0..12 {
+        if !seen.insert(v) {
+            return false;
+        }
+        let Some(def) = val_defs.get(v.0 as usize).copied().flatten() else {
+            return false;
+        };
+        match def {
+            OpKind::Copy(inner) | OpKind::Move(inner) => v = *inner,
+            OpKind::Binary {
+                op: BinaryOp::Offset,
+                l,
+                ..
+            } => v = *l,
+            OpKind::Cast {
+                kind:
+                    CastKind::PtrToPtr
+                    | CastKind::PointerCoercion
+                    | CastKind::Transmute
+                    | CastKind::Subtype,
+                v: src,
+                from,
+                to,
+            } => {
+                let (Some(fp), Some(tp)) = (
+                    value::pointee_of(table, *from),
+                    value::pointee_of(table, *to),
+                ) else {
+                    return false;
+                };
+                if !value::is_raw(table, *from) || !value::is_raw(table, *to) {
+                    return false;
+                }
+                let fp_p = table.peeled(fp);
+                let tp_p = table.peeled(tp);
+                if matches!(
+                    value::kind(table, fp_p),
+                    Some(TypeKind::Slice(elem) | TypeKind::Array { element: elem, .. })
+                        if table.peeled(*elem) == tp_p
+                ) {
+                    return true;
+                }
+                if fp_p == tp_p {
+                    v = *src;
+                } else {
+                    return false;
+                }
+            }
+            OpKind::Call { semantic, .. } => {
+                return matches!(
+                    semantic,
+                    CallSemantic::Standard(
+                        StandardOperation::NativeVecAsPtr
+                            | StandardOperation::NativeVecAsMutPtr
+                            | StandardOperation::VecAsSlice
+                            | StandardOperation::VecAsMutSlice
+                            | StandardOperation::NativeVecAsSlice
+                            | StandardOperation::NativeVecAsMutSlice
+                    )
+                );
+            }
+            OpKind::RawView {
+                root: Root::Value(base),
+                path,
+                ..
+            } => {
+                if matches!(
+                    path.as_slice(),
+                    [Proj::Deref, Proj::Index(_) | Proj::ConstantIndex { .. }]
+                ) {
+                    return true;
+                }
+                if matches!(path.as_slice(), [Proj::Deref])
+                    && func
+                        .ty(*base)
+                        .and_then(|t| value::pointee_of(table, t))
+                        .is_some_and(|pt| {
+                            matches!(
+                                value::kind(table, table.peeled(pt)),
+                                Some(TypeKind::Slice(_) | TypeKind::Array { .. })
+                            )
+                        })
+                {
+                    return true;
+                }
+                return false;
+            }
+            OpKind::Field { base, field, .. } => {
+                if let Some(base_ty) = func.ty(*base) {
+                    let base_peeled = table.peeled(base_ty);
+                    if table.get(base_peeled).is_some_and(|d| {
+                        matches!(
+                            d.iterator(),
+                            IteratorIdentity::Slice | IteratorIdentity::SliceMut
+                        )
+                    }) {
+                        return true;
+                    }
+                    if is_vec_into_iter_buf_field(table, interns, base_peeled, *field) {
+                        return true;
+                    }
+                }
+                if let Some(OpKind::Aggregate { fields, .. }) =
+                    val_defs.get(base.0 as usize).copied().flatten()
+                {
+                    if let Some(&src) = fields.get(*field as usize) {
+                        v = src;
+                        continue;
+                    }
+                }
+                return false;
+            }
+            OpKind::Const(_)
+            | OpKind::Aggregate { .. }
+            | OpKind::Repeat { .. }
+            | OpKind::SetField { .. }
+            | OpKind::Discriminant(_)
+            | OpKind::SetDiscriminant { .. }
+            | OpKind::CellAlloc(_)
+            | OpKind::CellLoad(_)
+            | OpKind::CellStore { .. }
+            | OpKind::BorrowView { .. }
+            | OpKind::RawView {
+                root: Root::Cell(_),
+                ..
+            }
+            | OpKind::SliceView { .. }
+            | OpKind::Deref(_)
+            | OpKind::StoreThrough { .. }
+            | OpKind::Binary { .. }
+            | OpKind::Unary { .. }
+            | OpKind::Cast { .. }
+            | OpKind::Intrinsic { .. }
+            | OpKind::Host { .. }
+            | OpKind::Drop { .. }
+            | OpKind::Assert { .. }
+            | OpKind::SpillRead(_)
+            | OpKind::SpillWrite { .. }
+            | OpKind::NativeMap(_)
+            | OpKind::VtableEq { .. } => return false,
+        }
+    }
+    false
 }
 
 enum FieldRefMode<'a> {
@@ -1112,13 +1931,13 @@ fn check_or_collect_field_ref_safety(
                         if !matches!(root, Root::Value(rv) if *rv == v)
                             || !matches!(path.as_slice(), [Proj::Deref])
                             || !op.result.is_some_and(|r| {
-                                raw_field_ptr_only_in_place_swap(uses, table, interns, r)
+                                raw_field_ptr_only_in_place_access(uses, table, interns, r)
                             })
                         {
                             return false;
                         }
-                        // In-place `typed_swap_nonoverlapping` on a direct field slot never
-                        // queries `_boxes` or observes pointer identity.
+                        // In-place single-slot read/write/swap/atomic access on a direct field
+                        // slot never queries `_boxes` or observes pointer identity.
                     }
                     OpKind::Cast {
                         kind,
@@ -1155,7 +1974,7 @@ fn check_or_collect_field_ref_safety(
                                         queue.push(r);
                                     }
                                 } else if !op.result.is_some_and(|r| {
-                                    raw_field_ptr_only_in_place_swap(uses, table, interns, r)
+                                    raw_field_ptr_only_in_place_access(uses, table, interns, r)
                                 }) {
                                     return false;
                                 }

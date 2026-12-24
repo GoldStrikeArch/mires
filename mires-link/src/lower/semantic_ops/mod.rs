@@ -464,7 +464,9 @@ fn standard_effect_mask(operation: StandardOperation) -> Option<EffectMask> {
         | StandardOperation::BTreeMapIntoIterSizeHint
         | StandardOperation::BTreeMapIntoIterLen
         | StandardOperation::BTreeMapIntoIterDefault
-        | StandardOperation::BTreeMapClone => PURE,
+        | StandardOperation::BTreeMapClone
+        | StandardOperation::RcSameAlloc
+        | StandardOperation::RcPtrEq => PURE,
 
         StandardOperation::StringWithCapacity
         | StandardOperation::VecWithCapacity
@@ -497,7 +499,8 @@ fn standard_effect_mask(operation: StandardOperation) -> Option<EffectMask> {
         | StandardOperation::BTreeMapValuesNextBack
         | StandardOperation::BTreeMapIntoIterNext
         | StandardOperation::BTreeMapIntoIterNextBack
-        | StandardOperation::BTreeMapIntoIterDrop => MUTATES,
+        | StandardOperation::BTreeMapIntoIterDrop
+        | StandardOperation::CellSwap => MUTATES,
 
         StandardOperation::StringPush
         | StandardOperation::StringPushStr
@@ -511,7 +514,9 @@ fn standard_effect_mask(operation: StandardOperation) -> Option<EffectMask> {
         | StandardOperation::VecRemove
         | StandardOperation::VecSwapRemove
         | StandardOperation::VecExtendFromSlice
-        | StandardOperation::SliceSwap => THROWS_AND_MUTATES,
+        | StandardOperation::VecAppend
+        | StandardOperation::SliceSwap
+        | StandardOperation::SliceCopyFromSlice => THROWS_AND_MUTATES,
 
         _ => return None,
     })

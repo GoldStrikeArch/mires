@@ -16,6 +16,30 @@ pub(super) const GETRANDOM_V03_CUSTOM: &str = "__getrandom_v03_custom";
 /// Weak fallback symbol name expected by `getrandom` 0.2 (`features = ["custom"]`).
 pub(super) const GETRANDOM_V02_CUSTOM: &str = "__getrandom_custom";
 
+/// Canonical `debug_path` stamped onto weak `getrandom` fallback stubs installed by
+/// [`insert_weak_fallbacks`].
+fn weak_getrandom_debug_path(symbol: &str) -> String {
+    format!("mires weak fallback for `{symbol}`")
+}
+
+/// Whether `item` is one of the link-time weak `getrandom` fallback shims synthesized by
+/// [`insert_weak_fallbacks`] (`__getrandom_v03_custom` / `__getrandom_custom`).
+///
+/// User-defined overrides (e.g. `#[no_mangle] pub unsafe extern "Rust" fn __getrandom_v03_custom`)
+/// originate from object files (`!matches!(item.jir, LinkJir::Synthesized)`) and never match.
+pub(crate) fn is_weak_getrandom_fallback(item: &LinkItem) -> bool {
+    matches!(
+        item.name.as_str(),
+        GETRANDOM_V03_CUSTOM | GETRANDOM_V02_CUSTOM
+    ) && item.kind == ItemKind::Fn
+        && matches!(item.jir, crate::item::LinkJir::Synthesized)
+        && item.synthesized.is_none()
+        && item.linkage == Linkage::internal()
+        && item.crate_name == "generated"
+        && item.zombies.is_empty()
+        && item.debug_path == weak_getrandom_debug_path(item.name.as_str())
+}
+
 /// Installs weak fallback shims for well-known ecosystem foreign Rust hooks (`getrandom` 0.2 and
 /// 0.3/0.4) when referenced in the link graph and not already defined by any linked crate.
 ///
@@ -86,7 +110,7 @@ pub(in super::super) fn insert_weak_fallbacks(table: &mut BTreeMap<JsName, LinkI
                 refs: BTreeSet::from([JsName::new(SHIM_NAMESPACE.to_owned())]),
                 zombies: Vec::new(),
                 linkage: Linkage::internal(),
-                debug_path: format!("mires weak fallback for `{symbol}`"),
+                debug_path: weak_getrandom_debug_path(symbol),
                 crate_name: "generated".to_owned(),
                 synthesized: None,
                 map: ItemMap::default(),

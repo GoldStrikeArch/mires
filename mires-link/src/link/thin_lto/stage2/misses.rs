@@ -29,6 +29,7 @@ use crate::opt::pass_config::{PassConfig, PassGroup};
 use crate::opts::Opts;
 use crate::plan::abi_flat::AbiPlan;
 use crate::plan::enum_repr::EnumReprPlan;
+use crate::plan::flat_fields::FlatFieldsPlan;
 use crate::plan::flat_i64_array::{compute_post_o_ir_live_set, FlatI64ArrayPlan};
 use crate::plan::native_types::ReprOutcome;
 use crate::plan::soa_vec::SoaPlan;
@@ -207,6 +208,7 @@ pub(super) struct BuiltMissWork {
     item_index: ItemIndex,
     drop_glue_index: DropGlueIndex,
     vtable_index: VtableIndex,
+    vec_oob_asserts: crate::lower::js::host::VecOobAssertIndex,
     built_funcs: PreAbiFuncMap,
     eff_heap: Stage2HeapState,
 }
@@ -224,6 +226,7 @@ pub(super) struct PostOB1Outputs {
     global_windowed: BTreeMap<JsName, u64>,
     part_array_params: Vec<ArrayParamMaps>,
     flat_i64_array: FlatI64ArrayPlan,
+    flat_fields: FlatFieldsPlan,
 }
 
 /// Phase-decomposed runner for Stage 2 ThinLTO cache misses.
@@ -380,7 +383,7 @@ impl<'a> ThinLtoMissRunner<'a> {
             },
         );
 
-        let (item_index, drop_glue_index, vtable_index) =
+        let (item_index, drop_glue_index, vtable_index, vec_oob_asserts) =
             crate::profile::time("thin_lto.build_indexes", || {
                 self.runner.build_indexes(ThinLtoIndexInput {
                     table: self.table,
@@ -393,6 +396,7 @@ impl<'a> ThinLtoMissRunner<'a> {
             });
 
         let empty_flat_i64_array = FlatI64ArrayPlan::default();
+        let empty_flat_fields = FlatFieldsPlan::default();
         let mut built_funcs = std::mem::take(&mut self.plan.prebuilt_funcs);
         let missing_build_list: Vec<JsName> = build_list
             .iter()
@@ -404,11 +408,13 @@ impl<'a> ThinLtoMissRunner<'a> {
                 opts: self.opts,
                 items: &item_index,
                 drop_glue: &drop_glue_index,
+                vec_oob_asserts: &vec_oob_asserts,
                 vtables: &vtable_index,
                 byte_views: self.plan.byte_views,
                 heap: &self.plan.heap,
                 pod_flat: &self.plan.pod_flat,
                 flat_i64_array: &empty_flat_i64_array,
+                flat_fields: &empty_flat_fields,
                 erased_cast_facts: self.plan.erased_cast_facts.as_ref(),
                 enum_repr: &self.plan.enum_repr,
                 fat_str: self.plan.fat_str(),
@@ -479,6 +485,7 @@ impl<'a> ThinLtoMissRunner<'a> {
             item_index,
             drop_glue_index,
             vtable_index,
+            vec_oob_asserts,
             built_funcs,
             eff_heap,
         }
@@ -575,16 +582,19 @@ impl<'a> ThinLtoMissRunner<'a> {
             && !self.plan.fat_str()
             && !may_run_fat_region;
         let empty_flat_i64_array = FlatI64ArrayPlan::default();
+        let empty_flat_fields = FlatFieldsPlan::default();
         let phase_o_results = {
             let phase_o_env = ThinLtoLowerEnv {
                 opts: self.opts,
                 items: &work.item_index,
                 drop_glue: &work.drop_glue_index,
+                vec_oob_asserts: &work.vec_oob_asserts,
                 vtables: &work.vtable_index,
                 byte_views: work.eff_heap.snapshot.byte_views,
                 heap: &work.eff_heap.snapshot.heap,
                 pod_flat: &self.plan.pod_flat,
                 flat_i64_array: &empty_flat_i64_array,
+                flat_fields: &empty_flat_fields,
                 erased_cast_facts: self.plan.erased_cast_facts.as_ref(),
                 enum_repr: &self.plan.enum_repr,
                 fat_str: self.plan.fat_str(),
@@ -788,30 +798,65 @@ impl<'a> ThinLtoMissRunner<'a> {
         }
 
         let passes = PassConfig::from_opts(self.opts);
-        let flat_i64_array = if strategy.runs_whole_program(B1Step::FlatI64Array)
+        let run_flat_i64 = strategy.runs_whole_program(B1Step::FlatI64Array)
             && passes.is_optimized()
-            && passes.group_enabled(PassGroup::I64Pair)
-        {
-            crate::profile::time("thin_lto.b1_flat_i64_array", || {
-                let all_refs =
-                    collect_all_pre_abi_refs(&collected.part_pre_abi, &collected.extra_pre_abi);
-                let post_o_live = compute_post_o_ir_live_set(
+            && passes.group_enabled(PassGroup::I64Pair);
+        let run_flat_fields =
+            strategy.runs_whole_program(B1Step::FlatFields) && passes.is_optimized();
+        let (all_refs, post_o_live, flat_fields_live) = if run_flat_i64 || run_flat_fields {
+            let all_refs =
+                collect_all_pre_abi_refs(&collected.part_pre_abi, &collected.extra_pre_abi);
+            let post_o_live = run_flat_i64.then(|| {
+                compute_post_o_ir_live_set(
                     self.table,
                     &all_refs,
                     &repr.bodies,
                     &self.live,
                     self.opts,
-                );
-                FlatI64ArrayPlan::analyze(
+                )
+            });
+            let flat_fields_live = run_flat_fields.then(|| {
+                crate::plan::flat_fields::compute_flat_fields_live_set(
                     self.table,
                     &all_refs,
                     &repr.bodies,
-                    &post_o_live,
+                    &self.live,
+                    self.opts,
+                    &work.eff_heap.snapshot.heap,
+                )
+            });
+            (Some(all_refs), post_o_live, flat_fields_live)
+        } else {
+            (None, None, None)
+        };
+        let flat_i64_array = if run_flat_i64 {
+            crate::profile::time("thin_lto.b1_flat_i64_array", || {
+                FlatI64ArrayPlan::analyze(
+                    self.table,
+                    all_refs.as_ref().expect("computed above"),
+                    &repr.bodies,
+                    post_o_live.as_ref().expect("computed above"),
                     self.opts,
                 )
             })
         } else {
             FlatI64ArrayPlan::default()
+        };
+        let flat_fields = if run_flat_fields {
+            crate::profile::time("thin_lto.b1_flat_fields", || {
+                FlatFieldsPlan::analyze_with_heap(
+                    self.table,
+                    all_refs.as_ref().expect("computed above"),
+                    &repr.bodies,
+                    flat_fields_live.as_ref().expect("computed above"),
+                    self.opts,
+                    Some(&self.plan.pod_flat),
+                    Some(&flat_i64_array),
+                    Some(&work.eff_heap.snapshot.heap),
+                )
+            })
+        } else {
+            FlatFieldsPlan::default()
         };
 
         PostOB1Outputs {
@@ -821,6 +866,7 @@ impl<'a> ThinLtoMissRunner<'a> {
             global_windowed,
             part_array_params,
             flat_i64_array,
+            flat_fields,
         }
     }
 
@@ -927,11 +973,13 @@ impl<'a> ThinLtoMissRunner<'a> {
                 opts: self.opts,
                 items: &work.item_index,
                 drop_glue: &work.drop_glue_index,
+                vec_oob_asserts: &work.vec_oob_asserts,
                 vtables: &work.vtable_index,
                 byte_views: work.eff_heap.snapshot.byte_views,
                 heap: &work.eff_heap.snapshot.heap,
                 pod_flat: &self.plan.pod_flat,
                 flat_i64_array: &post_o.flat_i64_array,
+                flat_fields: &post_o.flat_fields,
                 erased_cast_facts: self.plan.erased_cast_facts.as_ref(),
                 enum_repr: &self.plan.enum_repr,
                 fat_str: self.plan.fat_str(),
@@ -967,7 +1015,7 @@ impl<'a> ThinLtoMissRunner<'a> {
             raw_byte_derefs: work.eff_heap.snapshot.byte_views.raw_byte_derefs(),
             pod_flat: &self.plan.pod_flat,
         };
-        let (rewritten_funcs, miss_groups) = install_and_rewrite_partition_abis(
+        let (mut rewritten_funcs, miss_groups) = install_and_rewrite_partition_abis(
             self.table,
             &mut self.defined,
             &mut self.live,
@@ -983,6 +1031,25 @@ impl<'a> ThinLtoMissRunner<'a> {
                 extra_pre_abi: collected.extra_pre_abi,
             },
         );
+
+        let mut part_o_witnesses = collected.part_o_witnesses;
+        if self.miss_mode.is_whole_program()
+            && self.opts.is_optimized()
+            && (passes.ssa_gvn() || passes.ssa_range())
+        {
+            Self::run_whole_program_field_effects_prepass(
+                self.table,
+                &self.live,
+                self.opts,
+                self.stats,
+                &mut rewritten_funcs,
+                &miss_groups,
+                &repr.bodies,
+                has_custom_allocator,
+                &mut post_o.post_o_witnesses_failed,
+                &mut part_o_witnesses,
+            );
+        }
 
         // Post-ABI whole-program windowed chunk-slice parameters in bounded B1 mode (keeping pre-ABI
         // `pre_abi_global_windowed` and `windowed_fallback_funcs` for fail-closed ABI rollback).
@@ -1038,30 +1105,21 @@ impl<'a> ThinLtoMissRunner<'a> {
         };
 
         // Whole-program B1 #3: `SoaPlan` over `AbiRewritten` functions.
-        let soa_plan = if strategy.runs_whole_program(B1Step::SoaPlan)
+        let run_soa = strategy.runs_whole_program(B1Step::SoaPlan)
             && self.miss_mode.passes().is_some_and(|p| p.soa)
             && work.eff_heap.snapshot.heap.native_vec_enabled()
-            && passes.soa_vec()
-        {
-            let planned = crate::profile::time("thin_lto.b1_soa_plan", || {
-                crate::plan::soa_vec::plan_with_pod_flat(
-                    self.table,
-                    &rewritten_funcs,
-                    &repr.bodies,
-                    &self.live,
-                    self.opts,
-                    &work.eff_heap.snapshot.heap,
-                    Some(&self.plan.pod_flat),
-                )
-            });
-            for helper in planned.all_helper_names() {
-                self.defined.insert(helper.clone());
-                self.live.insert(helper);
-            }
-            planned
-        } else {
-            SoaPlan::default()
-        };
+            && passes.soa_vec();
+        let soa_plan = Self::plan_whole_program_soa(
+            run_soa,
+            self.table,
+            &mut self.defined,
+            &mut self.live,
+            self.opts,
+            &rewritten_funcs,
+            &repr.bodies,
+            &work.eff_heap.snapshot.heap,
+            &self.plan.pod_flat,
+        );
 
         let persist_batch =
             persist_gate::PersistableBatch::try_new(persist_gate::PersistCheckInput {
@@ -1084,6 +1142,10 @@ impl<'a> ThinLtoMissRunner<'a> {
             });
         let cache_enabled = self.cache.is_some() && persist_batch.is_some();
 
+        let eff_flat_fields = post_o
+            .flat_fields
+            .prune_soa_conflicts(self.table, &self.live, &soa_plan);
+
         // Step 3c: Partition-independent Phase C (LPT-sorted across all cores) + Stage 6/7 commit.
         let miss_out = crate::profile::time("thin_lto.phase_c", || {
             self.runner.lower_miss_batch(ThinLtoLowerBatchInput {
@@ -1098,11 +1160,13 @@ impl<'a> ThinLtoMissRunner<'a> {
                     opts: self.opts,
                     items: &work.item_index,
                     drop_glue: &work.drop_glue_index,
+                    vec_oob_asserts: &work.vec_oob_asserts,
                     vtables: &work.vtable_index,
                     byte_views: work.eff_heap.snapshot.byte_views,
                     heap: &work.eff_heap.snapshot.heap,
                     pod_flat: &self.plan.pod_flat,
                     flat_i64_array: &post_o.flat_i64_array,
+                    flat_fields: eff_flat_fields.as_ref(),
                     erased_cast_facts: effective_erased_cast_facts,
                     enum_repr: &self.plan.enum_repr,
                     fat_str: self.plan.fat_str(),
@@ -1127,25 +1191,7 @@ impl<'a> ThinLtoMissRunner<'a> {
             })
         });
 
-        for abi_summary in miss_out.part_abi_summary.values() {
-            self.spliced.max_spills = self.spliced.max_spills.max(abi_summary.spills_used);
-            self.spliced.any_sentinel_err |= abi_summary.uses_sentinel_err;
-        }
-        self.stats.abi_json = miss_out.abi_json.clone();
-
-        for outcome in miss_out.outcomes.values() {
-            if let ThinLtoItemOutcome::Applied {
-                stats: item_stats, ..
-            } = outcome
-            {
-                self.stats.range_asserts += u64::from(item_stats.asserts_removed);
-                self.stats.range_comparisons += u64::from(item_stats.range_comparisons_folded);
-            }
-        }
-        for &(rec, fail) in miss_out.item_witnesses.values() {
-            self.stats.witnesses_recorded += u64::from(rec);
-            self.stats.witnesses_failed += u64::from(fail);
-        }
+        Self::record_miss_batch_stats(self.spliced, self.stats, &miss_out);
 
         // Step 3d: Persist clean miss partitions atomically to disk cache.
         if let (Some(cache), Some(batch)) = (self.cache, persist_batch) {
@@ -1159,7 +1205,7 @@ impl<'a> ThinLtoMissRunner<'a> {
                     partitions: self.partitions,
                     miss_indices: &self.spliced.miss_indices,
                     miss_out: &miss_out,
-                    part_o_witnesses: &collected.part_o_witnesses,
+                    part_o_witnesses: &part_o_witnesses,
                     all_known_synth: &all_known_synth,
                 },
             );
@@ -1177,6 +1223,191 @@ impl<'a> ThinLtoMissRunner<'a> {
         self.spliced.any_needs_box_sym_non_enum |= miss_out.any_needs_box_sym_non_enum;
         self.spliced.outcomes.extend(miss_out.outcomes);
         self.reachable_mut
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal whole-program SoA planner helper extracted from Phase B2/C driver"
+    )]
+    fn plan_whole_program_soa(
+        enabled: bool,
+        table: &BTreeMap<JsName, LinkItem>,
+        defined: &mut BTreeSet<JsName>,
+        live: &mut BTreeSet<JsName>,
+        opts: &Opts,
+        rewritten_funcs: &AbiRewrittenFuncMap,
+        repr_bodies: &BTreeMap<JsName, crate::plan::native_types::NativeBody>,
+        heap: &crate::analysis::heap::HeapPlan,
+        pod_flat: &crate::plan::pod_flat::PodFlatPlan,
+    ) -> SoaPlan {
+        if !enabled {
+            return SoaPlan::default();
+        }
+        let planned = crate::profile::time("thin_lto.b1_soa_plan", || {
+            crate::plan::soa_vec::plan_with_pod_flat(
+                table,
+                rewritten_funcs,
+                repr_bodies,
+                live,
+                opts,
+                heap,
+                Some(pod_flat),
+            )
+        });
+        for helper in planned.all_helper_names() {
+            defined.insert(helper.clone());
+            live.insert(helper);
+        }
+        planned
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal whole-program FieldEffects prepass driver over AbiRewritten miss funcs"
+    )]
+    fn run_whole_program_field_effects_prepass(
+        table: &BTreeMap<JsName, LinkItem>,
+        live: &BTreeSet<JsName>,
+        opts: &Opts,
+        stats: &mut ThinLtoAccumulatedStats,
+        rewritten_funcs: &mut AbiRewrittenFuncMap,
+        miss_groups: &IndexVec<crate::link::partition::GroupIdx, super::ThinLtoMissGroup>,
+        repr_bodies: &BTreeMap<JsName, crate::plan::native_types::NativeBody>,
+        has_custom_allocator: bool,
+        post_o_witnesses_failed: &mut u32,
+        part_o_witnesses: &mut BTreeMap<PartIdx, (u32, u32)>,
+    ) {
+        // Exclude partition ABI spill/sentinel names from `live` when analyzing whole-program
+        // field immutability; every real missing item stays fail-closed inside `field_effects`.
+        let mut excluded_synth: BTreeSet<JsName> = BTreeSet::new();
+        let mut item_part: BTreeMap<&JsName, PartIdx> = BTreeMap::new();
+        for group in miss_groups.iter() {
+            if let Some(plan) = group.abi.plan() {
+                for register in plan.spill_names() {
+                    excluded_synth.insert(register.clone());
+                }
+                if let Some(sentinel) = plan.sentinel_err_name() {
+                    excluded_synth.insert(sentinel.clone());
+                }
+            }
+            if let Some(part_idx) = group.kind.part_idx() {
+                for name in group.offered_items.iter().chain(group.abi.clones().iter()) {
+                    item_part.insert(name, part_idx);
+                }
+            }
+        }
+        let live_for_fe: BTreeSet<JsName> = live
+            .iter()
+            .filter(|name| !excluded_synth.contains(*name))
+            .cloned()
+            .collect();
+        let field_effects = crate::profile::time("thin_lto.b1_field_effects.analyze", || {
+            crate::analysis::field_effects::analyze(
+                table,
+                rewritten_funcs,
+                repr_bodies,
+                &live_for_fe,
+                has_custom_allocator,
+            )
+        });
+        let mut work: Vec<(
+            JsName,
+            VerifiedFunc<mires_jir_ssa::repr::AbiRewritten>,
+            &crate::jir::Interns,
+        )> = Vec::new();
+        for name in &live_for_fe {
+            if repr_bodies.contains_key(name) {
+                continue;
+            }
+            let Some(interns) = table.get(name).and_then(|item| item.jir.interns()) else {
+                continue;
+            };
+            if rewritten_funcs.get(name).is_some_and(Result::is_ok) {
+                if let Some(Ok(func)) = rewritten_funcs.remove(name) {
+                    work.push((name.clone(), func, interns));
+                }
+            }
+        }
+        if work.is_empty() {
+            return;
+        }
+        let witness_enabled = crate::opt::witness::enabled();
+        let results = crate::profile::time("thin_lto.b1_field_effects.opt", || {
+            crate::par::map_owned(work, |(name, func, interns)| {
+                let mut fn_stats = crate::opt::OptStats::default();
+                let saved = witness_enabled.then(|| func.clone());
+                let outcome = crate::opt::pipeline::optimize_verified_field_effects_prepass(
+                    func,
+                    &interns.types,
+                    interns,
+                    opts,
+                    None,
+                    None,
+                    &field_effects,
+                    &mut fn_stats,
+                );
+                let res = match outcome {
+                    Err(Decline::Proof(_)) if saved.is_some() => {
+                        let recovered = saved.expect("checked above");
+                        let recorded = fn_stats.witnesses_recorded;
+                        let failed = fn_stats.witnesses_failed.max(1);
+                        fn_stats = crate::opt::OptStats {
+                            witnesses_recorded: recorded,
+                            witnesses_failed: failed,
+                            ..crate::opt::OptStats::default()
+                        };
+                        Ok(recovered)
+                    }
+                    other => other,
+                };
+                (name, res, fn_stats)
+            })
+        });
+        for (name, res, fn_stats) in results {
+            stats.range_asserts += u64::from(fn_stats.asserts_removed);
+            stats.range_comparisons += u64::from(fn_stats.range_comparisons_folded);
+            stats.witnesses_recorded += u64::from(fn_stats.witnesses_recorded);
+            stats.witnesses_failed += u64::from(fn_stats.witnesses_failed);
+            *post_o_witnesses_failed =
+                post_o_witnesses_failed.saturating_add(fn_stats.witnesses_failed);
+            if fn_stats.witnesses_recorded > 0 || fn_stats.witnesses_failed > 0 {
+                if let Some(&part_idx) = item_part.get(&name) {
+                    let entry = part_o_witnesses.entry(part_idx).or_insert((0, 0));
+                    entry.0 = entry.0.saturating_add(fn_stats.witnesses_recorded);
+                    entry.1 = entry.1.saturating_add(fn_stats.witnesses_failed);
+                }
+            }
+            if fn_stats.ast_dce_changed {
+                stats.dce_items.insert(name.clone());
+            }
+            rewritten_funcs.insert(name, res);
+        }
+    }
+
+    fn record_miss_batch_stats(
+        spliced: &mut ThinLtoHitSpliceState,
+        stats: &mut ThinLtoAccumulatedStats,
+        miss_out: &super::ThinLtoLowerBatchOutput,
+    ) {
+        for abi_summary in miss_out.part_abi_summary.values() {
+            spliced.max_spills = spliced.max_spills.max(abi_summary.spills_used);
+            spliced.any_sentinel_err |= abi_summary.uses_sentinel_err;
+        }
+        stats.abi_json = miss_out.abi_json.clone();
+
+        for outcome in miss_out.outcomes.values() {
+            if let ThinLtoItemOutcome::Applied {
+                stats: item_stats, ..
+            } = outcome
+            {
+                stats.range_asserts += u64::from(item_stats.asserts_removed);
+                stats.range_comparisons += u64::from(item_stats.range_comparisons_folded);
+            }
+        }
+        for &(rec, fail) in miss_out.item_witnesses.values() {
+            stats.witnesses_recorded += u64::from(rec);
+            stats.witnesses_failed += u64::from(fail);
+        }
     }
 }
 
@@ -1477,12 +1708,13 @@ impl ThinLtoMissRunner<'_> {
 
             if self.opts.is_optimized() {
                 let memo_out = crate::profile::time("thin_lto.b1_react_memo", || {
-                    crate::opt::react_memo::run(
+                    crate::opt::react_memo::run_with_rcfree(
                         self.table,
                         &mut active_funcs,
                         &self.live,
                         &work.item_index,
                         &work.eff_heap.snapshot.heap,
+                        &repr.committed_rcfree_types,
                     )
                 });
                 self.stats.react_report = memo_out.report;

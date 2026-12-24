@@ -30,8 +30,7 @@ pub(crate) use self::meta::{
 pub(crate) use self::str_fmt::str_op;
 
 use self::collections::{
-    btree_map_iter_op, btree_map_op, is_trivial_clone_primitive_ty, slice_op, vec_elem_ty, vec_op,
-    zip_new_op,
+    btree_map_iter_op, btree_map_op, slice_op, vec_from_elem_sig_matches, vec_op, zip_new_op,
 };
 use self::known::standard_owner;
 use self::str_fmt::{fmt_op, format_args_item_operation, format_to_string_operation, string_op};
@@ -79,8 +78,11 @@ fn diagnostic_item_op(name: &str) -> Option<StandardOperation> {
 /// (`patches/0016-host-sort-and-case-mapping.patch` and native `String`/`Vec` sysroot hooks).
 fn jir_diagnostic_item_op(name: &str) -> Option<StandardOperation> {
     Some(match name {
-        "mires_slice_stable_sort" | "mires_slice_unstable_sort" => StandardOperation::SliceSort,
-        "mires_slice_sort_cmp" => StandardOperation::SliceSortCmp,
+        "mires_slice_stable_sort"
+        | "mires_slice_unstable_sort"
+        | "mires_slice_stable_sort_ord"
+        | "mires_slice_unstable_sort_ord" => StandardOperation::SliceSort,
+        "mires_slice_sort_cmp" | "mires_slice_sort_cmp_ord" => StandardOperation::SliceSortCmp,
         "mires_str_to_lowercase" => StandardOperation::StrToLowercase,
         "mires_str_to_uppercase" => StandardOperation::StrToUppercase,
         "mires_typed_alloc" => StandardOperation::TypedAlloc,
@@ -177,21 +179,44 @@ fn free_fn_op<'tcx>(
             .skip_binder()
     };
     match diag.as_str() {
-        "mires_rc_same_alloc" => rc_same_alloc_op(tcx, sig(), RepresentationCandidate::Rc),
-        "mires_arc_same_alloc" => rc_same_alloc_op(tcx, sig(), RepresentationCandidate::Arc),
-        "vec_from_elem" => vec_elem_ty(tcx, sig().output())
-            .is_some_and(is_trivial_clone_primitive_ty)
-            .then_some(StandardOperation::VecFromElem),
+        "mires_rc_same_alloc" => rc_ptr_identity_op(
+            tcx,
+            sig(),
+            RepresentationCandidate::Rc,
+            StandardOperation::RcSameAlloc,
+        ),
+        "mires_arc_same_alloc" => rc_ptr_identity_op(
+            tcx,
+            sig(),
+            RepresentationCandidate::Arc,
+            StandardOperation::RcSameAlloc,
+        ),
+        "mires_rc_ptr_eq" => rc_ptr_identity_op(
+            tcx,
+            sig(),
+            RepresentationCandidate::Rc,
+            StandardOperation::RcPtrEq,
+        ),
+        "mires_arc_ptr_eq" => rc_ptr_identity_op(
+            tcx,
+            sig(),
+            RepresentationCandidate::Arc,
+            StandardOperation::RcPtrEq,
+        ),
+        "vec_from_elem" => {
+            vec_from_elem_sig_matches(tcx, sig()).then_some(StandardOperation::VecFromElem)
+        }
         "mem_replace" => mem_replace_vec_op(tcx, sig()),
         "mem_swap" => mem_swap_vec_op(tcx, sig()),
         _ => None,
     }
 }
 
-fn rc_same_alloc_op<'tcx>(
+fn rc_ptr_identity_op<'tcx>(
     tcx: TyCtxt<'tcx>,
     sig: ty::FnSig<'tcx>,
     expected: RepresentationCandidate,
+    op: StandardOperation,
 ) -> Option<StandardOperation> {
     let [a, b] = sig.inputs() else {
         return None;
@@ -208,7 +233,7 @@ fn rc_same_alloc_op<'tcx>(
         return None;
     }
     (standard_owner(tcx, a_inner) == Some(expected) && rc_global_payload(tcx, a_inner).is_some())
-        .then_some(StandardOperation::RcSameAlloc)
+        .then_some(op)
 }
 
 fn is_vec_mut_ref<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
@@ -482,6 +507,11 @@ fn core_std_free_fn_op<'tcx>(
                         && matches!(count.kind(), ty::Uint(ty::UintTy::Usize))
             ) && sig.output().is_unit())
             .then_some(StandardOperation::PtrSwapNonOverlapping)
+        }
+        ("alloc", "from_elem")
+            if direct_mod_parent && enclosing_mods_eq(tcx, definition, &["vec"]) =>
+        {
+            vec_from_elem_sig_matches(tcx, sig()).then_some(StandardOperation::VecFromElem)
         }
         _ => None,
     }

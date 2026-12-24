@@ -1296,10 +1296,25 @@ pub fn materialize_enum_repr_checks(
                         spec,
                         SpecializedEnumRepr::NullNiche { some_variant, .. }
                         | SpecializedEnumRepr::SentinelNiche { some_variant, .. }
+                        | SpecializedEnumRepr::ZeroNicheU32 { some_variant, .. }
                             if *variant == some_variant.0
                     ) || matches!(
                         spec,
                         SpecializedEnumRepr::ErrBox { ok_variant, .. } if *variant == ok_variant.0
+                    ) || matches!(
+                        spec,
+                        SpecializedEnumRepr::TypeofUnion(tu)
+                            if tu
+                                .variant(mires_object::jir::types::VariantIdx(*variant))
+                                .is_some_and(|v| {
+                                    v.tag != mires_object::jir::types::TypeofTag::Null
+                                })
+                    ) || matches!(
+                        spec,
+                        SpecializedEnumRepr::TaggedInt(ti)
+                            if ti
+                                .variant(mires_object::jir::types::VariantIdx(*variant))
+                                .is_some_and(|v| !v.is_unit())
                     );
                     if !is_niche_some {
                         continue;
@@ -1361,8 +1376,10 @@ pub fn materialize_enum_repr_checks(
                     {
                         continue;
                     }
-                    let Some((SpecializedEnumRepr::IntTag { .. }, variants)) =
-                        specialized_enum_info(table, base_def.ty)
+                    let Some((
+                        SpecializedEnumRepr::IntTag { .. } | SpecializedEnumRepr::TaggedInt(_),
+                        variants,
+                    )) = specialized_enum_info(table, base_def.ty)
                     else {
                         continue;
                     };
@@ -4878,6 +4895,332 @@ mod tests {
                     "#,
                 );
             }
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Node.js shadow-witness fault injection for both ZeroNicheU32 and TaggedInt invariants"
+    )]
+    fn enum_repr_zero_niche_u32_and_tagged_int_shadow_witness_in_node() {
+        use mires_object::jir::types::{
+            FieldIdx, Niche, TaggedIntPayloadKind, TaggedIntRepr, TaggedIntVariant,
+        };
+
+        let mut interns = test_interns(true);
+        let opts = Opts::default()
+            .with_optimizer(OptimizerConfig::on())
+            .with_profile(Some(Profile::ReleaseSpeed));
+        let v_none = interns.intern_str("None");
+        let v_some = interns.intern_str("Some");
+        let v_a = interns.intern_str("UnitA");
+        let v_b = interns.intern_str("SigB");
+        let v_c = interns.intern_str("CmpC");
+
+        const OPT_NZ: TypeId = TypeId(60);
+        const TAG_INT3: TypeId = TypeId(61);
+
+        // 1. ZeroNicheU32 Option<NonZeroU32>-like enum.
+        let mut opt_nz = desc(
+            OPT_NZ,
+            TypeKind::Adt {
+                def: def(160),
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: v_none,
+                            fields: IndexVec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: v_some,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                ty: U32,
+                                offset: 0,
+                                key: FieldKey::Index(0),
+                            }]),
+                            logical_discr: 1,
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::Niche(Niche {
+                        untagged_variant: VariantIdx(1),
+                        niche_field: vec![FieldIdx(0)],
+                        niche_start: 0,
+                        valid_range: (0, u128::from(u32::MAX)),
+                    }),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            4,
+        );
+        opt_nz.js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+        interns.intern_type(opt_nz);
+        interns.types.set_specialized_enum_repr(
+            OPT_NZ,
+            SpecializedEnumRepr::ZeroNicheU32 {
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(1),
+                some_field: FieldIdx(0),
+            },
+        );
+
+        // 2. 3-variant TaggedInt enum (stride = 4, mask = 3; valid tags 0, 1, 2; tag 3 unused).
+        let mut tag_int3 = desc(
+            TAG_INT3,
+            TypeKind::Adt {
+                def: def(161),
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: v_a,
+                            fields: IndexVec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: v_b,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                ty: U32,
+                                offset: 4,
+                                key: FieldKey::Index(0),
+                            }]),
+                            logical_discr: 1,
+                        },
+                        VariantDescriptor {
+                            name: v_c,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                ty: U32,
+                                offset: 4,
+                                key: FieldKey::Index(0),
+                            }]),
+                            logical_discr: 2,
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W32),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            8,
+        );
+        tag_int3.js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+        interns.intern_type(tag_int3);
+        let ti3 = TaggedIntRepr::try_new(&[
+            TaggedIntVariant::unit(),
+            TaggedIntVariant::payload(TaggedIntPayloadKind::U32, FieldIdx(0)).unwrap(),
+            TaggedIntVariant::payload(TaggedIntPayloadKind::U32, FieldIdx(0)).unwrap(),
+        ])
+        .unwrap();
+        interns
+            .types
+            .set_specialized_enum_repr(TAG_INT3, SpecializedEnumRepr::TaggedInt(ti3));
+
+        // 1a. ZeroNicheU32 construction Some(x): valid non-zero passes, 0 collides with None -> aborts!
+        {
+            let _on = ScopedDynamicWitness::enable();
+            let mut b = FuncBuilder::new(item(80), sig(vec![U32], OPT_NZ));
+            let e = FuncBuilder::ENTRY;
+            let x = b.param(U32, O);
+            let made = b.op(
+                e,
+                OpKind::Aggregate {
+                    ty: OPT_NZ,
+                    variant: 1,
+                    active_field: None,
+                    fields: vec![x],
+                },
+                OPT_NZ,
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(made)));
+            let verified = b
+                .finish()
+                .into_verified::<PreAbi>(&interns.types)
+                .expect("verifies");
+            let mut stats = OptStats::default();
+            let out = optimize_verified_with_facts_and_effects(
+                verified,
+                &interns.types,
+                &interns,
+                &opts,
+                None,
+                None,
+                &mut stats,
+            )
+            .expect("optimize ok");
+            let js = lower_and_verify_js("make_zero_niche", &out, &interns, Profile::ReleaseSpeed);
+            assert!(js.contains("dynamic witness [enum_repr]"), "JS:\n{js}");
+            run_in_node(
+                &js,
+                r#"
+                if (make_zero_niche(1) !== 1) throw new Error("Some(1) must pass");
+                if (make_zero_niche(4294967295) !== 4294967295) throw new Error("Some(u32::MAX) must pass");
+                let caught = null;
+                try {
+                    __rt.js_catch_unwind(() => make_zero_niche(0), null);
+                } catch (e) {
+                    caught = e;
+                }
+                if (!caught) throw new Error("ZeroNicheU32 Some(0) collision did not abort!");
+                if (!__rt.is_abort(caught)) throw new Error("expected uncatchable abort: " + caught);
+                if (!String(caught.message).includes("dynamic witness [enum_repr]")) {
+                    throw new Error("missing [enum_repr] diagnostic: " + caught.message);
+                }
+                "#,
+            );
+        }
+
+        // 1b. ZeroNicheU32 downcast Some(x): passing 0 (None) MUST abort!
+        {
+            let _on = ScopedDynamicWitness::enable();
+            let mut b = FuncBuilder::new(item(81), sig(vec![OPT_NZ], U32));
+            let e = FuncBuilder::ENTRY;
+            let v = b.param(OPT_NZ, O);
+            let pay = b.op(
+                e,
+                OpKind::Field {
+                    base: v,
+                    variant: Some(1),
+                    field: 0,
+                },
+                U32,
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(pay)));
+            let verified = b
+                .finish()
+                .into_verified::<PreAbi>(&interns.types)
+                .expect("verifies");
+            let mut stats = OptStats::default();
+            let out = optimize_verified_with_facts_and_effects(
+                verified,
+                &interns.types,
+                &interns,
+                &opts,
+                None,
+                None,
+                &mut stats,
+            )
+            .expect("optimize ok");
+            let js =
+                lower_and_verify_js("unwrap_zero_niche", &out, &interns, Profile::ReleaseSpeed);
+            assert!(js.contains("dynamic witness [enum_repr]"), "JS:\n{js}");
+            run_in_node(
+                &js,
+                r#"
+                if (unwrap_zero_niche(42) !== 42) throw new Error("expected 42");
+                if (unwrap_zero_niche(2147483648) !== 2147483648) throw new Error("expected 2^31");
+                let caught = null;
+                try {
+                    __rt.js_catch_unwind(() => unwrap_zero_niche(0), null);
+                } catch (e) {
+                    caught = e;
+                }
+                if (!caught) throw new Error("ZeroNicheU32 downcast on 0 did not abort!");
+                if (!__rt.is_abort(caught)) throw new Error("expected uncatchable abort: " + caught);
+                if (!String(caught.message).includes("dynamic witness [enum_repr]")) {
+                    throw new Error("missing [enum_repr] diagnostic: " + caught.message);
+                }
+                "#,
+            );
+        }
+
+        // 2. TaggedInt downcast + Discriminant valid-tag check:
+        //    - Downcast to variant 2 passes for `x * 4 + 2`, aborts for variant 1 (`x * 4 + 1`)!
+        //    - Discriminant passes for tags 0, 1, 2, aborts for unused tag 3 (`4 * 4 + 3`)!
+        {
+            let _on = ScopedDynamicWitness::enable();
+            let mut b1 = FuncBuilder::new(item(82), sig(vec![TAG_INT3], U32));
+            let e1 = FuncBuilder::ENTRY;
+            let p1 = b1.param(TAG_INT3, O);
+            let f1 = b1.op(
+                e1,
+                OpKind::Field {
+                    base: p1,
+                    variant: Some(2),
+                    field: 0,
+                },
+                U32,
+                O,
+            );
+            b1.terminate(e1, RTerm::Return(Some(f1)));
+            let v1 = b1
+                .finish()
+                .into_verified::<PreAbi>(&interns.types)
+                .expect("verifies");
+            let mut stats1 = OptStats::default();
+            let out1 = optimize_verified_with_facts_and_effects(
+                v1,
+                &interns.types,
+                &interns,
+                &opts,
+                None,
+                None,
+                &mut stats1,
+            )
+            .expect("optimize ok");
+            let js1 = lower_and_verify_js("unwrap_ti_c", &out1, &interns, Profile::ReleaseSpeed);
+            assert!(js1.contains("dynamic witness [enum_repr]"), "JS:\n{js1}");
+
+            let mut b2 = FuncBuilder::new(item(83), sig(vec![TAG_INT3], U32));
+            let e2 = FuncBuilder::ENTRY;
+            let p2 = b2.param(TAG_INT3, O);
+            let d2 = b2.op(e2, OpKind::Discriminant(p2), U32, O);
+            b2.terminate(e2, RTerm::Return(Some(d2)));
+            let v2 = b2
+                .finish()
+                .into_verified::<PreAbi>(&interns.types)
+                .expect("verifies");
+            let mut stats2 = OptStats::default();
+            let out2 = optimize_verified_with_facts_and_effects(
+                v2,
+                &interns.types,
+                &interns,
+                &opts,
+                None,
+                None,
+                &mut stats2,
+            )
+            .expect("optimize ok");
+            let js2 = lower_and_verify_js("discr_ti", &out2, &interns, Profile::ReleaseSpeed);
+            assert!(js2.contains("dynamic witness [enum_repr]"), "JS:\n{js2}");
+
+            let combined = format!("{js1}\n{js2}");
+            run_in_node(
+                &combined,
+                r#"
+                if (unwrap_ti_c(42 * 4 + 2) !== 42) throw new Error("expected 42");
+                if (unwrap_ti_c(0x80000000 * 4 + 2) !== 0x80000000) throw new Error("expected 2^31");
+                if (discr_ti(0) !== 0 || discr_ti(42 * 4 + 1) !== 1 || discr_ti(0xFFFFFFFF * 4 + 2) !== 2) {
+                    throw new Error("valid TaggedInt discriminants failed");
+                }
+                for (const [label, fn] of [
+                    ["wrong variant downcast", () => unwrap_ti_c(42 * 4 + 1)],
+                    ["unused tag 3 in discr", () => discr_ti(42 * 4 + 3)],
+                ]) {
+                    let caught = null;
+                    try {
+                        __rt.js_catch_unwind(fn, null);
+                    } catch (e) {
+                        caught = e;
+                    }
+                    if (!caught) throw new Error(label + " did not abort!");
+                    if (!__rt.is_abort(caught)) throw new Error(label + " expected uncatchable abort");
+                    if (!String(caught.message).includes("dynamic witness [enum_repr]")) {
+                        throw new Error(label + " missing [enum_repr] diagnostic: " + caught.message);
+                    }
+                }
+                "#,
+            );
         }
     }
 }

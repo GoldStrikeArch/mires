@@ -251,7 +251,7 @@ impl Emitter<'_, '_> {
         else_: Region<BlockPayload, RScrut>,
         out: &mut Vec<Stmt>,
     ) -> Res<()> {
-        let loc = self.scrutinee_loc(&scrut);
+        let mut loc = self.scrutinee_loc(&scrut);
         let mut then_ = self.region(then_)?;
         let mut else_ = self.region(else_)?;
         let inline = matches!(scrut, Scrut::Payload(_));
@@ -318,7 +318,27 @@ impl Emitter<'_, '_> {
             }
             return Ok(());
         }
-        let (value, scrut_ty) = self.scrutinee(scrut)?;
+        let (mut value, scrut_ty) = self.scrutinee(scrut)?;
+        if let Some((enum_ty, tu)) = self.typeof_union_info(scrut_ty) {
+            if !matches!(test, Test::IsTrue) && !(then_.is_empty() && else_.is_empty()) {
+                let negated = then_.is_empty();
+                let all_mask = (1u8 << tu.len()) - 1;
+                let matched_mask =
+                    self.typeof_union_test_mask(enum_ty, scrut_ty.ty(), tu, test, negated);
+                if matched_mask != 0 && matched_mask != all_mask {
+                    let (_, _, _, refs) =
+                        value::typeof_subset_test_plan(tu, all_mask, matched_mask);
+                    if refs > 1 && !matches!(value, Expr::Ident(_)) {
+                        if let Some(loc) = loc.take() {
+                            out.push(Stmt::Loc(loc));
+                        }
+                        let (bind, v_id) = self.cx.temp(value);
+                        out.push(bind);
+                        value = v_id;
+                    }
+                }
+            }
+        }
         if let ScrutRepr::SentinelNiche {
             ty,
             enum_ty,
@@ -567,6 +587,15 @@ impl Emitter<'_, '_> {
             }
             return Ok(());
         }
+        if let Some((enum_ty, tu)) = self.typeof_union_info(scrut_repr) {
+            return self.switch_typeof_union_into(
+                (scrut, scrut_repr),
+                (enum_ty, tu),
+                (arms, default),
+                (label, loc),
+                out,
+            );
+        }
         let mut cases = Vec::with_capacity(arms.len() + 1);
         for arm in arms {
             let body = self.region(arm.body)?;
@@ -792,6 +821,138 @@ impl Emitter<'_, '_> {
         }
     }
 
+    fn switch_typeof_union_into(
+        &mut self,
+        (scrut, scrut_repr): (Scrut<RScrut>, ScrutRepr),
+        (enum_ty, tu): (TypeId, mires_object::jir::types::TypeofUnionRepr),
+        (arms, default): (
+            Vec<SwitchArm<BlockPayload, RScrut>>,
+            Region<BlockPayload, RScrut>,
+        ),
+        (label, loc): (Option<Label>, Option<Loc>),
+        out: &mut Vec<Stmt>,
+    ) -> Res<()> {
+        let before = out.len();
+        let (value, _) = self.scrutinee(scrut)?;
+        let variants = value::enum_variants(self.cx.table, enum_ty);
+        let encoded_discrs: Vec<Option<u128>> = (0..tu.len())
+            .map(|i| {
+                variants
+                    .get(i)
+                    .map(|v| self.encoded_variant_discr(scrut_repr.ty(), v))
+            })
+            .collect();
+        let mut remaining_mask: u8 = (1u8 << tu.len()) - 1;
+        let mut pending_arms: Vec<(u8, u8, Vec<Stmt>)> = Vec::with_capacity(arms.len());
+        let mut exhaustive_tail: Option<Vec<Stmt>> = None;
+        let mut total_refs = 0u32;
+        for arm in arms {
+            let mut arm_mask = 0u8;
+            for v in arm.values {
+                for (i, d) in encoded_discrs.iter().enumerate() {
+                    if *d == Some(v) && (remaining_mask & (1u8 << i)) != 0 {
+                        arm_mask |= 1u8 << i;
+                    }
+                }
+            }
+            if arm_mask == 0 {
+                continue;
+            }
+            let body = self.region(arm.body)?;
+            let active_before = remaining_mask;
+            remaining_mask &= !arm_mask;
+            if remaining_mask == 0 {
+                exhaustive_tail = Some(body);
+                break;
+            }
+            let (_, _, _, refs) = value::typeof_subset_test_plan(tu, active_before, arm_mask);
+            total_refs += refs;
+            pending_arms.push((active_before, arm_mask, body));
+        }
+        let test_val = if total_refs > 1 && !matches!(value, Expr::Ident(_)) {
+            let (bind, v_id) = self.cx.temp(value);
+            out.push(bind);
+            v_id
+        } else {
+            if total_refs == 0 && !jsast::is_droppable(&value) {
+                out.push(jsast::expr_stmt(value.clone()));
+            }
+            value
+        };
+        let mut chain = match exhaustive_tail {
+            Some(tail) => tail,
+            None => self.region(default)?,
+        };
+        for (active_before, arm_mask, body) in pending_arms.into_iter().rev() {
+            let cond = value::typeof_subset_test(tu, active_before, arm_mask, test_val.clone());
+            chain = if chain.is_empty() {
+                vec![jsast::if_(cond, body)]
+            } else {
+                vec![jsast::if_else(cond, body, chain)]
+            };
+        }
+        let (sw_label, needs_label) = match label {
+            Some(label) => (label_name(label), true),
+            None => {
+                let id = self.next_switch_label;
+                self.next_switch_label += 1;
+                (prefixed_u32("$sw", id), false)
+            }
+        };
+        let rewrote = rewrite_unlabeled_breaks(&mut chain, &sw_label);
+        if needs_label || rewrote {
+            out.push(jsast::labeled(sw_label, Stmt::Block(chain)));
+        } else {
+            out.extend(chain);
+        }
+        if out.len() > before {
+            if let Some(loc) = loc {
+                out.insert(before, Stmt::Loc(loc));
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns `(enum_ty, repr)` when `scrut` tests a [`SpecializedEnumRepr::TypeofUnion`] enum.
+    fn typeof_union_info(
+        &self,
+        scrut: ScrutRepr,
+    ) -> Option<(TypeId, mires_object::jir::types::TypeofUnionRepr)> {
+        let ScrutRepr::EnumTag { enum_ty, .. } = scrut else {
+            return None;
+        };
+        let repr = self.cx.table.enum_repr(self.cx.table.peeled(enum_ty))?;
+        repr.typeof_union().map(|tu| (enum_ty, tu))
+    }
+
+    fn typeof_union_test_mask(
+        &self,
+        enum_ty: TypeId,
+        scrut_ty: TypeId,
+        tu: mires_object::jir::types::TypeofUnionRepr,
+        test: Test,
+        negated: bool,
+    ) -> u8 {
+        let variants = value::enum_variants(self.cx.table, enum_ty);
+        let mut mask = 0u8;
+        for i in 0..tu.len() {
+            let matched = variants.get(i).is_some_and(|v| {
+                let d = self.encoded_variant_discr(scrut_ty, v);
+                match test {
+                    Test::Eq(x) => d == x,
+                    Test::Lt(x) => d > x,
+                    Test::Le(x) => d >= x,
+                    Test::InRange(range) => d >= range.lo() && d <= range.hi_inclusive(),
+                    Test::IsTrue => false,
+                }
+            });
+            if matched ^ negated {
+                mask |= 1u8 << i;
+            }
+        }
+        mask
+    }
+
     /// A case value as a JavaScript literal, unbiased back into the scrutinee's own type.
     ///
     /// A tag scrutinee is matched by *name*, so the discriminant the case carries is looked back
@@ -940,6 +1101,27 @@ impl Emitter<'_, '_> {
                 };
             }
         }
+        if let Some((enum_ty, tu)) = self.typeof_union_info(scrut) {
+            if !matches!(test, Test::IsTrue) {
+                let all_mask = (1u8 << tu.len()) - 1;
+                let matched_mask = self.typeof_union_test_mask(enum_ty, ty, tu, test, negated);
+                if matched_mask == all_mask {
+                    return if jsast::is_droppable(&value) {
+                        jsast::boolean(true)
+                    } else {
+                        jsast::seq(vec![value, jsast::boolean(true)])
+                    };
+                }
+                if matched_mask == 0 {
+                    return if jsast::is_droppable(&value) {
+                        jsast::boolean(false)
+                    } else {
+                        jsast::seq(vec![value, jsast::boolean(false)])
+                    };
+                }
+                return value::typeof_subset_test(tu, all_mask, matched_mask, value);
+            }
+        }
         if let ScrutRepr::EnumTag { enum_ty, .. }
         | ScrutRepr::SentinelNiche { enum_ty, .. }
         | ScrutRepr::NullNicheI64 { enum_ty, .. } = scrut
@@ -972,6 +1154,12 @@ impl Emitter<'_, '_> {
             }
             Test::Eq(v) => {
                 let rhs = self.case_literal(scrut, v);
+                if matches!((&value, &rhs), (Expr::Num(a), Expr::Num(b)) if a.is_finite() && b.is_finite())
+                {
+                    if let (Expr::Num(a), Expr::Num(b)) = (&value, &rhs) {
+                        return jsast::boolean((*a == *b) ^ negated);
+                    }
+                }
                 if let Some(check) = super::super::ptr::simplify_addr_zero_eq(&value, &rhs) {
                     return if negated { jsast::not(check) } else { check };
                 }
@@ -1177,17 +1365,22 @@ impl<'a> JsCx<'a> {
     pub fn scrutinee(&mut self, scrutinee: &RScrut) -> Res<(Expr, ScrutRepr)> {
         let expr = match *scrutinee {
             RScrut::Value { value, .. } => {
-                if let Some(&(source, scrut_signed)) = self.ptr_to_int().switch_zero_eqs.get(&value)
+                if let Some(&(source, scrut_signed, fold_non_null_zero)) =
+                    self.ptr_to_int().switch_zero_eqs.get(&value)
                 {
-                    let ptr_expr = self.expr_of(source.ptr)?;
-                    let addr_call = shim_call(
-                        ShimHelper::Addr,
-                        vec![ptr_expr, jsast::num(source.stride as f64)],
-                    );
-                    if scrut_signed {
-                        jsast::i32_wrap(addr_call)
+                    if fold_non_null_zero {
+                        jsast::num(1.0)
                     } else {
-                        jsast::u32_wrap(addr_call)
+                        let ptr_expr = self.expr_of(source.ptr)?;
+                        let addr_call = shim_call(
+                            ShimHelper::Addr,
+                            vec![ptr_expr, jsast::num(source.stride as f64)],
+                        );
+                        if scrut_signed {
+                            jsast::i32_wrap(addr_call)
+                        } else {
+                            jsast::u32_wrap(addr_call)
+                        }
                     }
                 } else if self.is_word32_u32(value) {
                     self.expr_of_raw(value)?
@@ -1249,6 +1442,17 @@ impl<'a> JsCx<'a> {
                     let pending = self.prepare_by_value_opt_ref_return(*v, shape)?;
                     self.state.pending_return =
                         Some(super::super::PendingReturn::ByValueOptRef(pending));
+                    return Ok(());
+                }
+                if let Some(shape) = self
+                    .target_abi()
+                    .and_then(|sig| sig.result.as_ref())
+                    .and_then(|result| result.tagged())
+                    .filter(|shape| shape.is_small_virtual_enum(self.table))
+                    .cloned()
+                {
+                    let pending = self.prepare_tagged_return(*v, shape)?;
+                    self.state.pending_return = Some(super::super::PendingReturn::Tagged(pending));
                     return Ok(());
                 }
                 if self
@@ -1356,6 +1560,7 @@ impl<'a> JsCx<'a> {
             Some(super::super::PendingReturn::ByValueOptRef(pending)) => {
                 self.emit_by_value_opt_ref_return(pending)
             }
+            Some(super::super::PendingReturn::Tagged(pending)) => self.emit_tagged_return(pending),
             Some(super::super::PendingReturn::I64Pair(pair)) => {
                 let (lo, hi) = pair.into_pair();
                 let spill_str = spill_name_of(self.spills(), 1);

@@ -981,12 +981,17 @@ fn unwrap_copy_slice_view_arg(cx: &JsCx<'_>, val: ValueId, expr: &Expr) -> Optio
                                     && arg_ty.and_then(|ty| table.pointer_form(ty))
                                         == Some(mires_object::jir::types::PointerForm::Thin)
                                 {
+                                    let is_bare = arg_ty
+                                        .and_then(|ty| value::pointee_of(table, ty))
+                                        .is_some_and(|vt| cx.is_bare_arr_vec(vt));
                                     if let Some(vec_name) = cx.env.plan.names.get(vec_arg) {
                                         if cx.unique_ssa_ident_value(vec_name) == Some(*vec_arg) {
-                                            return Some(js_ptr::slot(
-                                                jsast::member(jsast::id(vec_name.clone()), "buf"),
-                                                jsast::num(0.0),
-                                            ));
+                                            let buf = if is_bare {
+                                                jsast::id(vec_name.clone())
+                                            } else {
+                                                jsast::member(jsast::id(vec_name.clone()), "buf")
+                                            };
+                                            return Some(js_ptr::slot(buf, jsast::num(0.0)));
                                         }
                                     }
                                 }

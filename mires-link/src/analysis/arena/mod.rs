@@ -26,6 +26,7 @@
 
 mod context;
 mod fixpoint;
+mod monotone_vec;
 mod param_bounds;
 mod preconditions;
 mod return_len;
@@ -80,6 +81,9 @@ pub struct ProgramBoundsFacts {
     pub static_array_small_elems: BTreeMap<DefinitionId, Vec<u128>>,
     /// Exact element counts for immutable static arrays/slices.
     pub static_array_lens: BTreeMap<DefinitionId, u128>,
+    /// Element ADT `DefinitionId`s whose every reachable `Vec<Elem, Global>` in the closed
+    /// program is monotonically non-decreasing in length and never overwritten across calls.
+    pub monotone_len_vecs: BTreeSet<DefinitionId>,
 }
 
 /// Whole-program invariant for one arena element struct `Elem`.
@@ -215,9 +219,10 @@ pub fn analyze<F: std::borrow::Borrow<Func>>(
     // 3. Gather live function metadata, trust boundaries, and completeness.
     let program = gather_live_program(table, funcs, native_bodies, &filtered_live, opts, heap);
 
-    // 4. Stage 1: Whole-program monotone-arena discovery & verification.
+    // 4. Stage 1: Whole-program monotone-arena & monotone-length-Vec discovery & verification.
     if !program.poisoned_defs.is_all() {
         fixpoint::analyze_arenas(&program, &mut facts);
+        monotone_vec::analyze_monotone_len_vecs(&program, &mut facts);
     }
 
     // 5. Stage 2: Interprocedural return-length, return-elem-bound, param-arena,
@@ -267,6 +272,8 @@ fn gather_live_program<'a, F: std::borrow::Borrow<Func>>(
     let op_policy = InterceptedOpPolicy::from_heap(heap, heap.fat_str());
     let mut poisoned_defs: TrackedSet<DefinitionId> = TrackedSet::default();
     let mut seen_poison_tys: HashMap<TypeTableKey<'a>, HashSet<TypeId>> = HashMap::new();
+    let mut vtable_refs: HashMap<&'a str, &'a BTreeSet<JsName>> = HashMap::new();
+    let mut static_refs: Vec<&'a BTreeSet<JsName>> = Vec::new();
 
     for name in filtered_live {
         let Some((key, item)) = table.get_key_value(name) else {
@@ -276,7 +283,16 @@ fn gather_live_program<'a, F: std::borrow::Borrow<Func>>(
             || item.linkage.is_exported()
             || opts.roots().iter().any(|r| r == name.as_str());
 
+        if item.kind == ItemKind::Vtable {
+            if item.jir.body().and_then(Body::as_vtable).is_some() && item.jir.interns().is_some() {
+                vtable_refs.insert(key.as_str(), &item.refs);
+            } else {
+                poisoned_defs.mark_all();
+            }
+            continue;
+        }
         if item.kind == ItemKind::Static {
+            static_refs.push(&item.refs);
             if let (Some(static_body), Some(interns)) = (
                 item.jir.body().and_then(Body::as_static),
                 item.jir.interns(),
@@ -363,6 +379,48 @@ fn gather_live_program<'a, F: std::borrow::Borrow<Func>>(
         live_items.push((key, item, func, interns));
     }
 
+    let by_js_name: HashMap<&str, usize> = live_items
+        .iter()
+        .enumerate()
+        .map(|(idx, &(key, _, _, _))| (key.as_str(), idx))
+        .collect();
+    let mut vtable_fn_targets: HashMap<&str, Vec<usize>> = HashMap::new();
+    for &vname in vtable_refs.keys() {
+        let mut seen_vt: HashSet<&str> = HashSet::new();
+        let mut work: Vec<&str> = vec![vname];
+        let mut targets: BTreeSet<usize> = BTreeSet::new();
+        while let Some(cur) = work.pop() {
+            if !seen_vt.insert(cur) {
+                continue;
+            }
+            if let Some(refs) = vtable_refs.get(cur) {
+                for r in *refs {
+                    let rs = r.as_str();
+                    if let Some(&idx) = by_js_name.get(rs) {
+                        targets.insert(idx);
+                        address_taken.insert(live_items[idx].2.item);
+                    } else if vtable_refs.contains_key(rs) {
+                        work.push(rs);
+                    }
+                }
+            }
+        }
+        if !targets.is_empty() {
+            vtable_fn_targets.insert(vname, targets.into_iter().collect());
+        }
+    }
+    let mut static_fn_seeds: Vec<usize> = Vec::new();
+    for refs in &static_refs {
+        for r in *refs {
+            let rs = r.as_str();
+            if let Some(&idx) = by_js_name.get(rs) {
+                static_fn_seeds.push(idx);
+            } else if let Some(vt_targets) = vtable_fn_targets.get(rs) {
+                static_fn_seeds.extend(vt_targets.iter().copied());
+            }
+        }
+    }
+
     let trusted_std_bodies = compute_trusted_std_bodies(
         &live_items,
         &std_body_items,
@@ -375,6 +433,8 @@ fn gather_live_program<'a, F: std::borrow::Borrow<Func>>(
         &mut by_item_id,
         &root_or_exported,
         &trusted_std_bodies,
+        &vtable_fn_targets,
+        &static_fn_seeds,
     );
 
     LiveProgram {
@@ -436,13 +496,21 @@ struct UserItemReachPolicy<'a> {
     live_items: &'a [LiveItem<'a>],
     by_item_id: &'a BTreeMap<ItemId, usize>,
     trusted_std_bodies: &'a BTreeSet<ItemId>,
+    vtable_fn_targets: &'a HashMap<&'a str, Vec<usize>>,
 }
 
 impl ReachPolicy<usize> for UserItemReachPolicy<'_> {
     fn expand(&mut self, &idx: &usize, enqueue: &mut dyn FnMut(usize)) {
-        let (_, _, func, _) = self.live_items[idx];
+        let (_, item, func, _) = self.live_items[idx];
         if self.trusted_std_bodies.contains(&func.item) {
             return;
+        }
+        for r in &item.refs {
+            if let Some(vt_targets) = self.vtable_fn_targets.get(r.as_str()) {
+                for &ti in vt_targets {
+                    enqueue(ti);
+                }
+            }
         }
         for block in &func.blocks {
             for op in block.all_ops() {
@@ -481,26 +549,31 @@ impl ReachPolicy<usize> for UserItemReachPolicy<'_> {
 
 /// Excludes private stdlib helpers reachable ONLY from inside `trusted_std_bodies` (e.g.
 /// `alloc$vec$impl_3_vec_push` called solely inside `Vec::push`'s `Standard(VecPush)` body).
-/// Any helper called directly by user code remains reachable and is fully checked.
+/// Any helper called directly by user code or referenced via a live vtable/static remains
+/// reachable and is fully checked.
 fn prune_trusted_std_only_helpers<'a>(
     live_items: &mut Vec<LiveItem<'a>>,
     by_item_id: &mut BTreeMap<ItemId, usize>,
     root_or_exported: &BTreeSet<ItemId>,
     trusted_std_bodies: &BTreeSet<ItemId>,
+    vtable_fn_targets: &HashMap<&str, Vec<usize>>,
+    static_fn_seeds: &[usize],
 ) {
     if root_or_exported.is_empty() {
         return;
     }
-    let seeds: Vec<usize> = live_items
+    let mut seeds: Vec<usize> = live_items
         .iter()
         .enumerate()
         .filter_map(|(idx, &(_, _, func, _))| root_or_exported.contains(&func.item).then_some(idx))
         .collect();
+    seeds.extend(static_fn_seeds.iter().copied());
     let reachable_idx = {
         let mut policy = UserItemReachPolicy {
             live_items,
             by_item_id,
             trusted_std_bodies,
+            vtable_fn_targets,
         };
         reach::walk_reachable(seeds, &mut policy)
     };

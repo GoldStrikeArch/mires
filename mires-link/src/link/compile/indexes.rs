@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::item::{ItemKind, JsName, LinkItem};
-use crate::jir::semantic::BodySemantic;
-use crate::lower::js::host::{DropGlueIndex, ItemEntry, ItemIndex};
+use crate::jir::semantic::{BodySemantic, StandardOperation};
+use crate::lower::js::host::{DropGlueIndex, ItemEntry, ItemIndex, VecOobAssertIndex};
 use crate::lower::js::unsize::VtableIndex;
 
 use super::stage6_synth::str_range_from;
@@ -669,9 +669,129 @@ pub(super) struct ScopedIndexes {
     pub(super) items: ItemIndex,
     pub(super) drop_glue: DropGlueIndex,
     pub(super) vtables: VtableIndex,
+    pub(super) vec_oob_asserts: VecOobAssertIndex,
     core_crate_ids: BTreeSet<u64>,
     pub(super) needs_vtable: bool,
     pub(super) needs_drop_glue: bool,
+}
+
+fn is_vec_oob_assert_op(op: StandardOperation) -> bool {
+    matches!(
+        op,
+        StandardOperation::VecRemove
+            | StandardOperation::VecSwapRemove
+            | StandardOperation::VecInsert
+            | StandardOperation::VecSplitOff
+    )
+}
+
+fn is_vec_oob_assert_helper(item: &LinkItem) -> bool {
+    use mires_object::jir::types::{IntWidth, TypeKind};
+    if matches!(item.jir.semantic(), Some(BodySemantic::Standard(_))) {
+        return false;
+    }
+    let Some(summary) = item.jir.summary() else {
+        return false;
+    };
+    let Some(abi) = summary.abi() else {
+        return false;
+    };
+    if abi.spread.is_some() || abi.parameters as usize != 2 + usize::from(abi.caller_location) {
+        return false;
+    }
+    let (Some(sig), Some(interns)) = (item.jir.fn_signature(), item.jir.interns()) else {
+        return false;
+    };
+    if sig.arguments.len() != 2 {
+        return false;
+    }
+    let is_usize = |ty| {
+        matches!(
+            interns.types.get(interns.types.peeled(ty)).map(|d| &d.kind),
+            Some(TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            })
+        )
+    };
+    is_usize(sig.arguments[0])
+        && is_usize(sig.arguments[1])
+        && matches!(
+            interns
+                .types
+                .get(interns.types.peeled(sig.result))
+                .map(|d| &d.kind),
+            Some(TypeKind::Never)
+        )
+}
+
+fn discover_vec_oob_assert_for_item(
+    table: &BTreeMap<JsName, LinkItem>,
+    vec_item: &LinkItem,
+    op: StandardOperation,
+) -> Option<mires_object::jir::semantic::ItemId> {
+    use mires_object::jir::semantic::{Callee, ItemId, Terminator};
+    let vec_id = vec_item.jir.summary()?.key.item?;
+    let vec_crate = vec_id.definition.crate_id;
+    let mut stack: Vec<(&LinkItem, u8)> = vec![(vec_item, 0)];
+    let mut visited: BTreeSet<ItemId> = BTreeSet::from([vec_id]);
+    let mut found: BTreeSet<ItemId> = BTreeSet::new();
+    while let Some((cur, depth)) = stack.pop() {
+        let Some(interns) = cur.jir.interns() else {
+            continue;
+        };
+        let Some(func) = cur.jir.body().and_then(crate::jir::Body::as_fn) else {
+            continue;
+        };
+        for block in &func.blocks {
+            let Terminator::Call(call) = &block.terminator else {
+                continue;
+            };
+            let Callee::Direct(callee_ref) = &call.callee else {
+                continue;
+            };
+            if callee_ref.item.definition.crate_id != vec_crate {
+                continue;
+            }
+            let Some(link_name) = interns.str(callee_ref.link_name) else {
+                continue;
+            };
+            let Some(callee_item) = table.get(link_name) else {
+                continue;
+            };
+            if is_vec_oob_assert_helper(callee_item) {
+                found.insert(callee_ref.item);
+            } else if depth == 0
+                && op == StandardOperation::VecInsert
+                && visited.insert(callee_ref.item)
+            {
+                stack.push((callee_item, 1));
+            }
+        }
+    }
+    (found.len() == 1).then(|| *found.iter().next().expect("checked len == 1"))
+}
+
+fn collect_vec_oob_asserts<'a>(
+    table: &BTreeMap<JsName, LinkItem>,
+    entries: impl IntoIterator<Item = &'a LinkItem>,
+) -> VecOobAssertIndex {
+    let mut asserts = VecOobAssertIndex::new();
+    for item in entries {
+        let Some(BodySemantic::Standard(op)) = item.jir.semantic() else {
+            continue;
+        };
+        if !is_vec_oob_assert_op(op) {
+            continue;
+        }
+        let Some(vec_id) = item.jir.summary().and_then(|s| s.key.item) else {
+            continue;
+        };
+        if let Some(assert_id) = discover_vec_oob_assert_for_item(table, item, op) {
+            asserts.insert(vec_id, assert_id);
+        }
+    }
+    asserts
 }
 
 pub(super) fn build_scoped_indexes_inner(
@@ -698,6 +818,26 @@ pub(super) fn build_scoped_indexes_inner(
                 ) {
                     for hop in &dep_item.refs {
                         push_candidate(table, hop, &mut seen_candidates, &mut candidates);
+                    }
+                }
+                if let Some(BodySemantic::Standard(op)) = dep_item.jir.semantic() {
+                    if is_vec_oob_assert_op(op) {
+                        for hop in &dep_item.refs {
+                            if let Some((_, hop_item)) =
+                                push_candidate(table, hop, &mut seen_candidates, &mut candidates)
+                            {
+                                if op == StandardOperation::VecInsert {
+                                    for hop2 in &hop_item.refs {
+                                        push_candidate(
+                                            table,
+                                            hop2,
+                                            &mut seen_candidates,
+                                            &mut candidates,
+                                        );
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -842,10 +982,13 @@ pub(super) fn build_scoped_indexes_inner(
         }
     }
 
+    let vec_oob_asserts = collect_vec_oob_asserts(table, candidates.iter().map(|&(_, item)| item));
+
     ScopedIndexes {
         items,
         drop_glue,
         vtables,
+        vec_oob_asserts,
         core_crate_ids,
         needs_vtable: needs.needs_vtable,
         needs_drop_glue: needs.needs_drop_glue,
@@ -945,7 +1088,7 @@ pub(super) fn populate_dev_vtables_and_drop_glues(
 
 pub(super) fn build_thin_lto_indexes(
     input: crate::link::thin_lto::stage2::ThinLtoIndexInput<'_>,
-) -> (ItemIndex, DropGlueIndex, VtableIndex) {
+) -> (ItemIndex, DropGlueIndex, VtableIndex, VecOobAssertIndex) {
     let crate::link::thin_lto::stage2::ThinLtoIndexInput {
         table,
         work_names,
@@ -979,10 +1122,15 @@ pub(super) fn build_thin_lto_indexes(
                     .or_insert_with(|| name.as_str().to_owned());
             }
         }
-        return (scoped.items, scoped.drop_glue, scoped.vtables);
+        return (
+            scoped.items,
+            scoped.drop_glue,
+            scoped.vtables,
+            scoped.vec_oob_asserts,
+        );
     }
 
-    let (items, mut drop_glue, mut vtables) = item_and_vtable_index_full(table);
+    let (items, mut drop_glue, mut vtables, vec_oob_asserts) = item_and_vtable_index_full(table);
     for (&ty, name) in summary_drop_glues {
         drop_glue
             .entry(ty)
@@ -993,14 +1141,20 @@ pub(super) fn build_thin_lto_indexes(
             .entry(key)
             .or_insert_with(|| name.as_str().to_owned());
     }
-    (items, drop_glue, vtables)
+    (items, drop_glue, vtables, vec_oob_asserts)
 }
 
 pub(super) fn build_scoped_indexes_for_dev(
     table: &BTreeMap<JsName, LinkItem>,
     live: &BTreeSet<JsName>,
     miss_offered: &[JsName],
-) -> (ItemIndex, DropGlueIndex, VtableIndex, BTreeSet<u64>) {
+) -> (
+    ItemIndex,
+    DropGlueIndex,
+    VtableIndex,
+    VecOobAssertIndex,
+    BTreeSet<u64>,
+) {
     if use_scoped_indexes(table.len(), miss_offered.len()) {
         let mut scoped = build_scoped_indexes_inner(table, miss_offered, None);
         populate_dev_vtables_and_drop_glues(
@@ -1015,6 +1169,7 @@ pub(super) fn build_scoped_indexes_for_dev(
             scoped.items,
             scoped.drop_glue,
             scoped.vtables,
+            scoped.vec_oob_asserts,
             scoped.core_crate_ids,
         );
     }
@@ -1023,7 +1178,13 @@ pub(super) fn build_scoped_indexes_for_dev(
 
 pub(super) fn item_and_vtable_index_full_with_core(
     table: &BTreeMap<JsName, LinkItem>,
-) -> (ItemIndex, DropGlueIndex, VtableIndex, BTreeSet<u64>) {
+) -> (
+    ItemIndex,
+    DropGlueIndex,
+    VtableIndex,
+    VecOobAssertIndex,
+    BTreeSet<u64>,
+) {
     let n = table.len();
     let threads = crate::par::num_threads();
     if n > SCOPED_INDEX_MIN_TABLE && threads > 1 {
@@ -1039,6 +1200,7 @@ pub(super) fn item_and_vtable_index_full_with_core(
             let mut chunk_items = Vec::new();
             let mut chunk_drop_glue = Vec::new();
             let mut chunk_vtables = Vec::new();
+            let mut chunk_vec_oob = Vec::new();
             for &(name, item) in &entries[range.clone()] {
                 if let Some((id, entry)) = build_item_entry(name, item, &core_crate_ids) {
                     chunk_items.push((id, entry));
@@ -1052,13 +1214,25 @@ pub(super) fn item_and_vtable_index_full_with_core(
                         name.as_str().to_owned(),
                     ));
                 }
+                if let Some(BodySemantic::Standard(op)) = item.jir.semantic() {
+                    if is_vec_oob_assert_op(op) {
+                        if let Some(vec_id) = item.jir.summary().and_then(|s| s.key.item) {
+                            if let Some(assert_id) =
+                                discover_vec_oob_assert_for_item(table, item, op)
+                            {
+                                chunk_vec_oob.push((vec_id, assert_id));
+                            }
+                        }
+                    }
+                }
             }
-            (chunk_items, chunk_drop_glue, chunk_vtables)
+            (chunk_items, chunk_drop_glue, chunk_vtables, chunk_vec_oob)
         });
         let mut items = ItemIndex::new();
         let mut drop_glue = DropGlueIndex::new();
         let mut vtables = VtableIndex::new();
-        for (chunk_items, chunk_drop_glue, chunk_vtables) in partials {
+        let mut vec_oob_asserts = VecOobAssertIndex::new();
+        for (chunk_items, chunk_drop_glue, chunk_vtables, chunk_vec_oob) in partials {
             for (id, entry) in chunk_items {
                 items.insert(id, entry);
             }
@@ -1068,8 +1242,11 @@ pub(super) fn item_and_vtable_index_full_with_core(
             for (key, name) in chunk_vtables {
                 vtables.insert(key, name);
             }
+            for (vec_id, assert_id) in chunk_vec_oob {
+                vec_oob_asserts.insert(vec_id, assert_id);
+            }
         }
-        return (items, drop_glue, vtables, core_crate_ids);
+        return (items, drop_glue, vtables, vec_oob_asserts, core_crate_ids);
     }
 
     let core_crate_ids = discover_core_crate_ids_full(table);
@@ -1086,14 +1263,16 @@ pub(super) fn item_and_vtable_index_full_with_core(
             &mut vtables,
         );
     }
-    (items, drop_glue, vtables, core_crate_ids)
+    let vec_oob_asserts = collect_vec_oob_asserts(table, table.values());
+    (items, drop_glue, vtables, vec_oob_asserts, core_crate_ids)
 }
 
 pub(super) fn item_and_vtable_index_full(
     table: &BTreeMap<JsName, LinkItem>,
-) -> (ItemIndex, DropGlueIndex, VtableIndex) {
-    let (items, drop_glue, vtables, _) = item_and_vtable_index_full_with_core(table);
-    (items, drop_glue, vtables)
+) -> (ItemIndex, DropGlueIndex, VtableIndex, VecOobAssertIndex) {
+    let (items, drop_glue, vtables, vec_oob_asserts, _) =
+        item_and_vtable_index_full_with_core(table);
+    (items, drop_glue, vtables, vec_oob_asserts)
 }
 
 /// Every item of the program by its [`crate::jir::ItemId`], with the JavaScript name and parameter
@@ -1103,7 +1282,7 @@ pub(super) fn item_and_vtable_index_full(
 /// `defined` is: the loop holds `&mut` on one item of the same table.
 #[cfg(test)]
 pub(super) fn item_index(table: &BTreeMap<JsName, LinkItem>) -> (ItemIndex, DropGlueIndex) {
-    let (items, drop_glue, _, _) = item_and_vtable_index_full_with_core(table);
+    let (items, drop_glue, _, _, _) = item_and_vtable_index_full_with_core(table);
     (items, drop_glue)
 }
 

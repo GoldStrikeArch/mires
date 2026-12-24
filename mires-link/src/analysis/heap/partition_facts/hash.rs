@@ -343,6 +343,9 @@ pub(crate) fn hash_partition_heap_slice(
         smi_u32_fields,
         split_i64_fields,
         packed_arr_vec_types,
+        smi_arr_vec_types,
+        bare_arr_vec_types,
+        unboxed_box_types,
         identity_free_array_params,
         addr_free_ref_params,
         unsize_vtables,
@@ -468,6 +471,46 @@ pub(crate) fn hash_partition_heap_slice(
 
     // Section 11: Partition-referenced extended `HeapPlanExt` slice.
     hash_ext_slice(hasher, facts, ext.as_deref());
+
+    // Section 12: Partition-referenced `smi_arr_vec_types`.
+    hasher.write(&[12]);
+    if flags.has(HeapPlanFlags::NATIVE_VEC) && !smi_arr_vec_types.is_empty() {
+        for &ty in dedup_sorted(&facts.referenced_smi_vec_types).as_ref() {
+            if smi_arr_vec_types.contains(&ty) {
+                hasher.write(&[1]);
+                hasher.write(&ty.0.to_le_bytes());
+            }
+        }
+    }
+
+    // Section 13: Partition-referenced `unboxed_box_types`.
+    hasher.write(&[13]);
+    if typed_heap_mode.is_unregistered() && !unboxed_box_types.is_empty() {
+        for &ty in dedup_sorted(&facts.referenced_unboxed_box_types).as_ref() {
+            if unboxed_box_types.contains(&ty) {
+                hasher.write(&[1]);
+                hasher.write(&ty.0.to_le_bytes());
+            }
+        }
+    }
+
+    // Section 14: Partition-referenced `bare_arr_vec_types`.
+    hasher.write(&[14]);
+    if flags.has(HeapPlanFlags::NATIVE_VEC) && !bare_arr_vec_types.is_empty() {
+        for &ty in dedup_sorted(&facts.referenced_arr_vec_types).as_ref() {
+            if bare_arr_vec_types.contains(&ty) {
+                hasher.write(&[1]);
+                hasher.write(&ty.0.to_le_bytes());
+            }
+        }
+        hasher.write(&[0]);
+        for &ty in dedup_sorted(&facts.referenced_smi_vec_types).as_ref() {
+            if bare_arr_vec_types.contains(&ty) {
+                hasher.write(&[1]);
+                hasher.write(&ty.0.to_le_bytes());
+            }
+        }
+    }
 }
 
 // -------------------------------------------------------------------------------------------

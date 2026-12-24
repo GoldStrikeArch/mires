@@ -1,5 +1,7 @@
-//! Exhaustive single-source `StandardOperation` address-observation dispatch tables.
+//! Exhaustive single-source `StandardOperation` and `HostIntrinsic` address-observation dispatch
+//! tables.
 
+use mires_marker_abi::host::{HostIntrinsic, MapIntrinsic};
 use mires_object::jir::semantic::StandardOperation;
 
 use crate::analysis::reach::InterceptedOpPolicy;
@@ -27,7 +29,12 @@ pub(super) const fn is_rc_cell_std_op(op: StandardOperation) -> bool {
             | S::RcFromBox
             | S::RcFromStr
             | S::RcFromString
+            | S::RcStrongCount
+            | S::RcGetMut
+            | S::RcMakeMut
+            | S::RcTryUnwrap
             | S::RcSameAlloc
+            | S::RcPtrEq
             | S::RefCellNew
             | S::RefCellBorrow
             | S::RefCellBorrowMut
@@ -110,6 +117,8 @@ pub(crate) const fn std_op_addr_free_arg_mode(
         | S::VecPop
         | S::VecIsEmpty
         | S::VecRemove
+        | S::VecInsert
+        | S::VecSplitOff
         | S::VecIndex
         | S::VecIndexMut
         | S::VecDrop
@@ -124,7 +133,8 @@ pub(crate) const fn std_op_addr_free_arg_mode(
         | S::VecIter
         | S::VecIterMut
         | S::VecReplace
-        | S::SliceSwap => {
+        | S::SliceSwap
+        | S::SliceCopyFromSlice => {
             if arg_idx == 0 {
                 M::NoAddrNoRet
             } else {
@@ -132,8 +142,8 @@ pub(crate) const fn std_op_addr_free_arg_mode(
             }
         }
 
-        // Swaps two `Vec` headers in place without observing either header's address.
-        S::VecMemSwap => {
+        // Swaps two `Vec` headers (or appends/swaps cells) in place without observing header addresses.
+        S::VecMemSwap | S::VecAppend | S::CellSwap => {
             if arg_idx <= 1 {
                 M::NoAddrNoRet
             } else {
@@ -402,6 +412,10 @@ pub(crate) const fn std_op_addr_free_arg_mode(
         | S::RcFromBox
         | S::RcFromStr
         | S::RcFromString
+        | S::RcStrongCount
+        | S::RcGetMut
+        | S::RcMakeMut
+        | S::RcTryUnwrap
         | S::RefCellNew
         | S::RefCellIntoInner
         | S::MutexNew
@@ -426,7 +440,7 @@ pub(crate) const fn std_op_addr_free_arg_mode(
                 M::MayObserveOrEscape
             }
         }
-        S::RcSameAlloc => {
+        S::RcSameAlloc | S::RcPtrEq => {
             if arg_idx <= 1 {
                 M::NoAddrNoRet
             } else {
@@ -465,5 +479,136 @@ pub(crate) const fn std_op_deep_param0_addr_mode(op: StandardOperation) -> StdOp
         | S::RwLockWriteGuardDeref
         | S::RwLockWriteGuardDerefMut => M::NoAddrMayRet,
         _ => M::MayObserveOrEscape,
+    }
+}
+
+/// Exhaustive single-source address-observation table for [`HostIntrinsic`] arguments.
+///
+/// Only host markers whose lowered JS/runtime implementation is guaranteed never to read
+/// `_boxes` or `$bo`/`$ps`/`$f`/`$es` on `arg_idx` (and never to store or return `arg_idx`)
+/// return `NoAddrNoRet`. Every other host intrinsic fails closed to `MayObserveOrEscape`.
+pub(crate) const fn host_intrinsic_addr_free_arg_mode(
+    intrinsic: HostIntrinsic,
+    arg_idx: usize,
+) -> StdOpArgAddrMode {
+    use HostIntrinsic as H;
+    use MapIntrinsic as Map;
+    use StdOpArgAddrMode as M;
+    match intrinsic {
+        // `mires.map.*` host JavaScript `Map` collection markers (`lower/js/host.rs::map_marker`).
+        // - `arg 0` (`RawMap` handle): never observes `_boxes`/`$bo`/`$ps`/`$f`/`$es` or returns
+        //   `arg 0` itself.
+        // - `arg 1` (`key: &Q` for `Has`/`Del`/`TryGet`/`TryGetMut`/`Set`): `map_key_class`
+        //   enforces `Q` is `bool | char | Integer | str`, and `map_marker` always unboxes `key`
+        //   (`bytes_to_str` or `slot.$b[slot.$o]`) into a detached JS primitive before touching
+        //   the `Map`, never observing pointer address metadata or storing the `&Q` slot itself.
+        // - `arg 2` (`value: V` on `Set`): stored directly into the `Map` -> fails closed.
+        H::Map(Map::New) => M::MayObserveOrEscape,
+        H::Map(Map::Len | Map::Clear | Map::Keys | Map::Values) => {
+            if arg_idx == 0 {
+                M::NoAddrNoRet
+            } else {
+                M::MayObserveOrEscape
+            }
+        }
+        H::Map(Map::Has | Map::Del | Map::TryGet | Map::TryGetMut | Map::Set) => {
+            if arg_idx <= 1 {
+                M::NoAddrNoRet
+            } else {
+                M::MayObserveOrEscape
+            }
+        }
+
+        // Pure unary JS type/value predicates returning `bool`: inspect value/typeof only,
+        // never read `_boxes`/`$bo`/`$ps`/`$f`/`$es`, and never escape or return `arg 0`.
+        H::IsUndefined
+        | H::IsNull
+        | H::Truthy
+        | H::IsBoolean
+        | H::IsNumber
+        | H::IsBigInt
+        | H::IsString
+        | H::IsFunction
+        | H::IsObject
+        | H::IsError
+        | H::IsInteger => {
+            if arg_idx == 0 {
+                M::NoAddrNoRet
+            } else {
+                M::MayObserveOrEscape
+            }
+        }
+
+        // Byte-slice host crossings (`runtime/shim/09_host_async.js`): copy bytes / read
+        // `Uint8Array` internal length only; never read `_boxes`/`$bo`/`$ps`/`$f`/`$es` or
+        // retain/return the slice pointer.
+        H::Uint8ArrayFromBytes | H::Uint8ArrayLength => {
+            if arg_idx == 0 {
+                M::NoAddrNoRet
+            } else {
+                M::MayObserveOrEscape
+            }
+        }
+        H::Uint8ArrayIntoBytes => {
+            if arg_idx <= 1 {
+                M::NoAddrNoRet
+            } else {
+                M::MayObserveOrEscape
+            }
+        }
+
+        // Everything else fails closed: identity checks (`StrictEq`), dynamic host ops
+        // (`Invoke`/`Construct`/`Try`/`Add`/`BigIntRange`/`Erase`/`Read`/`BadRead`/`Throw`/
+        // `Abort`), structural builders/accessors (`ObjLit`/`ArrLit`/`Slot*`/`Prop*`/`VecArr`),
+        // callbacks/async drivers, `HostBox`/`Raw*`/`Opaque*` carriers, and module ops.
+        H::Undefined
+        | H::Null
+        | H::StrictEq
+        | H::Add
+        | H::BigIntRange
+        | H::Erase
+        | H::Read
+        | H::BadRead
+        | H::Invoke
+        | H::Construct
+        | H::Try
+        | H::Throw
+        | H::Abort
+        | H::ObjLit
+        | H::ArrLit
+        | H::SlotGet
+        | H::SlotSet
+        | H::PropGet
+        | H::PropSet
+        | H::VecArr
+        | H::Callback0
+        | H::Callback1
+        | H::Callback2
+        | H::Callback3
+        | H::Callback4
+        | H::CallbackMut
+        | H::CallbackOnce
+        | H::CallbackDisposable
+        | H::CallbackScoped
+        | H::CallbackScopedMut
+        | H::CallbackScopedOnce
+        | H::Settled
+        | H::Task
+        | H::Spawn
+        | H::FuturePromise
+        | H::BoxNew
+        | H::BoxRef
+        | H::BoxMut
+        | H::BoxVal
+        | H::BoxTake
+        | H::BoxDrop
+        | H::BoxAlive
+        | H::RawToJs
+        | H::RawFromJs
+        | H::OpaqueToJs
+        | H::OpaqueFromJs
+        | H::Init
+        | H::Once
+        | H::ImportChunk => M::MayObserveOrEscape,
     }
 }

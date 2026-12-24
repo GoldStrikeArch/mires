@@ -1762,3 +1762,125 @@ fn mixed_straddling_unscale_scalar_read_write_and_deferred_execute_in_node() {
     );
     run_node_script(&script);
 }
+
+#[test]
+fn world2_i64_u64_read_write_inlines_aligned_and_unaligned_without_shim_calls() {
+    let mut interns = Interns::default();
+    let t_u64 = TypeId(1);
+    let t_i64 = TypeId(2);
+    let t_ptr_u64 = TypeId(3);
+    let t_ptr_i64 = TypeId(4);
+    interns.intern_type(mk_desc(
+        1,
+        TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W64,
+        },
+        8,
+        None,
+    ));
+    interns.intern_type(mk_desc(
+        2,
+        TypeKind::Integer {
+            signed: true,
+            width: IntWidth::W64,
+        },
+        8,
+        None,
+    ));
+    interns.intern_type(mk_desc(
+        3,
+        TypeKind::RawPointer {
+            pointee: t_u64,
+            mutable: true,
+        },
+        4,
+        Some(PointerForm::Slot),
+    ));
+    interns.intern_type(mk_desc(
+        4,
+        TypeKind::RawPointer {
+            pointee: t_i64,
+            mutable: true,
+        },
+        4,
+        Some(PointerForm::Slot),
+    ));
+    let mk_rw_fn = |local_hash: u64, val_ty: TypeId, ptr_ty: TypeId| Func {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 99,
+                local_hash,
+            },
+            instantiation: 1,
+        },
+        sig: Signature {
+            arguments: vec![ptr_ty, val_ty],
+            result: val_ty,
+            abi: abi(2),
+        },
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![vdef(ptr_ty), vdef(val_ty), vdef(val_ty)]),
+        blocks: IndexVec::from(vec![RBlock {
+            params: vec![ValueId(0), ValueId(1)],
+            plain_ops: vec![
+                mk_op(
+                    None,
+                    OpKind::StoreThrough {
+                        ptr: ValueId(0),
+                        v: ValueId(1),
+                    },
+                ),
+                mk_op(Some(2), OpKind::Deref(ValueId(0))),
+            ],
+            term: RTerm::Return(Some(ValueId(2))),
+        }]),
+    };
+
+    let f_u64 = mk_rw_fn(10, t_u64, t_ptr_u64);
+    let f_i64 = mk_rw_fn(11, t_i64, t_ptr_i64);
+    let opts = Opts::for_profile(Profile::ReleaseSpeed);
+    let heap = HeapPlan::default().with_world2_mode(World2Mode::Active { all_raw: true });
+    let js_u64 = lower_test_fn(&interns, &opts, Some(&heap), "rw_u64", &f_u64);
+    let js_i64 = lower_test_fn(&interns, &opts, Some(&heap), "rw_i64", &f_i64);
+
+    for (label, js) in [("u64", &js_u64), ("i64", &js_i64)] {
+        assert!(
+            js.contains("__rt._w2_i32[")
+                && js.contains("__rt._w2_dv.getInt32(")
+                && js.contains("__rt._w2_dv.setInt32("),
+            "{label} World-2 read/write must inline aligned _w2_i32 and unaligned _w2_dv:\n{js}"
+        );
+        assert!(
+            !js.contains("__rt.w2_load_u64(")
+                && !js.contains("__rt.w2_load_i64(")
+                && !js.contains("__rt.w2_store_i64("),
+            "{label} World-2 read/write must not call w2_load_*/w2_store_i64 shims:\n{js}"
+        );
+    }
+
+    let script = format!(
+        "{shim}\n\
+         const w2Mem = new ArrayBuffer(256);\n\
+         __rt._w2_i32 = new Int32Array(w2Mem);\n\
+         __rt._w2_u32 = new Uint32Array(w2Mem);\n\
+         __rt._w2_u8 = new Uint8Array(w2Mem);\n\
+         __rt._w2_dv = new DataView(w2Mem);\n\
+         {js_u64}\n\
+         {js_i64}\n\
+         for (const delta of [0, 1, 2, 3, 4]) {{\n\
+           const p = (0x80000040 + delta) >>> 0;\n\
+           const uIn = 0xfedcba9876543210n;\n\
+           if (rw_u64(p, uIn) !== uIn) throw new Error('u64 mismatch at +' + delta);\n\
+           const uMax = 0xffffffffffffffffn;\n\
+           if (rw_u64(p, uMax) !== uMax) throw new Error('u64 max mismatch at +' + delta);\n\
+           const iNeg = -0x0123456789abcdef0n;\n\
+           if (rw_i64(p, iNeg) !== iNeg) throw new Error('i64 neg mismatch at +' + delta);\n\
+           const iMin = -0x8000000000000000n;\n\
+           if (rw_i64(p, iMin) !== iMin) throw new Error('i64 min mismatch at +' + delta);\n\
+         }}\n\
+         console.log('OK');\n",
+        shim = crate::runtime_shim::SHIM,
+    );
+    run_node_script(&script);
+}

@@ -1,9 +1,10 @@
 //! Slice, `Vec<T>`, `BTreeMap<K, V>`, and `BTreeMap` iterator operation classification.
 
 use rustc_attr_ir::LangItem;
+use rustc_data_structures::fx::FxHashSet;
 use rustc_hir::def_id::DefId;
 use rustc_hir::Mutability;
-use rustc_middle::ty::{self, Ty, TyCtxt};
+use rustc_middle::ty::{self, Ty, TyCtxt, TypeVisitableExt};
 use rustc_span::{sym, Symbol};
 
 use mires_object::jir::semantic::StandardOperation;
@@ -11,7 +12,7 @@ use mires_object::jir::types::RepresentationCandidate;
 
 use crate::value::typing_env;
 
-use super::meta::allocator_matches_global;
+use super::meta::{allocator_matches_global, impl_is_automatically_derived};
 use super::str_fmt::{is_encode_utf16_ty, is_shared_str_ref};
 use super::{enclosing_mods_eq, top_level_mod_name, AssocCall, AssocContainerKind};
 
@@ -50,6 +51,24 @@ pub(super) fn slice_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<Stand
             {
                 Some(StandardOperation::SliceReverse)
             }
+            "copy_from_slice"
+                if call.tcx.crate_name(call.definition.krate).as_str() == "core"
+                    && matches!(
+                        call.signature.inputs(),
+                        [dst, src]
+                            if matches!(
+                                (dst.kind(), src.kind()),
+                                (
+                                    ty::Ref(_, dst_inner, Mutability::Mut),
+                                    ty::Ref(_, src_inner, Mutability::Not)
+                                ) if matches!(dst_inner.kind(), ty::Slice(_))
+                                    && dst_inner == src_inner
+                            )
+                    )
+                    && call.signature.output().is_unit() =>
+            {
+                Some(StandardOperation::SliceCopyFromSlice)
+            }
             "align_to"
                 if call.tcx.crate_name(call.definition.krate).as_str() == "core"
                     && matches!(call.signature.inputs(), [receiver] if any_slice_ref(*receiver)) =>
@@ -72,7 +91,7 @@ pub(super) fn slice_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<Stand
             "to_vec"
                 if call.signature.inputs().len() == 1
                     && vec_elem_ty(call.tcx, call.result_ty)
-                        .is_some_and(is_trivial_clone_primitive_ty) =>
+                        .is_some_and(|elem| is_fast_clone_vec_elem_ty(call.tcx, elem)) =>
             {
                 Some(StandardOperation::SliceToVec)
             }
@@ -174,14 +193,18 @@ fn is_core_iter_zip_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
 /// `Vec<T>` inherent methods, trait impls, and `Default::default`.
 pub(super) fn vec_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperation> {
     if call.receiver == Some(RepresentationCandidate::Vec) {
-        if let AssocContainerKind::Inherent {
+        let receiver_op = if let AssocContainerKind::Inherent {
             owner,
             standard_impl: Some(RepresentationCandidate::Vec),
         } = call.container
         {
-            return vec_inherent_op(call, owner, name);
+            vec_inherent_op(call, owner, name)
+        } else {
+            vec_trait_op(call, name)
+        };
+        if receiver_op.is_some() {
+            return receiver_op;
         }
-        return vec_trait_op(call, name);
     }
     vec_constructor_op(call, name)
 }
@@ -201,13 +224,36 @@ fn vec_inherent_op<'tcx>(
         "reserve_exact" => Some(StandardOperation::VecReserveExact),
         "shrink_to_fit" => Some(StandardOperation::VecShrinkToFit),
         "truncate" => Some(StandardOperation::VecTruncate),
-        "resize" => vec_elem_ty(tcx, owner)
-            .is_some_and(is_trivial_clone_primitive_ty)
-            .then_some(StandardOperation::VecResize),
+        "resize"
+            if matches!(
+                call.signature.inputs(),
+                [_, new_len, val]
+                    if matches!(new_len.kind(), ty::Uint(ty::UintTy::Usize))
+                        && vec_elem_ty(tcx, owner)
+                            .is_some_and(|elem| elem == *val && is_vec_fill_elem_ty(tcx, elem))
+            ) =>
+        {
+            Some(StandardOperation::VecResize)
+        }
         "remove" => Some(StandardOperation::VecRemove),
         "swap_remove" => Some(StandardOperation::VecSwapRemove),
+        "insert" if call.signature.inputs().len() == 3 => Some(StandardOperation::VecInsert),
+        "split_off" if call.signature.inputs().len() == 2 => Some(StandardOperation::VecSplitOff),
+        "append"
+            if tcx.crate_name(call.definition.krate).as_str() == "alloc"
+                && vec_global_elem_ty(tcx, owner).is_some()
+                && matches!(
+                    call.signature.inputs(),
+                    [lhs, rhs]
+                        if matches!(lhs.kind(), ty::Ref(_, lhs_inner, Mutability::Mut) if lhs_inner == owner)
+                            && matches!(rhs.kind(), ty::Ref(_, rhs_inner, Mutability::Mut) if rhs_inner == owner)
+                )
+                && call.signature.output().is_unit() =>
+        {
+            Some(StandardOperation::VecAppend)
+        }
         "extend_from_slice" => vec_elem_ty(tcx, owner)
-            .is_some_and(is_trivial_clone_primitive_ty)
+            .is_some_and(|elem| is_fast_clone_vec_elem_ty(tcx, elem))
             .then_some(StandardOperation::VecExtendFromSlice),
         "extend_desugared"
             if call.signature.inputs().len() == 2
@@ -255,7 +301,7 @@ fn vec_trait_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOper
     if call.has_trait_diag("Clone")
         && name == "clone"
         && call.signature.inputs().len() == 1
-        && vec_elem_ty(tcx, call.result_ty).is_some_and(is_trivial_clone_primitive_ty)
+        && vec_elem_ty(tcx, call.result_ty).is_some_and(|elem| is_fast_clone_vec_elem_ty(tcx, elem))
     {
         return Some(StandardOperation::VecClone);
     }
@@ -310,11 +356,49 @@ fn vec_constructor_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<Standa
         return Some(StandardOperation::VecFromEncodeUtf16);
     }
 
+    if call.result_owner == Some(RepresentationCandidate::Vec)
+        && ((name == "from_elem_global"
+            && call
+                .trait_id()
+                .is_some_and(|tid| is_alloc_vec_spec_trait(tcx, tid, "SpecFromElemGlobal")))
+            || (name == "repeat" && call.standard_impl() == Some(RepresentationCandidate::Vec)))
+        && vec_from_elem_sig_matches(tcx, call.signature)
+    {
+        return Some(StandardOperation::VecFromElem);
+    }
+
     (call.result_owner == Some(RepresentationCandidate::Vec)
         && call.has_trait_diag("Default")
         && name == "default"
         && call.signature.inputs().is_empty())
     .then_some(StandardOperation::VecNew)
+}
+
+/// Validates a 2-argument `(elem: T, n: usize) -> Vec<T, Global>` signature for
+/// `StandardOperation::VecFromElem` (kept strictly 2-arg so every linker consumer—including
+/// `opt/witness/value_equiv.rs::witness_vec_ctor_len_arg`, which reads `args.last()`—sees `n` at
+/// `args[1]`, excluding 3-argument `SpecFromElem::from_elem(elem, n, alloc)`).
+pub(super) fn vec_from_elem_sig_matches<'tcx>(tcx: TyCtxt<'tcx>, sig: ty::FnSig<'tcx>) -> bool {
+    matches!(
+        sig.inputs(),
+        [elem_arg, n_arg]
+            if matches!(n_arg.kind(), ty::Uint(ty::UintTy::Usize))
+                && vec_global_elem_ty(tcx, sig.output())
+                    .is_some_and(|elem| elem == *elem_arg && is_vec_fill_elem_ty(tcx, elem))
+    )
+}
+
+fn vec_global_elem_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+    let ty::Adt(definition, args) = ty.kind() else {
+        return None;
+    };
+    if tcx.get_diagnostic_name(definition.did()) != Some(sym::Vec)
+        || allocator_matches_global(tcx, args, 1) != Some(true)
+    {
+        return None;
+    }
+    let elem = args.types().next();
+    elem
 }
 
 fn is_global_u16_vec_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
@@ -572,6 +656,207 @@ pub(super) fn is_trivial_clone_primitive_ty(ty: Ty<'_>) -> bool {
         ty.kind(),
         ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) | ty::Float(_)
     )
+}
+
+fn is_non_zst_sized_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+    !ty.has_non_region_param()
+        && !ty.has_infer()
+        && !ty.has_placeholders()
+        && !ty.references_error()
+        && ty.is_sized(tcx, typing_env())
+        && tcx
+            .layout_of(typing_env().as_query_input(ty))
+            .is_ok_and(|l| !l.is_zst())
+}
+
+fn is_core_option_def(tcx: TyCtxt<'_>, did: DefId) -> bool {
+    tcx.lang_items().option_type() == Some(did) || tcx.is_diagnostic_item(sym::Option, did)
+}
+
+fn is_core_cell_def(tcx: TyCtxt<'_>, did: DefId) -> bool {
+    tcx.crate_name(did.krate).as_str() == "core"
+        && tcx.item_name(did).as_str() == "Cell"
+        && enclosing_mods_eq(tcx, did, &["cell"])
+}
+
+fn is_core_once_cell_def(tcx: TyCtxt<'_>, did: DefId) -> bool {
+    tcx.crate_name(did.krate).as_str() == "core"
+        && tcx.item_name(did).as_str() == "OnceCell"
+        && (enclosing_mods_eq(tcx, did, &["cell", "once"])
+            || enclosing_mods_eq(tcx, did, &["cell"]))
+}
+
+/// Whether `<ty as Clone>::clone` is provably pure, drop-free, non-panicking, and structurally
+/// identical to copying its fields (zero custom `impl Clone` anywhere in `ty`'s transitive field
+/// graph).
+fn is_pure_bitwise_clone_ty<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ty: Ty<'tcx>,
+    clone_trait: DefId,
+    visited: &mut FxHashSet<Ty<'tcx>>,
+) -> bool {
+    if ty.has_non_region_param() || ty.has_infer() || ty.has_placeholders() || ty.references_error()
+    {
+        return false;
+    }
+    let ty = tcx.normalize_erasing_regions(typing_env(), ty::Unnormalized::new_wip(ty));
+    if !visited.insert(ty) {
+        return true;
+    }
+    if ty.needs_drop(tcx, typing_env()) {
+        return false;
+    }
+    match ty.kind() {
+        ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) | ty::Float(_) | ty::Never => true,
+        ty::Ref(_, _, Mutability::Not) | ty::RawPtr(..) | ty::FnPtr(..) => true,
+        ty::Tuple(elems) => elems
+            .iter()
+            .all(|e| is_pure_bitwise_clone_ty(tcx, e, clone_trait, visited)),
+        ty::Array(elem, _) => is_pure_bitwise_clone_ty(tcx, elem, clone_trait, visited),
+        ty::Adt(def, args) => {
+            if def.is_union() {
+                return false;
+            }
+            let did = def.did();
+            if tcx.lang_items().phantom_data() == Some(did) {
+                return true;
+            }
+            if is_core_option_def(tcx, did)
+                || tcx.is_diagnostic_item(Symbol::intern("NonZero"), did)
+                || is_core_cell_def(tcx, did)
+                || is_core_once_cell_def(tcx, did)
+            {
+                return args.types().next().is_some_and(|inner| {
+                    is_pure_bitwise_clone_ty(tcx, inner, clone_trait, visited)
+                });
+            }
+            if tcx.is_diagnostic_item(sym::Result, did) {
+                let mut ts = args.types();
+                return ts
+                    .next()
+                    .is_some_and(|ok| is_pure_bitwise_clone_ty(tcx, ok, clone_trait, visited))
+                    && ts.next().is_some_and(|err| {
+                        is_pure_bitwise_clone_ty(tcx, err, clone_trait, visited)
+                    });
+            }
+            if !impl_is_automatically_derived(tcx, clone_trait, &[ty.into()]) {
+                return false;
+            }
+            def.variants().iter().all(|variant| {
+                variant.fields.iter().all(|field| {
+                    let fty = tcx.normalize_erasing_regions(typing_env(), field.ty(tcx, args));
+                    is_pure_bitwise_clone_ty(tcx, fty, clone_trait, visited)
+                })
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Whether `ty` is sound to classify for `StandardOperation::{VecFromElem, VecResize}`:
+///
+/// 1. Any drop-free type whose `Clone` impl is provably pure and side-effect-free
+///    (`is_pure_bitwise_clone_ty`: primitives, `()`, tuples/arrays, `&T`/raw/fn pointers,
+///    `NonZero`, `Cell`, `OnceCell`, `Option`, `Result`, and `#[derive(Clone)]` drop-free
+///    structs/enums whose fields are recursively pure). Link-time lowering in `mires-link` still
+///    guards against JS object aliasing via `is_indirect`/`needs_clone`/`is_const_immutable_vec_fill_val`.
+/// 2. Any `needs_drop()` `core::option::Option<T>`, `core::cell::OnceCell<T>`, or
+///    `#[derive(Clone)]` enum whose all-ZST variants (the only variants eligible for
+///    `is_const_immutable_vec_fill_val`) have exclusively pure-clone fields. Because
+///    `layout.needs_drop() == true`, every non-constant / payload fast path in `mires-link`
+///    (`TypedArray`, `SoA`, `vec_resize_is_ta`, and `!const_immut` `JsArray` fills) fails closed
+///    back to the Rust body, while constant unit variants (`Option::None`, `OnceCell::new()`,
+///    fieldless variants) can safely lower to `new Array(n).fill(val)` (with exact shrink drops).
+pub(super) fn is_vec_fill_elem_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+    if is_trivial_clone_primitive_ty(ty) {
+        return true;
+    }
+    if ty.has_non_region_param() || ty.has_infer() || ty.has_placeholders() || ty.references_error()
+    {
+        return false;
+    }
+    let Some(clone_trait) = tcx
+        .lang_items()
+        .get(LangItem::Clone)
+        .or_else(|| tcx.get_diagnostic_item(sym::Clone))
+    else {
+        return false;
+    };
+    let mut visited = FxHashSet::default();
+    if is_pure_bitwise_clone_ty(tcx, ty, clone_trait, &mut visited) {
+        return true;
+    }
+    let ty = tcx.normalize_erasing_regions(typing_env(), ty::Unnormalized::new_wip(ty));
+    if !ty.needs_drop(tcx, typing_env()) {
+        return false;
+    }
+    let ty::Adt(def, args) = ty.kind() else {
+        return false;
+    };
+    if def.is_union() {
+        return false;
+    }
+    let did = def.did();
+    if is_core_once_cell_def(tcx, did) {
+        return args
+            .types()
+            .next()
+            .is_some_and(|inner| is_non_zst_sized_ty(tcx, inner));
+    }
+    if !def.is_enum() {
+        return false;
+    }
+    if !is_core_option_def(tcx, did)
+        && !impl_is_automatically_derived(tcx, clone_trait, &[ty.into()])
+    {
+        return false;
+    }
+    def.variants().iter().all(|variant| {
+        let mut has_non_zst = false;
+        let mut all_fields_pure = true;
+        for field in &variant.fields {
+            let fty = tcx.normalize_erasing_regions(typing_env(), field.ty(tcx, args));
+            if is_non_zst_sized_ty(tcx, fty) {
+                has_non_zst = true;
+            }
+            if all_fields_pure {
+                let mut field_visited = FxHashSet::default();
+                if !is_pure_bitwise_clone_ty(tcx, fty, clone_trait, &mut field_visited) {
+                    all_fields_pure = false;
+                }
+            }
+        }
+        has_non_zst || all_fields_pure
+    })
+}
+
+fn is_global_rc_or_arc_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+    matches!(
+        super::known::standard_owner(tcx, ty),
+        Some(RepresentationCandidate::Rc | RepresentationCandidate::Arc)
+    ) && super::sync_cell::rc_global_payload(tcx, ty).is_some()
+}
+
+/// Whether `ty` is eligible for `StandardOperation::{VecClone, SliceToVec, VecExtendFromSlice}`
+/// classification: primitive copy scalars (`bool`, `char`, integers, floats), global-allocator
+/// `Rc<T>`/`Arc<T>` (sized, `[T]`, or `str`), or `Option<Rc<T>>`/`Option<Arc<T>>`.
+///
+/// Link-time lowering (`lower/js/call/native_vec.rs::classify_fast_vec_clone_elem`) gates the
+/// `Rc`/`Arc`/`Option` fast paths on committed direct `rcfree` or `rc_counted` representation
+/// and falls back cleanly to the Rust body if `rc_cell` declines the type.
+fn is_fast_clone_vec_elem_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+    if is_trivial_clone_primitive_ty(ty) || is_global_rc_or_arc_ty(tcx, ty) {
+        return true;
+    }
+    let ty::Adt(def, args) = ty.kind() else {
+        return false;
+    };
+    (tcx.lang_items().option_type() == Some(def.did())
+        || tcx.is_diagnostic_item(sym::Option, def.did()))
+        && args
+            .types()
+            .next()
+            .is_some_and(|inner| is_global_rc_or_arc_ty(tcx, inner))
 }
 
 pub(super) fn vec_elem_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {

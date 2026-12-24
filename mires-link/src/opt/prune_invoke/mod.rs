@@ -252,7 +252,9 @@ pub(crate) fn host_payload_cannot_throw(payload: &HostPayload, interns: &Interns
                     | HostIntrinsic::Abort
                     | HostIntrinsic::ArrLit
                     | HostIntrinsic::RawToJs
-                    | HostIntrinsic::RawFromJs => true,
+                    | HostIntrinsic::RawFromJs
+                    | HostIntrinsic::OpaqueToJs
+                    | HostIntrinsic::OpaqueFromJs => true,
                     HostIntrinsic::Add
                     | HostIntrinsic::IsError
                     | HostIntrinsic::BigIntRange
@@ -2024,7 +2026,11 @@ mod host_intrinsic_tests {
             } else {
                 matches!(
                     intrinsic,
-                    HostIntrinsic::ArrLit | HostIntrinsic::RawToJs | HostIntrinsic::RawFromJs
+                    HostIntrinsic::ArrLit
+                        | HostIntrinsic::RawToJs
+                        | HostIntrinsic::RawFromJs
+                        | HostIntrinsic::OpaqueToJs
+                        | HostIntrinsic::OpaqueFromJs
                 ) || mires_jsast::host::HostOperation::from_marker(intrinsic.marker_name())
                     .is_some_and(|op| !op.may_throw())
             };

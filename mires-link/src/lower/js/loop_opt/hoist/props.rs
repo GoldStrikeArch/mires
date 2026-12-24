@@ -1,25 +1,25 @@
 //! Loop-invariant field-property and slice-property candidate analysis and hoisting.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use mires_jsast::jsast::{self, ArgOrElem, AssignTarget, BinOp, Expr, Stmt, Visit, VisitMut};
+use mires_jsast::jsast::{self, ArgOrElem, AssignTarget, BinOp, Expr, Stmt, UnOp, Visit, VisitMut};
 use mires_runtime::rt_helper::ShimHelper;
 
 use crate::item::JsName;
 use crate::lower::js::ast_util::{
     alloc_fresh_local, collect_written_idents_expr, collect_written_idents_stmts_with,
-    is_panic_callee, is_pure_math_callee, rt_shim_call, rt_shim_member, stmts_definitely_diverge,
-    WriteScanMode,
+    is_panic_callee, rt_shim_call, rt_shim_member, stmts_definitely_diverge, WriteScanMode,
 };
 use crate::lower::js::loop_opt::util::{
-    extract_iter0_then_body_mut, is_pure_char_callee, loop_guaranteed_iter0_body,
-    prop_name_written, DYNAMIC_PROP_WRITE_WILDCARD,
+    expr_is_proven_int32_or_u32, extract_iter0_then_body_mut, is_nv_buf_realloc_helper,
+    is_pure_char_callee, is_pure_math_callee_ext, is_readonly_shim_helper,
+    loop_guaranteed_iter0_body, prop_name_written, DYNAMIC_PROP_WRITE_WILDCARD,
 };
 
 use super::alias::{
     collect_first_eval_prop_bases_expr, collect_iter0_non_null_stmts, collect_prop_writes_expr,
     collect_prop_writes_stmts, extract_iter0_guard_and_bases, propagate_loop_slice_aliases_stmts,
-    replace_hoisted_props_stmt,
+    prune_escaped_fresh_expr, prune_escaped_fresh_stmts, replace_hoisted_props_stmt,
 };
 use super::window::{
     collect_unwindow_field_reads_expr, collect_unwindow_field_reads_stmts, expr_has_mutating_call,
@@ -269,16 +269,24 @@ impl MutatingCallSeen {
 struct FusedLoopScan<'a> {
     local_names: &'a HashSet<String>,
     readonly_callees: Option<&'a BTreeSet<JsName>>,
+    loop_fresh_objs: &'a HashSet<String>,
+    loop_fresh_bufs: &'a HashSet<String>,
+    /// Straight-line locals guaranteed to hold a finite 32-bit JS integer at the current program
+    /// point (cleared at control-flow joins/loops so iteration-0 live-in values are never trusted).
+    proven_int32: HashSet<&'a str>,
     // Collected borrowed results (converted to owned `String` at most once per unique key).
     assigned_in_loop: HashSet<&'a str>,
     assigned_in_loop_closure: HashSet<String>,
     props_written_in_loop: HashSet<(&'a str, &'a str)>,
     any_prop_name_written: HashSet<&'a str>,
+    call_mutated_objs: HashSet<&'a str>,
     field_prop_reads: HashMap<(&'a str, &'a str), usize>,
     slice_prop_reads: HashMap<(&'a str, &'a str), usize>,
     unwindow_field_reads: HashSet<(&'a str, &'a str)>,
     unwindow_target_idents: HashSet<&'a str>,
     unwindow_assigned_fields: Vec<(&'a str, &'a str, &'a str)>,
+    resolve_fn_addr_idents: BTreeSet<&'a str>,
+    declared_in_loop: HashSet<&'a str>,
     ident_copy_srcs: Vec<&'a str>,
     mutating_call: MutatingCallSeen,
     has_non_panic: bool,
@@ -290,19 +298,27 @@ impl<'a> FusedLoopScan<'a> {
     fn new(
         local_names: &'a HashSet<String>,
         readonly_callees: Option<&'a BTreeSet<JsName>>,
+        loop_fresh_objs: &'a HashSet<String>,
+        loop_fresh_bufs: &'a HashSet<String>,
     ) -> Self {
         Self {
             local_names,
             readonly_callees,
+            loop_fresh_objs,
+            loop_fresh_bufs,
+            proven_int32: HashSet::new(),
             assigned_in_loop: HashSet::new(),
             assigned_in_loop_closure: HashSet::new(),
             props_written_in_loop: HashSet::new(),
             any_prop_name_written: HashSet::new(),
+            call_mutated_objs: HashSet::new(),
             field_prop_reads: HashMap::new(),
             slice_prop_reads: HashMap::new(),
             unwindow_field_reads: HashSet::new(),
             unwindow_target_idents: HashSet::new(),
             unwindow_assigned_fields: Vec::new(),
+            resolve_fn_addr_idents: BTreeSet::new(),
+            declared_in_loop: HashSet::new(),
             ident_copy_srcs: Vec::new(),
             mutating_call: MutatingCallSeen::None,
             has_non_panic: false,
@@ -382,29 +398,51 @@ impl<'a> FusedLoopScan<'a> {
                 }
             }
             Stmt::Let(dst, init) => {
+                self.declared_in_loop.insert(dst.as_str());
                 if scope.writes_active() {
                     self.assigned_in_loop.insert(dst.as_str());
                 }
                 if let Some(rhs) = init {
                     self.record_assign_meta(dst.as_str(), rhs, scope);
                     self.scan_expr(rhs, scope);
+                    if expr_is_proven_int32_or_u32(rhs, &self.proven_int32) {
+                        self.proven_int32.insert(dst.as_str());
+                    } else {
+                        self.proven_int32.remove(dst.as_str());
+                    }
+                } else {
+                    self.proven_int32.remove(dst.as_str());
                 }
             }
             Stmt::Const(dst, rhs) => {
+                self.declared_in_loop.insert(dst.as_str());
                 if scope.writes_active() {
                     self.assigned_in_loop.insert(dst.as_str());
                 }
                 self.record_assign_meta(dst.as_str(), rhs, scope);
                 self.scan_expr(rhs, scope);
+                if expr_is_proven_int32_or_u32(rhs, &self.proven_int32) {
+                    self.proven_int32.insert(dst.as_str());
+                } else {
+                    self.proven_int32.remove(dst.as_str());
+                }
             }
             Stmt::Lets(decls) => {
                 for (dst, init) in decls {
+                    self.declared_in_loop.insert(dst.as_str());
                     if scope.writes_active() {
                         self.assigned_in_loop.insert(dst.as_str());
                     }
                     if let Some(rhs) = init {
                         self.record_assign_meta(dst.as_str(), rhs, scope);
                         self.scan_expr(rhs, scope);
+                        if expr_is_proven_int32_or_u32(rhs, &self.proven_int32) {
+                            self.proven_int32.insert(dst.as_str());
+                        } else {
+                            self.proven_int32.remove(dst.as_str());
+                        }
+                    } else {
+                        self.proven_int32.remove(dst.as_str());
                     }
                 }
             }
@@ -424,29 +462,42 @@ impl<'a> FusedLoopScan<'a> {
             }
             Stmt::If(c, a, b) => {
                 self.scan_expr(c, scope);
+                let saved_i32 = self.proven_int32.clone();
                 self.scan_if_branch(a, scope);
+                let after_a = std::mem::replace(&mut self.proven_int32, saved_i32.clone());
                 if let Some(eb) = b {
                     self.scan_if_branch(eb, scope);
+                    self.proven_int32.retain(|id| after_a.contains(id));
+                } else {
+                    self.proven_int32 = saved_i32;
+                    self.proven_int32.retain(|id| after_a.contains(id));
                 }
             }
             Stmt::Switch(disc, cases) => {
                 self.scan_expr(disc, scope);
+                self.proven_int32.clear();
                 let test_scope = scope.without_prop_reads();
                 for case in cases {
                     for t in case.tests() {
                         self.scan_expr(t, test_scope);
                     }
+                    self.proven_int32.clear();
                     self.scan_stmts(case.body(), scope);
                 }
+                self.proven_int32.clear();
             }
             Stmt::LoopForever(b) => {
                 self.has_nested_loop = true;
+                self.proven_int32.clear();
                 self.scan_stmts(b, scope);
+                self.proven_int32.clear();
             }
             Stmt::While(c, b) => {
                 self.has_nested_loop = true;
+                self.proven_int32.clear();
                 self.scan_expr(c, scope);
                 self.scan_stmts(b, scope);
+                self.proven_int32.clear();
             }
             Stmt::Block(b) => self.scan_stmts(b, scope),
             Stmt::Labeled(_, inner) => self.scan_stmt(inner, scope),
@@ -455,6 +506,7 @@ impl<'a> FusedLoopScan<'a> {
                 binding,
                 handler,
             } => {
+                self.declared_in_loop.insert(binding.as_str());
                 if scope.writes_active() {
                     self.assigned_in_loop.insert(binding.as_str());
                 }
@@ -500,10 +552,103 @@ impl<'a> FusedLoopScan<'a> {
             Some(ShimHelper::ArrayRef) => {
                 self.has_window_op = true;
             }
+            Some(ShimHelper::ResolveFnAddr) if scope.writes_active() && !scope.in_throw() => {
+                if let [ArgOrElem::Value(Expr::Ident(id))] = args {
+                    if self.local_names.contains(id.as_str()) {
+                        self.resolve_fn_addr_idents.insert(id.as_str());
+                    }
+                }
+            }
             _ => {}
         }
         let is_panic = is_panic_callee(callee);
         let has_spread = args.iter().any(|a| a.as_value().is_none());
+        let is_nv_realloc = shim.is_some_and(is_nv_buf_realloc_helper);
+        // Unconditionally record `.buf` mutation for every `NvGrow*`/`NvReserve*` helper (even
+        // inside `try`, diverging arms, or `refresh_after_field_hoist`) so `v.buf` is never hoisted
+        // across a reallocation.
+        if is_nv_realloc {
+            if let Some(ArgOrElem::Value(Expr::Ident(v))) = args.first() {
+                self.props_written_in_loop.insert((v.as_str(), "buf"));
+                if !self.loop_fresh_objs.contains(v) {
+                    self.any_prop_name_written.insert("buf");
+                }
+            } else {
+                self.any_prop_name_written.insert("buf");
+            }
+        }
+        let pure_math_or_char =
+            is_pure_math_callee_ext(callee, self.local_names) || is_pure_char_callee(callee);
+        let is_readonly_rt = shim.is_some_and(is_readonly_shim_helper);
+        let is_pure_array_check = matches!(
+            callee,
+            Expr::Member(obj, prop)
+                if (prop == "isView"
+                    && matches!(obj.as_ref(), Expr::Ident(b) if b == "ArrayBuffer")
+                    && !self.local_names.contains("ArrayBuffer"))
+                    || (prop == "isArray"
+                        && matches!(obj.as_ref(), Expr::Ident(b) if b == "Array")
+                        && !self.local_names.contains("Array"))
+        );
+        let is_readonly_user = matches!(
+            callee,
+            Expr::Ident(name)
+                if !self.local_names.contains(name)
+                    && self
+                        .readonly_callees
+                        .is_some_and(|ro| ro.contains(name.as_str()))
+        );
+        // Fresh-local `NvGrow*`/`NvReserve*` only replaces `v.buf` and never aliases other objects.
+        let is_fresh_nv_realloc = !scope.in_try_body()
+            && !has_spread
+            && is_nv_realloc
+            && matches!(
+                args.first(),
+                Some(ArgOrElem::Value(Expr::Ident(v))) if self.loop_fresh_objs.contains(v)
+            );
+        // Fresh-local `NvBoxTrackSlot(v.buf, idx, val)` only writes numeric indices of
+        // `v.buf` (plus internal `_boxes`) and cannot alias any other object's properties.
+        let is_fresh_nv_track = !scope.in_try_body()
+            && !has_spread
+            && shim == Some(ShimHelper::NvBoxTrackSlot)
+            && matches!(
+                args.first(),
+                Some(ArgOrElem::Value(a0))
+                    if matches!(
+                        static_prop_access(a0),
+                        Some((Expr::Ident(v), "buf")) if self.loop_fresh_bufs.contains(v)
+                    )
+            );
+        // Defense-in-depth: any object passed directly to (or receiver of) a non-read-only call
+        // other than `arg0` of `NvGrow*`/`NvReserve*` (already marked `(v, "buf")` written) must
+        // never have its properties hoisted out of the loop.
+        let non_readonly_call = if is_panic {
+            scope.in_try_body() || has_spread
+        } else {
+            has_spread
+                || (!pure_math_or_char
+                    && !is_readonly_rt
+                    && !is_pure_array_check
+                    && !is_readonly_user)
+        };
+        if non_readonly_call && !is_fresh_nv_track {
+            let skip_arg0 = is_nv_realloc && matches!(args.first(), Some(ArgOrElem::Value(_)));
+            for (idx, a) in args.iter().enumerate() {
+                if idx == 0 && skip_arg0 {
+                    continue;
+                }
+                if let Expr::Ident(id) = a.expr() {
+                    self.call_mutated_objs.insert(id.as_str());
+                }
+            }
+            if !is_nv_realloc {
+                if let Expr::Member(obj, _) | Expr::Index(obj, _) = callee {
+                    if let Expr::Ident(id) = obj.as_ref() {
+                        self.call_mutated_objs.insert(id.as_str());
+                    }
+                }
+            }
+        }
         if !scope.in_throw() {
             if is_panic {
                 if scope.in_try_body() || has_spread {
@@ -513,41 +658,20 @@ impl<'a> FusedLoopScan<'a> {
                     }
                 }
             } else {
-                let pure_math_or_char = is_pure_math_callee(callee) || is_pure_char_callee(callee);
                 if !self.has_non_panic && (!pure_math_or_char || has_spread) {
                     self.has_non_panic = true;
                 }
                 if !scope.in_raw_array_ternary()
                     && self.mutating_call.needs_check(scope.mut_nondiv_active())
-                {
-                    let is_readonly_rt =
-                        matches!(shim, Some(ShimHelper::Unwindow | ShimHelper::ArrayRef));
-                    let is_pure_array_check = matches!(
-                        callee,
-                        Expr::Member(obj, prop)
-                            if (prop == "isView"
-                                && matches!(obj.as_ref(), Expr::Ident(b) if b == "ArrayBuffer")
-                                && !self.local_names.contains("ArrayBuffer"))
-                                || (prop == "isArray"
-                                    && matches!(obj.as_ref(), Expr::Ident(b) if b == "Array")
-                                    && !self.local_names.contains("Array"))
-                    );
-                    let is_readonly_user = matches!(
-                        callee,
-                        Expr::Ident(name)
-                            if !self.local_names.contains(name)
-                                && self
-                                    .readonly_callees
-                                    .is_some_and(|ro| ro.contains(name.as_str()))
-                    );
-                    if has_spread
+                    && (has_spread
                         || (!pure_math_or_char
                             && !is_readonly_rt
+                            && !is_fresh_nv_realloc
+                            && !is_fresh_nv_track
                             && !is_pure_array_check
-                            && !is_readonly_user)
-                    {
-                        self.note_mutating_call(scope);
-                    }
+                            && !is_readonly_user))
+                {
+                    self.note_mutating_call(scope);
                 }
             }
         }
@@ -630,9 +754,22 @@ impl<'a> FusedLoopScan<'a> {
                         if is_plain_assign {
                             self.record_assign_meta(dst.as_str(), rhs, scope);
                         }
+                        self.scan_expr(rhs, scope);
+                        if is_plain_assign && expr_is_proven_int32_or_u32(rhs, &self.proven_int32) {
+                            self.proven_int32.insert(dst.as_str());
+                        } else {
+                            self.proven_int32.remove(dst.as_str());
+                        }
+                        return;
                     }
                     AssignTarget::Member { object: obj, prop } => {
-                        self.any_prop_name_written.insert(prop.as_str());
+                        let is_fresh = matches!(
+                            obj.as_ref(),
+                            Expr::Ident(id) if self.loop_fresh_objs.contains(id)
+                        );
+                        if !is_fresh {
+                            self.any_prop_name_written.insert(prop.as_str());
+                        }
                         if let Expr::Ident(id) = obj.as_ref() {
                             self.props_written_in_loop
                                 .insert((id.as_str(), prop.as_str()));
@@ -641,14 +778,27 @@ impl<'a> FusedLoopScan<'a> {
                     }
                     AssignTarget::Index(obj, key) => {
                         if let Expr::Str(prop) = key.as_ref() {
-                            self.any_prop_name_written.insert(prop.as_str());
+                            let is_fresh = matches!(
+                                obj.as_ref(),
+                                Expr::Ident(id) if self.loop_fresh_objs.contains(id)
+                            );
+                            if !is_fresh {
+                                self.any_prop_name_written.insert(prop.as_str());
+                            }
                             if let Expr::Ident(id) = obj.as_ref() {
                                 self.props_written_in_loop
                                     .insert((id.as_str(), prop.as_str()));
                             }
                         } else {
-                            self.any_prop_name_written
-                                .insert(DYNAMIC_PROP_WRITE_WILDCARD);
+                            let is_fresh_buf_write = matches!(
+                                static_prop_access(obj),
+                                Some((Expr::Ident(v), "buf")) if self.loop_fresh_bufs.contains(v)
+                            );
+                            let is_int_key = expr_is_proven_int32_or_u32(key, &self.proven_int32);
+                            if !is_fresh_buf_write && !is_int_key {
+                                self.any_prop_name_written
+                                    .insert(DYNAMIC_PROP_WRITE_WILDCARD);
+                            }
                         }
                         self.scan_assign_target(lhs, scope);
                     }
@@ -722,7 +872,7 @@ impl<'a> FusedLoopScan<'a> {
 
 /// Compact summary bitset for a scanned loop in [`ScannedLoop`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct ScannedLoopFlags(u8);
+pub(super) struct ScannedLoopFlags(u8);
 
 impl ScannedLoopFlags {
     const NESTED_LOOP: u8 = 1 << 0;
@@ -738,7 +888,7 @@ impl ScannedLoopFlags {
     }
 
     #[inline]
-    const fn has_nested_loop(self) -> bool {
+    pub(super) const fn has_nested_loop(self) -> bool {
         (self.0 & Self::NESTED_LOOP) != 0
     }
 
@@ -758,10 +908,11 @@ impl ScannedLoopFlags {
     }
 }
 
-struct ScannedLoop {
-    analysis: LoopHoistAnalysis,
+pub(super) struct ScannedLoop {
+    pub(super) analysis: LoopHoistAnalysis,
     slice_prop_reads: HashMap<(String, String), usize>,
-    flags: ScannedLoopFlags,
+    invariant_resolve_fn_addrs: Vec<String>,
+    pub(super) flags: ScannedLoopFlags,
 }
 
 fn scan_loop(
@@ -772,7 +923,28 @@ fn scan_loop(
     state: &LicmState,
 ) -> ScannedLoop {
     let lp = stmts[loop_idx].as_loop().expect("loop");
-    let mut scan = FusedLoopScan::new(local_names, readonly_callees);
+    // Filter pre-loop fresh locals to those neither reassigned nor escaped inside the loop itself.
+    let mut loop_fresh_objs = state.fresh_unaliased_objs.clone();
+    let mut loop_fresh_bufs = state.fresh_unaliased_bufs.clone();
+    if !loop_fresh_objs.is_empty() || !loop_fresh_bufs.is_empty() {
+        let mut loop_assigned = HashSet::new();
+        if let Some(c) = lp.cond {
+            collect_written_idents_expr(c, &mut loop_assigned);
+            prune_escaped_fresh_expr(c, &mut loop_fresh_objs, &mut loop_fresh_bufs);
+        }
+        collect_written_idents_stmts_with(lp.body, &mut loop_assigned, WriteScanMode::ALL);
+        prune_escaped_fresh_stmts(lp.body, &mut loop_fresh_objs, &mut loop_fresh_bufs);
+        for w in &loop_assigned {
+            loop_fresh_objs.remove(w);
+            loop_fresh_bufs.remove(w);
+        }
+    }
+    let mut scan = FusedLoopScan::new(
+        local_names,
+        readonly_callees,
+        &loop_fresh_objs,
+        &loop_fresh_bufs,
+    );
     if let Some(c) = lp.cond {
         scan.scan_expr(c, ScanScope::FULL_LOOP);
         scan.flush_unwindow_phase();
@@ -795,6 +967,15 @@ fn scan_loop(
         .iter()
         .any(|src| !assigned_in_loop.contains(*src));
     let has_mutating_call = scan.mutating_call.has_nondiv();
+    let invariant_resolve_fn_addrs: Vec<String> = if local_names.contains("__rt") {
+        Vec::new()
+    } else {
+        scan.resolve_fn_addr_idents
+            .into_iter()
+            .filter(|id| !assigned_in_loop.contains(*id) && !scan.declared_in_loop.contains(*id))
+            .map(str::to_owned)
+            .collect()
+    };
     let mut flags = ScannedLoopFlags::default();
     flags.set_if(ScannedLoopFlags::NESTED_LOOP, scan.has_nested_loop);
     flags.set_if(ScannedLoopFlags::WINDOW_OP, scan.has_window_op);
@@ -804,31 +985,40 @@ fn scan_loop(
     );
     flags.set_if(ScannedLoopFlags::INV_IDENT_COPY, has_inv_ident_copy);
 
-    // When the loop has a mutating call and no slice-property reads, neither field hoisting,
-    // slice hoisting, nor window hoisting can fire: skip allocating the remaining maps and
-    // computing `loop_non_null`.
-    if has_mutating_call && scan.slice_prop_reads.is_empty() {
-        return ScannedLoop {
-            analysis: LoopHoistAnalysis {
-                assigned_in_loop,
-                props_written_in_loop: HashSet::new(),
-                any_prop_name_written,
-                field_prop_reads: HashMap::new(),
-                unwindow_field_reads: HashSet::new(),
-                has_non_panic: scan.has_non_panic,
-                has_mutating_call: true,
-                loop_non_null: HashSet::new(),
-            },
-            slice_prop_reads: HashMap::new(),
-            flags,
-        };
-    }
-
     let props_written_in_loop: HashSet<(String, String)> = scan
         .props_written_in_loop
         .into_iter()
         .map(|(o, p)| (o.to_owned(), p.to_owned()))
         .collect();
+    let call_mutated_objs: HashSet<String> = scan
+        .call_mutated_objs
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    // When the loop has a mutating call and no slice-property reads, keep `props_written_in_loop`,
+    // `call_mutated_objs`, `loop_fresh_objs`, and `loop_fresh_bufs` so guarded specialization can
+    // still analyze it.
+    if has_mutating_call && scan.slice_prop_reads.is_empty() {
+        return ScannedLoop {
+            analysis: LoopHoistAnalysis {
+                assigned_in_loop,
+                props_written_in_loop,
+                any_prop_name_written,
+                call_mutated_objs,
+                field_prop_reads: HashMap::new(),
+                unwindow_field_reads: HashSet::new(),
+                has_non_panic: scan.has_non_panic,
+                has_mutating_call: true,
+                loop_non_null: HashSet::new(),
+                loop_fresh_objs,
+                loop_fresh_bufs,
+            },
+            slice_prop_reads: HashMap::new(),
+            invariant_resolve_fn_addrs,
+            flags,
+        };
+    }
+
     let field_prop_reads: HashMap<(String, String), usize> = if has_mutating_call {
         HashMap::new()
     } else {
@@ -881,13 +1071,17 @@ fn scan_loop(
             assigned_in_loop,
             props_written_in_loop,
             any_prop_name_written,
+            call_mutated_objs,
             field_prop_reads,
             unwindow_field_reads,
             has_non_panic: scan.has_non_panic,
             has_mutating_call,
             loop_non_null,
+            loop_fresh_objs,
+            loop_fresh_bufs,
         },
         slice_prop_reads,
+        invariant_resolve_fn_addrs,
         flags,
     }
 }
@@ -909,14 +1103,27 @@ fn refresh_after_field_hoist(
         collect_prop_writes_expr(c, &mut analysis.props_written_in_loop);
     }
     collect_prop_writes_stmts(lp.body, &mut analysis.props_written_in_loop);
-    let mut scan = FusedLoopScan::new(local_names, readonly_callees);
+    let mut scan = FusedLoopScan::new(
+        local_names,
+        readonly_callees,
+        &analysis.loop_fresh_objs,
+        &analysis.loop_fresh_bufs,
+    );
     let scope = ScanScope::refresh_after_field_hoist(need_reads);
     if let Some(c) = lp.cond {
         scan.scan_expr(c, scope);
     }
     scan.scan_stmts(lp.body, scope);
+    for (o, p) in scan.props_written_in_loop {
+        analysis
+            .props_written_in_loop
+            .insert((o.to_owned(), p.to_owned()));
+    }
     for p in scan.any_prop_name_written {
         analysis.any_prop_name_written.insert(p.to_owned());
+    }
+    for obj in scan.call_mutated_objs {
+        analysis.call_mutated_objs.insert(obj.to_owned());
     }
     if need_reads {
         analysis.unwindow_field_reads.clear();
@@ -1063,21 +1270,24 @@ fn find_hoistable_props(
     let mut guarded_cands: Vec<(String, String)> = Vec::new();
     let has_prop_writes = !analysis.props_written_in_loop.is_empty();
     for ((obj, prop), _count) in prop_reads {
-        if !is_slice_prop(&prop) || analysis.assigned_in_loop.contains(&obj) {
+        if !is_slice_prop(&prop)
+            || analysis.assigned_in_loop.contains(&obj)
+            || (analysis.call_mutated_objs.contains(&obj) && !cx.immutable_slices.contains(&obj))
+        {
             continue;
         }
+        let is_unaliased_local = cx.local_names.contains(&obj)
+            && (!cx.escaped_locals.contains(&obj) || analysis.loop_fresh_objs.contains(&obj));
         if (analysis
             .any_prop_name_written
             .contains(DYNAMIC_PROP_WRITE_WILDCARD)
-            || (analysis.any_prop_name_written.contains(&prop) && cx.escaped_locals.contains(&obj)))
+            || (analysis.any_prop_name_written.contains(&prop) && !is_unaliased_local))
             && !cx.immutable_slices.contains(&obj)
+            && !analysis.loop_fresh_objs.contains(&obj)
         {
             continue;
         }
-        if analysis.has_non_panic
-            && !cx.immutable_slices.contains(&obj)
-            && (!cx.local_names.contains(&obj) || cx.escaped_locals.contains(&obj))
-        {
+        if analysis.has_non_panic && !cx.immutable_slices.contains(&obj) && !is_unaliased_local {
             continue;
         }
         let is_uncond = analysis.loop_non_null.contains(&obj);
@@ -1327,6 +1537,74 @@ fn hoist_zero_offset_slice_bases(
     }
 }
 
+/// Hoists loop-invariant `__rt.resolve_fn_addr(e)` reverse function-pointer lookups out of loops
+/// (even loops containing mutating calls, such as `while (b > o) { ... __rt.resolve_fn_addr(e)(o); }`).
+///
+/// Sound unconditionally because `__rt.resolve_fn_addr(x)` never throws and has no observable side
+/// effects for any JS value `x`, and an invariant `fn` pointer value `e` resolves to the exact
+/// same JS function on every iteration.
+fn hoist_loop_resolve_fn_addrs(
+    loop_stmt: &mut Stmt,
+    invariant_idents: &[String],
+    cx: &mut HoistPropsCx<'_>,
+    pre_hoisted_stmts: &mut Vec<Stmt>,
+) {
+    struct RewriteResolveFnAddr<'a> {
+        replacements: &'a HashMap<String, String>,
+        rewritten: bool,
+    }
+
+    impl VisitMut for RewriteResolveFnAddr<'_> {
+        fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
+            if matches!(stmt, Stmt::FunctionDecl { .. }) {
+                return;
+            }
+            jsast::walk_stmt_mut(self, stmt);
+        }
+
+        fn visit_expr_mut(&mut self, expr: &mut Expr) {
+            if matches!(expr, Expr::Arrow(..)) {
+                return;
+            }
+            if let Expr::Call(callee, args) = expr {
+                if rt_shim_member(callee) == Some(ShimHelper::ResolveFnAddr) {
+                    if let [ArgOrElem::Value(Expr::Ident(id))] = args.as_slice() {
+                        if let Some(tmp) = self.replacements.get(id) {
+                            *expr = Expr::Ident(tmp.clone());
+                            self.rewritten = true;
+                            return;
+                        }
+                    }
+                }
+            }
+            jsast::walk_expr_mut(self, expr);
+        }
+    }
+
+    let mut replacements: HashMap<String, String> = HashMap::new();
+    let mut staged: Vec<(String, String)> = Vec::new();
+    for id in invariant_idents {
+        let tmp = alloc_fresh_local(cx.local_names, cx.extra_decls, "$fn_");
+        replacements.insert(id.clone(), tmp.clone());
+        staged.push((id.clone(), tmp));
+    }
+    let mut rewriter = RewriteResolveFnAddr {
+        replacements: &replacements,
+        rewritten: false,
+    };
+    rewriter.visit_stmt_mut(loop_stmt);
+    if rewriter.rewritten {
+        for (id, tmp) in staged {
+            let init_rhs = jsast::call(
+                jsast::member(jsast::id("__rt"), ShimHelper::ResolveFnAddr.name()),
+                vec![Expr::Ident(id)],
+            );
+            pre_hoisted_stmts.push(jsast::assign_stmt(AssignTarget::ident(&tmp), init_rhs));
+        }
+        cx.changed = true;
+    }
+}
+
 pub(super) fn hoist_loop_props(
     stmts: &mut Vec<Stmt>,
     i: usize,
@@ -1335,6 +1613,14 @@ pub(super) fn hoist_loop_props(
 ) -> usize {
     let mut pre_hoisted_stmts: Vec<Stmt> = Vec::new();
     let mut initial_scan = scan_loop(stmts, i, cx.local_names, cx.readonly_callees, state);
+
+    // Hoist loop-invariant `__rt.resolve_fn_addr(e)` BEFORE the nested-loop recursion and leaf
+    // mutating-call fast path so indirect calls like `while (...) { __rt.resolve_fn_addr(e)(o); }`
+    // resolve the function address ONCE outside the outermost invariant loop.
+    if !initial_scan.invariant_resolve_fn_addrs.is_empty() {
+        let inv_fn_addrs = std::mem::take(&mut initial_scan.invariant_resolve_fn_addrs);
+        hoist_loop_resolve_fn_addrs(&mut stmts[i], &inv_fn_addrs, cx, &mut pre_hoisted_stmts);
+    }
 
     // Hoist zero-offset read-only flat slice bases ONCE outside the outermost invariant loop
     // before recursing into nested loops (so `N[O + idx]` inside inner loops also uses `$hz_0[idx]`).
@@ -1431,12 +1717,37 @@ pub(super) fn hoist_loop_props(
         if let Some(lp) = stmts[i].as_loop_mut() {
             let mut inner_st = state.clone();
             inner_st.non_null.extend(extra_inner_non_null);
+            inner_st.fresh_unaliased_objs = initial_scan.analysis.loop_fresh_objs.clone();
+            inner_st.fresh_unaliased_bufs = initial_scan.analysis.loop_fresh_bufs.clone();
             inner_st.invalidate_effects(written, prop_w, has_call);
             hoist_props_in_block(lp.body, cx, &mut inner_st);
         }
 
         scan_loop(stmts, i, cx.local_names, cx.readonly_callees, state)
     } else {
+        // Try guarded loop specialization (`tail_place_dynamic_untracked` + vtable PIC or
+        // `Map.prototype.get` / `Set.prototype.has` loops) before bailing out on mutating calls.
+        if initial_scan.analysis.has_mutating_call
+            && super::guarded::try_hoist_guarded_loop(stmts, i, &initial_scan, cx, state)
+        {
+            state.invalidate_effects(
+                initial_scan.analysis.assigned_in_loop,
+                initial_scan.analysis.any_prop_name_written,
+                initial_scan.flags.has_mutating_call_all(),
+            );
+            prune_escaped_fresh_stmts(
+                std::slice::from_ref(&stmts[i]),
+                &mut state.fresh_unaliased_objs,
+                &mut state.fresh_unaliased_bufs,
+            );
+            if !pre_hoisted_stmts.is_empty() {
+                let inserted = pre_hoisted_stmts.len();
+                stmts.splice(i..i, pre_hoisted_stmts);
+                return inserted;
+            }
+            return 0;
+        }
+
         // Leaf loop fast path: if the loop has a mutating call and no slice-property reads, no
         // hoisting pass can fire.
         if initial_scan.analysis.has_mutating_call && initial_scan.slice_prop_reads.is_empty() {
@@ -1444,6 +1755,11 @@ pub(super) fn hoist_loop_props(
                 initial_scan.analysis.assigned_in_loop,
                 initial_scan.analysis.any_prop_name_written,
                 initial_scan.flags.has_mutating_call_all(),
+            );
+            prune_escaped_fresh_stmts(
+                std::slice::from_ref(&stmts[i]),
+                &mut state.fresh_unaliased_objs,
+                &mut state.fresh_unaliased_bufs,
             );
             if !pre_hoisted_stmts.is_empty() {
                 let inserted = pre_hoisted_stmts.len();
@@ -1485,6 +1801,16 @@ pub(super) fn hoist_loop_props(
         hoist_loop_window_ops(&mut stmts[i], &scanned.analysis, cx, &mut pre_hoisted_stmts);
         ran_window_hoist = pre_hoisted_stmts.len() != before_len;
     }
+    if !scanned.analysis.has_mutating_call {
+        super::guarded::hoist_unconditional_const_index_and_arith(
+            &mut stmts[i],
+            &scanned,
+            cx,
+            &mut pre_hoisted_stmts,
+        );
+    }
+    let specialized_soa = !scanned.analysis.has_mutating_call
+        && try_hoist_disjoint_soa_columns(stmts, i, &scanned, cx);
 
     let spliced = pre_hoisted_stmts.len();
     if spliced > 0 {
@@ -1492,7 +1818,7 @@ pub(super) fn hoist_loop_props(
         stmts.splice(i..i, pre_hoisted_stmts);
     }
 
-    let post_has_mutating_call = if ran_alias_prop || ran_window_hoist {
+    let post_has_mutating_call = if !specialized_soa && (ran_alias_prop || ran_window_hoist) {
         stmts[i + spliced].as_loop().is_some_and(|lp| {
             lp.cond
                 .is_some_and(|c| expr_has_mutating_call(c, cx.local_names, cx.readonly_callees))
@@ -1506,7 +1832,754 @@ pub(super) fn hoist_loop_props(
         scanned.analysis.any_prop_name_written,
         post_has_mutating_call,
     );
+    prune_escaped_fresh_stmts(
+        std::slice::from_ref(&stmts[i + spliced]),
+        &mut state.fresh_unaliased_objs,
+        &mut state.fresh_unaliased_bufs,
+    );
     spliced
+}
+
+// =================================================================================================
+// Disjoint SoA Column Hoisting (guarded byte-range / identity disjointness)
+// =================================================================================================
+
+/// Maximum loop statement count eligible for guarded disjoint SoA column specialization.
+const MAX_SOA_HOIST_LOOP_STMTS: usize = 200;
+
+/// Maximum pairwise `(read_col, write_array)` disjointness checks emitted in a single guard.
+const MAX_SOA_DISJOINT_PAIRS: usize = 24;
+
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+enum SoaBaseKey {
+    Ident(String),
+    Member(String, String),
+}
+
+impl SoaBaseKey {
+    fn root_ident(&self) -> &str {
+        match self {
+            Self::Ident(id) | Self::Member(id, _) => id.as_str(),
+        }
+    }
+
+    fn prop(&self) -> Option<&str> {
+        match self {
+            Self::Ident(_) => None,
+            Self::Member(_, p) => Some(p.as_str()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+enum SoaIdxKey {
+    Ident(String),
+    Member(String, String),
+}
+
+impl SoaIdxKey {
+    fn root_ident(&self) -> &str {
+        match self {
+            Self::Ident(id) | Self::Member(id, _) => id.as_str(),
+        }
+    }
+
+    fn prop(&self) -> Option<&str> {
+        match self {
+            Self::Ident(_) => None,
+            Self::Member(_, p) => Some(p.as_str()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+struct SoaColKey {
+    base: SoaBaseKey,
+    col: String,
+}
+
+fn match_soa_base(expr: &Expr) -> Option<SoaBaseKey> {
+    if let Expr::Ident(id) = expr {
+        if !matches!(
+            id.as_str(),
+            "__rt" | "Math" | "BigInt" | "Object" | "Array" | "ArrayBuffer" | "String" | "Number"
+        ) {
+            return Some(SoaBaseKey::Ident(id.clone()));
+        }
+        return None;
+    }
+    let (Expr::Ident(id), prop) = static_prop_access(expr)? else {
+        return None;
+    };
+    if matches!(prop, "buf" | mires_jsast::ptr::BUF) {
+        Some(SoaBaseKey::Member(id.clone(), prop.to_owned()))
+    } else {
+        None
+    }
+}
+
+fn match_soa_col(expr: &Expr) -> Option<SoaColKey> {
+    let (base_expr, col) = static_prop_access(expr)?;
+    if !is_hoistable_field_prop(col) {
+        return None;
+    }
+    Some(SoaColKey {
+        base: match_soa_base(base_expr)?,
+        col: col.to_owned(),
+    })
+}
+
+fn match_soa_idx(expr: &Expr) -> Option<SoaIdxKey> {
+    if let Expr::Ident(id) = expr {
+        return Some(SoaIdxKey::Ident(id.clone()));
+    }
+    let (Expr::Ident(id), prop) = static_prop_access(expr)? else {
+        return None;
+    };
+    if matches!(prop, "off" | mires_jsast::ptr::OFF) {
+        Some(SoaIdxKey::Member(id.clone(), prop.to_owned()))
+    } else {
+        None
+    }
+}
+
+struct SoaColumnScan<'a> {
+    assigned_in_loop: &'a HashSet<String>,
+    call_mutated_objs: &'a HashSet<String>,
+    loop_fresh_objs: &'a HashSet<String>,
+    loop_fresh_bufs: &'a HashSet<String>,
+    stmt_count: usize,
+    aborted: bool,
+    named_prop_writes: BTreeSet<String>,
+    written_cols: BTreeSet<SoaColKey>,
+    extra_write_arrs: BTreeSet<String>,
+    col_refs: BTreeMap<SoaColKey, usize>,
+    elem_reads: BTreeMap<(SoaColKey, SoaIdxKey), usize>,
+}
+
+impl SoaColumnScan<'_> {
+    fn is_invariant_ident(&self, id: &str) -> bool {
+        !self.assigned_in_loop.contains(id) && !self.call_mutated_objs.contains(id)
+    }
+
+    fn scan_stmts(&mut self, stmts: &[Stmt]) {
+        for s in stmts {
+            if self.aborted {
+                return;
+            }
+            self.scan_stmt(s);
+        }
+    }
+
+    fn scan_stmt(&mut self, stmt: &Stmt) {
+        self.stmt_count += 1;
+        if self.stmt_count > MAX_SOA_HOIST_LOOP_STMTS {
+            self.aborted = true;
+            return;
+        }
+        match stmt {
+            Stmt::TryCatch { .. } | Stmt::FunctionDecl { .. } => {
+                self.aborted = true;
+            }
+            Stmt::ExprStmt(e) | Stmt::Const(_, e) | Stmt::Throw(e) => self.scan_expr(e),
+            Stmt::Let(_, Some(e)) | Stmt::Return(Some(e)) => self.scan_expr(e),
+            Stmt::Lets(decls) => {
+                for (_, init) in decls {
+                    if let Some(e) = init {
+                        self.scan_expr(e);
+                    }
+                }
+            }
+            Stmt::If(c, a, b) => {
+                self.scan_expr(c);
+                self.scan_stmts(a);
+                if let Some(eb) = b {
+                    self.scan_stmts(eb);
+                }
+            }
+            Stmt::Switch(d, cases) => {
+                self.scan_expr(d);
+                for c in cases {
+                    for t in c.tests() {
+                        self.scan_expr(t);
+                    }
+                    self.scan_stmts(c.body());
+                }
+            }
+            Stmt::Block(b) | Stmt::LoopForever(b) => self.scan_stmts(b),
+            Stmt::While(c, b) => {
+                self.scan_expr(c);
+                self.scan_stmts(b);
+            }
+            Stmt::Labeled(_, inner) => self.scan_stmt(inner),
+            Stmt::Let(_, None)
+            | Stmt::Return(None)
+            | Stmt::Break(_)
+            | Stmt::Continue(_)
+            | Stmt::Import { .. }
+            | Stmt::Comment(_)
+            | Stmt::Loc(_) => {}
+        }
+    }
+
+    fn scan_expr(&mut self, expr: &Expr) {
+        if self.aborted {
+            return;
+        }
+        match expr {
+            Expr::Arrow(..) | Expr::Raw(_) | Expr::New(..) => {
+                self.aborted = true;
+            }
+            Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) => {
+                match lhs {
+                    AssignTarget::Ident(_) => {}
+                    AssignTarget::Member { object, prop } => {
+                        let is_fresh = matches!(
+                            object.as_ref(),
+                            Expr::Ident(id) if self.loop_fresh_objs.contains(id)
+                        );
+                        if !is_fresh {
+                            self.named_prop_writes.insert(prop.as_str().to_owned());
+                        }
+                        self.scan_expr(object);
+                    }
+                    AssignTarget::Index(obj, key) => {
+                        if let Expr::Str(prop) = key.as_ref() {
+                            let is_fresh = matches!(
+                                obj.as_ref(),
+                                Expr::Ident(id) if self.loop_fresh_objs.contains(id)
+                            );
+                            if !is_fresh {
+                                self.named_prop_writes.insert(prop.clone());
+                            }
+                            self.scan_expr(obj);
+                        } else {
+                            let is_fresh_buf = matches!(
+                                static_prop_access(obj),
+                                Some((Expr::Ident(v), "buf")) if self.loop_fresh_bufs.contains(v)
+                            );
+                            if !is_fresh_buf {
+                                if let Some(col_key) = match_soa_col(obj) {
+                                    if self.is_invariant_ident(col_key.base.root_ident()) {
+                                        *self.col_refs.entry(col_key.clone()).or_default() += 1;
+                                        self.written_cols.insert(col_key);
+                                    } else {
+                                        self.aborted = true;
+                                        return;
+                                    }
+                                } else if let Expr::Ident(arr) = obj.as_ref() {
+                                    if self.is_invariant_ident(arr) {
+                                        self.extra_write_arrs.insert(arr.clone());
+                                    } else {
+                                        self.aborted = true;
+                                        return;
+                                    }
+                                } else {
+                                    self.aborted = true;
+                                    return;
+                                }
+                            }
+                            // Only scan `key` (avoid double-counting `obj` as a read when it's an
+                            // SoA col target; `col_refs` was already incremented above).
+                            if match_soa_col(obj).is_none() {
+                                self.scan_expr(obj);
+                            }
+                            self.scan_expr(key);
+                        }
+                    }
+                }
+                self.scan_expr(rhs);
+            }
+            Expr::Index(obj, key) => {
+                if let (Some(col_key), Some(idx_key)) = (match_soa_col(obj), match_soa_idx(key)) {
+                    if self.is_invariant_ident(col_key.base.root_ident()) {
+                        *self.col_refs.entry(col_key.clone()).or_default() += 1;
+                        if self.is_invariant_ident(idx_key.root_ident()) {
+                            *self.elem_reads.entry((col_key, idx_key)).or_default() += 1;
+                        }
+                        return;
+                    }
+                }
+                if let Some(col_key) = match_soa_col(obj) {
+                    if self.is_invariant_ident(col_key.base.root_ident()) {
+                        *self.col_refs.entry(col_key).or_default() += 1;
+                        self.scan_expr(key);
+                        return;
+                    }
+                }
+                self.scan_expr(obj);
+                self.scan_expr(key);
+            }
+            Expr::Member(obj, _) => {
+                self.scan_expr(obj);
+            }
+            Expr::Call(callee, args) => {
+                if rt_shim_member(callee).is_some_and(is_nv_buf_realloc_helper) {
+                    self.aborted = true;
+                    return;
+                }
+                self.scan_expr(callee);
+                for a in args {
+                    self.scan_expr(a.expr());
+                }
+            }
+            Expr::Unary(_, inner) => self.scan_expr(inner),
+            Expr::Binary(_, l, r) => {
+                self.scan_expr(l);
+                self.scan_expr(r);
+            }
+            Expr::Cond(c, t, e) => {
+                self.scan_expr(c);
+                self.scan_expr(t);
+                self.scan_expr(e);
+            }
+            Expr::Array(elems) => {
+                for e in elems {
+                    self.scan_expr(e.expr());
+                }
+            }
+            Expr::Object(entries) => {
+                for (_, v) in entries {
+                    self.scan_expr(v);
+                }
+            }
+            Expr::Seq(items) => {
+                for item in items {
+                    self.scan_expr(item);
+                }
+            }
+            Expr::Num(_)
+            | Expr::BigInt(_)
+            | Expr::Str(_)
+            | Expr::Bool(_)
+            | Expr::Undefined
+            | Expr::Null
+            | Expr::Ident(_) => {}
+        }
+    }
+}
+
+fn is_non_null_obj_check(expr: Expr) -> Expr {
+    jsast::binary(
+        BinOp::And,
+        jsast::binary(BinOp::StrictNe, expr.clone(), jsast::null()),
+        jsast::binary(
+            BinOp::StrictEq,
+            jsast::unary(UnOp::TypeOf, expr),
+            jsast::string("object"),
+        ),
+    )
+}
+
+fn is_typed_array_or_array_check(expr: Expr) -> Expr {
+    jsast::binary(
+        BinOp::Or,
+        jsast::method_call(jsast::id("ArrayBuffer"), "isView", vec![expr.clone()]),
+        jsast::method_call(jsast::id("Array"), "isArray", vec![expr]),
+    )
+}
+
+/// Emits a 100%-sound runtime disjointness guard between two arrays/TypedArrays `r` and `w`
+/// (handling separate `ArrayBuffer`s, Mires single-`ArrayBuffer` packed SoA columns via exact
+/// `[byteOffset, byteOffset + byteLength)` non-overlap, and plain JS `Array`s).
+fn arrays_disjoint_guard(r: &str, w: &str) -> Expr {
+    let re = jsast::id(r);
+    let we = jsast::id(w);
+    let r_end = jsast::binary(
+        BinOp::Add,
+        jsast::member(re.clone(), "byteOffset"),
+        jsast::member(re.clone(), "byteLength"),
+    );
+    let w_end = jsast::binary(
+        BinOp::Add,
+        jsast::member(we.clone(), "byteOffset"),
+        jsast::member(we.clone(), "byteLength"),
+    );
+    let byte_disjoint = jsast::binary(
+        BinOp::Or,
+        jsast::binary(
+            BinOp::StrictNe,
+            jsast::member(re.clone(), "buffer"),
+            jsast::member(we.clone(), "buffer"),
+        ),
+        jsast::binary(
+            BinOp::Or,
+            jsast::binary(BinOp::Le, r_end, jsast::member(we.clone(), "byteOffset")),
+            jsast::binary(BinOp::Le, w_end, jsast::member(re.clone(), "byteOffset")),
+        ),
+    );
+    let view_disjoint = jsast::binary(
+        BinOp::Or,
+        jsast::unary(
+            UnOp::Not,
+            jsast::method_call(jsast::id("ArrayBuffer"), "isView", vec![re.clone()]),
+        ),
+        jsast::binary(
+            BinOp::Or,
+            jsast::unary(
+                UnOp::Not,
+                jsast::method_call(jsast::id("ArrayBuffer"), "isView", vec![we.clone()]),
+            ),
+            byte_disjoint,
+        ),
+    );
+    jsast::binary(
+        BinOp::And,
+        jsast::binary(BinOp::StrictNe, re, we),
+        view_disjoint,
+    )
+}
+
+struct SoaColumnRewriter<'a> {
+    elem_subst: &'a BTreeMap<(SoaColKey, SoaIdxKey), String>,
+    col_subst: &'a BTreeMap<SoaColKey, String>,
+    base_subst: &'a BTreeMap<SoaBaseKey, String>,
+    idx_subst: &'a BTreeMap<SoaIdxKey, String>,
+}
+
+impl VisitMut for SoaColumnRewriter<'_> {
+    fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
+        if matches!(stmt, Stmt::FunctionDecl { .. }) {
+            return;
+        }
+        jsast::walk_stmt_mut(self, stmt);
+    }
+
+    fn visit_assign_target_mut(&mut self, target: &mut AssignTarget) {
+        match target {
+            AssignTarget::Ident(_) => {}
+            AssignTarget::Member { object, .. } => self.visit_expr_mut(object),
+            AssignTarget::Index(obj, key) => {
+                if let Some(col_key) = match_soa_col(obj) {
+                    if let Some(tmp) = self.col_subst.get(&col_key) {
+                        *obj.as_mut() = Expr::Ident(tmp.clone());
+                    } else {
+                        self.visit_expr_mut(obj);
+                    }
+                } else {
+                    self.visit_expr_mut(obj);
+                }
+                self.visit_expr_mut(key);
+            }
+        }
+    }
+
+    fn visit_expr_mut(&mut self, expr: &mut Expr) {
+        if matches!(expr, Expr::Arrow(..)) {
+            return;
+        }
+        if let Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) = expr {
+            self.visit_assign_target_mut(lhs);
+            self.visit_expr_mut(rhs);
+            return;
+        }
+        if let Expr::Index(obj, key) = expr {
+            if let (Some(col_key), Some(idx_key)) = (match_soa_col(obj), match_soa_idx(key)) {
+                if let Some(hv) = self.elem_subst.get(&(col_key, idx_key)) {
+                    *expr = Expr::Ident(hv.clone());
+                    return;
+                }
+            }
+        }
+        if let Some(col_key) = match_soa_col(expr) {
+            if let Some(hc) = self.col_subst.get(&col_key) {
+                *expr = Expr::Ident(hc.clone());
+                return;
+            }
+        }
+        if let Some(base_key @ SoaBaseKey::Member(..)) = match_soa_base(expr) {
+            if let Some(hb) = self.base_subst.get(&base_key) {
+                *expr = Expr::Ident(hb.clone());
+                return;
+            }
+        }
+        if let Some(idx_key @ SoaIdxKey::Member(..)) = match_soa_idx(expr) {
+            if let Some(ho) = self.idx_subst.get(&idx_key) {
+                *expr = Expr::Ident(ho.clone());
+                return;
+            }
+        }
+        jsast::walk_expr_mut(self, expr);
+    }
+}
+
+struct SoaHoistPlan {
+    guards: Vec<Expr>,
+    base_subst: BTreeMap<SoaBaseKey, String>,
+    idx_subst: BTreeMap<SoaIdxKey, String>,
+    col_subst: BTreeMap<SoaColKey, String>,
+}
+
+fn build_soa_hoist_guards(
+    scan: &SoaColumnScan<'_>,
+    hoist_cols: &BTreeSet<SoaColKey>,
+    readonly_elem_cols: &BTreeSet<SoaColKey>,
+    disjoint_elem_reads: &[(SoaColKey, SoaIdxKey)],
+    cx: &mut HoistPropsCx<'_>,
+) -> SoaHoistPlan {
+    let mut member_roots: BTreeSet<String> = BTreeSet::new();
+    let mut bases: BTreeSet<SoaBaseKey> = BTreeSet::new();
+    for ck in hoist_cols {
+        if let SoaBaseKey::Member(root, _) = &ck.base {
+            member_roots.insert(root.clone());
+        }
+        bases.insert(ck.base.clone());
+    }
+    let mut idxs: BTreeSet<SoaIdxKey> = BTreeSet::new();
+    for (_, ik) in disjoint_elem_reads {
+        if let SoaIdxKey::Member(root, _) = ik {
+            member_roots.insert(root.clone());
+        }
+        idxs.insert(ik.clone());
+    }
+
+    let mut guards: Vec<Expr> = Vec::new();
+    let mut guarded_containers: BTreeSet<String> = BTreeSet::new();
+
+    for root in &member_roots {
+        guards.push(is_non_null_obj_check(jsast::id(root)));
+        guarded_containers.insert(root.clone());
+    }
+
+    let mut base_subst: BTreeMap<SoaBaseKey, String> = BTreeMap::new();
+    for base in bases {
+        match base {
+            SoaBaseKey::Ident(b) => {
+                guards.push(is_non_null_obj_check(jsast::id(&b)));
+                guarded_containers.insert(b.clone());
+                base_subst.insert(SoaBaseKey::Ident(b.clone()), b);
+            }
+            SoaBaseKey::Member(root, prop) => {
+                let hb = alloc_fresh_local(cx.local_names, cx.extra_decls, "$hb_");
+                let assign = jsast::assign(
+                    AssignTarget::ident(&hb),
+                    jsast::member(jsast::id(&root), prop.clone()),
+                );
+                guards.push(jsast::binary(
+                    BinOp::And,
+                    jsast::binary(BinOp::StrictNe, assign, jsast::null()),
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::unary(UnOp::TypeOf, jsast::id(&hb)),
+                        jsast::string("object"),
+                    ),
+                ));
+                guarded_containers.insert(hb.clone());
+                base_subst.insert(SoaBaseKey::Member(root, prop), hb);
+            }
+        }
+    }
+
+    let mut idx_subst: BTreeMap<SoaIdxKey, String> = BTreeMap::new();
+    for ik in idxs {
+        match ik {
+            SoaIdxKey::Ident(o) => {
+                guards.push(jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::binary(BinOp::UShr, jsast::id(&o), jsast::num(0.0)),
+                    jsast::id(&o),
+                ));
+                idx_subst.insert(SoaIdxKey::Ident(o.clone()), o);
+            }
+            SoaIdxKey::Member(root, prop) => {
+                let ho = alloc_fresh_local(cx.local_names, cx.extra_decls, "$ho_");
+                let assign = jsast::assign(
+                    AssignTarget::ident(&ho),
+                    jsast::member(jsast::id(&root), prop.clone()),
+                );
+                guards.push(jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::binary(BinOp::UShr, assign, jsast::num(0.0)),
+                    jsast::id(&ho),
+                ));
+                idx_subst.insert(SoaIdxKey::Member(root, prop), ho);
+            }
+        }
+    }
+
+    let mut col_subst: BTreeMap<SoaColKey, String> = BTreeMap::new();
+    for ck in hoist_cols {
+        let base_var = &base_subst[&ck.base];
+        let hc = alloc_fresh_local(cx.local_names, cx.extra_decls, "$hc_");
+        let assign = jsast::assign(
+            AssignTarget::ident(&hc),
+            jsast::member(jsast::id(base_var), ck.col.clone()),
+        );
+        guards.push(jsast::binary(
+            BinOp::Or,
+            jsast::method_call(jsast::id("ArrayBuffer"), "isView", vec![assign]),
+            jsast::method_call(jsast::id("Array"), "isArray", vec![jsast::id(&hc)]),
+        ));
+        col_subst.insert(ck.clone(), hc);
+    }
+
+    let mut write_arr_vars: Vec<String> = scan
+        .written_cols
+        .iter()
+        .map(|ck| col_subst[ck].clone())
+        .collect();
+    for arr in &scan.extra_write_arrs {
+        guards.push(is_typed_array_or_array_check(jsast::id(arr)));
+        write_arr_vars.push(arr.clone());
+    }
+
+    for w in &write_arr_vars {
+        for container in &guarded_containers {
+            guards.push(jsast::binary(
+                BinOp::StrictNe,
+                jsast::id(w),
+                jsast::id(container),
+            ));
+        }
+    }
+
+    for r_ck in readonly_elem_cols {
+        let r_var = &col_subst[r_ck];
+        for w_var in &write_arr_vars {
+            guards.push(arrays_disjoint_guard(r_var, w_var));
+        }
+    }
+
+    SoaHoistPlan {
+        guards,
+        base_subst,
+        idx_subst,
+        col_subst,
+    }
+}
+
+/// Guarded disjoint SoA column hoisting for mutation-free loops that write to one or more SoA
+/// columns (e.g. `d.$b.f3[d.$o] += fx`, `d.$b.f4[d.$o] += fy`) while reading loop-invariant
+/// elements from distinct columns (e.g. `d.$b.f1[d.$o]`, `d.$b.f2[d.$o]`).
+///
+/// Emits a guarded fast path verifying non-null containers, canonical `u32` offsets
+/// (`(o >>> 0) === o`), TypedArray/Array column types, container non-aliasing, and exact
+/// `ArrayBuffer` byte-range disjointness (supporting Mires single-`ArrayBuffer` SoA packing),
+/// keeping the untouched original loop in the `else` branch.
+fn try_hoist_disjoint_soa_columns(
+    stmts: &mut [Stmt],
+    loop_idx: usize,
+    scanned: &ScannedLoop,
+    cx: &mut HoistPropsCx<'_>,
+) -> bool {
+    if cx.local_names.contains("ArrayBuffer") || cx.local_names.contains("Array") {
+        return false;
+    }
+    let Some(lp) = stmts[loop_idx].as_loop() else {
+        return false;
+    };
+    let mut scan = SoaColumnScan {
+        assigned_in_loop: &scanned.analysis.assigned_in_loop,
+        call_mutated_objs: &scanned.analysis.call_mutated_objs,
+        loop_fresh_objs: &scanned.analysis.loop_fresh_objs,
+        loop_fresh_bufs: &scanned.analysis.loop_fresh_bufs,
+        stmt_count: 0,
+        aborted: false,
+        named_prop_writes: BTreeSet::new(),
+        written_cols: BTreeSet::new(),
+        extra_write_arrs: BTreeSet::new(),
+        col_refs: BTreeMap::new(),
+        elem_reads: BTreeMap::new(),
+    };
+    if let Some(c) = lp.cond {
+        scan.scan_expr(c);
+    }
+    scan.scan_stmts(lp.body);
+    if scan.aborted || scan.written_cols.is_empty() {
+        return false;
+    }
+
+    let col_prop_clean = |col_key: &SoaColKey| -> bool {
+        !scan.named_prop_writes.contains(&col_key.col)
+            && col_key
+                .base
+                .prop()
+                .is_none_or(|p| !scan.named_prop_writes.contains(p))
+    };
+    let idx_clean = |idx_key: &SoaIdxKey| -> bool {
+        idx_key
+            .prop()
+            .is_none_or(|p| !scan.named_prop_writes.contains(p))
+    };
+
+    if !scan.written_cols.iter().all(col_prop_clean) {
+        return false;
+    }
+
+    let disjoint_elem_reads: Vec<(SoaColKey, SoaIdxKey)> = scan
+        .elem_reads
+        .keys()
+        .filter(|(ck, ik)| !scan.written_cols.contains(ck) && col_prop_clean(ck) && idx_clean(ik))
+        .cloned()
+        .collect();
+
+    let mut hoist_cols: BTreeSet<SoaColKey> = scan.written_cols.clone();
+    for (ck, _) in &disjoint_elem_reads {
+        hoist_cols.insert(ck.clone());
+    }
+    for (ck, &cnt) in &scan.col_refs {
+        if cnt >= 2 && col_prop_clean(ck) {
+            hoist_cols.insert(ck.clone());
+        }
+    }
+
+    let total_col_uses: usize = hoist_cols
+        .iter()
+        .map(|ck| scan.col_refs.get(ck).copied().unwrap_or(0))
+        .sum();
+    if disjoint_elem_reads.is_empty() && total_col_uses < 2 {
+        return false;
+    }
+
+    let readonly_elem_cols: BTreeSet<SoaColKey> = disjoint_elem_reads
+        .iter()
+        .map(|(ck, _)| ck.clone())
+        .collect();
+    let total_write_arrs = scan.written_cols.len() + scan.extra_write_arrs.len();
+    if readonly_elem_cols.len() * total_write_arrs > MAX_SOA_DISJOINT_PAIRS {
+        return false;
+    }
+
+    let plan = build_soa_hoist_guards(
+        &scan,
+        &hoist_cols,
+        &readonly_elem_cols,
+        &disjoint_elem_reads,
+        cx,
+    );
+
+    let mut then_body: Vec<Stmt> = Vec::with_capacity(disjoint_elem_reads.len() + 1);
+    let mut elem_subst: BTreeMap<(SoaColKey, SoaIdxKey), String> = BTreeMap::new();
+    for (ck, ik) in disjoint_elem_reads {
+        let hv = alloc_fresh_local(cx.local_names, cx.extra_decls, "$hv_");
+        let col_var = &plan.col_subst[&ck];
+        let idx_var = &plan.idx_subst[&ik];
+        then_body.push(jsast::assign_stmt(
+            AssignTarget::ident(&hv),
+            jsast::index(jsast::id(col_var), jsast::id(idx_var)),
+        ));
+        elem_subst.insert((ck, ik), hv);
+    }
+
+    let orig_loop = stmts[loop_idx].clone();
+    let mut fast_loop = orig_loop.clone();
+    SoaColumnRewriter {
+        elem_subst: &elem_subst,
+        col_subst: &plan.col_subst,
+        base_subst: &plan.base_subst,
+        idx_subst: &plan.idx_subst,
+    }
+    .visit_stmt_mut(&mut fast_loop);
+    then_body.push(fast_loop);
+
+    let mut guard_iter = plan.guards.into_iter();
+    let Some(first_guard) = guard_iter.next() else {
+        return false;
+    };
+    let guard_cond = guard_iter.fold(first_guard, |acc, g| jsast::binary(BinOp::And, acc, g));
+    stmts[loop_idx] = Stmt::If(guard_cond, then_body, Some(vec![orig_loop]));
+    cx.changed = true;
+    true
 }
 
 pub(super) fn is_slice_prop(prop: &str) -> bool {
@@ -1541,6 +2614,7 @@ pub(super) fn is_non_null_rt_helper(helper: ShimHelper) -> bool {
             | ShimHelper::NvWithCapI32
             | ShimHelper::NvWithCapF32
             | ShimHelper::NvWithCapF64
+            | ShimHelper::NvWithCapArr
             | ShimHelper::NvZeroedU8
             | ShimHelper::NvZeroedI8
             | ShimHelper::NvZeroedU16
@@ -1549,6 +2623,10 @@ pub(super) fn is_non_null_rt_helper(helper: ShimHelper) -> bool {
             | ShimHelper::NvZeroedI32
             | ShimHelper::NvZeroedF32
             | ShimHelper::NvZeroedF64
+            | ShimHelper::NvZeroedArr
+            | ShimHelper::NvZeroedArrP
+            | ShimHelper::NvZeroedArrFn
+            | ShimHelper::NvZeroedArrFnP
     )
 }
 
@@ -1618,6 +2696,15 @@ impl Visit for UncondPropVisitor<'_> {
             }
             self.visit_expr(obj);
             return;
+        }
+        if let Expr::Index(obj, key) = expr {
+            if matches!(key.as_ref(), Expr::Num(_)) {
+                if let Expr::Ident(id) = obj.as_ref() {
+                    self.bases.insert(id.clone());
+                }
+                self.visit_expr(obj);
+                return;
+            }
         }
         match expr {
             Expr::Assign(l, r) | Expr::CompoundAssign(_, l, r) => {
@@ -2160,5 +3247,85 @@ mod fused_scan_tests {
         assert!(seen.has_any() && seen.has_nondiv() && !seen.needs_check(true));
         seen.note(false);
         assert_eq!(seen, MutatingCallSeen::NonDiverging);
+    }
+
+    #[test]
+    fn disjoint_soa_column_hoist_lifts_readonly_columns_across_other_column_writes() {
+        let mut local_names: HashSet<String> = ["d", "i", "n", "dx", "dy"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let mut extra_decls: Vec<(String, Option<Expr>)> = Vec::new();
+        let d_b = || jsast::member(jsast::id("d"), mires_jsast::ptr::BUF);
+        let d_o = || jsast::member(jsast::id("d"), mires_jsast::ptr::OFF);
+
+        // `while (i < n) { dx = d.$b.f1[d.$o]; dy = d.$b.f2[d.$o]; d.$b.f3[d.$o] = d.$b.f3[d.$o] + dx; d.$b.f4[d.$o] = d.$b.f4[d.$o] + dy; i = (i + 1) >>> 0; }`
+        let mut stmts = vec![jsast::while_(
+            jsast::binary(BinOp::Lt, jsast::id("i"), jsast::id("n")),
+            vec![
+                jsast::assign_stmt(
+                    AssignTarget::ident("dx"),
+                    jsast::index(jsast::member(d_b(), "f1"), d_o()),
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::ident("dy"),
+                    jsast::index(jsast::member(d_b(), "f2"), d_o()),
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::index(jsast::member(d_b(), "f3"), d_o()),
+                    jsast::binary(
+                        BinOp::Add,
+                        jsast::index(jsast::member(d_b(), "f3"), d_o()),
+                        jsast::id("dx"),
+                    ),
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::index(jsast::member(d_b(), "f4"), d_o()),
+                    jsast::binary(
+                        BinOp::Add,
+                        jsast::index(jsast::member(d_b(), "f4"), d_o()),
+                        jsast::id("dy"),
+                    ),
+                ),
+                jsast::assign_stmt(
+                    AssignTarget::ident("i"),
+                    jsast::binary(
+                        BinOp::UShr,
+                        jsast::binary(BinOp::Add, jsast::id("i"), jsast::num(1.0)),
+                        jsast::num(0.0),
+                    ),
+                ),
+            ],
+        )];
+
+        let changed = super::super::hoist_loop_invariant_props(
+            &mut stmts,
+            &mut local_names,
+            &mut extra_decls,
+            &HashSet::new(),
+            None,
+        );
+        assert!(changed, "disjoint SoA column hoisting must fire");
+        let js = stmts
+            .iter()
+            .map(jsast::stmt_to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            js.contains("$hb_0 = d.$b")
+                && js.contains("$ho_0 = d.$o")
+                && js.contains("$hv_0 = $hc_0[$ho_0]")
+                && js.contains("$hv_1 = $hc_1[$ho_0]")
+                && js.contains("byteOffset")
+                && js.contains("dx = $hv_0;")
+                && js.contains("dy = $hv_1;")
+                && js.contains("$hc_2[$ho_0] = $hc_2[$ho_0] + dx;"),
+            "expected guarded disjoint SoA column + scalar hoisting:\n{js}"
+        );
+        // Same-column write (`d.$b.f3[d.$o]`) MUST NOT be hoisted as a scalar `$hv_*`.
+        assert!(
+            !js.contains("$hv_2"),
+            "written columns f3/f4 must never be hoisted as invariant scalars:\n{js}"
+        );
     }
 }

@@ -11,6 +11,7 @@ categories = ["web-programming", "gui", "no-std"]
 [features]
 direct-dom = ["mires-react-macro/direct-dom"]
 browser-dom-only = ["direct-dom"]
+ssr = ["mires-react-macro/ssr"]
 
 [dependencies]
 mires = { version = "0.2.1", path = "../../mires" }

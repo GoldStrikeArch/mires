@@ -1027,6 +1027,7 @@ globalThis.__rt.root = () => globalThis.__rt.middle();
             "_w2_live",
             "w2_alloc",
             "w2_alloc_zeroed",
+            "w2_static",
             "w2_realloc",
             "w2_dealloc",
             "w2_check_live",
@@ -1041,6 +1042,7 @@ globalThis.__rt.root = () => globalThis.__rt.middle();
         for w2_trigger in [
             "w2_alloc",
             "w2_alloc_zeroed",
+            "w2_static",
             "w2_load_i32",
             "w2_sp_push",
             "w2_check_live",

@@ -32,20 +32,50 @@ pub(super) use btree::{
     legality_get, legality_get_mut, legality_insert, legality_is_empty, legality_len, legality_new,
     legality_remove, legality_unit, legality_with_config, lower_default, lower_with_value_mode,
 };
+#[cfg(test)]
+pub(crate) use classify::{classify_entry_meta, classify_tier1_layout};
 pub(crate) use classify::{
-    classify_entry_meta, classify_tier1_layout, collection_kind_of, collection_value_ty,
-    deref_collection_kind, is_default_random_state, is_u16_ty, is_u8_ty, native_vec_string_field,
-    required_value_drop_ty, required_value_drop_ty_with_rcfree, value_is_provably_non_undefined,
-    BaselineStringLayout, PackedTupleSpec,
+    classify_entry_meta_with_proofs, classify_newtype_key_shape, classify_tier1_i64_layout,
+    classify_tier1_layout_with_proofs, collection_kind_of, collection_value_ty,
+    deref_collection_kind, drop_glue_collection_kind_of, is_default_random_state,
+    is_str_pair_key_map, is_u16_ty, is_u8_ty, native_vec_string_field, required_value_drop_ty,
+    required_value_drop_ty_with_rcfree, value_is_provably_non_undefined, BaselineStringLayout,
+    PackedTupleSpec,
 };
 #[cfg(test)]
-pub(crate) use collection::rewrite_collection;
-pub(crate) use collection::{
-    rewrite_collection_with_config, rewrite_collection_with_config_and_rcfree, rewrite_hash_aux,
-    rewrite_hash_aux_with_rcfree,
-};
+pub(crate) use collection::{rewrite_collection, rewrite_collection_with_config, rewrite_hash_aux};
+pub(crate) use collection::{rewrite_collection_with_proofs, rewrite_hash_aux_with_proofs};
 pub(crate) use key_layout::{emit_pack_tuple, emit_unpack_tuple};
-pub(crate) use ssa::try_build_ssa_op;
+pub(crate) use ssa::{try_build_ssa_op, try_build_ssa_op_with_proofs};
+
+/// Structural layout for a single-non-ZST-field newtype struct key `K` whose `PartialEq` and
+/// `Hash` impls have been proven pure exact-forwarding to its inner supported leaf key.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct NewtypeKeyLayout {
+    /// Unpeeled newtype struct `TypeId`.
+    pub outer_ty: TypeId,
+    /// Inner leaf key `TypeId` (`bool`/`char`/`u8..u64`/`i8..i64`/`String`/`&str`).
+    pub inner_ty: TypeId,
+    /// `None` when `outer_ty` is transparent-erased (`js.transparent.is_some()`), so its JS
+    /// value IS the inner leaf value directly; `Some(prop)` when `outer_ty` is a non-transparent
+    /// indirect JS object `{ [prop]: inner_val }`.
+    pub wrapper_prop: Option<String>,
+}
+
+/// Whole-program proofs computed by `plan::native_types::audit` that unlock pure custom
+/// `BuildHasher`s and derived-`Eq`/`Hash` newtype keys without weakening `classify.rs`'s
+/// fail-closed defaults.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct MapProofs {
+    /// `true` when `plan::native_types::audit` proved that a custom non-`RandomState` hasher `S`
+    /// is `!needs_drop()`, deeply immutable, never observed via `map.hasher()`, and every
+    /// reachable `BuildHasher`/`Hasher`/`Default`/`Clone` call for this map is pure,
+    /// non-panicking, and terminating.
+    pub pure_custom_hasher: bool,
+    /// Present when `plan::native_types::audit` proved that a newtype struct key `K` has pure
+    /// exact-forwarding `PartialEq`/`Hash` (and `Borrow` when `Q != K`) to its inner leaf key.
+    pub newtype_key: Option<NewtypeKeyLayout>,
+}
 
 /// Whole-map lowering options chosen by `plan/native_types.rs` for one committed
 /// `BTreeMap<K, V, Global>` / `HashMap` / `HashSet` family.
@@ -320,6 +350,15 @@ pub(crate) enum MapStorage {
     },
     /// Tier-1 flat TypedArray open-addressed hash table (`{ c, k, v, m, size, tomb, s }`).
     Tier1(Tier1Layout),
+    /// Tier-1 flat split `(lo, hi)` `Uint32Array`×2 open-addressed hash table for `u64`/`i64` keys
+    /// (`{ c, kl, kh, v, m, size, tomb, s }`, never `BigUint64Array`).
+    Tier1I64 { val: Tier1ValKind, signed: bool },
+    /// 2-level nested JS `Map<string, Map<string, V>>` (or `Map<string, Set<string>>` for sets)
+    /// for `(String, String)` / `(&str, &str)` tuple keys (`{ m: new Map(), size: 0 }`).
+    NestedStrMap {
+        values: JsMapValueMode,
+        iter: JsMapIterMode,
+    },
 }
 
 impl Default for MapStorage {
@@ -336,15 +375,15 @@ impl MapStorage {
     pub(crate) const fn tier1_layout(self) -> Option<Tier1Layout> {
         match self {
             Self::Tier1(layout) => Some(layout),
-            Self::JsMap { .. } => None,
+            Self::JsMap { .. } | Self::Tier1I64 { .. } | Self::NestedStrMap { .. } => None,
         }
     }
 
     #[inline]
     pub(crate) const fn js_map_value_mode(self) -> JsMapValueMode {
         match self {
-            Self::JsMap { values, .. } => values,
-            Self::Tier1(_) => JsMapValueMode::BoxedSlot,
+            Self::JsMap { values, .. } | Self::NestedStrMap { values, .. } => values,
+            Self::Tier1(_) | Self::Tier1I64 { .. } => JsMapValueMode::BoxedSlot,
         }
     }
 
@@ -353,6 +392,9 @@ impl MapStorage {
         matches!(
             self,
             Self::JsMap {
+                values: JsMapValueMode::UnboxedDirect,
+                ..
+            } | Self::NestedStrMap {
                 values: JsMapValueMode::UnboxedDirect,
                 ..
             }

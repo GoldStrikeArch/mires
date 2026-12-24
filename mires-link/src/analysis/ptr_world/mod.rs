@@ -29,6 +29,10 @@ mod solve;
 mod tests;
 pub mod verify;
 
+pub(crate) use graph::{
+    const_slot_static_hash, encode_w2_static_bytes, field_node_for_type, is_byte_scalar_ty,
+    static_name_hash, static_path_w2_byte_offset, w2_byte_array_shape,
+};
 pub use graph::{
     extract_partition_ptr_world, extract_single_item_ptr_world, PtrItemLookup, PtrSkipContext,
 };
@@ -321,6 +325,11 @@ impl ComponentFlags {
     // Wire bits 9..=10 carry `ComponentByteView` (`0..=2`).
     pub const HAS_BYTE_DEREF: u16 = 1 << 11;
     pub const HAS_NON_NUMERIC_RAW_U8_POINTEE: u16 = 1 << 12;
+    pub const HAS_BYTE_TO_WIDE_CAST: u16 = 1 << 13;
+    /// Marks a `PtrNode::Static` that was verified as an immutable, indirect, pure-scalar
+    /// byte-encodable static or `ConstTree::ConstSlot` eligible for `__rt.w2_static`. Any
+    /// `PtrNode::Static` lacking this flag forces `HAS_W1_SOURCE` during solving.
+    pub const W2_ELIGIBLE_STATIC: u16 = 1 << 14;
 
     const VALID_FLAG_BITS: u16 = Self::MAY_BE_RAW_ALLOC
         | Self::HAS_INT_TO_PTR
@@ -332,7 +341,9 @@ impl ComponentFlags {
         | Self::TOUCHES_RAW_BYTES
         | Self::TOUCHES_U16_PTR
         | Self::HAS_BYTE_DEREF
-        | Self::HAS_NON_NUMERIC_RAW_U8_POINTEE;
+        | Self::HAS_NON_NUMERIC_RAW_U8_POINTEE
+        | Self::HAS_BYTE_TO_WIDE_CAST
+        | Self::W2_ELIGIBLE_STATIC;
 
     #[inline]
     pub const fn from_bits(bits: u16) -> Self {

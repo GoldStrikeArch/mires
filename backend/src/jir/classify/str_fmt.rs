@@ -37,28 +37,16 @@ pub(super) fn fmt_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<Standar
     let global_string_result = tcx.lang_items().string().is_some_and(
         |string| matches!(call.signature.output().kind(), ty::Adt(def, _) if def.did() == string),
     );
-    if global_string_result {
-        if call.has_diag("mires_spec_to_string")
-            && matches!(
-                call.signature.inputs(),
-                [input]
-                    if matches!(
-                        input.kind(),
-                        ty::Ref(_, pointee, Mutability::Not)
-                            if matches!(pointee.kind(), ty::Float(ty::FloatTy::F64))
-                    )
-            )
-        {
-            return Some(StandardOperation::F64SpecToString);
-        }
-        if call.has_trait_item_diag("to_string_method") {
-            if let Some(display) = shared_primitive_display(call.signature.inputs()) {
-                return Some(match display {
-                    PrimitiveDisplay::Integer => StandardOperation::IntToString,
-                    PrimitiveDisplay::Bool => StandardOperation::BoolToString,
-                    PrimitiveDisplay::Char => StandardOperation::CharToString,
-                });
-            }
+    if global_string_result
+        && (call.has_trait_item_diag("to_string_method") || is_alloc_spec_to_string(call, name))
+    {
+        if let Some(display) = shared_primitive_display(call.signature.inputs()) {
+            return Some(match display {
+                PrimitiveDisplay::Integer => StandardOperation::IntToString,
+                PrimitiveDisplay::Bool => StandardOperation::BoolToString,
+                PrimitiveDisplay::Char => StandardOperation::CharToString,
+                PrimitiveDisplay::F64 => StandardOperation::F64SpecToString,
+            });
         }
     }
 
@@ -569,6 +557,23 @@ enum PrimitiveDisplay {
     Integer,
     Bool,
     Char,
+    F64,
+}
+
+fn is_alloc_spec_to_string(call: &AssocCall<'_>, name: &str) -> bool {
+    if call.has_diag("mires_spec_to_string") {
+        return true;
+    }
+    if name != "spec_to_string" {
+        return false;
+    }
+    let tcx = call.tcx;
+    tcx.crate_name(call.definition.krate).as_str() == "alloc"
+        && call.trait_id().is_some_and(|trait_id| {
+            tcx.crate_name(trait_id.krate).as_str() == "alloc"
+                && tcx.item_name(trait_id).as_str() == "SpecToString"
+                && super::enclosing_mods_eq(tcx, trait_id, &["string"])
+        })
 }
 
 fn shared_primitive_display<'tcx>(inputs: &[Ty<'tcx>]) -> Option<PrimitiveDisplay> {
@@ -582,6 +587,7 @@ fn shared_primitive_display<'tcx>(inputs: &[Ty<'tcx>]) -> Option<PrimitiveDispla
         ty::Int(_) | ty::Uint(_) => Some(PrimitiveDisplay::Integer),
         ty::Bool => Some(PrimitiveDisplay::Bool),
         ty::Char => Some(PrimitiveDisplay::Char),
+        ty::Float(ty::FloatTy::F64) => Some(PrimitiveDisplay::F64),
         _ => None,
     }
 }

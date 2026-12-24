@@ -10,6 +10,7 @@ use proc_macro2::TokenStream;
 use quote::{format_ident, quote, quote_spanned};
 use syn::{Block, Expr, Ident, ItemFn, Stmt, Type};
 
+use crate::component::analyze::{contains_early_return, is_diverging_tail, path_ends_with};
 use crate::props_common::strip_raw_ident;
 use crate::rsx::{
     self, AttrValue, ComponentAttr, ComponentElement, HtmlAttr, HtmlElement, RsxChild, RsxElse,
@@ -374,86 +375,6 @@ fn rewrite_expr_for_ssr(expr: &mut Expr) {
         }
         _ => {}
     }
-}
-
-pub(crate) fn is_diverging_tail(stmts: &[Stmt]) -> bool {
-    let Some(last) = stmts.last() else {
-        return false;
-    };
-    let path = match last {
-        Stmt::Expr(Expr::Macro(m), _) => &m.mac.path,
-        Stmt::Macro(m) => &m.mac.path,
-        _ => return false,
-    };
-    ["todo", "unimplemented", "panic", "unreachable"]
-        .iter()
-        .any(|name| path_ends_with(path, name))
-}
-
-pub(crate) fn contains_early_return(block: &Block) -> bool {
-    block.stmts.iter().any(stmt_has_early_return)
-}
-
-fn stmt_has_early_return(stmt: &Stmt) -> bool {
-    match stmt {
-        Stmt::Local(l) => l.init.as_ref().is_some_and(|init| {
-            expr_has_early_return(&init.expr)
-                || init
-                    .diverge
-                    .as_ref()
-                    .is_some_and(|(_, e)| expr_has_early_return(e))
-        }),
-        Stmt::Expr(e, _) => expr_has_early_return(e),
-        Stmt::Item(_) | Stmt::Macro(_) => false,
-    }
-}
-
-fn expr_has_early_return(expr: &Expr) -> bool {
-    match expr {
-        Expr::Return(_) => true,
-        // Closures have their own return target.
-        Expr::Closure(_) => false,
-        Expr::Block(eb) => contains_early_return(&eb.block),
-        Expr::If(ei) => {
-            expr_has_early_return(&ei.cond)
-                || contains_early_return(&ei.then_branch)
-                || ei
-                    .else_branch
-                    .as_ref()
-                    .is_some_and(|(_, e)| expr_has_early_return(e))
-        }
-        Expr::Match(em) => {
-            expr_has_early_return(&em.expr)
-                || em.arms.iter().any(|arm| {
-                    arm.guard
-                        .as_ref()
-                        .is_some_and(|(_, g)| expr_has_early_return(g))
-                        || expr_has_early_return(&arm.body)
-                })
-        }
-        Expr::Loop(el) => contains_early_return(&el.body),
-        Expr::While(ew) => expr_has_early_return(&ew.cond) || contains_early_return(&ew.body),
-        Expr::ForLoop(ef) => expr_has_early_return(&ef.expr) || contains_early_return(&ef.body),
-        Expr::Call(ec) => {
-            expr_has_early_return(&ec.func) || ec.args.iter().any(expr_has_early_return)
-        }
-        Expr::MethodCall(mc) => {
-            expr_has_early_return(&mc.receiver) || mc.args.iter().any(expr_has_early_return)
-        }
-        Expr::Binary(eb) => expr_has_early_return(&eb.left) || expr_has_early_return(&eb.right),
-        Expr::Unary(eu) => expr_has_early_return(&eu.expr),
-        Expr::Paren(ep) => expr_has_early_return(&ep.expr),
-        Expr::Group(eg) => expr_has_early_return(&eg.expr),
-        Expr::Tuple(et) => et.elems.iter().any(expr_has_early_return),
-        Expr::Array(ea) => ea.elems.iter().any(expr_has_early_return),
-        Expr::Assign(ea) => expr_has_early_return(&ea.left) || expr_has_early_return(&ea.right),
-        Expr::Let(el) => expr_has_early_return(&el.expr),
-        _ => false,
-    }
-}
-
-pub(crate) fn path_ends_with(path: &syn::Path, name: &str) -> bool {
-    path.segments.last().is_some_and(|s| s.ident == name)
 }
 
 // ---------------------------------------------------------------------------------------------

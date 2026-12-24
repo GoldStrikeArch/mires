@@ -5,18 +5,31 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::jir::decline::OpClass;
 use crate::opt::dynamic_witness;
-use mires_jir_ssa::repr::{Carrier, CellId, Func, Op, OpKind, Proj, Root, ValueId};
+use mires_jir_ssa::repr::{
+    Carrier, CellId, Func, Op, OpKind, Proj, RBlockId, RTerm, Root, ValueId,
+};
 use mires_jsast::jsast::{self, BinOp, Expr, Stmt};
 use mires_jsast::ptr;
 use mires_object::index_vec::IndexVec;
-use mires_object::jir::semantic::{BinaryOp, DropGlue, TypeId};
-use mires_object::jir::types::{AdtKind, EnumRepr, FieldKey, PointerForm, TypeKind, TypeTable};
+use mires_object::jir::semantic::{BinaryOp, CastKind, DropGlue, TypeId};
+use mires_object::jir::types::{
+    AdtKind, EnumRepr, FieldIdx, FieldKey, PointerForm, TypeKind, TypeTable, VariantIdx,
+};
 use mires_runtime::rt_helper::ShimHelper;
 
 use super::super::call::Lowered;
 use super::super::place::JsPlace;
 use super::super::value;
 use super::super::{decline, shim_call, JsCx, Res};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SoaZeroNicheAccess {
+    /// Path ends at a `SoaScalar::ZeroNicheU32` (`Option<NonZeroU32>`) column itself.
+    WholeOption,
+    /// Path descends past `Downcast(some_variant)` + transparent payload field(s) to the
+    /// unwrapped `NonZeroU32`/`u32` payload stored in the `Int32Array` column.
+    UnwrappedPayload,
+}
 
 /// Whether every JIR projection in `path` keeps the reference on the root cell itself (matching
 /// `ssa/mod.rs::names_the_local`): only `Downcast` and transparent/ZST `Field` steps qualify.
@@ -84,6 +97,7 @@ fn cell_type_eligible_for_identity(
     cell_ty: TypeId,
 ) -> bool {
     table.is_indirect(cell_ty)
+        && table.needs_clone(cell_ty)
         && !table.is_zst(cell_ty)
         && !table.crosses_transparent_union(cell_ty)
         && (pod_flat.is_some_and(|pf| pf.contains(table, cell_ty))
@@ -262,6 +276,10 @@ impl<'a> JsCx<'a> {
         &mut self,
         info: super::super::ptr::AddrZeroEqLowering,
     ) -> Res<Expr> {
+        if let Some(val) = info.folded_const() {
+            return Ok(jsast::boolean(val));
+        }
+        let negated = info.is_negated();
         let ptr_expr = self.expr_of(info.ptr)?;
         let (setup, dup_ptr) =
             if info.const_u32 == 0 || super::super::ptr::is_duplicable_ptr(&ptr_expr) {
@@ -285,11 +303,7 @@ impl<'a> JsCx<'a> {
         };
         let check = super::super::ptr::simplify_addr_zero_eq(&wrapped, &const_expr)
             .unwrap_or_else(|| jsast::binary(BinOp::StrictEq, wrapped, const_expr));
-        let result = if info.negated {
-            jsast::not(check)
-        } else {
-            check
-        };
+        let result = if negated { jsast::not(check) } else { check };
         Ok(super::super::ptr::sequenced(setup, result))
     }
 
@@ -546,6 +560,38 @@ impl<'a> JsCx<'a> {
                         format!("field {field} on variant {vi} of virtual niche product result"),
                     ));
                 }
+                Some(super::super::SpecialValueRepr::VirtualTagged(vt)) => {
+                    if table.is_zst(result_ty) {
+                        return Ok(jsast::undefined());
+                    }
+                    let shape = vt.shape.clone();
+                    let resolved = self.resolve_virtual_tagged(base);
+                    let super::super::VirtualTaggedRep::Slot { lane_vars } =
+                        self.virtual_tagged(resolved).expect("checked").rep
+                    else {
+                        return Err(decline(
+                            OpClass::Place,
+                            "virtual tagged field read has no backing slot",
+                        ));
+                    };
+                    let vi = variant.unwrap_or(0);
+                    let payload_slots: Vec<Expr> =
+                        lane_vars[1..].iter().cloned().map(jsast::id).collect();
+                    let Some(expr) = value::tagged_field_from_slots(
+                        self.table,
+                        self.interns,
+                        &shape,
+                        vi,
+                        field,
+                        &payload_slots,
+                    ) else {
+                        return Err(decline(
+                            OpClass::Place,
+                            format!("field {field} on variant {vi} of virtual tagged result"),
+                        ));
+                    };
+                    return Ok(expr);
+                }
                 Some(super::super::SpecialValueRepr::VirtualByValueOptRef(vb)) => {
                     if table.is_zst(result_ty) {
                         return Ok(jsast::undefined());
@@ -591,7 +637,10 @@ impl<'a> JsCx<'a> {
                     mires_object::jir::types::SpecializedEnumRepr::IntTag { fieldless: true }
                         | mires_object::jir::types::SpecializedEnumRepr::NullNiche { .. }
                         | mires_object::jir::types::SpecializedEnumRepr::SentinelNiche { .. }
+                        | mires_object::jir::types::SpecializedEnumRepr::ZeroNicheU32 { .. }
                         | mires_object::jir::types::SpecializedEnumRepr::ErrBox { .. }
+                        | mires_object::jir::types::SpecializedEnumRepr::TypeofUnion(_)
+                        | mires_object::jir::types::SpecializedEnumRepr::TaggedInt(_)
                 ))
             )
         {
@@ -626,6 +675,8 @@ impl<'a> JsCx<'a> {
                                 );
                                 return Ok(if col.scalar.is_bool() {
                                     super::super::soa::decode_bool(raw)
+                                } else if col.scalar.is_zero_niche_u32() {
+                                    super::super::soa::decode_zero_niche_u32(raw)
                                 } else {
                                     raw
                                 });
@@ -719,20 +770,415 @@ impl<'a> JsCx<'a> {
                 });
             }
         }
+        if variant.is_none() && !matches!(descriptor.key, FieldKey::Transparent) {
+            if let Some(flat_expr) = self.try_emit_flat_fields_field_op(base, field, result_ty)? {
+                return Ok(flat_expr);
+            }
+        }
         if variant.is_none() {
             if let Some((key_lo, key_hi, signed)) = self.split_i64_field_keys_for(base_ty, field) {
                 let base_expr = self.expr_of(base)?;
                 return Ok(self.read_split_i64_field(base_expr, &key_lo, &key_hi, signed));
             }
         }
+        if let Some(v) = variant {
+            if let Some(EnumRepr::Specialized(
+                mires_object::jir::types::SpecializedEnumRepr::TaggedInt(ti),
+            )) = table.enum_repr(table.peeled(base_ty))
+            {
+                let vi = mires_object::jir::types::VariantIdx(v);
+                if ti.variant(vi).and_then(|tv| tv.field_idx())
+                    == Some(mires_object::jir::types::FieldIdx(field))
+                {
+                    let base_expr = self.expr_of(base)?;
+                    return Ok(value::tagged_int_decode_payload(ti, vi, base_expr));
+                }
+            }
+        }
         let base_expr = self.expr_of(base)?;
-        let expr = value::field_expr(self.interns, base_expr, descriptor.key);
+        let is_bare_vec_len = variant.is_none()
+            && self.is_bare_arr_vec(base_ty)
+            && matches!(
+                descriptor.key,
+                mires_object::jir::types::FieldKey::Name(id)
+                    if self.interns.str(id) == Some("len")
+            );
+        let expr = if is_bare_vec_len {
+            jsast::member(base_expr, "length")
+        } else {
+            value::field_expr(self.interns, base_expr, descriptor.key)
+        };
         if variant.is_none() && self.is_smi_u32_field(base_ty, field) && !self.uses_i32_wrap(result)
         {
             Ok(jsast::u32_wrap(expr))
         } else {
             Ok(expr)
         }
+    }
+
+    /// Reads a field from a committed `FlatFieldsPlan` `FlattenedStruct` (or peels an inline chain
+    /// of `OpKind::Field` / `OpKind::Move` / `FlatFieldsSub` `OpKind::Deref` directly to the leaf
+    /// JS property so chained reads like `node.bbox.min_x` allocate zero temporary sub-objects).
+    fn try_emit_flat_fields_field_op(
+        &mut self,
+        base: ValueId,
+        field: u32,
+        result_ty: TypeId,
+    ) -> Res<Option<Expr>> {
+        let Some(ff) = self.flat_fields_plan() else {
+            return Ok(None);
+        };
+        if ff.is_empty() {
+            return Ok(None);
+        }
+        let table = self.table;
+        let result_is_indirect = table.is_indirect(result_ty);
+        let mut fields_rev = vec![field];
+        let mut cur = base;
+        let mut deref_sub_ptr: Option<ValueId> = None;
+        let mut outermost_flat: Option<(ValueId, usize)> = None;
+
+        for _ in 0..8 {
+            let cur_ty = self.ty_of(cur)?;
+            let next_field = *fields_rev.last().expect("non-empty fields_rev");
+            if let Some(layout) = ff.struct_layout(table, cur_ty) {
+                if let Some(
+                    crate::plan::flat_fields::FlatStructField::FlatArray { .. }
+                    | crate::plan::flat_fields::FlatStructField::FlatStruct { .. }
+                    | crate::plan::flat_fields::FlatStructField::UnboxedString { .. }
+                    | crate::plan::flat_fields::FlatStructField::Zst,
+                ) = layout.field(next_field)
+                {
+                    if !table
+                        .field(cur_ty, None, FieldIdx(next_field))
+                        .is_some_and(|f| f.key == FieldKey::Transparent)
+                    {
+                        outermost_flat = Some((cur, fields_rev.len()));
+                    }
+                }
+            }
+            if !self.is_inline(cur) {
+                break;
+            }
+            let Some(def) = self.def_of(cur) else {
+                break;
+            };
+            match &def.kind {
+                OpKind::Move(prev) => cur = *prev,
+                OpKind::Copy(prev) if !result_is_indirect => cur = *prev,
+                OpKind::Field {
+                    base: prev,
+                    variant: None,
+                    field: prev_field,
+                } => {
+                    fields_rev.push(*prev_field);
+                    cur = *prev;
+                }
+                OpKind::Deref(ptr) => {
+                    if self.resolve_flat_fields_sub_ref(*ptr).is_some() {
+                        deref_sub_ptr = Some(*ptr);
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
+
+        if let Some(ptr) = deref_sub_ptr {
+            let Some((mut prefix, mut cur_ty)) = self.resolve_flat_fields_sub_ref(ptr) else {
+                return Ok(None);
+            };
+            let steps: Vec<u32> = fields_rev.into_iter().rev().collect();
+            let mut leaf_key: Option<(String, usize)> = None;
+            let mut hit_zst = false;
+            for (idx, f) in steps.iter().copied().enumerate() {
+                let Some(desc) = table.field(cur_ty, None, FieldIdx(f)) else {
+                    return Ok(None);
+                };
+                if matches!(desc.key, FieldKey::Transparent) && !table.is_zst(desc.ty) {
+                    cur_ty = desc.ty;
+                    continue;
+                }
+                match crate::plan::flat_fields::resolve_flat_sub_field_key(
+                    table,
+                    self.interns,
+                    Some(ff),
+                    cur_ty,
+                    f,
+                ) {
+                    Some(crate::plan::flat_fields::FlatSubFieldStep::Zst) => {
+                        hit_zst = true;
+                        break;
+                    }
+                    Some(crate::plan::flat_fields::FlatSubFieldStep::NestedSub(sub)) => {
+                        prefix =
+                            crate::plan::flat_fields::FlatFieldsPlan::sub_field_key(&prefix, &sub);
+                        cur_ty = desc.ty;
+                    }
+                    Some(crate::plan::flat_fields::FlatSubFieldStep::Leaf(key)) => {
+                        let full =
+                            crate::plan::flat_fields::FlatFieldsPlan::sub_field_key(&prefix, &key);
+                        cur_ty = desc.ty;
+                        leaf_key = Some((full, idx + 1));
+                        break;
+                    }
+                    None => return Ok(None),
+                }
+            }
+            let walk = self.pointee_place(ptr)?;
+            let JsPlace::FlatFieldsSub {
+                base: root_expr, ..
+            } = walk.place
+            else {
+                return Ok(None);
+            };
+            if hit_zst {
+                return Ok(Some(if jsast::is_droppable(&root_expr) {
+                    jsast::undefined()
+                } else {
+                    super::super::ptr::sequenced(Some(root_expr), jsast::undefined())
+                }));
+            }
+            return self
+                .finish_flat_fields_field_expr(root_expr, prefix, cur_ty, leaf_key, &steps, ff);
+        }
+
+        let Some((root_val, depth)) = outermost_flat else {
+            return Ok(None);
+        };
+        let steps: Vec<u32> = fields_rev[..depth].iter().copied().rev().collect();
+        let root_ty = self.ty_of(root_val)?;
+        let first_f = steps[0];
+        let Some(first_desc) = table.field(root_ty, None, FieldIdx(first_f)) else {
+            return Ok(None);
+        };
+        let mut prefix = match ff
+            .struct_layout(table, root_ty)
+            .and_then(|l| l.field(first_f))
+        {
+            Some(crate::plan::flat_fields::FlatStructField::Zst) => {
+                let root_expr = self.expr_of(root_val)?;
+                return Ok(Some(if jsast::is_droppable(&root_expr) {
+                    jsast::undefined()
+                } else {
+                    super::super::ptr::sequenced(Some(root_expr), jsast::undefined())
+                }));
+            }
+            Some(crate::plan::flat_fields::FlatStructField::UnboxedString { key, .. }) => {
+                let key = key.clone();
+                let root_expr = self.expr_of(root_val)?;
+                let mut expr = jsast::object_of(vec![("s", jsast::member(root_expr, key))]);
+                let mut cur_ty = first_desc.ty;
+                for &f in &steps[1..] {
+                    let Some(desc) = self.table.field(cur_ty, None, FieldIdx(f)) else {
+                        return Ok(None);
+                    };
+                    if self.table.is_zst(desc.ty) {
+                        return Ok(Some(if jsast::is_droppable(&expr) {
+                            jsast::undefined()
+                        } else {
+                            super::super::ptr::sequenced(Some(expr), jsast::undefined())
+                        }));
+                    }
+                    expr = value::field_expr(self.interns, expr, desc.key);
+                    cur_ty = desc.ty;
+                }
+                return Ok(Some(expr));
+            }
+            Some(
+                crate::plan::flat_fields::FlatStructField::FlatArray { prefix, .. }
+                | crate::plan::flat_fields::FlatStructField::FlatStruct { prefix, .. },
+            ) => prefix.clone(),
+            _ => return Ok(None),
+        };
+        let mut cur_ty = first_desc.ty;
+        let mut leaf_key: Option<(String, usize)> = None;
+        let mut hit_zst = false;
+        for (idx, f) in steps.iter().copied().enumerate().skip(1) {
+            let Some(desc) = table.field(cur_ty, None, FieldIdx(f)) else {
+                return Ok(None);
+            };
+            if matches!(desc.key, FieldKey::Transparent) && !table.is_zst(desc.ty) {
+                cur_ty = desc.ty;
+                continue;
+            }
+            match crate::plan::flat_fields::resolve_flat_sub_field_key(
+                table,
+                self.interns,
+                Some(ff),
+                cur_ty,
+                f,
+            ) {
+                Some(crate::plan::flat_fields::FlatSubFieldStep::Zst) => {
+                    hit_zst = true;
+                    break;
+                }
+                Some(crate::plan::flat_fields::FlatSubFieldStep::NestedSub(sub)) => {
+                    prefix = crate::plan::flat_fields::FlatFieldsPlan::sub_field_key(&prefix, &sub);
+                    cur_ty = desc.ty;
+                }
+                Some(crate::plan::flat_fields::FlatSubFieldStep::Leaf(key)) => {
+                    let full =
+                        crate::plan::flat_fields::FlatFieldsPlan::sub_field_key(&prefix, &key);
+                    cur_ty = desc.ty;
+                    leaf_key = Some((full, idx + 1));
+                    break;
+                }
+                None => return Ok(None),
+            }
+        }
+        let root_expr = self.expr_of(root_val)?;
+        if hit_zst {
+            return Ok(Some(if jsast::is_droppable(&root_expr) {
+                jsast::undefined()
+            } else {
+                super::super::ptr::sequenced(Some(root_expr), jsast::undefined())
+            }));
+        }
+        self.finish_flat_fields_field_expr(root_expr, prefix, cur_ty, leaf_key, &steps, ff)
+    }
+
+    fn finish_flat_fields_field_expr(
+        &mut self,
+        root_expr: Expr,
+        prefix: String,
+        mut cur_ty: TypeId,
+        leaf_key: Option<(String, usize)>,
+        steps: &[u32],
+        ff: &crate::plan::flat_fields::FlatFieldsPlan,
+    ) -> Res<Option<Expr>> {
+        let Some((full_key, mut idx)) = leaf_key else {
+            return Ok(Some(self.read_flat_fields_sub(
+                root_expr,
+                &prefix,
+                cur_ty,
+                Some(ff),
+            )));
+        };
+        let mut expr = jsast::member(root_expr, full_key);
+        while idx < steps.len() {
+            let f = steps[idx];
+            let Some(desc) = self.table.field(cur_ty, None, FieldIdx(f)) else {
+                return Ok(None);
+            };
+            if self.table.is_zst(desc.ty) {
+                return Ok(Some(if jsast::is_droppable(&expr) {
+                    jsast::undefined()
+                } else {
+                    super::super::ptr::sequenced(Some(expr), jsast::undefined())
+                }));
+            }
+            if !matches!(desc.key, FieldKey::Transparent) {
+                if let Some(flat_field) = ff
+                    .struct_layout(self.table, cur_ty)
+                    .and_then(|l| l.field(f))
+                {
+                    match flat_field {
+                        crate::plan::flat_fields::FlatStructField::Zst => {
+                            return Ok(Some(if jsast::is_droppable(&expr) {
+                                jsast::undefined()
+                            } else {
+                                super::super::ptr::sequenced(Some(expr), jsast::undefined())
+                            }));
+                        }
+                        crate::plan::flat_fields::FlatStructField::UnboxedString {
+                            key, ..
+                        } => {
+                            expr = jsast::object_of(vec![("s", jsast::member(expr, key.clone()))]);
+                            cur_ty = desc.ty;
+                            idx += 1;
+                            continue;
+                        }
+                        crate::plan::flat_fields::FlatStructField::Direct { key, .. } => {
+                            expr = jsast::member(expr, key.clone());
+                            cur_ty = desc.ty;
+                            idx += 1;
+                            continue;
+                        }
+                        crate::plan::flat_fields::FlatStructField::FlatArray {
+                            prefix: sub_prefix,
+                            ..
+                        }
+                        | crate::plan::flat_fields::FlatStructField::FlatStruct {
+                            prefix: sub_prefix,
+                            ..
+                        } => {
+                            let mut sub_pref = sub_prefix.clone();
+                            cur_ty = desc.ty;
+                            idx += 1;
+                            let mut sub_leaf: Option<String> = None;
+                            while idx < steps.len() {
+                                let sf = steps[idx];
+                                let Some(sdesc) = self.table.field(cur_ty, None, FieldIdx(sf))
+                                else {
+                                    return Ok(None);
+                                };
+                                if matches!(sdesc.key, FieldKey::Transparent)
+                                    && !self.table.is_zst(sdesc.ty)
+                                {
+                                    cur_ty = sdesc.ty;
+                                    idx += 1;
+                                    continue;
+                                }
+                                match crate::plan::flat_fields::resolve_flat_sub_field_key(
+                                    self.table,
+                                    self.interns,
+                                    Some(ff),
+                                    cur_ty,
+                                    sf,
+                                ) {
+                                    Some(crate::plan::flat_fields::FlatSubFieldStep::Zst) => {
+                                        return Ok(Some(if jsast::is_droppable(&expr) {
+                                            jsast::undefined()
+                                        } else {
+                                            super::super::ptr::sequenced(
+                                                Some(expr),
+                                                jsast::undefined(),
+                                            )
+                                        }));
+                                    }
+                                    Some(
+                                        crate::plan::flat_fields::FlatSubFieldStep::NestedSub(sub),
+                                    ) => {
+                                        sub_pref =
+                                            crate::plan::flat_fields::FlatFieldsPlan::sub_field_key(
+                                                &sub_pref, &sub,
+                                            );
+                                        cur_ty = sdesc.ty;
+                                        idx += 1;
+                                    }
+                                    Some(crate::plan::flat_fields::FlatSubFieldStep::Leaf(key)) => {
+                                        sub_leaf = Some(
+                                            crate::plan::flat_fields::FlatFieldsPlan::sub_field_key(
+                                                &sub_pref, &key,
+                                            ),
+                                        );
+                                        cur_ty = sdesc.ty;
+                                        idx += 1;
+                                        break;
+                                    }
+                                    None => return Ok(None),
+                                }
+                            }
+                            if let Some(full) = sub_leaf {
+                                expr = jsast::member(expr, full);
+                                continue;
+                            }
+                            return Ok(Some(self.read_flat_fields_sub(
+                                expr,
+                                &sub_pref,
+                                cur_ty,
+                                Some(ff),
+                            )));
+                        }
+                    }
+                }
+            }
+            expr = value::field_expr(self.interns, expr, desc.key);
+            cur_ty = desc.ty;
+            idx += 1;
+        }
+        Ok(Some(expr))
     }
 
     /// Directly reads a single SoA column or flattened sub-aggregate when `OpKind::Field`
@@ -870,6 +1316,8 @@ impl<'a> JsCx<'a> {
                 let raw = jsast::index(jsast::member(buf, col.col_name.clone()), off);
                 if col.scalar.is_bool() {
                     Ok(Some(super::super::soa::decode_bool(raw)))
+                } else if col.scalar.is_zero_niche_u32() {
+                    Ok(Some(super::super::soa::decode_zero_niche_u32(raw)))
                 } else if col.scalar == crate::plan::soa_vec::SoaScalar::SmiU32
                     && !self.uses_i32_wrap(result)
                 {
@@ -1185,6 +1633,193 @@ impl<'a> JsCx<'a> {
         None
     }
 
+    /// Determines whether `pointer` is a `BorrowView` / `RawView` targeting a committed
+    /// `SoaScalar::ZeroNicheU32` (`Option<NonZeroU32>` `Int32Array`) column or its unwrapped
+    /// `Some` payload, strictly from typed SSA / `TypeTable` facts.
+    fn soa_zero_niche_access(&self, pointer: ValueId) -> Option<SoaZeroNicheAccess> {
+        if self
+            .plans
+            .soa
+            .is_none_or(crate::plan::soa_vec::SoaPlan::is_empty)
+        {
+            return None;
+        }
+        let Some(Op {
+            kind: OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. },
+            ..
+        }) = self.def_of(pointer)
+        else {
+            return None;
+        };
+        let mut eff_root = *root;
+        let mut eff_path_owned: Option<Vec<Proj>> = None;
+        for _ in 0..8 {
+            let cur_path = eff_path_owned.as_deref().unwrap_or(path);
+            let (Root::Value(v), Some(Proj::Deref)) = (eff_root, cur_path.first()) else {
+                break;
+            };
+            if self.state.soa_sub_ref(v).is_some() {
+                break;
+            }
+            let Ok(v_ty) = self.ty_of(v) else {
+                break;
+            };
+            let Some(pt) = value::pointee_of(self.table, v_ty) else {
+                break;
+            };
+            if self.soa_layout(pt).is_some() {
+                break;
+            }
+            let Some(Op {
+                kind:
+                    OpKind::BorrowView {
+                        root: inner_root,
+                        path: inner_path,
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: inner_root,
+                        path: inner_path,
+                        ..
+                    },
+                ..
+            }) = self.def_of(v)
+            else {
+                break;
+            };
+            let mut combined = inner_path.clone();
+            combined.extend_from_slice(&cur_path[1..]);
+            eff_root = *inner_root;
+            eff_path_owned = Some(combined);
+        }
+        let eff_path = eff_path_owned.as_deref().unwrap_or(path);
+        let mut cur_ty = self.func.root_ty(eff_root)?;
+        let mut from_soa_elem: Option<(&crate::plan::soa_vec::SoaLayout, Vec<u32>)> = match eff_root
+        {
+            Root::Value(v) if self.is_soa_boxed_value(v) => {
+                self.soa_layout(cur_ty).map(|l| (l, Vec::new()))
+            }
+            Root::Cell(c) if self.is_soa_boxed_cell(c) => {
+                self.soa_layout(cur_ty).map(|l| (l, Vec::new()))
+            }
+            Root::Value(_) | Root::Cell(_) => None,
+        };
+        let mut step_iter = eff_path.iter();
+        if let Root::Value(r) = eff_root {
+            if let Some(sub) = self.state.soa_sub_ref(r) {
+                if matches!(eff_path.first(), Some(Proj::Deref)) {
+                    cur_ty = value::pointee_of(self.table, cur_ty)?;
+                    from_soa_elem = self
+                        .soa_layout(sub.elem_ty)
+                        .map(|l| (l, sub.sub_path.clone()));
+                    let _ = step_iter.next();
+                }
+            }
+        }
+        let mut landed: Option<SoaZeroNicheAccess> = None;
+        let mut pending_variant: Option<u32> = None;
+        for step in step_iter {
+            if let Some(access) = landed {
+                match step {
+                    Proj::Downcast { variant } => {
+                        let valid_some = access == SoaZeroNicheAccess::WholeOption
+                            && pending_variant.is_none()
+                            && matches!(
+                                self.table.enum_repr(self.table.peeled(cur_ty)),
+                                Some(EnumRepr::Specialized(
+                                    mires_object::jir::types::SpecializedEnumRepr::NullNiche {
+                                        some_variant,
+                                        ..
+                                    }
+                                )) if some_variant.as_u32() == *variant
+                            );
+                        if !valid_some {
+                            return None;
+                        }
+                        pending_variant = Some(*variant);
+                    }
+                    Proj::Field { field, ty } => {
+                        if self.table.is_zst(*ty) {
+                            return None;
+                        }
+                        let is_transparent = self
+                            .table
+                            .field(cur_ty, pending_variant.map(VariantIdx), FieldIdx(*field))
+                            .is_some_and(|fd| matches!(fd.key, FieldKey::Transparent));
+                        if !is_transparent {
+                            return None;
+                        }
+                        if pending_variant.is_some() {
+                            landed = Some(SoaZeroNicheAccess::UnwrappedPayload);
+                            pending_variant = None;
+                        }
+                        cur_ty = *ty;
+                    }
+                    Proj::Deref
+                    | Proj::Index(_)
+                    | Proj::ConstantIndex { .. }
+                    | Proj::Subslice { .. } => return None,
+                }
+                continue;
+            }
+            match step {
+                Proj::Deref => {
+                    let pointee = value::pointee_of(self.table, cur_ty)?;
+                    from_soa_elem = self.soa_layout(pointee).map(|l| (l, Vec::new()));
+                    cur_ty = pointee;
+                }
+                Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                    let raw_elem = match value::kind(self.table, self.table.peeled(cur_ty)) {
+                        Some(TypeKind::Array { element, .. } | TypeKind::Slice(element)) => {
+                            Some(*element)
+                        }
+                        _ => None,
+                    };
+                    if let Some(layout) = self
+                        .soa_slice_layout(cur_ty)
+                        .or_else(|| self.soa_array_layout(cur_ty).map(|(l, _)| l))
+                    {
+                        from_soa_elem = Some((layout, Vec::new()));
+                        cur_ty = raw_elem.unwrap_or(layout.elem_ty);
+                    } else {
+                        from_soa_elem = None;
+                        cur_ty = raw_elem?;
+                    }
+                }
+                Proj::Subslice { .. } | Proj::Downcast { .. } => {}
+                Proj::Field { field, ty } => {
+                    if let Some((layout, mut sub_path)) = from_soa_elem.take() {
+                        if !self.table.is_zst(*ty) {
+                            if self
+                                .table
+                                .field(cur_ty, None, FieldIdx(*field))
+                                .is_some_and(|fd| matches!(fd.key, FieldKey::Transparent))
+                            {
+                                from_soa_elem = Some((layout, sub_path));
+                            } else if let Some(child) =
+                                layout.aggregate_at(&sub_path).and_then(|a| a.child(*field))
+                            {
+                                match child.kind {
+                                    crate::plan::soa_vec::SoaChildKind::Leaf { col_idx } => {
+                                        if layout.fields[col_idx].scalar.is_zero_niche_u32() {
+                                            landed = Some(SoaZeroNicheAccess::WholeOption);
+                                        }
+                                    }
+                                    crate::plan::soa_vec::SoaChildKind::Nested(_) => {
+                                        sub_path.push(*field);
+                                        from_soa_elem = Some((layout, sub_path));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    cur_ty = *ty;
+                }
+            }
+        }
+        landed
+    }
+
     pub(super) fn emit_deref_op(&mut self, pointer: ValueId, result: ValueId) -> Res<Expr> {
         if self.unboxed_map_key_cell(pointer).is_some() || self.is_by_value_opt_ref_unwrap(pointer)
         {
@@ -1195,20 +1830,47 @@ impl<'a> JsCx<'a> {
                 let text = text.to_owned();
                 return Ok(self.string_literal(&text));
             }
+            if self.ptr_world_of_val(Some(pointer)).is_world2_linear()
+                && crate::analysis::ptr_world::w2_byte_array_shape(self.table, result_ty).is_some()
+            {
+                let ptr_expr = self.expr_of(pointer)?;
+                return Ok(self.emit_world2_byte_array_read(ptr_expr, result_ty));
+            }
         }
         let walk = self.pointee_place(pointer)?;
         let expr = self.read_place(&walk.place);
-        if (walk.is_smi_u32()
-            || self.is_smi_u32_ptr(pointer)
-            || self.is_local_i32_u32_elem_ptr(pointer))
-            && !self.uses_i32_wrap(result)
-        {
-            Ok(jsast::u32_wrap(expr))
-        } else {
-            Ok(expr)
+        if walk.is_unboxed_string() || self.is_unboxed_string_borrow(pointer) {
+            return Ok(jsast::object_of(vec![("s", expr)]));
+        }
+        match self.soa_zero_niche_access(pointer) {
+            Some(SoaZeroNicheAccess::WholeOption) => {
+                Ok(super::super::soa::decode_zero_niche_u32(expr))
+            }
+            Some(SoaZeroNicheAccess::UnwrappedPayload) => {
+                if self.uses_i32_wrap(result) {
+                    Ok(expr)
+                } else {
+                    Ok(jsast::u32_wrap(expr))
+                }
+            }
+            None => {
+                if (walk.is_smi_u32()
+                    || self.is_smi_u32_ptr(pointer)
+                    || self.is_local_i32_u32_elem_ptr(pointer))
+                    && !self.uses_i32_wrap(result)
+                {
+                    Ok(jsast::u32_wrap(expr))
+                } else {
+                    Ok(expr)
+                }
+            }
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "dispatches SetField across SoA, flat-fields, flat-i64, POD, enum reprs, and ordinary structs"
+    )]
     pub(super) fn emit_set_field_stmts(
         &mut self,
         base: ValueId,
@@ -1235,7 +1897,10 @@ impl<'a> JsCx<'a> {
                     mires_object::jir::types::SpecializedEnumRepr::IntTag { fieldless: true }
                         | mires_object::jir::types::SpecializedEnumRepr::NullNiche { .. }
                         | mires_object::jir::types::SpecializedEnumRepr::SentinelNiche { .. }
+                        | mires_object::jir::types::SpecializedEnumRepr::ZeroNicheU32 { .. }
                         | mires_object::jir::types::SpecializedEnumRepr::ErrBox { .. }
+                        | mires_object::jir::types::SpecializedEnumRepr::TypeofUnion(_)
+                        | mires_object::jir::types::SpecializedEnumRepr::TaggedInt(_)
                 ))
             )
         {
@@ -1250,6 +1915,17 @@ impl<'a> JsCx<'a> {
             // Nothing to store; the value is a JS value with no effect to keep.
             let _ = self.expr_of(v)?;
             return Ok(Vec::new());
+        }
+        if matches!(
+            table.enum_repr(table.peeled(base_ty)),
+            Some(EnumRepr::Specialized(
+                mires_object::jir::types::SpecializedEnumRepr::TaggedInt(_)
+            ))
+        ) {
+            return Err(decline(
+                OpClass::Place,
+                "direct SetField on packed TaggedInt enum payload",
+            ));
         }
         if matches!(descriptor.key, FieldKey::Transparent)
             && self.is_i64_pair_value(base)
@@ -1297,6 +1973,8 @@ impl<'a> JsCx<'a> {
                             let col = &layout.fields[col_idx];
                             let rhs = if col.scalar.is_bool() {
                                 super::super::soa::encode_bool(val)
+                            } else if col.scalar.is_zero_niche_u32() {
+                                super::super::soa::encode_zero_niche_u32(val)
                             } else {
                                 val
                             };
@@ -1406,6 +2084,52 @@ impl<'a> JsCx<'a> {
                 };
             }
         }
+        if variant.is_none() && !matches!(descriptor.key, FieldKey::Transparent) {
+            if let Some(flat_field) = self
+                .flat_fields_plan()
+                .and_then(|p| p.struct_layout(table, base_ty))
+                .and_then(|l| l.field(field))
+                .cloned()
+            {
+                match flat_field {
+                    crate::plan::flat_fields::FlatStructField::FlatArray { prefix, .. }
+                    | crate::plan::flat_fields::FlatStructField::FlatStruct { prefix, .. } => {
+                        let base_expr = self.expr_of(base)?;
+                        let val_expr = self.expr_of(v)?;
+                        let mut stmts = if self.originates_from_raw_deref(base)? {
+                            self.raw_slot_parent_init_guards(&base_expr)
+                        } else {
+                            Vec::new()
+                        };
+                        stmts.extend(self.write_flat_fields_sub_stmts(
+                            base_expr,
+                            &prefix,
+                            descriptor.ty,
+                            val_expr,
+                            self.flat_fields_plan(),
+                        )?);
+                        return Ok(stmts);
+                    }
+                    crate::plan::flat_fields::FlatStructField::UnboxedString { key, .. } => {
+                        let base_expr = self.expr_of(base)?;
+                        let val_expr = Self::unwrap_native_string_expr(self.expr_of(v)?);
+                        let target = JsPlace::Field {
+                            base: base_expr,
+                            name: key,
+                        };
+                        let mut stmts = if self.originates_from_raw_deref(base)? {
+                            self.raw_slot_field_init_guards(&target)
+                        } else {
+                            Vec::new()
+                        };
+                        stmts.extend(self.write_place(target, descriptor.ty, val_expr)?);
+                        return Ok(stmts);
+                    }
+                    crate::plan::flat_fields::FlatStructField::Zst
+                    | crate::plan::flat_fields::FlatStructField::Direct { .. } => {}
+                }
+            }
+        }
         if variant.is_none() {
             if let Some((key_lo, key_hi, _)) = self.split_i64_field_keys_for(base_ty, field) {
                 let mut stmts = Vec::new();
@@ -1426,7 +2150,7 @@ impl<'a> JsCx<'a> {
             descriptor.key,
         ));
         let mut stmts = if self.originates_from_raw_deref(base)? {
-            raw_slot_field_init_guards(&target)
+            self.raw_slot_field_init_guards(&target)
         } else {
             Vec::new()
         };
@@ -1465,6 +2189,15 @@ impl<'a> JsCx<'a> {
         {
             return Ok(Vec::new());
         }
+        if self.ptr_world_of_val(Some(pointer)).is_world2_linear() {
+            if let Ok(val_ty) = self.ty_of(v) {
+                if crate::analysis::ptr_world::w2_byte_array_shape(self.table, val_ty).is_some() {
+                    let ptr_expr = self.expr_of(pointer)?;
+                    let val_expr = self.expr_of(v)?;
+                    return Ok(self.emit_world2_byte_array_write(ptr_expr, val_ty, val_expr));
+                }
+            }
+        }
         let inline_whole_indirect_borrow = self.is_inline(pointer)
             && matches!(
                 self.def_of(pointer),
@@ -1490,12 +2223,21 @@ impl<'a> JsCx<'a> {
             self.emit_assign_split_i64_field_pair(&mut stmts, base, key_lo, key_hi, pair);
             return Ok(stmts);
         }
-        let value = if walk.is_smi_u32() || self.is_smi_u32_ptr(pointer) {
-            self.word32_of(v)?.into_expr()
-        } else if let Some(bits) = self.modular_ta_write_bits(pointer) {
-            self.expr_for_modular_ta_store(v, bits)?
-        } else {
-            self.expr_of(v)?
+        let value = match self.soa_zero_niche_access(pointer) {
+            Some(SoaZeroNicheAccess::WholeOption) => {
+                let raw = self.expr_of(v)?;
+                super::super::soa::encode_zero_niche_u32(raw)
+            }
+            Some(SoaZeroNicheAccess::UnwrappedPayload) => self.word32_of(v)?.into_expr(),
+            None => {
+                if walk.is_smi_u32() || self.is_smi_u32_ptr(pointer) {
+                    self.word32_of(v)?.into_expr()
+                } else if let Some(bits) = self.modular_ta_write_bits(pointer) {
+                    self.expr_for_modular_ta_store(v, bits)?
+                } else {
+                    self.expr_of(v)?
+                }
+            }
         };
         if inline_whole_indirect_borrow
             && self.table.is_indirect(walk.ty)
@@ -1510,13 +2252,162 @@ impl<'a> JsCx<'a> {
             let target = self.read_place(&walk.place);
             return self.overwrite_indirect(walk.ty, target, value);
         }
-        let mut stmts = if self.store_through_derefs_raw_pointer(pointer)? {
-            raw_slot_field_init_guards(&walk.place)
+        let raw_deref = self.store_through_derefs_raw_pointer(pointer)?;
+        let mut stmts = if raw_deref {
+            self.raw_slot_field_init_guards(&walk.place)
         } else {
             Vec::new()
         };
+        if raw_deref && self.table.is_indirect(walk.ty) {
+            match walk.place {
+                super::super::place::JsPlace::Elem { base, index } => {
+                    stmts.extend(self.write_indirect(
+                        walk.ty,
+                        super::super::ptr::IndirectDest::Slot {
+                            base,
+                            key: super::super::ptr::SlotKey::Index(index),
+                        },
+                        value,
+                    )?);
+                    return Ok(stmts);
+                }
+                super::super::place::JsPlace::Field { base, name } => {
+                    stmts.extend(self.write_indirect(
+                        walk.ty,
+                        super::super::ptr::IndirectDest::Slot {
+                            base,
+                            key: super::super::ptr::SlotKey::Field(name),
+                        },
+                        value,
+                    )?);
+                    return Ok(stmts);
+                }
+                other => {
+                    stmts.extend(self.write_place(other, walk.ty, value)?);
+                    return Ok(stmts);
+                }
+            }
+        }
         stmts.extend(self.write_place(walk.place, walk.ty, value)?);
         Ok(stmts)
+    }
+
+    /// Loads a fixed-size byte array (`[u8; N]`, `[i8; N]`, or transparent `MaybeUninit` wrapper)
+    /// from a `World2Linear` numeric address as a fresh unaliased copy.
+    pub(in super::super) fn emit_world2_byte_array_read(
+        &mut self,
+        pointer: Expr,
+        pointee_ty: TypeId,
+    ) -> Expr {
+        let Some((signed, len)) =
+            crate::analysis::ptr_world::w2_byte_array_shape(self.table, pointee_ty)
+        else {
+            unreachable!("emit_world2_byte_array_read called for non-byte-array type");
+        };
+        let view_helper = if signed {
+            ShimHelper::W2I8
+        } else {
+            ShimHelper::W2U8
+        };
+        let (setup, off) = self.reread(
+            jsast::binary(BinOp::BitAnd, pointer, jsast::num(0x7fff_ffff_u32)),
+            &[],
+        );
+        let peeled = self.table.peeled(pointee_ty);
+        if let Some(layout) = self
+            .flat_fields_plan()
+            .and_then(|p| p.standalone_array(self.table, peeled))
+        {
+            let fields = layout
+                .keys
+                .iter()
+                .enumerate()
+                .map(|(i, key)| {
+                    let idx = if i == 0 {
+                        off.clone()
+                    } else {
+                        jsast::binary(BinOp::Add, off.clone(), jsast::num(i as f64))
+                    };
+                    (
+                        key.clone(),
+                        jsast::index(jsast::member(jsast::id("__rt"), view_helper.name()), idx),
+                    )
+                })
+                .collect();
+            return super::super::ptr::sequenced(setup, jsast::object(fields));
+        }
+        let slice = jsast::method_call(
+            jsast::member(jsast::id("__rt"), view_helper.name()),
+            "slice",
+            vec![
+                off.clone(),
+                jsast::binary(BinOp::Add, off, jsast::num(len as f64)),
+            ],
+        );
+        super::super::ptr::sequenced(setup, slice)
+    }
+
+    /// Stores a fixed-size byte array (`[u8; N]`, `[i8; N]`, or transparent `MaybeUninit` wrapper)
+    /// into a `World2Linear` numeric address, treating `undefined` (`MaybeUninit::uninit()`) as a
+    /// no-op just like `__rt.write_array`.
+    pub(in super::super) fn emit_world2_byte_array_write(
+        &mut self,
+        pointer: Expr,
+        pointee_ty: TypeId,
+        value: Expr,
+    ) -> Vec<Stmt> {
+        let Some((signed, _len)) =
+            crate::analysis::ptr_world::w2_byte_array_shape(self.table, pointee_ty)
+        else {
+            unreachable!("emit_world2_byte_array_write called for non-byte-array type");
+        };
+        let view_helper = if signed {
+            ShimHelper::W2I8
+        } else {
+            ShimHelper::W2U8
+        };
+        let mut stmts = Vec::new();
+        let off = self.bind_temp_if_needed(
+            jsast::binary(BinOp::BitAnd, pointer, jsast::num(0x7fff_ffff_u32)),
+            &mut stmts,
+        );
+        let val = self.bind_temp_if_needed(value, &mut stmts);
+        let peeled = self.table.peeled(pointee_ty);
+        let body = if let Some(layout) = self
+            .flat_fields_plan()
+            .and_then(|p| p.standalone_array(self.table, peeled))
+        {
+            layout
+                .keys
+                .iter()
+                .enumerate()
+                .map(|(i, key)| {
+                    let idx = if i == 0 {
+                        off.clone()
+                    } else {
+                        jsast::binary(BinOp::Add, off.clone(), jsast::num(i as f64))
+                    };
+                    jsast::assign_stmt(
+                        jsast::AssignTarget::index(
+                            jsast::member(jsast::id("__rt"), view_helper.name()),
+                            idx,
+                        ),
+                        jsast::member(val.clone(), key),
+                    )
+                })
+                .collect()
+        } else {
+            vec![jsast::expr_stmt(jsast::method_call(
+                jsast::member(jsast::id("__rt"), view_helper.name()),
+                "set",
+                vec![val.clone(), off],
+            ))]
+        };
+        stmts.push(jsast::if_(
+            jsast::binary(BinOp::StrictNe, val, jsast::undefined()),
+            body,
+        ));
+        stmts
     }
 
     fn store_through_derefs_raw_pointer(&self, pointer: ValueId) -> Res<bool> {
@@ -1775,6 +2666,7 @@ impl<'a> JsCx<'a> {
                 },
                 ty,
                 meta: super::super::place::PlaceMeta::Plain,
+                unboxed_string: false,
             });
         }
         if let Some(binding) = self.state.soa_binding(pointer).cloned() {
@@ -1803,6 +2695,7 @@ impl<'a> JsCx<'a> {
                 place,
                 ty,
                 meta: super::super::place::PlaceMeta::Plain,
+                unboxed_string: false,
             });
         }
         if self.is_inline(pointer) {
@@ -1823,9 +2716,77 @@ impl<'a> JsCx<'a> {
                     ..
                 }) = self.def_of(pointer)
                 {
-                    return self.walk_place(root, path);
+                    let mut eff_root = *root;
+                    let mut eff_path_owned: Option<Vec<Proj>> = None;
+                    for _ in 0..8 {
+                        let cur_path = eff_path_owned.as_deref().unwrap_or(path);
+                        let (Root::Value(v), Some(Proj::Deref)) = (eff_root, cur_path.first())
+                        else {
+                            break;
+                        };
+                        if !self.is_inline(v)
+                            || self.state.has_soa_elem_or_sub(v)
+                            || self.is_inline_soa_view(v)
+                        {
+                            break;
+                        }
+                        let Ok(v_ty) = self.ty_of(v) else {
+                            break;
+                        };
+                        let Some(pt) = value::pointee_of(self.table, v_ty) else {
+                            break;
+                        };
+                        let pt_peeled = self.table.peeled(pt);
+                        let can_unfold = self.table.get(pt_peeled).is_some_and(|d| {
+                            d.layout.is_sized()
+                                && !matches!(
+                                    d.kind,
+                                    TypeKind::Dynamic { .. } | TypeKind::Slice(_) | TypeKind::Str
+                                )
+                        }) && self.table.unsized_tail(pt_peeled).is_none()
+                            && self.soa_layout(pt).is_none();
+                        if !can_unfold {
+                            break;
+                        }
+                        let Some(Op {
+                            kind:
+                                OpKind::BorrowView {
+                                    root: inner_root,
+                                    path: inner_path,
+                                    ..
+                                }
+                                | OpKind::RawView {
+                                    root: inner_root,
+                                    path: inner_path,
+                                    ..
+                                },
+                            ..
+                        }) = self.def_of(v)
+                        else {
+                            break;
+                        };
+                        let mut combined = inner_path.clone();
+                        combined.extend_from_slice(&cur_path[1..]);
+                        eff_root = *inner_root;
+                        eff_path_owned = Some(combined);
+                    }
+                    let eff_path = eff_path_owned.as_deref().unwrap_or(path);
+                    return self.walk_place(&eff_root, eff_path);
                 }
             }
+        }
+        if let Some((prefix, sub_ty)) = self.resolve_flat_fields_sub_ref(pointer) {
+            let base = self.expr_of(pointer)?;
+            return Ok(super::super::place::Walk {
+                place: JsPlace::FlatFieldsSub {
+                    base,
+                    prefix,
+                    ty: sub_ty,
+                },
+                ty: sub_ty,
+                meta: super::super::place::PlaceMeta::Plain,
+                unboxed_string: false,
+            });
         }
         if self.is_direct_ref_copy_cast(pointer) && !self.is_soa_ptr(pointer) {
             let ty = self.ty_of(pointer)?;
@@ -1839,6 +2800,7 @@ impl<'a> JsCx<'a> {
                     } else {
                         super::super::place::PlaceMeta::Plain
                     },
+                    unboxed_string: false,
                 });
             }
         }
@@ -2244,88 +3206,1521 @@ fn compute_pod_flat_alias_fields(
         .collect()
 }
 
-/// Guards field-by-field initialization through a raw pointer into an uninitialized heap/stack slot
-/// (e.g. `Arc::new_uninit_in(CustomAlloc)` where an oversized allocation leaves `p.$b[p.$o]`
-/// `undefined` until the first `(&raw mut (*p).field).write(...)`).
-pub(in crate::lower::js) fn raw_slot_parent_init_guards(parent: &Expr) -> Vec<Stmt> {
-    let mut cur: &Expr = parent;
-    let mut nested_keys: Vec<String> = Vec::new();
-    while let Expr::Member(inner, key) = cur {
-        nested_keys.push(key.clone());
-        cur = inner.as_ref();
-    }
-    let Expr::Index(buf, off) = cur else {
-        return Vec::new();
-    };
-    let (Expr::Member(p1, b_key), Expr::Member(p2, o_key)) = (buf.as_ref(), off.as_ref()) else {
-        return Vec::new();
-    };
-    if b_key != ptr::BUF || o_key != ptr::OFF || !matches!(p1.as_ref(), Expr::Ident(_)) || p1 != p2
-    {
-        return Vec::new();
-    }
+fn is_uninit_or_union_ty(table: &TypeTable, ty: TypeId) -> bool {
+    let peeled = table.peeled(ty);
+    table.crosses_transparent_union(ty)
+        || table.crosses_transparent_union(peeled)
+        || matches!(
+            value::kind(table, peeled),
+            Some(TypeKind::Adt {
+                kind: AdtKind::Union { .. } | AdtKind::Opaque,
+                ..
+            })
+        )
+}
 
-    let mut stmts = Vec::with_capacity(1 + nested_keys.len());
-    let slot_expr = cur.clone();
-    stmts.push(jsast::if_(
-        jsast::binary(BinOp::StrictEq, slot_expr.clone(), jsast::undefined()),
-        vec![jsast::expr_stmt(shim_call(
-            ShimHelper::Put,
-            vec![
-                buf.as_ref().clone(),
-                off.as_ref().clone(),
-                jsast::object(Vec::new()),
-            ],
-        ))],
-    ));
+fn is_enum_ty(table: &TypeTable, ty: TypeId) -> bool {
+    matches!(
+        value::kind(table, table.peeled(ty)),
+        Some(TypeKind::Adt {
+            kind: AdtKind::Enum { .. },
+            ..
+        })
+    )
+}
 
-    let mut parent = slot_expr;
-    for key in nested_keys.into_iter().rev() {
-        parent = jsast::member(parent, key);
-        if let Ok(target) = jsast::AssignTarget::try_from_expr(parent.clone()) {
-            stmts.push(jsast::if_(
-                jsast::binary(BinOp::StrictEq, parent.clone(), jsast::undefined()),
-                vec![jsast::assign_stmt(target, jsast::object(Vec::new()))],
-            ));
+fn is_atomic_load_or_rmw_intrinsic(name: &str) -> bool {
+    matches!(
+        name,
+        "read_via_copy" | "volatile_load" | "unaligned_volatile_load"
+    ) || [
+        "atomic_load",
+        "atomic_xadd",
+        "atomic_xsub",
+        "atomic_xchg",
+        "atomic_and",
+        "atomic_nand",
+        "atomic_or",
+        "atomic_xor",
+        "atomic_max",
+        "atomic_min",
+        "atomic_umax",
+        "atomic_umin",
+        "atomic_cxchg",
+        "atomic_cxchgweak",
+    ]
+    .iter()
+    .any(|prefix| {
+        name == *prefix
+            || name
+                .strip_prefix(prefix)
+                .is_some_and(|s| s.starts_with('_'))
+    })
+}
+
+fn is_raw_store_intrinsic(name: &str) -> bool {
+    matches!(
+        name,
+        "write_via_move" | "volatile_store" | "unaligned_volatile_store" | "nontemporal_store"
+    ) || name == "atomic_store"
+        || name.starts_with("atomic_store_")
+}
+
+fn match_slot_prefix_depth(keys: &[String], include_leaf: bool, nested_keys: &[String]) -> usize {
+    if keys.is_empty() {
+        return 0;
+    }
+    let mut depth = 1usize;
+    let limit = if include_leaf {
+        keys.len()
+    } else {
+        keys.len() - 1
+    };
+    for i in 0..limit.min(nested_keys.len()) {
+        if keys[i] == nested_keys[i] {
+            depth += 1;
+        } else {
+            break;
         }
     }
-    stmts
+    depth
 }
 
-pub(in crate::lower::js) fn raw_slot_field_init_guards_expr(expr: &Expr) -> Vec<Stmt> {
-    match expr {
-        Expr::Member(parent, _) => raw_slot_parent_init_guards(parent.as_ref()),
-        _ => Vec::new(),
+impl<'a> JsCx<'a> {
+    fn single_pred_of(&mut self, bb: RBlockId) -> Option<RBlockId> {
+        let blocks = &self.env.func.blocks;
+        let preds = self.state.single_preds.get_or_insert_with(|| {
+            let n = blocks.len();
+            let mut pred: IndexVec<RBlockId, Option<RBlockId>> = IndexVec::from_elem(None, n);
+            let mut multi = IndexVec::from_elem(false, n);
+            if n > 0 {
+                // Entry block has an implicit function-entry predecessor.
+                multi[RBlockId(0)] = true;
+            }
+            for (bi, blk) in blocks.iter_enumerated() {
+                blk.term.for_each_succ(|succ| {
+                    if let Some(m) = multi.get_mut(succ) {
+                        if *m {
+                            return;
+                        }
+                        if let Some(prev) = pred[succ] {
+                            if prev != bi {
+                                *m = true;
+                                pred[succ] = None;
+                            }
+                        } else {
+                            pred[succ] = Some(bi);
+                        }
+                    }
+                });
+            }
+            pred
+        });
+        preds.get(bb).copied().flatten()
     }
-}
 
-fn raw_slot_field_init_guards(place: &JsPlace) -> Vec<Stmt> {
-    let parent: &Expr = match place {
-        JsPlace::Field { base, .. } => base,
-        JsPlace::Deref(Expr::Member(parent, _)) => parent.as_ref(),
-        JsPlace::Slot { pointer, .. } => {
-            let tail = match pointer {
-                Expr::Seq(items) => items.last().unwrap_or(pointer),
-                other => other,
+    fn canon_raw_slot_ptr(&self, mut v: ValueId) -> ValueId {
+        for _ in 0..16 {
+            let Some(def) = self.def_of(v) else {
+                break;
             };
-            let Expr::Object(entries) = tail else {
-                return Vec::new();
+            match &def.kind {
+                OpKind::Copy(src)
+                | OpKind::Move(src)
+                | OpKind::Cast {
+                    kind: CastKind::Subtype,
+                    v: src,
+                    ..
+                } => v = *src,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Transmute,
+                    v: src,
+                    from,
+                    to,
+                } if value::pointee_of(self.table, self.table.peeled(*from))
+                    .zip(value::pointee_of(self.table, self.table.peeled(*to)))
+                    .is_some_and(|(fp, tp)| self.table.peeled(fp) == self.table.peeled(tp)) =>
+                {
+                    v = *src;
+                }
+                OpKind::Field {
+                    base,
+                    variant,
+                    field,
+                } if self.ty_of(*base).ok().is_some_and(|bty| {
+                    self.table
+                        .field(bty, variant.map(VariantIdx), FieldIdx(*field))
+                        .is_some_and(|f| f.key == FieldKey::Transparent)
+                }) =>
+                {
+                    v = *base;
+                }
+                OpKind::Aggregate {
+                    ty,
+                    active_field: None,
+                    fields,
+                    ..
+                } => {
+                    if let Some(fv) = self
+                        .table
+                        .transparent_field(*ty)
+                        .and_then(|tf| fields.get(tf.field.0 as usize))
+                    {
+                        v = *fv;
+                    } else {
+                        break;
+                    }
+                }
+                OpKind::BorrowView {
+                    root: Root::Value(src),
+                    path,
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Value(src),
+                    path,
+                    ..
+                } if path.is_empty() || matches!(path.as_slice(), [Proj::Deref]) => {
+                    v = *src;
+                }
+                _ => break,
+            }
+        }
+        v
+    }
+
+    /// If `v` originates from a safe Rust reference (`TypeKind::Reference`) to a non-union pointee,
+    /// returns how many prefix levels (`1` for `p.$b[p.$o]`, plus each traversed non-union struct
+    /// field in `nested_keys`) are guaranteed initialized by Rust's reference validity invariant.
+    fn safe_ref_initialized_depth(&self, mut v: ValueId, nested_keys: &[String]) -> usize {
+        for _ in 0..16 {
+            let Ok(ty) = self.ty_of(v) else {
+                return 0;
             };
-            let mut buf = None;
-            let mut is_named_field = false;
-            for (k, v) in entries {
-                if k == ptr::BUF {
-                    buf = Some(v);
-                } else if k == ptr::OFF && matches!(v, Expr::Str(_)) {
-                    is_named_field = true;
+            if let Some(TypeKind::Reference { pointee, .. }) =
+                value::kind(self.table, self.table.peeled(ty))
+            {
+                let mut cur_ty = *pointee;
+                if is_uninit_or_union_ty(self.table, cur_ty) {
+                    return 0;
+                }
+                let mut depth = 1usize;
+                for key in nested_keys {
+                    let Some(TypeKind::Adt {
+                        kind: AdtKind::Struct { fields, .. },
+                        ..
+                    }) = value::kind(self.table, self.table.peeled(cur_ty))
+                    else {
+                        break;
+                    };
+                    let Some(field) = fields.iter().find(|f| {
+                        value::key_name(self.interns, f.key).as_deref() == Some(key.as_str())
+                    }) else {
+                        break;
+                    };
+                    if is_uninit_or_union_ty(self.table, field.ty) {
+                        break;
+                    }
+                    depth += 1;
+                    cur_ty = field.ty;
+                }
+                return depth;
+            }
+            let Some(def) = self.def_of(v) else {
+                return 0;
+            };
+            match &def.kind {
+                OpKind::Copy(src)
+                | OpKind::Move(src)
+                | OpKind::Cast {
+                    kind: CastKind::Subtype,
+                    v: src,
+                    ..
+                } => v = *src,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr | CastKind::PointerCoercion,
+                    v: src,
+                    from,
+                    to,
+                } if value::pointee_of(self.table, *from)
+                    .zip(value::pointee_of(self.table, *to))
+                    .is_some_and(|(fp, tp)| {
+                        !is_uninit_or_union_ty(self.table, fp)
+                            && self.table.peeled(fp) == self.table.peeled(tp)
+                    }) =>
+                {
+                    v = *src;
+                }
+                OpKind::BorrowView {
+                    root: Root::Value(src),
+                    path,
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Value(src),
+                    path,
+                    ..
+                } if path.is_empty() || matches!(path.as_slice(), [Proj::Deref]) => {
+                    v = *src;
+                }
+                _ => return 0,
+            }
+        }
+        0
+    }
+
+    /// Traces a field-view pointer (`BorrowView`/`RawView` with `[Deref, Field+, ...]`) back to
+    /// `(canonical_root_ptr, field_keys_outer_to_inner, leaf_pointee_ty)`.
+    fn extract_view_field_chain(&self, mut ptr: ValueId) -> Option<(ValueId, Vec<String>, TypeId)> {
+        let leaf_ty = value::pointee_of(self.table, self.ty_of(ptr).ok()?)?;
+        let mut rev_keys: Vec<String> = Vec::new();
+        for _ in 0..16 {
+            let Some(def) = self.def_of(ptr) else {
+                break;
+            };
+            match &def.kind {
+                OpKind::Copy(src)
+                | OpKind::Move(src)
+                | OpKind::Cast {
+                    kind: CastKind::Subtype,
+                    v: src,
+                    ..
+                } => ptr = *src,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr | CastKind::PointerCoercion,
+                    v: src,
+                    from,
+                    to,
+                } if value::pointee_of(self.table, *from)
+                    .zip(value::pointee_of(self.table, *to))
+                    .is_some_and(|(fp, tp)| self.table.peeled(fp) == self.table.peeled(tp)) =>
+                {
+                    ptr = *src;
+                }
+                OpKind::BorrowView {
+                    root: Root::Value(src),
+                    path,
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Value(src),
+                    path,
+                    ..
+                } => {
+                    if path.is_empty() {
+                        ptr = *src;
+                        continue;
+                    }
+                    if path.first() != Some(&Proj::Deref) {
+                        return None;
+                    }
+                    let mut cur_ty = value::pointee_of(self.table, self.ty_of(*src).ok()?)?;
+                    let mut variant: Option<u32> = None;
+                    let mut local_keys: Vec<String> = Vec::new();
+                    for step in &path[1..] {
+                        match *step {
+                            Proj::Downcast { variant: v } => variant = Some(v),
+                            Proj::Field { field, ty } => {
+                                let desc = self.table.field(
+                                    cur_ty,
+                                    variant.map(VariantIdx),
+                                    FieldIdx(field),
+                                )?;
+                                if desc.key != FieldKey::Transparent {
+                                    local_keys.push(value::key_name(self.interns, desc.key)?);
+                                }
+                                cur_ty = ty;
+                                variant = None;
+                            }
+                            Proj::Deref
+                            | Proj::Index(_)
+                            | Proj::ConstantIndex { .. }
+                            | Proj::Subslice { .. } => return None,
+                        }
+                    }
+                    for k in local_keys.into_iter().rev() {
+                        rev_keys.push(k);
+                    }
+                    ptr = *src;
+                }
+                _ => break,
+            }
+        }
+        if rev_keys.is_empty() {
+            return None;
+        }
+        rev_keys.reverse();
+        Some((self.canon_raw_slot_ptr(ptr), rev_keys, leaf_ty))
+    }
+
+    /// Traces `OpKind::Field` / `OpKind::SetField` chained onto `OpKind::Deref(ptr)` back to
+    /// `(canonical_root_ptr, field_keys_outer_to_inner, leaf_field_ty)`.
+    fn extract_field_op_chain(
+        &self,
+        mut base: ValueId,
+        leaf_variant: Option<u32>,
+        leaf_field: u32,
+    ) -> Option<(ValueId, Vec<String>, TypeId)> {
+        let base_ty = self.ty_of(base).ok()?;
+        let leaf_desc =
+            self.table
+                .field(base_ty, leaf_variant.map(VariantIdx), FieldIdx(leaf_field))?;
+        let leaf_ty = leaf_desc.ty;
+        let mut rev_keys: Vec<String> = Vec::new();
+        if leaf_desc.key != FieldKey::Transparent {
+            rev_keys.push(value::key_name(self.interns, leaf_desc.key)?);
+        }
+        for _ in 0..16 {
+            let def = self.def_of(base)?;
+            match &def.kind {
+                OpKind::Copy(src) | OpKind::Move(src) => base = *src,
+                OpKind::Field {
+                    base: inner,
+                    variant,
+                    field,
+                } => {
+                    let inner_ty = self.ty_of(*inner).ok()?;
+                    let desc =
+                        self.table
+                            .field(inner_ty, variant.map(VariantIdx), FieldIdx(*field))?;
+                    if desc.key != FieldKey::Transparent {
+                        rev_keys.push(value::key_name(self.interns, desc.key)?);
+                    }
+                    base = *inner;
+                }
+                OpKind::Deref(ptr) => {
+                    let root =
+                        if let Some((v_root, v_keys, _)) = self.extract_view_field_chain(*ptr) {
+                            for k in v_keys.into_iter().rev() {
+                                rev_keys.push(k);
+                            }
+                            v_root
+                        } else {
+                            self.canon_raw_slot_ptr(*ptr)
+                        };
+                    if rev_keys.is_empty() {
+                        return None;
+                    }
+                    rev_keys.reverse();
+                    return Some((root, rev_keys, leaf_ty));
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn op_proves_slot_prefix_depth(
+        &self,
+        op: &Op,
+        target_root: ValueId,
+        nested_keys: &[String],
+    ) -> usize {
+        match &op.kind {
+            OpKind::Field {
+                base,
+                variant,
+                field,
+            } => self
+                .extract_field_op_chain(*base, *variant, *field)
+                .filter(|(root, _, leaf_ty)| {
+                    *root == target_root
+                        && !self.table.is_zst(*leaf_ty)
+                        && !is_uninit_or_union_ty(self.table, *leaf_ty)
+                })
+                .map_or(0, |(_, keys, _)| {
+                    match_slot_prefix_depth(&keys, false, nested_keys)
+                }),
+            OpKind::SetField {
+                base,
+                variant,
+                field,
+                ..
+            } => self
+                .extract_field_op_chain(*base, *variant, *field)
+                .filter(|(root, _, leaf_ty)| *root == target_root && !self.table.is_zst(*leaf_ty))
+                .map_or(0, |(_, keys, leaf_ty)| {
+                    match_slot_prefix_depth(
+                        &keys,
+                        !is_uninit_or_union_ty(self.table, leaf_ty)
+                            && !is_enum_ty(self.table, leaf_ty),
+                        nested_keys,
+                    )
+                }),
+            OpKind::Deref(ptr) => self
+                .extract_view_field_chain(*ptr)
+                .filter(|(root, _, leaf_ty)| {
+                    *root == target_root
+                        && !self.table.is_zst(*leaf_ty)
+                        && !is_uninit_or_union_ty(self.table, *leaf_ty)
+                })
+                .map_or(0, |(_, keys, _)| {
+                    match_slot_prefix_depth(&keys, false, nested_keys)
+                }),
+            OpKind::StoreThrough { ptr, .. } => self
+                .extract_view_field_chain(*ptr)
+                .filter(|(root, _, leaf_ty)| *root == target_root && !self.table.is_zst(*leaf_ty))
+                .map_or(0, |(_, keys, leaf_ty)| {
+                    match_slot_prefix_depth(
+                        &keys,
+                        !is_uninit_or_union_ty(self.table, leaf_ty)
+                            && !is_enum_ty(self.table, leaf_ty),
+                        nested_keys,
+                    )
+                }),
+            OpKind::Intrinsic { name, args, .. } => {
+                let Some(&arg0) = args.first() else {
+                    return 0;
+                };
+                let Some(n) = self.interns.str(*name) else {
+                    return 0;
+                };
+                if is_atomic_load_or_rmw_intrinsic(n) {
+                    self.extract_view_field_chain(arg0)
+                        .filter(|(root, _, leaf_ty)| {
+                            *root == target_root
+                                && !self.table.is_zst(*leaf_ty)
+                                && !is_uninit_or_union_ty(self.table, *leaf_ty)
+                        })
+                        .map_or(0, |(_, keys, _)| {
+                            match_slot_prefix_depth(&keys, false, nested_keys)
+                        })
+                } else if is_raw_store_intrinsic(n) {
+                    self.extract_view_field_chain(arg0)
+                        .filter(|(root, _, leaf_ty)| {
+                            *root == target_root && !self.table.is_zst(*leaf_ty)
+                        })
+                        .map_or(0, |(_, keys, leaf_ty)| {
+                            match_slot_prefix_depth(
+                                &keys,
+                                !is_uninit_or_union_ty(self.table, leaf_ty)
+                                    && !is_enum_ty(self.table, leaf_ty),
+                                nested_keys,
+                            )
+                        })
+                } else {
+                    0
                 }
             }
-            match (buf, is_named_field) {
-                (Some(b), true) => b,
-                _ => return Vec::new(),
+            _ => 0,
+        }
+    }
+
+    fn op_may_clobber_raw_slot_init(&self, op: &Op, target_root: ValueId) -> bool {
+        match &op.kind {
+            OpKind::Call { .. } | OpKind::Host { .. } | OpKind::NativeMap(_) => true,
+            OpKind::Drop { glue, .. } => !matches!(glue, DropGlue::None),
+            OpKind::StoreThrough { ptr, .. } => {
+                !self
+                    .extract_view_field_chain(*ptr)
+                    .is_some_and(|(root, _, leaf_ty)| {
+                        root == target_root
+                            && !is_uninit_or_union_ty(self.table, leaf_ty)
+                            && !is_enum_ty(self.table, leaf_ty)
+                    })
+            }
+            OpKind::SetField {
+                base,
+                variant,
+                field,
+                ..
+            } => self
+                .ty_of(*base)
+                .ok()
+                .and_then(|bty| {
+                    self.table
+                        .field(bty, variant.map(VariantIdx), FieldIdx(*field))
+                })
+                .is_none_or(|f| {
+                    is_uninit_or_union_ty(self.table, f.ty) || is_enum_ty(self.table, f.ty)
+                }),
+            OpKind::CellStore { cell, .. } => self.cell_ty(*cell).map_or(true, |ty| {
+                is_uninit_or_union_ty(self.table, ty) || is_enum_ty(self.table, ty)
+            }),
+            OpKind::Intrinsic { name, args, .. } => {
+                let Some(n) = self.interns.str(*name) else {
+                    return true;
+                };
+                if matches!(
+                    n,
+                    "likely"
+                        | "unlikely"
+                        | "black_box"
+                        | "assume"
+                        | "forget"
+                        | "needs_drop"
+                        | "size_of_val"
+                        | "align_of_val"
+                        | "discriminant_value"
+                        | "read_via_copy"
+                        | "volatile_load"
+                        | "unaligned_volatile_load"
+                        | "ctlz"
+                        | "cttz"
+                        | "ctpop"
+                        | "bswap"
+                        | "bitreverse"
+                        | "add_with_overflow"
+                        | "sub_with_overflow"
+                        | "mul_with_overflow"
+                ) || n == "atomic_load"
+                    || n.starts_with("atomic_load_")
+                {
+                    false
+                } else if is_raw_store_intrinsic(n) {
+                    !args
+                        .first()
+                        .and_then(|&a| self.extract_view_field_chain(a))
+                        .is_some_and(|(root, _, leaf_ty)| {
+                            root == target_root
+                                && !is_uninit_or_union_ty(self.table, leaf_ty)
+                                && !is_enum_ty(self.table, leaf_ty)
+                        })
+                } else {
+                    true
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Computes how many prefix levels of `p.$b[p.$o](.k1)(.k2)...` are already guaranteed
+    /// initialized (non-`undefined`) at the current op location:
+    /// 1. Safe Rust non-union references (`&T` / `&mut T`) are always initialized by Rust validity.
+    /// 2. Raw pointers whose field was already read (or guarded/written) earlier in the same basic
+    ///    block or along a clobber-free single-predecessor dominator chain cannot be `undefined`.
+    fn proven_initialized_slot_prefix_depth(
+        &mut self,
+        p_name: &str,
+        nested_keys: &[String],
+    ) -> usize {
+        let Some(p_val) = self.unique_ssa_ident_value(p_name) else {
+            return 0;
+        };
+        let full_depth = 1 + nested_keys.len();
+        let mut best = self.safe_ref_initialized_depth(p_val, nested_keys);
+        if best >= full_depth {
+            return full_depth;
+        }
+        let Some((mut scan_bb, cur_oi)) = self.state.cur_op_loc else {
+            return best;
+        };
+        let target_root = self.canon_raw_slot_ptr(p_val);
+        let mut limit = (cur_oi as usize).min(self.func.blocks[scan_bb].plain_ops.len());
+        for _ in 0..8 {
+            let blk = &self.func.blocks[scan_bb];
+            let mut clobbered = false;
+            for prev in blk.plain_ops[..limit].iter().rev() {
+                let d = self.op_proves_slot_prefix_depth(prev, target_root, nested_keys);
+                if d > best {
+                    best = d;
+                    if best >= full_depth {
+                        return full_depth;
+                    }
+                }
+                if self.op_may_clobber_raw_slot_init(prev, target_root) {
+                    clobbered = true;
+                    break;
+                }
+            }
+            if clobbered || blk.params.contains(&target_root) || blk.params.contains(&p_val) {
+                break;
+            }
+            let Some(pred_bb) = self.single_pred_of(scan_bb) else {
+                break;
+            };
+            if pred_bb == scan_bb
+                || !matches!(
+                    self.func.blocks[pred_bb].term,
+                    RTerm::Goto(_) | RTerm::Switch { .. }
+                )
+            {
+                break;
+            }
+            scan_bb = pred_bb;
+            limit = self.func.blocks[scan_bb].plain_ops.len();
+        }
+        best
+    }
+
+    /// Guards field-by-field initialization through a raw pointer into an uninitialized heap/stack
+    /// slot (e.g. `Arc::new_uninit_in(CustomAlloc)` where an oversized allocation leaves
+    /// `p.$b[p.$o]` `undefined` until the first `(&raw mut (*p).field).write(...)`), while eliding
+    /// dead `_put` guards on safe non-union references and already-dereferenced raw pointers.
+    pub(in crate::lower::js) fn raw_slot_parent_init_guards(&mut self, parent: &Expr) -> Vec<Stmt> {
+        let mut cur: &Expr = parent;
+        let mut nested_keys: Vec<String> = Vec::new();
+        while let Expr::Member(inner, key) = cur {
+            nested_keys.push(key.clone());
+            cur = inner.as_ref();
+        }
+        let Expr::Index(buf, off) = cur else {
+            return Vec::new();
+        };
+        let (Expr::Member(p1, b_key), Expr::Member(p2, o_key)) = (buf.as_ref(), off.as_ref())
+        else {
+            return Vec::new();
+        };
+        let Expr::Ident(p_name) = p1.as_ref() else {
+            return Vec::new();
+        };
+        if b_key != ptr::BUF || o_key != ptr::OFF || p1 != p2 {
+            return Vec::new();
+        }
+
+        nested_keys.reverse();
+        let skip_depth = self.proven_initialized_slot_prefix_depth(p_name, &nested_keys);
+        if skip_depth > nested_keys.len() {
+            return Vec::new();
+        }
+
+        let mut stmts = Vec::with_capacity(1 + nested_keys.len());
+        let slot_expr = cur.clone();
+        if skip_depth == 0 {
+            stmts.push(jsast::if_(
+                jsast::binary(BinOp::StrictEq, slot_expr.clone(), jsast::undefined()),
+                vec![jsast::expr_stmt(shim_call(
+                    ShimHelper::Put,
+                    vec![
+                        buf.as_ref().clone(),
+                        off.as_ref().clone(),
+                        jsast::object(Vec::new()),
+                    ],
+                ))],
+            ));
+        }
+
+        let mut parent = slot_expr;
+        for (idx, key) in nested_keys.into_iter().enumerate() {
+            parent = jsast::member(parent, key);
+            if skip_depth <= idx + 1 {
+                if let Ok(target) = jsast::AssignTarget::try_from_expr(parent.clone()) {
+                    stmts.push(jsast::if_(
+                        jsast::binary(BinOp::StrictEq, parent.clone(), jsast::undefined()),
+                        vec![jsast::assign_stmt(target, jsast::object(Vec::new()))],
+                    ));
+                }
             }
         }
-        _ => return Vec::new(),
+        stmts
+    }
+
+    pub(in crate::lower::js) fn raw_slot_field_init_guards_expr(
+        &mut self,
+        expr: &Expr,
+    ) -> Vec<Stmt> {
+        match expr {
+            Expr::Member(parent, _) => self.raw_slot_parent_init_guards(parent.as_ref()),
+            _ => Vec::new(),
+        }
+    }
+
+    fn raw_slot_field_init_guards(&mut self, place: &JsPlace) -> Vec<Stmt> {
+        let parent: &Expr = match place {
+            JsPlace::Field { base, .. }
+            | JsPlace::FlatFieldsSub { base, .. }
+            | JsPlace::FlatArrayDynElem { base, .. } => base,
+            JsPlace::Deref(Expr::Member(parent, _)) => parent.as_ref(),
+            JsPlace::Slot { pointer, .. } => {
+                let tail = match pointer {
+                    Expr::Seq(items) => items.last().unwrap_or(pointer),
+                    other => other,
+                };
+                let Expr::Object(entries) = tail else {
+                    return Vec::new();
+                };
+                let mut buf = None;
+                let mut is_named_field = false;
+                for (k, v) in entries {
+                    if k == ptr::BUF {
+                        buf = Some(v);
+                    } else if k == ptr::OFF && matches!(v, Expr::Str(_)) {
+                        is_named_field = true;
+                    }
+                }
+                match (buf, is_named_field) {
+                    (Some(b), true) => b,
+                    _ => return Vec::new(),
+                }
+            }
+            _ => return Vec::new(),
+        };
+        self.raw_slot_parent_init_guards(parent)
+    }
+}
+
+#[cfg(test)]
+mod raw_slot_init_guard_tests {
+    use std::num::NonZeroU64;
+
+    use mires_jir_ssa::repr::{
+        BlockTarget, FuncBuilder, OpKind, Proj, RCallee, RTerm, Root, SwitchCase,
     };
-    raw_slot_parent_init_guards(parent)
+    use mires_jsast::jsast;
+    use mires_object::index_vec::IndexVec;
+    use mires_object::item::JsName;
+    use mires_object::jir::interns::Interns;
+    use mires_object::jir::origin::{CallerLocation, OriginId};
+    use mires_object::jir::semantic::{
+        AbiSignature, BinaryOp, Body, BodySemantic, CallSemantic, ConstTree, DefinitionId, FnBody,
+        ItemId, Signature,
+    };
+    use mires_object::jir::summary::ItemSummary;
+    use mires_object::jir::types::{
+        AdtKind, FieldDescriptor, FieldIdx, FieldKey, IntFacts, IntWidth, JsFacts, JsShape,
+        LayoutFacts, NominalAbi, PinnedBoundary, PointerForm, StructMeta, TransparentField,
+        TypeDescriptor, TypeId, TypeKind,
+    };
+    use mires_object::opts::Opts;
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies dead _put guard elision for safe refs and already-dereferenced raw pointers while preserving uninit guards"
+    )]
+    fn raw_slot_init_guards_elide_safe_refs_and_prior_derefs_but_keep_uninit_writes() {
+        const O: OriginId = OriginId(0);
+        let u32_ty = TypeId(1);
+        let bool_ty = TypeId(2);
+        let unit_ty = TypeId(3);
+        let cell_ty = TypeId(4);
+        let rc_inner_ty = TypeId(5);
+        let raw_rc_ty = TypeId(6);
+        let ref_mut_rc_ty = TypeId(7);
+        let raw_u32_ty = TypeId(8);
+        let ref_u32_ty = TypeId(9);
+        let ref_mut_u32_ty = TypeId(10);
+        let mu_rc_ty = TypeId(11);
+        let ref_mut_mu_rc_ty = TypeId(12);
+        let raw_mu_rc_ty = TypeId(13);
+
+        let mut interns = Interns::new();
+        let s_cell = interns.intern_str("CellU32");
+        let s_rc_inner = interns.intern_str("RcInner");
+        let s_mu = interns.intern_str("MaybeUninitRcInner");
+        let f_value = interns.intern_str("value");
+        let f_strong = interns.intern_str("strong");
+        let f_weak = interns.intern_str("weak");
+        let k_clobber = interns.intern_str("external_clobber");
+
+        let mk_js = |id: TypeId, is_indirect: bool, shape: JsShape| JsFacts {
+            is_indirect,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: id,
+            byte_element: false,
+            shape,
+        };
+        interns.intern_type(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: mk_js(
+                u32_ty,
+                false,
+                JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+            ),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: bool_ty,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts::sized(1, NonZeroU64::MIN),
+            js: mk_js(bool_ty, false, JsShape::Plain),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: unit_ty,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::sized(0, NonZeroU64::MIN),
+            js: mk_js(unit_ty, false, JsShape::Plain),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: cell_ty,
+            name: Some(s_cell),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 10,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_cell,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(f_value),
+                        ty: u32_ty,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: mk_js(cell_ty, true, JsShape::Plain),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: rc_inner_ty,
+            name: Some(s_rc_inner),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 11,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_rc_inner,
+                    fields: IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_strong),
+                            ty: cell_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_weak),
+                            ty: cell_ty,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
+            js: mk_js(rc_inner_ty, true, JsShape::Plain),
+        });
+        let mut mu_js = mk_js(rc_inner_ty, true, JsShape::Plain);
+        mu_js.crosses_transparent_union = true;
+        mu_js.transparent = Some(TransparentField {
+            field: FieldIdx(0),
+            ty: rc_inner_ty,
+        });
+        interns.intern_type(TypeDescriptor {
+            id: mu_rc_ty,
+            name: Some(s_mu),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 12,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Union {
+                    name: s_mu,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Transparent,
+                        ty: rc_inner_ty,
+                        offset: 0,
+                    }]),
+                    opaque: false,
+                },
+            },
+            layout: LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
+            js: mu_js,
+        });
+        for (id, pointee, is_raw, mutable) in [
+            (raw_rc_ty, rc_inner_ty, true, true),
+            (ref_mut_rc_ty, rc_inner_ty, false, true),
+            (raw_u32_ty, u32_ty, true, true),
+            (ref_u32_ty, u32_ty, false, false),
+            (ref_mut_u32_ty, u32_ty, false, true),
+            (ref_mut_mu_rc_ty, mu_rc_ty, false, true),
+            (raw_mu_rc_ty, mu_rc_ty, true, true),
+        ] {
+            interns.intern_type(TypeDescriptor {
+                id,
+                name: None,
+                kind: if is_raw {
+                    TypeKind::RawPointer { pointee, mutable }
+                } else {
+                    TypeKind::Reference { pointee, mutable }
+                },
+                layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+                js: mk_js(id, false, JsShape::Pointer(PointerForm::Slot)),
+            });
+        }
+
+        let lower = |name: &str, func: &mires_jir_ssa::repr::Func| -> String {
+            let js_name = JsName::new(name.to_owned());
+            let summary = ItemSummary::synthetic_available(JsName::from(name), None);
+            let dummy_body = Body::Function(FnBody {
+                item: func.item,
+                signature: func.sig.clone(),
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+            });
+            let opts = Opts::for_profile(mires_object::opts::Profile::ReleaseSpeed);
+            let plans = crate::lower::WholeProgramPlans {
+                items: crate::lower::js::host::EMPTY_ITEMS,
+                drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
+                vtables: &crate::lower::js::unsize::EMPTY_VTABLES,
+                byte_views: crate::analysis::byte_views::ByteViewPlan::ProxyFreeElideScalar,
+                track_panic_unwind: false,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            let input = crate::lower::LowerInput {
+                name: &js_name,
+                body: crate::item::BodyRef::Decoded(&dummy_body),
+                origins: None,
+                interns: &interns,
+                table: &interns.types,
+                summary: &summary,
+                opts: &opts,
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                origin_object: None,
+                plans: &plans,
+                ascii: None,
+            };
+            let verified = func
+                .clone()
+                .into_verified::<mires_jir_ssa::repr::PreAbi>(&interns.types)
+                .expect("func verifies")
+                .into_abi_rewritten_unchanged();
+            jsast::stmt_to_string(
+                &crate::lower::lower_func_probe(&input, &verified)
+                    .unwrap()
+                    .decl,
+            )
+        };
+
+        let mk_item = |h: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: h,
+            },
+            instantiation: 0,
+        };
+
+        // 1. Raw pointer read-then-write in same block (`Rc::clone` / `Rc::drop` shape):
+        //    ZERO `_put` guards and ZERO nested `=== undefined` guards!
+        let f_rc_same_bb = {
+            let mut b = FuncBuilder::new(
+                mk_item(1),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![raw_rc_ty],
+                    result: unit_ty,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let k = b.param(raw_rc_ty, O);
+            let r_view = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(k),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 0,
+                            ty: cell_ty,
+                        },
+                        Proj::Field {
+                            field: 0,
+                            ty: u32_ty,
+                        },
+                    ],
+                    mutable: false,
+                },
+                ref_u32_ty,
+                O,
+            );
+            let cur = b.op(e, OpKind::Deref(r_view), u32_ty, O);
+            let one = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                u32_ty,
+                O,
+            );
+            let next = b.op(
+                e,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: cur,
+                    r: one,
+                    ty: u32_ty,
+                },
+                u32_ty,
+                O,
+            );
+            let w_view = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(k),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 0,
+                            ty: cell_ty,
+                        },
+                        Proj::Field {
+                            field: 0,
+                            ty: u32_ty,
+                        },
+                    ],
+                    mutable: true,
+                },
+                ref_mut_u32_ty,
+                O,
+            );
+            b.effect(
+                e,
+                OpKind::StoreThrough {
+                    ptr: w_view,
+                    v: next,
+                },
+                O,
+            );
+            b.terminate(e, RTerm::Return(None));
+            b.finish()
+        };
+        let js_rc = lower("rc_inc_same_bb", &f_rc_same_bb);
+        assert!(
+            !js_rc.contains("__rt._put") && !js_rc.contains("=== undefined"),
+            "already-dereferenced raw pointer write must emit zero _put / undefined guards:\n{js_rc}"
+        );
+
+        // 2. Raw pointer read in bb0 -> branch -> write in single-predecessor bb1:
+        //    ZERO `_put` guards!
+        let f_rc_dom_bb = {
+            let mut b = FuncBuilder::new(
+                mk_item(2),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 2,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![raw_rc_ty, bool_ty],
+                    result: unit_ty,
+                },
+            );
+            let bb0 = FuncBuilder::ENTRY;
+            let bb1 = b.block();
+            let bb2 = b.block();
+            let k = b.param(raw_rc_ty, O);
+            let cond = b.param(bool_ty, O);
+            let r_view = b.op(
+                bb0,
+                OpKind::BorrowView {
+                    root: Root::Value(k),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 0,
+                            ty: cell_ty,
+                        },
+                        Proj::Field {
+                            field: 0,
+                            ty: u32_ty,
+                        },
+                    ],
+                    mutable: false,
+                },
+                ref_u32_ty,
+                O,
+            );
+            let cur = b.op(bb0, OpKind::Deref(r_view), u32_ty, O);
+            b.terminate(
+                bb0,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: bool_ty,
+                    cases: vec![SwitchCase::bare(1, bb1)],
+                    default: BlockTarget {
+                        block: bb2,
+                        args: Vec::new(),
+                    },
+                },
+            );
+            let w_view = b.op(
+                bb1,
+                OpKind::BorrowView {
+                    root: Root::Value(k),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 0,
+                            ty: cell_ty,
+                        },
+                        Proj::Field {
+                            field: 0,
+                            ty: u32_ty,
+                        },
+                    ],
+                    mutable: true,
+                },
+                ref_mut_u32_ty,
+                O,
+            );
+            b.effect(
+                bb1,
+                OpKind::StoreThrough {
+                    ptr: w_view,
+                    v: cur,
+                },
+                O,
+            );
+            b.terminate(bb1, RTerm::Return(None));
+            b.terminate(bb2, RTerm::Return(None));
+            b.finish()
+        };
+        let js_rc_dom = lower("rc_inc_dom_bb", &f_rc_dom_bb);
+        assert!(
+            !js_rc_dom.contains("__rt._put") && !js_rc_dom.contains("=== undefined"),
+            "single-pred dominated raw pointer write must emit zero _put / undefined guards:\n{js_rc_dom}"
+        );
+
+        // 3. Uninitialized raw pointer write-then-write (`Arc::new_uninit_in` shape):
+        //    1st write MUST keep `__rt._put` + `.strong === undefined`, 2nd write skips duplicate
+        //    `__rt._put` while keeping `.weak === undefined`!
+        let f_uninit = {
+            let mut b = FuncBuilder::new(
+                mk_item(3),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![raw_rc_ty],
+                    result: unit_ty,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let p = b.param(raw_rc_ty, O);
+            let one = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                u32_ty,
+                O,
+            );
+            let p_strong = b.op(
+                e,
+                OpKind::RawView {
+                    root: Root::Value(p),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 0,
+                            ty: cell_ty,
+                        },
+                        Proj::Field {
+                            field: 0,
+                            ty: u32_ty,
+                        },
+                    ],
+                    mutable: true,
+                },
+                raw_u32_ty,
+                O,
+            );
+            b.effect(
+                e,
+                OpKind::StoreThrough {
+                    ptr: p_strong,
+                    v: one,
+                },
+                O,
+            );
+            let p_weak = b.op(
+                e,
+                OpKind::RawView {
+                    root: Root::Value(p),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 1,
+                            ty: cell_ty,
+                        },
+                        Proj::Field {
+                            field: 0,
+                            ty: u32_ty,
+                        },
+                    ],
+                    mutable: true,
+                },
+                raw_u32_ty,
+                O,
+            );
+            b.effect(
+                e,
+                OpKind::StoreThrough {
+                    ptr: p_weak,
+                    v: one,
+                },
+                O,
+            );
+            b.terminate(e, RTerm::Return(None));
+            b.finish()
+        };
+        let js_uninit = lower("arc_uninit_writes", &f_uninit);
+        assert_eq!(
+            js_uninit.matches("__rt._put(").count(),
+            1,
+            "first uninit field write must keep __rt._put and second must elide duplicate __rt._put:\n{js_uninit}"
+        );
+        assert!(
+            js_uninit.contains(".strong === undefined")
+                && js_uninit.contains(".weak === undefined"),
+            "both uninit nested struct fields must retain === undefined guards:\n{js_uninit}"
+        );
+
+        // 4. Safe `&mut RcInner` coerced to `*mut RcInner` slot (`$v1.$b[$v1.$o]`):
+        //    `safe_ref_initialized_depth` proves all non-union prefixes initialized -> ZERO `_put`
+        //    or `=== undefined` guards!
+        let f_safe_ref = {
+            let mut b = FuncBuilder::new(
+                mk_item(4),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![ref_mut_rc_ty],
+                    result: raw_rc_ty,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let r = b.param(ref_mut_rc_ty, O);
+            let p = b.op(
+                e,
+                OpKind::Cast {
+                    kind: mires_object::jir::semantic::CastKind::PtrToPtr,
+                    v: r,
+                    from: ref_mut_rc_ty,
+                    to: raw_rc_ty,
+                },
+                raw_rc_ty,
+                O,
+            );
+            let one = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                u32_ty,
+                O,
+            );
+            let p_strong = b.op(
+                e,
+                OpKind::RawView {
+                    root: Root::Value(p),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 0,
+                            ty: cell_ty,
+                        },
+                        Proj::Field {
+                            field: 0,
+                            ty: u32_ty,
+                        },
+                    ],
+                    mutable: true,
+                },
+                raw_u32_ty,
+                O,
+            );
+            b.effect(
+                e,
+                OpKind::StoreThrough {
+                    ptr: p_strong,
+                    v: one,
+                },
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(p)));
+            b.finish()
+        };
+        let js_safe = lower("safe_ref_write", &f_safe_ref);
+        assert!(
+            js_safe.contains(".$b[")
+                && !js_safe.contains("__rt._put")
+                && !js_safe.contains("=== undefined"),
+            "safe non-union &mut coerced to raw slot must emit slot store with zero _put / undefined guards:\n{js_safe}"
+        );
+
+        // 5. Intervening Call clobbers prior read -> MUST fail closed and keep `_put` guard!
+        let f_clobbered = {
+            let mut b = FuncBuilder::new(
+                mk_item(5),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![raw_rc_ty],
+                    result: unit_ty,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let k = b.param(raw_rc_ty, O);
+            let r_view = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(k),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 0,
+                            ty: cell_ty,
+                        },
+                        Proj::Field {
+                            field: 0,
+                            ty: u32_ty,
+                        },
+                    ],
+                    mutable: false,
+                },
+                ref_u32_ty,
+                O,
+            );
+            let cur = b.op(e, OpKind::Deref(r_view), u32_ty, O);
+            b.effect(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(99),
+                        link_name: k_clobber,
+                    },
+                    semantic: CallSemantic::Ordinary,
+                    args: Vec::new(),
+                    track_caller: CallerLocation::NotTracked,
+                },
+                O,
+            );
+            let w_view = b.op(
+                e,
+                OpKind::BorrowView {
+                    root: Root::Value(k),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 0,
+                            ty: cell_ty,
+                        },
+                        Proj::Field {
+                            field: 0,
+                            ty: u32_ty,
+                        },
+                    ],
+                    mutable: true,
+                },
+                ref_mut_u32_ty,
+                O,
+            );
+            b.effect(
+                e,
+                OpKind::StoreThrough {
+                    ptr: w_view,
+                    v: cur,
+                },
+                O,
+            );
+            b.terminate(e, RTerm::Return(None));
+            b.finish()
+        };
+        let js_clobber = lower("clobbered_raw_write", &f_clobbered);
+        assert!(
+            js_clobber.contains("__rt._put("),
+            "intervening call must invalidate prior deref and keep __rt._put guard:\n{js_clobber}"
+        );
+
+        // 6. `&mut MaybeUninit<RcInner>` coerced to `*mut MaybeUninit<RcInner>` crosses a
+        //    transparent union -> MUST fail closed and keep `_put` guard!
+        let f_mu_ref = {
+            let mut b = FuncBuilder::new(
+                mk_item(6),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        ..AbiSignature::default()
+                    },
+                    arguments: vec![ref_mut_mu_rc_ty],
+                    result: raw_mu_rc_ty,
+                },
+            );
+            let e = FuncBuilder::ENTRY;
+            let r = b.param(ref_mut_mu_rc_ty, O);
+            let p = b.op(
+                e,
+                OpKind::Cast {
+                    kind: mires_object::jir::semantic::CastKind::PtrToPtr,
+                    v: r,
+                    from: ref_mut_mu_rc_ty,
+                    to: raw_mu_rc_ty,
+                },
+                raw_mu_rc_ty,
+                O,
+            );
+            let one = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                u32_ty,
+                O,
+            );
+            let p_strong = b.op(
+                e,
+                OpKind::RawView {
+                    root: Root::Value(p),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 0,
+                            ty: rc_inner_ty,
+                        },
+                        Proj::Field {
+                            field: 0,
+                            ty: cell_ty,
+                        },
+                        Proj::Field {
+                            field: 0,
+                            ty: u32_ty,
+                        },
+                    ],
+                    mutable: true,
+                },
+                raw_u32_ty,
+                O,
+            );
+            b.effect(
+                e,
+                OpKind::StoreThrough {
+                    ptr: p_strong,
+                    v: one,
+                },
+                O,
+            );
+            b.terminate(e, RTerm::Return(Some(p)));
+            b.finish()
+        };
+        let js_mu = lower("mu_ref_write", &f_mu_ref);
+        assert!(
+            js_mu.contains("__rt._put("),
+            "&mut MaybeUninit<Struct> coerced to raw slot must fail closed and retain __rt._put guard:\n{js_mu}"
+        );
+    }
 }

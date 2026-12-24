@@ -187,6 +187,7 @@ impl crate::link::thin_lto::stage2::ThinLtoLowerer for DriverThinLtoRunner {
             opts: input.opts,
             items: &items,
             drop_glue: &drop_glue,
+            vec_oob_asserts: crate::lower::js::host::EMPTY_VEC_OOB_ASSERTS,
             vtables: &vtables,
             byte_views: ByteViewPlan::default(),
             heap: &default_heap,
@@ -248,6 +249,7 @@ impl crate::link::thin_lto::stage2::ThinLtoLowerer for DriverThinLtoRunner {
                 opts,
                 items: &items,
                 drop_glue: &drop_glue,
+                vec_oob_asserts: crate::lower::js::host::EMPTY_VEC_OOB_ASSERTS,
                 vtables: &vtables,
                 byte_views: ByteViewPlan::default(),
                 heap: &default_heap,
@@ -294,7 +296,12 @@ impl crate::link::thin_lto::stage2::ThinLtoLowerer for DriverThinLtoRunner {
     fn build_indexes(
         &self,
         input: crate::link::thin_lto::stage2::ThinLtoIndexInput<'_>,
-    ) -> (ItemIndex, DropGlueIndex, VtableIndex) {
+    ) -> (
+        ItemIndex,
+        DropGlueIndex,
+        VtableIndex,
+        crate::lower::js::host::VecOobAssertIndex,
+    ) {
         build_thin_lto_indexes(input)
     }
 
@@ -308,6 +315,7 @@ impl crate::link::thin_lto::stage2::ThinLtoLowerer for DriverThinLtoRunner {
             opts: env.opts,
             items: env.items,
             drop_glue: env.drop_glue,
+            vec_oob_asserts: env.vec_oob_asserts,
             vtables: env.vtables,
             byte_views: env.byte_views,
             heap: env.heap,
@@ -1258,6 +1266,7 @@ impl<'a> ThinLtoBatchCx<'a> {
             opts: self.env.opts,
             items: self.env.items,
             drop_glue: self.env.drop_glue,
+            vec_oob_asserts: self.env.vec_oob_asserts,
             vtables: self.env.vtables,
             byte_views: self.env.byte_views,
             heap: self.env.heap,
@@ -1349,6 +1358,7 @@ impl<'a> ThinLtoBatchCx<'a> {
                 soa: self.soa,
                 pod_flat: self.env.pod_flat,
                 flat_i64_array: self.env.flat_i64_array,
+                flat_fields: self.env.flat_fields,
                 str_region: self.str_region,
                 effects: effects.as_ref(),
                 windowed_chunk_slice_params: self.active_global_windowed,
@@ -1611,6 +1621,7 @@ impl<'a> ThinLtoBatchCx<'a> {
                 soa: self.soa,
                 pod_flat: self.env.pod_flat,
                 flat_i64_array: self.env.flat_i64_array,
+                flat_fields: self.env.flat_fields,
                 str_region: self.str_region,
                 effects: None,
                 windowed_chunk_slice_params: self.active_global_windowed,
@@ -1786,10 +1797,14 @@ impl<'a> ThinLtoBatchCx<'a> {
                         &EnumClonePlans {
                             pod_flat: Some(self.env.pod_flat),
                             flat_i64_array: Some(self.env.flat_i64_array),
+                            flat_fields: Some(self.env.flat_fields),
                             split_i64_fields: Some(self.env.heap.split_i64_fields()),
                             soa: Some(self.soa),
                             native_map_iters: (!self.repr.committed_iter_types.is_empty())
                                 .then_some(&self.repr.committed_iter_types),
+                            string_capacity_observed: Some(
+                                self.env.heap.string_capacity_observed(),
+                            ),
                         },
                     );
 

@@ -15,16 +15,17 @@ use crate::jir::repr::{
 };
 use crate::opt::cfg::Cfg;
 
-use super::super::analysis::{eq_class_of, EqClass};
+use super::super::analysis::{eq_class_of_with_rcfree, EqClass};
 use super::super::callbacks::static_str_of;
 use super::super::common::{build_defs_and_uses, is_host_handle_like, single_non_zst_field};
 use super::super::eq_synth::{
     emit_arr_lit, emit_branch_bool, emit_const_bool, emit_const_f64, emit_const_u32, emit_f64_inc,
-    emit_is_undefined, emit_js_array_strict_eq, emit_keyed_stack_cell, emit_map_get, emit_map_new,
-    emit_map_set, emit_prop_get_str, emit_raw_from_js, emit_raw_to_js, emit_read_typed,
-    emit_slot_get, emit_slot_get_val, emit_slot_set, emit_strict_eq, emit_structural_eq,
-    emit_sweep_stale_map_entries, emit_undefined, is_direct_strict_eq_slot_ty, make_sentinel_ops,
-    push_empty_block, EqPair, EqSynthCtx, EqTargets, SynthIds,
+    emit_is_undefined, emit_iter_next, emit_js_array_strict_eq, emit_keyed_stack_cell,
+    emit_map_delete, emit_map_entries, emit_map_get, emit_map_new, emit_map_set, emit_prop_get_str,
+    emit_raw_from_js, emit_raw_to_js, emit_read_typed, emit_slot_get, emit_slot_get_val,
+    emit_slot_set, emit_strict_eq, emit_structural_eq, emit_sweep_stale_map_entries,
+    emit_undefined, is_direct_strict_eq_slot_ty, make_sentinel_ops, push_empty_block, EqPair,
+    EqSynthCtx, EqTargets, SynthIds,
 };
 use super::discover::find_cache_alloc_in_func;
 use super::{
@@ -37,6 +38,7 @@ use super::{
 struct EmitCtx<'a> {
     interns: &'a Interns,
     heap: &'a HeapPlan,
+    rcfree: &'a BTreeSet<TypeId>,
     ids: &'a SynthIds,
 }
 
@@ -168,12 +170,20 @@ fn emit_slot_dep_check_chain(
         if is_direct_strict_eq_slot_ty(&ctx.interns.types, dty) {
             let eq = emit_strict_eq(func, chk_bb, ctx.ids, prev_raw, dv, spec.origin);
             emit_branch_bool(func, chk_bb, ctx.ids, eq, next_ok, spec.miss_bb);
+        } else if matches!(
+            eq_class_of_with_rcfree(ctx.interns, ctx.heap, ctx.rcfree, dty),
+            EqClass::RcFreeStrictEq | EqClass::StrStrictEq
+        ) {
+            let cur_raw = emit_raw_to_js(func, chk_bb, ctx.ids, dv, spec.origin);
+            let eq = emit_strict_eq(func, chk_bb, ctx.ids, prev_raw, cur_raw, spec.origin);
+            emit_branch_bool(func, chk_bb, ctx.ids, eq, next_ok, spec.miss_bb);
         } else {
             let prev_val = emit_raw_from_js(func, chk_bb, ctx.ids, prev_raw, dty, spec.origin);
             let mut eq_ctx = EqSynthCtx {
                 func,
                 interns: ctx.interns,
                 heap: ctx.heap,
+                rcfree: ctx.rcfree,
                 ids: ctx.ids,
                 origin: spec.origin,
             };
@@ -266,10 +276,16 @@ pub(super) fn apply_planned_keyed_sites(
     candidate: &mut Func,
     interns: &Interns,
     heap: &HeapPlan,
+    rcfree: &BTreeSet<TypeId>,
     ids: &SynthIds,
     sites: &[PlannedKeyedSite],
 ) -> Option<()> {
-    let ctx = EmitCtx { interns, heap, ids };
+    let ctx = EmitCtx {
+        interns,
+        heap,
+        rcfree,
+        ids,
+    };
 
     // 1. Apply constant-leaf diamond arm-tag block parameters BEFORE computing `orig_plain_len`.
     let site_diamond_tags = install_diamond_arm_tags(candidate, ids, sites);
@@ -505,20 +521,22 @@ fn install_sunk_cond_joins(
     site_sunk_conds
 }
 
-/// Emits a JS primitive `Map` key value from `key_val` (`NativeString` -> `.s`, 1-field wrapper
-/// unwrapped, scalar/JsValue copied directly).
+/// Emits a JS primitive `Map` key value from `key_val` (`NativeString` -> `.s`, thin `&str` ->
+/// `RawToJs`, 1-field wrapper unwrapped, scalar/JsValue copied directly).
 fn emit_map_key(
     func: &mut Func,
     interns: &Interns,
     heap: &HeapPlan,
+    ids: &SynthIds,
     bb: RBlockId,
     mut v: ValueId,
     origin: OriginId,
 ) -> Option<ValueId> {
     let types = &interns.types;
+    let empty = BTreeSet::new();
     for _ in 0..4 {
         let ty = func.values[v].ty;
-        match eq_class_of(interns, heap, ty) {
+        match eq_class_of_with_rcfree(interns, heap, &empty, ty) {
             EqClass::ScalarEq | EqClass::FloatEq | EqClass::HandleStrictEq => {
                 let c = func.push_value(ty, Carrier::Baseline, origin);
                 func.blocks[bb].plain_ops.push(Op {
@@ -527,6 +545,9 @@ fn emit_map_key(
                     kind: OpKind::Copy(v),
                 });
                 return Some(c);
+            }
+            EqClass::StrStrictEq => {
+                return Some(emit_raw_to_js(func, bb, ids, v, origin));
             }
             EqClass::NativeString => {
                 let s_ty = types
@@ -636,7 +657,7 @@ fn materialize_keyed_dep(
 
     // Project `NativeString` to its immutable JS string field `.s` so slot storage never retains
     // the mutable `{ s, cap }` wrapper and comparisons compile to a single JS `===`.
-    if eq_class_of(ctx.interns, ctx.heap, raw_ty) == EqClass::NativeString {
+    if eq_class_of_with_rcfree(ctx.interns, ctx.heap, ctx.rcfree, raw_ty) == EqClass::NativeString {
         let s_ty = types
             .get(types.peeled(raw_ty))
             .and_then(|d| d.aggregate_fields().first().map(|f| f.ty));
@@ -700,6 +721,7 @@ impl<'a> KeyedSiteCfgEmitter<'a> {
             self.func,
             self.ctx.interns,
             self.ctx.heap,
+            self.ctx.ids,
             self.cur_bb,
             self.site.map_key_val,
             self.origin,
@@ -1371,10 +1393,16 @@ pub(super) fn apply_keyed_callee_cache(
     candidate: &mut Func,
     interns: &Interns,
     heap: &HeapPlan,
+    rcfree: &BTreeSet<TypeId>,
     ids: &SynthIds,
     plan: &KeyedCalleeCachePlan,
 ) -> Option<()> {
-    let ctx = EmitCtx { interns, heap, ids };
+    let ctx = EmitCtx {
+        interns,
+        heap,
+        rcfree,
+        ids,
+    };
     let origin = plan
         .nested
         .as_ref()
@@ -1712,10 +1740,11 @@ impl<'a> NestedListEmitter<'a> {
             cont_bb,
             sweep_bb,
         );
-        emit_sweep_stale_map_entries(
+        emit_nested_bulk_clear_or_sweep(
             self.candidate,
             ids,
             sweep_bb,
+            self.box_env.slot_box,
             run_state_param,
             run_gen_param,
             check_bb,
@@ -1811,6 +1840,7 @@ impl<'a> NestedListEmitter<'a> {
             func: self.candidate,
             interns: self.ctx.interns,
             heap: self.ctx.heap,
+            rcfree: self.ctx.rcfree,
             ids,
             origin,
         };
@@ -2615,10 +2645,16 @@ pub(super) fn apply_list_owners_to_component(
     candidate: &mut Func,
     interns: &Interns,
     heap: &HeapPlan,
+    rcfree: &BTreeSet<TypeId>,
     ids: &SynthIds,
     owners: &[ListOwnerSite],
 ) -> Option<()> {
-    let ctx = EmitCtx { interns, heap, ids };
+    let ctx = EmitCtx {
+        interns,
+        heap,
+        rcfree,
+        ids,
+    };
     let (alloc, sentinel, alloc_shift) = upgrade_cache_and_sentinel(candidate, ctx, owners)?;
     let cache_arr = alloc.cache_arr;
 
@@ -2809,8 +2845,19 @@ fn wrap_callee_owner_calls(
             }
 
             emit_slot_set(candidate, after_bb, ids, kc_cell, 0, saved_frame, origin);
-            emit_sweep_stale_map_entries(
-                candidate, ids, after_bb, state_val, gen_val, cont_bb, origin,
+            emit_owner_bulk_clear_or_sweep(
+                candidate,
+                ids,
+                after_bb,
+                OwnerCacheSlot {
+                    cache_arr,
+                    sentinel,
+                    map_slot,
+                },
+                state_val,
+                gen_val,
+                cont_bb,
+                origin,
             );
             candidate.blocks[cont_bb].plain_ops.extend(after_ops);
             candidate.blocks[cont_bb].term = orig_term;
@@ -2939,8 +2986,19 @@ fn wrap_inline_loop_owner(
                     block: tb,
                     args: tparams,
                 });
-                emit_sweep_stale_map_entries(
-                    candidate, ids, tr, state_val, gen_val, done_tr, origin,
+                emit_owner_bulk_clear_or_sweep(
+                    candidate,
+                    ids,
+                    tr,
+                    OwnerCacheSlot {
+                        cache_arr,
+                        sentinel,
+                        map_slot,
+                    },
+                    state_val,
+                    gen_val,
+                    done_tr,
+                    origin,
                 );
             }
             tr
@@ -3053,6 +3111,222 @@ fn find_dominating_sentinel(
         }
     }
     None
+}
+
+/// Persistent `c(N)` slot holding a top-level list owner's `[map, gen, touched]` cache frame.
+#[derive(Clone, Copy)]
+struct OwnerCacheSlot {
+    cache_arr: ValueId,
+    sentinel: ValueId,
+    map_slot: u32,
+}
+
+/// Emits an O(1) bulk-clear fast path for empty nested list renders (`touched === 0 && map.size
+/// !== 0` resets `slot_box[0] = undefined` instead of deleting N stale entries one by one),
+/// falling back to [`emit_sweep_stale_map_entries`] when `touched > 0`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "SSA block builder requires func, ids, entry/cont blocks, slot box, state, gen, and origin"
+)]
+fn emit_nested_bulk_clear_or_sweep(
+    func: &mut Func,
+    ids: &SynthIds,
+    bb: RBlockId,
+    slot_box: ValueId,
+    state: ValueId,
+    gen_val: ValueId,
+    cont_bb: RBlockId,
+    origin: OriginId,
+) {
+    let touched = emit_slot_get(func, bb, ids, state, 2, origin);
+    let zero_u32 = emit_const_u32(func, bb, ids, 0, origin);
+    let is_empty = emit_strict_eq(func, bb, ids, touched, zero_u32, origin);
+    let empty_bb = push_empty_block(func);
+    let clear_bb = push_empty_block(func);
+    let sweep_bb = push_empty_block(func);
+    emit_branch_bool(func, bb, ids, is_empty, empty_bb, sweep_bb);
+
+    let map = emit_slot_get(func, empty_bb, ids, state, 0, origin);
+    let map_size = emit_prop_get_str(func, empty_bb, ids, map, ids.s_size, origin);
+    let z_size = emit_const_u32(func, empty_bb, ids, 0, origin);
+    let already_empty = emit_strict_eq(func, empty_bb, ids, map_size, z_size, origin);
+    emit_branch_bool(func, empty_bb, ids, already_empty, cont_bb, clear_bb);
+
+    let u_clear = emit_undefined(func, clear_bb, ids, origin);
+    emit_slot_set(func, clear_bb, ids, slot_box, 0, u_clear, origin);
+    func.blocks[clear_bb].term = RTerm::Goto(BlockTarget::bare(cont_bb));
+
+    emit_sweep_stale_map_entries(func, ids, sweep_bb, state, gen_val, cont_bb, origin);
+}
+
+/// Emits the O(1) stale-entry check (`map.size === state[2]`), an O(1) bulk-clear fast path for
+/// empty renders (`state[2] === 0` resets `cache_arr[map_slot] = sentinel` without iterating or
+/// calling `map.delete` N times), and an exact-countdown stale sweep (`remaining = map.size -
+/// touched`) that breaks out of `map.entries()` the instant all stale keys are deleted (skipping
+/// the entire newly inserted tail on all-miss list replacements like `RUN_LOTS`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "SSA block builder requires func, ids, entry/cont blocks, owner slot, state, gen, and origin"
+)]
+fn emit_owner_bulk_clear_or_sweep(
+    func: &mut Func,
+    ids: &SynthIds,
+    bb: RBlockId,
+    owner: OwnerCacheSlot,
+    state: ValueId,
+    gen_val: ValueId,
+    cont_bb: RBlockId,
+    origin: OriginId,
+) {
+    let map = emit_slot_get(func, bb, ids, state, 0, origin);
+    let map_size = emit_prop_get_str(func, bb, ids, map, ids.s_size, origin);
+    let touched = emit_slot_get(func, bb, ids, state, 2, origin);
+    let all_live = emit_strict_eq(func, bb, ids, map_size, touched, origin);
+
+    let check_empty_bb = push_empty_block(func);
+    let bulk_clear_bb = push_empty_block(func);
+    let sweep_init_bb = push_empty_block(func);
+    emit_branch_bool(func, bb, ids, all_live, cont_bb, check_empty_bb);
+
+    // Since `map.size !== touched`, `touched === 0` implies `map.size > 0`: reset the cache slot
+    // to `sentinel` in O(1) so the old `Map` is reclaimed without per-key deletes.
+    let zero_u32 = emit_const_u32(func, check_empty_bb, ids, 0, origin);
+    let is_empty = emit_strict_eq(func, check_empty_bb, ids, touched, zero_u32, origin);
+    emit_branch_bool(
+        func,
+        check_empty_bb,
+        ids,
+        is_empty,
+        bulk_clear_bb,
+        sweep_init_bb,
+    );
+
+    emit_slot_set(
+        func,
+        bulk_clear_bb,
+        ids,
+        owner.cache_arr,
+        owner.map_slot,
+        owner.sentinel,
+        origin,
+    );
+    func.blocks[bulk_clear_bb].term = RTerm::Goto(BlockTarget::bare(cont_bb));
+
+    // Exact remaining stale count `rem = map.size - touched`: stop iterating as soon as `rem <= 0`.
+    let size_f64 = emit_read_typed(func, sweep_init_bb, ids, map_size, ids.f64_ty, origin);
+    let touched_f64 = emit_read_typed(func, sweep_init_bb, ids, touched, ids.f64_ty, origin);
+    let init_rem = func.push_value(ids.f64_ty, Carrier::Baseline, origin);
+    func.blocks[sweep_init_bb].plain_ops.push(Op {
+        result: Some(init_rem),
+        origin,
+        kind: OpKind::Binary {
+            op: BinaryOp::Sub,
+            l: size_f64,
+            r: touched_f64,
+            ty: ids.f64_ty,
+        },
+    });
+    let zero_init = emit_const_f64(func, sweep_init_bb, ids, 0.0, origin);
+    let has_stale = func.push_value(ids.base.bool_ty, Carrier::Baseline, origin);
+    func.blocks[sweep_init_bb].plain_ops.push(Op {
+        result: Some(has_stale),
+        origin,
+        kind: OpKind::Binary {
+            op: BinaryOp::Gt,
+            l: init_rem,
+            r: zero_init,
+            ty: ids.f64_ty,
+        },
+    });
+    let iter_init_bb = push_empty_block(func);
+    emit_branch_bool(func, sweep_init_bb, ids, has_stale, iter_init_bb, cont_bb);
+
+    let it = emit_map_entries(func, iter_init_bb, ids, map, origin);
+    let sweep_hdr_bb = push_empty_block(func);
+    let rem_param = func.push_value(ids.f64_ty, Carrier::Baseline, origin);
+    func.blocks[sweep_hdr_bb].params.push(rem_param);
+    func.blocks[iter_init_bb].term = RTerm::Goto(BlockTarget {
+        block: sweep_hdr_bb,
+        args: vec![init_rem],
+    });
+
+    let step = emit_iter_next(func, sweep_hdr_bb, ids, it, origin);
+    let done_raw = emit_prop_get_str(func, sweep_hdr_bb, ids, step, ids.s_done, origin);
+    let is_done = emit_read_typed(func, sweep_hdr_bb, ids, done_raw, ids.base.bool_ty, origin);
+    let sweep_body_bb = push_empty_block(func);
+    emit_branch_bool(func, sweep_hdr_bb, ids, is_done, cont_bb, sweep_body_bb);
+
+    let pair = emit_prop_get_str(func, sweep_body_bb, ids, step, ids.s_value, origin);
+    let entry = emit_slot_get(func, sweep_body_bb, ids, pair, 1, origin);
+    let elen_raw = emit_prop_get_str(func, sweep_body_bb, ids, entry, ids.s_length, origin);
+    let elen_u32 = emit_read_typed(func, sweep_body_bb, ids, elen_raw, ids.base.u32_ty, origin);
+    let one_u32 = emit_const_u32(func, sweep_body_bb, ids, 1, origin);
+    let last_idx = func.push_value(ids.base.u32_ty, Carrier::Baseline, origin);
+    func.blocks[sweep_body_bb].plain_ops.push(Op {
+        result: Some(last_idx),
+        origin,
+        kind: OpKind::Binary {
+            op: BinaryOp::Sub,
+            l: elen_u32,
+            r: one_u32,
+            ty: ids.base.u32_ty,
+        },
+    });
+    let entry_gen = emit_slot_get_val(func, sweep_body_bb, ids, entry, last_idx, origin);
+    let is_live = emit_strict_eq(func, sweep_body_bb, ids, entry_gen, gen_val, origin);
+
+    let sweep_del_bb = push_empty_block(func);
+    func.blocks[sweep_body_bb].term = RTerm::Switch {
+        scrut: is_live,
+        scrut_ty: ids.base.bool_ty,
+        cases: vec![SwitchCase {
+            value: 1,
+            target: BlockTarget {
+                block: sweep_hdr_bb,
+                args: vec![rem_param],
+            },
+        }],
+        default: BlockTarget::bare(sweep_del_bb),
+    };
+
+    let key = emit_slot_get(func, sweep_del_bb, ids, pair, 0, origin);
+    emit_map_delete(func, sweep_del_bb, ids, map, key, origin);
+    let one_f64 = emit_const_f64(func, sweep_del_bb, ids, 1.0, origin);
+    let next_rem = func.push_value(ids.f64_ty, Carrier::Baseline, origin);
+    func.blocks[sweep_del_bb].plain_ops.push(Op {
+        result: Some(next_rem),
+        origin,
+        kind: OpKind::Binary {
+            op: BinaryOp::Sub,
+            l: rem_param,
+            r: one_f64,
+            ty: ids.f64_ty,
+        },
+    });
+    let zero_del = emit_const_f64(func, sweep_del_bb, ids, 0.0, origin);
+    let rem_done = func.push_value(ids.base.bool_ty, Carrier::Baseline, origin);
+    func.blocks[sweep_del_bb].plain_ops.push(Op {
+        result: Some(rem_done),
+        origin,
+        kind: OpKind::Binary {
+            op: BinaryOp::Le,
+            l: next_rem,
+            r: zero_del,
+            ty: ids.f64_ty,
+        },
+    });
+    func.blocks[sweep_del_bb].term = RTerm::Switch {
+        scrut: rem_done,
+        scrut_ty: ids.base.bool_ty,
+        cases: vec![SwitchCase {
+            value: 1,
+            target: BlockTarget::bare(cont_bb),
+        }],
+        default: BlockTarget {
+            block: sweep_hdr_bb,
+            args: vec![next_rem],
+        },
+    };
 }
 
 /// Lazily initializes persistent `state = [new Map(), 0, 0]` in `cache_arr[map_slot]`, bumps
@@ -3174,6 +3448,7 @@ fn emit_inline_loop_accum_retention(
                 func,
                 interns: ctx.interns,
                 heap: ctx.heap,
+                rcfree: ctx.rcfree,
                 ids,
                 origin,
             };
@@ -3235,4 +3510,134 @@ fn emit_inline_loop_accum_retention(
     apply_dominated_val_subst(func, cont_bb, spec.accum_val, retained_param);
 
     Some(())
+}
+
+#[cfg(test)]
+mod bulk_clear_tests {
+    use super::*;
+    use crate::jir::repr::{FuncBuilder, ValueDef};
+    use crate::opt::react_memo::eq_synth::ensure_synth_interns;
+    use mires_object::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature};
+    use mires_object::jir::InlineHint;
+
+    #[test]
+    fn owner_bulk_clear_resets_slot_to_sentinel_and_tracks_remaining_stale_count() {
+        let mut interns = Interns::new();
+        let ids = ensure_synth_interns(&mut interns);
+        let o = OriginId(0);
+
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 77,
+                    local_hash: 1,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 4,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+                arguments: vec![
+                    ids.base.js_val_ty,
+                    ids.base.js_val_ty,
+                    ids.base.js_val_ty,
+                    ids.f64_ty,
+                ],
+                result: ids.base.js_val_ty,
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let cache_arr = b.param(ids.base.js_val_ty, o);
+        let sentinel = b.param(ids.base.js_val_ty, o);
+        let state = b.param(ids.base.js_val_ty, o);
+        let gen_val = b.param(ids.f64_ty, o);
+        let cont_bb = b.block();
+        b.terminate(cont_bb, RTerm::Return(Some(sentinel)));
+        b.terminate(e, RTerm::Return(Some(sentinel)));
+        let mut func = b.finish();
+
+        emit_owner_bulk_clear_or_sweep(
+            &mut func,
+            &ids,
+            e,
+            OwnerCacheSlot {
+                cache_arr,
+                sentinel,
+                map_slot: 3,
+            },
+            state,
+            gen_val,
+            cont_bb,
+            o,
+        );
+
+        // Verify:
+        // 1. O(1) bulk-clear block resets `cache_arr[3] = sentinel` via SlotSet.
+        let has_sentinel_reset = func.blocks.iter().any(|blk| {
+            blk.plain_ops.iter().any(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::Call {
+                        args,
+                        semantic: CallSemantic::Host(HostPayload::Marker { section, .. }),
+                        ..
+                    } if *section == ids.base.s_slotset
+                        && args.len() == 3
+                        && args[0] == cache_arr
+                        && args[2] == sentinel
+                )
+            })
+        });
+        assert!(
+            has_sentinel_reset,
+            "bulk-clear fast path must reset cache_arr[map_slot] = sentinel in O(1)"
+        );
+
+        // 2. Sweep loop carries an `f64` remaining-stale block parameter with `BinaryOp::Le` exit.
+        let has_rem_param = func
+            .blocks
+            .iter()
+            .any(|blk| blk.params.len() == 1 && func.values[blk.params[0]].ty == ids.f64_ty);
+        let has_rem_le_check = func.blocks.iter().any(|blk| {
+            blk.plain_ops.iter().any(|op| {
+                matches!(
+                    op.kind,
+                    OpKind::Binary {
+                        op: BinaryOp::Le,
+                        ty,
+                        ..
+                    } if ty == ids.f64_ty
+                )
+            })
+        });
+        assert!(has_rem_param && has_rem_le_check);
+
+        // 3. Exactly 1 `entries`, 1 `next`, 1 `delete`, and 0 `new Map()`.
+        let count_bytes = |bid| {
+            func.blocks
+                .iter()
+                .flat_map(|blk| blk.all_ops())
+                .filter(|op| {
+                    matches!(
+                        op.kind,
+                        OpKind::Call {
+                            semantic: CallSemantic::Host(HostPayload::Extern(b)),
+                            ..
+                        } if b == bid
+                    )
+                })
+                .count()
+        };
+        assert_eq!(count_bytes(ids.map_new_bytes), 0);
+        assert_eq!(count_bytes(ids.map_entries_bytes), 1);
+        assert_eq!(count_bytes(ids.iter_next_bytes), 1);
+        assert_eq!(count_bytes(ids.map_delete_bytes), 1);
+
+        // 4. All ValueDefs are well-formed (sanity).
+        assert!(func.values.iter().all(|v: &ValueDef| v.origin == o));
+    }
 }

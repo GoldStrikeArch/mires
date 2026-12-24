@@ -246,7 +246,30 @@ pub(super) fn run_speed_post_opts_with_slice_facts(
     // 1. Fold constant expressions, constant array indexing, single-assign literal propagation,
     //    redundant fresh-array `.slice()` calls, and constant switches.
     let mut changed = crate::profile::time("post_opt.fold_const", || {
-        dce_copy::fold_constants_and_switches(body, &uninit_locals, &local_names)
+        dce_copy::fold_constants_and_switches_with_slices(
+            body,
+            &uninit_locals,
+            &local_names,
+            &slice_facts.descriptors,
+        )
+    });
+
+    // 1a. Collapse computed member accesses `obj[s]` -> `obj.prop` when `s` holds the same valid
+    //     non-`__proto__` identifier literal on every incoming path, and fuse non-escaping local
+    //     slot-offset derefs (`u === 0 ? s : { $b, $o: ... + u }; v.$b[v.$o]` -> `B[O + u]`).
+    changed |= crate::profile::time("post_opt.same_key", || {
+        dce_copy::fold_identical_key_member_access(body, &local_names)
+    });
+    let slot_deref_changed = crate::profile::time("post_opt.slot_deref", || {
+        dce_copy::fuse_local_slot_offset_derefs_with_slices(
+            body,
+            &local_names,
+            &slice_facts.descriptors,
+        )
+    });
+    changed |= slot_deref_changed;
+    changed |= crate::profile::time("post_opt.nullable_field_slot", || {
+        dce_copy::fuse_nullable_field_ref_slots(body, &local_names)
     });
 
     let speed_first = mode == PostOptMode::SpeedFirst;
@@ -262,12 +285,13 @@ pub(super) fn run_speed_post_opts_with_slice_facts(
     }
 
     // 2. Hoist loop-invariant property loads across cold diverging calls (LICM).
+    let mut hoisted = false;
     if speed_first
         && features.has(PostOptFeatures::LOOP)
         && !crate::opt::pass_config::PassGroupMask::disabled_from_env()
             .contains(crate::opt::pass_config::PassGroup::LoopOpt)
     {
-        changed |= crate::profile::time("post_opt.hoist_props", || {
+        hoisted = crate::profile::time("post_opt.hoist_props", || {
             loop_opt::hoist_loop_invariant_props_with_facts(
                 body,
                 &mut local_names,
@@ -276,6 +300,7 @@ pub(super) fn run_speed_post_opts_with_slice_facts(
                 readonly_callees,
             )
         });
+        changed |= hoisted;
     }
 
     if !extra_decls.is_empty() {
@@ -290,27 +315,63 @@ pub(super) fn run_speed_post_opts_with_slice_facts(
         });
     }
 
-    // 3. Clean up dead pure local assignments and single-write copies inside loops.
+    // 3. Clean up dead pure expression statements, redundant entry `x = void 0;` assignments,
+    //    and dead pure local assignments / single-write copies inside loops.
+    changed |= crate::profile::time("post_opt.dead_pure_stmts", || {
+        dce_copy::drop_dead_pure_expr_stmts(body, &local_names)
+            | dce_copy::drop_redundant_entry_undef_assigns(body, &uninit_locals)
+    });
+    let mut ran_post_fold = false;
     if features.has(PostOptFeatures::LOOP) {
         let loop_copies_changed = crate::profile::time("post_opt.cleanup_loop_copies", || {
             dce_copy::cleanup_dead_local_assigns(body, &local_names)
         });
         if loop_copies_changed {
             changed = true;
+            ran_post_fold = true;
             // Single-write loop copy substitution (`p = obj; q = "field"` -> `obj["field"]`)
             // can expose dead write-only fields, fresh TypedArray zero-fill loops, and
             // single-field object wrappers that Step 1 could not see before substitution.
             changed |= crate::profile::time("post_opt.fold_const_post_copy", || {
-                dce_copy::fold_constants_and_switches(body, &uninit_locals, &local_names)
+                dce_copy::fold_constants_and_switches_with_slices(
+                    body,
+                    &uninit_locals,
+                    &local_names,
+                    &slice_facts.descriptors,
+                )
             });
         }
     }
 
     // 3b. Sink single-use 1-byte pointer-offset `{ $b, $o [, $s] }` allocations into cold `else`
-    //     fallbacks of guarded byte `copy_nonoverlapping` / `read_unaligned` fast paths.
+    //     fallbacks of guarded byte `copy_nonoverlapping` / `read_unaligned` fast paths, fuse any
+    //     remaining LICM-exposed local slot-offset derefs, and sink cold `{ $b, $o }` slot
+    //     allocations into single escaping `if` arms.
+    let mut post_licm_slot_changed = false;
+    if speed_first && features.has(PostOptFeatures::LOOP) {
+        post_licm_slot_changed = crate::profile::time("post_opt.slot_deref_post_licm", || {
+            dce_copy::fuse_local_slot_offset_derefs_with_slices(
+                body,
+                &local_names,
+                &slice_facts.descriptors,
+            )
+        });
+        changed |= post_licm_slot_changed;
+    }
+    if (slot_deref_changed || hoisted || post_licm_slot_changed) && !ran_post_fold {
+        changed |= crate::profile::time("post_opt.fold_post_licm", || {
+            fold::fold_stmt_list_with_slices(body, &local_names, None, &slice_facts.descriptors)
+        });
+    }
+    changed |= crate::profile::time("post_opt.ephemeral_box", || {
+        dce_copy::collapse_overwritten_ephemeral_rt_box(params, body)
+    });
     if speed_first && features.has(PostOptFeatures::IF) {
         changed |= crate::profile::time("post_opt.sink_byte_offset", || {
             dce_copy::sink_guarded_byte_offset_allocs(body, &local_names)
+        });
+        changed |= crate::profile::time("post_opt.sink_cold_slot", || {
+            dce_copy::sink_cold_slot_allocs(body, &local_names)
         });
     }
 

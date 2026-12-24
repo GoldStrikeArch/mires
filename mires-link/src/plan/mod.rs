@@ -7,6 +7,7 @@ pub mod bstr_abi;
 pub mod cost;
 pub mod enum_repr;
 pub(crate) mod flat_common;
+pub mod flat_fields;
 pub mod flat_i64_array;
 pub mod ir_cost;
 pub(crate) mod names;

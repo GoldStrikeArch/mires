@@ -8,7 +8,7 @@ use mires_object::index_vec::IndexVec;
 
 use crate::jir::repr::{
     Carrier, CellId, DefSite, Defs, Dominators, Func, FuncMut, NativeMapAction, Op, OpKind, OpLoc,
-    Proj, RBlockId, RTerm, Root, ValueId,
+    Proj, RBlockId, RTerm, Root, ValueDef, ValueId,
 };
 use crate::jir::semantic::{CallSemantic, CastKind, ConstTree, DropGlue, TypeId, UnaryOp};
 use crate::jir::types::{
@@ -19,7 +19,8 @@ use crate::jir::TypeTable;
 
 use super::super::cfg::Cfg;
 use super::super::copy_elide::{
-    elide_same_block_fresh_and_readonly_copies_with_cache, FreshOwnedTypeCache,
+    elide_same_block_fresh_and_readonly_copies_with_cache, single_exec_per_origin,
+    FreshOwnedTypeCache,
 };
 use super::{
     is_direct_non_cloned, peeled_desc, ptr_info_fast, reset_index_vec, substitute, CfgCache,
@@ -111,6 +112,32 @@ pub(super) fn elide_redundant_copies_with(
                 OpKind::Discriminant(v) | OpKind::Field { base: v, .. } | OpKind::Copy(v) => {
                     uses[*v] = uses[*v].saturating_add(1);
                 }
+                OpKind::BorrowView {
+                    root: Root::Value(v),
+                    path,
+                    mutable: false,
+                } => {
+                    uses[*v] = uses[*v].saturating_add(1);
+                    for step in path {
+                        if let Proj::Index(i) = step {
+                            uses[*i] = uses[*i].saturating_add(1);
+                            flags[*i] |= FLAG_BAD_COPY_RES;
+                        }
+                    }
+                }
+                OpKind::Drop {
+                    root: Root::Value(v),
+                    path,
+                    glue: DropGlue::None,
+                } => {
+                    uses[*v] = uses[*v].saturating_add(1);
+                    for step in path {
+                        if let Proj::Index(i) = step {
+                            uses[*i] = uses[*i].saturating_add(1);
+                            flags[*i] |= FLAG_BAD_COPY_RES;
+                        }
+                    }
+                }
                 OpKind::Move(v) => {
                     uses[*v] = uses[*v].saturating_add(1);
                     if (flags[*v] & FLAG_SEEN_MOVE) != 0 {
@@ -140,10 +167,36 @@ pub(super) fn elide_redundant_copies_with(
                 flags[v] |= FLAG_BAD_COPY_RES;
             });
         }
-        block.term.for_each_use(|v| {
-            uses[v] = uses[v].saturating_add(1);
-            flags[v] |= FLAG_BAD_COPY_RES;
-        });
+        match &block.term {
+            RTerm::Goto(target) => {
+                for &v in &target.args {
+                    uses[v] = uses[v].saturating_add(1);
+                }
+            }
+            RTerm::Switch {
+                scrut,
+                cases,
+                default,
+                ..
+            } => {
+                uses[*scrut] = uses[*scrut].saturating_add(1);
+                flags[*scrut] |= FLAG_BAD_COPY_RES;
+                for case in cases {
+                    for &v in &case.target.args {
+                        uses[v] = uses[v].saturating_add(1);
+                    }
+                }
+                for &v in &default.args {
+                    uses[v] = uses[v].saturating_add(1);
+                }
+            }
+            term => {
+                term.for_each_use(|v| {
+                    uses[v] = uses[v].saturating_add(1);
+                    flags[v] |= FLAG_BAD_COPY_RES;
+                });
+            }
+        }
     }
 
     let any_candidate = clone_copies.iter().any(|&(res, src)| {
@@ -161,6 +214,7 @@ pub(super) fn elide_redundant_copies_with(
         fresh_types,
     );
     changed |= elide_cross_block_fresh_copies(func, table, cfg, fresh_types);
+    changed |= narrow_field_only_struct_copies(func, table, cfg);
     changed
 }
 
@@ -283,43 +337,6 @@ fn contains_owned_container(table: &TypeTable, ty: TypeId, depth: u8) -> bool {
         }
         _ => false,
     }
-}
-
-/// Returns `true` iff `use_bb` cannot reach `use_bb` along CFG edges without passing through
-/// `origin_bb`, proving that a `Move` in `use_bb` of a value defined in `origin_bb` executes at
-/// most once per definition (satisfying `check_moves` and avoiding loop-aliasing).
-fn single_exec_per_origin(cfg: &Cfg, origin_bb: RBlockId, use_bb: RBlockId) -> bool {
-    if origin_bb == use_bb {
-        return true;
-    }
-    let n_blocks = cfg.doms.rpo.len().max(cfg.doms.preds.len());
-    let mut visited: BitSet<RBlockId> = BitSet::with_capacity(n_blocks);
-    let mut stack: Vec<RBlockId> = Vec::new();
-    for pred in cfg.reachable_preds(use_bb) {
-        if pred == origin_bb {
-            continue;
-        }
-        if pred == use_bb {
-            return false;
-        }
-        if visited.insert(pred) {
-            stack.push(pred);
-        }
-    }
-    while let Some(b) = stack.pop() {
-        for pred in cfg.reachable_preds(b) {
-            if pred == origin_bb {
-                continue;
-            }
-            if pred == use_bb {
-                return false;
-            }
-            if visited.insert(pred) {
-                stack.push(pred);
-            }
-        }
-    }
-    true
 }
 
 /// Elides cross-block single-use `OpKind::Copy(src)` -> `OpKind::Move(src)` for uniquely-owned
@@ -571,6 +588,461 @@ fn elide_cross_block_fresh_copies(
     for (bb, oi, src) in rewrites {
         func.plain_ops_mut(bb)[oi].kind = OpKind::Move(src);
     }
+    true
+}
+
+fn path_uses_val(path: &[Proj], val: ValueId) -> bool {
+    path.iter()
+        .any(|p| matches!(p, Proj::Index(v) if *v == val))
+}
+
+fn struct_or_tuple_field_tys(table: &TypeTable, ty: TypeId) -> Option<Vec<TypeId>> {
+    if !table.needs_clone(ty) || table.crosses_transparent_union(ty) {
+        return None;
+    }
+    let desc = table.get(ty)?;
+    if desc.js.transparent.is_some()
+        || !desc.layout.is_sized()
+        || desc.boundary() != PinnedBoundary::None
+        || desc.candidate().is_special_repr()
+    {
+        return None;
+    }
+    let field_tys: Vec<TypeId> = match &desc.kind {
+        TypeKind::Adt {
+            kind: AdtKind::Struct { fields, .. },
+            ..
+        } => fields.iter().map(|f| f.ty).collect(),
+        TypeKind::Tuple(elems) => elems.clone(),
+        _ => return None,
+    };
+    if field_tys.is_empty() || field_tys.iter().any(|&ft| table.get(ft).is_none()) {
+        return None;
+    }
+    Some(field_tys)
+}
+
+#[derive(Clone)]
+struct NarrowFieldUse {
+    bb: RBlockId,
+    op_idx: usize,
+    res: ValueId,
+}
+
+#[derive(Clone)]
+struct NarrowBorrowUse {
+    bb: RBlockId,
+    op_idx: usize,
+    rest_path: Vec<Proj>,
+}
+
+struct NarrowFieldGroup {
+    field: u32,
+    field_ty: TypeId,
+    needs_clone: bool,
+    sole_moved_field: bool,
+    field_uses: Vec<NarrowFieldUse>,
+    borrow_uses: Vec<NarrowBorrowUse>,
+}
+
+struct NarrowCopyPlan {
+    def_bb: RBlockId,
+    def_idx: usize,
+    origin: crate::jir::origin::OriginId,
+    src: ValueId,
+    fields: Vec<NarrowFieldGroup>,
+    noop_drops: Vec<(RBlockId, usize)>,
+}
+
+/// Narrows cloning struct/tuple `Copy` ops (`%c = Copy(%src)`) whose every use only projects
+/// individual fields (`OpKind::Field { base: %c, variant: None, field }`, immutable
+/// `OpKind::BorrowView { root: Root::Value(%c), path: [Proj::Field { .. }, ..], mutable: false }`
+/// on indirect fields, or no-op `Drop { glue: DropGlue::None }`) into per-used-field
+/// `Field(%src, i)` + optional `Copy` emitted at `%c`'s exact definition site.
+///
+/// This eliminates dead clones of unused aggregate fields (e.g. `d.upper.slice()` when a copied
+/// `AABB` only reads `.lower`) even across calls, stores, or control flow, and decouples small
+/// structs (`<= 4` non-ZST fields) so subsequent `copy_elide` rounds can elide read-only fields
+/// independently of escaping fields.
+///
+/// Leaves `%c = Copy(%src)` and substituted `Field` ops defined with zero uses so no `ValueDef`
+/// is orphaned before `cleanup::remove_dead_ops` sweeps them in the same DCE round.
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass scan, profitability/move validation, and atomic block rebuild share local candidate tables"
+)]
+fn narrow_field_only_struct_copies(
+    func: &mut FuncMut<'_>,
+    table: &TypeTable,
+    cfg: &mut CfgCache,
+) -> bool {
+    let n_values = func.values.len();
+    let mut copy_defs: Vec<(
+        ValueId,
+        ValueId,
+        RBlockId,
+        usize,
+        crate::jir::origin::OriginId,
+    )> = Vec::new();
+    let mut is_cand_copy: BitSet<ValueId> = BitSet::with_capacity(n_values);
+    let mut moved: BitSet<ValueId> = BitSet::with_capacity(n_values);
+
+    for (bb, block) in func.blocks.iter_enumerated() {
+        for (op_idx, op) in block.plain_ops.iter().enumerate() {
+            if let Some(m) = op.kind.moved() {
+                moved.insert(m);
+            }
+            if let (Some(res), OpKind::Copy(src)) = (op.result, &op.kind) {
+                let res_def = func.values[res];
+                let src_def = func.values[*src];
+                if res_def.carrier == Carrier::Baseline
+                    && src_def.carrier == Carrier::Baseline
+                    && res_def.ty == src_def.ty
+                    && struct_or_tuple_field_tys(table, res_def.ty).is_some()
+                {
+                    copy_defs.push((res, *src, bb, op_idx, op.origin));
+                    is_cand_copy.insert(res);
+                }
+            }
+        }
+        if let Some(inv) = block.invoke_op() {
+            if let Some(m) = inv.kind.moved() {
+                moved.insert(m);
+            }
+        }
+    }
+    if copy_defs.is_empty() {
+        return false;
+    }
+
+    let mut bad_cand: BitSet<ValueId> = BitSet::with_capacity(n_values);
+    let mut field_uses: BTreeMap<(ValueId, u32), Vec<NarrowFieldUse>> = BTreeMap::new();
+    let mut borrow_uses: BTreeMap<(ValueId, u32), Vec<NarrowBorrowUse>> = BTreeMap::new();
+    let mut noop_drops: BTreeMap<ValueId, Vec<(RBlockId, usize)>> = BTreeMap::new();
+    let mut used_field_indices: BTreeMap<ValueId, BTreeSet<u32>> = BTreeMap::new();
+
+    for (bb, block) in func.blocks.iter_enumerated() {
+        for (op_idx, op) in block.plain_ops.iter().enumerate() {
+            match &op.kind {
+                OpKind::Field {
+                    base,
+                    variant: None,
+                    field,
+                } if is_cand_copy.contains(*base) => {
+                    let Some(res) = op.result else {
+                        bad_cand.insert(*base);
+                        continue;
+                    };
+                    if func.values[res].carrier != Carrier::Baseline {
+                        bad_cand.insert(*base);
+                        continue;
+                    }
+                    field_uses
+                        .entry((*base, *field))
+                        .or_default()
+                        .push(NarrowFieldUse { bb, op_idx, res });
+                    used_field_indices.entry(*base).or_default().insert(*field);
+                }
+                OpKind::BorrowView {
+                    root: Root::Value(v),
+                    path,
+                    mutable: false,
+                } if is_cand_copy.contains(*v) => {
+                    if op.result.is_none() || path_uses_val(path, *v) {
+                        bad_cand.insert(*v);
+                    } else if let Some(Proj::Field { field, ty: proj_ty }) = path.first() {
+                        let base_ty = func.values[*v].ty;
+                        let matches_field =
+                            struct_or_tuple_field_tys(table, base_ty).is_some_and(|fts| {
+                                fts.get(*field as usize).copied() == Some(*proj_ty)
+                                    && table.is_indirect(*proj_ty)
+                            });
+                        if matches_field {
+                            borrow_uses
+                                .entry((*v, *field))
+                                .or_default()
+                                .push(NarrowBorrowUse {
+                                    bb,
+                                    op_idx,
+                                    rest_path: path[1..].to_vec(),
+                                });
+                            used_field_indices.entry(*v).or_default().insert(*field);
+                        } else {
+                            bad_cand.insert(*v);
+                        }
+                    } else {
+                        bad_cand.insert(*v);
+                    }
+                    for step in path {
+                        if let Proj::Index(idx_v) = step {
+                            if is_cand_copy.contains(*idx_v) {
+                                bad_cand.insert(*idx_v);
+                            }
+                        }
+                    }
+                }
+                OpKind::Drop {
+                    root: Root::Value(v),
+                    path,
+                    glue: DropGlue::None,
+                } if is_cand_copy.contains(*v) => {
+                    if path_uses_val(path, *v) {
+                        bad_cand.insert(*v);
+                    } else {
+                        noop_drops.entry(*v).or_default().push((bb, op_idx));
+                    }
+                    for step in path {
+                        if let Proj::Index(idx_v) = step {
+                            if is_cand_copy.contains(*idx_v) {
+                                bad_cand.insert(*idx_v);
+                            }
+                        }
+                    }
+                }
+                kind => {
+                    kind.for_each_use(|v| {
+                        if is_cand_copy.contains(v) {
+                            bad_cand.insert(v);
+                        }
+                    });
+                }
+            }
+        }
+        if let Some(inv) = block.invoke_op() {
+            inv.kind.for_each_use(|v| {
+                if is_cand_copy.contains(v) {
+                    bad_cand.insert(v);
+                }
+            });
+        }
+        block.term.for_each_use(|v| {
+            if is_cand_copy.contains(v) {
+                bad_cand.insert(v);
+            }
+        });
+    }
+
+    let eligible_exist = copy_defs.iter().any(|&(c, ..)| {
+        !bad_cand.contains(c)
+            && used_field_indices
+                .get(&c)
+                .is_some_and(|set| !set.is_empty() && set.len() <= 8)
+    });
+    if !eligible_exist {
+        return false;
+    }
+
+    let cfg_ref = cfg.get(func);
+    let mut plans: Vec<NarrowCopyPlan> = Vec::new();
+    let mut claimed_ops: BTreeSet<(RBlockId, usize)> = BTreeSet::new();
+    let mut substituted_vals: BitSet<ValueId> = BitSet::with_capacity(n_values);
+
+    'cand: for (c, src, def_bb, def_idx, origin) in copy_defs {
+        if bad_cand.contains(c)
+            || substituted_vals.contains(src)
+            || claimed_ops.contains(&(def_bb, def_idx))
+            || !cfg_ref.doms.dominates(RBlockId(0), def_bb)
+        {
+            continue;
+        }
+        let Some(fields_set) = used_field_indices.get(&c) else {
+            continue;
+        };
+        if fields_set.is_empty() || fields_set.len() > 8 {
+            continue;
+        }
+        let Some(field_tys) = struct_or_tuple_field_tys(table, func.values[c].ty) else {
+            continue;
+        };
+        let total_non_zst = field_tys.iter().filter(|&&ft| !table.is_zst(ft)).count();
+        let used_non_zst = fields_set
+            .iter()
+            .filter(|&&fi| {
+                field_tys
+                    .get(fi as usize)
+                    .is_some_and(|&ft| !table.is_zst(ft))
+            })
+            .count();
+        if !(used_non_zst < total_non_zst || total_non_zst <= 4) {
+            continue;
+        }
+
+        let c_drops = noop_drops.get(&c).cloned().unwrap_or_default();
+        for &(dbb, didx) in &c_drops {
+            if claimed_ops.contains(&(dbb, didx)) {
+                continue 'cand;
+            }
+        }
+
+        let mut field_groups = Vec::with_capacity(fields_set.len());
+        let mut local_claimed: Vec<(RBlockId, usize)> = Vec::new();
+        let mut local_subst: Vec<ValueId> = Vec::new();
+        for &field in fields_set {
+            let Some(&field_ty) = field_tys.get(field as usize) else {
+                continue 'cand;
+            };
+            let f_uses = field_uses.get(&(c, field)).cloned().unwrap_or_default();
+            let b_uses = borrow_uses.get(&(c, field)).cloned().unwrap_or_default();
+            for fu in &f_uses {
+                if func.values[fu.res].ty != field_ty
+                    || !cfg_ref.doms.dominates(def_bb, fu.bb)
+                    || claimed_ops.contains(&(fu.bb, fu.op_idx))
+                {
+                    continue 'cand;
+                }
+                local_claimed.push((fu.bb, fu.op_idx));
+            }
+            for bu in &b_uses {
+                if !cfg_ref.doms.dominates(def_bb, bu.bb)
+                    || claimed_ops.contains(&(bu.bb, bu.op_idx))
+                {
+                    continue 'cand;
+                }
+                local_claimed.push((bu.bb, bu.op_idx));
+            }
+            let needs_clone = table.needs_clone(field_ty);
+            let sole_moved_field = if needs_clone {
+                let any_moved = f_uses.iter().any(|fu| moved.contains(fu.res));
+                if any_moved {
+                    if f_uses.len() == 1
+                        && b_uses.is_empty()
+                        && single_exec_per_origin(cfg_ref, def_bb, f_uses[0].bb)
+                    {
+                        true
+                    } else {
+                        continue 'cand;
+                    }
+                } else {
+                    for fu in &f_uses {
+                        local_subst.push(fu.res);
+                    }
+                    false
+                }
+            } else {
+                false
+            };
+            field_groups.push(NarrowFieldGroup {
+                field,
+                field_ty,
+                needs_clone,
+                sole_moved_field,
+                field_uses: f_uses,
+                borrow_uses: b_uses,
+            });
+        }
+
+        claimed_ops.insert((def_bb, def_idx));
+        claimed_ops.extend(local_claimed);
+        claimed_ops.extend(c_drops.iter().copied());
+        for v in local_subst {
+            substituted_vals.insert(v);
+        }
+        plans.push(NarrowCopyPlan {
+            def_bb,
+            def_idx,
+            origin,
+            src,
+            fields: field_groups,
+            noop_drops: c_drops,
+        });
+    }
+
+    if plans.is_empty() {
+        return false;
+    }
+
+    let f = func.raw_mut();
+    let mut insert_before: BTreeMap<(RBlockId, usize), Vec<Op>> = BTreeMap::new();
+    let mut drop_remove: BTreeSet<(RBlockId, usize)> = BTreeSet::new();
+    let mut subst_pairs: Vec<(ValueId, ValueId)> = Vec::new();
+    let mut dirty_blocks: BTreeSet<RBlockId> = BTreeSet::new();
+
+    for plan in plans {
+        let mut emitted = Vec::new();
+        for group in plan.fields {
+            let raw_id = f.values.push(ValueDef {
+                ty: group.field_ty,
+                carrier: Carrier::Baseline,
+                origin: plan.origin,
+            });
+            emitted.push(Op {
+                result: Some(raw_id),
+                origin: plan.origin,
+                kind: OpKind::Field {
+                    base: plan.src,
+                    variant: None,
+                    field: group.field,
+                },
+            });
+            let val_id = if group.needs_clone {
+                let copy_id = f.values.push(ValueDef {
+                    ty: group.field_ty,
+                    carrier: Carrier::Baseline,
+                    origin: plan.origin,
+                });
+                emitted.push(Op {
+                    result: Some(copy_id),
+                    origin: plan.origin,
+                    kind: OpKind::Copy(raw_id),
+                });
+                copy_id
+            } else {
+                raw_id
+            };
+
+            if !group.needs_clone {
+                for fu in group.field_uses {
+                    f.blocks[fu.bb].plain_ops[fu.op_idx].kind = OpKind::Copy(val_id);
+                }
+            } else if group.sole_moved_field {
+                let fu = &group.field_uses[0];
+                f.blocks[fu.bb].plain_ops[fu.op_idx].kind = OpKind::Move(val_id);
+            } else {
+                for fu in group.field_uses {
+                    f.blocks[fu.bb].plain_ops[fu.op_idx].kind = OpKind::Copy(val_id);
+                    subst_pairs.push((fu.res, val_id));
+                }
+            }
+
+            for bu in group.borrow_uses {
+                f.blocks[bu.bb].plain_ops[bu.op_idx].kind = OpKind::BorrowView {
+                    root: Root::Value(val_id),
+                    path: bu.rest_path,
+                    mutable: false,
+                };
+            }
+        }
+        insert_before.insert((plan.def_bb, plan.def_idx), emitted);
+        dirty_blocks.insert(plan.def_bb);
+        for (dbb, didx) in plan.noop_drops {
+            drop_remove.insert((dbb, didx));
+            dirty_blocks.insert(dbb);
+        }
+    }
+
+    if !subst_pairs.is_empty() {
+        let mut repl: IndexVec<ValueId, Option<ValueId>> =
+            IndexVec::from_elem(None, f.values.len());
+        for (old, new) in subst_pairs {
+            repl[old] = Some(new);
+        }
+        substitute(f, &repl);
+    }
+
+    for bb in dirty_blocks {
+        let old_ops = std::mem::take(&mut f.blocks[bb].plain_ops);
+        let mut new_ops = Vec::with_capacity(old_ops.len() + 4);
+        for (idx, op) in old_ops.into_iter().enumerate() {
+            if let Some(inserted) = insert_before.remove(&(bb, idx)) {
+                new_ops.extend(inserted);
+            }
+            if !drop_remove.contains(&(bb, idx)) {
+                new_ops.push(op);
+            }
+        }
+        f.blocks[bb].plain_ops = new_ops;
+    }
+
     true
 }
 
@@ -2708,6 +3180,507 @@ mod tests {
         assert!(
             cfg.get_cached().is_none(),
             "Cfg::of must not be constructed when no thin-indirect ref->raw seed exists"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies field-only copy narrowing across call barriers, mixed escaping/read-only fields, and fail-closed escapes"
+    )]
+    fn narrow_field_only_copy_eliminates_unused_upper_slice_across_call_barrier() {
+        use mires_object::jir::semantic::{CallSemantic, DropGlue, ItemId};
+        use mires_object::jir::types::{
+            AdtKind, FieldDescriptor, FieldKey, FloatWidth, IntWidth, JsFacts, JsShape,
+            LayoutFacts, NominalAbi, PinnedBoundary, PointerForm, StructMeta, TypeDescriptor,
+        };
+        use std::num::NonZeroU64;
+
+        let t_f64 = TypeId(1);
+        let t_arr2 = TypeId(2);
+        let t_aabb = TypeId(3);
+        let t_unit = TypeId(4);
+        let t_usize = TypeId(5);
+        let t_ref_f64 = TypeId(6);
+
+        let mut tbl = TypeTable::new();
+        tbl.insert(mk_desc(t_f64, TypeKind::Float(FloatWidth::F64), 8, false));
+        tbl.insert(mk_desc(
+            t_arr2,
+            TypeKind::Array {
+                element: t_f64,
+                length: 2,
+            },
+            16,
+            true,
+        ));
+        let mut aabb_fields = IndexVec::new();
+        aabb_fields.push(FieldDescriptor {
+            key: FieldKey::Index(0),
+            ty: t_arr2,
+            offset: 0,
+        });
+        aabb_fields.push(FieldDescriptor {
+            key: FieldKey::Index(1),
+            ty: t_arr2,
+            offset: 16,
+        });
+        tbl.insert(TypeDescriptor {
+            id: t_aabb,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 500,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: mires_object::jir::StrId(0),
+                    fields: aabb_fields,
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(32, NonZeroU64::new(8).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(t_aabb)
+            },
+        });
+        tbl.insert(TypeDescriptor {
+            id: t_unit,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: JsFacts::plain(t_unit),
+        });
+        tbl.insert(mk_desc(
+            t_usize,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+        ));
+        tbl.insert(TypeDescriptor {
+            id: t_ref_f64,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: t_f64,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, NonZeroU64::new(8).unwrap()),
+            js: JsFacts {
+                is_indirect: false,
+                needs_clone: false,
+                shape: JsShape::Pointer(PointerForm::Slot),
+                ..JsFacts::plain(t_ref_f64)
+            },
+        });
+
+        let mk_val = |ty| ValueDef {
+            ty,
+            carrier: Carrier::Baseline,
+            origin: OriginId(0),
+        };
+        let barrier_callee = crate::jir::repr::RCallee::Direct {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 999,
+                },
+                instantiation: 0,
+            },
+            link_name: mires_object::jir::StrId(1),
+        };
+
+        // 1. `%c = Copy(%d)` across a call barrier where only `.lower` (field 0) is returned and
+        //    `.upper` (field 1) is unused: must eliminate `Copy(%d)` and NEVER clone `.upper`.
+        let mut f1 = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 501,
+                },
+                instantiation: 0,
+            },
+            sig: Signature {
+                arguments: vec![t_aabb],
+                result: t_arr2,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![mk_val(t_aabb), mk_val(t_aabb), mk_val(t_arr2)]),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0)],
+                plain_ops: vec![
+                    Op {
+                        result: Some(ValueId(1)),
+                        origin: OriginId(0),
+                        kind: OpKind::Copy(ValueId(0)),
+                    },
+                    Op {
+                        result: None,
+                        origin: OriginId(0),
+                        kind: OpKind::Call {
+                            callee: barrier_callee,
+                            args: Vec::new(),
+                            track_caller: mires_object::jir::origin::CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                    },
+                    Op {
+                        result: Some(ValueId(2)),
+                        origin: OriginId(0),
+                        kind: OpKind::Field {
+                            base: ValueId(1),
+                            variant: None,
+                            field: 0,
+                        },
+                    },
+                    Op {
+                        result: None,
+                        origin: OriginId(0),
+                        kind: OpKind::Drop {
+                            root: Root::Value(ValueId(1)),
+                            path: Vec::new(),
+                            glue: DropGlue::None,
+                        },
+                    },
+                ],
+                term: RTerm::Return(Some(ValueId(2))),
+            }]),
+        };
+        f1.verify(&tbl).expect("f1 valid before DCE");
+        let mut witnesses = Vec::new();
+        assert!(crate::opt::dce::run_with(
+            &mut f1,
+            &tbl,
+            &crate::opt::dce::Options::default(),
+            &mut witnesses,
+        ));
+        f1.verify(&tbl).expect("f1 valid after DCE");
+        let ops1 = &f1.blocks[RBlockId(0)].plain_ops;
+        assert!(
+            !ops1
+                .iter()
+                .any(|op| matches!(op.kind, OpKind::Copy(s) if f1.values[s].ty == t_aabb)),
+            "whole-AABB Copy must be eliminated: {ops1:?}"
+        );
+        assert!(
+            !ops1
+                .iter()
+                .any(|op| matches!(op.kind, OpKind::Field { field: 1, .. })),
+            "unused .upper (field 1) must never be read or cloned: {ops1:?}"
+        );
+        assert_eq!(
+            ops1.iter()
+                .filter(|op| matches!(op.kind, OpKind::Copy(s) if f1.values[s].ty == t_arr2))
+                .count(),
+            1,
+            "only used .lower (field 0) should be cloned once: {ops1:?}"
+        );
+
+        // 2. Both `.lower` (returned/escaped) and `.upper` (read-only BorrowView -> Deref before
+        //    any barrier): Round 1 narrows `Copy(%d)` into per-field copies, Round 2 elides
+        //    `.upper`'s read-only Copy!
+        let mut f2 = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 502,
+                },
+                instantiation: 0,
+            },
+            sig: Signature {
+                arguments: vec![t_aabb, t_usize],
+                result: t_arr2,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![
+                mk_val(t_aabb),
+                mk_val(t_usize),
+                mk_val(t_aabb),
+                mk_val(t_ref_f64),
+                mk_val(t_f64),
+                mk_val(t_arr2),
+            ]),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0), ValueId(1)],
+                plain_ops: vec![
+                    Op {
+                        result: Some(ValueId(2)),
+                        origin: OriginId(0),
+                        kind: OpKind::Copy(ValueId(0)),
+                    },
+                    Op {
+                        result: Some(ValueId(3)),
+                        origin: OriginId(0),
+                        kind: OpKind::BorrowView {
+                            root: Root::Value(ValueId(2)),
+                            path: vec![
+                                Proj::Field {
+                                    field: 1,
+                                    ty: t_arr2,
+                                },
+                                Proj::Index(ValueId(1)),
+                            ],
+                            mutable: false,
+                        },
+                    },
+                    Op {
+                        result: Some(ValueId(4)),
+                        origin: OriginId(0),
+                        kind: OpKind::Deref(ValueId(3)),
+                    },
+                    Op {
+                        result: None,
+                        origin: OriginId(0),
+                        kind: OpKind::Call {
+                            callee: barrier_callee,
+                            args: vec![ValueId(4)],
+                            track_caller: mires_object::jir::origin::CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                    },
+                    Op {
+                        result: Some(ValueId(5)),
+                        origin: OriginId(0),
+                        kind: OpKind::Field {
+                            base: ValueId(2),
+                            variant: None,
+                            field: 0,
+                        },
+                    },
+                ],
+                term: RTerm::Return(Some(ValueId(5))),
+            }]),
+        };
+        f2.verify(&tbl).expect("f2 valid before DCE");
+        assert!(crate::opt::dce::run_with(
+            &mut f2,
+            &tbl,
+            &crate::opt::dce::Options::default(),
+            &mut witnesses,
+        ));
+        f2.verify(&tbl).expect("f2 valid after DCE");
+        let ops2 = &f2.blocks[RBlockId(0)].plain_ops;
+        assert!(
+            !ops2
+                .iter()
+                .any(|op| matches!(op.kind, OpKind::Copy(s) if f2.values[s].ty == t_aabb)),
+            "whole-AABB Copy must be eliminated in mixed escape/read-only case: {ops2:?}"
+        );
+        assert_eq!(
+            ops2.iter()
+                .filter(|op| matches!(op.kind, OpKind::Copy(s) if f2.values[s].ty == t_arr2))
+                .count(),
+            1,
+            "read-only .upper copy must be elided on subsequent round, leaving only .lower's Copy: {ops2:?}"
+        );
+
+        // 3. Single moved `Field` (`Move(%x)`) across a non-cyclic edge: narrows via `Move(%copy_0)`.
+        let mut f3 = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 503,
+                },
+                instantiation: 0,
+            },
+            sig: Signature {
+                arguments: vec![t_aabb],
+                result: t_arr2,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![
+                mk_val(t_aabb),
+                mk_val(t_aabb),
+                mk_val(t_arr2),
+                mk_val(t_arr2),
+            ]),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0)],
+                plain_ops: vec![
+                    Op {
+                        result: Some(ValueId(1)),
+                        origin: OriginId(0),
+                        kind: OpKind::Copy(ValueId(0)),
+                    },
+                    Op {
+                        result: Some(ValueId(2)),
+                        origin: OriginId(0),
+                        kind: OpKind::Field {
+                            base: ValueId(1),
+                            variant: None,
+                            field: 0,
+                        },
+                    },
+                    Op {
+                        result: Some(ValueId(3)),
+                        origin: OriginId(0),
+                        kind: OpKind::Move(ValueId(2)),
+                    },
+                ],
+                term: RTerm::Return(Some(ValueId(3))),
+            }]),
+        };
+        f3.verify(&tbl).expect("f3 valid before DCE");
+        assert!(crate::opt::dce::run_with(
+            &mut f3,
+            &tbl,
+            &crate::opt::dce::Options::default(),
+            &mut witnesses,
+        ));
+        f3.verify(&tbl).expect("f3 valid after DCE");
+        let ops3 = &f3.blocks[RBlockId(0)].plain_ops;
+        assert!(
+            !ops3
+                .iter()
+                .any(|op| matches!(op.kind, OpKind::Copy(s) if f3.values[s].ty == t_aabb)),
+            "sole moved field must narrow cleanly without whole-AABB Copy: {ops3:?}"
+        );
+
+        // 4. Negative fail-closed cases:
+        //    (a) whole `%c` escapes to Return -> must NOT narrow
+        let mut f_neg_escape = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 504,
+                },
+                instantiation: 0,
+            },
+            sig: Signature {
+                arguments: vec![t_aabb],
+                result: t_aabb,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![mk_val(t_aabb), mk_val(t_aabb)]),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0)],
+                plain_ops: vec![Op {
+                    result: Some(ValueId(1)),
+                    origin: OriginId(0),
+                    kind: OpKind::Copy(ValueId(0)),
+                }],
+                term: RTerm::Return(Some(ValueId(1))),
+            }]),
+        };
+        let mut cfg = CfgCache::new();
+        let mut fresh = super::FreshOwnedTypeCache::default();
+        assert!(!elide_redundant_copies(
+            &mut f_neg_escape,
+            &tbl,
+            &mut cfg,
+            &mut fresh
+        ));
+
+        //    (b) multi-read field where one `Field` result is moved -> must NOT narrow
+        let mut f_neg_multi_move = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 505,
+                },
+                instantiation: 0,
+            },
+            sig: Signature {
+                arguments: vec![t_aabb],
+                result: t_arr2,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![
+                mk_val(t_aabb),
+                mk_val(t_aabb),
+                mk_val(t_arr2),
+                mk_val(t_arr2),
+                mk_val(t_arr2),
+            ]),
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0)],
+                plain_ops: vec![
+                    Op {
+                        result: Some(ValueId(1)),
+                        origin: OriginId(0),
+                        kind: OpKind::Copy(ValueId(0)),
+                    },
+                    Op {
+                        result: None,
+                        origin: OriginId(0),
+                        kind: OpKind::Call {
+                            callee: barrier_callee,
+                            args: Vec::new(),
+                            track_caller: mires_object::jir::origin::CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                    },
+                    Op {
+                        result: Some(ValueId(2)),
+                        origin: OriginId(0),
+                        kind: OpKind::Field {
+                            base: ValueId(1),
+                            variant: None,
+                            field: 0,
+                        },
+                    },
+                    Op {
+                        result: Some(ValueId(3)),
+                        origin: OriginId(0),
+                        kind: OpKind::Field {
+                            base: ValueId(1),
+                            variant: None,
+                            field: 0,
+                        },
+                    },
+                    Op {
+                        result: Some(ValueId(4)),
+                        origin: OriginId(0),
+                        kind: OpKind::Move(ValueId(2)),
+                    },
+                    Op {
+                        result: None,
+                        origin: OriginId(0),
+                        kind: OpKind::Call {
+                            callee: barrier_callee,
+                            args: vec![ValueId(3)],
+                            track_caller: mires_object::jir::origin::CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                    },
+                ],
+                term: RTerm::Return(Some(ValueId(4))),
+            }]),
+        };
+        f_neg_multi_move
+            .verify(&tbl)
+            .expect("f_neg_multi_move valid");
+        let mut cfg2 = CfgCache::new();
+        assert!(
+            !elide_redundant_copies(&mut f_neg_multi_move, &tbl, &mut cfg2, &mut fresh),
+            "multi-read moved field must fail closed without narrowing"
         );
     }
 }

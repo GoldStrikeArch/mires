@@ -8,10 +8,12 @@ mod tests;
 
 use proc_macro2::TokenStream;
 
+#[cfg(feature = "ssr")]
 pub(crate) use self::ast::{
-    AttrValue, ComponentAttr, ComponentElement, HtmlAttr, HtmlElement, RsxChild, RsxElse, RsxFor,
-    RsxIf, RsxMatch, RsxNode, TextSegment,
+    AttrValue, ComponentAttr, ComponentElement, HtmlAttr, RsxChild, RsxElse, RsxFor, RsxIf,
+    RsxMatch, TextSegment,
 };
+pub(crate) use self::ast::{HtmlElement, RsxNode};
 pub(crate) use self::parse::parse_rsx_tokens;
 
 use self::expand::{NodeExpander as _, PlainExpander};

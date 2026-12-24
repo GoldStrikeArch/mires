@@ -3,8 +3,10 @@
 
 mod dce;
 mod obj_fields;
+mod same_key;
 mod sink_offset;
 mod slice_elision;
+mod slot_deref;
 mod subarray;
 mod unwindow;
 mod zero_fill;
@@ -24,18 +26,26 @@ use super::super::ast_util::{
     rt_shim_member, scan_local_rw_usage, subst_ident_stmts, visit_local_blocks_mut, TypedArrayKind,
 };
 use super::fold::{
-    fold_stmt_list_with_hint, is_modular_int_typed_array_ctor, is_pure_repeatable_eq_expr,
+    fold_stmt_list_with_slices, is_modular_int_typed_array_ctor, is_pure_repeatable_eq_expr,
     SimpleLit,
 };
 
-pub(super) use dce::cleanup_dead_local_assigns;
+pub(super) use dce::{
+    cleanup_dead_local_assigns, collapse_overwritten_ephemeral_rt_box, drop_dead_pure_expr_stmts,
+    drop_redundant_entry_undef_assigns,
+};
+pub(super) use same_key::fold_identical_key_member_access;
 pub(super) use sink_offset::sink_guarded_byte_offset_allocs;
+pub(super) use slot_deref::{
+    fuse_local_slot_offset_derefs_with_slices, fuse_nullable_field_ref_slots, sink_cold_slot_allocs,
+};
 pub(super) use subarray::elide_full_length_raw_array_subarray;
 pub(super) use unwindow::inline_unwindow_fast_path;
 
 use obj_fields::{
     elide_redundant_native_vec_rewraps, remove_dead_write_only_cell_arrays,
-    remove_dead_write_only_obj_fields, unwrap_single_field_read_obj_lits,
+    remove_dead_write_only_obj_fields, unbox_single_slot_cell_arrays,
+    unwrap_single_field_read_obj_lits,
 };
 use slice_elision::{elide_dead_source_slices, strip_redundant_read_array_slices};
 use unwindow::cse_straight_line_unwindow;
@@ -656,10 +666,21 @@ fn prescan_fold_targets(
     scanner.out
 }
 
+#[cfg(test)]
 pub(super) fn fold_constants_and_switches(
     body: &mut Vec<Stmt>,
     uninit_locals: &HashSet<String>,
     local_names: &HashSet<String>,
+) -> bool {
+    let empty = HashSet::new();
+    fold_constants_and_switches_with_slices(body, uninit_locals, local_names, &empty)
+}
+
+pub(super) fn fold_constants_and_switches_with_slices(
+    body: &mut Vec<Stmt>,
+    uninit_locals: &HashSet<String>,
+    local_names: &HashSet<String>,
+    immutable_slices: &HashSet<String>,
 ) -> bool {
     let mut any_changed = false;
     for _ in 0..3 {
@@ -684,6 +705,7 @@ pub(super) fn fold_constants_and_switches(
         }
         if !local_names.is_empty() && pre.has(FoldPreScan::LOCAL_ARRAY_LIT) {
             changed |= remove_dead_write_only_cell_arrays(body, local_names);
+            changed |= unbox_single_slot_cell_arrays(body, local_names);
         }
         if !local_names.is_empty()
             && pre.has(FoldPreScan::LOOP)
@@ -701,10 +723,11 @@ pub(super) fn fold_constants_and_switches(
         if !local_names.is_empty() && pre.has(FoldPreScan::IF_ELSE) {
             changed |= fold_duplicate_strict_eq_with_temp(body, local_names);
         }
-        changed |= fold_stmt_list_with_hint(
+        changed |= fold_stmt_list_with_slices(
             body,
             local_names,
             Some(pre.has(FoldPreScan::INT_TYPED_ARRAY_NEW)),
+            immutable_slices,
         );
         if pre.has(FoldPreScan::IF_ELSE) {
             changed |= strip_dead_else_in_stmts(body);

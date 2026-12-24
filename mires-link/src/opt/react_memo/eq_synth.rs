@@ -3,7 +3,7 @@
 //! Shared by `scopes.rs`, `keyed.rs`, and `island.rs` so every synthesized memo check/store/loop
 //! obeys `PreAbi` invariants and passes `witness::check_all` without `PartialEq` monomorphization.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use mires_jsast::ptr::PtrProp;
 use mires_marker_abi::descriptor::{BindingRoot, Descriptor, JsOp, MemberRoot, ReturnKind};
@@ -11,21 +11,27 @@ use mires_object::jir::semantic::{
     BinaryOp, CallSemantic, ConstTree, DirectItemRef, HostPayload, ItemId, TypeId,
 };
 use mires_object::jir::types::{
-    AdtKind, FloatWidth, IntWidth, JsFacts, LayoutFacts, SigAbi, SigDescriptor, TypeDescriptor,
-    TypeKind, TypeTable,
+    AdtKind, EnumRepr, FloatWidth, IntWidth, JsFacts, LayoutFacts, SigAbi, SigDescriptor,
+    SpecializedEnumRepr, TypeDescriptor, TypeKind, TypeTable, VariantIdx,
 };
 
 use crate::analysis::heap::HeapPlan;
+use crate::item::{JsName, LinkItem};
+use crate::jir::decline::Decline;
 use crate::jir::interns::{BytesId, Interns, StrId};
 use crate::jir::origin::{CallerLocation, OriginId};
 use crate::jir::repr::{
-    BlockTarget, Carrier, Func, Op, OpKind, RBlock, RBlockId, RCallee, RTerm, SwitchCase, ValueId,
+    BlockTarget, Carrier, Dominators, Func, Op, OpKind, PreAbi, RBlock, RBlockId, RCallee, RTerm,
+    SwitchCase, ValueId, VerifiedFunc,
 };
+use crate::opt::tx::{try_rewrite_func_with_interns, Evidence, TxOutcome};
 
-use super::analysis::{eq_class_of, field_path_ty, EqClass};
+use super::analysis::{eq_class_of_with_rcfree, field_path_ty, EqClass};
+use super::callbacks::static_str_of;
 use super::common::{
-    ensure_memo_interns, host_handle_may_be_js_float, host_marker_op, is_fieldless_comparable_enum,
-    is_host_handle_like, is_plain_primitive_scalar, synthetic_def, MemoInternIds, SmallFieldPath,
+    build_defs_and_uses, decode_extern_desc, ensure_memo_interns, host_handle_may_be_js_float,
+    host_marker_op, is_fieldless_comparable_enum, is_host_handle_like, is_plain_primitive_scalar,
+    synthetic_def, MemoInternIds, SmallFieldPath,
 };
 
 /// Extended interned strings, descriptors, and types for synthesizing SSA memo caches, structural
@@ -41,12 +47,14 @@ pub(super) struct SynthIds {
     pub(super) iter_next_bytes: BytesId,
     pub(super) map_delete_bytes: BytesId,
     pub(super) s_propget: StrId,
+    pub(super) s_propset: StrId,
     pub(super) s_arrlit: StrId,
     pub(super) s_isundefined: StrId,
     pub(super) s_undefined: StrId,
     pub(super) s_init: StrId,
     pub(super) s_sentinel_str: StrId,
     pub(super) s_s: StrId,
+    pub(super) s_v: StrId,
     pub(super) s_len: StrId,
     pub(super) s_length: StrId,
     pub(super) s_size: StrId,
@@ -57,6 +65,7 @@ pub(super) struct SynthIds {
     pub(super) str_ref_ty: TypeId,
     pub(super) f64_ty: TypeId,
     pub(super) array_fndef_ty: TypeId,
+    pub(super) object_fndef_ty: TypeId,
 }
 
 fn encode_desc_body(desc: &Descriptor) -> String {
@@ -153,13 +162,16 @@ pub(super) fn ensure_synth_interns(interns: &mut Interns) -> SynthIds {
     let map_delete_bytes = interns.intern_bytes(map_delete_body.as_bytes());
 
     let s_propget = interns.intern_str("mires.host.propget");
+    let s_propset = interns.intern_str("mires.host.propset");
     let s_arrlit = interns.intern_str("mires.host.arrlit");
     let s_isundefined = interns.intern_str("mires.host.isundefined");
     let s_undefined = interns.intern_str("mires.host.undefined");
     let s_init = interns.intern_str("mires.host.init");
     let s_array_fn = interns.intern_str("Array");
+    let s_object_fn = interns.intern_str("Object");
     let s_sentinel_str = interns.intern_str("react.memo_cache_sentinel");
     let s_s = interns.intern_str("s");
+    let s_v = interns.intern_str("v");
     let s_len = interns.intern_str("len");
     let s_length = interns.intern_str("length");
     let s_size = interns.intern_str("size");
@@ -241,9 +253,9 @@ pub(super) fn ensure_synth_interns(interns: &mut Interns) -> SynthIds {
         id
     });
 
-    // Intern a zero-sized `FnDef` resolving to JS global `Array` so `HostIntrinsic::Init` hoists
-    // one module-scoped `const $mires_init_<hash> = Array();` active-keyed-list stack cell without
-    // polluting `globalThis` or adding any extra Rust items.
+    // Intern zero-sized `FnDef`s resolving to JS globals `Array` / `Object` so
+    // `HostIntrinsic::Init` hoists module-scoped `$mires_init_<hash>` cells without adding extra
+    // Rust items.
     let array_sig = interns.intern_sig(SigDescriptor {
         inputs: Vec::new(),
         output: base.js_val_ty,
@@ -251,21 +263,22 @@ pub(super) fn ensure_synth_interns(interns: &mut Interns) -> SynthIds {
         track_caller: false,
         unwind: false,
     });
-    let array_fndef_ty = {
+    let mut intern_global_fndef = |salt: u64, link_name: StrId| -> TypeId {
         max_ty_id = max_ty_id.saturating_add(1);
         let id = TypeId(max_ty_id);
+        let def = synthetic_def(salt);
         interns.intern_type(TypeDescriptor {
             id,
             name: None,
             kind: TypeKind::FnDef {
-                def: synthetic_def(120),
+                def,
                 sig: array_sig,
                 instance: Some(DirectItemRef {
                     item: ItemId {
-                        definition: synthetic_def(120),
+                        definition: def,
                         instantiation: 0,
                     },
-                    link_name: s_array_fn,
+                    link_name,
                 }),
             },
             layout: LayoutFacts::zst(),
@@ -273,6 +286,8 @@ pub(super) fn ensure_synth_interns(interns: &mut Interns) -> SynthIds {
         });
         id
     };
+    let array_fndef_ty = intern_global_fndef(120, s_array_fn);
+    let object_fndef_ty = intern_global_fndef(121, s_object_fn);
 
     SynthIds {
         base,
@@ -285,12 +300,14 @@ pub(super) fn ensure_synth_interns(interns: &mut Interns) -> SynthIds {
         iter_next_bytes,
         map_delete_bytes,
         s_propget,
+        s_propset,
         s_arrlit,
         s_isundefined,
         s_undefined,
         s_init,
         s_sentinel_str,
         s_s,
+        s_v,
         s_len,
         s_length,
         s_size,
@@ -301,6 +318,7 @@ pub(super) fn ensure_synth_interns(interns: &mut Interns) -> SynthIds {
         str_ref_ty,
         f64_ty,
         array_fndef_ty,
+        object_fndef_ty,
     }
 }
 
@@ -560,6 +578,26 @@ pub(super) fn emit_prop_get_str(
     res
 }
 
+pub(super) fn emit_prop_set_str(
+    func: &mut Func,
+    bb: RBlockId,
+    ids: &SynthIds,
+    obj: ValueId,
+    prop_sid: StrId,
+    val: ValueId,
+    origin: OriginId,
+) {
+    let key = emit_const_str(func, bb, ids, prop_sid, origin);
+    func.blocks[bb].plain_ops.push(host_marker_op(
+        None,
+        origin,
+        ids.s_propset,
+        ids.base.s_memo_synth,
+        vec![obj, key, val],
+        118,
+    ));
+}
+
 pub(super) fn emit_raw_to_js(
     func: &mut Func,
     bb: RBlockId,
@@ -700,6 +738,301 @@ pub(super) fn emit_keyed_stack_cell(
         115,
     ));
     res
+}
+
+/// Emits a handle to the module-scoped JS object cell (`const $S = Object()`) caching
+/// `Symbol.for("react.memo_cache_sentinel")` on property `.v` across every component render.
+fn emit_sentinel_cache_cell(
+    func: &mut Func,
+    bb: RBlockId,
+    ids: &SynthIds,
+    origin: OriginId,
+) -> ValueId {
+    let fndef = func.push_value(ids.object_fndef_ty, Carrier::Baseline, origin);
+    func.blocks[bb].plain_ops.push(Op {
+        result: Some(fndef),
+        origin,
+        kind: OpKind::Const(ConstTree::Unit),
+    });
+    let res = func.push_value(ids.base.js_val_ty, Carrier::Baseline, origin);
+    func.blocks[bb].plain_ops.push(host_marker_op(
+        Some(res),
+        origin,
+        ids.s_init,
+        ids.base.s_memo_synth,
+        vec![fndef],
+        117,
+    ));
+    res
+}
+
+/// Rewrites an in-block `k = "react.memo_cache_sentinel"; s = Symbol.for(k)` pair in `block`
+/// into a module-cached lazy-once lookup through `HostIntrinsic::Init(Object)` (`$S.v`) sunk to
+/// just before the first use of `sentinel_val` in `block` (keeping preceding entry-block ops such
+/// as hooks, field projections, and top-level calls in `block`):
+///
+/// ```js
+/// let s = $S.v;
+/// if (s === undefined) { s = Symbol.for("react.memo_cache_sentinel"); $S.v = s; }
+/// ```
+///
+/// Avoids calling into V8's global Symbol registry hash table on every component render while
+/// keeping `Symbol.for("react.memo_cache_sentinel")` present once in the cold init block.
+pub(super) fn wrap_sentinel_in_module_cache(
+    func: &mut Func,
+    ids: &SynthIds,
+    block: RBlockId,
+    sentinel_val: ValueId,
+) -> bool {
+    let Some(sym_idx) = func.blocks[block]
+        .plain_ops
+        .iter()
+        .position(|op| op.result == Some(sentinel_val))
+    else {
+        return false;
+    };
+    if sym_idx == 0 {
+        return false;
+    }
+    let key_val = match &func.blocks[block].plain_ops[sym_idx].kind {
+        OpKind::Call {
+            args,
+            semantic: CallSemantic::Host(HostPayload::Extern(bytes_id)),
+            ..
+        } if *bytes_id == ids.symbol_for_bytes && args.len() == 1 => args[0],
+        _ => return false,
+    };
+    let key_matches = func.blocks[block].plain_ops[sym_idx - 1].result == Some(key_val)
+        && matches!(
+            func.blocks[block].plain_ops[sym_idx - 1].kind,
+            OpKind::Const(ConstTree::Str(sid)) if sid == ids.s_sentinel_str
+        );
+    if !key_matches {
+        return false;
+    }
+    // Idempotence: already wrapped if the sentinel is stored into the module cache cell
+    // (`emit_prop_set_str` emits `Const("v")` at `sym_idx + 1` and `propset` at `sym_idx + 2`).
+    if func.blocks[block]
+        .plain_ops
+        .get((sym_idx + 1)..)
+        .is_some_and(|rest| {
+            rest.iter().take(3).any(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::Call {
+                        args,
+                        semantic: CallSemantic::Host(HostPayload::Marker { section, .. }),
+                        ..
+                    } if *section == ids.s_propset && args.len() == 3 && args[2] == sentinel_val
+                )
+            })
+        })
+    {
+        return false;
+    }
+    // Fail closed if `key_val` has any other use besides `sym_op`.
+    let du = build_defs_and_uses(func);
+    if du.term_uses[key_val] || du.uses[key_val].len() != 1 {
+        return false;
+    }
+    // Do not split if `sentinel_val` is dead.
+    if du.uses[sentinel_val].is_empty() && !du.term_uses[sentinel_val] {
+        return false;
+    }
+    let origin = func.blocks[block].plain_ops[sym_idx].origin;
+
+    // Remove `k_op` and `sym_op` from `block`, then sink the module-cache diamond right before the
+    // first plain op in `block` that reads `sentinel_val` (or before `block.term` if none does).
+    let mut removed = func.blocks[block].plain_ops.drain((sym_idx - 1)..=sym_idx);
+    let k_op = removed.next().expect("k_op present");
+    let sym_op = removed.next().expect("sym_op present");
+    drop(removed);
+
+    let split_idx = func.blocks[block]
+        .plain_ops
+        .iter()
+        .enumerate()
+        .skip(sym_idx - 1)
+        .find_map(|(oi, op)| {
+            let mut uses_sentinel = false;
+            op.kind.for_each_use(|v| {
+                if v == sentinel_val {
+                    uses_sentinel = true;
+                }
+            });
+            uses_sentinel.then_some(oi)
+        })
+        .unwrap_or(func.blocks[block].plain_ops.len());
+
+    let after_ops = func.blocks[block].plain_ops.split_off(split_idx);
+    let orig_term = std::mem::replace(&mut func.blocks[block].term, RTerm::Unreachable);
+
+    let init_bb = push_empty_block(func);
+    let cont_bb = push_empty_block(func);
+    let sentinel_param = func.push_value(ids.base.js_val_ty, Carrier::Baseline, origin);
+    func.blocks[cont_bb].params.push(sentinel_param);
+    func.blocks[cont_bb].plain_ops = after_ops;
+    func.blocks[cont_bb].term = orig_term;
+
+    let cell = emit_sentinel_cache_cell(func, block, ids, origin);
+    let cached = emit_prop_get_str(func, block, ids, cell, ids.s_v, origin);
+    let is_undef = emit_is_undefined(func, block, ids, cached, origin);
+    func.blocks[block].term = RTerm::Switch {
+        scrut: is_undef,
+        scrut_ty: ids.base.bool_ty,
+        cases: vec![SwitchCase {
+            value: 1,
+            target: BlockTarget::bare(init_bb),
+        }],
+        default: BlockTarget {
+            block: cont_bb,
+            args: vec![cached],
+        },
+    };
+
+    func.blocks[init_bb].plain_ops.push(k_op);
+    func.blocks[init_bb].plain_ops.push(sym_op);
+    emit_prop_set_str(func, init_bb, ids, cell, ids.s_v, sentinel_val, origin);
+    func.blocks[init_bb].term = RTerm::Goto(BlockTarget {
+        block: cont_bb,
+        args: vec![sentinel_val],
+    });
+
+    for (bi, blk) in func.blocks.iter_enumerated_mut() {
+        if bi == init_bb {
+            continue;
+        }
+        for op in &mut blk.plain_ops {
+            op.kind.visit_values_mut(|v| {
+                if *v == sentinel_val {
+                    *v = sentinel_param;
+                }
+            });
+        }
+        if let Some(inv) = blk.invoke_op_mut() {
+            inv.visit_values_mut(|v| {
+                if *v == sentinel_val {
+                    *v = sentinel_param;
+                }
+            });
+        }
+        blk.term.visit_values_mut(|v| {
+            if *v == sentinel_val {
+                *v = sentinel_param;
+            }
+        });
+    }
+    true
+}
+
+/// Finds the first reachable, unwrapped `k = "react.memo_cache_sentinel"; s = Symbol.for(k)` pair
+/// whose result is actually used.
+fn find_unwrapped_sentinel(func: &Func, interns: &Interns) -> Option<(RBlockId, ValueId)> {
+    let doms = Dominators::of(func);
+    let du = build_defs_and_uses(func);
+    for (bi, blk) in func.blocks.iter_enumerated() {
+        if !doms.is_reachable(bi) {
+            continue;
+        }
+        for (oi, op) in blk.plain_ops.iter().enumerate() {
+            if oi == 0 {
+                continue;
+            }
+            let Some(res) = op.result else { continue };
+            let OpKind::Call { args, .. } = &op.kind else {
+                continue;
+            };
+            if args.len() != 1
+                || !decode_extern_desc(op, interns)
+                    .is_some_and(|d| d.name == "Symbol.for" && matches!(d.op, JsOp::Call { .. }))
+                || static_str_of(func, interns, &du.defs, args[0]).as_deref()
+                    != Some("react.memo_cache_sentinel")
+            {
+                continue;
+            }
+            if blk.plain_ops[oi - 1].result != Some(args[0])
+                || !matches!(blk.plain_ops[oi - 1].kind, OpKind::Const(ConstTree::Str(_)))
+            {
+                continue;
+            }
+            // Skip sentinels already inside a module-cache init block (`Const("v")` + `$S.v = res`).
+            if blk.plain_ops.get((oi + 1)..).is_some_and(|rest| {
+                rest.iter().take(3).any(|next| {
+                    matches!(
+                        &next.kind,
+                        OpKind::Call {
+                            args: next_args,
+                            semantic: CallSemantic::Host(HostPayload::Marker { section, .. }),
+                            ..
+                        } if interns.str(*section) == Some("mires.host.propset")
+                            && next_args.len() == 3
+                            && next_args[2] == res
+                    )
+                })
+            }) {
+                continue;
+            }
+            if du.term_uses[args[0]] || du.uses[args[0]].len() != 1 {
+                continue;
+            }
+            if du.uses[res].is_empty() && !du.term_uses[res] {
+                continue;
+            }
+            return Some((bi, res));
+        }
+    }
+    None
+}
+
+/// Wraps every unwrapped `Symbol.for("react.memo_cache_sentinel")` lookup in `targets` in a
+/// module-scoped `HostIntrinsic::Init(Object)` cache cell so subsequent component renders read a
+/// cached property instead of querying V8's global Symbol registry on every render.
+pub(super) fn wrap_module_cached_sentinels(
+    table: &mut BTreeMap<JsName, LinkItem>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    targets: &BTreeSet<JsName>,
+) {
+    for fn_name in targets {
+        let (Some(Ok(func)), Some(orig_interns)) = (
+            funcs.get(fn_name),
+            table.get(fn_name).and_then(|it| it.jir.interns()),
+        ) else {
+            continue;
+        };
+        if find_unwrapped_sentinel(func, orig_interns).is_none() {
+            continue;
+        }
+        let mut next_interns = orig_interns.clone();
+        let ids = ensure_synth_interns(&mut next_interns);
+        let Some(Ok(func_mut)) = funcs.get_mut(fn_name) else {
+            continue;
+        };
+        let outcome = try_rewrite_func_with_interns(func_mut, &next_interns, |candidate| {
+            let mut wrapped = false;
+            for _ in 0..8 {
+                let Some((bi, sv)) = find_unwrapped_sentinel(candidate, &next_interns) else {
+                    break;
+                };
+                if wrap_sentinel_in_module_cache(candidate, &ids, bi, sv) {
+                    wrapped = true;
+                } else {
+                    break;
+                }
+            }
+            wrapped.then_some((
+                (),
+                Evidence::StructuralOnly(
+                    "cache React memo sentinel in module-level HostIntrinsic::Init(Object) cell",
+                ),
+            ))
+        });
+        if let TxOutcome::Committed { func: updated, .. } = outcome {
+            if let Some(item) = table.get_mut(fn_name) {
+                item.jir.use_interns(next_interns);
+            }
+            *func_mut = updated;
+        }
+    }
 }
 
 pub(super) fn emit_arr_lit(
@@ -1041,6 +1374,7 @@ pub(super) struct EqSynthCtx<'a> {
     pub(super) func: &'a mut Func,
     pub(super) interns: &'a Interns,
     pub(super) heap: &'a HeapPlan,
+    pub(super) rcfree: &'a BTreeSet<TypeId>,
     pub(super) ids: &'a SynthIds,
     pub(super) origin: OriginId,
 }
@@ -1081,7 +1415,7 @@ impl<'a> EqSynthCtx<'a> {
     ) -> bool {
         let interns = self.interns;
         let types = &interns.types;
-        let eq_class = eq_class_of(interns, self.heap, pair.ty);
+        let eq_class = eq_class_of_with_rcfree(interns, self.heap, self.rcfree, pair.ty);
         match eq_class {
             EqClass::Opaque => return false,
             EqClass::Zst => {
@@ -1117,6 +1451,20 @@ impl<'a> EqSynthCtx<'a> {
                 }
                 let eq =
                     emit_strict_eq(self.func, cur_bb, self.ids, pair.lhs, pair.rhs, self.origin);
+                emit_branch_bool(
+                    self.func,
+                    cur_bb,
+                    self.ids,
+                    eq,
+                    targets.on_eq,
+                    targets.on_ne,
+                );
+                return true;
+            }
+            EqClass::RcFreeStrictEq | EqClass::StrStrictEq => {
+                let l_js = emit_raw_to_js(self.func, cur_bb, self.ids, pair.lhs, self.origin);
+                let r_js = emit_raw_to_js(self.func, cur_bb, self.ids, pair.rhs, self.origin);
+                let eq = emit_strict_eq(self.func, cur_bb, self.ids, l_js, r_js, self.origin);
                 emit_branch_bool(
                     self.func,
                     cur_bb,
@@ -1176,7 +1524,13 @@ impl<'a> EqSynthCtx<'a> {
             );
         }
         match eq_class {
-            EqClass::Opaque | EqClass::Zst | EqClass::HandleStrictEq => unreachable!(),
+            EqClass::Opaque
+            | EqClass::Zst
+            | EqClass::HandleStrictEq
+            | EqClass::RcFreeStrictEq
+            | EqClass::StrStrictEq => {
+                unreachable!()
+            }
             EqClass::ScalarEq => {
                 let eq =
                     self.func
@@ -1247,6 +1601,7 @@ impl<'a> EqSynthCtx<'a> {
             }
             EqClass::NativeVec(elem_ty) => self.emit_native_vec_eq(
                 cur_bb,
+                pair.ty,
                 elem_ty,
                 (pair.lhs, pair.rhs),
                 targets,
@@ -1259,6 +1614,7 @@ impl<'a> EqSynthCtx<'a> {
     fn emit_native_vec_eq(
         &mut self,
         cur_bb: RBlockId,
+        vec_ty: TypeId,
         elem_ty: TypeId,
         vals: (ValueId, ValueId),
         targets: EqTargets,
@@ -1268,6 +1624,7 @@ impl<'a> EqSynthCtx<'a> {
         let ids = self.ids;
         let origin = self.origin;
         let types = &self.interns.types;
+        let is_bare = self.heap.is_bare_arr_vec(types, vec_ty);
         let l_js = emit_raw_to_js(self.func, cur_bb, ids, lhs, origin);
         let r_js = emit_raw_to_js(self.func, cur_bb, ids, rhs, origin);
         let check_len_bb = if skip_outer_ref_eq {
@@ -1279,8 +1636,9 @@ impl<'a> EqSynthCtx<'a> {
             next
         };
 
-        let len_l_raw = emit_prop_get_str(self.func, check_len_bb, ids, l_js, ids.s_len, origin);
-        let len_r_raw = emit_prop_get_str(self.func, check_len_bb, ids, r_js, ids.s_len, origin);
+        let len_prop = if is_bare { ids.s_length } else { ids.s_len };
+        let len_l_raw = emit_prop_get_str(self.func, check_len_bb, ids, l_js, len_prop, origin);
+        let len_r_raw = emit_prop_get_str(self.func, check_len_bb, ids, r_js, len_prop, origin);
         let len_l = emit_read_typed(
             self.func,
             check_len_bb,
@@ -1332,8 +1690,14 @@ impl<'a> EqSynthCtx<'a> {
             targets.on_ne,
         );
 
-        let buf_l = emit_prop_get_str(self.func, init_loop_bb, ids, l_js, ids.s_buf, origin);
-        let buf_r = emit_prop_get_str(self.func, init_loop_bb, ids, r_js, ids.s_buf, origin);
+        let (buf_l, buf_r) = if is_bare {
+            (l_js, r_js)
+        } else {
+            (
+                emit_prop_get_str(self.func, init_loop_bb, ids, l_js, ids.s_buf, origin),
+                emit_prop_get_str(self.func, init_loop_bb, ids, r_js, ids.s_buf, origin),
+            )
+        };
         self.emit_indexed_elem_loop(init_loop_bb, elem_ty, (buf_l, buf_r), len_l, targets)
     }
 
@@ -1791,13 +2155,26 @@ pub(super) fn emit_ref_eq_dep_check_from_slot(
 }
 
 /// Whether a dependency of `ty` compares directly against a React memo cache slot without needing a
-/// separate `Symbol.for("react.memo_cache_sentinel")` guard (host handles including `Object.is`-
-/// checked float handles, booleans, chars, <=32-bit ints, fieldless enums, and bare floats).
-pub(super) fn is_sentinel_free_slot_dep_ty(types: &TypeTable, ty: TypeId) -> bool {
-    is_direct_strict_eq_slot_ty(types, ty)
-        || is_host_handle_like(types, ty)
-        || (is_plain_primitive_scalar(types, ty)
-            && matches!(types.get(ty).map(|d| &d.kind), Some(TypeKind::Float(_))))
+/// separate `Symbol.for("react.memo_cache_sentinel")` guard.
+///
+/// Holds for ZSTs, `===`-direct handles/scalars/fieldless enums, `RcFreeStrictEq`/`StrStrictEq`,
+/// and `FloatEq` (`Object.is(Symbol.for(...), number)` is strictly `false`, while preserving
+/// exact `NaN`/`-0.0` semantics).
+pub(super) fn dep_ty_skips_sentinel(
+    interns: &Interns,
+    heap: &HeapPlan,
+    rcfree: &BTreeSet<TypeId>,
+    ty: TypeId,
+) -> bool {
+    let eq_cls = eq_class_of_with_rcfree(interns, heap, rcfree, ty);
+    matches!(
+        eq_cls,
+        EqClass::Zst
+            | EqClass::HandleStrictEq
+            | EqClass::RcFreeStrictEq
+            | EqClass::StrStrictEq
+            | EqClass::FloatEq
+    ) || is_direct_strict_eq_slot_ty(&interns.types, ty)
 }
 
 /// Emits a dependency check comparing `slot.arr[slot.slot]` against `dep_val: dep_ty` (with
@@ -1816,7 +2193,7 @@ pub(super) fn emit_dep_check_from_slot(
     } = targets;
     let origin = ctx.origin;
     let types = &ctx.interns.types;
-    let eq_cls = eq_class_of(ctx.interns, ctx.heap, dep_ty);
+    let eq_cls = eq_class_of_with_rcfree(ctx.interns, ctx.heap, ctx.rcfree, dep_ty);
     if eq_cls == EqClass::Zst {
         ctx.func.blocks[cur_bb].term = RTerm::Goto(BlockTarget::bare(on_hit));
         return true;
@@ -1828,6 +2205,12 @@ pub(super) fn emit_dep_check_from_slot(
     let prev_raw = emit_slot_get(ctx.func, cur_bb, ctx.ids, slot.arr, slot.slot, origin);
     if is_direct_strict_eq_slot_ty(types, dep_ty) {
         let eq = emit_strict_eq(ctx.func, cur_bb, ctx.ids, prev_raw, dep_val, origin);
+        emit_branch_bool(ctx.func, cur_bb, ctx.ids, eq, on_hit, on_miss);
+        return true;
+    }
+    if matches!(eq_cls, EqClass::RcFreeStrictEq | EqClass::StrStrictEq) {
+        let cur_raw = emit_raw_to_js(ctx.func, cur_bb, ctx.ids, dep_val, origin);
+        let eq = emit_strict_eq(ctx.func, cur_bb, ctx.ids, prev_raw, cur_raw, origin);
         emit_branch_bool(ctx.func, cur_bb, ctx.ids, eq, on_hit, on_miss);
         return true;
     }
@@ -1861,7 +2244,11 @@ pub(super) fn emit_dep_check_from_slot(
     emit_branch_bool(ctx.func, cur_bb, ctx.ids, is_sent, on_miss, non_sent_bb);
 
     // Fast-path O(1) reference identity hit for non-float aggregates/strings/vecs (`prev === cur`).
-    let did_ref_eq = !matches!(eq_cls, EqClass::FloatEq);
+    // Skip `===` whenever `dep_ty` can directly hold a JS float (`FloatEq`, or a direct
+    // specialized enum such as `Option<f64>`, `Result<f64, E>`, or `TypeofUnion` with a float
+    // payload), because `-0.0 === +0.0` would conflate distinct sign bits.
+    let did_ref_eq =
+        !matches!(eq_cls, EqClass::FloatEq) && !direct_value_may_be_float(types, dep_ty);
     let cmp_bb = if did_ref_eq {
         let cur_raw = emit_raw_to_js(ctx.func, non_sent_bb, ctx.ids, dep_val, origin);
         let ref_eq = emit_strict_eq(ctx.func, non_sent_bb, ctx.ids, prev_raw, cur_raw, origin);
@@ -1883,6 +2270,82 @@ pub(super) fn emit_dep_check_from_slot(
         targets,
         did_ref_eq,
     )
+}
+
+/// Returns `true` when `ty` may lower directly (`!is_indirect`) to a JS floating-point `number`
+/// (either a bare float or a direct specialized enum carrying a float variant), so a `prev === cur`
+/// fast path would unsoundly conflate `-0.0` and `+0.0`.
+fn direct_value_may_be_float(types: &TypeTable, ty: TypeId) -> bool {
+    direct_value_may_be_float_rec(types, ty, 16)
+}
+
+fn direct_value_may_be_float_rec(types: &TypeTable, mut cur: TypeId, budget: u8) -> bool {
+    for _ in 0..budget {
+        cur = types.peeled(cur);
+        let Some(desc) = types.get(cur) else {
+            return true;
+        };
+        if matches!(desc.kind, TypeKind::Float(_))
+            || (is_host_handle_like(types, cur) && host_handle_may_be_js_float(types, cur))
+        {
+            return true;
+        }
+        if desc.js.is_indirect {
+            return false;
+        }
+        let TypeKind::Adt {
+            kind: AdtKind::Enum { variants, .. },
+            ..
+        } = &desc.kind
+        else {
+            return false;
+        };
+        match types.enum_repr(cur) {
+            Some(EnumRepr::Specialized(
+                SpecializedEnumRepr::NullNiche { some_variant, .. }
+                | SpecializedEnumRepr::SentinelNiche { some_variant, .. },
+            )) => {
+                let Some(v) = variants.get(some_variant) else {
+                    return true;
+                };
+                let Some(f) = v.fields.iter().find(|f| !types.is_zst(f.ty)) else {
+                    return false;
+                };
+                cur = f.ty;
+            }
+            Some(EnumRepr::Specialized(SpecializedEnumRepr::ErrBox {
+                ok_variant,
+                ok_field,
+                ..
+            })) => {
+                let Some(f) = variants
+                    .get(ok_variant)
+                    .and_then(|v| v.fields.get(ok_field))
+                else {
+                    return true;
+                };
+                cur = f.ty;
+            }
+            Some(EnumRepr::Specialized(SpecializedEnumRepr::TypeofUnion(tu))) => {
+                if budget <= 1 {
+                    return true;
+                }
+                return tu.variants().iter().enumerate().any(|(vi, tv)| {
+                    tv.field_idx().is_some_and(|fi| {
+                        variants
+                            .get(VariantIdx(vi as u32))
+                            .and_then(|v| v.fields.get(fi))
+                            .is_none_or(|f| direct_value_may_be_float_rec(types, f.ty, budget - 1))
+                    })
+                });
+            }
+            Some(EnumRepr::Specialized(
+                SpecializedEnumRepr::ZeroNicheU32 { .. } | SpecializedEnumRepr::TaggedInt(_),
+            )) => return false,
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// Emits a field-precise `HostBox<Struct>` dependency check: fast-path `prev_box === cur_box`,
@@ -2056,7 +2519,11 @@ mod tests {
         });
 
         let heap = HeapPlan::default();
-        assert_eq!(eq_class_of(&interns, &heap, wrap_ty), EqClass::ScalarEq);
+        let empty_rcfree = BTreeSet::new();
+        assert_eq!(
+            eq_class_of_with_rcfree(&interns, &heap, &empty_rcfree, wrap_ty),
+            EqClass::ScalarEq
+        );
 
         let o = OriginId(0);
         let mut b = FuncBuilder::new(
@@ -2110,6 +2577,7 @@ mod tests {
             func: &mut func,
             interns: &interns,
             heap: &heap,
+            rcfree: &empty_rcfree,
             ids: &ids,
             origin: o,
         };
@@ -2143,6 +2611,503 @@ mod tests {
         assert_eq!(
             bin_eq, inner_ty,
             "BinaryOp::Eq must compare peeled inner scalar, not transparent wrapper"
+        );
+    }
+
+    #[test]
+    fn rcfree_freeze_rc_classifies_as_strict_eq_and_refcell_or_non_rcfree_stays_opaque() {
+        let mut interns = Interns::new();
+        let ids = ensure_synth_interns(&mut interns);
+        let heap = HeapPlan::default();
+        let row_ty = TypeId(0xAA01);
+        let ptr_ty = TypeId(0xAA02);
+        let rc_row_ty = TypeId(0xAA03);
+        let uc_ty = TypeId(0xAA04);
+        let rc_uc_ty = TypeId(0xAA05);
+        let row_name = interns.intern_str("RowData");
+        let rc_name = interns.intern_str("alloc::rc::Rc");
+        let uc_name = interns.intern_str("UnsafeCell");
+        let id_field = interns.intern_str("id");
+        let ptr_field = interns.intern_str("ptr");
+        let align4 = std::num::NonZeroU64::new(4).unwrap();
+        let mut rc_layout = LayoutFacts::sized(4, align4);
+        rc_layout.drop = mires_object::jir::types::DropKind::Own;
+        let row_js = JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(row_ty)
+        };
+        interns.intern_type(TypeDescriptor {
+            id: row_ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 101,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: row_name,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(id_field),
+                        ty: ids.base.u32_ty,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: row_js,
+        });
+        interns.intern_type(TypeDescriptor {
+            id: ptr_ty,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: row_ty,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: JsFacts::plain(ptr_ty),
+        });
+        let rc_js = JsFacts {
+            transparent: Some(TransparentField {
+                field: FieldIdx(0),
+                ty: ptr_ty,
+            }),
+            ..JsFacts::plain(ptr_ty)
+        };
+        interns.intern_type(TypeDescriptor {
+            id: rc_row_ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 102,
+                },
+                args: vec![row_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: rc_name,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(ptr_field),
+                        ty: ptr_ty,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta {
+                        candidate: mires_object::jir::types::StructCandidate::Rc(
+                            mires_object::jir::types::HeapAllocator::Global,
+                        ),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: rc_layout,
+            js: rc_js.clone(),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: uc_ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 3,
+                    local_hash: 103,
+                },
+                args: vec![ids.base.u32_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: uc_name,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(id_field),
+                        ty: ids.base.u32_ty,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(uc_ty)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: rc_uc_ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 104,
+                },
+                args: vec![uc_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: rc_name,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(ptr_field),
+                        ty: ptr_ty,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta {
+                        candidate: mires_object::jir::types::StructCandidate::Rc(
+                            mires_object::jir::types::HeapAllocator::Global,
+                        ),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: rc_layout,
+            js: rc_js,
+        });
+
+        let empty = BTreeSet::new();
+        assert_eq!(
+            eq_class_of_with_rcfree(&interns, &heap, &empty, rc_row_ty),
+            EqClass::Opaque,
+            "non-rcfree Rc<RowData> must remain Opaque"
+        );
+        let rcfree = BTreeSet::from([rc_row_ty, rc_uc_ty]);
+        assert_eq!(
+            eq_class_of_with_rcfree(&interns, &heap, &rcfree, rc_row_ty),
+            EqClass::RcFreeStrictEq,
+            "committed rcfree deeply-Freeze Rc<RowData> must use O(1) RcFreeStrictEq"
+        );
+        assert_eq!(
+            eq_class_of_with_rcfree(&interns, &heap, &rcfree, rc_uc_ty),
+            EqClass::Opaque,
+            "committed rcfree Rc<UnsafeCell<T>> MUST fail closed as Opaque"
+        );
+    }
+
+    struct StrRefEqFixture {
+        interns: Interns,
+        ids: SynthIds,
+        ref_str_ty: TypeId,
+        mut_str_ty: TypeId,
+        raw_str_ty: TypeId,
+        ref_u32_slice_ty: TypeId,
+        opt_str_ty: TypeId,
+        styled_ty: TypeId,
+    }
+
+    fn build_str_ref_eq_fixture() -> StrRefEqFixture {
+        use mires_object::jir::types::{
+            EnumMeta, EnumTagLayout, JsShape, PointerForm, VariantDescriptor, WireEnumRepr,
+        };
+
+        let mut interns = Interns::new();
+        let ids = ensure_synth_interns(&mut interns);
+        let align4 = std::num::NonZeroU64::new(4).unwrap();
+        let align1 = std::num::NonZeroU64::MIN;
+
+        let str_ty = TypeId(0xBB01);
+        let ref_str_ty = TypeId(0xBB02);
+        let mut_str_ty = TypeId(0xBB03);
+        let raw_str_ty = TypeId(0xBB04);
+        let u32_slice_ty = TypeId(0xBB05);
+        let ref_u32_slice_ty = TypeId(0xBB06);
+        let opt_str_ty = TypeId(0xBB07);
+        let styled_ty = TypeId(0xBB08);
+
+        let s_none = interns.intern_str("None");
+        let s_some = interns.intern_str("Some");
+        let s_styled = interns.intern_str("Styled");
+        let s_cls = interns.intern_str("class_name");
+
+        interns.intern_type(TypeDescriptor {
+            id: str_ty,
+            name: None,
+            kind: TypeKind::Str,
+            layout: LayoutFacts::unsized_layout(0, align1),
+            js: JsFacts::plain(str_ty),
+        });
+        for (id, kind) in [
+            (
+                ref_str_ty,
+                TypeKind::Reference {
+                    pointee: str_ty,
+                    mutable: false,
+                },
+            ),
+            (
+                mut_str_ty,
+                TypeKind::Reference {
+                    pointee: str_ty,
+                    mutable: true,
+                },
+            ),
+            (
+                raw_str_ty,
+                TypeKind::RawPointer {
+                    pointee: str_ty,
+                    mutable: false,
+                },
+            ),
+        ] {
+            interns.intern_type(TypeDescriptor {
+                id,
+                name: None,
+                kind,
+                layout: LayoutFacts::sized(8, align4),
+                js: JsFacts {
+                    shape: JsShape::Pointer(PointerForm::Str),
+                    ..JsFacts::plain(id)
+                },
+            });
+        }
+        interns.intern_type(TypeDescriptor {
+            id: u32_slice_ty,
+            name: None,
+            kind: TypeKind::Slice(ids.base.u32_ty),
+            layout: LayoutFacts::unsized_layout(0, align4),
+            js: JsFacts::plain(u32_slice_ty),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: ref_u32_slice_ty,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: u32_slice_ty,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, align4),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::FatSlice),
+                ..JsFacts::plain(ref_u32_slice_ty)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: opt_str_ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 201,
+                },
+                args: vec![ref_str_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            fields: IndexVec::new(),
+                            logical_discr: 0,
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Index(0),
+                                ty: ref_str_ty,
+                                offset: 0,
+                            }]),
+                            logical_discr: 1,
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(12, align4),
+            js: JsFacts {
+                is_indirect: true,
+                shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+                ..JsFacts::plain(opt_str_ty)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: styled_ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 202,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_styled,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_cls),
+                        ty: ref_str_ty,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(8, align4),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(styled_ty)
+            },
+        });
+
+        StrRefEqFixture {
+            interns,
+            ids,
+            ref_str_ty,
+            mut_str_ty,
+            raw_str_ty,
+            ref_u32_slice_ty,
+            opt_str_ty,
+            styled_ty,
+        }
+    }
+
+    #[test]
+    fn thin_str_ref_classifies_as_str_strict_eq_emits_raw_to_js_and_fails_closed_when_fat_or_mut() {
+        use crate::opt::memo_slots::call_host_intrinsic;
+        use crate::opt::react_memo::analysis::is_raw_js_slot_storable_with_rcfree;
+        use mires_marker_abi::host::HostIntrinsic;
+
+        let StrRefEqFixture {
+            interns,
+            ids,
+            ref_str_ty,
+            mut_str_ty,
+            raw_str_ty,
+            ref_u32_slice_ty,
+            opt_str_ty,
+            styled_ty,
+        } = build_str_ref_eq_fixture();
+
+        let thin_heap = HeapPlan::default();
+        let fat_heap = HeapPlan::default().with_fat_str(true);
+        let empty = BTreeSet::new();
+
+        // Thin `&str` (`PointerForm::Str`, `!heap.fat_str()`):
+        assert_eq!(
+            eq_class_of_with_rcfree(&interns, &thin_heap, &empty, ref_str_ty),
+            EqClass::StrStrictEq
+        );
+        assert_eq!(
+            eq_class_of_with_rcfree(&interns, &thin_heap, &empty, opt_str_ty),
+            EqClass::Structural
+        );
+        assert_eq!(
+            eq_class_of_with_rcfree(&interns, &thin_heap, &empty, styled_ty),
+            EqClass::Structural
+        );
+        assert!(is_raw_js_slot_storable_with_rcfree(
+            &interns, &thin_heap, &empty, ref_str_ty
+        ));
+
+        // Fail-closed under fat `&str`, `&mut str`, `*const str`, and `&[u32]`:
+        assert_eq!(
+            eq_class_of_with_rcfree(&interns, &fat_heap, &empty, ref_str_ty),
+            EqClass::Opaque
+        );
+        assert_eq!(
+            eq_class_of_with_rcfree(&interns, &fat_heap, &empty, opt_str_ty),
+            EqClass::Opaque
+        );
+        assert!(!is_raw_js_slot_storable_with_rcfree(
+            &interns, &fat_heap, &empty, ref_str_ty
+        ));
+        assert_eq!(
+            eq_class_of_with_rcfree(&interns, &thin_heap, &empty, mut_str_ty),
+            EqClass::Opaque
+        );
+        assert_eq!(
+            eq_class_of_with_rcfree(&interns, &thin_heap, &empty, raw_str_ty),
+            EqClass::Opaque
+        );
+        assert_eq!(
+            eq_class_of_with_rcfree(&interns, &thin_heap, &empty, ref_u32_slice_ty),
+            EqClass::Opaque
+        );
+
+        // Emit structural eq on `&str` and verify it emits `RawToJs` + `StrictEq` (no bstr_decode).
+        let o = OriginId(0);
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 9010,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 2,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+                arguments: vec![ref_str_ty, ref_str_ty],
+                result: ids.base.bool_ty,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let a = b.param(ref_str_ty, o);
+        let b_val = b.param(ref_str_ty, o);
+        let eq_bb = b.block();
+        let ne_bb = b.block();
+        let t = b.op(
+            eq_bb,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W8,
+            }),
+            ids.base.bool_ty,
+            o,
+        );
+        let f = b.op(
+            ne_bb,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W8,
+            }),
+            ids.base.bool_ty,
+            o,
+        );
+        b.terminate(eq_bb, RTerm::Return(Some(t)));
+        b.terminate(ne_bb, RTerm::Return(Some(f)));
+        b.terminate(entry, RTerm::Unreachable);
+        let mut func = b.finish();
+
+        let mut eq_ctx = EqSynthCtx {
+            func: &mut func,
+            interns: &interns,
+            heap: &thin_heap,
+            rcfree: &empty,
+            ids: &ids,
+            origin: o,
+        };
+        assert!(emit_structural_eq(
+            &mut eq_ctx,
+            entry,
+            EqPair {
+                ty: ref_str_ty,
+                lhs: a,
+                rhs: b_val,
+            },
+            EqTargets {
+                on_eq: eq_bb,
+                on_ne: ne_bb,
+            },
+        ));
+        func.verify(&interns.types)
+            .expect("StrStrictEq synthesized equality must verify");
+        let markers: Vec<HostIntrinsic> = func
+            .blocks
+            .iter()
+            .flat_map(|blk| blk.all_ops())
+            .filter_map(|op| call_host_intrinsic(op, &interns))
+            .collect();
+        assert_eq!(
+            markers,
+            vec![
+                HostIntrinsic::RawToJs,
+                HostIntrinsic::RawToJs,
+                HostIntrinsic::StrictEq,
+            ],
+            "&str equality must convert both operands via RawToJs before StrictEq"
         );
     }
 }

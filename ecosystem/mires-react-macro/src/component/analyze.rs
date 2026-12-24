@@ -229,14 +229,12 @@ fn block_tail_is_fresh_unkeyed_html_rsx(block: &syn::Block) -> bool {
     };
     let tokens = match last {
         syn::Stmt::Expr(expr, None) => match unwrap_expr(expr) {
-            syn::Expr::Macro(mac) if crate::ssr::path_ends_with(&mac.mac.path, "rsx") => {
+            syn::Expr::Macro(mac) if path_ends_with(&mac.mac.path, "rsx") => {
                 Some(mac.mac.tokens.clone())
             }
             _ => None,
         },
-        syn::Stmt::Macro(sm)
-            if sm.semi_token.is_none() && crate::ssr::path_ends_with(&sm.mac.path, "rsx") =>
-        {
+        syn::Stmt::Macro(sm) if sm.semi_token.is_none() && path_ends_with(&sm.mac.path, "rsx") => {
             Some(sm.mac.tokens.clone())
         }
         _ => None,
@@ -256,4 +254,90 @@ fn block_tail_is_fresh_unkeyed_html_rsx(block: &syn::Block) -> bool {
 pub(super) fn build_flatten_plan(orig_fn: &ItemFn) -> FlattenPlan {
     let fresh_html_tail = block_tail_is_fresh_unkeyed_html_rsx(&orig_fn.block);
     FlattenPlan { fresh_html_tail }
+}
+
+pub(crate) fn is_diverging_tail(stmts: &[syn::Stmt]) -> bool {
+    let Some(last) = stmts.last() else {
+        return false;
+    };
+    let path = match last {
+        syn::Stmt::Expr(syn::Expr::Macro(m), _) => &m.mac.path,
+        syn::Stmt::Macro(m) => &m.mac.path,
+        _ => return false,
+    };
+    ["todo", "unimplemented", "panic", "unreachable"]
+        .iter()
+        .any(|name| path_ends_with(path, name))
+}
+
+pub(crate) fn contains_early_return(block: &syn::Block) -> bool {
+    block.stmts.iter().any(stmt_has_early_return)
+}
+
+fn stmt_has_early_return(stmt: &syn::Stmt) -> bool {
+    match stmt {
+        syn::Stmt::Local(l) => l.init.as_ref().is_some_and(|init| {
+            expr_has_early_return(&init.expr)
+                || init
+                    .diverge
+                    .as_ref()
+                    .is_some_and(|(_, e)| expr_has_early_return(e))
+        }),
+        syn::Stmt::Expr(e, _) => expr_has_early_return(e),
+        syn::Stmt::Item(_) | syn::Stmt::Macro(_) => false,
+    }
+}
+
+fn expr_has_early_return(expr: &syn::Expr) -> bool {
+    match expr {
+        syn::Expr::Return(_) => true,
+        // Closures have their own return target.
+        syn::Expr::Closure(_) => false,
+        syn::Expr::Block(eb) => contains_early_return(&eb.block),
+        syn::Expr::If(ei) => {
+            expr_has_early_return(&ei.cond)
+                || contains_early_return(&ei.then_branch)
+                || ei
+                    .else_branch
+                    .as_ref()
+                    .is_some_and(|(_, e)| expr_has_early_return(e))
+        }
+        syn::Expr::Match(em) => {
+            expr_has_early_return(&em.expr)
+                || em.arms.iter().any(|arm| {
+                    arm.guard
+                        .as_ref()
+                        .is_some_and(|(_, g)| expr_has_early_return(g))
+                        || expr_has_early_return(&arm.body)
+                })
+        }
+        syn::Expr::Loop(el) => contains_early_return(&el.body),
+        syn::Expr::While(ew) => expr_has_early_return(&ew.cond) || contains_early_return(&ew.body),
+        syn::Expr::ForLoop(ef) => {
+            expr_has_early_return(&ef.expr) || contains_early_return(&ef.body)
+        }
+        syn::Expr::Call(ec) => {
+            expr_has_early_return(&ec.func) || ec.args.iter().any(expr_has_early_return)
+        }
+        syn::Expr::MethodCall(mc) => {
+            expr_has_early_return(&mc.receiver) || mc.args.iter().any(expr_has_early_return)
+        }
+        syn::Expr::Binary(eb) => {
+            expr_has_early_return(&eb.left) || expr_has_early_return(&eb.right)
+        }
+        syn::Expr::Unary(eu) => expr_has_early_return(&eu.expr),
+        syn::Expr::Paren(ep) => expr_has_early_return(&ep.expr),
+        syn::Expr::Group(eg) => expr_has_early_return(&eg.expr),
+        syn::Expr::Tuple(et) => et.elems.iter().any(expr_has_early_return),
+        syn::Expr::Array(ea) => ea.elems.iter().any(expr_has_early_return),
+        syn::Expr::Assign(ea) => {
+            expr_has_early_return(&ea.left) || expr_has_early_return(&ea.right)
+        }
+        syn::Expr::Let(el) => expr_has_early_return(&el.expr),
+        _ => false,
+    }
+}
+
+pub(crate) fn path_ends_with(path: &syn::Path, name: &str) -> bool {
+    path.segments.last().is_some_and(|s| s.ident == name)
 }

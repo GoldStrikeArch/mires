@@ -291,6 +291,113 @@
  // This is a separate function to avoid constructing a `dyn Debug`
  // that gets immediately thrown away, since vtables don't get cleaned up
  // by dead code elimination if a trait object is constructed even if it goes
+--- a/library/core/src/slice/index.rs
++++ b/library/core/src/slice/index.rs
+@@ -2,6 +2,7 @@
+ 
+ use crate::intrinsics::slice_get_unchecked;
+ use crate::marker::Destruct;
++#[cfg(not(mires_panic_fmt_minimal))]
+ use crate::panic::const_panic;
+ use crate::ub_checks::assert_unsafe_precondition;
+ use crate::{ops, range};
+@@ -35,18 +36,44 @@
+ 
+ #[cfg_attr(not(panic = "immediate-abort"), inline(never), cold)]
+ #[cfg_attr(panic = "immediate-abort", inline)]
+-#[track_caller]
++#[cfg_attr(not(mires_panic_fmt_minimal), track_caller)]
+ const fn slice_index_fail(start: usize, end: usize, len: usize) -> ! {
+-    if start > len {
+-        const_panic!(
+-            "slice start index is out of range for slice",
+-            "range start index {start} out of range for slice of length {len}",
+-            start: usize,
+-            len: usize,
+-        )
++    #[cfg(mires_panic_fmt_minimal)]
++    {
++        let _ = (start, end, len);
++        crate::panicking::panic("slice index out of range")
+     }
++    #[cfg(not(mires_panic_fmt_minimal))]
++    {
++        if start > len {
++            const_panic!(
++                "slice start index is out of range for slice",
++                "range start index {start} out of range for slice of length {len}",
++                start: usize,
++                len: usize,
++            )
++        }
+ 
+-    if end > len {
++        if end > len {
++            const_panic!(
++                "slice end index is out of range for slice",
++                "range end index {end} out of range for slice of length {len}",
++                end: usize,
++                len: usize,
++            )
++        }
++
++        if start > end {
++            const_panic!(
++                "slice index start is larger than end",
++                "slice index starts at {start} but ends at {end}",
++                start: usize,
++                end: usize,
++            )
++        }
++
++        // Only reachable if the range was a `RangeInclusive` or a
++        // `RangeToInclusive`, with `end == len`.
+         const_panic!(
+             "slice end index is out of range for slice",
+             "range end index {end} out of range for slice of length {len}",
+@@ -54,24 +81,6 @@
+             len: usize,
+         )
+     }
+-
+-    if start > end {
+-        const_panic!(
+-            "slice index start is larger than end",
+-            "slice index starts at {start} but ends at {end}",
+-            start: usize,
+-            end: usize,
+-        )
+-    }
+-
+-    // Only reachable if the range was a `RangeInclusive` or a
+-    // `RangeToInclusive`, with `end == len`.
+-    const_panic!(
+-        "slice end index is out of range for slice",
+-        "range end index {end} out of range for slice of length {len}",
+-        end: usize,
+-        len: usize,
+-    )
+ }
+ 
+ // The UbChecks are great for catching bugs in the unsafe methods, but including
+@@ -970,7 +979,7 @@
+ impl RangeError {
+     #[cfg_attr(not(panic = "immediate-abort"), inline(never), cold)]
+     #[cfg_attr(panic = "immediate-abort", inline)]
+-    #[track_caller]
++    #[cfg_attr(not(mires_panic_fmt_minimal), track_caller)]
+     const fn report(self, len: usize) -> ! {
+         match self {
+             Self::EndPastLen { end } => slice_index_fail(0, end, len),
+@@ -1019,7 +1028,7 @@
+ /// Converts pair of `ops::Bound`s into `ops::Range`.
+ /// Panics on overflowing indices.
+ #[inline]
+-#[track_caller]
++#[cfg_attr(not(mires_panic_fmt_minimal), track_caller)]
+ #[rustc_const_unstable(feature = "const_range", issue = "none")]
+ pub(crate) const fn into_slice_range(
+     len: usize,
 --- a/library/core/src/str/mod.rs
 +++ b/library/core/src/str/mod.rs
 @@ -80,52 +80,62 @@ const fn slice_error_fail_ct(_: &str, _: usize, _: usize) -> ! {

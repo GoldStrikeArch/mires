@@ -221,25 +221,22 @@ impl<'a> JsCx<'a> {
         let expr = self.op_expr(op, result)?;
         self.record_allocation_origin(result, &expr);
         // A zero-sized value reads as `undefined` everywhere (`expr_of`), so its assignment has
-        // nothing to say; a call or an expression carrying an inlined side-effectful operand
+        // nothing to say; a host operation (which may observe JS getters even as a member/index
+        // expression) or an expression carrying an inlined side-effectful operand
         // (`!jsast::is_droppable(&expr)`) still runs.
         if self.is_zst_value(result)
-            && !matches!(
-                op.kind,
-                OpKind::Call { .. } | OpKind::Intrinsic { .. } | OpKind::Host { .. }
-            )
+            && !self.op_may_have_droppable_host_effect(op)
             && jsast::is_droppable(&expr)
         {
             return Ok(());
         }
         let Some(name) = self.name_of(result) else {
-            // A value nobody reads and the plan did not name: evaluated for its effects, including
-            // any side-effectful call that `fuse.rs` inlined into a `Move`/`Aggregate` wrapper.
-            if matches!(
-                op.kind,
-                OpKind::Call { .. } | OpKind::Intrinsic { .. } | OpKind::Host { .. }
-            ) || !jsast::is_droppable(&expr)
-            {
+            // A value nobody reads and the plan did not name: evaluated only for its effects.
+            // Host operations/calls may observe JS getters even when lowered to a member/index
+            // expression, whereas pure inline-lowered `Call`/`Intrinsic` results (such as
+            // `NativeVecAsSlice` -> `{$b, $o, $l}`) with `jsast::is_droppable(&expr)` have no
+            // observable JS effect to retain.
+            if self.op_may_have_droppable_host_effect(op) || !jsast::is_droppable(&expr) {
                 out.push(jsast::expr_stmt(expr));
             }
             return Ok(());
@@ -720,9 +717,16 @@ impl<'a> JsCx<'a> {
                     if final_entries
                         .first()
                         .is_some_and(|(k, v)| k == "TAG" && matches!(v, Expr::Num(_)))
-                        && final_entries[1..]
-                            .iter()
-                            .all(|(_, v)| matches!(v, Expr::Undefined))
+                        && final_entries[1..].iter().all(|(_, v)| {
+                            matches!(
+                                v,
+                                Expr::Undefined
+                                    | Expr::Null
+                                    | Expr::Bool(_)
+                                    | Expr::Num(_)
+                                    | Expr::Str(_)
+                            )
+                        })
             );
             if is_fieldless_const {
                 let key = jsast::expr_to_string(&normalized);
@@ -875,6 +879,37 @@ impl<'a> JsCx<'a> {
                             discr_repr,
                         ),
                     ));
+                }
+                Some(super::super::SpecialValueRepr::VirtualTagged(vt)) => {
+                    let shape_ty = vt.shape.ty;
+                    let resolved = self.resolve_virtual_tagged(base);
+                    let super::super::VirtualTaggedRep::Slot { lane_vars } =
+                        self.virtual_tagged(resolved).expect("checked").rep
+                    else {
+                        return Err(decline(
+                            OpClass::Rvalue,
+                            "virtual tagged discriminant read has no backing slot",
+                        ));
+                    };
+                    let tag_var = lane_vars[0].clone();
+                    if self.plan.tag_values.contains(&result) {
+                        return Ok(jsast::id(tag_var));
+                    }
+                    let discr_repr = table.int_repr(result_ty);
+                    return value::discriminant_number_from_tag(
+                        table,
+                        self.interns,
+                        shape_ty,
+                        jsast::id(tag_var),
+                        Some(result_ty),
+                        discr_repr,
+                    )
+                    .ok_or_else(|| {
+                        decline(
+                            OpClass::Rvalue,
+                            "virtual tagged discriminant mapping failed",
+                        )
+                    });
                 }
                 Some(super::super::SpecialValueRepr::TaggedExpr(virt_expr)) => {
                     let base_ty = self.ty_of(base)?;
@@ -1716,10 +1751,37 @@ impl<'a> JsCx<'a> {
                 };
                 out.push(jsast::assign_stmt(jsast::AssignTarget::ident(name), value));
             }
-            // Evaluated for its effects, which a call has and nothing else reaching here does.
-            None => out.push(jsast::expr_stmt(value)),
+            // Evaluated only for its effects: host operations/calls may trigger JS getters even
+            // when lowered to a member/index expression, whereas pure inline-lowered call/intrinsic
+            // results (`jsast::is_droppable(&value)`, such as `NativeVecAsSlice` -> `{$b, $o, $l}`)
+            // have no observable JS effect once any `prelude` has already been emitted above.
+            None => {
+                if self.op_may_have_droppable_host_effect(op) || !jsast::is_droppable(&value) {
+                    out.push(jsast::expr_stmt(value));
+                }
+            }
         }
         Ok(())
+    }
+
+    fn op_may_have_droppable_host_effect(&self, op: &Op) -> bool {
+        match &op.kind {
+            OpKind::Host { .. } => true,
+            OpKind::Call {
+                callee, semantic, ..
+            } => {
+                semantic.is_host()
+                    || matches!(
+                        callee,
+                        mires_jir_ssa::repr::RCallee::Direct { link_name, .. }
+                            if self
+                                .interns
+                                .str(*link_name)
+                                .is_some_and(super::super::host::is_marker_name)
+                    )
+            }
+            _ => false,
+        }
     }
 
     /// The body of the `if` guarded by an `Assert`.
@@ -2562,6 +2624,254 @@ mod tests {
         assert!(
             rw_fallback_js.contains("__rt.ptr_eq"),
             "RawWaker::data equality must fall back to __rt.ptr_eq under Full/int_to_ptr:\n{rw_fallback_js}"
+        );
+    }
+
+    #[test]
+    fn dead_pure_inline_call_omits_expr_stmt_while_side_effect_call_and_host_keep_it() {
+        use mires_object::jir::semantic::{CallSemantic, HostPayload, StandardOperation};
+
+        let mut interns = Interns::new();
+        let unit = TypeId(1);
+        let usize_ty = TypeId(2);
+        let u32_ty = TypeId(3);
+        let slice_u32 = TypeId(4);
+        let ref_slice_u32 = TypeId(5);
+        let vec_u32 = TypeId(6);
+        let ref_vec_u32 = TypeId(7);
+
+        interns
+            .types
+            .insert(mk_desc(1, TypeKind::Tuple(Vec::new()), 0, false));
+        interns.types.insert(mk_desc(
+            2,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+        ));
+        interns.types.insert(mk_desc(
+            3,
+            TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            4,
+            false,
+        ));
+        interns
+            .types
+            .insert(mk_desc(4, TypeKind::Slice(u32_ty), 0, true));
+        let mut ref_slice_desc = mk_desc(
+            5,
+            TypeKind::Reference {
+                pointee: slice_u32,
+                mutable: false,
+            },
+            8,
+            false,
+        );
+        ref_slice_desc.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::FatSlice);
+        interns.types.insert(ref_slice_desc);
+        let vec_name = interns.intern_str("Vec");
+        let k_buf = FieldKey::Name(interns.intern_str("buf"));
+        let k_len = FieldKey::Name(interns.intern_str("len"));
+        let mut vec_desc = mk_desc(
+            6,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 60,
+                },
+                args: vec![u32_ty],
+                abi: mires_object::jir::types::NominalAbi::Rust,
+                boundary: mires_object::jir::types::PinnedBoundary::None,
+                kind: mires_object::jir::types::AdtKind::Struct {
+                    name: vec_name,
+                    fields: mires_object::index_vec::IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: k_buf,
+                            ty: usize_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: k_len,
+                            ty: usize_ty,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: mires_object::jir::types::StructMeta {
+                        candidate: mires_object::jir::types::StructCandidate::Vec(
+                            mires_object::jir::types::HeapAllocator::Global,
+                        ),
+                        ..mires_object::jir::types::StructMeta::default()
+                    },
+                },
+            },
+            8,
+            true,
+        );
+        vec_desc.js.is_indirect = true;
+        interns.types.insert(vec_desc);
+        let mut ref_vec_desc = mk_desc(
+            7,
+            TypeKind::Reference {
+                pointee: vec_u32,
+                mutable: false,
+            },
+            4,
+            false,
+        );
+        ref_vec_desc.js.shape = mires_object::jir::types::JsShape::Pointer(PointerForm::Thin);
+        interns.types.insert(ref_vec_desc);
+
+        let origin = OriginId(0);
+        let s_as_slice = interns.intern_str("native_vec_as_slice");
+        let s_effect = interns.intern_str("side_effect_fn");
+        let s_host_getter = interns.intern_str("host_getter_fn");
+        let extern_bytes = interns.intern_bytes(b"3.gg.-.0,12.offsetHeight");
+
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 61,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![ref_vec_u32],
+                result: unit,
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let v_param = b.param(ref_vec_u32, origin);
+        // 1. Dead pure inline `NativeVecAsSlice`: lowers to droppable `{$b, $o, $l}` -> MUST NOT emit!
+        let _dead_slice = b.op(
+            e,
+            OpKind::Call {
+                callee: mires_jir_ssa::repr::RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 1,
+                            local_hash: 62,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_as_slice,
+                },
+                args: vec![v_param],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecAsSlice),
+            },
+            ref_slice_u32,
+            origin,
+        );
+        // 2. Dead ordinary call -> NOT droppable -> MUST emit `side_effect_fn()`!
+        let _dead_call = b.op(
+            e,
+            OpKind::Call {
+                callee: mires_jir_ssa::repr::RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 1,
+                            local_hash: 63,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_effect,
+                },
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            u32_ty,
+            origin,
+        );
+        // 3. Dead `#[js_extern]` getter call -> lowers to droppable `globalThis.offsetHeight`
+        //    Member expr, which may invoke a JS getter -> MUST STILL emit!
+        let _dead_host = b.op(
+            e,
+            OpKind::Call {
+                callee: mires_jir_ssa::repr::RCallee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 1,
+                            local_hash: 64,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: s_host_getter,
+                },
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Extern(extern_bytes)),
+            },
+            u32_ty,
+            origin,
+        );
+        b.terminate(e, RTerm::Return(None));
+        let func = b.finish();
+
+        let items = host::ItemIndex::new();
+        let vtables = unsize::VtableIndex::new();
+        let heap = HeapPlan::default().with_native_vec(true);
+        let opts = Opts::default()
+            .with_optimizer(OptimizerConfig::default())
+            .with_profile(Some(Profile::ReleaseSpeed));
+        let plans = crate::lower::WholeProgramPlans {
+            items: &items,
+            drop_glue: host::EMPTY_DROP_GLUE,
+            vtables: &vtables,
+            heap: &heap,
+            ..crate::lower::WholeProgramPlans::default()
+        };
+        let fn_name = JsName::new("dead_pure_and_effect_calls".to_owned());
+        let summary = ItemSummary::synthetic_available(fn_name.clone(), Some(func.item))
+            .with_abi(Some(func.sig.abi));
+        let body = Body::Function(FnBody {
+            item: func.item,
+            signature: func.sig.clone(),
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
+            semantic: BodySemantic::Ordinary,
+        });
+        let input = LowerInput {
+            name: &fn_name,
+            summary: &summary,
+            body: crate::item::BodyRef::Decoded(&body),
+            origins: None,
+            origin_object: None,
+            interns: &interns,
+            table: &interns.types,
+            opts: &opts,
+            plans: &plans,
+            str_repr: crate::lower::StrWireRepr::Bytes,
+            call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+            ascii: None,
+        };
+        let verified = func
+            .into_verified::<mires_jir_ssa::repr::PreAbi>(&interns.types)
+            .expect("func verifies");
+        let lowered = crate::lower::lower_func_probe(&input, &verified).expect("lowers");
+        let js = jsast::stmt_to_string(&lowered.decl);
+        assert!(
+            !js.contains("$b:") && !js.contains("$o:") && !js.contains("$l:"),
+            "dead pure NativeVecAsSlice must not emit dead object literal statement:\n{js}"
+        );
+        assert!(
+            js.contains("side_effect_fn()"),
+            "SOUNDNESS: dead ordinary call must still be emitted:\n{js}"
+        );
+        assert!(
+            js.contains("offsetHeight"),
+            "SOUNDNESS: dead Host getter read must still be emitted:\n{js}"
         );
     }
 }

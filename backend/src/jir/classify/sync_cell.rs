@@ -1,4 +1,4 @@
-//! `Rc`/`Arc`, `RefCell`, and `Mutex`/`RwLock` operation classification.
+//! `Rc`/`Arc`, `Cell`/`RefCell`, and `Mutex`/`RwLock` operation classification.
 
 use rustc_hir::Mutability;
 use rustc_middle::ty::{self, Ty, TyCtxt};
@@ -68,6 +68,51 @@ fn rc_receiver_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOp
     };
     if lang.drop_trait() == call.trait_id() && name == "drop" {
         return Some(StandardOperation::RcDrop);
+    }
+    if call.standard_impl() == Some(cand) {
+        if matches!(input.kind(), ty::Ref(_, inner, Mutability::Not) if inner == recv_ty)
+            && name == "strong_count"
+            && call.signature.output() == tcx.types.usize
+        {
+            return Some(StandardOperation::RcStrongCount);
+        }
+        if payload.is_sized(tcx, typing_env()) {
+            if matches!(input.kind(), ty::Ref(_, inner, Mutability::Mut) if inner == recv_ty) {
+                if name == "get_mut"
+                    && matches!(
+                        call.signature.output().kind(),
+                        ty::Adt(opt_def, opt_args)
+                            if tcx.is_diagnostic_item(sym::Option, opt_def.did())
+                                && matches!(
+                                    opt_args.types().next().map(Ty::kind),
+                                    Some(ty::Ref(_, out, Mutability::Mut)) if out == payload
+                                )
+                    )
+                {
+                    return Some(StandardOperation::RcGetMut);
+                }
+                if name == "make_mut"
+                    && matches!(
+                        call.signature.output().kind(),
+                        ty::Ref(_, out, Mutability::Mut) if out == payload
+                    )
+                {
+                    return Some(StandardOperation::RcMakeMut);
+                }
+            }
+            if *input == recv_ty
+                && name == "try_unwrap"
+                && matches!(
+                    call.signature.output().kind(),
+                    ty::Adt(res_def, res_args)
+                        if tcx.is_diagnostic_item(sym::Result, res_def.did())
+                            && res_args.types().next() == Some(payload)
+                            && res_args.types().nth(1) == Some(recv_ty)
+                )
+            {
+                return Some(StandardOperation::RcTryUnwrap);
+            }
+        }
     }
     if matches!(input.kind(), ty::Ref(_, inner, Mutability::Not) if inner == recv_ty) {
         if call.has_trait_diag("Clone") && name == "clone" && call.signature.output() == recv_ty {
@@ -188,7 +233,48 @@ fn guard_deref_op<'tcx>(
     None
 }
 
+fn cell_swap_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperation> {
+    if name != "swap" {
+        return None;
+    }
+    let tcx = call.tcx;
+    if tcx.crate_name(call.definition.krate).as_str() != "core" {
+        return None;
+    }
+    let owner = call.inherent_owner()?;
+    let ty::Adt(adt_def, args) = owner.kind() else {
+        return None;
+    };
+    let did = adt_def.did();
+    if did.krate != call.definition.krate
+        || tcx.item_name(did).as_str() != "Cell"
+        || !super::enclosing_mods_eq(tcx, did, &["cell"])
+    {
+        return None;
+    }
+    if !args
+        .types()
+        .next()
+        .is_some_and(|payload| payload.is_sized(tcx, typing_env()))
+    {
+        return None;
+    }
+    if !call.signature.output().is_unit() {
+        return None;
+    }
+    matches!(
+        call.signature.inputs(),
+        [lhs, rhs]
+            if matches!(lhs.kind(), ty::Ref(_, lhs_inner, Mutability::Not) if lhs_inner == owner)
+                && matches!(rhs.kind(), ty::Ref(_, rhs_inner, Mutability::Not) if rhs_inner == owner)
+    )
+    .then_some(StandardOperation::CellSwap)
+}
+
 pub(super) fn refcell_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperation> {
+    if let Some(op) = cell_swap_op(call, name) {
+        return Some(op);
+    }
     let tcx = call.tcx;
     let refcell_did = tcx.get_diagnostic_item(Symbol::intern("RefCell"))?;
     if call.definition.krate != refcell_did.krate {

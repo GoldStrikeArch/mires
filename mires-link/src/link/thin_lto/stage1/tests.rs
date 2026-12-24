@@ -1131,12 +1131,20 @@ fn cha_relevant_slice_vtable_and_drop_glue_indexes_and_heap_fast_paths() {
         solve_stage1_with_str_prov_mode(&table, &reachable, &opts, None, StrProvenanceMode::Auto);
 
     assert!(!plan.any_missing_summary());
-    // Under ReleaseFast, only `trait_unique` survives CHA; multi-impl, supertrait upcast, and disqualified are excluded.
-    assert_eq!(plan.cha_targets.len(), 1);
+    // Under ReleaseFast without any `DynUpcast` targeting `trait_super`, both `trait_unique` and
+    // `trait_super` survive CHA; multi-impl and explicitly disqualified traits are excluded.
+    assert_eq!(plan.cha_targets.len(), 2);
     assert_eq!(
         plan.cha_targets.get(&trait_unique),
         Some(&ChaTargets::Small {
             vtables: vec![JsName::new("vt_unique".to_owned())],
+            complete: true,
+        })
+    );
+    assert_eq!(
+        plan.cha_targets.get(&trait_super),
+        Some(&ChaTargets::Small {
+            vtables: vec![JsName::new("vt_super".to_owned())],
             complete: true,
         })
     );
@@ -2284,6 +2292,7 @@ impl ThinLtoLowerer for CountingStrProvLowerer {
         crate::lower::js::host::ItemIndex,
         crate::lower::js::host::DropGlueIndex,
         crate::lower::js::unsize::VtableIndex,
+        crate::lower::js::host::VecOobAssertIndex,
     ) {
         unreachable!("stage1 unit test does not invoke build_indexes")
     }
@@ -3307,7 +3316,7 @@ fn stage1_repr_facts_cache_hits_without_decode_and_isolates_unrelated_partition_
     ));
     assert!(matches!(
         cold_plan.enum_repr.decisions.get(&TWO_ENUM),
-        Some(SpecializedEnumRepr::IntTag { .. })
+        Some(SpecializedEnumRepr::TaggedInt(_))
     ));
     assert!(cold_plan.enum_repr.sentinel_none.is_some());
     assert!(cold_plan
@@ -5546,4 +5555,132 @@ fn stage1_panic_hook_detection_uses_semantic_flags_not_debug_paths() {
         plan_real.hook_install_reachable,
         "ThinFlags::IS_PANIC_HOOK_INSTALL must mark panic-hook installation reachable"
     );
+}
+
+#[test]
+fn weak_getrandom_stub_preserves_thin_summary_and_cha_completeness() {
+    let trait_mono = DefinitionId {
+        crate_id: 91,
+        local_hash: 1,
+    };
+
+    let mut virt_thin = base_thin(48);
+    virt_thin
+        .flags
+        .insert(ThinFlags::HAS_INDIRECT_OR_VIRTUAL_CALL);
+    let mut virt_caller = fn_item(
+        "virt_caller",
+        "crate_app",
+        "crate_app::virt_caller",
+        &["__getrandom_v03_custom"],
+        b"virt_caller",
+        Some(virt_thin),
+    );
+    virt_caller.linkage = Linkage::exported(virt_caller.name.clone());
+
+    let m_mono = fn_item(
+        "m_mono",
+        "crate_impls",
+        "crate_impls::m_mono",
+        &[],
+        b"m_mono",
+        Some(base_thin(32)),
+    );
+    let vt_mono = vtable_item(
+        "vt_mono",
+        "crate_impls",
+        "crate_impls::vt_mono",
+        TypeId(300),
+        Some(trait_mono),
+        &["m_mono"],
+        &[],
+    );
+
+    let weak_stub = LinkItem {
+        name: JsName::from("__getrandom_v03_custom"),
+        kind: ItemKind::Fn,
+        js: "function __getrandom_v03_custom(a,b){const c=__rt.js_getrandom_bytes(a,b);return c===0?{TAG:\"Ok\",_0:void 0}:{TAG:\"Err\",_0:{_0:c}}}\n".to_owned(),
+        refs: BTreeSet::from([JsName::from(crate::link::SHIM_NAMESPACE)]),
+        zombies: Vec::new(),
+        linkage: Linkage::internal(),
+        debug_path: "mires weak fallback for `__getrandom_v03_custom`".to_owned(),
+        crate_name: "generated".to_owned(),
+        synthesized: None,
+        map: ItemMap::default(),
+        dts: None,
+        optimization: Default::default(),
+        allocator_provider: AllocatorProvider::Unknown,
+        jir: LinkJir::Synthesized,
+    };
+    assert!(
+        !summary::requires_thin_summary(&weak_stub),
+        "weak getrandom stub must not require a ThinSummary"
+    );
+
+    let mut table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+    for item in [
+        virt_caller.clone(),
+        m_mono.clone(),
+        vt_mono.clone(),
+        weak_stub,
+    ] {
+        table.insert(item.name.clone(), item);
+    }
+    let reach: Vec<JsName> = table.keys().cloned().collect();
+    let plan = solve_stage1_with_str_prov_mode(
+        &table,
+        &reach,
+        &Opts::for_profile(Profile::ReleaseSpeed),
+        None,
+        StrProvenanceMode::Auto,
+    );
+    assert!(
+        !plan.any_missing_summary(),
+        "weak getrandom stub must not trigger ANY_MISSING_SUMMARY"
+    );
+    assert_eq!(
+        plan.cha_targets.get(&trait_mono),
+        Some(&ChaTargets::Small {
+            vtables: vec![JsName::from("vt_mono")],
+            complete: true,
+        }),
+        "weak getrandom stub must not trigger ANY_CHA_GLOBAL_INCOMPLETE"
+    );
+
+    // Negative control: a non-weak bodyless `ItemKind::Fn` (e.g. declined user override) MUST
+    // still require a ThinSummary and fail closed on global CHA.
+    let bad_override = LinkItem {
+        name: JsName::from("__getrandom_v03_custom"),
+        kind: ItemKind::Fn,
+        js: "function __getrandom_v03_custom(a,b){return 0;}\n".to_owned(),
+        refs: BTreeSet::new(),
+        zombies: Vec::new(),
+        linkage: Linkage::internal(),
+        debug_path: "user_crate::__getrandom_v03_custom".to_owned(),
+        crate_name: "user_crate".to_owned(),
+        synthesized: None,
+        map: ItemMap::default(),
+        dts: None,
+        optimization: Default::default(),
+        allocator_provider: AllocatorProvider::Unknown,
+        jir: LinkJir::Synthesized,
+    };
+    assert!(
+        summary::requires_thin_summary(&bad_override),
+        "non-weak bodyless fn must still require a ThinSummary"
+    );
+    let mut bad_table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+    for item in [virt_caller, m_mono, vt_mono, bad_override] {
+        bad_table.insert(item.name.clone(), item);
+    }
+    let bad_reach: Vec<JsName> = bad_table.keys().cloned().collect();
+    let bad_plan = solve_stage1_with_str_prov_mode(
+        &bad_table,
+        &bad_reach,
+        &Opts::for_profile(Profile::ReleaseSpeed),
+        None,
+        StrProvenanceMode::Auto,
+    );
+    assert!(bad_plan.any_missing_summary());
+    assert!(bad_plan.cha_targets.is_empty());
 }

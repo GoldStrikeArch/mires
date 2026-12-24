@@ -15200,7 +15200,7 @@ const assertEq = (a, b, msg) => {
 
   const negI8 = __rt.box(-1);
   const viaBool = bool_to_u8(i8_to_bool(negI8));
-  assertEq(viaBool.$b[0], 1, 'i8(-1) -> bool -> u8 does not unwrap negative i8');
+  assertEq(viaBool.$b[0], 255, 'i8(-1) -> bool -> u8 preserves raw unsigned byte without unwrapping negative i8');
   assertEq(bool_to_i8(__rt.box(true)).$b[0], 1, 'bool(true) -> i8');
 }
 

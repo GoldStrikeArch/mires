@@ -24,6 +24,7 @@ use crate::opt::OptStats;
 use crate::opts::Opts;
 use crate::plan::abi_flat::AbiPlan;
 use crate::plan::enum_repr::EnumReprPlan;
+use crate::plan::flat_fields::FlatFieldsPlan;
 use crate::plan::flat_i64_array::{compute_post_o_ir_live_set, FlatI64ArrayPlan};
 use crate::plan::native_types::{NativeBody, ReprOutcome};
 use crate::plan::pod_flat::PodFlatPlan;
@@ -134,10 +135,12 @@ pub(super) struct LaneIndexes<'a> {
     pub(super) opts: &'a Opts,
     pub(super) items: ItemIndex,
     pub(super) drop_glue: DropGlueIndex,
+    pub(super) vec_oob_asserts: crate::lower::js::host::VecOobAssertIndex,
     pub(super) vtables: VtableIndex,
     pub(super) heap_state: HeapSnapshot,
     pub(super) pod_flat: AtEpoch<PodFlatPlan>,
     pub(super) flat_i64_array: FlatI64ArrayPlan,
+    pub(super) flat_fields: FlatFieldsPlan,
     pub(super) str_prov: StrProvState,
     pub(super) track_panic_unwind: bool,
 }
@@ -157,6 +160,10 @@ impl LaneIndexes<'_> {
 
     fn flat_i64_array(&self) -> &FlatI64ArrayPlan {
         &self.flat_i64_array
+    }
+
+    fn flat_fields(&self) -> &FlatFieldsPlan {
+        &self.flat_fields
     }
 
     fn windowed_chunk_slice_params(&self) -> &BTreeMap<JsName, u64> {
@@ -190,6 +197,7 @@ impl LaneIndexes<'_> {
             opts: self.opts,
             items: &self.items,
             drop_glue: &self.drop_glue,
+            vec_oob_asserts: &self.vec_oob_asserts,
             vtables: &self.vtables,
             byte_views: self.heap_state.byte_views,
             heap: &self.heap_state.heap,
@@ -493,6 +501,7 @@ impl<'a> Speculation<'a> {
             || !soa_plan.is_empty()
             || !core.indexes.pod_flat().is_empty()
             || !core.indexes.flat_i64_array().is_empty()
+            || !core.indexes.flat_fields().is_empty()
     }
 
     fn has_str_plans(&self, core: &LaneCore<'_>) -> bool {
@@ -587,6 +596,7 @@ impl<'a> Speculation<'a> {
         core.indexes.str_prov = pristine.initial_str_prov;
         core.indexes.pod_flat = AtEpoch::new(IrEpoch::INITIAL, PodFlatPlan::default());
         core.indexes.flat_i64_array = FlatI64ArrayPlan::default();
+        core.indexes.flat_fields = FlatFieldsPlan::default();
         core.indexes.heap_state.heap.disable_utf16_str();
         core.names.clone_from(&core.original_names);
 
@@ -709,6 +719,7 @@ struct LaneCoreCommitted<'a> {
     str_prov: StrProvState,
     pod_flat: PodFlatPlan,
     flat_i64_array: FlatI64ArrayPlan,
+    flat_fields: FlatFieldsPlan,
 }
 
 impl<'a> LaneCoreCommitted<'a> {
@@ -726,10 +737,12 @@ impl<'a> LaneCoreCommitted<'a> {
             opts: _,
             items: _,
             drop_glue: _,
+            vec_oob_asserts: _,
             vtables: _,
             heap_state,
             pod_flat,
             flat_i64_array,
+            flat_fields,
             str_prov,
             track_panic_unwind: _,
         } = indexes;
@@ -751,6 +764,7 @@ impl<'a> LaneCoreCommitted<'a> {
             str_prov,
             pod_flat: pod_flat.into_inner(),
             flat_i64_array,
+            flat_fields,
         }
     }
 
@@ -766,6 +780,7 @@ impl<'a> LaneCoreCommitted<'a> {
             str_prov,
             pod_flat: _,
             flat_i64_array: _,
+            flat_fields: _,
         } = self;
         heap.disable_utf16_str();
         LaneCoreFinal {
@@ -897,7 +912,8 @@ impl<'a> LaneSession<'a> {
         let mut world = LinkWorld::from_reachable(table, reachable);
         // Every item of the program by its semantic identity: what the host lowering resolves a
         // closure body's name and arity through (`lower/js/host.rs`).
-        let (items, drop_glue, vtables) = item_and_vtable_index_full(world.table());
+        let (items, drop_glue, vtables, vec_oob_asserts) =
+            item_and_vtable_index_full(world.table());
         let original_names = offered(world.table(), reachable, opts);
         let names = original_names.clone();
 
@@ -925,6 +941,7 @@ impl<'a> LaneSession<'a> {
             opts,
             items: &items,
             drop_glue: &drop_glue,
+            vec_oob_asserts: &vec_oob_asserts,
             vtables: &vtables,
             byte_views: ByteViewPlan::default(),
             heap: &default_heap,
@@ -995,10 +1012,12 @@ impl<'a> LaneSession<'a> {
                 opts,
                 items,
                 drop_glue,
+                vec_oob_asserts,
                 vtables,
                 heap_state,
                 pod_flat: AtEpoch::new(funcs.epoch(), PodFlatPlan::default()),
                 flat_i64_array: FlatI64ArrayPlan::default(),
+                flat_fields: FlatFieldsPlan::default(),
                 str_prov,
                 track_panic_unwind,
             },
@@ -1628,9 +1647,17 @@ impl<'a> PhaseAOpt<'a> {
                 let (table, _defined, live) = world.split_table_and_sets_mut();
                 let items = &self.core.indexes.items;
                 let heap = self.core.indexes.heap();
+                let committed_rcfree = &repr.outcome().committed_rcfree_types;
                 guarded.mutate_batch(|entries, batch_touched| {
                     let memo_out = crate::profile::time("lane.B1.react_memo", || {
-                        crate::opt::react_memo::run(table, entries, live, items, heap)
+                        crate::opt::react_memo::run_with_rcfree(
+                            table,
+                            entries,
+                            live,
+                            items,
+                            heap,
+                            committed_rcfree,
+                        )
                     });
                     memo_report = memo_out.report;
                     let changed = !memo_out.touched.is_empty();
@@ -1815,27 +1842,57 @@ impl LaneCore<'_> {
         // `FlatI64ArrayPlan::analyze` performs its own per-type raw-pointer, cast, `RawView`,
         // `Slot`, and memory-intrinsic audit, so unrelated `byte_views.raw_byte_derefs()`
         // elsewhere in the program cannot alias a committed flat `i64`/`u64` array.
-        self.indexes.flat_i64_array = if strategy.runs_whole_program(B1Step::FlatI64Array)
-            && passes.group_enabled(PassGroup::I64Pair)
-        {
+        let run_flat_i64 = strategy.runs_whole_program(B1Step::FlatI64Array)
+            && passes.group_enabled(PassGroup::I64Pair);
+        let run_flat_fields =
+            strategy.runs_whole_program(B1Step::FlatFields) && passes.is_optimized();
+        let post_o_live = run_flat_i64.then(|| {
+            compute_post_o_ir_live_set(
+                world.table(),
+                funcs.as_map(),
+                &repr.outcome().bodies,
+                world.live(),
+                self.opts,
+            )
+        });
+        let flat_fields_live = run_flat_fields.then(|| {
+            crate::plan::flat_fields::compute_flat_fields_live_set(
+                world.table(),
+                funcs.as_map(),
+                &repr.outcome().bodies,
+                world.live(),
+                self.opts,
+                self.indexes.heap(),
+            )
+        });
+        self.indexes.flat_i64_array = if run_flat_i64 {
             crate::profile::time("lane.B1.flat_i64_array", || {
-                let post_o_live = compute_post_o_ir_live_set(
-                    world.table(),
-                    funcs.as_map(),
-                    &repr.outcome().bodies,
-                    world.live(),
-                    self.opts,
-                );
                 FlatI64ArrayPlan::analyze(
                     world.table(),
                     funcs.as_map(),
                     &repr.outcome().bodies,
-                    &post_o_live,
+                    post_o_live.as_ref().expect("computed above"),
                     self.opts,
                 )
             })
         } else {
             FlatI64ArrayPlan::default()
+        };
+        self.indexes.flat_fields = if run_flat_fields {
+            crate::profile::time("lane.B1.flat_fields", || {
+                FlatFieldsPlan::analyze_with_heap(
+                    world.table(),
+                    funcs.as_map(),
+                    &repr.outcome().bodies,
+                    flat_fields_live.as_ref().expect("computed above"),
+                    self.opts,
+                    Some(self.indexes.pod_flat()),
+                    Some(&self.indexes.flat_i64_array),
+                    Some(self.indexes.heap()),
+                )
+            })
+        } else {
+            FlatFieldsPlan::default()
         };
         (str_region, fat_str_opt)
     }
@@ -1899,6 +1956,7 @@ impl<'a> PhaseB1Opt<'a> {
         let mut abi_opaque_types;
         let opaque_types = if self.core.indexes.pod_flat().is_empty()
             && self.core.indexes.flat_i64_array.is_empty()
+            && self.core.indexes.flat_fields.is_empty()
             && self.core.indexes.heap().split_i64_fields().is_empty()
             && !self.core.indexes.heap().utf16_str_enabled()
         {
@@ -1907,6 +1965,7 @@ impl<'a> PhaseB1Opt<'a> {
             abi_opaque_types = repr_outcome.committed_native_types.clone();
             abi_opaque_types.extend(self.core.indexes.pod_flat().types());
             abi_opaque_types.extend(self.core.indexes.flat_i64_array.types());
+            abi_opaque_types.extend(self.core.indexes.flat_fields.types());
             abi_opaque_types.extend(
                 self.core
                     .indexes
@@ -2046,11 +2105,12 @@ fn log_explain_repr(
         },
     );
     eprintln!(
-        "[repr] plans: repr_touched={} soa_types={} pod_flat_active={} flat_i64_arr_active={} abi_accepted={} abi_drops={:?}",
+        "[repr] plans: repr_touched={} soa_types={} pod_flat_active={} flat_i64_arr_active={} flat_fields_active={} abi_accepted={} abi_drops={:?}",
         repr.outcome().touched.len(),
         result.final_soa_plan.layouts().len(),
         !core.indexes.pod_flat().is_empty(),
         !core.indexes.flat_i64_array().is_empty(),
+        !core.indexes.flat_fields().is_empty(),
         abi_plan.flat_map().len(),
         abi_drops,
     );
@@ -2091,6 +2151,157 @@ fn prune_unlowered_clones(
     }
 }
 
+#[derive(Default)]
+struct FieldEffectsPrepassSummary {
+    range_asserts: u64,
+    range_comparisons: u64,
+    witnesses_recorded: u32,
+    witnesses_failed: u32,
+    dce_items: Vec<JsName>,
+}
+
+impl FieldEffectsPrepassSummary {
+    fn fold_into(
+        &self,
+        o_stats: &mut OGroup,
+        o_range_asserts: &mut u64,
+        o_range_comparisons: &mut u64,
+    ) {
+        *o_range_asserts += self.range_asserts;
+        *o_range_comparisons += self.range_comparisons;
+        o_stats.witnesses_recorded += self.witnesses_recorded;
+        o_stats.witnesses_failed += self.witnesses_failed;
+        for name in &self.dce_items {
+            o_stats.dce_items.insert(name.clone());
+        }
+    }
+}
+
+/// Computes whole-program [`crate::analysis::field_effects::FieldEffects`] over `rewritten_funcs`
+/// and runs the verified LICM + GVN + Range prepass before Phase C streaming lowering.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal pipeline driver threading immutable tables and mutable AbiRewritten func map"
+)]
+fn run_field_effects_prepass(
+    table: &BTreeMap<JsName, LinkItem>,
+    rewritten_funcs: &mut BTreeMap<
+        JsName,
+        Result<crate::jir::repr::VerifiedFunc<crate::jir::repr::AbiRewritten>, Decline>,
+    >,
+    repr_bodies: &BTreeMap<JsName, NativeBody>,
+    live: &BTreeSet<JsName>,
+    abi_plan: &AbiPlan,
+    reachable: &[JsName],
+    opts: &Opts,
+    effects: Option<&crate::analysis::effects::Summaries>,
+) -> FieldEffectsPrepassSummary {
+    let mut summary = FieldEffectsPrepassSummary::default();
+    if !opts.is_optimized() {
+        return summary;
+    }
+    let passes = PassConfig::from_opts(opts);
+    if !passes.ssa_gvn() && !passes.ssa_range() {
+        return summary;
+    }
+    // Exclude pre-registered synthetic JS helper names (spill registers, sentinel errors, i64
+    // helpers, large-enum clone helpers) that do not correspond to Rust items in `table`, while
+    // keeping every real missing item fail-closed inside `field_effects::analyze`.
+    let mut excluded_synth: BTreeSet<JsName> = BTreeSet::new();
+    for register in abi_plan.spill_names() {
+        excluded_synth.insert(register.clone());
+    }
+    if let Some(sentinel) = abi_plan.sentinel_err_name() {
+        excluded_synth.insert(sentinel.clone());
+    }
+    for helper in crate::lower::js::i64_pair::HELPER_NAMES {
+        if !table.contains_key(*helper) {
+            excluded_synth.insert(JsName::new((*helper).to_owned()));
+        }
+    }
+    for helper in crate::lower::js::value::all_large_enum_clone_helper_names(table, reachable) {
+        if !table.contains_key(&helper) {
+            excluded_synth.insert(helper);
+        }
+    }
+    let live_for_fe: BTreeSet<JsName> = live
+        .iter()
+        .filter(|name| !excluded_synth.contains(*name))
+        .cloned()
+        .collect();
+    let field_effects = crate::profile::time("lane.C.field_effects.analyze", || {
+        let has_custom_allocator = crate::opt::tail_call::table_has_custom_allocator(table);
+        crate::analysis::field_effects::analyze(
+            table,
+            rewritten_funcs,
+            repr_bodies,
+            &live_for_fe,
+            has_custom_allocator,
+        )
+    });
+    let mut work: Vec<(
+        JsName,
+        crate::jir::repr::VerifiedFunc<crate::jir::repr::AbiRewritten>,
+        &crate::jir::Interns,
+    )> = Vec::new();
+    for name in live {
+        if repr_bodies.contains_key(name) {
+            continue;
+        }
+        let Some(interns) = table.get(name).and_then(|item| item.jir.interns()) else {
+            continue;
+        };
+        if rewritten_funcs.get(name).is_some_and(Result::is_ok) {
+            if let Some(Ok(func)) = rewritten_funcs.remove(name) {
+                work.push((name.clone(), func, interns));
+            }
+        }
+    }
+    let witness_enabled = crate::opt::witness::enabled();
+    let results = crate::profile::time("lane.C.field_effects.opt", || {
+        crate::par::map_owned(work, |(name, func, interns)| {
+            let mut stats = OptStats::default();
+            let saved = witness_enabled.then(|| func.clone());
+            let outcome = crate::opt::pipeline::optimize_verified_field_effects_prepass(
+                func,
+                &interns.types,
+                interns,
+                opts,
+                None,
+                effects,
+                &field_effects,
+                &mut stats,
+            );
+            let res = match outcome {
+                Err(Decline::Proof(_)) if saved.is_some() => {
+                    let recovered = saved.expect("checked above");
+                    let recorded = stats.witnesses_recorded;
+                    let failed = stats.witnesses_failed.max(1);
+                    stats = OptStats {
+                        witnesses_recorded: recorded,
+                        witnesses_failed: failed,
+                        ..OptStats::default()
+                    };
+                    Ok(recovered)
+                }
+                other => other,
+            };
+            (name, res, stats)
+        })
+    });
+    for (name, res, stats) in results {
+        summary.range_asserts += u64::from(stats.asserts_removed);
+        summary.range_comparisons += u64::from(stats.range_comparisons_folded);
+        summary.witnesses_recorded += stats.witnesses_recorded;
+        summary.witnesses_failed += stats.witnesses_failed;
+        if stats.ast_dce_changed {
+            summary.dce_items.push(name.clone());
+        }
+        rewritten_funcs.insert(name, res);
+    }
+    summary
+}
+
 /// Executes one transactional [`Speculation`] lowering attempt.
 fn run_speculative_attempt<'a>(
     core: &LaneCore<'_>,
@@ -2099,11 +2310,22 @@ fn run_speculative_attempt<'a>(
     funcs: FuncTable<PreAbi>,
     plan_retries: u32,
 ) -> SpeculativeStepOutcome<'a> {
-    let rewritten_funcs = {
+    let mut rewritten_funcs = {
         let _rewrite_scope = crate::profile::scope("lane.rewrite");
         spec.abi_plan
             .rewrite_verified(funcs.into_map(), spec.world.table())
     };
+    spec.active_soa_helpers.clear_world_txn(&mut spec.world);
+    let fe_summary = run_field_effects_prepass(
+        spec.world.table(),
+        &mut rewritten_funcs,
+        &spec.repr.outcome().bodies,
+        spec.world.live(),
+        &spec.abi_plan,
+        core.reachable,
+        core.opts,
+        spec.effects.latest(),
+    );
     // ABI rewriting shifts parameter positions. Keep the pre-rewrite map for
     // exclusions and recompute masks for emission.
     let post_abi_windowed =
@@ -2141,7 +2363,6 @@ fn run_speculative_attempt<'a>(
             None
         };
 
-    spec.active_soa_helpers.clear_world_txn(&mut spec.world);
     let soa_plan =
         if spec.soa_allowed && LaneStrategy::MonolithicOpt.runs_whole_program(B1Step::SoaPlan) {
             crate::profile::time("lane.C.soa_plan", || {
@@ -2161,6 +2382,11 @@ fn run_speculative_attempt<'a>(
     spec.active_soa_helpers
         .activate_world_txn(&soa_plan, &mut spec.world);
 
+    let eff_flat_fields = core.indexes.flat_fields().prune_soa_conflicts(
+        spec.world.table(),
+        spec.world.live(),
+        &soa_plan,
+    );
     let (rows, recursive_fns, retry) = crate::profile::time("lane.C.lower_all", || {
         let ctx = core.indexes.ctx();
         let windowed = post_abi_windowed
@@ -2181,6 +2407,7 @@ fn run_speculative_attempt<'a>(
             soa: &soa_plan,
             pod_flat: core.indexes.pod_flat(),
             flat_i64_array: core.indexes.flat_i64_array(),
+            flat_fields: eff_flat_fields.as_ref(),
             str_region: &spec.str_region,
             effects: spec.effects.latest(),
             windowed_chunk_slice_params: windowed,
@@ -2198,6 +2425,10 @@ fn run_speculative_attempt<'a>(
             rewritten_funcs,
         )
     });
+    let pruned_flat_fields = match eff_flat_fields {
+        std::borrow::Cow::Owned(pruned) => Some(pruned),
+        std::borrow::Cow::Borrowed(_) => None,
+    };
 
     if retry {
         let has_primary = spec.has_primary_plans(core, &soa_plan);
@@ -2228,10 +2459,16 @@ fn run_speculative_attempt<'a>(
     let result = LoweringResult {
         rows,
         final_soa_plan: soa_plan,
+        pruned_flat_fields,
         plan_retries,
         recursive_fns,
     };
     log_explain_repr(core, &spec.abi_plan, &spec.repr, &spec.str_region, &result);
+    fe_summary.fold_into(
+        &mut spec.o_stats,
+        &mut spec.o_range_asserts,
+        &mut spec.o_range_comparisons,
+    );
     let (world, stage_b1, stage_b2) = spec.commit();
     SpeculativeStepOutcome::Done(Box::new(SpeculativeDone {
         world,
@@ -2245,16 +2482,31 @@ fn run_speculative_attempt<'a>(
 fn run_baseline_attempt<'a>(
     core: &LaneCore<'_>,
     synth: &SyntheticNames,
-    baseline: Box<BaselinePlans<'a>>,
+    mut baseline: Box<BaselinePlans<'a>>,
     funcs: FuncTable<PreAbi>,
     plan_retries: u32,
 ) -> (LinkWorld<'a>, StageB1Committed, StageB2, LoweringResult) {
-    let rewritten_funcs = {
+    let mut rewritten_funcs = {
         let _rewrite_scope = crate::profile::scope("lane.rewrite");
         baseline
             .abi_plan
             .rewrite_verified(funcs.into_map(), baseline.world.table())
     };
+    let fe_summary = run_field_effects_prepass(
+        baseline.world.table(),
+        &mut rewritten_funcs,
+        &baseline.repr.outcome().bodies,
+        baseline.world.live(),
+        &baseline.abi_plan,
+        core.reachable,
+        core.opts,
+        baseline.effects.latest(),
+    );
+    fe_summary.fold_into(
+        &mut baseline.o_stats,
+        &mut baseline.o_range_asserts,
+        &mut baseline.o_range_comparisons,
+    );
     let soa_plan = Arc::new(SoaPlan::default());
     let (rows, recursive_fns, _retry) = crate::profile::time("lane.C.lower_all", || {
         let ctx = core.indexes.ctx();
@@ -2273,6 +2525,7 @@ fn run_baseline_attempt<'a>(
             soa: &soa_plan,
             pod_flat: core.indexes.pod_flat(),
             flat_i64_array: core.indexes.flat_i64_array(),
+            flat_fields: core.indexes.flat_fields(),
             str_region: &baseline.str_region,
             effects: baseline.effects.latest(),
             windowed_chunk_slice_params: core.indexes.windowed_chunk_slice_params(),
@@ -2293,6 +2546,7 @@ fn run_baseline_attempt<'a>(
     let result = LoweringResult {
         rows,
         final_soa_plan: soa_plan,
+        pruned_flat_fields: None,
         plan_retries,
         recursive_fns,
     };
@@ -2618,10 +2872,17 @@ impl<'a> PhaseCLowered<'a> {
                     crate::lower::js::value::FlatPlans {
                         pod_flat: Some(&self.core.pod_flat),
                         flat_i64_array: Some(&self.core.flat_i64_array),
+                        flat_fields: Some(
+                            self.result
+                                .pruned_flat_fields
+                                .as_ref()
+                                .unwrap_or(&self.core.flat_fields),
+                        ),
                         split_i64_fields: Some(self.core.heap.split_i64_fields()),
                         soa: Some(&self.result.final_soa_plan),
                         native_map_iters: (!committed_iter_types.is_empty())
                             .then_some(committed_iter_types),
+                        string_capacity_observed: Some(self.core.heap.string_capacity_observed()),
                     },
                 )
             {

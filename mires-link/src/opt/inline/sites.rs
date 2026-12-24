@@ -1,20 +1,30 @@
 //! Call-site discovery and eligibility filtering inside one caller [`Func`].
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+use mires_object::index_vec::IndexVec;
 
 use crate::item::JsName;
 use crate::jir::interns::Interns;
 use crate::jir::origin::CallerLocation;
-use crate::jir::repr::{Func, OpKind, RAssertMessage, RBlockId, RCallee, RTerm, ValueId};
-use crate::jir::semantic::CallSemantic;
+use crate::jir::repr::{
+    Func, OpKind, Proj, RAssertMessage, RBlockId, RCallee, RTerm, Root, ValueId,
+};
+use crate::jir::semantic::{CallSemantic, StandardOperation};
+use crate::jir::types::{TypeId, TypeTable};
 
 use super::cost::CostPolicy;
 use super::driver::{CallSiteAbi, InternsResolver, SiteLookup};
 use super::eligibility::{
-    callee_has_host_boundary, callee_has_only_noop_invokes, callee_invoke_safe,
-    callee_retargets_collide, count_direct_sites, count_item_refs, directly_calls_self,
-    has_non_baseline_carrier, has_origin_sensitive_slice_align_cast, is_const_char_arg,
-    is_core_encode_utf8_const_link_name, is_direct_alloc_call, is_host_boundary_op,
+    callee_has_call_free_fast_path, callee_has_host_boundary, callee_has_loop,
+    callee_has_only_noop_invokes, callee_invoke_safe, callee_is_closure,
+    callee_is_tiny_for_recursive_caller, callee_is_tiny_sole_mutual_helper,
+    callee_retargets_collide, callee_total_ops, count_direct_sites, count_item_refs,
+    directly_calls_self, has_non_baseline_carrier, has_origin_sensitive_slice_align_cast,
+    is_const_char_arg, is_core_encode_utf8_const_link_name, is_direct_alloc_call,
+    is_host_boundary_op, is_intercepted_native_vec_method_call,
+    is_intercepted_native_vec_method_site, is_post_repr_dropping_elem_vec_drop_glue,
     is_protected_core_slice_standard_op, is_ta_vec_resize_receiver, is_u16_utf16_str_op_site,
     location_param_fields, unused_caller_location,
 };
@@ -77,6 +87,31 @@ impl SiteCollector<'_> {
                 func,
                 caller_interns,
             );
+        let caller_has_native_vec_slice_call = self.config.allow_std_post_repr
+            && self.is_speed()
+            && func.blocks.iter().any(|blk| {
+                blk.all_ops().any(|op| {
+                    matches!(
+                        op.kind,
+                        OpKind::Call {
+                            semantic: CallSemantic::Standard(
+                                StandardOperation::NativeVecAsSlice
+                                    | StandardOperation::NativeVecAsMutSlice
+                            ),
+                            ..
+                        }
+                    )
+                })
+            });
+        let non_native_vec = if caller_has_native_vec_slice_call {
+            Some(NonNativeVecFacts::analyze(
+                lookup,
+                self.config.items,
+                &self.resolver,
+            ))
+        } else {
+            None
+        };
         let cx = CollectSiteCx {
             caller,
             func,
@@ -92,6 +127,8 @@ impl SiteCollector<'_> {
             caller_has_c0_anchor,
             caller_requires_bytes,
             caller_preserve_host_str,
+            non_native_vec,
+            lazy_looping: OnceCell::new(),
         };
         let mut sites = Vec::new();
         for (block_id, block) in func.blocks.iter_enumerated() {
@@ -150,13 +187,23 @@ impl SiteCollector<'_> {
                 return Some(Err(InlineDecline::ExceptionalControlFlow));
             }
         }
-        if !self.call_semantic_allowed(
-            cx.func,
-            cx.caller_interns,
+        let is_non_native_vec_as_slice_site = matches!(
             semantic,
-            args,
-            cx.caller_requires_bytes,
-        ) || semantic.is_host()
+            CallSemantic::Standard(
+                StandardOperation::NativeVecAsSlice | StandardOperation::NativeVecAsMutSlice
+            )
+        ) && cx.non_native_vec.as_ref().is_some_and(
+            |facts| facts.is_non_native_vec_slice_call(cx.func, cx.caller_interns, args),
+        );
+        if !is_non_native_vec_as_slice_site
+            && (!self.call_semantic_allowed_with_result(
+                cx.func,
+                cx.caller_interns,
+                semantic,
+                args,
+                op.result,
+                cx.caller_requires_bytes,
+            ) || semantic.is_host())
         {
             return Some(Err(InlineDecline::SemanticBoundary));
         }
@@ -173,7 +220,8 @@ impl SiteCollector<'_> {
             return Some(Err(InlineDecline::RecursiveBudget));
         }
         let callee = JsName::new(name.to_owned());
-        if self.recursive.contains(&callee) && !self.can_inline_recursive_callee(cx, &callee, name)
+        if self.recursive.contains(&callee)
+            && !self.can_inline_recursive_callee(cx, block_id, &callee, name)
         {
             return Some(Err(InlineDecline::RecursiveBudget));
         }
@@ -194,6 +242,11 @@ impl SiteCollector<'_> {
         let callee_interns = self
             .resolver
             .callee_view(callee_metadata, cx.lookup.delta(&callee));
+        let allow_non_native_vec_as_slice = is_non_native_vec_as_slice_site
+            && callee_is_trivial_vec_as_slice_wrapper(callee_func, callee_interns);
+        if is_non_native_vec_as_slice_site && !allow_non_native_vec_as_slice {
+            return Some(Err(InlineDecline::SemanticBoundary));
+        }
         if is_invoke && !callee_invoke_safe(callee_func, callee_interns) {
             return Some(Err(InlineDecline::ExceptionalControlFlow));
         }
@@ -203,7 +256,7 @@ impl SiteCollector<'_> {
         {
             return Some(Err(InlineDecline::ReprRetarget));
         }
-        if callee_func.sig.abi.inline.is_never() {
+        if callee_func.sig.abi.inline.is_never() && !allow_non_native_vec_as_slice {
             return Some(Err(InlineDecline::Never));
         }
         if cx.caller_preserve_host_str {
@@ -218,26 +271,30 @@ impl SiteCollector<'_> {
                 return Some(Err(InlineDecline::SemanticBoundary));
             }
         }
-        if self.is_protected_callee(
-            &callee,
-            callee_func,
-            callee_interns,
-            callee_metadata.origins.is_none(),
-            cx.caller_requires_bytes,
-            semantic,
-        ) || self.is_protected_const_encode_utf8_site(
-            cx.func,
-            block_id,
-            callee.as_str(),
-            callee_func,
-            args,
-        ) || (cx.caller_has_c0_anchor
-            && self.is_c0_memoizable_derived_helper(callee_func, callee_interns))
+        let is_sole_caller = (self.config.sole_referrer)(&callee, cx.caller);
+        if (!allow_non_native_vec_as_slice
+            && self.is_protected_callee(
+                &callee,
+                callee_func,
+                callee_interns,
+                callee_metadata.origins.is_none(),
+                cx.caller_requires_bytes,
+                semantic,
+                is_sole_caller,
+            ))
+            || self.is_protected_const_encode_utf8_site(
+                cx.func,
+                block_id,
+                callee.as_str(),
+                callee_func,
+                args,
+            )
+            || (cx.caller_has_c0_anchor
+                && self.is_c0_memoizable_derived_helper(callee_func, callee_interns))
             || self.is_looping_react_element_builder(cx, callee_func, callee_interns)
         {
             return Some(Err(InlineDecline::SemanticBoundary));
         }
-        let is_sole_caller = (self.config.sole_referrer)(&callee, cx.caller);
         let allow_host_boundary =
             is_sole_caller && count_item_refs(cx.func, cx.caller_interns, callee.as_str()) == 1;
         let site_abi = CallSiteAbi {
@@ -278,6 +335,25 @@ impl SiteCollector<'_> {
         args: &[ValueId],
         caller_requires_bytes: bool,
     ) -> bool {
+        self.call_semantic_allowed_with_result(
+            func,
+            caller_interns,
+            semantic,
+            args,
+            None,
+            caller_requires_bytes,
+        )
+    }
+
+    fn call_semantic_allowed_with_result(
+        &self,
+        func: &Func,
+        caller_interns: &Interns,
+        semantic: &CallSemantic,
+        args: &[ValueId],
+        result: Option<ValueId>,
+        caller_requires_bytes: bool,
+    ) -> bool {
         let speed = self.is_speed();
         match semantic {
             CallSemantic::Ordinary => true,
@@ -304,6 +380,7 @@ impl SiteCollector<'_> {
                             | crate::jir::semantic::StandardOperation::SliceReverse
                             | crate::jir::semantic::StandardOperation::SliceRevSwap
                             | crate::jir::semantic::StandardOperation::PtrSwapNonOverlapping
+                            | crate::jir::semantic::StandardOperation::CellSwap
                     )
                     || std_op.is_typed_heap()
                     || std_op.is_native_vec() =>
@@ -325,6 +402,10 @@ impl SiteCollector<'_> {
                             crate::jir::semantic::StandardOperation::StringAsStr
                                 | crate::jir::semantic::StandardOperation::StrToLowercase
                                 | crate::jir::semantic::StandardOperation::StrToUppercase
+                                | crate::jir::semantic::StandardOperation::IntToString
+                                | crate::jir::semantic::StandardOperation::BoolToString
+                                | crate::jir::semantic::StandardOperation::CharToString
+                                | crate::jir::semantic::StandardOperation::F64SpecToString
                                 | crate::jir::semantic::StandardOperation::StrFromUtf16
                                 | crate::jir::semantic::StandardOperation::StrFromUtf16Lossy
                                 | crate::jir::semantic::StandardOperation::StrEncodeUtf16
@@ -334,6 +415,18 @@ impl SiteCollector<'_> {
                                 | crate::jir::semantic::StandardOperation::VecFromEncodeUtf16
                                 | crate::jir::semantic::StandardOperation::VecExtendEncodeUtf16
                         ))
+                    && !(!self.config.fat_str
+                        && *std_op == crate::jir::semantic::StandardOperation::SliceCopyFromSlice
+                        && args.first().is_some_and(|&v| {
+                            let types = &caller_interns.types;
+                            types
+                                .pointee(func.values[v].ty)
+                                .and_then(|pt| match types.get(types.peeled(pt)).map(|d| &d.kind) {
+                                    Some(crate::jir::types::TypeKind::Slice(el)) => Some(*el),
+                                    _ => None,
+                                })
+                                .is_some_and(|el| crate::lower::js::value::is_u8(types, el))
+                        }))
                     && !(!self.config.fat_str
                         && !caller_requires_bytes
                         && matches!(
@@ -352,6 +445,13 @@ impl SiteCollector<'_> {
                         && args.first().is_some_and(|&recv| {
                             is_ta_vec_resize_receiver(caller_interns, func.values[recv].ty)
                         }))
+                    && !is_intercepted_native_vec_method_call(
+                        caller_interns,
+                        *std_op,
+                        func,
+                        args,
+                        result,
+                    )
                     && !(!self.config.fat_str
                         && is_u16_utf16_str_op_site(
                             caller_interns,
@@ -364,16 +464,24 @@ impl SiteCollector<'_> {
     }
 
     /// Under `ReleaseSpeed`, allows inlining a non-self-recursive callee belonging to a mutual
-    /// recursion SCC in two bounded, cycle-free cases:
+    /// recursion SCC in three bounded, cycle-free cases:
     ///
-    /// 1. **Intra-SCC sole-caller flattening:** `callee` is called once from its sole referrer,
-    ///    turning mutual recursion into direct self-recursion on `caller` and eliminating `callee`.
-    /// 2. **External (non-SCC) wrapper unfolding:** `caller` sits strictly outside `callee`'s SCC
-    ///    (`scc(caller) != scc(callee)`), and `callee` fits the small/hinted wrapper footprint,
-    ///    unfolding one wrapper step at the SCC entry boundary without creating a cycle.
+    /// 1. **Intra-SCC sole-caller flattening:** `callee` is bounded in size/ops and called from
+    ///    its sole referrer (1 site, or 2 loop sites for small acyclic helpers), turning mutual
+    ///    recursion into direct self-recursion or shrinking the SCC without bloating a recursive
+    ///    caller with large variant handlers.
+    /// 2. **Intra-SCC acyclic-rank small helper unfolding:** `callee` is a small, loop-free helper
+    ///    (`<= SPEED_INTRA_SCC_SMALL_FOOTPRINT`, `<= SPEED_INTRA_SCC_SMALL_MAX_OPS`) in the same
+    ///    SCC whose round-start rank `(callee_bytes, callee)` is strictly smaller than
+    ///    `(caller_bytes, caller)` while `caller_bytes <= SPEED_RECURSIVE_CALLER_CAP`. Because
+    ///    strictly descending rank is a DAG order, cycles are impossible.
+    /// 3. **External (non-SCC) wrapper / fast-path accessor unfolding:** `caller` sits strictly
+    ///    outside `callee`'s SCC (`scc(caller) != scc(callee)`), unfolding one wrapper or
+    ///    call-free fast-path accessor step at the SCC entry boundary without creating a cycle.
     pub(super) fn can_inline_recursive_callee(
         &self,
         cx: &CollectSiteCx<'_, '_>,
+        block_id: RBlockId,
         callee: &JsName,
         name: &str,
     ) -> bool {
@@ -390,20 +498,75 @@ impl SiteCollector<'_> {
         if directly_calls_self(cf, view, callee) {
             return false;
         }
-        if (self.config.sole_referrer)(callee, cx.caller)
-            && !self.is_mutual_callee_inlined(callee)
-            && cx.direct_site_counts.get(name).copied().unwrap_or(0) == 1
+        let callee_bytes = self.config.sizes.get(callee).copied().unwrap_or(u64::MAX);
+        let direct_sites = cx.direct_site_counts.get(name).copied().unwrap_or(0);
+        if (self.config.sole_referrer)(callee, cx.caller) && !self.is_mutual_callee_inlined(callee)
         {
-            return true;
+            let max_sole = if (cx.is_looping(block_id) && !callee_has_loop(cf))
+                || cf.sig.abi.inline.wants_inline()
+                || callee_is_closure(cf, view.base_types())
+            {
+                super::SPEED_RECURSIVE_HINT_CALLEE_CAP
+                    .max(super::SPEED_LOOP_ACYCLIC_HELPER_FOOTPRINT)
+            } else {
+                super::SPEED_RECURSIVE_CALLEE_CAP
+            };
+            if direct_sites == 1
+                && (callee_is_tiny_for_recursive_caller(cf)
+                    || callee_is_tiny_sole_mutual_helper(cf)
+                    || callee_bytes <= max_sole)
+            {
+                return true;
+            }
+            if direct_sites == 2
+                && cx.is_looping(block_id)
+                && !callee_has_loop(cf)
+                && callee_bytes <= super::SPEED_LOOP_ACYCLIC_HELPER_FOOTPRINT
+            {
+                return true;
+            }
         }
         if in_same_scc(self.config.graph, cx.caller, callee) {
-            return false;
+            let in_loop = cx.is_looping(block_id);
+            let caller_bytes = self
+                .config
+                .sizes
+                .get(cx.caller)
+                .copied()
+                .unwrap_or(u64::MAX);
+            let max_bytes = if in_loop {
+                super::SPEED_LOOP_ACYCLIC_HELPER_FOOTPRINT
+            } else {
+                super::SPEED_INTRA_SCC_SMALL_FOOTPRINT
+            };
+            let max_ops = if in_loop {
+                super::SPEED_INTRA_SCC_LOOP_MAX_OPS
+            } else {
+                super::SPEED_INTRA_SCC_SMALL_MAX_OPS
+            };
+            let max_caller = if in_loop {
+                super::SPEED_RECURSIVE_LOOP_CALLER_CAP
+            } else {
+                super::SPEED_RECURSIVE_CALLER_CAP
+            };
+            return !callee_has_loop(cf)
+                && callee_bytes <= max_bytes
+                && callee_total_ops(cf) <= max_ops
+                && caller_bytes <= max_caller
+                && (caller_bytes, cx.caller.as_str()) > (callee_bytes, callee.as_str());
         }
-        let callee_bytes = self.config.sizes.get(callee).copied().unwrap_or(u64::MAX);
-        let wrapper_limit = if cf.sig.abi.inline.is_always() {
+        let in_loop = cx.is_looping(block_id);
+        let fast_path = callee_has_call_free_fast_path(cf);
+        let wrapper_limit = if in_loop && fast_path {
+            super::SPEED_FAST_PATH_SCC_LOOP_FOOTPRINT
+        } else if in_loop {
+            super::SPEED_LOOP_SCC_WRAPPER_FOOTPRINT
+        } else if cf.sig.abi.inline.is_always() {
             super::SPEED_INLINE_ALWAYS_FOOTPRINT
         } else if cf.sig.abi.inline.is_hint() {
             super::SPEED_INLINE_HINT_FOOTPRINT
+        } else if fast_path {
+            super::SPEED_FAST_PATH_ACCESSOR_FOOTPRINT
         } else {
             super::SPEED_SHARED_CALLEE_FOOTPRINT
         };
@@ -412,6 +575,10 @@ impl SiteCollector<'_> {
 
     /// Whether `callee` is a protected container drop glue or standard operation whose identity
     /// must remain intact as a direct call boundary.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal protection predicate threading callee metadata and sole-referrer fact"
+    )]
     pub(super) fn is_protected_callee(
         &self,
         callee: &JsName,
@@ -420,6 +587,7 @@ impl SiteCollector<'_> {
         origins_omitted: bool,
         caller_requires_bytes: bool,
         call_semantic: &CallSemantic,
+        is_sole_referrer: bool,
     ) -> bool {
         let speed = self.is_speed();
         let is_nonempty_drop_glue = speed
@@ -438,13 +606,20 @@ impl SiteCollector<'_> {
                 .arguments
                 .first()
                 .and_then(|&arg_ty| base_types.pointee(arg_ty))
-                .and_then(|pt| base_types.get(pt))
-                .is_some_and(|d| {
+                .and_then(|pt| base_types.get(pt).map(|d| (pt, d)))
+                .is_some_and(|(pt, d)| {
                     (!self.config.fat_str
                         && d.candidate()
                             == mires_object::jir::types::RepresentationCandidate::String)
                         || (d.candidate() == mires_object::jir::types::RepresentationCandidate::Vec
-                            && d.allocator() == mires_object::jir::types::AllocatorIdentity::Global)
+                            && d.allocator() == mires_object::jir::types::AllocatorIdentity::Global
+                            && !(self.config.allow_std_post_repr
+                                && is_sole_referrer
+                                && is_post_repr_dropping_elem_vec_drop_glue(
+                                    callee_func,
+                                    callee_interns,
+                                    pt,
+                                )))
                 });
         let callee_standard = self
             .config
@@ -524,6 +699,7 @@ impl SiteCollector<'_> {
                         crate::jir::semantic::StandardOperation::SliceSort
                             | crate::jir::semantic::StandardOperation::SliceSortCmp
                             | crate::jir::semantic::StandardOperation::SliceContainsU8
+                            | crate::jir::semantic::StandardOperation::CellSwap
                     )
                     || op.is_typed_heap()
                     || (!self.config.fat_str && op.is_native_string())
@@ -534,6 +710,10 @@ impl SiteCollector<'_> {
                             op,
                             crate::jir::semantic::StandardOperation::StrToLowercase
                                 | crate::jir::semantic::StandardOperation::StrToUppercase
+                                | crate::jir::semantic::StandardOperation::IntToString
+                                | crate::jir::semantic::StandardOperation::BoolToString
+                                | crate::jir::semantic::StandardOperation::CharToString
+                                | crate::jir::semantic::StandardOperation::F64SpecToString
                                 | crate::jir::semantic::StandardOperation::StrFromUtf16
                                 | crate::jir::semantic::StandardOperation::StrFromUtf16Lossy
                                 | crate::jir::semantic::StandardOperation::StrEncodeUtf16
@@ -543,6 +723,27 @@ impl SiteCollector<'_> {
                                 | crate::jir::semantic::StandardOperation::VecFromEncodeUtf16
                                 | crate::jir::semantic::StandardOperation::VecExtendEncodeUtf16
                         ))
+                    || (!self.config.fat_str
+                        && op == crate::jir::semantic::StandardOperation::SliceCopyFromSlice
+                        && callee_func
+                            .sig
+                            .arguments
+                            .first()
+                            .copied()
+                            .is_some_and(|ty| {
+                                let types = &callee_interns.base_interns().types;
+                                types
+                                    .pointee(ty)
+                                    .and_then(|pt| {
+                                        match types.get(types.peeled(pt)).map(|d| &d.kind) {
+                                            Some(crate::jir::types::TypeKind::Slice(el)) => {
+                                                Some(*el)
+                                            }
+                                            _ => None,
+                                        }
+                                    })
+                                    .is_some_and(|el| crate::lower::js::value::is_u8(types, el))
+                            }))
                     || (!self.config.fat_str
                         && !caller_requires_bytes
                         && matches!(
@@ -561,6 +762,23 @@ impl SiteCollector<'_> {
                         && callee_func.sig.arguments.first().is_some_and(|&arg_ty| {
                             is_ta_vec_resize_receiver(callee_interns.base_interns(), arg_ty)
                         }))
+                    || {
+                        let sig_args = if callee_func.sig.abi.caller_location {
+                            callee_func
+                                .sig
+                                .arguments
+                                .split_last()
+                                .map_or(callee_func.sig.arguments.as_slice(), |(_, init)| init)
+                        } else {
+                            callee_func.sig.arguments.as_slice()
+                        };
+                        is_intercepted_native_vec_method_site(
+                            callee_interns.base_interns(),
+                            op,
+                            sig_args,
+                            Some(callee_func.sig.result),
+                        )
+                    }
                     || (!self.config.fat_str
                         && is_u16_utf16_str_op_site(
                             callee_interns.base_interns(),
@@ -735,19 +953,8 @@ impl SiteCollector<'_> {
             return false;
         }
         // Keep closures (`with_ref$closure_0`, iterator adapters) inlineable.
-        if let Some(&p0) = callee_func.blocks[RBlockId(0)].params.first() {
-            let mut ty = callee_func.values[p0].ty;
-            for _ in 0..3 {
-                let Some(desc) = types.get(types.peeled(ty)) else {
-                    break;
-                };
-                match &desc.kind {
-                    crate::jir::types::TypeKind::Closure { .. } => return false,
-                    crate::jir::types::TypeKind::Reference { pointee, .. }
-                    | crate::jir::types::TypeKind::RawPointer { pointee, .. } => ty = *pointee,
-                    _ => break,
-                }
-            }
+        if callee_is_closure(callee_func, types) {
+            return false;
         }
         // Keep JSX-producing / hook-calling / `c(N)` child components inlineable for flattening.
         let base_interns = callee_interns.base_interns();
@@ -854,19 +1061,8 @@ impl SiteCollector<'_> {
             return false;
         }
         // Keep closures (iterator adapters, `BoxRef` closures) inlineable.
-        if let Some(&p0) = callee_func.blocks[RBlockId(0)].params.first() {
-            let mut ty = callee_func.values[p0].ty;
-            for _ in 0..3 {
-                let Some(desc) = types.get(types.peeled(ty)) else {
-                    break;
-                };
-                match &desc.kind {
-                    crate::jir::types::TypeKind::Closure { .. } => return false,
-                    crate::jir::types::TypeKind::Reference { pointee, .. }
-                    | crate::jir::types::TypeKind::RawPointer { pointee, .. } => ty = *pointee,
-                    _ => break,
-                }
-            }
+        if callee_is_closure(callee_func, types) {
+            return false;
         }
         // Protect non-`#[inline(always)]`, non-core, non-closure functions returning a `HostHandle`
         // (`Element`, etc.) that contain a loop directly OR transitively invoke a looping direct
@@ -978,7 +1174,11 @@ pub(super) fn is_conditional_loop_block(func: &Func, block: RBlockId) -> bool {
 }
 
 /// Whether `a` and `b` belong to the same strongly connected component of `graph`.
-fn in_same_scc(graph: &crate::analysis::callgraph::Callgraph, a: &JsName, b: &JsName) -> bool {
+pub(super) fn in_same_scc(
+    graph: &crate::analysis::callgraph::Callgraph,
+    a: &JsName,
+    b: &JsName,
+) -> bool {
     a == b
         || graph
             .sccs
@@ -998,6 +1198,440 @@ pub(super) struct CollectSiteCx<'a, 'm> {
     pub(super) caller_has_c0_anchor: bool,
     pub(super) caller_requires_bytes: bool,
     pub(super) caller_preserve_host_str: bool,
+    pub(super) non_native_vec: Option<NonNativeVecFacts>,
+    pub(super) lazy_looping: OnceCell<IndexVec<RBlockId, bool>>,
+}
+
+impl CollectSiteCx<'_, '_> {
+    pub(super) fn is_looping(&self, block: RBlockId) -> bool {
+        let looping = self
+            .lazy_looping
+            .get_or_init(|| IndexVec::from(crate::opt::cfg::Cfg::of(self.func).looping_blocks()));
+        looping.get(block).copied().unwrap_or(false)
+    }
+}
+
+/// Sound sufficient facts proving that `NativeVec` lowering is already disabled (globally or for
+/// specific `Vec<T, Global>` types), so inlining the tiny pure `mires_vec_as_slice` /
+/// `mires_vec_as_mut_slice` wrapper cannot disqualify any active `NativeVec` while exposing
+/// `aggregate_raw_ptr(v.buf.inner.ptr, v.len)` directly to `slice_forward`/`slice_sink`/SROA.
+pub(super) struct NonNativeVecFacts {
+    all_native_vec_disabled: bool,
+    disqualified_vec_tys: BTreeSet<TypeId>,
+}
+
+impl NonNativeVecFacts {
+    fn analyze(
+        lookup: SiteLookup<'_, '_>,
+        items: &crate::lower::js::host::ItemIndex,
+        resolver: &InternsResolver<'_>,
+    ) -> Self {
+        use crate::analysis::heap::{global_vec_elem_ty, is_global_vec_ty, native_vec_ta_kind};
+        use crate::lower::js::value;
+        use mires_object::jir::types::TypeWalk;
+
+        let mut has_fallback_fn = false;
+        let mut has_non_rc_raw_alloc = false;
+        for (name, res) in lookup.funcs {
+            let Ok(func) = res else {
+                has_fallback_fn = true;
+                continue;
+            };
+            if has_non_rc_raw_alloc {
+                continue;
+            }
+            let s = name.as_str();
+            if s.starts_with("alloc$rc$") || s.starts_with("alloc$sync$") {
+                continue;
+            }
+            if items
+                .get(&func.item)
+                .and_then(|e| e.standard)
+                .is_some_and(StandardOperation::is_typed_heap)
+            {
+                continue;
+            }
+            let Some(meta) = lookup.metadata(name) else {
+                continue;
+            };
+            let interns = resolver.callee_view(meta, lookup.delta(name));
+            let base_interns = interns.base_interns();
+            let calls_raw_alloc = func.blocks.iter().any(|blk| {
+                blk.all_ops().any(|op| match &op.kind {
+                    OpKind::Call { callee, .. } => is_direct_alloc_call(callee, base_interns),
+                    _ => false,
+                })
+            });
+            if calls_raw_alloc {
+                has_non_rc_raw_alloc = true;
+            }
+        }
+
+        // Proof 1: `fallback_fn_with_non_rc_raw_alloc` (mirrors `isolation/mod.rs`) forces
+        // `eff_non_rc_raw_alloc = true`, unconditionally disabling `native_vec_enabled()`.
+        if has_fallback_fn && has_non_rc_raw_alloc {
+            return Self {
+                all_native_vec_disabled: true,
+                disqualified_vec_tys: BTreeSet::new(),
+            };
+        }
+
+        let mut disqualified_vec_tys: BTreeSet<TypeId> = BTreeSet::new();
+
+        // Proof 2 & 3: collect per-type disqualified `Vec<T, Global>` types that are ALREADY
+        // internally accessed outside `NativeVec` hooks/drop-glues, OR produced by a
+        // `NativeVecFromRawParts` call whose pointer traces locally to a non-local `Deref`
+        // alongside non-RC raw allocations (mirrors `vec_from_raw.rs` `"deref of non-local pointer"`).
+        for (name, res) in lookup.funcs {
+            let Ok(func) = res else {
+                continue;
+            };
+            let Some(meta) = lookup.metadata(name) else {
+                continue;
+            };
+            let interns = resolver.callee_view(meta, lookup.delta(name));
+            let base_interns = interns.base_interns();
+            let table = &base_interns.types;
+
+            let is_vec_hook = items
+                .get(&func.item)
+                .and_then(|e| e.standard)
+                .is_some_and(StandardOperation::is_native_vec);
+            let is_drop = name.as_str().starts_with("core$ptr$drop_glue$");
+
+            if !is_vec_hook && !is_drop {
+                collect_direct_vec_internal_tys(
+                    func,
+                    table,
+                    base_interns,
+                    &mut disqualified_vec_tys,
+                );
+            }
+
+            if has_non_rc_raw_alloc {
+                collect_non_local_deref_vec_from_raw_tys(func, table, &mut disqualified_vec_tys);
+            }
+        }
+
+        if disqualified_vec_tys.is_empty() {
+            return Self {
+                all_native_vec_disabled: false,
+                disqualified_vec_tys,
+            };
+        }
+
+        // Mirror `analysis/heap/mod.rs::unowned_vec_conflict`: if any already-disqualified
+        // `Vec<T, Global>` crosses an unowned global `native_vec_enabled` consumer (`Const`,
+        // `Host`, `NativeMap`, or TypedArray `NativeVecAsMut*`), `analyze_heap` fails closed on
+        // global `native_vec_enabled() = false`.
+        let mut all_native_vec_disabled = false;
+        let check_by_val = |table: &TypeTable, ty: TypeId, disq: &BTreeSet<TypeId>| -> bool {
+            let mut hit = false;
+            table.visit_types(ty, TypeWalk::ByValue, &mut |cur| {
+                let p = table.peeled(cur);
+                if !hit && is_global_vec_ty(table, p) && disq.contains(&p) {
+                    hit = true;
+                }
+            });
+            hit
+        };
+
+        'outer: for (name, res) in lookup.funcs {
+            let Ok(func) = res else {
+                continue;
+            };
+            let Some(meta) = lookup.metadata(name) else {
+                continue;
+            };
+            let interns = resolver.callee_view(meta, lookup.delta(name));
+            let base_interns = interns.base_interns();
+            let table = &base_interns.types;
+
+            for block in &func.blocks {
+                for op in block.all_ops() {
+                    let hit = match &op.kind {
+                        OpKind::Const(_) | OpKind::NativeMap(_) => op
+                            .result
+                            .and_then(|r| func.ty(r))
+                            .is_some_and(|ty| check_by_val(table, ty, &disqualified_vec_tys)),
+                        OpKind::Host { args, .. }
+                        | OpKind::Call {
+                            semantic: CallSemantic::Host(_),
+                            args,
+                            ..
+                        } => {
+                            args.iter().any(|&a| {
+                                func.ty(a).is_some_and(|ty| {
+                                    check_by_val(table, ty, &disqualified_vec_tys)
+                                })
+                            }) || op
+                                .result
+                                .and_then(|r| func.ty(r))
+                                .is_some_and(|ty| check_by_val(table, ty, &disqualified_vec_tys))
+                        }
+                        OpKind::Call {
+                            semantic:
+                                CallSemantic::Standard(
+                                    StandardOperation::NativeVecAsMutSlice
+                                    | StandardOperation::NativeVecAsMutPtr,
+                                ),
+                            args,
+                            ..
+                        } => args.first().and_then(|&a0| func.ty(a0)).is_some_and(|ty| {
+                            let cand = value::pointee_of(table, table.peeled(ty)).unwrap_or(ty);
+                            let peeled = table.peeled(cand);
+                            disqualified_vec_tys.contains(&peeled)
+                                && global_vec_elem_ty(table, cand).is_some_and(|elem| {
+                                    native_vec_ta_kind(table, base_interns, elem).is_some()
+                                })
+                        }),
+                        _ => false,
+                    };
+                    if hit {
+                        all_native_vec_disabled = true;
+                        break 'outer;
+                    }
+                }
+            }
+        }
+
+        Self {
+            all_native_vec_disabled,
+            disqualified_vec_tys,
+        }
+    }
+
+    fn is_non_native_vec_slice_call(
+        &self,
+        caller: &Func,
+        caller_interns: &Interns,
+        args: &[ValueId],
+    ) -> bool {
+        if self.all_native_vec_disabled {
+            return true;
+        }
+        if self.disqualified_vec_tys.is_empty() {
+            return false;
+        }
+        let Some(&recv) = args.first() else {
+            return false;
+        };
+        let Some(recv_ty) = caller.ty(recv) else {
+            return false;
+        };
+        let table = &caller_interns.types;
+        let Some(pointee) = crate::lower::js::value::pointee_of(table, table.peeled(recv_ty))
+        else {
+            return false;
+        };
+        let peeled = table.peeled(pointee);
+        crate::analysis::heap::is_global_vec_ty(table, peeled)
+            && self.disqualified_vec_tys.contains(&peeled)
+    }
+}
+
+fn collect_direct_vec_internal_tys(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+    out: &mut BTreeSet<TypeId>,
+) {
+    use crate::analysis::heap::{is_direct_global_vec_ty, is_vec_len_field};
+    use crate::lower::js::value;
+    use mires_object::jir::types::TypeKind;
+
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::Field { base, field, .. } | OpKind::SetField { base, field, .. } => {
+                    if let Some(ty) = func.ty(*base) {
+                        if is_direct_global_vec_ty(table, ty)
+                            && !is_vec_len_field(table, interns, ty, *field)
+                        {
+                            out.insert(table.peeled(ty));
+                        }
+                    }
+                }
+                OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. } => {
+                    let Some(mut cur_ty) = func.root_ty(*root) else {
+                        continue;
+                    };
+                    for proj in path {
+                        match proj {
+                            Proj::Deref => {
+                                let Some(pt) = value::pointee_of(table, cur_ty) else {
+                                    break;
+                                };
+                                cur_ty = pt;
+                            }
+                            Proj::Field { field, ty } => {
+                                if is_direct_global_vec_ty(table, cur_ty)
+                                    && !is_vec_len_field(table, interns, cur_ty, *field)
+                                {
+                                    out.insert(table.peeled(cur_ty));
+                                }
+                                cur_ty = *ty;
+                            }
+                            Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                                cur_ty = match value::kind(table, cur_ty) {
+                                    Some(
+                                        TypeKind::Array { element, .. } | TypeKind::Slice(element),
+                                    ) => *element,
+                                    _ => break,
+                                };
+                            }
+                            Proj::Subslice { .. } | Proj::Downcast { .. } => {}
+                        }
+                    }
+                }
+                OpKind::Aggregate { ty, .. } if is_direct_global_vec_ty(table, *ty) => {
+                    out.insert(table.peeled(*ty));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Detects `NativeVecFromRawParts(ptr, ..)` sites whose pointer argument traces locally through
+/// pure forwarding ops (`Copy`/`Move`/`Cast`/`Field`) to an `OpKind::Deref(p)` where `p` is NOT a
+/// local `Cell`/`Value` borrow — guaranteeing `verify_vec_from_raw_parts_tier_a_only` disqualifies
+/// the resulting `Vec<T, Global>` type when non-RC raw allocations are reachable.
+fn collect_non_local_deref_vec_from_raw_tys(
+    func: &Func,
+    table: &TypeTable,
+    out: &mut BTreeSet<TypeId>,
+) {
+    let has_from_raw = func.blocks.iter().any(|b| {
+        b.all_ops().any(|op| {
+            matches!(
+                op.kind,
+                OpKind::Call {
+                    semantic: CallSemantic::Standard(StandardOperation::NativeVecFromRawParts),
+                    ..
+                }
+            )
+        })
+    });
+    if !has_from_raw {
+        return;
+    }
+
+    let n = func.values.len();
+    let mut def_op: Vec<Option<&crate::jir::repr::Op>> = vec![None; n];
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            if let Some(res) = op.result {
+                if let Some(slot) = def_op.get_mut(res.0 as usize) {
+                    *slot = Some(op);
+                }
+            }
+        }
+    }
+
+    let is_local_borrow = |mut p: ValueId| -> bool {
+        for _ in 0..8 {
+            let Some(op) = def_op.get(p.0 as usize).copied().flatten() else {
+                return false;
+            };
+            match &op.kind {
+                OpKind::Copy(s) | OpKind::Move(s) | OpKind::Cast { v: s, .. } => p = *s,
+                OpKind::BorrowView {
+                    root: Root::Cell(_) | Root::Value(_),
+                    path,
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Cell(_) | Root::Value(_),
+                    path,
+                    ..
+                } if path.is_empty() => return true,
+                _ => return false,
+            }
+        }
+        false
+    };
+
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            let OpKind::Call {
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecFromRawParts),
+                args,
+                ..
+            } = &op.kind
+            else {
+                continue;
+            };
+            let Some(&ptr_arg) = args.first() else {
+                continue;
+            };
+            let Some(res_ty) = op.result.and_then(|r| func.ty(r)) else {
+                continue;
+            };
+            let peeled = table.peeled(res_ty);
+            if !crate::analysis::heap::is_global_vec_ty(table, peeled) {
+                continue;
+            }
+            let mut cur = ptr_arg;
+            let mut hits_non_local_deref = false;
+            for _ in 0..16 {
+                let Some(def) = def_op.get(cur.0 as usize).copied().flatten() else {
+                    break;
+                };
+                match &def.kind {
+                    OpKind::Copy(s)
+                    | OpKind::Move(s)
+                    | OpKind::Cast { v: s, .. }
+                    | OpKind::Field { base: s, .. } => cur = *s,
+                    OpKind::Deref(p) => {
+                        if !is_local_borrow(*p) {
+                            hits_non_local_deref = true;
+                        }
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            if hits_non_local_deref {
+                out.insert(peeled);
+            }
+        }
+    }
+}
+
+/// True iff `callee_func` is the tiny 1-block pure `mires_vec_as_slice` / `mires_vec_as_mut_slice`
+/// body that projects `(v.buf.ptr(), v.len)` into `Intrinsic("aggregate_raw_ptr")`.
+fn callee_is_trivial_vec_as_slice_wrapper(
+    callee_func: &Func,
+    callee_interns: InternsView<'_>,
+) -> bool {
+    if callee_func.blocks.len() != 1 || callee_func.has_invoke() {
+        return false;
+    }
+    let block = &callee_func.blocks[RBlockId(0)];
+    if block.plain_ops.len() > 16 || !matches!(block.term, RTerm::Return(Some(_))) {
+        return false;
+    }
+    let mut has_agg_raw_ptr = false;
+    for op in &block.plain_ops {
+        match &op.kind {
+            OpKind::Deref(_)
+            | OpKind::Field { .. }
+            | OpKind::Copy(_)
+            | OpKind::Move(_)
+            | OpKind::Cast { .. }
+            | OpKind::BorrowView { .. }
+            | OpKind::RawView { .. }
+            | OpKind::SliceView { .. } => {}
+            OpKind::Intrinsic { name, .. }
+                if callee_interns.str(*name) == Some("aggregate_raw_ptr") =>
+            {
+                has_agg_raw_ptr = true;
+            }
+            _ => return false,
+        }
+    }
+    has_agg_raw_ptr
 }
 
 #[cfg(test)]
@@ -1020,6 +1654,10 @@ mod tests {
     use std::num::NonZeroU64;
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end mutual-SCC wrapper inlining and SliceContainsU8 protection fixture"
+    )]
     fn non_scc_caller_inlines_small_mutual_scc_wrapper_and_protects_slice_contains_u8() {
         const I32: TypeId = TypeId(1);
         const O: OriginId = OriginId(0);
@@ -1236,9 +1874,46 @@ mod tests {
             },
         );
         assert_eq!(
-            stats.applied, 2,
-            "external non-SCC caller should inline both calls to small mutual-SCC wrapper (declined={:?})",
+            stats.applied, 3,
+            "external non-SCC caller should inline both wrapper calls and eval_core should collapse eval_wrapper into direct self-recursion (declined={:?})",
             stats.declined
+        );
+        let eval_after = funcs[&e_name].as_ref().unwrap();
+        let eval_calls_wrapper = eval_after
+            .blocks
+            .iter()
+            .flat_map(|b| b.all_ops())
+            .filter(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::Call {
+                        callee: RCallee::Direct { item: id, .. },
+                        ..
+                    } if *id == item(2)
+                )
+            })
+            .count();
+        let eval_calls_self = eval_after
+            .blocks
+            .iter()
+            .flat_map(|b| b.all_ops())
+            .filter(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::Call {
+                        callee: RCallee::Direct { item: id, .. },
+                        ..
+                    } if *id == item(1)
+                )
+            })
+            .count();
+        assert_eq!(
+            eval_calls_wrapper, 0,
+            "eval_core should collapse small acyclic eval_wrapper"
+        );
+        assert_eq!(
+            eval_calls_self, 1,
+            "eval_core should become direct self-recursion after collapsing eval_wrapper"
         );
         let cmp_after = funcs[&c_name].as_ref().unwrap();
         let mut calls_wrapper = 0usize;
@@ -1272,6 +1947,362 @@ mod tests {
         assert_eq!(
             calls_contains, 1,
             "SliceContainsU8 must stay protected even under fat_str=true"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "self-contained SSA fixture verifying NativeVecAsSlice inline gating across enabled and disabled NativeVec modes"
+    )]
+    fn inlines_mires_vec_as_slice_only_when_native_vec_provably_disabled() {
+        use crate::jir::decline::Decline;
+        use crate::jir::types::{AdtKind, FieldDescriptor, FieldKey, PointerForm};
+        use crate::lower::js::host::{ItemEntry, ItemIndex};
+        use crate::opt::inline::{run_with_config, InlineConfig, Metadata};
+        use std::borrow::Cow;
+        use std::num::NonZeroU64;
+
+        const O: OriginId = OriginId(0);
+        const U32: TypeId = TypeId(1);
+        const VEC_U32: TypeId = TypeId(2);
+        const REF_VEC_U32: TypeId = TypeId(3);
+        const PTR_U32: TypeId = TypeId(4);
+        const SLICE_U32: TypeId = TypeId(5);
+        const REF_SLICE_U32: TypeId = TypeId(6);
+
+        let item = |n: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 9,
+                local_hash: n,
+            },
+            instantiation: 0,
+        };
+
+        let mut interns = Interns::new();
+        let f_buf = interns.intern_str("buf");
+        let f_len = interns.intern_str("len");
+        let s_agg_raw = interns.intern_str("aggregate_raw_ptr");
+        let s_as_slice = interns.intern_str("alloc$vec$mires_vec_as_slice$h1");
+        let s_raw_alloc = interns.intern_str("__rust_alloc");
+
+        interns.intern_type(TypeDescriptor {
+            id: U32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(U32),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: PTR_U32,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: U32,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Slot),
+                ..JsFacts::plain(PTR_U32)
+            },
+        });
+        let vec_name = interns.intern_str("Vec");
+        interns.intern_type(TypeDescriptor {
+            id: VEC_U32,
+            name: Some(vec_name),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 100,
+                },
+                args: vec![U32],
+                abi: crate::jir::types::NominalAbi::Rust,
+                boundary: crate::jir::types::PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: vec_name,
+                    fields: mires_object::index_vec::IndexVec::from(vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_buf),
+                            ty: PTR_U32,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(f_len),
+                            ty: U32,
+                            offset: 4,
+                        },
+                    ]),
+                    meta: crate::jir::types::StructMeta {
+                        candidate: crate::jir::types::StructCandidate::Vec(
+                            crate::jir::types::HeapAllocator::Global,
+                        ),
+                        ..Default::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(VEC_U32)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: REF_VEC_U32,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: VEC_U32,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Thin),
+                ..JsFacts::plain(REF_VEC_U32)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: SLICE_U32,
+            name: None,
+            kind: TypeKind::Slice(U32),
+            layout: LayoutFacts::unsized_layout(0, NonZeroU64::new(4).unwrap()),
+            js: JsFacts::plain(SLICE_U32),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: REF_SLICE_U32,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: SLICE_U32,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::FatSlice),
+                ..JsFacts::plain(REF_SLICE_U32)
+            },
+        });
+
+        let as_slice_sig = Signature {
+            arguments: vec![REF_VEC_U32],
+            result: REF_SLICE_U32,
+            abi: AbiSignature {
+                parameters: 1,
+                inline: InlineHint::Never,
+                ..AbiSignature::default()
+            },
+        };
+        let mut sb = FuncBuilder::new(item(1), as_slice_sig);
+        let p_vec = sb.param(REF_VEC_U32, O);
+        let deref_v = sb.op(FuncBuilder::ENTRY, OpKind::Deref(p_vec), VEC_U32, O);
+        let ptr_f = sb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Field {
+                base: deref_v,
+                variant: None,
+                field: 0,
+            },
+            PTR_U32,
+            O,
+        );
+        let len_f = sb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Field {
+                base: deref_v,
+                variant: None,
+                field: 1,
+            },
+            U32,
+            O,
+        );
+        let agg_raw = sb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Intrinsic {
+                name: s_agg_raw,
+                types: vec![SLICE_U32],
+                fallback: None,
+                args: vec![ptr_f, len_f],
+                track_caller: CallerLocation::None,
+            },
+            REF_SLICE_U32,
+            O,
+        );
+        sb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(agg_raw)));
+        let as_slice_func = sb.finish().into_verified::<PreAbi>(&interns.types).unwrap();
+
+        let caller_sig = Signature {
+            arguments: vec![REF_VEC_U32],
+            result: REF_SLICE_U32,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        };
+        let mut cb = FuncBuilder::new(item(2), caller_sig);
+        let cv = cb.param(REF_VEC_U32, O);
+        let sl = cb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(1),
+                    link_name: s_as_slice,
+                },
+                args: vec![cv],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeVecAsSlice),
+            },
+            REF_SLICE_U32,
+            O,
+        );
+        cb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(sl)));
+        let caller_func = cb.finish().into_verified::<PreAbi>(&interns.types).unwrap();
+
+        let alloc_sig = Signature {
+            arguments: vec![U32, U32],
+            result: PTR_U32,
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+        };
+        let mut ab = FuncBuilder::new(item(3), alloc_sig);
+        let a0 = ab.param(U32, O);
+        let a1 = ab.param(U32, O);
+        let p = ab.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Foreign {
+                    definition: DefinitionId {
+                        crate_id: 0,
+                        local_hash: 99,
+                    },
+                    symbol: s_raw_alloc,
+                },
+                args: vec![a0, a1],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            PTR_U32,
+            O,
+        );
+        ab.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(p)));
+        let raw_alloc_func = ab.finish().into_verified::<PreAbi>(&interns.types).unwrap();
+
+        let mut items = ItemIndex::new();
+        items.insert(
+            item(1),
+            ItemEntry {
+                name: "alloc$vec$mires_vec_as_slice$h1".to_owned(),
+                params: Some(1),
+                result: Some(REF_SLICE_U32),
+                arguments: vec![REF_VEC_U32],
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: Some(StandardOperation::NativeVecAsSlice),
+            },
+        );
+
+        let c_name = JsName::new("caller".to_owned());
+        let s_name = JsName::new("alloc$vec$mires_vec_as_slice$h1".to_owned());
+        let a_name = JsName::new("hashbrown$raw_alloc".to_owned());
+        let fb_name = JsName::new("fallback_fn".to_owned());
+
+        let run_case = |with_non_native_proof: bool| {
+            let mut funcs = BTreeMap::from([
+                (c_name.clone(), Ok(caller_func.clone())),
+                (s_name.clone(), Ok(as_slice_func.clone())),
+            ]);
+            if with_non_native_proof {
+                funcs.insert(a_name.clone(), Ok(raw_alloc_func.clone()));
+                funcs.insert(
+                    fb_name.clone(),
+                    Err(Decline::Proof(crate::decline::ProofDecline::Witness)),
+                );
+            }
+            let interns_map: BTreeMap<JsName, &Interns> =
+                funcs.keys().map(|name| (name.clone(), &interns)).collect();
+            let graph = callgraph::build(&funcs, &interns_map);
+            let mut metadata: BTreeMap<JsName, Metadata<'_>> = funcs
+                .keys()
+                .map(|name| {
+                    (
+                        name.clone(),
+                        Metadata {
+                            universe: &interns,
+                            interns: Cow::Borrowed(&interns),
+                            origins: None,
+                            header: None,
+                            summary: None,
+                        },
+                    )
+                })
+                .collect();
+            let sizes = BTreeMap::from([
+                (c_name.clone(), 200),
+                (s_name.clone(), 60),
+                (a_name.clone(), 60),
+            ]);
+            let stats = run_with_config(
+                &mut funcs,
+                &mut metadata,
+                InlineConfig {
+                    graph: &graph,
+                    items: &items,
+                    measure: &|name, func, _| {
+                        let calls = func
+                            .blocks
+                            .iter()
+                            .flat_map(|b| b.all_ops())
+                            .filter(|op| matches!(op.kind, OpKind::Call { .. }))
+                            .count() as u64;
+                        let base = if name == &c_name { 180 } else { 60 };
+                        Some((base + calls * 20, BTreeSet::new()))
+                    },
+                    sole_referrer: &|_, _| false,
+                    zombie_free: &|_| true,
+                    program_bytes: 20_000,
+                    sizes: &sizes,
+                    allow_std_post_repr: true,
+                    profile: Some(crate::opts::Profile::ReleaseSpeed),
+                    call_retargets: None,
+                    fat_str: false,
+                },
+            );
+            (stats, funcs[&c_name].as_ref().unwrap().clone())
+        };
+
+        // Case 1 (NativeVec active): `mires_vec_as_slice` MUST stay protected at semantic boundary!
+        let (stats_native, _) = run_case(false);
+        assert_eq!(
+            stats_native.applied, 0,
+            "NativeVec-active program must NOT inline mires_vec_as_slice (declined={:?})",
+            stats_native.declined
+        );
+        assert_eq!(
+            stats_native
+                .declined
+                .get("inline.semantic-boundary")
+                .copied()
+                .unwrap_or(0),
+            1
+        );
+
+        // Case 2 (NativeVec provably disabled via fallback_fn + non-RC raw alloc): MUST inline!
+        let (stats_non_native, caller_after) = run_case(true);
+        assert_eq!(
+            stats_non_native.applied, 1,
+            "provably non-NativeVec program must inline mires_vec_as_slice (declined={:?})",
+            stats_non_native.declined
+        );
+        assert!(
+            caller_after.blocks.iter().any(|b| {
+                b.all_ops().any(|op| {
+                    matches!(op.kind, OpKind::Intrinsic { name, .. } if interns.str(name) == Some("aggregate_raw_ptr"))
+                })
+            }),
+            "inlined caller must expose aggregate_raw_ptr directly"
         );
     }
 }

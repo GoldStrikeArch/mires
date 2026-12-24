@@ -10,9 +10,11 @@ use std::collections::BTreeMap;
 use mires_object::index_vec::IndexVec;
 use mires_object::jir::semantic::TypeId;
 use mires_object::jir::types::{
-    AdtKind, BoundaryKind, EnumRepr, FieldDescriptor, FieldIdx, IteratorIdentity, NominalAbi,
-    PinnedBoundary, SpecializedEnumRepr, TransparentField, TypeDescriptor, TypeKind, VariantIdx,
-    WireEnumRepr,
+    AdtKind, AllocatorIdentity, BoundaryKind, EnumRepr, EnumTagLayout, FieldDescriptor, FieldIdx,
+    IntRepr, IntWidth, IteratorIdentity, NominalAbi, PinnedBoundary, RepresentationCandidate,
+    SpecializedEnumRepr, TaggedIntPayloadKind, TaggedIntRepr, TaggedIntVariant, TransparentField,
+    TypeDescriptor, TypeKind, TypeofTag, TypeofUnionRepr, TypeofVariant, VariantIdx, WireEnumRepr,
+    MAX_TAGGED_INT_VARIANTS, MAX_TYPEOF_UNION_VARIANTS,
 };
 
 use crate::analysis::type_escape::{transparent_step, TypeCycleGuard, TypeEscapeAudit};
@@ -260,8 +262,8 @@ fn enforce_cast_pair_lockstep<U: TypeUniverse>(
     }
 }
 
-/// Candidate 2-variant enum eligible for bottom-up `NullNiche`, `SentinelNiche`, or `ErrBox`
-/// selection.
+/// Candidate enum eligible for bottom-up `NullNiche`, `SentinelNiche`, `ErrBox`, or
+/// `TypeofUnion` selection.
 enum PassBCandidate<K> {
     Niche {
         depth: u32,
@@ -285,12 +287,31 @@ enum PassBCandidate<K> {
         err_variant: VariantIdx,
         err_field: FieldIdx,
     },
+    TypeofUnion {
+        depth: u32,
+        key: K,
+        len: u8,
+        /// Per-variant sole non-ZST payload `(field_idx, field_ty)`, or `None` for all-ZST
+        /// (`TypeofTag::Null`) variants.
+        payloads: Box<[Option<(FieldIdx, TypeId)>; MAX_TYPEOF_UNION_VARIANTS]>,
+    },
+    TaggedInt {
+        depth: u32,
+        key: K,
+        len: u8,
+        /// Per-variant sole non-ZST payload `(field_idx, field_ty)`, or `None` for all-ZST unit
+        /// variants.
+        payloads: Box<[Option<(FieldIdx, TypeId)>; MAX_TAGGED_INT_VARIANTS]>,
+    },
 }
 
 impl<K: Copy> PassBCandidate<K> {
     fn sort_key(&self) -> (u32, K) {
         match *self {
-            Self::Niche { depth, key, .. } | Self::ErrBox { depth, key, .. } => (depth, key),
+            Self::Niche { depth, key, .. }
+            | Self::ErrBox { depth, key, .. }
+            | Self::TypeofUnion { depth, key, .. }
+            | Self::TaggedInt { depth, key, .. } => (depth, key),
         }
     }
 }
@@ -581,6 +602,60 @@ fn classify_pass_a_enums<U: TypeUniverse>(
                 }
             }
         }
+        if !fieldless
+            && desc.tag_key().is_none()
+            && (2..=MAX_TAGGED_INT_VARIANTS).contains(&variants.len())
+        {
+            let mut payloads = [None; MAX_TAGGED_INT_VARIANTS];
+            let mut eligible = true;
+            let mut null_count = 0u8;
+            let mut has_payload = false;
+            let mut max_depth = 0u32;
+            for (vi, v) in variants.iter().enumerate() {
+                if v.fields.iter().any(|f| u.is_uninhabited(f.ty)) {
+                    eligible = false;
+                    break;
+                }
+                if v.fields.iter().all(|f| u.is_zst(f.ty)) {
+                    null_count += 1;
+                    payloads[vi] = None;
+                } else if let Some((field_idx, payload_ty)) = u.single_non_zst_field(&v.fields) {
+                    if field_idx.as_u32() > u32::from(u16::MAX)
+                        || u.is_zst(payload_ty)
+                        || u.is_uninhabited(payload_ty)
+                    {
+                        eligible = false;
+                        break;
+                    }
+                    has_payload = true;
+                    max_depth = max_depth.max(u.transparent_enum_depth(payload_ty));
+                    payloads[vi] = Some((field_idx, payload_ty));
+                } else {
+                    eligible = false;
+                    break;
+                }
+            }
+            if eligible && has_payload {
+                if variants.len() <= MAX_TYPEOF_UNION_VARIANTS && null_count <= 1 {
+                    let mut tu_payloads = [None; MAX_TYPEOF_UNION_VARIANTS];
+                    tu_payloads[..variants.len()].copy_from_slice(&payloads[..variants.len()]);
+                    pass_b_candidates.push(PassBCandidate::TypeofUnion {
+                        depth: max_depth,
+                        key,
+                        len: variants.len() as u8,
+                        payloads: Box::new(tu_payloads),
+                    });
+                } else {
+                    pass_b_candidates.push(PassBCandidate::TaggedInt {
+                        depth: max_depth,
+                        key,
+                        len: variants.len() as u8,
+                        payloads: Box::new(payloads),
+                    });
+                }
+                continue;
+            }
+        }
         remaining_tag_enums.push((key, fieldless));
     }
 
@@ -612,7 +687,26 @@ fn resolve_pass_b_candidates<U: TypeUniverse>(
                 ..
             } => {
                 let is_vtable_concrete = u.is_vtable_concrete(key);
-                if some_field == FieldIdx(0)
+                if !single_inhabited_untagged
+                    && is_zero_niche_u32_candidate(
+                        u,
+                        key,
+                        none_variant,
+                        some_variant,
+                        some_field,
+                        payload_ty,
+                    )
+                {
+                    U::set_decision(
+                        decisions,
+                        key,
+                        SpecializedEnumRepr::ZeroNicheU32 {
+                            none_variant,
+                            some_variant,
+                            some_field,
+                        },
+                    );
+                } else if some_field == FieldIdx(0)
                     && !may_inhabit_null(u, payload_ty, decisions)
                     && (!is_vtable_concrete
                         || payload_is_non_object_primitive(u, payload_ty, decisions))
@@ -671,29 +765,646 @@ fn resolve_pass_b_candidates<U: TypeUniverse>(
                     remaining_tag_enums.push((key, false));
                 }
             }
+            PassBCandidate::TypeofUnion {
+                key, len, payloads, ..
+            } => {
+                let mut selected = None;
+                if !u.is_vtable_concrete(key) {
+                    let count = usize::from(len);
+                    let mut entries = [TypeofVariant::null(); MAX_TYPEOF_UNION_VARIANTS];
+                    let mut ok = true;
+                    for i in 0..count {
+                        match payloads[i] {
+                            None => entries[i] = TypeofVariant::null(),
+                            Some((field_idx, payload_ty)) => {
+                                let Some(tag) = classify_typeof_tag(u, payload_ty, decisions)
+                                else {
+                                    ok = false;
+                                    break;
+                                };
+                                let Some(tv) = TypeofVariant::payload(tag, field_idx) else {
+                                    ok = false;
+                                    break;
+                                };
+                                entries[i] = tv;
+                            }
+                        }
+                    }
+                    if ok {
+                        selected = TypeofUnionRepr::try_new(&entries[..count]);
+                    }
+                }
+                if let Some(repr) = selected {
+                    U::set_decision(decisions, key, SpecializedEnumRepr::TypeofUnion(repr));
+                } else if let Some(ti) =
+                    try_select_tagged_int(u, key, &payloads[..usize::from(len)], decisions)
+                {
+                    U::set_decision(decisions, key, SpecializedEnumRepr::TaggedInt(ti));
+                } else {
+                    remaining_tag_enums.push((key, false));
+                }
+            }
+            PassBCandidate::TaggedInt {
+                key, len, payloads, ..
+            } => {
+                if let Some(ti) =
+                    try_select_tagged_int(u, key, &payloads[..usize::from(len)], decisions)
+                {
+                    U::set_decision(decisions, key, SpecializedEnumRepr::TaggedInt(ti));
+                } else {
+                    remaining_tag_enums.push((key, false));
+                }
+            }
         }
     }
 }
 
-/// Populates `plan.decisions` and identifies deeply immutable `>=2`-variant
-/// `IntTag { fieldless: false }` / `ErrBox` enums so lowering can set `needs_clone = false`
-/// and hoist fieldless variants to shared singletons.
+/// Whether a 2-variant 1-ZST + 1-payload enum qualifies for raw-`0`
+/// [`SpecializedEnumRepr::ZeroNicheU32`]: rustc's `TagEncoding::Niche` proves `0` is exclusively
+/// the `none_variant` niche (`niche_start == 0`, `untagged_variant == some_variant`,
+/// `valid_range <= u32::MAX`) and `payload_ty` transparently peels to plain unsigned `u32`
+/// (`1..=u32::MAX`, e.g. `Option<NonZeroU32>` or `Option<Newtype(NonZeroU32)>`).
+fn is_zero_niche_u32_candidate<U: TypeUniverse>(
+    u: &U,
+    key: U::Key,
+    none_variant: VariantIdx,
+    some_variant: VariantIdx,
+    some_field: FieldIdx,
+    payload_ty: TypeId,
+) -> bool {
+    let desc = u.desc_by_key(key);
+    if desc.layout.size() != Some(4)
+        || desc.layout.needs_drop()
+        || desc.layout.has_own_drop()
+        || desc.js.crosses_transparent_union
+        || desc.tag_key().is_some()
+        || u.is_unsafe_cell(key)
+    {
+        return false;
+    }
+    let TypeKind::Adt {
+        kind:
+            AdtKind::Enum {
+                variants,
+                tag_layout: EnumTagLayout::Niche(niche),
+                ..
+            },
+        ..
+    } = &desc.kind
+    else {
+        return false;
+    };
+    if variants.len() != 2
+        || none_variant == some_variant
+        || niche.untagged_variant != some_variant
+        || niche.niche_start != 0
+        || niche.valid_range.0 > niche.valid_range.1
+        || niche.valid_range.1 > u128::from(u32::MAX)
+        || niche.niche_field.first() != Some(&some_field)
+    {
+        return false;
+    }
+    is_zero_niche_u32_payload(u, payload_ty)
+}
+
+fn is_zero_niche_u32_payload<U: TypeUniverse>(u: &U, mut ty: TypeId) -> bool {
+    let mut seen = TypeCycleGuard::default();
+    while seen.insert(ty) {
+        let Some(key) = u.key_of(ty) else {
+            return false;
+        };
+        let desc = u.desc_by_key(key);
+        if desc.boundary() != PinnedBoundary::None
+            || desc.boundary_kind() != BoundaryKind::None
+            || (desc.js.transparent.is_some() && u.is_host_boundary(key))
+            || desc.js.crosses_transparent_union
+            || desc.candidate().is_special_repr()
+            || desc.layout.needs_drop()
+            || desc.layout.has_own_drop()
+            || !desc.layout.is_sized()
+            || desc.layout.is_zst()
+            || u.is_unsafe_cell(key)
+        {
+            return false;
+        }
+        if let Some(next) = transparent_step(desc) {
+            ty = next;
+            continue;
+        }
+        return !desc.js.is_indirect
+            && !desc.js.needs_clone
+            && matches!(
+                desc.kind,
+                TypeKind::Integer {
+                    signed: false,
+                    width: IntWidth::W32,
+                }
+            );
+    }
+    false
+}
+
+/// Attempts to build a [`TaggedIntRepr`] for a closed-world internal `Copy` enum with `2..=16`
+/// inhabited variants where every variant is unit or carries one integer/bool/char/C-like-enum
+/// (`<= 32`-bit) payload.
+fn try_select_tagged_int<U: TypeUniverse>(
+    u: &U,
+    key: U::Key,
+    payloads: &[Option<(FieldIdx, TypeId)>],
+    decisions: &U::DecisionMap,
+) -> Option<TaggedIntRepr> {
+    let desc = u.desc_by_key(key);
+    if u.is_vtable_concrete(key)
+        || u.is_static_init(key)
+        || u.is_unsafe_cell(key)
+        || u.is_tagged_int_disqualified(key)
+        || desc.abi() != NominalAbi::Rust
+        || desc.boundary() != PinnedBoundary::None
+        || desc.boundary_kind() != BoundaryKind::None
+        || desc.layout.needs_drop()
+        || desc.layout.has_own_drop()
+        || !desc.layout.is_sized()
+        || desc.layout.is_zst()
+        || desc.js.crosses_transparent_union
+        || desc.tag_key().is_some()
+        || !(2..=MAX_TAGGED_INT_VARIANTS).contains(&payloads.len())
+    {
+        return None;
+    }
+    let mut entries = [TaggedIntVariant::unit(); MAX_TAGGED_INT_VARIANTS];
+    for (i, slot) in payloads.iter().enumerate() {
+        entries[i] = match *slot {
+            None => TaggedIntVariant::unit(),
+            Some((field_idx, payload_ty)) => {
+                let kind = classify_tagged_int_payload(u, payload_ty, decisions)?;
+                TaggedIntVariant::payload(kind, field_idx)?
+            }
+        };
+    }
+    TaggedIntRepr::try_new(&entries[..payloads.len()])
+}
+
+/// Classifies a single non-ZST payload `ty` into a [`TaggedIntPayloadKind`] (`<= 32`-bit
+/// integer, `bool`, `char`, `ZeroNicheU32`, or C-like `<= 32`-bit enum) by peeling transparent
+/// newtype/pattern wrappers. Fails closed on `u64`/`i64`/`u128`/`i128`/`f32`/`f64`, references,
+/// pointers, `Drop`, `UnsafeCell`, special containers, and host/boundary wrappers.
+fn classify_tagged_int_payload<U: TypeUniverse>(
+    u: &U,
+    mut ty: TypeId,
+    decisions: &U::DecisionMap,
+) -> Option<TaggedIntPayloadKind> {
+    let mut seen = TypeCycleGuard::default();
+    while seen.insert(ty) {
+        let key = u.key_of(ty)?;
+        let desc = u.desc_by_key(key);
+        if desc.boundary() != PinnedBoundary::None
+            || (desc.js.transparent.is_some() && u.is_host_boundary(key))
+            || desc.js.crosses_transparent_union
+            || desc.candidate().is_special_repr()
+            || desc.layout.needs_drop()
+            || desc.layout.has_own_drop()
+            || !desc.layout.is_sized()
+            || desc.layout.is_zst()
+            || u.is_unsafe_cell(key)
+        {
+            return None;
+        }
+        if let Some(next) = transparent_step(desc) {
+            if desc.boundary_kind() != BoundaryKind::None {
+                return None;
+            }
+            ty = next;
+            continue;
+        }
+        match &desc.kind {
+            TypeKind::Bool => {
+                return (desc.boundary_kind() == BoundaryKind::None
+                    && !desc.js.is_indirect
+                    && !desc.js.needs_clone)
+                    .then_some(TaggedIntPayloadKind::Bool);
+            }
+            TypeKind::Char => {
+                return (desc.boundary_kind() == BoundaryKind::None
+                    && !desc.js.is_indirect
+                    && !desc.js.needs_clone)
+                    .then_some(TaggedIntPayloadKind::Char);
+            }
+            TypeKind::Integer { signed, width } => {
+                if desc.boundary_kind() != BoundaryKind::None
+                    || desc.js.is_indirect
+                    || desc.js.needs_clone
+                {
+                    return None;
+                }
+                return match (signed, width) {
+                    (false, IntWidth::W8) => Some(TaggedIntPayloadKind::U8),
+                    (true, IntWidth::W8) => Some(TaggedIntPayloadKind::I8),
+                    (false, IntWidth::W16) => Some(TaggedIntPayloadKind::U16),
+                    (true, IntWidth::W16) => Some(TaggedIntPayloadKind::I16),
+                    (false, IntWidth::W32) => Some(TaggedIntPayloadKind::U32),
+                    (true, IntWidth::W32) => Some(TaggedIntPayloadKind::I32),
+                    (_, IntWidth::W64 | IntWidth::W128) => None,
+                };
+            }
+            TypeKind::Adt {
+                kind: AdtKind::Enum { variants, .. },
+                ..
+            } => {
+                return match u.effective_repr(key, desc, decisions) {
+                    Some(EnumRepr::Specialized(SpecializedEnumRepr::ZeroNicheU32 { .. })) => {
+                        matches!(
+                            desc.boundary_kind(),
+                            BoundaryKind::None | BoundaryKind::Option
+                        )
+                        .then_some(TaggedIntPayloadKind::U32)
+                    }
+                    Some(EnumRepr::Wire(WireEnumRepr::Number { width, signed })) => {
+                        if desc.boundary_kind() != BoundaryKind::None
+                            || desc.js.is_indirect
+                            || desc.js.needs_clone
+                        {
+                            return None;
+                        }
+                        match (signed, width) {
+                            (false, IntWidth::W8) => Some(TaggedIntPayloadKind::U8),
+                            (true, IntWidth::W8) => Some(TaggedIntPayloadKind::I8),
+                            (false, IntWidth::W16) => Some(TaggedIntPayloadKind::U16),
+                            (true, IntWidth::W16) => Some(TaggedIntPayloadKind::I16),
+                            (false, IntWidth::W32) => Some(TaggedIntPayloadKind::U32),
+                            (true, IntWidth::W32) => Some(TaggedIntPayloadKind::I32),
+                            (_, IntWidth::W64 | IntWidth::W128) => None,
+                        }
+                    }
+                    Some(EnumRepr::Specialized(SpecializedEnumRepr::IntTag {
+                        fieldless: true,
+                    })) => {
+                        if desc.boundary_kind() != BoundaryKind::None {
+                            return None;
+                        }
+                        if variants.len() <= usize::from(u8::MAX) + 1 {
+                            Some(TaggedIntPayloadKind::U8)
+                        } else if variants.len() <= usize::from(u16::MAX) + 1 {
+                            Some(TaggedIntPayloadKind::U16)
+                        } else if variants.len() <= u32::MAX as usize {
+                            Some(TaggedIntPayloadKind::U32)
+                        } else {
+                            None
+                        }
+                    }
+                    Some(
+                        EnumRepr::Wire(WireEnumRepr::Tag { .. } | WireEnumRepr::State)
+                        | EnumRepr::Specialized(
+                            SpecializedEnumRepr::IntTag { fieldless: false }
+                            | SpecializedEnumRepr::NullNiche { .. }
+                            | SpecializedEnumRepr::SentinelNiche { .. }
+                            | SpecializedEnumRepr::ErrBox { .. }
+                            | SpecializedEnumRepr::TypeofUnion(_)
+                            | SpecializedEnumRepr::TaggedInt(_),
+                        ),
+                    )
+                    | None => None,
+                };
+            }
+            TypeKind::Float(_)
+            | TypeKind::Str
+            | TypeKind::Never
+            | TypeKind::Tuple(_)
+            | TypeKind::Array { .. }
+            | TypeKind::Slice(_)
+            | TypeKind::Reference { .. }
+            | TypeKind::RawPointer { .. }
+            | TypeKind::Adt {
+                kind: AdtKind::Struct { .. } | AdtKind::Union { .. } | AdtKind::Opaque,
+                ..
+            }
+            | TypeKind::Pattern(_)
+            | TypeKind::Opaque
+            | TypeKind::FnDef { .. }
+            | TypeKind::FnPtr { .. }
+            | TypeKind::Dynamic { .. }
+            | TypeKind::Closure { .. }
+            | TypeKind::Coroutine(_)
+            | TypeKind::CoroutineClosure { .. }
+            | TypeKind::Foreign(_) => return None,
+        }
+    }
+    None
+}
+
+/// Classifies a single non-ZST payload `ty` into its guaranteed JS runtime `typeof` category,
+/// failing closed (`None`) whenever the payload could inhabit `null`, `undefined`, `BigInt`, a
+/// raw pointer/address, a host value, an unboxed guard, or multiple disjoint JS runtime tags.
+#[expect(
+    clippy::too_many_lines,
+    reason = "exhaustive JS runtime typeof domain classifier over all TypeKind and specialized enum variants"
+)]
+fn classify_typeof_tag<U: TypeUniverse>(
+    u: &U,
+    mut ty: TypeId,
+    decisions: &U::DecisionMap,
+) -> Option<TypeofTag> {
+    let mut seen = TypeCycleGuard::default();
+    while seen.insert(ty) {
+        let key = u.key_of(ty)?;
+        let desc = u.desc_by_key(key);
+        if desc.boundary() != PinnedBoundary::None
+            || (desc.js.transparent.is_some() && u.is_host_boundary(key))
+            || desc.js.crosses_transparent_union
+            || !desc.layout.is_sized()
+            || desc.layout.is_zst()
+        {
+            return None;
+        }
+        // Check `Rc`/`Arc`/`Box` BEFORE peeling their `transparent` newtype-erased pointer field,
+        // because raw pointers fail closed while live `Global` smart pointers are never null or
+        // dangling (except `Box<ZST>`).
+        match desc.candidate() {
+            RepresentationCandidate::Rc | RepresentationCandidate::Arc => {
+                if desc.abi() != NominalAbi::Rust
+                    || desc.allocator() != AllocatorIdentity::Global
+                    || desc.boundary_kind() != BoundaryKind::None
+                    || desc.js.is_indirect
+                    || desc.js.needs_clone
+                {
+                    return None;
+                }
+                let TypeKind::Adt { args, .. } = &desc.kind else {
+                    return None;
+                };
+                let &payload_ty = args.first()?;
+                let payload_peeled = u.peel(payload_ty);
+                let payload_desc = u.get(payload_peeled)?;
+                return match &payload_desc.kind {
+                    TypeKind::Str => Some(TypeofTag::StringOrObject),
+                    TypeKind::Slice(elem) if is_peeled_u16(u, *elem) => {
+                        Some(TypeofTag::StringOrObject)
+                    }
+                    TypeKind::Opaque | TypeKind::Foreign(_) | TypeKind::Never => None,
+                    TypeKind::Bool
+                    | TypeKind::Char
+                    | TypeKind::Integer { .. }
+                    | TypeKind::Float(_)
+                    | TypeKind::Tuple(_)
+                    | TypeKind::Array { .. }
+                    | TypeKind::Slice(_)
+                    | TypeKind::Reference { .. }
+                    | TypeKind::RawPointer { .. }
+                    | TypeKind::Adt { .. }
+                    | TypeKind::Pattern(_)
+                    | TypeKind::FnDef { .. }
+                    | TypeKind::FnPtr { .. }
+                    | TypeKind::Dynamic { .. }
+                    | TypeKind::Closure { .. }
+                    | TypeKind::Coroutine(_)
+                    | TypeKind::CoroutineClosure { .. } => Some(TypeofTag::Object),
+                };
+            }
+            RepresentationCandidate::Box => {
+                if desc.abi() != NominalAbi::Rust
+                    || desc.allocator() != AllocatorIdentity::Global
+                    || desc.js.needs_clone
+                {
+                    return None;
+                }
+                let TypeKind::Adt { args, .. } = &desc.kind else {
+                    return None;
+                };
+                let &payload_ty = args.first()?;
+                if u.is_zst(payload_ty) {
+                    // `Box<ZST>` uses a dangling alignment address (JS `number`).
+                    return None;
+                }
+                let payload_peeled = u.peel(payload_ty);
+                let payload_desc = u.get(payload_peeled)?;
+                return match &payload_desc.kind {
+                    TypeKind::Str => Some(TypeofTag::StringOrObject),
+                    TypeKind::Slice(elem) if is_peeled_u16(u, *elem) => {
+                        Some(TypeofTag::StringOrObject)
+                    }
+                    TypeKind::Opaque | TypeKind::Foreign(_) | TypeKind::Never => None,
+                    TypeKind::Bool
+                    | TypeKind::Char
+                    | TypeKind::Integer { .. }
+                    | TypeKind::Float(_)
+                    | TypeKind::Tuple(_)
+                    | TypeKind::Array { .. }
+                    | TypeKind::Slice(_)
+                    | TypeKind::Reference { .. }
+                    | TypeKind::RawPointer { .. }
+                    | TypeKind::Adt { .. }
+                    | TypeKind::Pattern(_)
+                    | TypeKind::FnDef { .. }
+                    | TypeKind::FnPtr { .. }
+                    | TypeKind::Dynamic { .. }
+                    | TypeKind::Closure { .. }
+                    | TypeKind::Coroutine(_)
+                    | TypeKind::CoroutineClosure { .. } => Some(TypeofTag::Object),
+                };
+            }
+            RepresentationCandidate::RefCellRef
+            | RepresentationCandidate::RefCellRefMut
+            | RepresentationCandidate::MutexGuard
+            | RepresentationCandidate::RwLockReadGuard
+            | RepresentationCandidate::RwLockWriteGuard => {
+                // `plan::rc_cell` (`cell_form`) can unbox guards directly to their inner carrier.
+                return None;
+            }
+            RepresentationCandidate::None
+            | RepresentationCandidate::Vec
+            | RepresentationCandidate::String
+            | RepresentationCandidate::BTreeMap
+            | RepresentationCandidate::StructuralEqEnum
+            | RepresentationCandidate::RefCell
+            | RepresentationCandidate::Mutex
+            | RepresentationCandidate::RwLock => {}
+        }
+        if let Some(next) = transparent_step(desc) {
+            ty = next;
+            continue;
+        }
+        match &desc.kind {
+            TypeKind::Pattern(base) => {
+                ty = *base;
+                continue;
+            }
+            TypeKind::Bool => {
+                return (!desc.js.is_indirect && !desc.js.needs_clone)
+                    .then_some(TypeofTag::Boolean);
+            }
+            TypeKind::Char | TypeKind::Float(_) => {
+                return (!desc.js.is_indirect && !desc.js.needs_clone).then_some(TypeofTag::Number);
+            }
+            TypeKind::Integer { width, .. } => {
+                return (width.int_repr() == IntRepr::Number
+                    && !desc.js.is_indirect
+                    && !desc.js.needs_clone)
+                    .then_some(TypeofTag::Number);
+            }
+            TypeKind::Reference { pointee, mutable } => {
+                if desc.js.is_indirect || desc.js.needs_clone {
+                    return None;
+                }
+                let pointee_peeled = u.peel(*pointee);
+                let pointee_desc = u.get(pointee_peeled)?;
+                return match &pointee_desc.kind {
+                    TypeKind::Str => Some(if *mutable {
+                        TypeofTag::Object
+                    } else {
+                        TypeofTag::StringOrObject
+                    }),
+                    TypeKind::Slice(elem) if !*mutable && is_peeled_u16(u, *elem) => {
+                        Some(TypeofTag::StringOrObject)
+                    }
+                    TypeKind::Opaque | TypeKind::Foreign(_) | TypeKind::Never => None,
+                    TypeKind::Bool
+                    | TypeKind::Char
+                    | TypeKind::Integer { .. }
+                    | TypeKind::Float(_)
+                    | TypeKind::Tuple(_)
+                    | TypeKind::Array { .. }
+                    | TypeKind::Slice(_)
+                    | TypeKind::Reference { .. }
+                    | TypeKind::RawPointer { .. }
+                    | TypeKind::Adt { .. }
+                    | TypeKind::Pattern(_)
+                    | TypeKind::FnDef { .. }
+                    | TypeKind::FnPtr { .. }
+                    | TypeKind::Dynamic { .. }
+                    | TypeKind::Closure { .. }
+                    | TypeKind::Coroutine(_)
+                    | TypeKind::CoroutineClosure { .. } => {
+                        (!u.is_zst(*pointee)).then_some(TypeofTag::Object)
+                    }
+                };
+            }
+            TypeKind::Tuple(_)
+            | TypeKind::Array { .. }
+            | TypeKind::Closure { .. }
+            | TypeKind::CoroutineClosure { .. } => {
+                return desc.js.is_indirect.then_some(TypeofTag::Object);
+            }
+            TypeKind::Adt {
+                kind: AdtKind::Struct { .. },
+                ..
+            } => {
+                let boundary_ok = matches!(
+                    desc.boundary_kind(),
+                    BoundaryKind::None
+                        | BoundaryKind::String
+                        | BoundaryKind::Vec
+                        | BoundaryKind::StdHashMap
+                        | BoundaryKind::BTreeMap
+                        | BoundaryKind::StdHashSet
+                        | BoundaryKind::BTreeSet
+                );
+                let cand_ok = matches!(
+                    desc.candidate(),
+                    RepresentationCandidate::None
+                        | RepresentationCandidate::String
+                        | RepresentationCandidate::Vec
+                        | RepresentationCandidate::BTreeMap
+                        | RepresentationCandidate::RefCell
+                        | RepresentationCandidate::Mutex
+                        | RepresentationCandidate::RwLock
+                );
+                return (desc.js.is_indirect && boundary_ok && cand_ok)
+                    .then_some(TypeofTag::Object);
+            }
+            TypeKind::Adt {
+                kind: AdtKind::Enum { .. },
+                ..
+            } => {
+                return match u.effective_repr(key, desc, decisions) {
+                    Some(EnumRepr::Wire(WireEnumRepr::Number { width, .. })) => (width.int_repr()
+                        == IntRepr::Number
+                        && !desc.js.is_indirect
+                        && !desc.js.needs_clone)
+                        .then_some(TypeofTag::Number),
+                    Some(EnumRepr::Wire(WireEnumRepr::Tag { fieldless: true })) => {
+                        (!desc.js.is_indirect && !desc.js.needs_clone).then_some(TypeofTag::String)
+                    }
+                    Some(EnumRepr::Specialized(
+                        SpecializedEnumRepr::IntTag { fieldless: true }
+                        | SpecializedEnumRepr::ZeroNicheU32 { .. }
+                        | SpecializedEnumRepr::TaggedInt(_),
+                    )) => Some(TypeofTag::Number),
+                    Some(
+                        EnumRepr::Wire(
+                            WireEnumRepr::Tag { fieldless: false } | WireEnumRepr::State,
+                        )
+                        | EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: false }),
+                    ) => desc.js.is_indirect.then_some(TypeofTag::Object),
+                    Some(EnumRepr::Specialized(
+                        SpecializedEnumRepr::NullNiche { .. }
+                        | SpecializedEnumRepr::SentinelNiche { .. }
+                        | SpecializedEnumRepr::ErrBox { .. }
+                        | SpecializedEnumRepr::TypeofUnion(_),
+                    ))
+                    | None => None,
+                };
+            }
+            TypeKind::Adt {
+                kind: AdtKind::Union { .. } | AdtKind::Opaque,
+                ..
+            }
+            | TypeKind::RawPointer { .. }
+            | TypeKind::Str
+            | TypeKind::Never
+            | TypeKind::Slice(_)
+            | TypeKind::Opaque
+            | TypeKind::FnDef { .. }
+            | TypeKind::FnPtr { .. }
+            | TypeKind::Dynamic { .. }
+            | TypeKind::Coroutine(_)
+            | TypeKind::Foreign(_) => return None,
+        }
+    }
+    None
+}
+
+fn is_peeled_u16<U: TypeUniverse>(u: &U, ty: TypeId) -> bool {
+    let peeled = u.peel(ty);
+    matches!(
+        u.get(peeled).map(|d| &d.kind),
+        Some(TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W16,
+        })
+    )
+}
+
+/// Coinductive kind for deep-immutability analysis (`needs_clone = false`).
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum DeepImmutableKind {
+    Enum,
+    StructOrTuple,
+}
+
+/// Populates `plan.decisions` and coinductively identifies deeply immutable:
+/// - `>=2`-variant `IntTag { fieldless: false }` / `ErrBox` enums (`plan.immutable_int_tag_enums`),
+/// - internal non-boundary, non-ZST, non-`Drop` structs and tuples (`plan.immutable_structs`),
+///
+/// so lowering can set `needs_clone = false`, share references instead of shallow-copying, and
+/// hoist fieldless enum variants to shared singletons.
 fn materialize_plan_and_immutability<U: TypeUniverse>(
     u: &U,
     decisions: &U::DecisionMap,
     plan: &mut EnumReprPlan,
 ) {
+    let mut cands: BTreeMap<TypeId, (U::Key, DeepImmutableKind)> = BTreeMap::new();
+
     u.for_each_decision(decisions, |key, id, repr| {
         plan.decisions.insert(id, repr);
         if !matches!(
             repr,
             SpecializedEnumRepr::IntTag { fieldless: false } | SpecializedEnumRepr::ErrBox { .. }
         ) || u.is_mutated(key)
+            || u.is_unsafe_cell(key)
         {
             return;
         }
         let desc = u.desc_by_key(key);
-        if desc.layout.needs_drop() || desc.tag_key().is_some() {
+        if desc.layout.needs_drop() || desc.layout.has_own_drop() || desc.tag_key().is_some() {
             return;
         }
         let TypeKind::Adt {
@@ -706,25 +1417,184 @@ fn materialize_plan_and_immutability<U: TypeUniverse>(
         if variants.len() < 2 {
             return;
         }
-        let all_payloads_immutable = variants.iter().all(|v| {
-            v.fields
-                .iter()
-                .all(|f| u.is_zst(f.ty) || effective_direct_immutable(u, f.ty, decisions))
-        });
-        if all_payloads_immutable {
-            plan.immutable_int_tag_enums.insert(id);
+        cands.insert(id, (key, DeepImmutableKind::Enum));
+    });
+
+    u.for_each_key(|key| {
+        let id = u.type_id(key);
+        let desc = u.desc_by_key(key);
+        if !desc.js.needs_clone
+            || desc.js.transparent.is_some()
+            || desc.js.peeled != id
+            || desc.js.crosses_transparent_union
+            || desc.js.unsized_tail().is_some()
+            || !desc.layout.is_sized()
+            || desc.layout.is_zst()
+            || desc.layout.needs_drop()
+            || desc.layout.has_own_drop()
+            || u.is_enum_pinned(key)
+            || u.is_mutated(key)
+            || u.is_unsafe_cell(key)
+            || desc.abi() != NominalAbi::Rust
+            || desc.boundary() != PinnedBoundary::None
+            || desc.boundary_kind() != BoundaryKind::None
+            || desc.candidate().is_special_repr()
+            || desc.iterator() != IteratorIdentity::None
+            || desc.tag_key().is_some()
+            || u.is_uninhabited(id)
+        {
+            return;
+        }
+        let is_non_empty_struct_or_tuple = match &desc.kind {
+            TypeKind::Adt {
+                kind: AdtKind::Struct { fields, .. },
+                ..
+            } => !fields.is_empty(),
+            TypeKind::Tuple(elems) => !elems.is_empty(),
+            TypeKind::Adt {
+                kind: AdtKind::Enum { .. } | AdtKind::Union { .. } | AdtKind::Opaque,
+                ..
+            }
+            | TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float(_)
+            | TypeKind::Str
+            | TypeKind::Never
+            | TypeKind::Array { .. }
+            | TypeKind::Slice(_)
+            | TypeKind::Reference { .. }
+            | TypeKind::RawPointer { .. }
+            | TypeKind::Pattern(_)
+            | TypeKind::Opaque
+            | TypeKind::FnDef { .. }
+            | TypeKind::FnPtr { .. }
+            | TypeKind::Dynamic { .. }
+            | TypeKind::Closure { .. }
+            | TypeKind::Coroutine(_)
+            | TypeKind::CoroutineClosure { .. }
+            | TypeKind::Foreign(_) => false,
+        };
+        if is_non_empty_struct_or_tuple {
+            cands.insert(id, (key, DeepImmutableKind::StructOrTuple));
         }
     });
+
+    // Coinductive greatest-fixed-point pruning: keep only candidates whose every non-ZST field is
+    // deeply immutable (either a direct immutable primitive/ref, a niche over one, or another
+    // surviving candidate in `cands`).
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let to_remove: Vec<TypeId> = cands
+            .iter()
+            .filter_map(|(&id, &(key, kind))| {
+                let desc = u.desc_by_key(key);
+                let ok = match kind {
+                    DeepImmutableKind::Enum => match &desc.kind {
+                        TypeKind::Adt {
+                            kind: AdtKind::Enum { variants, .. },
+                            ..
+                        } => variants.iter().all(|v| {
+                            v.fields.iter().all(|f| {
+                                u.is_zst(f.ty)
+                                    || effective_deeply_immutable(u, f.ty, decisions, &cands)
+                            })
+                        }),
+                        TypeKind::Adt {
+                            kind: AdtKind::Struct { .. } | AdtKind::Union { .. } | AdtKind::Opaque,
+                            ..
+                        }
+                        | TypeKind::Bool
+                        | TypeKind::Char
+                        | TypeKind::Integer { .. }
+                        | TypeKind::Float(_)
+                        | TypeKind::Str
+                        | TypeKind::Never
+                        | TypeKind::Tuple(_)
+                        | TypeKind::Array { .. }
+                        | TypeKind::Slice(_)
+                        | TypeKind::Reference { .. }
+                        | TypeKind::RawPointer { .. }
+                        | TypeKind::Pattern(_)
+                        | TypeKind::Opaque
+                        | TypeKind::FnDef { .. }
+                        | TypeKind::FnPtr { .. }
+                        | TypeKind::Dynamic { .. }
+                        | TypeKind::Closure { .. }
+                        | TypeKind::Coroutine(_)
+                        | TypeKind::CoroutineClosure { .. }
+                        | TypeKind::Foreign(_) => false,
+                    },
+                    DeepImmutableKind::StructOrTuple => match &desc.kind {
+                        TypeKind::Adt {
+                            kind: AdtKind::Struct { fields, .. },
+                            ..
+                        } => fields.iter().all(|f| {
+                            u.is_zst(f.ty) || effective_deeply_immutable(u, f.ty, decisions, &cands)
+                        }),
+                        TypeKind::Tuple(elems) => elems.iter().all(|&et| {
+                            u.is_zst(et) || effective_deeply_immutable(u, et, decisions, &cands)
+                        }),
+                        TypeKind::Adt {
+                            kind: AdtKind::Enum { .. } | AdtKind::Union { .. } | AdtKind::Opaque,
+                            ..
+                        }
+                        | TypeKind::Bool
+                        | TypeKind::Char
+                        | TypeKind::Integer { .. }
+                        | TypeKind::Float(_)
+                        | TypeKind::Str
+                        | TypeKind::Never
+                        | TypeKind::Array { .. }
+                        | TypeKind::Slice(_)
+                        | TypeKind::Reference { .. }
+                        | TypeKind::RawPointer { .. }
+                        | TypeKind::Pattern(_)
+                        | TypeKind::Opaque
+                        | TypeKind::FnDef { .. }
+                        | TypeKind::FnPtr { .. }
+                        | TypeKind::Dynamic { .. }
+                        | TypeKind::Closure { .. }
+                        | TypeKind::Coroutine(_)
+                        | TypeKind::CoroutineClosure { .. }
+                        | TypeKind::Foreign(_) => false,
+                    },
+                };
+                (!ok).then_some(id)
+            })
+            .collect();
+        if !to_remove.is_empty() {
+            changed = true;
+            for id in to_remove {
+                cands.remove(&id);
+            }
+        }
+    }
+
+    for (id, (_, kind)) in cands {
+        match kind {
+            DeepImmutableKind::Enum => {
+                plan.immutable_int_tag_enums.insert(id);
+            }
+            DeepImmutableKind::StructOrTuple => {
+                plan.immutable_structs.insert(id);
+            }
+        }
+    }
 }
 
-/// JS primitive values (`u32`, `f64`, `bool`, `char`, `IntTag { fieldless: true }`,
-/// `NullNiche`/`SentinelNiche` over those, non-fat `&T`) are immutable by value even if the
-/// same primitive type appears as a field of some other `&mut`-borrowed struct/enum, whereas
-/// `UnsafeCell` wrappers along any transparent chain are always rejected.
-fn effective_direct_immutable<U: TypeUniverse>(
+/// Whether `cur` is deeply immutable given the current coinductive candidate set `cands`.
+///
+/// JS primitive values (`u32`, `f64`, `bool`, `char`, fieldless enums, `NullNiche`/`SentinelNiche`
+/// over deeply immutable payloads, non-fat `&T`) are immutable by value even if the same primitive
+/// type appears as a field of some other `&mut`-borrowed aggregate, whereas `UnsafeCell` wrappers
+/// and `crosses_transparent_union` along any transparent chain are always rejected.
+fn effective_deeply_immutable<U: TypeUniverse>(
     u: &U,
     mut cur: TypeId,
     decisions: &U::DecisionMap,
+    cands: &BTreeMap<TypeId, (U::Key, DeepImmutableKind)>,
 ) -> bool {
     let mut seen = TypeCycleGuard::default();
     while seen.insert(cur) {
@@ -738,14 +1608,27 @@ fn effective_direct_immutable<U: TypeUniverse>(
         if d.layout.is_zst() {
             return true;
         }
+        if d.js.crosses_transparent_union {
+            return false;
+        }
         if let Some(next) = transparent_step(d) {
             cur = next;
             continue;
         }
+        if cands.contains_key(&cur) {
+            return true;
+        }
         match u.effective_repr(key, d, decisions) {
-            Some(EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: true })) => {
-                return true
+            Some(EnumRepr::Specialized(
+                SpecializedEnumRepr::IntTag { fieldless: true }
+                | SpecializedEnumRepr::ZeroNicheU32 { .. }
+                | SpecializedEnumRepr::TaggedInt(_),
+            )) => {
+                return true;
             }
+            Some(EnumRepr::Wire(
+                WireEnumRepr::Number { .. } | WireEnumRepr::Tag { fieldless: true },
+            )) => return !d.js.is_indirect && !d.js.needs_clone,
             Some(EnumRepr::Specialized(SpecializedEnumRepr::NullNiche {
                 some_variant, ..
             })) => {
@@ -783,7 +1666,35 @@ fn effective_direct_immutable<U: TypeUniverse>(
                 cur = f.ty;
                 continue;
             }
-            _ => {
+            Some(EnumRepr::Specialized(SpecializedEnumRepr::TypeofUnion(tu))) => {
+                let TypeKind::Adt {
+                    kind: AdtKind::Enum { variants, .. },
+                    ..
+                } = &d.kind
+                else {
+                    return false;
+                };
+                return tu.variants().iter().enumerate().all(|(vi, tv)| {
+                    let Some(fi) = tv.field_idx() else {
+                        return true;
+                    };
+                    let Some(f) = variants
+                        .get(VariantIdx(vi as u32))
+                        .and_then(|v| v.fields.get(fi))
+                    else {
+                        return false;
+                    };
+                    effective_deeply_immutable(u, f.ty, decisions, cands)
+                });
+            }
+            Some(
+                EnumRepr::Specialized(
+                    SpecializedEnumRepr::IntTag { fieldless: false }
+                    | SpecializedEnumRepr::ErrBox { .. },
+                )
+                | EnumRepr::Wire(WireEnumRepr::Tag { fieldless: false } | WireEnumRepr::State),
+            ) => return false,
+            None => {
                 return !d.js.is_indirect
                     && !d.js.needs_clone
                     && matches!(
@@ -883,7 +1794,15 @@ fn may_inhabit_null<U: TypeUniverse>(u: &U, mut ty: TypeId, decisions: &U::Decis
                 ty = ok_ty;
                 continue;
             }
-            _ => {}
+            Some(SpecializedEnumRepr::TypeofUnion(tu)) => {
+                return tu.has_null();
+            }
+            Some(
+                SpecializedEnumRepr::IntTag { .. }
+                | SpecializedEnumRepr::ZeroNicheU32 { .. }
+                | SpecializedEnumRepr::TaggedInt(_),
+            )
+            | None => {}
         }
         if let Some(next) = transparent_step(desc) {
             ty = next;
@@ -916,10 +1835,24 @@ fn payload_is_non_object_primitive<U: TypeUniverse>(
             u.effective_repr(key, desc, decisions),
             Some(
                 EnumRepr::Wire(WireEnumRepr::Number { .. } | WireEnumRepr::Tag { fieldless: true })
-                    | EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: true })
+                    | EnumRepr::Specialized(
+                        SpecializedEnumRepr::IntTag { fieldless: true }
+                            | SpecializedEnumRepr::ZeroNicheU32 { .. }
+                            | SpecializedEnumRepr::TaggedInt(_)
+                    )
             )
         ) {
             return true;
+        }
+        if let Some(EnumRepr::Specialized(SpecializedEnumRepr::TypeofUnion(tu))) =
+            u.effective_repr(key, desc, decisions)
+        {
+            return tu.variants().iter().all(|tv| {
+                matches!(
+                    tv.tag,
+                    TypeofTag::Boolean | TypeofTag::Number | TypeofTag::String
+                )
+            });
         }
         return !desc.js.is_indirect
             && matches!(
@@ -999,7 +1932,36 @@ fn may_inhabit_sentinel_none<U: TypeUniverse>(
                 ty = ok_ty;
                 continue;
             }
-            _ => {}
+            Some(EnumRepr::Specialized(SpecializedEnumRepr::TypeofUnion(tu))) => {
+                let TypeKind::Adt {
+                    kind: AdtKind::Enum { variants, .. },
+                    ..
+                } = &desc.kind
+                else {
+                    return true;
+                };
+                return tu.variants().iter().enumerate().any(|(vi, tv)| {
+                    let Some(fi) = tv.field_idx() else {
+                        return false;
+                    };
+                    let Some(f) = variants
+                        .get(VariantIdx(vi as u32))
+                        .and_then(|v| v.fields.get(fi))
+                    else {
+                        return true;
+                    };
+                    may_inhabit_sentinel_none(u, f.ty, decisions)
+                });
+            }
+            Some(
+                EnumRepr::Wire(_)
+                | EnumRepr::Specialized(
+                    SpecializedEnumRepr::IntTag { .. }
+                    | SpecializedEnumRepr::ZeroNicheU32 { .. }
+                    | SpecializedEnumRepr::TaggedInt(_),
+                ),
+            )
+            | None => {}
         }
         if let Some(next) = transparent_step(desc) {
             ty = next;
@@ -1083,7 +2045,36 @@ fn may_inhabit_err_box<U: TypeUniverse>(u: &U, mut ty: TypeId, decisions: &U::De
                 ty = payload_ty;
                 continue;
             }
-            _ => {}
+            Some(EnumRepr::Specialized(SpecializedEnumRepr::TypeofUnion(tu))) => {
+                let TypeKind::Adt {
+                    kind: AdtKind::Enum { variants, .. },
+                    ..
+                } = &desc.kind
+                else {
+                    return true;
+                };
+                return tu.variants().iter().enumerate().any(|(vi, tv)| {
+                    let Some(fi) = tv.field_idx() else {
+                        return false;
+                    };
+                    let Some(f) = variants
+                        .get(VariantIdx(vi as u32))
+                        .and_then(|v| v.fields.get(fi))
+                    else {
+                        return true;
+                    };
+                    may_inhabit_err_box(u, f.ty, decisions)
+                });
+            }
+            Some(
+                EnumRepr::Wire(_)
+                | EnumRepr::Specialized(
+                    SpecializedEnumRepr::IntTag { .. }
+                    | SpecializedEnumRepr::ZeroNicheU32 { .. }
+                    | SpecializedEnumRepr::TaggedInt(_),
+                ),
+            )
+            | None => {}
         }
         if let Some(next) = transparent_step(desc) {
             ty = next;
@@ -1162,7 +2153,11 @@ fn ok_payload_is_monomorphic_for_err_box<U: TypeUniverse>(
                         EnumRepr::Wire(
                             WireEnumRepr::Number { .. } | WireEnumRepr::Tag { fieldless: true },
                         )
-                        | EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: true }),
+                        | EnumRepr::Specialized(
+                            SpecializedEnumRepr::IntTag { fieldless: true }
+                            | SpecializedEnumRepr::ZeroNicheU32 { .. }
+                            | SpecializedEnumRepr::TaggedInt(_),
+                        ),
                     ) => return true,
                     Some(EnumRepr::Specialized(SpecializedEnumRepr::NullNiche {
                         some_variant,
@@ -1207,6 +2202,20 @@ fn ok_payload_is_monomorphic_for_err_box<U: TypeUniverse>(
                         };
                         ty = ok_ty;
                         continue;
+                    }
+                    Some(EnumRepr::Specialized(SpecializedEnumRepr::TypeofUnion(tu))) => {
+                        if let Some((obj_v, obj_f)) = tu.object_variant() {
+                            let Some(obj_ty) = variants
+                                .get(obj_v)
+                                .and_then(|v| v.fields.get(obj_f))
+                                .map(|f| f.ty)
+                            else {
+                                return false;
+                            };
+                            ty = obj_ty;
+                            continue;
+                        }
+                        return true;
                     }
                     Some(EnumRepr::Wire(WireEnumRepr::State)) => return false,
                     Some(

@@ -249,6 +249,8 @@ fn is_handle_passthrough_intrinsic(intr: HostIntrinsic) -> bool {
             | HostIntrinsic::Read
             | HostIntrinsic::RawToJs
             | HostIntrinsic::RawFromJs
+            | HostIntrinsic::OpaqueToJs
+            | HostIntrinsic::OpaqueFromJs
     )
 }
 
@@ -1256,7 +1258,8 @@ fn collect_mutable_box_adt_defs(
                         | HostIntrinsic::ArrLit
                         | HostIntrinsic::PropGet
                         | HostIntrinsic::SlotGet
-                        | HostIntrinsic::RawToJs,
+                        | HostIntrinsic::RawToJs
+                        | HostIntrinsic::OpaqueToJs,
                     ) => true,
                     None => {
                         is_memo_cache_alloc(op, interns).is_some()
@@ -1999,9 +2002,11 @@ fn collect_entry_param_unpacked(
                         ..
                     } => cell_derived[*c],
                     OpKind::Call { args, .. } => match call_host_intrinsic(op, interns) {
-                        Some(HostIntrinsic::RawFromJs | HostIntrinsic::Read) if args.len() == 1 => {
-                            derived[args[0]]
-                        }
+                        Some(
+                            HostIntrinsic::OpaqueFromJs
+                            | HostIntrinsic::RawFromJs
+                            | HostIntrinsic::Read,
+                        ) if args.len() == 1 => derived[args[0]],
                         Some(HostIntrinsic::PropGet | HostIntrinsic::SlotGet)
                             if args.len() == 2 =>
                         {

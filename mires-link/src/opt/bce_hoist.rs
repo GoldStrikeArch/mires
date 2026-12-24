@@ -326,19 +326,22 @@ fn version_one_loop(
         return false;
     }
 
-    let func = func.raw_mut();
+    // Clone `func` into a speculative `trial` so a versioned loop that fails to eliminate any
+    // additional bounds check in `fast_loop` (compared to `slow_loop`) can be rolled back cleanly
+    // without leaving LCSSA parameters, duplicate blocks, or dirtying `FuncMut`.
+    let mut trial = func.as_func().clone();
 
     // Step 1: Apply LCSSA exit block params on external exit blocks before cloning so both the
     // original slow loop and the cloned fast loop pass matching exit arguments.
-    apply_lcssa_plan(func, loop_blocks, &lcssa_plan);
+    apply_lcssa_plan(&mut trial, loop_blocks, &lcssa_plan);
 
     // Step 2: Allocate cloned blocks and cloned SSA values for `fast_loop`.
     let ordered_loop_blocks: Vec<RBlockId> = loop_blocks.iter().copied().collect();
     let mut slow_to_fast_blk: BTreeMap<RBlockId, RBlockId> = BTreeMap::new();
     let mut block_pairs: Vec<(RBlockId, RBlockId)> = Vec::with_capacity(ordered_loop_blocks.len());
     for &slow_b in &ordered_loop_blocks {
-        let fast_b = RBlockId(func.blocks.len() as u32);
-        func.blocks.push(RBlock {
+        let fast_b = RBlockId(trial.blocks.len() as u32);
+        trial.blocks.push(RBlock {
             params: Vec::new(),
             plain_ops: Vec::new(),
             term: RTerm::Unreachable,
@@ -349,19 +352,19 @@ fn version_one_loop(
 
     let mut slow_to_fast_val: BTreeMap<ValueId, ValueId> = BTreeMap::new();
     for &slow_b in &ordered_loop_blocks {
-        let params = func.blocks[slow_b].params.clone();
+        let params = trial.blocks[slow_b].params.clone();
         for pv in params {
-            let def = func.values[pv];
-            let nv = func.values.push(def);
+            let def = trial.values[pv];
+            let nv = trial.values.push(def);
             slow_to_fast_val.insert(pv, nv);
         }
-        let op_results: Vec<ValueId> = func.blocks[slow_b]
+        let op_results: Vec<ValueId> = trial.blocks[slow_b]
             .all_ops()
             .filter_map(|op| op.result)
             .collect();
         for rv in op_results {
-            let def = func.values[rv];
-            let nv = func.values.push(def);
+            let def = trial.values[rv];
+            let nv = trial.values.push(def);
             slow_to_fast_val.insert(rv, nv);
         }
     }
@@ -379,7 +382,7 @@ fn version_one_loop(
     };
     for &slow_b in &ordered_loop_blocks {
         let fast_b = slow_to_fast_blk[&slow_b];
-        let mut cloned = func.blocks[slow_b].clone();
+        let mut cloned = trial.blocks[slow_b].clone();
         for p in &mut cloned.params {
             remap_val(p);
         }
@@ -397,7 +400,7 @@ fn version_one_loop(
         }
         cloned.term.visit_values_mut(remap_val);
         cloned.term.targets_mut(remap_blk);
-        func.blocks[fast_b] = cloned;
+        trial.blocks[fast_b] = cloned;
     }
 
     let fast_header = slow_to_fast_blk[&header];
@@ -406,15 +409,15 @@ fn version_one_loop(
     // short-circuiting pure guard chain. Giving `fast_entry` a sole predecessor (`guard_{k-1}`)
     // lets `range/facts.rs` extract the final guard's `Site::Edge` fact and expose all `k` facts
     // in `term_facts(fast_entry)` on the loop entry edge.
-    let fast_entry = RBlockId(func.blocks.len() as u32);
-    func.blocks.push(RBlock {
+    let fast_entry = RBlockId(trial.blocks.len() as u32);
+    trial.blocks.push(RBlock {
         params: Vec::new(),
         plain_ops: Vec::new(),
         term: RTerm::Goto(BlockTarget::new(fast_header, init_args.clone())),
     });
 
-    let slow_entry = RBlockId(func.blocks.len() as u32);
-    func.blocks.push(RBlock {
+    let slow_entry = RBlockId(trial.blocks.len() as u32);
+    trial.blocks.push(RBlock {
         params: Vec::new(),
         plain_ops: Vec::new(),
         term: RTerm::Goto(BlockTarget::new(header, init_args)),
@@ -422,8 +425,8 @@ fn version_one_loop(
 
     let mut guard_blocks: Vec<RBlockId> = Vec::with_capacity(preconds.len());
     for _ in 0..preconds.len() {
-        let gb = RBlockId(func.blocks.len() as u32);
-        func.blocks.push(RBlock {
+        let gb = RBlockId(trial.blocks.len() as u32);
+        trial.blocks.push(RBlock {
             params: Vec::new(),
             plain_ops: Vec::new(),
             term: RTerm::Unreachable,
@@ -437,7 +440,7 @@ fn version_one_loop(
         let lhs_v = match pc.lhs {
             PrecondOperand::Val(v) => v,
             PrecondOperand::Const(bits) => {
-                let cv = func.values.push(ValueDef {
+                let cv = trial.values.push(ValueDef {
                     ty: pc.int_ty,
                     origin: guard_origin,
                     carrier: Carrier::Baseline,
@@ -456,7 +459,7 @@ fn version_one_loop(
         let rhs_v = match pc.rhs {
             PrecondOperand::Val(v) => v,
             PrecondOperand::Const(bits) => {
-                let cv = func.values.push(ValueDef {
+                let cv = trial.values.push(ValueDef {
                     ty: pc.int_ty,
                     origin: guard_origin,
                     carrier: Carrier::Baseline,
@@ -472,7 +475,7 @@ fn version_one_loop(
                 cv
             }
         };
-        let cond_v = func.values.push(ValueDef {
+        let cond_v = trial.values.push(ValueDef {
             ty: bool_ty,
             origin: guard_origin,
             carrier: Carrier::Baseline,
@@ -492,7 +495,7 @@ fn version_one_loop(
         } else {
             BlockTarget::bare(fast_entry)
         };
-        func.blocks[gb] = RBlock {
+        trial.blocks[gb] = RBlock {
             params: Vec::new(),
             plain_ops: ops,
             term: RTerm::Switch {
@@ -508,25 +511,33 @@ fn version_one_loop(
     let guard_entry = guard_blocks[0];
     match preheader_edge {
         PreheaderEdge::Goto(pred) => {
-            if let RTerm::Goto(target) = &mut func.blocks[pred].term {
+            if let RTerm::Goto(target) = &mut trial.blocks[pred].term {
                 target.block = guard_entry;
                 target.args.clear();
             }
         }
         PreheaderEdge::SwitchCase { pred, case_idx } => {
-            if let RTerm::Switch { cases, .. } = &mut func.blocks[pred].term {
+            if let RTerm::Switch { cases, .. } = &mut trial.blocks[pred].term {
                 cases[case_idx].target.block = guard_entry;
                 cases[case_idx].target.args.clear();
             }
         }
         PreheaderEdge::SwitchDefault(pred) => {
-            if let RTerm::Switch { default, .. } = &mut func.blocks[pred].term {
+            if let RTerm::Switch { default, .. } = &mut trial.blocks[pred].term {
                 default.block = guard_entry;
                 default.args.clear();
             }
         }
     }
 
+    // Step 5: Verify that `range` actually eliminates strictly more bounds checks in `fast_loop`
+    // than in `slow_loop`; otherwise roll back the no-op clone so we never emit duplicate code for
+    // zero gain.
+    if !versioning_eliminates_bounds_checks(&trial, table, header, loop_blocks, &slow_to_fast_blk) {
+        return false;
+    }
+
+    *func.raw_mut() = trial;
     witnesses.push(AnchoredWitness::LoopVersioned {
         guard_blocks,
         fast_entry,
@@ -536,6 +547,75 @@ fn version_one_loop(
         block_pairs,
     });
     true
+}
+
+fn versioning_eliminates_bounds_checks(
+    trial: &Func,
+    table: &TypeTable,
+    header: RBlockId,
+    loop_blocks: &BTreeSet<RBlockId>,
+    slow_to_fast_blk: &BTreeMap<RBlockId, RBlockId>,
+) -> bool {
+    let elim = super::range::probe_eliminable_bounds_sites(trial, table);
+    let fast_blocks: BTreeSet<RBlockId> = slow_to_fast_blk.values().copied().collect();
+    let fast_elim = elim
+        .iter()
+        .filter(|&&(b, _)| fast_blocks.contains(&b))
+        .count();
+    let slow_elim = elim
+        .iter()
+        .filter(|&&(b, _)| loop_blocks.contains(&b))
+        .count();
+    if fast_elim > slow_elim {
+        return true;
+    }
+    let total_checks: usize = loop_blocks
+        .iter()
+        .map(|&b| {
+            trial.blocks[b]
+                .all_ops()
+                .filter(|op| {
+                    matches!(
+                        op.kind,
+                        OpKind::Assert {
+                            expected: true,
+                            msg: RAssertMessage::BoundsCheck { .. },
+                            ..
+                        }
+                    )
+                })
+                .count()
+        })
+        .sum();
+    // If `slow_elim == total_checks`, every bounds check already vanishes without versioning.
+    // Otherwise only preserve an unconfirmed clone if a header backedge depends on an unsigned
+    // `OpKind::Intrinsic` (e.g. `wrapping_add`) whose name `interns: None` could not inspect.
+    slow_elim < total_checks && has_unsigned_backedge_intrinsic(trial, table, header, loop_blocks)
+}
+
+fn has_unsigned_backedge_intrinsic(
+    func: &Func,
+    table: &TypeTable,
+    header: RBlockId,
+    loop_blocks: &BTreeSet<RBlockId>,
+) -> bool {
+    let (defs, _) = index_defs(func);
+    for &b in loop_blocks {
+        for (target, args) in func.blocks[b].term.edges() {
+            if target != header {
+                continue;
+            }
+            for &arg in args {
+                let p = peel_copy(func, &defs, arg);
+                if matches!(def_kind(func, &defs, p), Some(OpKind::Intrinsic { .. }))
+                    && matches!(table.int_info(func.values[p].ty), Some((false, _)))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn find_single_preheader_edge(
@@ -3390,6 +3470,287 @@ mod tests {
             range_w
                 .check(&func, &table)
                 .expect("all range witnesses verify");
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "multi-subcase IR fixture testing speculative BCE hoist rollback"
+    )]
+    fn noop_hoist_rolls_back_when_no_bounds_check_eliminated() {
+        let table = make_table();
+        // Loop `i = 0; while i < lim { assert!(i < len); i = next_unknown_val; }` where
+        // `synthesize_preconds` emits `lim <= len` + `0 <= lim`, yet `fast_loop` eliminates 0
+        // bounds checks because `i` jumps to an arbitrary opaque value on the backedge
+        // (and a second check tests a loop whose check is already proven without versioning).
+        // Subcase 1: `i` is already bounded by `i < len` (so `slow_elim == total_checks`).
+        {
+            let mut b = make_builder(vec![REF_SLICE_U8, U32], U32);
+            let e = FuncBuilder::ENTRY;
+            let s = b.param(REF_SLICE_U8, O);
+            let _extra = b.param(U32, O);
+            let len = b.op(
+                e,
+                OpKind::Unary {
+                    op: UnaryOp::PtrMetadata,
+                    v: s,
+                    ty: REF_SLICE_U8,
+                },
+                U32,
+                O,
+            );
+            let c0 = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                U32,
+                O,
+            );
+            let c1 = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                U32,
+                O,
+            );
+            let header = b.block();
+            let body = b.block();
+            let exit = b.block();
+            let i = b.block_param(header, U32, O);
+            b.terminate(e, RTerm::Goto(BlockTarget::new(header, vec![c0])));
+            let cond = b.op(
+                header,
+                OpKind::Binary {
+                    op: BinaryOp::Lt,
+                    l: i,
+                    r: len,
+                    ty: U32,
+                },
+                BOOL,
+                O,
+            );
+            b.terminate(
+                header,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(0, exit)],
+                    default: BlockTarget::bare(body),
+                },
+            );
+            let chk = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Lt,
+                    l: i,
+                    r: len,
+                    ty: U32,
+                },
+                BOOL,
+                O,
+            );
+            b.effect(
+                body,
+                OpKind::Assert {
+                    cond: chk,
+                    expected: true,
+                    msg: RAssertMessage::BoundsCheck {
+                        index: i,
+                        length: len,
+                    },
+                    track_caller: CallerLocation::NotTracked,
+                },
+                O,
+            );
+            let next = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: i,
+                    r: c1,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            b.terminate(body, RTerm::Goto(BlockTarget::new(header, vec![next])));
+            b.terminate(exit, RTerm::Return(Some(i)));
+
+            let mut func = b.finish();
+            func.verify(&table).expect("pre-hoist verifies");
+            let blocks_before = func.blocks.len();
+            let values_before = func.values.len();
+            let exit_params_before = func.blocks[exit].params.len();
+            let mut hoist_w = Vec::new();
+            assert!(
+                !run(&mut func, &table, &mut hoist_w),
+                "already-eliminable loop must NOT be cloned"
+            );
+            assert!(hoist_w.is_empty());
+            assert_eq!(func.blocks.len(), blocks_before);
+            assert_eq!(func.values.len(), values_before);
+            assert_eq!(func.blocks[exit].params.len(), exit_params_before);
+            func.verify(&table).expect("post-rollback verifies");
+        }
+
+        // Subcase 2: `lim <= len` is synthesized for `i < lim` + `assert!(i + 1 < len)`, where
+        // `i + 1` can exceed `len` when `i == lim - 1 == len - 1`, so `fast_loop` eliminates 0
+        // checks -> must roll back cleanly (including LCSSA exit param on `exit`!).
+        {
+            let mut b = make_builder(vec![REF_SLICE_U8, U32, U32], U32);
+            let e = FuncBuilder::ENTRY;
+            let s = b.param(REF_SLICE_U8, O);
+            let lim = b.param(U32, O);
+            let lim2 = b.param(U32, O);
+            let len = b.op(
+                e,
+                OpKind::Unary {
+                    op: UnaryOp::PtrMetadata,
+                    v: s,
+                    ty: REF_SLICE_U8,
+                },
+                U32,
+                O,
+            );
+            let c0 = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                U32,
+                O,
+            );
+            let c1 = b.op(
+                e,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                U32,
+                O,
+            );
+            let header = b.block();
+            let body = b.block();
+            let exit = b.block();
+            let i = b.block_param(header, U32, O);
+            b.terminate(e, RTerm::Goto(BlockTarget::new(header, vec![c0])));
+            let cond = b.op(
+                header,
+                OpKind::Binary {
+                    op: BinaryOp::Lt,
+                    l: i,
+                    r: lim,
+                    ty: U32,
+                },
+                BOOL,
+                O,
+            );
+            b.terminate(
+                header,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: BOOL,
+                    cases: vec![SwitchCase::bare(0, exit)],
+                    default: BlockTarget::bare(body),
+                },
+            );
+            // Check uses `i` against `len`, BUT `lim` is compared while an opaque call
+            // re-reads `len2` inside the loop, OR `i` is masked by a non-invariant value
+            // that still triggers `lim <= len` via `i` check while `len` is re-read across an
+            // opaque call.
+            let idx_bad = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: i,
+                    r: lim2,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            // Re-read `len2` after an opaque call so `fast_loop` cannot prove `idx_bad < len2`,
+            // while `i < lim` + `lim <= len` still gets synthesized for `assert!(idx_bad < len)`.
+            // To guarantee `synthesize_preconds` fires, use `i` on a check where `i < len` is
+            // preceded by an opaque call mutating an unrelated slice? No: `len` is same SSA val,
+            // so `i < len` WOULD elide. Instead, use `i_plus_k` with `k = 0` on `header` (`tg.k == 0`)
+            // and `idx = i - 1` where `i` starts at 0 (can underflow to `u32::MAX`!).
+            let _ = idx_bad;
+            let i_sub = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Sub,
+                    l: i,
+                    r: c1,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            let chk = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Lt,
+                    l: i_sub,
+                    r: len,
+                    ty: U32,
+                },
+                BOOL,
+                O,
+            );
+            b.effect(
+                body,
+                OpKind::Assert {
+                    cond: chk,
+                    expected: true,
+                    msg: RAssertMessage::BoundsCheck {
+                        index: i_sub,
+                        length: len,
+                    },
+                    track_caller: CallerLocation::NotTracked,
+                },
+                O,
+            );
+            let next = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: i,
+                    r: c1,
+                    ty: U32,
+                },
+                U32,
+                O,
+            );
+            b.terminate(body, RTerm::Goto(BlockTarget::new(header, vec![next])));
+            // External use of `i` in `exit` forces LCSSA planning before cloning.
+            b.terminate(exit, RTerm::Return(Some(i)));
+
+            let mut func = b.finish();
+            func.verify(&table).expect("pre-hoist verifies");
+            let blocks_before = func.blocks.len();
+            let values_before = func.values.len();
+            let exit_params_before = func.blocks[exit].params.len();
+            let mut hoist_w = Vec::new();
+            assert!(
+                !run(&mut func, &table, &mut hoist_w),
+                "no-op clone where `i - 1` can underflow must roll back cleanly"
+            );
+            assert!(hoist_w.is_empty());
+            assert_eq!(func.blocks.len(), blocks_before);
+            assert_eq!(func.values.len(), values_before);
+            assert_eq!(
+                func.blocks[exit].params.len(),
+                exit_params_before,
+                "rolled-back clone must not leave LCSSA params behind"
+            );
+            func.verify(&table).expect("post-rollback verifies");
         }
     }
 }

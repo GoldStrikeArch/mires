@@ -13,6 +13,7 @@ proc-macro = true
 
 [features]
 direct-dom = []
+ssr = []
 
 [dependencies]
 proc-macro2.workspace = true

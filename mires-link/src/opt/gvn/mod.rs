@@ -31,13 +31,14 @@ mod scoped;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use mires_object::index_vec::IndexVec;
 
 use crate::analysis::effects::{is_js_string_ty, Summaries as EffectsSummaries};
+use crate::analysis::field_effects::{FieldEffects, FnEffectSummary};
 use crate::jir::interns::Interns;
-use crate::jir::repr::{Func, FuncMut, OpKind, RBlockId, RTerm, ValueId};
+use crate::jir::repr::{CellId, Func, FuncMut, OpKind, RBlockId, RTerm, ValueId};
 use crate::jir::semantic::{BinaryOp, CallSemantic, CastKind, HostPayload, UnaryOp};
 use crate::jir::TypeTable;
 
@@ -46,16 +47,18 @@ use super::dynamic_witness;
 use super::witness::{ClosedWitness, IntBytes};
 
 use self::key::{PureBinOp, PureCastKind};
+use self::memory::scan_addr_taken_cells;
 use self::rewrite::{GvnScopeMark, GvnState};
 use self::scoped::{ScopedDenseMap, ScopedMap};
 
 pub(super) use key::{
-    is_cse_result_ty, is_pure_str_to_bytes_cast, peeled_desc, OperandKey, PlaceRoot, ProjKey,
-    StdReadOp,
+    is_cse_result_ty, is_move_to_copy_safe, is_pure_int_transmute, is_pure_str_to_bytes_cast,
+    peeled_desc, OperandKey, PlaceRoot, ProjKey, StdReadOp,
 };
 pub(super) use memory::{
     is_safe_ref_place, may_mutate_memory, normalize_place_path, places_provably_disjoint,
-    scan_defs_and_flags, DefsTable, FLAG_EXCLUDED, FLAG_MUTATED, FLAG_WRITTEN,
+    scan_defs_and_flags, DefsTable, FLAG_EXCLUDED, FLAG_MOVED, FLAG_MUTATED, FLAG_NON_PROJ_USE,
+    FLAG_WRITTEN,
 };
 
 /// Fast O(Ops), zero-allocation pre-check: returns `false` when `func` cannot possibly trigger
@@ -68,6 +71,8 @@ fn has_gvn_work(func: &Func, table: &TypeTable) -> bool {
     let mut vtable_eq_ops = 0u8;
     let mut cast_ops = 0u8;
     let mut place_loads = 0u8;
+    let mut borrow_views = 0u8;
+    let mut intrinsics = 0u8;
     let mut discr_ops = 0u8;
     let mut std_reads = 0u8;
     let mut js_str_ops = 0u8;
@@ -102,17 +107,34 @@ fn has_gvn_work(func: &Func, table: &TypeTable) -> bool {
                         return true;
                     }
                 }
-                OpKind::Intrinsic { args, .. } if args.len() == 2 && op.result.is_some() => {
-                    has_slice_view = true;
-                    if has_ptr_metadata {
+                OpKind::Intrinsic { args, .. } if op.result.is_some() => {
+                    if args.len() == 2 {
+                        has_slice_view = true;
+                        if has_ptr_metadata {
+                            return true;
+                        }
+                    }
+                    if matches!(args.len(), 1 | 2) {
+                        intrinsics = intrinsics.saturating_add(1);
+                        if intrinsics >= 2 {
+                            return true;
+                        }
+                    }
+                }
+                OpKind::BorrowView { .. } if op.result.is_some() => {
+                    borrow_views = borrow_views.saturating_add(1);
+                    if borrow_views >= 2 {
                         return true;
                     }
                 }
-                OpKind::Copy(src) if op.result.is_some() && !entry_params.contains(src) => {
+                OpKind::Copy(src) | OpKind::Move(src)
+                    if op.result.is_some() && !entry_params.contains(src) =>
+                {
                     return true;
                 }
-                OpKind::Binary { op: bin, .. }
-                    if op.result.is_some() && PureBinOp::from_binary(*bin).is_some() =>
+                OpKind::Binary { op: bin, ty, .. }
+                    if op.result.is_some()
+                        && PureBinOp::from_binary_typed(table, *bin, *ty).is_some() =>
                 {
                     if matches!(bin, BinaryOp::Eq | BinaryOp::Ne) {
                         has_eq_ne = true;
@@ -311,6 +333,44 @@ pub(crate) fn run_tracked_with_dynamic_witness(
     witnesses: &mut Vec<ClosedWitness>,
     emit_dynamic_witness: bool,
 ) -> bool {
+    run_tracked_with_field_effects(
+        func,
+        table,
+        interns,
+        effects,
+        None,
+        witnesses,
+        emit_dynamic_witness,
+    )
+}
+
+/// Runs GVN over `func` in place with optional whole-program [`FieldEffects`].
+#[cfg(test)]
+pub(crate) fn run_with_field_effects(
+    func: &mut Func,
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    effects: Option<&EffectsSummaries>,
+    field_effects: Option<&FieldEffects>,
+    witnesses: &mut Vec<ClosedWitness>,
+) -> bool {
+    let (changed, _) = FuncMut::track(func, |fm| {
+        run_tracked_with_field_effects(fm, table, interns, effects, field_effects, witnesses, false)
+    });
+    changed
+}
+
+/// Dirty-tracking [`FuncMut`] entry point for GVN with optional whole-program [`FieldEffects`]
+/// and explicit dynamic shadow witness control.
+pub(crate) fn run_tracked_with_field_effects(
+    func: &mut FuncMut<'_>,
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    effects: Option<&EffectsSummaries>,
+    field_effects: Option<&FieldEffects>,
+    witnesses: &mut Vec<ClosedWitness>,
+    emit_dynamic_witness: bool,
+) -> bool {
     if func.blocks.is_empty() || !has_gvn_work(func, table) {
         return false;
     }
@@ -326,21 +386,31 @@ pub(crate) fn run_tracked_with_dynamic_witness(
 
     let multi_block = func.blocks.len() > 1;
     let (defs, val_flags) = scan_defs_and_flags(func);
+    let addr_taken_cells = scan_addr_taken_cells(func);
     let n_values = func.values.len();
+    let func_effects = field_effects.map(|fe| fe.func_effect_summary(func, table, interns));
 
     let mut state = GvnState {
         table,
         interns,
         effects,
+        field_effects,
+        func_effects,
         defs,
         val_flags,
+        addr_taken_cells,
         exprs: ScopedMap::new(multi_block),
         loads: ScopedMap::new(multi_block),
+        thin_borrows: ScopedMap::new(multi_block),
+        vec_slices: ScopedMap::new(multi_block),
         deref_alias: ScopedMap::new(multi_block),
         known_val: ScopedDenseMap::new(n_values, multi_block),
         known_host_obj: ScopedDenseMap::new(n_values, multi_block),
         subst: ScopedDenseMap::new(n_values, multi_block),
+        promoted_moves: BTreeSet::new(),
         dead_stores: BTreeMap::new(),
+        promoted_thin_borrows: BTreeMap::new(),
+        promoted_vec_slices: BTreeMap::new(),
         emit_dynamic_witness,
         bool_ty,
         shadow_blocks: shadow_protected.blocks,
@@ -355,7 +425,9 @@ pub(crate) fn run_tracked_with_dynamic_witness(
         walk_dominator_tree(&mut state, func, witnesses);
     }
 
+    state.normalize_promoted_moves(func);
     state.sweep_dead_stores(func);
+    state.apply_promoted_borrows_and_slices(func);
     if !state.shadow_checks.is_empty()
         && dynamic_witness::materialize_gvn_checks(
             func.raw_mut(),
@@ -369,12 +441,152 @@ pub(crate) fn run_tracked_with_dynamic_witness(
     state.changed
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum LoadClearMode {
+    None,
+    LocalCellsOnly(BTreeSet<CellId>),
+    Merge(Option<FnEffectSummary>),
+    Full,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum BlockMutation {
+    Clean,
+    LocalCellsOnly(Vec<CellId>),
+    General,
+}
+
+/// Cap on the backward region walk from a merge block back to its `idom` so pathological CFGs
+/// stay linear-time and fail closed to whole-function `Merge(None)`.
+const MAX_MERGE_REGION_BLOCKS: usize = 256;
+
+/// Precomputes for each block its mutation category: clean, strictly non-address-taken local cell
+/// stores/allocs, or general memory mutation / `RTerm::Invoke`.
+fn compute_block_mutations(state: &GvnState<'_>, func: &Func) -> IndexVec<RBlockId, BlockMutation> {
+    IndexVec::from_fn(func.blocks.len(), |bb| {
+        let block = &func.blocks[bb];
+        if matches!(block.term, RTerm::Invoke { .. }) {
+            return BlockMutation::General;
+        }
+        let mut local_cells: Vec<CellId> = Vec::new();
+        for op in block.all_ops() {
+            match op.kind {
+                OpKind::CellStore { cell, .. } | OpKind::CellAlloc(cell) => {
+                    if state.addr_taken_cells[cell] {
+                        return BlockMutation::General;
+                    }
+                    if !local_cells.contains(&cell) {
+                        local_cells.push(cell);
+                    }
+                }
+                OpKind::StoreThrough { .. } => return BlockMutation::General,
+                _ => {
+                    if may_mutate_memory(op, func, state.table, state.interns, state.effects) {
+                        return BlockMutation::General;
+                    }
+                }
+            }
+        }
+        if local_cells.is_empty() {
+            BlockMutation::Clean
+        } else {
+            BlockMutation::LocalCellsOnly(local_cells)
+        }
+    })
+}
+
+/// Determines the exact [`LoadClearMode`] for entering a multi-predecessor dominated block `child`
+/// from its immediate dominator `idom`.
+///
+/// Because `idom` strictly dominates `child`, every path from `entry` to any block backward-
+/// reachable from `child` without passing `idom` MUST pass through `idom`. Therefore the backward
+/// region `between(idom, child)` contains EVERY block executable between exiting `idom` and
+/// entering `child` (including across loop back-edges when `child` is a loop header):
+/// - If no block in `between(idom, child)` mutates memory, stores a cell, or invokes/unwinds,
+///   all cached loads from `idom` survive intact (`LoadClearMode::None`).
+/// - If blocks in `between(idom, child)` only execute `CellStore`/`CellAlloc` on non-address-taken
+///   local cells, only cached loads rooted at those cells are invalidated
+///   (`LoadClearMode::LocalCellsOnly`), preserving all heap/parameter/disjoint-cell loads and
+///   `Vec` slice/length queries across read-only loops with cell-backed loop state.
+/// - Otherwise, when `FieldEffects` is present, we join per-op effect summaries strictly over
+///   `between(idom, child)` so unrelated `Vec` resizes elsewhere in `func` do not clobber `child`.
+fn classify_merge_clear_mode(
+    state: &GvnState<'_>,
+    func: &Func,
+    cfg: &Cfg,
+    block_mutations: &IndexVec<RBlockId, BlockMutation>,
+    idom: RBlockId,
+    child: RBlockId,
+) -> LoadClearMode {
+    if matches!(func.blocks[idom].term, RTerm::Invoke { .. }) {
+        return LoadClearMode::Merge(None);
+    }
+    let mut visited: BTreeSet<RBlockId> = BTreeSet::new();
+    let mut work: Vec<RBlockId> = Vec::new();
+    for pred in cfg.reachable_preds(child) {
+        if pred != idom && visited.insert(pred) {
+            work.push(pred);
+        }
+    }
+    while let Some(u) = work.pop() {
+        if visited.len() > MAX_MERGE_REGION_BLOCKS {
+            return LoadClearMode::Merge(None);
+        }
+        for pred in cfg.reachable_preds(u) {
+            if pred != idom && visited.insert(pred) {
+                work.push(pred);
+            }
+        }
+    }
+    let mut any_general = false;
+    let mut written_local_cells: BTreeSet<CellId> = BTreeSet::new();
+    for &b in &visited {
+        match &block_mutations[b] {
+            BlockMutation::Clean => {}
+            BlockMutation::LocalCellsOnly(cells) => {
+                written_local_cells.extend(cells.iter().copied());
+            }
+            BlockMutation::General => {
+                any_general = true;
+                break;
+            }
+        }
+    }
+    if !any_general {
+        return if written_local_cells.is_empty() {
+            LoadClearMode::None
+        } else {
+            LoadClearMode::LocalCellsOnly(written_local_cells)
+        };
+    }
+    let Some(fe) = state.field_effects else {
+        return LoadClearMode::Merge(None);
+    };
+    let mut region_summary = FnEffectSummary::empty();
+    for &b in &visited {
+        if block_mutations[b] == BlockMutation::Clean {
+            continue;
+        }
+        for op in func.blocks[b].all_ops() {
+            region_summary.join_with(&fe.op_effect_summary(func, state.table, state.interns, op));
+            if region_summary.may_call_external
+                && region_summary.vec_resize
+                    == crate::analysis::field_effects::VecResizeEffect::Unknown
+            {
+                return LoadClearMode::Merge(Some(region_summary));
+            }
+        }
+    }
+    LoadClearMode::Merge(Some(region_summary))
+}
+
 fn walk_dominator_tree(
     state: &mut GvnState<'_>,
     func: &mut FuncMut<'_>,
     witnesses: &mut Vec<ClosedWitness>,
 ) {
     let cfg = Cfg::of(func);
+    let block_mutations = compute_block_mutations(state, func);
     let mut dom_children: IndexVec<RBlockId, Vec<RBlockId>> =
         IndexVec::from_elem(Vec::new(), func.blocks.len());
     for &bb in &cfg.doms.rpo {
@@ -387,7 +599,7 @@ fn walk_dominator_tree(
         Enter {
             bb: RBlockId,
             edge_fact: Option<(ValueId, u128, IntBytes)>,
-            clear_loads: bool,
+            clear_mode: LoadClearMode,
         },
         Exit(GvnScopeMark),
     }
@@ -396,7 +608,7 @@ fn walk_dominator_tree(
     stack.push(Frame::Enter {
         bb: RBlockId(0),
         edge_fact: None,
-        clear_loads: true,
+        clear_mode: LoadClearMode::Full,
     });
 
     while let Some(frame) = stack.pop() {
@@ -405,12 +617,17 @@ fn walk_dominator_tree(
             Frame::Enter {
                 bb,
                 edge_fact,
-                clear_loads,
+                clear_mode,
             } => {
                 stack.push(Frame::Exit(state.mark()));
 
-                if clear_loads {
-                    state.clear_loads();
+                match &clear_mode {
+                    LoadClearMode::None => {}
+                    LoadClearMode::LocalCellsOnly(cells) => state.invalidate_local_cells(cells),
+                    LoadClearMode::Merge(region_fx) => {
+                        state.clear_mutable_loads_at_merge(func, region_fx.as_ref());
+                    }
+                    LoadClearMode::Full => state.clear_loads(),
                 }
                 if let Some((scrut_key, bits, bytes)) = edge_fact {
                     state.record_known_value(func, scrut_key, bits, bytes);
@@ -436,10 +653,17 @@ fn walk_dominator_tree(
                     } else {
                         None
                     };
+                    let child_clear = if is_invoke_unwind {
+                        LoadClearMode::Full
+                    } else if !is_single_pred {
+                        classify_merge_clear_mode(state, func, &cfg, &block_mutations, bb, child)
+                    } else {
+                        LoadClearMode::None
+                    };
                     stack.push(Frame::Enter {
                         bb: child,
                         edge_fact: child_edge_fact,
-                        clear_loads: !is_single_pred || is_invoke_unwind,
+                        clear_mode: child_clear,
                     });
                 }
             }

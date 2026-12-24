@@ -33,4 +33,4 @@ pub(super) use runtime::{
     select_box_sym_mode_with_prescan, shim_import, InlineRuntime, SharedRuntime,
 };
 pub(super) use stubs::{insert_weak_fallbacks, stub_missing_checked_with_live};
-pub(crate) use stubs::{is_namer_name, stub_missing_checked};
+pub(crate) use stubs::{is_namer_name, is_weak_getrandom_fallback, stub_missing_checked};

@@ -6,14 +6,14 @@ use std::collections::BTreeSet;
 use mires_jsast::jsast::{self, Expr};
 use mires_object::jir::interns::Interns;
 use mires_object::jir::types::{
-    AdtKind, EnumRepr, RepresentationCandidate, TypeId, TypeKind, TypeTable,
+    AdtKind, BoundaryKind, EnumRepr, RepresentationCandidate, TypeId, TypeKind, TypeTable,
 };
 use mires_runtime::rt_helper::ShimHelper;
 
 use super::classify::{can_omit_zst_struct_fields, key_name, kind};
 use super::enum_repr::{
-    enum_value, pad_uniform_int_tag_expr, uniform_int_tag_keys, uniform_int_tag_pad_expr,
-    zero_variant, TAG, UNIFORM_INT_TAG_MAX_KEYS,
+    enum_value, int_tag_shape, pad_uniform_int_tag_expr, typed_placeholder_expr,
+    uniform_int_tag_pad_expr, zero_variant, IntTagShape, TAG, UNIFORM_INT_TAG_MAX_KEYS,
 };
 use super::integers::int_literal;
 use super::FlatPlans;
@@ -23,14 +23,9 @@ fn soa_zero_cols_expr(layout: &crate::plan::soa_vec::SoaLayout, len: u64) -> Exp
         .fields
         .iter()
         .map(|f| {
-            let col = if len <= 8 {
+            let col = if len <= 32 {
+                // Keep `PACKED_SMI_ELEMENTS` (avoid `new Array(len).fill(0)` which stays `HOLEY`).
                 jsast::array((0..len).map(|_| jsast::num(0.0)).collect())
-            } else if len <= 32 {
-                jsast::method_call(
-                    jsast::new(jsast::id("Array"), vec![jsast::num(len as f64)]),
-                    "fill",
-                    vec![jsast::num(0.0)],
-                )
             } else {
                 jsast::new(jsast::id(f.scalar.ta_ctor()), vec![jsast::num(len as f64)])
             };
@@ -78,9 +73,10 @@ pub fn fresh_container(table: &TypeTable, ty: TypeId) -> Option<Expr> {
 }
 
 /// Like [`fresh_container`], but under `optimized == true` pre-populates plain `1..=12`-field
-/// structs (`{ f0: undefined, f1: undefined, ... }`) and uniform internal
-/// `EnumRepr::IntTag { fieldless: false }` enums (`{ TAG: undefined, k0: undefined, ... }`) so
-/// field-by-field MIR assembly enters the canonical monomorphic V8 Hidden Class immediately.
+/// structs (`{ f0: <typed>, f1: <typed>, ... }`) and uniform internal
+/// `EnumRepr::IntTag { fieldless: false }` enums (`{ TAG: 0, k0: <typed>, ... }`) with
+/// V8-representation-matched placeholders so field-by-field MIR assembly enters the canonical
+/// monomorphic V8 Hidden Class immediately with zero property-representation deprecations.
 #[cfg(test)]
 pub fn fresh_container_for_with_plans(
     table: &TypeTable,
@@ -99,9 +95,11 @@ pub fn fresh_container_for_with_plans(
         FlatPlans {
             pod_flat,
             flat_i64_array,
+            flat_fields: None,
             split_i64_fields,
             soa: None,
             native_map_iters: None,
+            string_capacity_observed: None,
         },
     )
 }
@@ -132,6 +130,45 @@ pub(in crate::lower::js) fn fresh_container_for_with_flat_plans(
     if let Some((layout, len)) = plans.soa_array_layout(table, peeled) {
         return Some(soa_zero_cols_expr(layout, len));
     }
+    if let Some(entry) = plans.flat_fields.and_then(|p| p.get(table, ty)) {
+        use crate::plan::flat_fields::FlatStructField;
+        let entries: Vec<(String, Expr)> = match entry {
+            crate::plan::flat_fields::FlatFieldsEntry::StandaloneArray(arr) => {
+                let ph = typed_placeholder_expr(table, arr.elem_ty);
+                arr.keys.iter().map(|k| (k.clone(), ph.clone())).collect()
+            }
+            crate::plan::flat_fields::FlatFieldsEntry::FlattenedStruct(st) => {
+                let mut entries = Vec::with_capacity(st.total_js_keys);
+                for f in &st.fields {
+                    match f {
+                        FlatStructField::Zst => {}
+                        FlatStructField::Direct { key, ty } => {
+                            entries.push((key.clone(), typed_placeholder_expr(table, *ty)));
+                        }
+                        FlatStructField::UnboxedString { key, .. } => {
+                            entries.push((key.clone(), jsast::string("")));
+                        }
+                        FlatStructField::FlatArray { keys, elem_ty, .. } => {
+                            let ph = typed_placeholder_expr(table, *elem_ty);
+                            for k in keys {
+                                entries.push((k.clone(), ph.clone()));
+                            }
+                        }
+                        FlatStructField::FlatStruct { leaves, .. } => {
+                            for leaf in leaves {
+                                entries.push((
+                                    leaf.full_key.clone(),
+                                    typed_placeholder_expr(table, leaf.ty),
+                                ));
+                            }
+                        }
+                    }
+                }
+                entries
+            }
+        };
+        return Some(jsast::object(entries));
+    }
     let desc = table.get(peeled)?;
     match &desc.kind {
         TypeKind::Tuple(_)
@@ -144,12 +181,16 @@ pub(in crate::lower::js) fn fresh_container_for_with_flat_plans(
         } => {
             if optimized
                 && desc.candidate() == RepresentationCandidate::None
+                && !matches!(
+                    desc.boundary_kind(),
+                    BoundaryKind::StdHashMap | BoundaryKind::StdHashSet | BoundaryKind::HostHashMap
+                )
                 && desc.layout.is_sized()
                 && desc.js.unsized_tail().is_none()
                 && !fields.is_empty()
             {
                 let omit_zst = can_omit_zst_struct_fields(table, interns, peeled);
-                let mut keys: Vec<String> = Vec::with_capacity(fields.len());
+                let mut entries: Vec<(String, Expr)> = Vec::with_capacity(fields.len());
                 let mut valid = true;
                 for (fi, field) in fields.iter().enumerate() {
                     if omit_zst && table.is_zst(field.ty) {
@@ -161,26 +202,25 @@ pub(in crate::lower::js) fn fresh_container_for_with_flat_plans(
                     };
                     if split_i64_fields.is_some_and(|s| s.contains(&(peeled, fi as u32))) {
                         let (k_lo, k_hi) = crate::plan::smi_fields::split_i64_field_keys(&key);
-                        if keys.contains(&k_lo) || keys.contains(&k_hi) {
+                        if entries.iter().any(|(k, _)| k == &k_lo || k == &k_hi) {
                             valid = false;
                             break;
                         }
-                        keys.push(k_lo);
-                        keys.push(k_hi);
+                        entries.push((k_lo, jsast::num(0)));
+                        entries.push((k_hi, jsast::num(0)));
                     } else {
-                        if key == "__proto__" || keys.contains(&key) {
+                        if key == "__proto__" || entries.iter().any(|(k, _)| k == &key) {
                             valid = false;
                             break;
                         }
-                        keys.push(key);
+                        entries.push((key, typed_placeholder_expr(table, field.ty)));
                     }
-                    if keys.len() > UNIFORM_INT_TAG_MAX_KEYS {
+                    if entries.len() > UNIFORM_INT_TAG_MAX_KEYS {
                         valid = false;
                         break;
                     }
                 }
-                if valid && !keys.is_empty() {
-                    let entries = keys.into_iter().map(|k| (k, jsast::undefined())).collect();
+                if valid && !entries.is_empty() {
                     return Some(jsast::object(entries));
                 }
             }
@@ -204,14 +244,20 @@ pub(in crate::lower::js) fn fresh_container_for_with_flat_plans(
         ) =>
         {
             if optimized {
-                if let Some(union_keys) = uniform_int_tag_keys(table, interns, peeled) {
-                    let mut entries = Vec::with_capacity(1 + union_keys.len());
-                    entries.push((TAG.to_string(), jsast::undefined()));
-                    for key in union_keys {
-                        let pad = uniform_int_tag_pad_expr(table, interns, peeled, &key);
-                        entries.push((key, pad));
+                match int_tag_shape(table, interns, peeled) {
+                    Some(IntTagShape::Uniform(union_keys)) => {
+                        let mut entries = Vec::with_capacity(1 + union_keys.len());
+                        entries.push((TAG.to_string(), jsast::num(0)));
+                        for key in union_keys {
+                            let pad = uniform_int_tag_pad_expr(table, interns, peeled, &key);
+                            entries.push((key, pad));
+                        }
+                        return Some(jsast::object(entries));
                     }
-                    return Some(jsast::object(entries));
+                    Some(IntTagShape::CompactPerVariant { .. }) => {
+                        return Some(jsast::object_of(vec![(TAG, jsast::num(0))]));
+                    }
+                    None => {}
                 }
             }
             Some(jsast::object(Vec::new()))
@@ -257,9 +303,11 @@ pub fn uninit_with_plans(
         FlatPlans {
             pod_flat,
             flat_i64_array,
+            flat_fields: None,
             split_i64_fields: None,
             soa: None,
             native_map_iters: None,
+            string_capacity_observed: None,
         },
     )
 }
@@ -268,6 +316,38 @@ pub(in crate::lower::js) fn uninit_with_flat_plans(
     table: &TypeTable,
     ty: TypeId,
     plans: FlatPlans<'_>,
+) -> Expr {
+    uninit_with_flat_plans_at(table, ty, plans, 0)
+}
+
+fn uninit_flat_leaf(table: &TypeTable, ty: TypeId, plans: FlatPlans<'_>, depth: u32) -> Expr {
+    if depth < 16 {
+        let nested = uninit_with_flat_plans_at(table, ty, plans, depth + 1);
+        if nested != jsast::undefined() {
+            return nested;
+        }
+    }
+    let peeled = table.peeled(ty);
+    match table.get(peeled).map(|d| &d.kind) {
+        Some(TypeKind::Bool) => jsast::boolean(false),
+        Some(
+            TypeKind::Char
+            | TypeKind::Float(..)
+            | TypeKind::RawPointer { .. }
+            | TypeKind::FnPtr { .. },
+        ) => jsast::num(0),
+        Some(TypeKind::Integer { .. }) => {
+            int_literal(table, peeled, 0).unwrap_or_else(|| jsast::num(0))
+        }
+        _ => typed_placeholder_expr(table, ty),
+    }
+}
+
+fn uninit_with_flat_plans_at(
+    table: &TypeTable,
+    ty: TypeId,
+    plans: FlatPlans<'_>,
+    depth: u32,
 ) -> Expr {
     let peeled = table.peeled(ty);
     if let Some(layout) = plans.pod_flat.and_then(|p| p.get(table, peeled)) {
@@ -281,6 +361,50 @@ pub(in crate::lower::js) fn uninit_with_flat_plans(
     }
     if let Some((layout, len)) = plans.soa_array_layout(table, peeled) {
         return soa_zero_cols_expr(layout, len);
+    }
+    if depth < 16 {
+        if let Some(entry) = plans.flat_fields.and_then(|p| p.get(table, ty)) {
+            use crate::plan::flat_fields::FlatStructField;
+            let entries: Vec<(String, Expr)> = match entry {
+                crate::plan::flat_fields::FlatFieldsEntry::StandaloneArray(arr) => {
+                    let elem = uninit_flat_leaf(table, arr.elem_ty, plans, depth);
+                    arr.keys.iter().map(|k| (k.clone(), elem.clone())).collect()
+                }
+                crate::plan::flat_fields::FlatFieldsEntry::FlattenedStruct(st) => {
+                    let mut entries = Vec::with_capacity(st.total_js_keys);
+                    for f in &st.fields {
+                        match f {
+                            FlatStructField::Zst => {}
+                            FlatStructField::Direct { key, ty } => {
+                                entries.push((
+                                    key.clone(),
+                                    uninit_flat_leaf(table, *ty, plans, depth),
+                                ));
+                            }
+                            FlatStructField::UnboxedString { key, .. } => {
+                                entries.push((key.clone(), jsast::string("")));
+                            }
+                            FlatStructField::FlatArray { keys, elem_ty, .. } => {
+                                let elem = uninit_flat_leaf(table, *elem_ty, plans, depth);
+                                for k in keys {
+                                    entries.push((k.clone(), elem.clone()));
+                                }
+                            }
+                            FlatStructField::FlatStruct { leaves, .. } => {
+                                for leaf in leaves {
+                                    entries.push((
+                                        leaf.full_key.clone(),
+                                        uninit_flat_leaf(table, leaf.ty, plans, depth),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    entries
+                }
+            };
+            return jsast::object(entries);
+        }
     }
     match table.get(peeled).map(|d| &d.kind) {
         Some(TypeKind::Array { element, length }) if *length > 0 => {
@@ -350,9 +474,10 @@ pub fn empty_native_vec_expr(table: &TypeTable, interns: &Interns, vec_ty: TypeI
     ]))
 }
 
-/// Empty universal flat `Vec<T, Global>` literal honoring [`crate::analysis::heap::HeapPlan::packed_arr_vec_types`]:
-/// returns a fresh mutable `{ buf: [], len: 0 }` for dense `PACKED_ELEMENTS` array vectors
-/// instead of the shared frozen `_nv_ea` sentinel.
+/// Empty universal flat `Vec<T, Global>` literal honoring [`crate::analysis::heap::HeapPlan::bare_arr_vec_types`]
+/// and [`crate::analysis::heap::HeapPlan::packed_arr_vec_types`]:
+/// returns a bare JS `[]` for bare-array vectors or a fresh mutable `{ buf: [], len: 0 }` for
+/// dense `PACKED_ELEMENTS` array vectors instead of the shared frozen `_nv_ea` sentinel.
 pub fn empty_native_vec_expr_for_heap(
     table: &TypeTable,
     interns: &Interns,
@@ -364,6 +489,9 @@ pub fn empty_native_vec_expr_for_heap(
             ("buf", jsast::string("")),
             ("len", jsast::num(0)),
         ]));
+    }
+    if heap.is_bare_arr_vec(table, vec_ty) {
+        return Some(jsast::array(Vec::new()));
     }
     if heap.is_packed_arr_vec(table, vec_ty) {
         return Some(jsast::object_of(vec![
@@ -410,9 +538,11 @@ pub fn zero_value_for_heap_plan_with_plans(
         plans: FlatPlans {
             pod_flat,
             flat_i64_array,
+            flat_fields: None,
             split_i64_fields: Some(heap.split_i64_fields()),
             soa: None,
             native_map_iters: None,
+            string_capacity_observed: Some(heap.string_capacity_observed()),
         },
     }
     .zero_value_at(ty, 0)
@@ -482,15 +612,23 @@ impl ZeroCx<'_> {
             return Some(jsast::undefined());
         }
         if native_string && descriptor.candidate() == RepresentationCandidate::String {
-            return Some(jsast::object_of(vec![
-                ("s", jsast::string("")),
-                ("cap", jsast::num(0)),
-            ]));
+            return Some(if heap.is_none_or(|h| h.string_capacity_observed()) {
+                jsast::object_of(vec![("s", jsast::string("")), ("cap", jsast::num(0))])
+            } else {
+                jsast::object_of(vec![("s", jsast::string(""))])
+            });
         }
         if native_vec
             && heap.is_none_or(|h| h.is_native_vec_ty(table, ty))
             && crate::analysis::heap::is_direct_global_vec_ty(table, ty)
         {
+            if let Some(soa) = plans.soa {
+                if let Some(elem_ty) = crate::analysis::heap::global_vec_elem_ty(table, ty) {
+                    if let Some(layout) = soa.get(table, elem_ty) {
+                        return Some(super::super::soa::empty_vec_expr(layout));
+                    }
+                }
+            }
             let empty = match heap {
                 Some(h) => empty_native_vec_expr_for_heap(table, interns, ty, h),
                 None => empty_native_vec_expr(table, interns, ty),
@@ -528,6 +666,46 @@ impl ZeroCx<'_> {
         }
         if let Some((layout, len)) = plans.soa_array_layout(table, ty) {
             return Some(soa_zero_cols_expr(layout, len));
+        }
+        if let Some(entry) = plans.flat_fields.and_then(|p| p.get(table, ty)) {
+            use crate::plan::flat_fields::FlatStructField;
+            return match entry {
+                crate::plan::flat_fields::FlatFieldsEntry::StandaloneArray(arr) => {
+                    let z = self.zero_value_at(arr.elem_ty, depth + 1)?;
+                    Some(jsast::object(
+                        arr.keys.iter().map(|k| (k.clone(), z.clone())).collect(),
+                    ))
+                }
+                crate::plan::flat_fields::FlatFieldsEntry::FlattenedStruct(st) => {
+                    let mut entries = Vec::with_capacity(st.total_js_keys);
+                    for f in &st.fields {
+                        match f {
+                            FlatStructField::Zst => {}
+                            FlatStructField::Direct { key, ty } => {
+                                entries.push((key.clone(), self.zero_value_at(*ty, depth + 1)?));
+                            }
+                            FlatStructField::UnboxedString { key, .. } => {
+                                entries.push((key.clone(), jsast::string("")));
+                            }
+                            FlatStructField::FlatArray { keys, elem_ty, .. } => {
+                                let z = self.zero_value_at(*elem_ty, depth + 1)?;
+                                for k in keys {
+                                    entries.push((k.clone(), z.clone()));
+                                }
+                            }
+                            FlatStructField::FlatStruct { leaves, .. } => {
+                                for leaf in leaves {
+                                    entries.push((
+                                        leaf.full_key.clone(),
+                                        self.zero_value_at(leaf.ty, depth + 1)?,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    Some(jsast::object(entries))
+                }
+            };
         }
         match &descriptor.kind {
             TypeKind::Bool => Some(jsast::boolean(false)),

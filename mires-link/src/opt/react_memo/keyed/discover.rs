@@ -7,7 +7,7 @@ use mires_marker_abi::descriptor::{BindingRoot, JsOp};
 use mires_marker_abi::host::HostIntrinsic;
 use mires_object::index_vec::IndexVec;
 use mires_object::jir::semantic::{CallSemantic, TypeId};
-use mires_object::jir::types::{TypeKind, TypeTable};
+use mires_object::jir::types::TypeKind;
 
 use crate::analysis::heap::HeapPlan;
 use crate::item::JsName;
@@ -19,7 +19,9 @@ use crate::lower::js::host::ItemIndex;
 use crate::opt::cfg::Cfg;
 use crate::opt::memo_slots::{call_host_intrinsic, is_memo_cache_alloc};
 
-use super::super::analysis::{eq_class_of, match_react_element_objlit, EqClass, ProgramReactFacts};
+use super::super::analysis::{
+    eq_class_of_with_rcfree, match_react_element_objlit, EqClass, ProgramReactFacts,
+};
 use super::super::callbacks::static_str_of;
 use super::super::common::{
     blocks_in_loops, build_defs_and_uses, collect_host_mutations, const_u32_val,
@@ -27,7 +29,7 @@ use super::super::common::{
     resolve_closure_fn_name, single_non_zst_field, DefsAndUses,
 };
 use super::super::mutable_box::MutableBoxAnalysis;
-use super::super::read_only::is_effectively_noop_drop;
+use super::super::read_only::is_effectively_noop_drop_with_rcfree;
 use super::slice::{find_innermost_loop_containing, is_valid_map_key_ty};
 use super::{
     AccumKind, CacheAllocLoc, FuncMutInfo, KeyedProgramEnv, KeyedSiteKind, KeyedWrapperInfo,
@@ -384,6 +386,8 @@ fn is_pure_once_element_wrapper(func: &Func, interns: &Interns, facts: &ProgramR
                                 | HostIntrinsic::SlotGet
                                 | HostIntrinsic::RawToJs
                                 | HostIntrinsic::RawFromJs
+                                | HostIntrinsic::OpaqueToJs
+                                | HostIntrinsic::OpaqueFromJs
                                 | HostIntrinsic::Init
                                 | HostIntrinsic::Once
                                 | HostIntrinsic::BoxNew
@@ -1101,6 +1105,7 @@ pub(super) fn discover_nested_list_components(
             interns,
             env.items,
             env.heap,
+            &env.facts.committed_rcfree,
             keyed_wrappers,
             reaches_keyed_site,
         ) {
@@ -1116,6 +1121,7 @@ fn detect_nested_list_plan(
     interns: &Interns,
     items: &ItemIndex,
     heap: &HeapPlan,
+    committed_rcfree: &BTreeSet<TypeId>,
     keyed_wrappers: &BTreeMap<JsName, KeyedWrapperInfo>,
     reaches_keyed_site: &BTreeSet<JsName>,
 ) -> Option<NestedListPlan> {
@@ -1194,7 +1200,7 @@ fn detect_nested_list_plan(
             continue;
         }
         let pty = func.values[p].ty;
-        if !eq_class_of(interns, heap, pty).is_comparable() {
+        if !eq_class_of_with_rcfree(interns, heap, committed_rcfree, pty).is_comparable() {
             return None;
         }
         extra_deps.push((p, pty));
@@ -1220,8 +1226,9 @@ fn find_list_call_vec_output(
     lc_bi: RBlockId,
 ) -> Option<(NestedVecSrc, TypeId)> {
     let is_vec_el = |ty: TypeId| {
+        let empty = BTreeSet::new();
         matches!(
-            eq_class_of(interns, heap, ty),
+            eq_class_of_with_rcfree(interns, heap, &empty, ty),
             EqClass::NativeVec(elem_ty) if is_host_handle_like(&interns.types, elem_ty)
         )
     };
@@ -1382,11 +1389,24 @@ pub(super) fn op_calls_reaches_keyed(
 /// Whether an immutable borrow (`&T` / `*const T`) of a value of type `ty` cannot introduce
 /// interior mutability (deeply-`Freeze`, `&Freeze`, `&str`, `&[Freeze]`, or a closure/tuple whose
 /// non-ZST elements all satisfy this predicate).
-fn is_immutably_freeze_for_borrow(types: &TypeTable, ty: TypeId, depth: u8) -> bool {
+fn is_immutably_freeze_for_borrow(
+    interns: &Interns,
+    heap: &HeapPlan,
+    committed_rcfree: &BTreeSet<TypeId>,
+    ty: TypeId,
+    depth: u8,
+) -> bool {
     if depth == 0 {
         return false;
     }
-    if super::super::common::is_deeply_freeze_for_memo_elision(types, ty, depth) {
+    let types = &interns.types;
+    if super::super::common::is_deeply_freeze_with_rcfree(
+        interns,
+        heap,
+        ty,
+        committed_rcfree,
+        depth,
+    ) {
         return true;
     }
     let peeled = types.peeled(ty);
@@ -1407,25 +1427,37 @@ fn is_immutably_freeze_for_borrow(types: &TypeTable, ty: TypeId, depth: u8) -> b
                     types.get(p_peeled).map(|d| &d.kind),
                     Some(TypeKind::Slice(elem))
                         if types.is_zst(*elem)
-                            || super::super::common::is_deeply_freeze_for_memo_elision(
-                                types,
+                            || super::super::common::is_deeply_freeze_with_rcfree(
+                                interns,
+                                heap,
                                 *elem,
+                                committed_rcfree,
                                 depth - 1,
                             )
                 )
-                || super::super::common::is_deeply_freeze_for_memo_elision(
-                    types,
+                || super::super::common::is_deeply_freeze_with_rcfree(
+                    interns,
+                    heap,
+                    *pointee,
+                    committed_rcfree,
+                    depth - 1,
+                )
+                || is_immutably_freeze_for_borrow(
+                    interns,
+                    heap,
+                    committed_rcfree,
                     *pointee,
                     depth - 1,
                 )
-                || is_immutably_freeze_for_borrow(types, *pointee, depth - 1)
         }
-        TypeKind::Closure { upvars, .. } => upvars
-            .iter()
-            .all(|&u| types.is_zst(u) || is_immutably_freeze_for_borrow(types, u, depth - 1)),
-        TypeKind::Tuple(elems) => elems
-            .iter()
-            .all(|&e| types.is_zst(e) || is_immutably_freeze_for_borrow(types, e, depth - 1)),
+        TypeKind::Closure { upvars, .. } => upvars.iter().all(|&u| {
+            types.is_zst(u)
+                || is_immutably_freeze_for_borrow(interns, heap, committed_rcfree, u, depth - 1)
+        }),
+        TypeKind::Tuple(elems) => elems.iter().all(|&e| {
+            types.is_zst(e)
+                || is_immutably_freeze_for_borrow(interns, heap, committed_rcfree, e, depth - 1)
+        }),
         _ => false,
     }
 }
@@ -1438,7 +1470,6 @@ pub(super) fn build_func_mut_info(
 ) -> FuncMutInfo {
     let funcs = env.funcs;
     let heap = env.heap;
-    let types = &interns.types;
     let n_cells = func.cells.len();
     let mut cell_stores: IndexVec<CellId, Vec<(RBlockId, usize, ValueId)>> =
         IndexVec::from_elem(Vec::new(), n_cells);
@@ -1497,7 +1528,15 @@ pub(super) fn build_func_mut_info(
                     ..
                 } => {
                     cell_uses[*cell].push((b_idx, o_idx));
-                    if *mutable || !is_immutably_freeze_for_borrow(types, func.cells[*cell].ty, 8) {
+                    if *mutable
+                        || !is_immutably_freeze_for_borrow(
+                            interns,
+                            heap,
+                            &env.facts.committed_rcfree,
+                            func.cells[*cell].ty,
+                            8,
+                        )
+                    {
                         cell_mutated_in_place[*cell] = true;
                     }
                 }
@@ -1510,7 +1549,15 @@ pub(super) fn build_func_mut_info(
                     root: Root::Value(v),
                     mutable,
                     ..
-                } if *mutable || !is_immutably_freeze_for_borrow(types, func.values[*v].ty, 8) => {
+                } if *mutable
+                    || !is_immutably_freeze_for_borrow(
+                        interns,
+                        heap,
+                        &env.facts.committed_rcfree,
+                        func.values[*v].ty,
+                        8,
+                    ) =>
+                {
                     val_mut_locs[*v].push((b_idx, o_idx));
                 }
                 OpKind::Drop {
@@ -1518,11 +1565,12 @@ pub(super) fn build_func_mut_info(
                     path,
                     glue,
                 } => {
-                    let is_real = !is_effectively_noop_drop(
+                    let is_real = !is_effectively_noop_drop_with_rcfree(
                         func,
                         interns,
                         funcs,
                         Some(heap),
+                        &env.facts.committed_rcfree,
                         Root::Cell(*cell),
                         path,
                         glue,
@@ -1985,7 +2033,7 @@ fn detect_inline_loop_accum_any(
             {
                 Some(AccumKind::JsArray)
             } else if matches!(
-                eq_class_of(interns, heap, ty),
+                eq_class_of_with_rcfree(interns, heap, &BTreeSet::new(), ty),
                 EqClass::NativeVec(et) if is_host_handle_like(&interns.types, et)
             ) && matches!(
                 &op.kind,

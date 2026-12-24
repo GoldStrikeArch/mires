@@ -3,10 +3,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use mires_jir_ssa::repr::{Func, OpKind, Proj, Root, ValueId};
 use mires_object::jir::hash::Hasher128;
-use mires_object::jir::semantic::{ConstTree, DefinitionId};
+use mires_object::jir::interns::Interns;
+use mires_object::jir::semantic::{
+    CastKind, ConstTree, DefinitionId, StaticPath, StaticStep, UnaryOp,
+};
 use mires_object::jir::types::{
-    AdtKind, FloatWidth, IntWidth, SigDescriptor, TypeId, TypeKind, TypeTable,
+    AdtKind, FieldIdx, FloatWidth, IntWidth, SigDescriptor, TypeId, TypeKind, TypeTable, VariantIdx,
 };
 
 use crate::lower::js::value;
@@ -170,10 +174,284 @@ pub(super) fn sig_structural_hash(table: &TypeTable, sig: &SigDescriptor) -> u12
     sig_types_structural_hash(table, &sig.inputs, sig.output)
 }
 
-pub(super) fn static_name_hash(name: &str) -> u128 {
+pub(crate) fn static_name_hash(name: &str) -> u128 {
     let mut h = Hasher128::new();
     h.write(name.as_bytes());
     finish_u128(&h)
+}
+
+const MAX_W2_STATIC_BYTES: usize = 1_048_576;
+
+pub(super) fn is_pure_w2_static_scalar_ty(table: &TypeTable, ty: TypeId) -> bool {
+    let p = table.peeled(ty);
+    if table.crosses_transparent_union(ty) || table.is_indirect(p) {
+        return false;
+    }
+    matches!(
+        table.get(p).map(|d| &d.kind),
+        Some(
+            TypeKind::Bool
+                | TypeKind::Char
+                | TypeKind::Integer {
+                    width: IntWidth::W8 | IntWidth::W16 | IntWidth::W32 | IntWidth::W64,
+                    ..
+                }
+                | TypeKind::Float(FloatWidth::F32 | FloatWidth::F64)
+        )
+    )
+}
+
+/// Returns `true` when `ty` (after transparent peeling, e.g. `NonNull<[u8]>`) is a fat raw
+/// pointer to a byte slice (`*const [u8]`, `*mut [u8]`, `*const [i8]`, `*mut [i8]`).
+pub(in crate::analysis::ptr_world) fn ty_is_w2_byte_slice_raw_ptr(
+    table: &TypeTable,
+    ty: TypeId,
+) -> bool {
+    let p = table.peeled(ty);
+    let Some(TypeKind::RawPointer { pointee, .. }) = table.get(p).map(|d| &d.kind) else {
+        return false;
+    };
+    let pp = table.peeled(*pointee);
+    match table.get(pp).map(|d| &d.kind) {
+        Some(TypeKind::Slice(el)) => is_byte_scalar_ty(table, *el),
+        _ => false,
+    }
+}
+
+/// Encodes a pure, relocation-free scalar/array/struct constant initializer into its exact
+/// little-endian byte image and alignment (`>= 8`) for `__rt.w2_static(new Uint8Array(...), align)`.
+///
+/// Shared single source of truth across `extract_static_into`, `verify.rs`, and `constant.rs`.
+pub(crate) fn encode_w2_static_bytes(
+    table: &TypeTable,
+    tree: &ConstTree,
+    ty: TypeId,
+) -> Option<(Vec<u8>, u64)> {
+    if table.crosses_transparent_union(ty) {
+        return None;
+    }
+    let desc = table.get(ty)?;
+    if !desc.layout.is_sized() || desc.layout.is_zst() {
+        return None;
+    }
+    let total_size = usize::try_from(desc.layout.size()?).ok()?;
+    if total_size == 0 || total_size > MAX_W2_STATIC_BYTES {
+        return None;
+    }
+    let align = desc.layout.align().unwrap_or(1).max(8);
+    if !align.is_power_of_two() || align > 268_435_456 {
+        return None;
+    }
+    let mut buf = vec![0u8; total_size];
+    let mut stack: Vec<(&ConstTree, TypeId, usize, u8)> = vec![(tree, ty, 0, 0)];
+    while let Some((cur_tree, mut cur_ty, off, depth)) = stack.pop() {
+        if depth > 24 {
+            return None;
+        }
+        // Peel transparent wrappers and pattern types without crossing transparent unions.
+        let mut active_tree = cur_tree;
+        for _ in 0..16 {
+            if table.crosses_transparent_union(cur_ty) {
+                return None;
+            }
+            let d = table.get(cur_ty)?;
+            if let Some(inner) = d.js.transparent {
+                if let ConstTree::Aggregate(fields) = active_tree {
+                    let inner_is_agg = table.get(table.peeled(inner.ty)).is_some_and(|id| {
+                        matches!(
+                            id.kind,
+                            TypeKind::Adt {
+                                kind: AdtKind::Struct { .. } | AdtKind::Union { .. },
+                                ..
+                            } | TypeKind::Tuple(_)
+                                | TypeKind::Array { .. }
+                                | TypeKind::Closure { .. }
+                                | TypeKind::CoroutineClosure { .. }
+                        )
+                    });
+                    if !inner_is_agg {
+                        if let TypeKind::Adt {
+                            kind:
+                                AdtKind::Struct {
+                                    fields: sfields, ..
+                                },
+                            ..
+                        } = &d.kind
+                        {
+                            if fields.len() == sfields.len() {
+                                active_tree = fields.get(inner.field.as_usize())?;
+                            }
+                        }
+                    }
+                }
+                cur_ty = inner.ty;
+                continue;
+            }
+            if let TypeKind::Pattern(base) = d.kind {
+                cur_ty = base;
+                continue;
+            }
+            break;
+        }
+        let d = table.get(cur_ty)?;
+        if d.layout.is_zst() {
+            match active_tree {
+                ConstTree::Unit => continue,
+                ConstTree::Aggregate(fields) if fields.is_empty() => continue,
+                ConstTree::Aggregate(_)
+                | ConstTree::Scalar { .. }
+                | ConstTree::Str(_)
+                | ConstTree::Variant { .. }
+                | ConstTree::Reference(_)
+                | ConstTree::Slice(_)
+                | ConstTree::Global { .. }
+                | ConstTree::Dyn { .. }
+                | ConstTree::Address(_)
+                | ConstTree::SliceAddress { .. }
+                | ConstTree::StaticField { .. }
+                | ConstTree::StaticSlice { .. }
+                | ConstTree::ConstSlot { .. } => return None,
+            }
+        }
+        match active_tree {
+            ConstTree::Scalar { bits, .. } => {
+                if !is_pure_w2_static_scalar_ty(table, cur_ty) {
+                    return None;
+                }
+                let sz = usize::try_from(d.layout.size()?).ok()?;
+                if !matches!(sz, 1 | 2 | 4 | 8) || off.checked_add(sz)? > buf.len() {
+                    return None;
+                }
+                buf[off..off + sz].copy_from_slice(&bits.to_le_bytes()[..sz]);
+            }
+            ConstTree::Aggregate(fields) => match &d.kind {
+                TypeKind::Array { element, length } => {
+                    let len = usize::try_from(*length).ok()?;
+                    if fields.len() != len {
+                        return None;
+                    }
+                    let elem_sz = usize::try_from(table.get(*element)?.layout.size()?).ok()?;
+                    for (i, f) in fields.iter().enumerate().rev() {
+                        let f_off = off.checked_add(i.checked_mul(elem_sz)?)?;
+                        stack.push((f, *element, f_off, depth + 1));
+                    }
+                }
+                TypeKind::Adt {
+                    kind:
+                        AdtKind::Struct {
+                            fields: sfields, ..
+                        },
+                    ..
+                } => {
+                    if fields.len() != sfields.len() {
+                        return None;
+                    }
+                    for (f, sf) in fields.iter().zip(sfields).rev() {
+                        let f_off = off.checked_add(usize::try_from(sf.offset).ok()?)?;
+                        stack.push((f, sf.ty, f_off, depth + 1));
+                    }
+                }
+                TypeKind::Tuple(elems) if elems.len() == 1 && fields.len() == 1 => {
+                    stack.push((&fields[0], elems[0], off, depth + 1));
+                }
+                TypeKind::Tuple(_)
+                | TypeKind::Bool
+                | TypeKind::Char
+                | TypeKind::Integer { .. }
+                | TypeKind::Float(_)
+                | TypeKind::Str
+                | TypeKind::Never
+                | TypeKind::Slice(_)
+                | TypeKind::RawPointer { .. }
+                | TypeKind::Reference { .. }
+                | TypeKind::FnDef { .. }
+                | TypeKind::FnPtr { .. }
+                | TypeKind::Dynamic { .. }
+                | TypeKind::Closure { .. }
+                | TypeKind::CoroutineClosure { .. }
+                | TypeKind::Coroutine(_)
+                | TypeKind::Foreign(_)
+                | TypeKind::Pattern(_)
+                | TypeKind::Opaque
+                | TypeKind::Adt {
+                    kind: AdtKind::Enum { .. } | AdtKind::Union { .. } | AdtKind::Opaque,
+                    ..
+                } => return None,
+            },
+            ConstTree::Unit
+            | ConstTree::Str(_)
+            | ConstTree::Variant { .. }
+            | ConstTree::Reference(_)
+            | ConstTree::Slice(_)
+            | ConstTree::Global { .. }
+            | ConstTree::Dyn { .. }
+            | ConstTree::Address(_)
+            | ConstTree::SliceAddress { .. }
+            | ConstTree::StaticField { .. }
+            | ConstTree::StaticSlice { .. }
+            | ConstTree::ConstSlot { .. } => return None,
+        }
+    }
+    Some((buf, align))
+}
+
+/// Content-addressed canonical [`PtrNode::Static`] hash, little-endian byte image, and alignment
+/// (`>= 8`) for an immutable scalar `ConstTree::ConstSlot` (e.g. `hashbrown`'s `EMPTY_GROUP`
+/// `[255; 8]`). Uses a domain-separated hash prefix so it can never collide with named statics.
+pub(crate) fn const_slot_static_hash(
+    table: &TypeTable,
+    pointee: TypeId,
+    elements: &[ConstTree],
+) -> Option<(u128, Vec<u8>, u64)> {
+    if !is_pure_w2_static_scalar_ty(table, pointee) || elements.is_empty() {
+        return None;
+    }
+    let p = table.peeled(pointee);
+    let desc = table.get(p)?;
+    let elem_sz = usize::try_from(desc.layout.size()?).ok()?;
+    if !matches!(elem_sz, 1 | 2 | 4 | 8) {
+        return None;
+    }
+    let total = elements.len().checked_mul(elem_sz)?;
+    if total == 0 || total > MAX_W2_STATIC_BYTES {
+        return None;
+    }
+    let align = desc.layout.align().unwrap_or(1).max(8);
+    let mut buf = Vec::with_capacity(total);
+    for el in elements {
+        let ConstTree::Scalar { bits, .. } = el else {
+            return None;
+        };
+        buf.extend_from_slice(&bits.to_le_bytes()[..elem_sz]);
+    }
+    let mut h = Hasher128::new();
+    h.write(b"\0mires:w2_const_slot:");
+    h.write(&(elem_sz as u64).to_le_bytes());
+    h.write(&buf);
+    Some((finish_u128(&h), buf, align))
+}
+
+/// Computes the exact byte offset of a [`StaticPath`] into a `World2Linear` static when the path
+/// is locally verifiable without cross-partition static-type lookup (currently a single
+/// `StaticStep::Index(k)` into an array of pure linear scalars). Returns `None` (fail closed) on
+/// field-name or multi-step projections.
+pub(crate) fn static_path_w2_byte_offset(
+    table: &TypeTable,
+    ptr_ty: TypeId,
+    path: &StaticPath,
+) -> Option<u64> {
+    if !ty_is_thin_raw_ptr(table, ptr_ty) || !path.rest.is_empty() {
+        return None;
+    }
+    let StaticStep::Index(idx) = path.first else {
+        return None;
+    };
+    let pointee = value::pointee_of(table, ptr_ty)?;
+    if !is_pure_w2_static_scalar_ty(table, pointee) {
+        return None;
+    }
+    let elem_sz = table.get(table.peeled(pointee))?.layout.size()?;
+    u64::from(idx).checked_mul(elem_sz)
 }
 
 /// Iterative check whether `ty` is a pointer/reference or an aggregate transitively containing
@@ -312,6 +590,189 @@ pub(in crate::analysis::ptr_world) fn ty_is_thin_raw_ptr(table: &TypeTable, ty: 
     )
 }
 
+/// Whether `ty` (after transparent peeling) is a thin reference (`&T` / `&mut T`) whose pointee
+/// is a non-ZST, non-indirect linear-storable scalar (e.g. `&usize`, `&mut u8`, `&u32`).
+///
+/// In JS lowering, a reference to a direct scalar shares the exact same slot/address carrier as a
+/// raw pointer (`borrow_view_for` -> `slot_of` returns the raw World-2 integer address untouched,
+/// and `read_place`/`write_place` lower `DirectByte`/`DirectU16`/`DirectScalar` directly through
+/// `_w2_*` views).
+/// Whether `ty` (after peeling transparent wrappers such as `MaybeUninit`) is a fixed-size
+/// non-empty byte array (`[u8; N]` or `[i8; N]`, `N > 0`), which can be loaded/stored directly
+/// from/to World-2 linear memory (`_w2_u8` / `_w2_i8`) as a value copy.
+pub(crate) fn w2_byte_array_shape(table: &TypeTable, ty: TypeId) -> Option<(bool, u64)> {
+    let peeled = table.peeled(ty);
+    match table.get(peeled).map(|d| &d.kind) {
+        Some(TypeKind::Array { element, length }) if *length > 0 => {
+            let ep = table.peeled(*element);
+            match table.get(ep).map(|d| &d.kind) {
+                Some(TypeKind::Integer {
+                    signed,
+                    width: IntWidth::W8,
+                }) => Some((*signed, *length)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Whether `root` is a `&[u8]` / `&mut [u8]` (or transparent-wrapped byte slice) reference whose
+/// every use in `func` only observes slice metadata (`PtrMetadata` / `.len()`) or converts back
+/// to a raw byte/thin pointer (`RawView([Deref])` / `BorrowView([Deref])` / `Cast` to thin ptr),
+/// never dereferencing `$b` or escaping across calls/returns/stores. Because `$o` and `$l` are
+/// invariant across World-2 `ArrayBuffer` growth, such borrows can never observe a stale buffer.
+pub(in crate::analysis::ptr_world) fn is_w2_metadata_or_addr_only_byte_slice_ref(
+    func: &Func,
+    interns: &Interns,
+    table: &TypeTable,
+    root: ValueId,
+) -> bool {
+    let is_byte_slice_ref_ty = |ty: TypeId| {
+        let p = table.peeled(ty);
+        matches!(
+            table.get(p).map(|d| &d.kind),
+            Some(TypeKind::Reference { pointee, .. })
+                if matches!(
+                    table.get(table.peeled(*pointee)).map(|d| &d.kind),
+                    Some(TypeKind::Slice(elem)) if is_byte_scalar_ty(table, *elem)
+                )
+        )
+    };
+    let Some(root_ty) = func.ty(root) else {
+        return false;
+    };
+    if !is_byte_slice_ref_ty(root_ty) {
+        return false;
+    }
+    let mut worklist = vec![root];
+    let mut visited = BTreeSet::new();
+    while let Some(cur) = worklist.pop() {
+        if !visited.insert(cur) {
+            continue;
+        }
+        for block in &func.blocks {
+            let mut escaped_in_term = false;
+            block.term.for_each_use(|u| {
+                if u == cur {
+                    escaped_in_term = true;
+                }
+            });
+            if escaped_in_term {
+                return false;
+            }
+            for op in block.all_ops() {
+                let mut used = false;
+                op.kind.for_each_use(|u| {
+                    if u == cur {
+                        used = true;
+                    }
+                });
+                if !used {
+                    continue;
+                }
+                if let OpKind::Copy(v) | OpKind::Move(v) = &op.kind {
+                    if *v == cur {
+                        let Some(r) = op.result else { return false };
+                        worklist.push(r);
+                        continue;
+                    }
+                }
+                if let OpKind::Unary {
+                    op: UnaryOp::PtrMetadata,
+                    v,
+                    ..
+                } = &op.kind
+                {
+                    if *v == cur {
+                        continue;
+                    }
+                }
+                if let OpKind::Intrinsic { name, args, .. } = &op.kind {
+                    if args.as_slice() == [cur]
+                        && matches!(
+                            interns.str(*name),
+                            Some(
+                                "ptr_metadata"
+                                    | "size_of_val"
+                                    | "align_of_val"
+                                    | "min_align_of_val"
+                            )
+                        )
+                    {
+                        continue;
+                    }
+                }
+                if let OpKind::RawView {
+                    root: Root::Value(v),
+                    path,
+                    ..
+                }
+                | OpKind::BorrowView {
+                    root: Root::Value(v),
+                    path,
+                    ..
+                } = &op.kind
+                {
+                    if *v == cur && path.as_slice() == [Proj::Deref] {
+                        let Some(r) = op.result else { return false };
+                        let Some(rty) = func.ty(r) else { return false };
+                        if ty_is_w2_byte_slice_raw_ptr(table, rty) || is_byte_slice_ref_ty(rty) {
+                            worklist.push(r);
+                            continue;
+                        }
+                    }
+                }
+                if let OpKind::Cast {
+                    kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Subtype,
+                    v,
+                    to,
+                    ..
+                } = &op.kind
+                {
+                    if *v == cur {
+                        let tp = table.peeled(*to);
+                        if ty_is_thin_raw_ptr(table, tp) {
+                            continue;
+                        }
+                        if ty_is_w2_byte_slice_raw_ptr(table, tp) || is_byte_slice_ref_ty(tp) {
+                            let Some(r) = op.result else { return false };
+                            worklist.push(r);
+                            continue;
+                        }
+                    }
+                }
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Whether `ty` is a direct Rust reference (`&T` / `&mut T`) whose JS representation is a raw
+/// slot (`PointerForm::Slot`, i.e., `!table.is_indirect(*pointee)`) to a linear-storable scalar
+/// or transparent-wrapped byte array (e.g. `&usize`, `&mut u8`, `&mut MaybeUninit<[u8; N]>`) so
+/// `BorrowView([Deref])` over a World-2 numeric address returns the address directly without
+/// constructing a World-1 `{ $b, $o }` or `__rt.array_ref` wrapper.
+pub(in crate::analysis::ptr_world) fn is_w2_direct_scalar_ref(
+    table: &TypeTable,
+    ty: TypeId,
+) -> bool {
+    let p = table.peeled(ty);
+    if table.is_indirect(p) {
+        return false;
+    }
+    match table.get(p).map(|d| &d.kind) {
+        Some(TypeKind::Reference { pointee, .. }) => {
+            let pt = table.peeled(*pointee);
+            !table.is_zst(pt)
+                && !table.is_indirect(*pointee)
+                && ty_is_linear_storable_pointee(table, pt)
+        }
+        _ => false,
+    }
+}
+
 /// Whether a pointee type `ty` can be loaded/stored directly in World-2 linear memory without ever
 /// storing a bare JS object or unsupported compound representation.
 pub(in crate::analysis::ptr_world) fn ty_is_linear_storable_pointee(
@@ -320,6 +781,9 @@ pub(in crate::analysis::ptr_world) fn ty_is_linear_storable_pointee(
 ) -> bool {
     let p = table.peeled(ty);
     if table.is_zst(p) {
+        return true;
+    }
+    if w2_byte_array_shape(table, p).is_some() {
         return true;
     }
     if table.is_indirect(p) {
@@ -371,7 +835,63 @@ pub(in crate::analysis::ptr_world) fn ty_is_numeric_raw_u8_pointee(
     }
 }
 
-pub(super) fn is_byte_scalar_ty(table: &TypeTable, ty: TypeId) -> bool {
+/// Whether a dereferencing `BorrowView`/`RawView` with `path.len() > 1` stays strictly within
+/// zero-offset transparent wrapper fields (e.g. `Tag(u8).0`, `ManuallyDrop<T>.value`) and
+/// byte-slice/byte-array element indexing (`[u8]` / `[MaybeUninit<Tag>]`), and yields a pointer
+/// whose pointee is valid in a `Uint8Array`-backed `alloc_raw_u8` allocation.
+pub(in crate::analysis::ptr_world) fn deref_view_is_numeric_raw_u8_safe(
+    table: &TypeTable,
+    mut cur_ty: TypeId,
+    path: &[Proj],
+    res_ty: Option<TypeId>,
+) -> bool {
+    let mut saw_deref = false;
+    for proj in path {
+        match proj {
+            Proj::Deref => {
+                let Some(pt) = value::pointee_of(table, cur_ty) else {
+                    return false;
+                };
+                cur_ty = pt;
+                saw_deref = true;
+            }
+            Proj::Field { field, ty } => {
+                if !saw_deref {
+                    cur_ty = *ty;
+                    continue;
+                }
+                let Some(tf) = table.transparent_field(cur_ty) else {
+                    return false;
+                };
+                if tf.field.as_usize() != *field as usize {
+                    return false;
+                }
+                cur_ty = *ty;
+            }
+            Proj::Index(_) | Proj::ConstantIndex { .. } | Proj::Subslice { .. } => {
+                let p = table.peeled(cur_ty);
+                let elem = match table.get(p).map(|d| &d.kind) {
+                    Some(TypeKind::Slice(e) | TypeKind::Array { element: e, .. }) => *e,
+                    _ => return false,
+                };
+                if saw_deref && !is_byte_scalar_ty(table, elem) {
+                    return false;
+                }
+                if !matches!(proj, Proj::Subslice { .. }) {
+                    cur_ty = elem;
+                }
+            }
+            Proj::Downcast { .. } => return false,
+        }
+    }
+    saw_deref
+        && ty_is_numeric_raw_u8_pointee(table, cur_ty)
+        && res_ty
+            .and_then(|r| value::pointee_of(table, r))
+            .is_some_and(|pt| ty_is_numeric_raw_u8_pointee(table, pt))
+}
+
+pub(crate) fn is_byte_scalar_ty(table: &TypeTable, ty: TypeId) -> bool {
     matches!(
         table.get(table.peeled(ty)).map(|d| &d.kind),
         Some(TypeKind::Integer {
@@ -498,6 +1018,40 @@ pub(in crate::analysis::ptr_world) fn single_ptr_field_tuple(
     found
 }
 
+/// If `ty` (after transparent peeling) is a `TypeKind::Adt` enum with **exact-one** pointer-carrying
+/// field across all variants (e.g. `Option<NonNull<u8>>` or `Result<NonNull<[u8]>, AllocError>`),
+/// returns that sole `(variant_idx, field_idx)`.
+///
+/// Mirrors [`single_ptr_field_tuple`]: carries the sole pointer equivalence class directly on the
+/// enum SSA value so unrelated monomorphic `Option`/`Result` call sites (such as `hashbrown`'s
+/// `Global::allocate` vs `Vec`'s `RawVecInner`) never merge through a program-wide `AdtField`.
+pub(in crate::analysis::ptr_world) fn single_ptr_field_enum(
+    table: &TypeTable,
+    ty: TypeId,
+    memo: &mut BTreeMap<TypeId, bool>,
+) -> Option<(u32, u32)> {
+    let p = table.peeled(ty);
+    let TypeKind::Adt {
+        kind: AdtKind::Enum { variants, .. },
+        ..
+    } = &table.get(p)?.kind
+    else {
+        return None;
+    };
+    let mut found: Option<(u32, u32)> = None;
+    for (vi, v) in variants.iter().enumerate() {
+        for (fi, f) in v.fields.iter().enumerate() {
+            if ty_may_carry_ptr(table, f.ty, memo) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some((u32::try_from(vi).ok()?, u32::try_from(fi).ok()?));
+            }
+        }
+    }
+    found
+}
+
 /// Collects every canonical `AdtField`/`AnonField` node transitively contained in `ty` that carries
 /// a pointer (used when `ty` crosses an opaque/transmute/union boundary).
 pub(super) fn collect_contained_ptr_field_nodes(
@@ -530,17 +1084,26 @@ pub(super) fn collect_contained_ptr_field_nodes(
                     }
                 }
                 AdtKind::Enum { variants, .. } => {
-                    let th = type_structural_hash(table, p);
-                    for (vi, v) in variants.iter().enumerate() {
-                        for (fi, f) in v.fields.iter().enumerate() {
-                            if ty_may_carry_ptr(table, f.ty, memo) {
-                                out.push(PtrNode::AdtField {
-                                    def: *def,
-                                    type_hash: th,
-                                    variant: Some(vi as u32),
-                                    field: fi as u32,
-                                });
-                                stack.push(f.ty);
+                    if let Some((pv, pf)) = single_ptr_field_enum(table, p, memo) {
+                        if let Some(f) = variants
+                            .get(VariantIdx(pv))
+                            .and_then(|v| v.fields.get(FieldIdx(pf)))
+                        {
+                            stack.push(f.ty);
+                        }
+                    } else {
+                        let th = type_structural_hash(table, p);
+                        for (vi, v) in variants.iter().enumerate() {
+                            for (fi, f) in v.fields.iter().enumerate() {
+                                if ty_may_carry_ptr(table, f.ty, memo) {
+                                    out.push(PtrNode::AdtField {
+                                        def: *def,
+                                        type_hash: th,
+                                        variant: Some(vi as u32),
+                                        field: fi as u32,
+                                    });
+                                    stack.push(f.ty);
+                                }
                             }
                         }
                     }
@@ -591,7 +1154,7 @@ pub(super) fn collect_contained_ptr_field_nodes(
     }
 }
 
-pub(in crate::analysis::ptr_world) fn field_node_for_type(
+pub(crate) fn field_node_for_type(
     table: &TypeTable,
     base_ty: TypeId,
     variant: Option<u32>,

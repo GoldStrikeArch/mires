@@ -1637,3 +1637,296 @@ test("bool <-> u8/i8 pod_view and untyped copy/swap preserve non-0/1 bytes and s
     rt.w2_dealloc(w2p, 8, 1);
   }
 });
+
+test("bstr_to_lowercase and bstr_to_uppercase preserve exact Unicode parity with zero-alloc ASCII fast path", () => {
+  const makeCtxRuntime = (withBuffer) => {
+    const globals = {
+      crypto: globalThis.crypto,
+      console,
+      TextEncoder,
+      TextDecoder,
+    };
+    if (withBuffer) globals.Buffer = Buffer;
+    const context = vm.createContext(globals);
+    vm.runInContext(source, context);
+    return context.__rt;
+  };
+
+  for (const withBuffer of [true, false]) {
+    const rt = makeCtxRuntime(withBuffer);
+    const enc = (s) => rt.bstr_in(s);
+    const dec = (s) => rt.bstr_out(s);
+
+    // Empty and boundary ASCII code units (`@` = 64, `A` = 65, `Z` = 90, `[` = 91, `` ` `` = 96, `a` = 97, `z` = 122, `{` = 123).
+    assert.strictEqual(rt.bstr_to_lowercase(""), "");
+    assert.strictEqual(rt.bstr_to_uppercase(""), "");
+
+    const alreadyLower = [
+      "a",
+      "ab",
+      "abc",
+      "abcd",
+      "alice",
+      "engineering",
+      "@`{\x00\x7f0123456789!#$%",
+      "alice.smith@example.com",
+      "a".repeat(32),
+      "a".repeat(100),
+    ];
+    for (const s of alreadyLower) {
+      assert.strictEqual(rt.bstr_to_lowercase(s), s);
+    }
+
+    const alreadyUpper = [
+      "A",
+      "AB",
+      "ABC",
+      "ABCD",
+      "ALICE",
+      "ENGINEERING",
+      "@[{\x00\x7f0123456789!#$%",
+      "ALICE.SMITH@EXAMPLE.COM",
+      "A".repeat(32),
+      "A".repeat(100),
+    ];
+    for (const s of alreadyUpper) {
+      assert.strictEqual(rt.bstr_to_uppercase(s), s);
+    }
+
+    // ASCII mixed-case across tail lengths (0..3 mod 4), boundary length 32, and >32 SIMD path.
+    const asciiMixed = [
+      ["A", "a", "A"],
+      ["z", "z", "Z"],
+      ["@AZ[", "@az[", "@AZ["],
+      ["`az{", "`az{", "`AZ{"],
+      ["Alice", "alice", "ALICE"],
+      ["helloWorld", "helloworld", "HELLOWORLD"],
+      ["a".repeat(14) + "Z", "a".repeat(14) + "z", "A".repeat(14) + "Z"],
+      ["a".repeat(15) + "Z", "a".repeat(15) + "z", "A".repeat(15) + "Z"],
+      ["A".repeat(15) + "z", "a".repeat(15) + "z", "A".repeat(15) + "Z"],
+      ["a".repeat(16) + "Z", "a".repeat(16) + "z", "A".repeat(16) + "Z"],
+      ["alice.Smith@Example.com", "alice.smith@example.com", "ALICE.SMITH@EXAMPLE.COM"],
+      ["a".repeat(31) + "Z", "a".repeat(31) + "z", "A".repeat(31) + "Z"],
+      ["A".repeat(31) + "z", "a".repeat(31) + "z", "A".repeat(31) + "Z"],
+      ["a".repeat(40) + "Z", "a".repeat(40) + "z", "A".repeat(40) + "Z"],
+      ["A".repeat(40) + "z", "a".repeat(40) + "z", "A".repeat(40) + "Z"],
+    ];
+    for (const [input, expLower, expUpper] of asciiMixed) {
+      assert.strictEqual(rt.bstr_to_lowercase(input), expLower);
+      assert.strictEqual(rt.bstr_to_uppercase(input), expUpper);
+    }
+
+    // Non-ASCII UTF-8 byte strings (at index 0, middle, end, after ASCII uppercase/lowercase, and >32).
+    const unicodeCases = [
+      ["İ", "i\u0307", "İ"],
+      ["İstanbul", "i\u0307stanbul", "İSTANBUL"],
+      ["Σ", "σ", "Σ"],
+      ["ΟΔΥΣΣΕΥΣ", "οδυσσευς", "ΟΔΥΣΣΕΥΣ"],
+      ["ẞ", "ß", "ẞ"],
+      ["ß", "ß", "SS"],
+      ["straße", "straße", "STRASSE"],
+      ["É", "é", "É"],
+      ["ﬁ", "ﬁ", "FI"],
+      ["🚀Hello", "🚀hello", "🚀HELLO"],
+      ["a😀Z", "a😀z", "A😀Z"],
+      ["A" + "a".repeat(10) + "É", "a".repeat(11) + "é", "A".repeat(11) + "É"],
+      ["a".repeat(10) + "É" + "Z", "a".repeat(10) + "éz", "A".repeat(10) + "ÉZ"],
+      ["a".repeat(14) + "É", "a".repeat(14) + "é", "A".repeat(14) + "É"],
+      ["A" + "a".repeat(14) + "É", "a".repeat(15) + "é", "A".repeat(15) + "É"],
+      ["a".repeat(16) + "É", "a".repeat(16) + "é", "A".repeat(16) + "É"],
+      ["a".repeat(40) + "É", "a".repeat(40) + "é", "A".repeat(40) + "É"],
+      ["A".repeat(40) + "é", "a".repeat(40) + "é", "A".repeat(40) + "É"],
+    ];
+    for (const [input, expLower, expUpper] of unicodeCases) {
+      const b = enc(input);
+      assert.strictEqual(
+        dec(rt.bstr_to_lowercase(b)),
+        expLower,
+        `lowercase mismatch (withBuffer=${withBuffer}) for ${JSON.stringify(input)}`,
+      );
+      assert.strictEqual(
+        dec(rt.bstr_to_uppercase(b)),
+        expUpper,
+        `uppercase mismatch (withBuffer=${withBuffer}) for ${JSON.stringify(input)}`,
+      );
+    }
+  }
+});
+
+test("f64_display_str and f32_display_str return raw Rust Display strings matching native_*_to_string", () => {
+  const rt = makeRuntime();
+  const f64Cases = [
+    [NaN, "NaN"],
+    [Infinity, "inf"],
+    [-Infinity, "-inf"],
+    [-0, "-0"],
+    [0, "0"],
+    [42, "42"],
+    [-12345, "-12345"],
+    [0.5, "0.5"],
+    [-123.456, "-123.456"],
+    [1e-6, "0.000001"],
+    [1e-7, "0.0000001"],
+    [1e20, "100000000000000000000"],
+    [1e21, "1000000000000000000000"],
+    // Exact binary64 decimal midpoint where JS rounds to even ("...12") and Rust rounds up ("...13").
+    [1.00000762939453125, "1.0000076293945313"],
+    [-1.00000762939453125, "-1.0000076293945313"],
+    // Odd final digit >= 16 chars takes fast path and matches Rust Display.
+    [0.12345678901234567, "0.12345678901234566"],
+    [1 / 3, "0.3333333333333333"],
+    [Number.MIN_VALUE, "0." + "0".repeat(323) + "5"],
+  ];
+  for (const [val, expected] of f64Cases) {
+    const raw = rt.f64_display_str(val);
+    assert.strictEqual(typeof raw, "string");
+    assert.strictEqual(raw, expected, `f64_display_str(${val})`);
+    const wrapped = rt.native_f64_to_string(val);
+    assert.strictEqual(wrapped.text, expected);
+    assert.strictEqual(wrapped.cap, expected.length);
+    assert.strictEqual(wrapped.len, expected.length);
+  }
+
+  const f32Cases = [
+    [NaN, "NaN"],
+    [Infinity, "inf"],
+    [-Infinity, "-inf"],
+    [-0, "-0"],
+    [0, "0"],
+    [16777216, "16777216"],
+    [Math.fround(0.1), "0.1"],
+    [Math.fround(1 / 3), "0.33333334"],
+    [Math.fround(-12.25), "-12.25"],
+    [Math.fround(1e-7), "0.0000001"],
+  ];
+  for (const [val, expected] of f32Cases) {
+    const raw = rt.f32_display_str(val);
+    assert.strictEqual(typeof raw, "string");
+    assert.strictEqual(raw, expected, `f32_display_str(${val})`);
+    const wrapped = rt.native_f32_to_string(val);
+    assert.strictEqual(wrapped.text, expected);
+    assert.strictEqual(wrapped.cap, expected.length);
+    assert.strictEqual(wrapped.len, expected.length);
+  }
+});
+
+test("short bstr_bytes uses 8-slot source ring without WeakMap.set while long strings retain WeakMap", () => {
+  const jobs = [];
+  let wmSets = 0;
+  class SpyWeakMap extends WeakMap {
+    set(k, v) {
+      wmSets += 1;
+      return super.set(k, v);
+    }
+  }
+  const ctx = vm.createContext({
+    console,
+    Uint8Array,
+    WeakMap: SpyWeakMap,
+    queueMicrotask: (fn) => jobs.push(fn),
+  });
+  vm.runInContext(source, ctx);
+  const rt = ctx.__rt;
+
+  let unitCalls = 0;
+  const origUnits = rt._bstr_units;
+  rt._bstr_units = (...args) => {
+    unitCalls += 1;
+    return origUnits(...args);
+  };
+
+  // 1. Short (<= 64B) strings never invoke WeakMap.set; all 8 ring entries hit zero-copy bstr_of.
+  wmSets = 0;
+  const recent = [];
+  for (let i = 0; i < 8; i++) {
+    const s = `ring_entry_${i}_${"a".repeat(i * 6)}`;
+    recent.push([s, rt.bstr_bytes(s)]);
+  }
+  assert.equal(wmSets, 0, "short bstr_bytes must not insert into WeakMap");
+  for (const [s, rec] of recent) {
+    assert.equal(rt.bstr_of(rec.$b, 0, rec.$l), s);
+    assert.equal(rt.bstr_of(rec.$b, 5, 5), "entry");
+  }
+  assert.equal(unitCalls, 0, "all 8 short ring entries must hit bstr_of without _bstr_units");
+
+  // 2. Evicting past 8 short strings still stays WeakMap-free and falls back cleanly to _bstr_units
+  //    while preserving memo.map record identity within the same microtask turn.
+  const oldest = recent[0];
+  for (let i = 8; i < 16; i++) {
+    rt.bstr_bytes(`ring_evict_${i}`);
+  }
+  assert.equal(wmSets, 0, "short bstr_bytes past ring size must still avoid WeakMap.set");
+  const roundtrip = rt.bstr_of(oldest[1].$b, 0, oldest[1].$l);
+  assert.equal(roundtrip, oldest[0]);
+  assert.ok(unitCalls > 0, "evicted short buffer falls back to _bstr_units");
+  assert.equal(rt.bstr_bytes(roundtrip), oldest[1], "memo.map preserves identical record within turn");
+
+  // 3. Long (> 64B) strings still register in _bstr_src WeakMap so subslices survive unwind.
+  const longDoc = "L".repeat(80) + "_tail";
+  const longRec = rt.bstr_bytes(longDoc);
+  assert.equal(wmSets, 1, "long bstr_bytes registers in _bstr_src WeakMap");
+  assert.equal(jobs.length, 1);
+  jobs.shift()(); // unwind clears short ring & memo.map
+  unitCalls = 0;
+  assert.equal(rt.bstr_of(longRec.$b, 0, longRec.$l), longDoc);
+  assert.equal(unitCalls, 0, "long string survives unwind via _bstr_src WeakMap");
+});
+
+test("nv_zeroed_arr_p, nv_zeroed_arr, and arr_repeat fill dense own slots across small and >4096 lengths", () => {
+  const ctx = vm.createContext({
+    crypto: globalThis.crypto,
+    console,
+  });
+  vm.runInContext(source, ctx);
+  const rt = ctx.__rt;
+
+  // Pollute the realm's Object.prototype at both low and high indices to ensure no holes leak.
+  vm.runInContext(
+    "Object.prototype[0] = 'POISON'; Object.prototype[4096] = 'POISON'; Object.prototype[9999] = 'POISON';",
+    ctx,
+  );
+  const hasOwn = (arr, i) => Object.prototype.hasOwnProperty.call(arr, i);
+
+  for (const val of [null, 0, undefined]) {
+    for (const n of [0, 1, 64, 4096, 4097, 10000]) {
+      const vp = rt.nv_zeroed_arr_p(n, 100000, val);
+      assert.strictEqual(vp.len, n);
+      assert.strictEqual(vp.buf.length, n);
+      if (n > 0) {
+        assert.strictEqual(hasOwn(vp.buf, 0), true);
+        assert.strictEqual(hasOwn(vp.buf, n - 1), true);
+        assert.strictEqual(vp.buf[0], val);
+        assert.strictEqual(vp.buf[n - 1], val);
+        if (n > 4096) {
+          assert.strictEqual(hasOwn(vp.buf, 4096), true);
+          assert.strictEqual(vp.buf[4096], val);
+        }
+      }
+
+      const va = rt.nv_zeroed_arr(n, 8, 100000, val);
+      assert.strictEqual(va.len, n);
+      assert.strictEqual(va.buf.length, n);
+      if (n === 0) {
+        assert.strictEqual(Object.isFrozen(va.buf), true);
+      } else {
+        assert.strictEqual(hasOwn(va.buf, 0), true);
+        assert.strictEqual(hasOwn(va.buf, n - 1), true);
+        assert.strictEqual(va.buf[0], val);
+        assert.strictEqual(va.buf[n - 1], val);
+      }
+
+      const rep = rt.arr_repeat(n, val);
+      assert.strictEqual(rep.length, n);
+      if (n > 0) {
+        assert.strictEqual(hasOwn(rep, 0), true);
+        assert.strictEqual(hasOwn(rep, n - 1), true);
+        assert.strictEqual(rep[0], val);
+        assert.strictEqual(rep[n - 1], val);
+      }
+    }
+  }
+
+  // Capacity overflow guards still fire before allocating.
+  assert.throws(() => rt.nv_zeroed_arr_p(5000, 4999, null), /capacity overflow/);
+  assert.throws(() => rt.nv_zeroed_arr(5000, 8, 4999, null), /capacity overflow/);
+});

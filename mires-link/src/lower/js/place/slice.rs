@@ -29,7 +29,7 @@ impl<'a> JsCx<'a> {
         pos: StepPos<'_>,
         index: ValueId,
         carried: DerefCarry,
-        state: &mut WalkState,
+        state: &mut WalkState<'_>,
     ) -> Res<()> {
         let StepPos {
             root,
@@ -46,6 +46,45 @@ impl<'a> JsCx<'a> {
             let index = self.expr_of(index)?;
             let current = std::mem::replace(&mut state.current, JsPlace::Unit(jsast::undefined()));
             state.current = match current {
+                JsPlace::FlatFieldsSub { base, prefix, ty } => {
+                    let Some(TypeKind::Array {
+                        element: arr_elem,
+                        length,
+                    }) = self.table.get(self.table.peeled(ty)).map(|d| &d.kind)
+                    else {
+                        return Err(decline(
+                            OpClass::Place,
+                            "dynamic index on non-array FlatFieldsSub",
+                        ));
+                    };
+                    let len = *length as usize;
+                    if !(crate::plan::flat_fields::MIN_FLAT_ARRAY_LEN
+                        ..=crate::plan::flat_fields::MAX_FLAT_ARRAY_LEN)
+                        .contains(&len)
+                    {
+                        return Err(decline(
+                            OpClass::Place,
+                            "dynamic index of committed FlatFields embedded array outside supported length",
+                        ));
+                    }
+                    let keys = (0..len)
+                        .map(|i| {
+                            crate::plan::flat_fields::FlatFieldsPlan::sub_index_key(&prefix, i)
+                        })
+                        .collect();
+                    JsPlace::FlatArrayDynElem {
+                        base,
+                        keys,
+                        idx: index,
+                        elem_ty: *arr_elem,
+                    }
+                }
+                JsPlace::FlatArrayDynElem { .. } => {
+                    return Err(decline(
+                        OpClass::Place,
+                        "nested dynamic index on FlatArrayDynElem",
+                    ));
+                }
                 JsPlace::Array {
                     pointer, length, ..
                 } => self.unwindow_element_place(pointer, length, index),
@@ -98,6 +137,26 @@ impl<'a> JsCx<'a> {
                             elem_ty: element,
                             sub_path: Vec::new(),
                         }
+                    } else if let Some(arr_layout) = state
+                        .flat_fields
+                        .and_then(|p| p.standalone_array(self.table, state.ty))
+                    {
+                        if !(crate::plan::flat_fields::MIN_FLAT_ARRAY_LEN
+                            ..=crate::plan::flat_fields::MAX_FLAT_ARRAY_LEN)
+                            .contains(&arr_layout.len)
+                            || arr_layout.keys.len() != arr_layout.len
+                        {
+                            return Err(decline(
+                                OpClass::Place,
+                                "dynamic index of committed FlatFields standalone array outside supported length",
+                            ));
+                        }
+                        JsPlace::FlatArrayDynElem {
+                            base,
+                            keys: arr_layout.keys.clone(),
+                            idx: index,
+                            elem_ty: arr_layout.elem_ty,
+                        }
                     } else if let Some(info) = self.flat_i64_array_info(state.ty) {
                         JsPlace::FlatI64Elem {
                             buf: base,
@@ -143,7 +202,7 @@ impl<'a> JsCx<'a> {
         idx_offset: u64,
         from_end: bool,
         carried: DerefCarry,
-        state: &mut WalkState,
+        state: &mut WalkState<'_>,
     ) -> Res<()> {
         let StepPos {
             root,
@@ -157,6 +216,40 @@ impl<'a> JsCx<'a> {
         } else {
             let current = std::mem::replace(&mut state.current, JsPlace::Unit(jsast::undefined()));
             state.current = match current {
+                JsPlace::FlatFieldsSub { base, prefix, ty } => {
+                    let Some(TypeKind::Array { length, .. }) =
+                        self.table.get(self.table.peeled(ty)).map(|d| &d.kind)
+                    else {
+                        return Err(decline(
+                            OpClass::Place,
+                            "ConstantIndex on non-array FlatFieldsSub",
+                        ));
+                    };
+                    let idx = if from_end {
+                        length.saturating_sub(idx_offset)
+                    } else {
+                        idx_offset
+                    };
+                    if idx >= *length {
+                        return Err(decline(
+                            OpClass::Place,
+                            "ConstantIndex out of bounds on FlatFieldsSub array",
+                        ));
+                    }
+                    JsPlace::Field {
+                        base,
+                        name: crate::plan::flat_fields::FlatFieldsPlan::sub_index_key(
+                            &prefix,
+                            idx as usize,
+                        ),
+                    }
+                }
+                JsPlace::FlatArrayDynElem { .. } => {
+                    return Err(decline(
+                        OpClass::Place,
+                        "ConstantIndex on dynamically indexed FlatFields array element",
+                    ));
+                }
                 JsPlace::Array {
                     pointer, length, ..
                 } => {
@@ -179,7 +272,26 @@ impl<'a> JsCx<'a> {
                 }
                 other => {
                     let base = self.read_place(&other);
-                    if let Some(info) = self.flat_i64_array_info(state.ty) {
+                    if let Some(arr_layout) = state
+                        .flat_fields
+                        .and_then(|p| p.standalone_array(self.table, state.ty))
+                    {
+                        let idx = if from_end {
+                            (arr_layout.len as u64).saturating_sub(idx_offset)
+                        } else {
+                            idx_offset
+                        };
+                        let Some(key) = arr_layout.keys.get(idx as usize) else {
+                            return Err(decline(
+                                OpClass::Place,
+                                "ConstantIndex out of bounds on FlatFields standalone array",
+                            ));
+                        };
+                        JsPlace::Field {
+                            base,
+                            name: key.clone(),
+                        }
+                    } else if let Some(info) = self.flat_i64_array_info(state.ty) {
                         let idx = if from_end {
                             (info.len as u64).saturating_sub(idx_offset)
                         } else {
@@ -307,7 +419,7 @@ impl<'a> JsCx<'a> {
         from: u64,
         to: u64,
         from_end: bool,
-        state: &mut WalkState,
+        state: &mut WalkState<'_>,
     ) -> Res<()> {
         // A run of a zero-sized array is a zero-sized array at the same address. A run of a slice
         // stays a fat slice whatever its element is, because its `len` is the element count.
@@ -317,6 +429,19 @@ impl<'a> JsCx<'a> {
             }
             state.variant = None;
             return Ok(());
+        }
+        if matches!(
+            state.current,
+            JsPlace::FlatFieldsSub { .. } | JsPlace::FlatArrayDynElem { .. }
+        ) || state
+            .flat_fields
+            .and_then(|p| p.standalone_array(self.table, state.ty))
+            .is_some()
+        {
+            return Err(decline(
+                OpClass::Place,
+                "subslice of committed FlatFields array",
+            ));
         }
         if self.flat_i64_array_info(state.ty).is_some() {
             return Err(decline(

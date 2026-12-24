@@ -1,13 +1,15 @@
 //! Tier A typed-heap `Global` allocation/deallocation hooks (`StandardOperation::is_typed_heap`).
 
-use mires_jir_ssa::repr::{Op, OpKind, ValueId};
+use mires_jir_ssa::repr::{Carrier, Op, OpKind, ValueId};
 use mires_jsast::jsast::{self, BinOp, Expr};
 use mires_jsast::ptr;
 use mires_object::jir::interns::Interns;
-use mires_object::jir::semantic::{CastKind, StandardOperation};
+use mires_object::jir::semantic::{
+    CallSemantic, CastKind, ConstTree, DefinitionId, StandardOperation,
+};
 use mires_object::jir::types::{
-    AdtKind, FloatWidth, IntWidth, PointerForm, RepresentationCandidate, TypeId, TypeKind,
-    TypeTable,
+    AdtKind, AllocatorIdentity, FloatWidth, IntWidth, NominalAbi, PinnedBoundary, PointerForm,
+    RepresentationCandidate, TypeId, TypeKind, TypeTable,
 };
 use mires_runtime::rt_helper::ShimHelper;
 
@@ -89,6 +91,272 @@ impl JsCx<'_> {
         v
     }
 
+    /// Returns `Some((from_pointee, principal))` when `box_res` is a `StandardOperation::BoxNew`
+    /// result whose sole use chain (`Move`, raw-to-raw `Transmute`/`PtrToPtr`/`Subtype`, or
+    /// transparent wrapper `Aggregate`) terminates at a `Cast(CastKind::PointerCoercion)` unsizing
+    /// `Box<T, Global> -> Box<dyn Trait, Global>` where `T` is a sized, non-ZST, indirect
+    /// slot-pointee carried directly as a bare JS object in `{ $p: val, $m: vtable }`.
+    ///
+    /// Under `TypedHeapMode::Unregistered`, eliding the throwaway `{ $b: [val], $o: 0 }` /
+    /// `t_box_new_tracked(val)` slot allocation at `BoxNew` and skipping `raw_to_ref` at the
+    /// `PointerCoercion` cast preserves exact `Box<dyn Trait>` method dispatch, `unref` (via lazy
+    /// `__rt.box(val)` registration on freshly created objects), and drop/unwind semantics.
+    pub(in super::super) fn elided_box_new_dyn_unsize_target(
+        &self,
+        box_res: ValueId,
+    ) -> Option<(TypeId, Option<DefinitionId>)> {
+        let table = self.table;
+        let heap = self.heap();
+        if !heap.is_unregistered_typed_heap() {
+            return None;
+        }
+        let def_op = self.def_of(box_res)?;
+        let OpKind::Call {
+            semantic: CallSemantic::Standard(StandardOperation::BoxNew),
+            args,
+            ..
+        } = &def_op.kind
+        else {
+            return None;
+        };
+        let [val_arg] = args.as_slice() else {
+            return None;
+        };
+        let box_res_ty = self.ty_of(box_res).ok()?;
+        if heap.is_unboxed_box_ty(table, box_res_ty) {
+            return None;
+        }
+        let from_pointee = value::pointee_of(table, box_res_ty)?;
+        let peeled_t = table.peeled(from_pointee);
+        if !table
+            .get(from_pointee)
+            .is_some_and(|d| d.layout.is_sized() && !d.layout.is_zst())
+            || table.is_zst(peeled_t)
+            || table.crosses_transparent_union(from_pointee)
+            || table.crosses_transparent_union(peeled_t)
+            || !table.is_indirect(peeled_t)
+            || !value::is_slot_pointee(table, peeled_t)
+            || table.unsized_tail(from_pointee).is_some()
+            || table.unsized_tail(peeled_t).is_some()
+            || self.soa_layout(from_pointee).is_some()
+            || self.flat_array_shape(from_pointee).is_some()
+        {
+            return None;
+        }
+        if heap.needs_box_tracking(table, from_pointee)
+            && (self.plans.byte_views.raw_byte_derefs()
+                || !self.is_fresh_untracked_box_new_arg(*val_arg, peeled_t))
+        {
+            return None;
+        }
+
+        let mut cur = box_res;
+        for _ in 0..8 {
+            if !self
+                .func
+                .values
+                .get(cur)
+                .is_some_and(|d| d.carrier == Carrier::Baseline)
+            {
+                return None;
+            }
+            let use_op = self.sole_op_use_of(cur)?;
+            match &use_op.kind {
+                OpKind::Move(src) if *src == cur => {
+                    cur = use_op.result?;
+                }
+                OpKind::Cast {
+                    kind: CastKind::Transmute | CastKind::PtrToPtr | CastKind::Subtype,
+                    from,
+                    to,
+                    v,
+                } if *v == cur => {
+                    if !value::is_raw(table, *from) || !value::is_raw(table, *to) {
+                        return None;
+                    }
+                    if value::pointee_of(table, *from).map(|p| table.peeled(p)) != Some(peeled_t)
+                        || value::pointee_of(table, *to).map(|p| table.peeled(p)) != Some(peeled_t)
+                    {
+                        return None;
+                    }
+                    if heap.is_unboxed_box_ty(table, *to) {
+                        return None;
+                    }
+                    cur = use_op.result?;
+                }
+                OpKind::Aggregate {
+                    ty,
+                    fields,
+                    active_field: None,
+                    ..
+                } => {
+                    let tf = table.transparent_field(*ty)?;
+                    if heap.is_unboxed_box_ty(table, *ty)
+                        || !value::is_raw(table, *ty)
+                        || value::pointee_of(table, *ty).map(|p| table.peeled(p)) != Some(peeled_t)
+                    {
+                        return None;
+                    }
+                    let idx = tf.field.as_usize();
+                    if fields.get(idx) != Some(&cur)
+                        || fields
+                            .iter()
+                            .enumerate()
+                            .any(|(i, &f)| i != idx && (f == cur || !self.is_zst_value(f)))
+                    {
+                        return None;
+                    }
+                    cur = use_op.result?;
+                }
+                OpKind::Cast {
+                    kind: CastKind::PointerCoercion,
+                    from,
+                    to,
+                    v,
+                } if *v == cur => {
+                    let is_global_box = |ty: TypeId| {
+                        table.get(ty).is_some_and(|d| {
+                            d.candidate() == RepresentationCandidate::Box
+                                && d.allocator() == AllocatorIdentity::Global
+                                && d.abi() == NominalAbi::Rust
+                                && d.boundary() == PinnedBoundary::None
+                        })
+                    };
+                    if !is_global_box(*from) || !is_global_box(*to) {
+                        return None;
+                    }
+                    let (fp, tp) = peel_lockstep_raw_pointees(table, *from, *to)?;
+                    if table.peeled(fp) != peeled_t || table.unsized_tail(tp).is_some() {
+                        return None;
+                    }
+                    let Some(TypeKind::Dynamic { principal, .. }) = value::kind(table, tp) else {
+                        return None;
+                    };
+                    if self.vtable_name(fp, *principal).is_err() {
+                        return None;
+                    }
+                    return Some((fp, *principal));
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Traces a `Cast(CastKind::PointerCoercion)` source value backwards through the same
+    /// single-use pass-through hops accepted by [`Self::elided_box_new_dyn_unsize_target`] and
+    /// returns `Some((from_pointee, principal))` iff the origin `BoxNew` elided its slot.
+    pub(in super::super) fn find_elided_box_new_dyn_unsize(
+        &self,
+        mut v: ValueId,
+    ) -> Option<(TypeId, Option<DefinitionId>)> {
+        let table = self.table;
+        if !self.heap().is_unregistered_typed_heap() {
+            return None;
+        }
+        for _ in 0..8 {
+            let def = self.def_of(v)?;
+            match &def.kind {
+                OpKind::Call {
+                    semantic: CallSemantic::Standard(StandardOperation::BoxNew),
+                    ..
+                } => return self.elided_box_new_dyn_unsize_target(v),
+                OpKind::Move(src) => v = *src,
+                OpKind::Cast {
+                    kind: CastKind::Transmute | CastKind::PtrToPtr | CastKind::Subtype,
+                    from,
+                    to,
+                    v: src,
+                } if value::is_raw(table, *from) && value::is_raw(table, *to) => {
+                    v = *src;
+                }
+                OpKind::Aggregate {
+                    ty,
+                    fields,
+                    active_field: None,
+                    ..
+                } => {
+                    let tf = table.transparent_field(*ty)?;
+                    v = *fields.get(tf.field.as_usize())?;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Returns the sole op across `self.func` that uses `v`, or `None` if `v` has 0 uses, `>= 2`
+    /// uses, or any terminator use.
+    fn sole_op_use_of(&self, v: ValueId) -> Option<&Op> {
+        let mut found: Option<&Op> = None;
+        for block in &self.func.blocks {
+            let mut term_used = false;
+            block.term.for_each_use(|u| {
+                if u == v {
+                    term_used = true;
+                }
+            });
+            if term_used {
+                return None;
+            }
+            for op in block.all_ops() {
+                let mut count = 0usize;
+                op.kind.for_each_use(|u| {
+                    if u == v {
+                        count += 1;
+                    }
+                });
+                if count == 0 {
+                    continue;
+                }
+                if count > 1 || found.is_some() {
+                    return None;
+                }
+                found = Some(op);
+            }
+        }
+        found
+    }
+
+    /// Whether `val` (the argument to `BoxNew`) provably evaluates to a freshly allocated JS
+    /// object/array that has never been registered in `__rt._boxes` under a prior slot.
+    fn is_fresh_untracked_box_new_arg(&self, mut val: ValueId, peeled_t: TypeId) -> bool {
+        let table = self.table;
+        for _ in 0..8 {
+            let Some(def) = self.def_of(val) else {
+                return false;
+            };
+            match &def.kind {
+                OpKind::Move(src) | OpKind::Copy(src) => val = *src,
+                OpKind::Aggregate {
+                    active_field: None, ..
+                } => {
+                    return match value::kind(table, peeled_t) {
+                        Some(
+                            TypeKind::Closure { .. }
+                            | TypeKind::Tuple(_)
+                            | TypeKind::Adt {
+                                kind: AdtKind::Struct { .. },
+                                ..
+                            },
+                        ) => true,
+                        Some(TypeKind::Adt {
+                            kind: AdtKind::Enum { .. },
+                            ..
+                        }) => table.needs_clone(peeled_t),
+                        _ => false,
+                    };
+                }
+                OpKind::Repeat { .. } => return true,
+                OpKind::Const(ConstTree::Aggregate(_) | ConstTree::Variant { .. }) => {
+                    return table.needs_clone(peeled_t);
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// Lowers the Tier A typed-heap `Global` hooks (`StandardOperation::is_typed_heap`) directly
     /// at call sites when `self.heap().has_typed_heap()` holds (`Unregistered` or `BlkRegistered`).
     pub(super) fn lower_typed_heap_call(
@@ -113,6 +381,15 @@ impl JsCx<'_> {
                 let [val] = args else {
                     return Ok(None);
                 };
+                if let Some(res) = op.result {
+                    if let Ok(res_ty) = self.ty_of(res) {
+                        if heap.is_unboxed_box_ty(table, res_ty)
+                            || self.elided_box_new_dyn_unsize_target(res).is_some()
+                        {
+                            return Ok(Some(Lowered::value(self.expr_of(*val)?)));
+                        }
+                    }
+                }
                 let Some(elem) = result_pointee() else {
                     return Ok(None);
                 };
@@ -559,6 +836,33 @@ fn blk_alloc_arr_call(
         call_args.push(jsast::string(sk));
     }
     shim_call(ShimHelper::TAllocArrBlk, call_args)
+}
+
+/// Peels transparent single-field wrappers on `(from_ty, to_ty)` in lockstep until reaching two
+/// raw pointers, returning their `(from_pointee, to_pointee)` pair (matching `coerce_unsized`).
+fn peel_lockstep_raw_pointees(
+    table: &TypeTable,
+    mut from_ty: TypeId,
+    mut to_ty: TypeId,
+) -> Option<(TypeId, TypeId)> {
+    for _ in 0..8 {
+        match (value::kind(table, from_ty), value::kind(table, to_ty)) {
+            (
+                Some(TypeKind::RawPointer {
+                    pointee: from_pt, ..
+                }),
+                Some(TypeKind::RawPointer { pointee: to_pt, .. }),
+            ) => return Some((*from_pt, *to_pt)),
+            (Some(TypeKind::Adt { .. }), Some(TypeKind::Adt { .. })) => {
+                let from_f = table.transparent_field(from_ty)?;
+                let to_f = table.transparent_field(to_ty)?;
+                from_ty = from_f.ty;
+                to_ty = to_f.ty;
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 fn box_scalar_kind(table: &TypeTable, peeled: TypeId) -> Option<&'static str> {
@@ -1713,5 +2017,1185 @@ mod tests {
             "expected align > 16 BoxNew and TypedAlloc under BlkRegistered to decline fail-closed:\n{js}"
         );
         let _ = (v_b_a64, v_ta_a64);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end lowering + Node.js execution test for recursive unboxed Option<Box<Quad>>"
+    )]
+    fn unboxed_box_recursive_enum_lowering_and_node_execution() {
+        use crate::analysis::byte_views::ByteViewPlan;
+        use crate::analysis::heap::HeapPlan;
+        use crate::lower::js::unsize;
+        use crate::lower::LowerInput;
+        use mires_jir_ssa::repr::{
+            CellDef, CellId, Func, Op, OpKind, Proj, RBlock, RCallee, RTerm, Root, ValueDef,
+            ValueId,
+        };
+        use mires_object::index_vec::IndexVec;
+        use mires_object::item::JsName;
+        use mires_object::jir::interns::Interns;
+        use mires_object::jir::origin::{CallerLocation, OriginId};
+        use mires_object::jir::semantic::{
+            AbiSignature, Body, BodySemantic, CallSemantic, ConstTree, DefinitionId, DirectItemRef,
+            DropGlue, FnBody, ItemId, Signature, StandardOperation,
+        };
+        use mires_object::jir::summary::ItemSummary;
+        use mires_object::jir::types::{
+            AdtKind, DropKind, EnumBoundaryKind, EnumMeta, EnumTagLayout, FieldDescriptor,
+            FieldKey, HeapAllocator, IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts, NominalAbi,
+            PinnedBoundary, PointerForm, SpecializedEnumRepr, StructCandidate, StructMeta,
+            TypeDescriptor, TypeKind, VariantDescriptor, VariantIdx, WireEnumRepr,
+        };
+        use mires_object::opts::Profile;
+        use std::collections::BTreeSet;
+        use std::num::NonZeroU64;
+
+        let mut interns = Interns::new();
+        let unit_ty = TypeId(1);
+        let u32_ty = TypeId(2);
+        let quad_ty = TypeId(3);
+        let ptr_quad = TypeId(4);
+        let box_quad = TypeId(5);
+        let opt_box_quad = TypeId(6);
+        let ref_mut_quad = TypeId(7);
+        let ref_mut_u32 = TypeId(8);
+
+        let s_leaf = interns.intern_str("Leaf");
+        let s_internal = interns.intern_str("Internal");
+        let s_val = interns.intern_str("val");
+        let s_child = interns.intern_str("child");
+        let s_box = interns.intern_str("Box");
+        let s_none = interns.intern_str("None");
+        let s_some = interns.intern_str("Some");
+        let s_f0 = interns.intern_str("_0");
+        let s_box_new = interns.intern_str("mires_box_new");
+        let s_box_drop_glue = interns.intern_str("box_quad_drop_glue");
+
+        interns.types.insert(TypeDescriptor {
+            id: unit_ty,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts::zst(),
+            js: JsFacts::plain(unit_ty),
+        });
+        interns.types.insert(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                shape: JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                ..JsFacts::plain(u32_ty)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: quad_ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 7,
+                    local_hash: 1,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_leaf,
+                            logical_discr: 0,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(s_val),
+                                ty: u32_ty,
+                                offset: 4,
+                            }]),
+                        },
+                        VariantDescriptor {
+                            name: s_internal,
+                            logical_discr: 1,
+                            fields: IndexVec::from(vec![
+                                FieldDescriptor {
+                                    key: FieldKey::Name(s_val),
+                                    ty: u32_ty,
+                                    offset: 4,
+                                },
+                                FieldDescriptor {
+                                    key: FieldKey::Name(s_child),
+                                    ty: opt_box_quad,
+                                    offset: 8,
+                                },
+                            ]),
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta::default(),
+                },
+            },
+            layout: LayoutFacts::sized(12, NonZeroU64::new(4).unwrap())
+                .with_drop(DropKind::Structural),
+            js: JsFacts {
+                is_indirect: true,
+                shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+                ..JsFacts::plain(quad_ty)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: ptr_quad,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: quad_ty,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Slot),
+                ..JsFacts::plain(ptr_quad)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: box_quad,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 1,
+                },
+                args: vec![quad_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_box,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Transparent,
+                        ty: ptr_quad,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Box(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()).with_drop(DropKind::Own),
+            js: JsFacts {
+                peeled: ptr_quad,
+                shape: JsShape::Pointer(PointerForm::Slot),
+                ..JsFacts::plain(box_quad)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: opt_box_quad,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 2,
+                },
+                args: vec![box_quad],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Enum {
+                    variants: IndexVec::from(vec![
+                        VariantDescriptor {
+                            name: s_none,
+                            logical_discr: 0,
+                            fields: IndexVec::new(),
+                        },
+                        VariantDescriptor {
+                            name: s_some,
+                            logical_discr: 1,
+                            fields: IndexVec::from(vec![FieldDescriptor {
+                                key: FieldKey::Name(s_f0),
+                                ty: box_quad,
+                                offset: 0,
+                            }]),
+                        },
+                    ]),
+                    tag_layout: EnumTagLayout::None,
+                    result_ok_variant: None,
+                    tag_key: None,
+                    meta: EnumMeta {
+                        boundary_kind: EnumBoundaryKind::Option,
+                        ..EnumMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap())
+                .with_drop(DropKind::Structural),
+            js: JsFacts {
+                shape: JsShape::Enum(WireEnumRepr::Tag { fieldless: false }),
+                ..JsFacts::plain(opt_box_quad)
+            },
+        });
+        interns.types.set_specialized_enum_repr(
+            opt_box_quad,
+            SpecializedEnumRepr::NullNiche {
+                none_variant: VariantIdx(0),
+                some_variant: VariantIdx(1),
+            },
+        );
+        interns.types.insert(TypeDescriptor {
+            id: ref_mut_quad,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: quad_ty,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Thin),
+                ..JsFacts::plain(ref_mut_quad)
+            },
+        });
+        interns.types.insert(TypeDescriptor {
+            id: ref_mut_u32,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: u32_ty,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+            js: JsFacts {
+                shape: JsShape::Pointer(PointerForm::Slot),
+                ..JsFacts::plain(ref_mut_u32)
+            },
+        });
+
+        let mk_item = |h: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 9,
+                local_hash: h,
+            },
+            instantiation: 0,
+        };
+        let vdef = |ty: TypeId| ValueDef {
+            ty,
+            carrier: mires_jir_ssa::repr::Carrier::Baseline,
+            origin: OriginId(0),
+        };
+
+        // Function:
+        //   leaf = Box::new(Quad::Leaf { val: p0 })
+        //   (*leaf).val = p1                                (field mutation via BorrowView + StoreThrough)
+        //   opt_leaf = Some(leaf)                           (NullNiche Option<Box<Quad>>)
+        //   root = Box::new(Quad::Internal { val: 7, child: opt_leaf })
+        //   r_root: &mut Quad = &mut *root
+        //   (*root) = Quad::Internal { val: 100, child: Some(Box::new(Quad::Leaf { val: 42 })) }
+        //                                                   (in-place overwrite visible via r_root!)
+        //   drop(root)                                      (OpKind::Drop -> no-op when unboxed!)
+        //   return r_root.val + (*r_root.child.unwrap()).val
+        let values = IndexVec::from(vec![
+            vdef(u32_ty),       // 0: p0
+            vdef(u32_ty),       // 1: p1
+            vdef(quad_ty),      // 2: Quad::Leaf { val: p0 }
+            vdef(box_quad),     // 3: leaf = Box::new(v2)
+            vdef(ref_mut_u32),  // 4: &mut (*leaf).val
+            vdef(opt_box_quad), // 5: Some(leaf)
+            vdef(u32_ty),       // 6: 7
+            vdef(quad_ty),      // 7: Quad::Internal { val: 7, child: Some(leaf) }
+            vdef(box_quad),     // 8: root = Box::new(v7)
+            vdef(ref_mut_quad), // 9: r_root = &mut *root
+            vdef(u32_ty),       // 10: 42
+            vdef(quad_ty),      // 11: Quad::Leaf { val: 42 }
+            vdef(box_quad),     // 12: leaf2 = Box::new(v11)
+            vdef(opt_box_quad), // 13: Some(leaf2)
+            vdef(u32_ty),       // 14: 100
+            vdef(quad_ty),      // 15: Quad::Internal { val: 100, child: Some(leaf2) }
+            vdef(ref_mut_quad), // 16: &mut *root (overwrite target)
+            vdef(quad_ty),      // 17: *r_root
+            vdef(u32_ty),       // 18: (*r_root).val
+            vdef(opt_box_quad), // 19: (*r_root).child
+            vdef(box_quad),     // 20: child_box (Downcast Some -> Field 0)
+            vdef(quad_ty),      // 21: *child_box
+            vdef(u32_ty),       // 22: (*child_box).val
+            vdef(u32_ty),       // 23: v18 + v22
+        ]);
+        let ops = vec![
+            Op {
+                result: Some(ValueId(2)),
+                origin: OriginId(0),
+                kind: OpKind::Aggregate {
+                    ty: quad_ty,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![ValueId(0)],
+                },
+            },
+            Op {
+                result: Some(ValueId(3)),
+                origin: OriginId(0),
+                kind: OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(10),
+                        link_name: s_box_new,
+                    },
+                    args: vec![ValueId(2)],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::BoxNew),
+                },
+            },
+            Op {
+                result: Some(ValueId(4)),
+                origin: OriginId(0),
+                kind: OpKind::BorrowView {
+                    root: Root::Value(ValueId(3)),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Downcast { variant: 0 },
+                        Proj::Field {
+                            field: 0,
+                            ty: u32_ty,
+                        },
+                    ],
+                    mutable: true,
+                },
+            },
+            Op {
+                result: None,
+                origin: OriginId(0),
+                kind: OpKind::StoreThrough {
+                    ptr: ValueId(4),
+                    v: ValueId(1),
+                },
+            },
+            Op {
+                result: Some(ValueId(5)),
+                origin: OriginId(0),
+                kind: OpKind::Aggregate {
+                    ty: opt_box_quad,
+                    variant: 1,
+                    active_field: None,
+                    fields: vec![ValueId(3)],
+                },
+            },
+            Op {
+                result: Some(ValueId(6)),
+                origin: OriginId(0),
+                kind: OpKind::Const(ConstTree::Scalar {
+                    bits: 7,
+                    width: IntWidth::W32,
+                }),
+            },
+            Op {
+                result: Some(ValueId(7)),
+                origin: OriginId(0),
+                kind: OpKind::Aggregate {
+                    ty: quad_ty,
+                    variant: 1,
+                    active_field: None,
+                    fields: vec![ValueId(6), ValueId(5)],
+                },
+            },
+            Op {
+                result: Some(ValueId(8)),
+                origin: OriginId(0),
+                kind: OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(10),
+                        link_name: s_box_new,
+                    },
+                    args: vec![ValueId(7)],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::BoxNew),
+                },
+            },
+            Op {
+                result: Some(ValueId(9)),
+                origin: OriginId(0),
+                kind: OpKind::BorrowView {
+                    root: Root::Value(ValueId(8)),
+                    path: vec![Proj::Deref],
+                    mutable: true,
+                },
+            },
+            Op {
+                result: Some(ValueId(10)),
+                origin: OriginId(0),
+                kind: OpKind::Const(ConstTree::Scalar {
+                    bits: 42,
+                    width: IntWidth::W32,
+                }),
+            },
+            Op {
+                result: Some(ValueId(11)),
+                origin: OriginId(0),
+                kind: OpKind::Aggregate {
+                    ty: quad_ty,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![ValueId(10)],
+                },
+            },
+            Op {
+                result: Some(ValueId(12)),
+                origin: OriginId(0),
+                kind: OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(10),
+                        link_name: s_box_new,
+                    },
+                    args: vec![ValueId(11)],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::BoxNew),
+                },
+            },
+            Op {
+                result: Some(ValueId(13)),
+                origin: OriginId(0),
+                kind: OpKind::Aggregate {
+                    ty: opt_box_quad,
+                    variant: 1,
+                    active_field: None,
+                    fields: vec![ValueId(12)],
+                },
+            },
+            Op {
+                result: Some(ValueId(14)),
+                origin: OriginId(0),
+                kind: OpKind::Const(ConstTree::Scalar {
+                    bits: 100,
+                    width: IntWidth::W32,
+                }),
+            },
+            Op {
+                result: Some(ValueId(15)),
+                origin: OriginId(0),
+                kind: OpKind::Aggregate {
+                    ty: quad_ty,
+                    variant: 1,
+                    active_field: None,
+                    fields: vec![ValueId(14), ValueId(13)],
+                },
+            },
+            Op {
+                result: Some(ValueId(16)),
+                origin: OriginId(0),
+                kind: OpKind::BorrowView {
+                    root: Root::Value(ValueId(8)),
+                    path: vec![Proj::Deref],
+                    mutable: true,
+                },
+            },
+            Op {
+                result: None,
+                origin: OriginId(0),
+                kind: OpKind::StoreThrough {
+                    ptr: ValueId(16),
+                    v: ValueId(15),
+                },
+            },
+            Op {
+                result: None,
+                origin: OriginId(0),
+                kind: OpKind::CellAlloc(CellId(0)),
+            },
+            Op {
+                result: None,
+                origin: OriginId(0),
+                kind: OpKind::CellStore {
+                    cell: CellId(0),
+                    v: ValueId(8),
+                },
+            },
+            Op {
+                result: None,
+                origin: OriginId(0),
+                kind: OpKind::Drop {
+                    root: Root::Cell(CellId(0)),
+                    path: Vec::new(),
+                    glue: DropGlue::Direct(DirectItemRef {
+                        item: mk_item(11),
+                        link_name: s_box_drop_glue,
+                    }),
+                },
+            },
+            Op {
+                result: Some(ValueId(17)),
+                origin: OriginId(0),
+                kind: OpKind::Deref(ValueId(9)),
+            },
+            Op {
+                result: Some(ValueId(18)),
+                origin: OriginId(0),
+                kind: OpKind::Field {
+                    base: ValueId(17),
+                    variant: Some(1),
+                    field: 0,
+                },
+            },
+            Op {
+                result: Some(ValueId(19)),
+                origin: OriginId(0),
+                kind: OpKind::Field {
+                    base: ValueId(17),
+                    variant: Some(1),
+                    field: 1,
+                },
+            },
+            Op {
+                result: Some(ValueId(20)),
+                origin: OriginId(0),
+                kind: OpKind::Field {
+                    base: ValueId(19),
+                    variant: Some(1),
+                    field: 0,
+                },
+            },
+            Op {
+                result: Some(ValueId(21)),
+                origin: OriginId(0),
+                kind: OpKind::Deref(ValueId(20)),
+            },
+            Op {
+                result: Some(ValueId(22)),
+                origin: OriginId(0),
+                kind: OpKind::Field {
+                    base: ValueId(21),
+                    variant: Some(0),
+                    field: 0,
+                },
+            },
+            Op {
+                result: Some(ValueId(23)),
+                origin: OriginId(0),
+                kind: OpKind::Binary {
+                    op: mires_object::jir::semantic::BinaryOp::Add,
+                    l: ValueId(18),
+                    r: ValueId(22),
+                    ty: u32_ty,
+                },
+            },
+        ];
+
+        let func = Func {
+            item: mk_item(0),
+            sig: Signature {
+                arguments: vec![u32_ty, u32_ty],
+                result: u32_ty,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+            cells: IndexVec::from(vec![CellDef {
+                ty: box_quad,
+                boxed: true,
+                origin: OriginId(0),
+            }]),
+            values,
+            blocks: IndexVec::from(vec![RBlock {
+                params: vec![ValueId(0), ValueId(1)],
+                plain_ops: ops,
+                term: RTerm::Return(Some(ValueId(23))),
+            }]),
+        };
+
+        let lower_with = |unboxed: bool| {
+            let mut heap = HeapPlan::test_unregistered();
+            if unboxed {
+                heap = heap.with_unboxed_box_types(BTreeSet::from([box_quad]));
+            }
+            let items = std::collections::BTreeMap::new();
+            let body = Body::Function(FnBody {
+                item: func.item,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+                signature: func.sig.clone(),
+            });
+            let summary = ItemSummary::synthetic_available(JsName::from("quad_test"), None);
+            let js_name = JsName::new("quad_test".to_owned());
+            let opts = crate::opts::Opts::default()
+                .with_optimizer(crate::opts::OptimizerConfig::on())
+                .with_profile(Some(Profile::ReleaseSpeed));
+            let vtables = unsize::VtableIndex::new();
+            let whole_plans = crate::lower::WholeProgramPlans {
+                items: &items,
+                drop_glue: host::EMPTY_DROP_GLUE,
+                vtables: &vtables,
+                byte_views: ByteViewPlan::ProxyFreeElideScalar,
+                heap: &heap,
+                track_panic_unwind: false,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            let input = LowerInput {
+                name: &js_name,
+                summary: &summary,
+                body: crate::item::BodyRef::Decoded(&body),
+                origins: None,
+                interns: &interns,
+                table: &interns.types,
+                opts: &opts,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                origin_object: None,
+                plans: &whole_plans,
+                ascii: None,
+            };
+            let verified = func
+                .clone()
+                .into_verified::<crate::jir::repr::AnyStage>(input.table)
+                .expect("valid quad func");
+            let lowered = crate::lower::lower_func_probe(&input, &verified).expect("lower");
+            jsast::stmt_to_string(&lowered.decl)
+        };
+
+        let js_unboxed = lower_with(true);
+        let js_boxed = lower_with(false);
+        assert!(
+            js_boxed.contains("$b: ["),
+            "baseline Box<Quad> should allocate slot wrapper:\n{js_boxed}"
+        );
+        assert!(
+            !js_unboxed.contains("$b: [") && !js_unboxed.contains("box_quad_drop_glue"),
+            "unboxed Box<Quad> must eliminate slot wrappers and elide Box drop glue:\n{js_unboxed}"
+        );
+
+        let script = format!(
+            "const assert = require('assert');\n\
+             const __rt = {{\n\
+               overwrite(dst, src) {{\n\
+                 for (const k of Object.keys(dst)) delete dst[k];\n\
+                 Object.assign(dst, src);\n\
+               }},\n\
+             }};\n\
+             {js_unboxed}\n\
+             assert.strictEqual(quad_test(10, 25), 142);\n"
+        );
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node must execute");
+        assert!(
+            out.status.success(),
+            "Node unboxed Box<Quad> execution failed:\n{}\nJS:\n{js_unboxed}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests Box::new(closure) -> Box<dyn Trait> slot elision across fused/unfused, tracked/untracked, BlkRegistered/multi-use/non-fresh fail-closed cases, and Node execution"
+    )]
+    fn box_new_dyn_unsize_elides_slot_fused_unfused_tracked_and_executes_in_node() {
+        use std::collections::BTreeSet;
+
+        use mires_jir_ssa::repr::{FuncBuilder, OpKind, RCallee, RTerm};
+        use mires_jsast::jsast;
+        use mires_object::index_vec::IndexVec;
+        use mires_object::item::JsName;
+        use mires_object::jir::interns::Interns;
+        use mires_object::jir::origin::{CallerLocation, OriginId};
+        use mires_object::jir::semantic::{
+            AbiSignature, Body, BodySemantic, CallSemantic, CastKind, DefinitionId, FnBody, ItemId,
+            Signature, StandardOperation,
+        };
+        use mires_object::jir::summary::ItemSummary;
+        use mires_object::jir::types::{
+            AdtKind, DropKind, FieldDescriptor, FieldKey, HeapAllocator, IntFacts, IntWidth,
+            JsFacts, JsShape, LayoutFacts, NominalAbi, PinnedBoundary, PointerForm,
+            StructCandidate, StructMeta, TransparentField, TypeDescriptor, TypeId, TypeKind,
+        };
+        use mires_object::opts::Profile;
+
+        use crate::analysis::byte_views::ByteViewPlan;
+        use crate::analysis::heap::{HeapPlan, TypedHeapMode};
+        use crate::lower::js::{host, unsize};
+        use crate::lower::LowerInput;
+
+        const O: OriginId = OriginId(0);
+        let align4 = std::num::NonZeroU64::new(4).unwrap();
+        let mut interns = Interns::new();
+        let s_box_new = interns.intern_str("mires_box_new");
+        let s_ptr_field = interns.intern_str("ptr");
+        let s_side = interns.intern_str("side_effect");
+
+        let u32_ty = TypeId(1);
+        let closure_ty = TypeId(2);
+        let raw_mut_closure = TypeId(3);
+        let raw_const_closure = TypeId(4);
+        let box_closure = TypeId(5);
+        let dyn_trait = TypeId(6);
+        let raw_const_dyn = TypeId(7);
+        let box_dyn = TypeId(8);
+        let pair_ret = TypeId(9);
+
+        let principal = Some(DefinitionId {
+            crate_id: 2,
+            local_hash: 777,
+        });
+
+        let mut u32_js = JsFacts::plain(u32_ty);
+        u32_js.shape = JsShape::Int(IntFacts {
+            signed: false,
+            width: IntWidth::W32,
+        });
+        interns.intern_type(TypeDescriptor {
+            id: u32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, align4),
+            js: u32_js,
+        });
+        let mut cl_js = JsFacts::plain(closure_ty);
+        cl_js.is_indirect = true;
+        cl_js.needs_clone = true;
+        cl_js.shape = JsShape::PositionalFields(IndexVec::from(vec![
+            FieldDescriptor {
+                key: FieldKey::Index(0),
+                ty: u32_ty,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Index(1),
+                ty: u32_ty,
+                offset: 4,
+            },
+        ]));
+        interns.intern_type(TypeDescriptor {
+            id: closure_ty,
+            name: None,
+            kind: TypeKind::Closure {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 2,
+                },
+                upvars: vec![u32_ty, u32_ty],
+                fn_pointer_shim: None,
+            },
+            layout: LayoutFacts::sized(8, align4).with_drop(DropKind::Own),
+            js: cl_js,
+        });
+        for (id, mutable) in [(raw_mut_closure, true), (raw_const_closure, false)] {
+            let mut rjs = JsFacts::plain(id);
+            rjs.shape = JsShape::Pointer(PointerForm::Slot);
+            interns.intern_type(TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::RawPointer {
+                    pointee: closure_ty,
+                    mutable,
+                },
+                layout: LayoutFacts::sized(4, align4),
+                js: rjs,
+            });
+        }
+        let mut box_cl_js = JsFacts::plain(box_closure);
+        box_cl_js.peeled = raw_const_closure;
+        box_cl_js.transparent = Some(TransparentField {
+            field: mires_object::jir::types::FieldIdx(0),
+            ty: raw_const_closure,
+        });
+        box_cl_js.shape = JsShape::Pointer(PointerForm::Slot);
+        interns.intern_type(TypeDescriptor {
+            id: box_closure,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 5,
+                },
+                args: vec![closure_ty],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_ptr_field,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_ptr_field),
+                        ty: raw_const_closure,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Box(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(4, align4).with_drop(DropKind::Own),
+            js: box_cl_js,
+        });
+        interns.intern_type(TypeDescriptor {
+            id: dyn_trait,
+            name: None,
+            kind: TypeKind::Dynamic {
+                principal,
+                auto: vec![],
+            },
+            layout: LayoutFacts::unsized_layout(0, align4),
+            js: JsFacts::plain(dyn_trait),
+        });
+        let mut rcd_js = JsFacts::plain(raw_const_dyn);
+        rcd_js.shape = JsShape::Pointer(PointerForm::FatDyn);
+        interns.intern_type(TypeDescriptor {
+            id: raw_const_dyn,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: dyn_trait,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, align4),
+            js: rcd_js,
+        });
+        let mut box_dyn_js = JsFacts::plain(box_dyn);
+        box_dyn_js.peeled = raw_const_dyn;
+        box_dyn_js.transparent = Some(TransparentField {
+            field: mires_object::jir::types::FieldIdx(0),
+            ty: raw_const_dyn,
+        });
+        box_dyn_js.shape = JsShape::Pointer(PointerForm::FatDyn);
+        interns.intern_type(TypeDescriptor {
+            id: box_dyn,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 8,
+                },
+                args: vec![dyn_trait],
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_ptr_field,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(s_ptr_field),
+                        ty: raw_const_dyn,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta {
+                        candidate: StructCandidate::Box(HeapAllocator::Global),
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized(8, align4).with_drop(DropKind::Own),
+            js: box_dyn_js,
+        });
+        let mut pair_js = JsFacts::plain(pair_ret);
+        pair_js.is_indirect = true;
+        pair_js.shape = JsShape::PositionalFields(IndexVec::from(vec![
+            FieldDescriptor {
+                key: FieldKey::Index(0),
+                ty: box_dyn,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Index(1),
+                ty: raw_mut_closure,
+                offset: 8,
+            },
+        ]));
+        interns.intern_type(TypeDescriptor {
+            id: pair_ret,
+            name: None,
+            kind: TypeKind::Tuple(vec![box_dyn, raw_mut_closure]),
+            layout: LayoutFacts::sized(12, align4),
+            js: pair_js,
+        });
+
+        let mk_item = |h: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 9,
+                local_hash: h,
+            },
+            instantiation: 0,
+        };
+
+        #[derive(Clone, Copy)]
+        enum Case {
+            FusedUntracked,
+            FusedTrackedFresh,
+            UnfusedTrackedFresh,
+            BlkRegistered,
+            TrackedNonFreshParam,
+            MultiUseBoxNew,
+        }
+
+        let lower_case = |case: Case| -> String {
+            let (args, res_ty) = match case {
+                Case::TrackedNonFreshParam => (vec![closure_ty], box_dyn),
+                Case::MultiUseBoxNew => (vec![u32_ty, u32_ty], pair_ret),
+                _ => (vec![u32_ty, u32_ty], box_dyn),
+            };
+            let sig = Signature {
+                arguments: args.clone(),
+                result: res_ty,
+                abi: AbiSignature {
+                    parameters: args.len() as u16,
+                    ..Default::default()
+                },
+            };
+            let mut b = FuncBuilder::new(mk_item(1), sig.clone());
+            let bb0 = FuncBuilder::ENTRY;
+            let cl_val = match case {
+                Case::TrackedNonFreshParam => b.param(closure_ty, O),
+                _ => {
+                    let a = b.param(u32_ty, O);
+                    let c = b.param(u32_ty, O);
+                    b.op(
+                        bb0,
+                        OpKind::Aggregate {
+                            ty: closure_ty,
+                            variant: 0,
+                            active_field: None,
+                            fields: vec![a, c],
+                        },
+                        closure_ty,
+                        O,
+                    )
+                }
+            };
+            // Real rustc MIR shape: `mires_box_new(cl) -> *mut Closure` -> `Transmute -> Box<Closure>`
+            // -> `PointerCoercion -> Box<dyn Trait>`.
+            let raw_box = b.op(
+                bb0,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: mk_item(10),
+                        link_name: s_box_new,
+                    },
+                    args: vec![cl_val],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::BoxNew),
+                },
+                raw_mut_closure,
+                O,
+            );
+            let cast_bb = if matches!(case, Case::UnfusedTrackedFresh) {
+                // Force `raw_box` to be non-inline (unfused local) by inserting a barrier call
+                // between `BoxNew` and `Transmute`/`PointerCoercion`.
+                let bb1 = b.block();
+                b.effect(
+                    bb0,
+                    OpKind::Call {
+                        callee: RCallee::Direct {
+                            item: mk_item(11),
+                            link_name: s_side,
+                        },
+                        args: vec![],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                    },
+                    O,
+                );
+                b.terminate(
+                    bb0,
+                    RTerm::Goto(mires_jir_ssa::repr::BlockTarget {
+                        block: bb1,
+                        args: vec![],
+                    }),
+                );
+                bb1
+            } else {
+                bb0
+            };
+            let typed_box = b.op(
+                cast_bb,
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: raw_box,
+                    from: raw_mut_closure,
+                    to: box_closure,
+                },
+                box_closure,
+                O,
+            );
+            let fat = b.op(
+                cast_bb,
+                OpKind::Cast {
+                    kind: CastKind::PointerCoercion,
+                    v: typed_box,
+                    from: box_closure,
+                    to: box_dyn,
+                },
+                box_dyn,
+                O,
+            );
+            if matches!(case, Case::MultiUseBoxNew) {
+                let ret = b.op(
+                    cast_bb,
+                    OpKind::Aggregate {
+                        ty: pair_ret,
+                        variant: 0,
+                        active_field: None,
+                        fields: vec![fat, raw_box],
+                    },
+                    pair_ret,
+                    O,
+                );
+                b.terminate(cast_bb, RTerm::Return(Some(ret)));
+            } else {
+                b.terminate(cast_bb, RTerm::Return(Some(fat)));
+            }
+            let func = b.finish();
+
+            let mut heap = match case {
+                Case::BlkRegistered => {
+                    HeapPlan::default().with_typed_heap_mode(TypedHeapMode::BlkRegistered)
+                }
+                _ => HeapPlan::test_unregistered(),
+            };
+            if matches!(
+                case,
+                Case::FusedTrackedFresh | Case::UnfusedTrackedFresh | Case::TrackedNonFreshParam
+            ) {
+                heap = heap.with_boxed_non_adt_keys(crate::analysis::heap::TrackedSet::Exact(
+                    BTreeSet::from([crate::analysis::heap::NonAdtBoxKey::Closure(DefinitionId {
+                        crate_id: 1,
+                        local_hash: 2,
+                    })]),
+                ));
+            }
+            let mut vtables = unsize::VtableIndex::new();
+            vtables.insert((closure_ty, principal), "vt_closure".to_owned());
+            let items = std::collections::BTreeMap::new();
+            let body = Body::Function(FnBody {
+                item: func.item,
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+                semantic: BodySemantic::Ordinary,
+                signature: sig,
+            });
+            let fn_name = match case {
+                Case::FusedUntracked => "mk_fused_untracked",
+                Case::FusedTrackedFresh => "mk_fused_tracked",
+                Case::UnfusedTrackedFresh => "mk_unfused_tracked",
+                Case::BlkRegistered => "mk_blk_reg",
+                Case::TrackedNonFreshParam => "mk_tracked_param",
+                Case::MultiUseBoxNew => "mk_multi_use",
+            };
+            let js_name = JsName::new(fn_name.to_owned());
+            let summary = ItemSummary::synthetic_available(js_name.clone(), None);
+            let opts = crate::opts::Opts::default()
+                .with_optimizer(crate::opts::OptimizerConfig::on())
+                .with_profile(Some(Profile::ReleaseSpeed));
+            let whole_plans = crate::lower::WholeProgramPlans {
+                items: &items,
+                drop_glue: host::EMPTY_DROP_GLUE,
+                vtables: &vtables,
+                byte_views: ByteViewPlan::ProxyFreeElideScalar,
+                heap: &heap,
+                track_panic_unwind: false,
+                ..crate::lower::WholeProgramPlans::default()
+            };
+            let input = LowerInput {
+                name: &js_name,
+                summary: &summary,
+                body: crate::item::BodyRef::Decoded(&body),
+                origins: None,
+                interns: &interns,
+                table: &interns.types,
+                opts: &opts,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                str_repr: crate::lower::StrWireRepr::Bytes,
+                origin_object: None,
+                plans: &whole_plans,
+                ascii: None,
+            };
+            let verified = func
+                .into_verified::<crate::jir::repr::AnyStage>(input.table)
+                .expect("valid func");
+            let lowered = crate::lower::lower_func_probe(&input, &verified).expect("lower");
+            jsast::stmt_to_string(&lowered.decl)
+        };
+
+        let js_fused_untracked = lower_case(Case::FusedUntracked);
+        let js_fused_tracked = lower_case(Case::FusedTrackedFresh);
+        let js_unfused_tracked = lower_case(Case::UnfusedTrackedFresh);
+        let js_blk_reg = lower_case(Case::BlkRegistered);
+        let js_tracked_param = lower_case(Case::TrackedNonFreshParam);
+        let js_multi_use = lower_case(Case::MultiUseBoxNew);
+
+        for (label, js) in [
+            ("fused untracked", &js_fused_untracked),
+            ("fused tracked fresh", &js_fused_tracked),
+            ("unfused tracked fresh", &js_unfused_tracked),
+        ] {
+            assert!(
+                !js.contains("t_box_new_tracked")
+                    && !js.contains("$b:")
+                    && !js.contains(".$b[")
+                    && js.contains("$p:")
+                    && js.contains("$m: vt_closure"),
+                "{label} Box::new -> Box<dyn Trait> must elide slot allocation:\n{js}"
+            );
+        }
+        assert!(
+            js_blk_reg.contains("t_box_new_blk"),
+            "BlkRegistered mode must NOT elide BoxNew:\n{js_blk_reg}"
+        );
+        assert!(
+            js_tracked_param.contains("t_box_new_tracked"),
+            "tracked BoxNew with non-fresh param must fail closed to t_box_new_tracked:\n{js_tracked_param}"
+        );
+        assert!(
+            js_multi_use.contains("$b:"),
+            "multi-use BoxNew must NOT elide slot allocation:\n{js_multi_use}"
+        );
+
+        let script = format!(
+            "'use strict';\n\
+             const assert = require('node:assert/strict');\n\
+             const log = [];\n\
+             const _boxes = new WeakMap();\n\
+             const __rt = {{\n\
+               box(v) {{\n\
+                 let s = _boxes.get(v);\n\
+                 if (!s) {{ s = {{ $b: [v], $o: 0 }}; _boxes.set(v, s); }}\n\
+                 return s;\n\
+               }},\n\
+               unref(p) {{ return (p && typeof p === 'object' && !('$b' in p)) ? __rt.box(p) : p; }},\n\
+             }};\n\
+             function side_effect() {{ log.push('side'); }}\n\
+             const vt_closure = [\n\
+               (self) => {{ log.push('drop:' + self[0] + ',' + self[1]); }},\n\
+               8,\n\
+               4,\n\
+               (self, x) => self[0] + self[1] + x,\n\
+               (boxSlot) => {{ const cl = boxSlot.$b[boxSlot.$o]; return cl[0] * cl[1]; }},\n\
+             ];\n\
+             {js_fused_untracked}\n\
+             {js_fused_tracked}\n\
+             {js_unfused_tracked}\n\
+             const d1 = mk_fused_untracked(3, 4);\n\
+             assert.strictEqual(d1.$m[3](d1.$p, 10), 17);\n\
+             d1.$m[0](d1.$p);\n\
+             const d2 = mk_fused_tracked(5, 6);\n\
+             assert.strictEqual(d2.$m[3](d2.$p, 1), 12);\n\
+             assert.strictEqual(d2.$m[4](__rt.unref(d2.$p)), 30);\n\
+             assert.strictEqual(__rt.unref(d2.$p), __rt.unref(d2.$p));\n\
+             d2.$m[0](d2.$p);\n\
+             const d3 = mk_unfused_tracked(7, 8);\n\
+             assert.strictEqual(d3.$m[3](d3.$p, 2), 17);\n\
+             d3.$m[0](d3.$p);\n\
+             assert.deepStrictEqual(log, ['drop:3,4', 'drop:5,6', 'side', 'drop:7,8']);\n"
+        );
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node must execute");
+        assert!(
+            out.status.success(),
+            "Node Box::new -> Box<dyn Trait> elision test failed:\n{}\n{}\n{}\n{}",
+            String::from_utf8_lossy(&out.stderr),
+            js_fused_untracked,
+            js_fused_tracked,
+            js_unfused_tracked,
+        );
     }
 }

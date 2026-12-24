@@ -383,6 +383,9 @@ pub(super) fn item_has_virtual_call(item: &LinkItem) -> bool {
 }
 
 pub(super) fn requires_thin_summary(item: &LinkItem) -> bool {
+    if crate::link::emit::is_weak_getrandom_fallback(item) {
+        return false;
+    }
     item.jir.has_body()
         || matches!(
             item.kind,
@@ -402,6 +405,7 @@ pub(super) enum HostBlockCheck {
     UndecodedOrNotFn,
 }
 
+#[cfg(test)]
 impl HostBlockCheck {
     pub(super) const fn may_have_host_block(self) -> bool {
         match self {
@@ -471,7 +475,10 @@ pub(super) fn scan_summary_chunk(
             chunk.flags.set(SummaryBits::ANY_HOST_OR_ZOMBIE);
             chunk.flags.set(SummaryBits::ANY_CHA_GLOBAL_INCOMPLETE);
         }
-        if item.kind == ItemKind::Fn && !item.jir.has_body() {
+        if item.kind == ItemKind::Fn
+            && !item.jir.has_body()
+            && !crate::link::emit::is_weak_getrandom_fallback(item)
+        {
             chunk.flags.set(SummaryBits::ANY_CHA_GLOBAL_INCOMPLETE);
         }
         if item.kind == ItemKind::Static
@@ -566,8 +573,12 @@ pub(super) fn scan_summary_chunk(
             flags.contains(ThinFlags::HAS_HOST_OR_ZOMBIE),
         );
         if item.kind == ItemKind::Fn
-            && flags.contains(ThinFlags::HAS_HOST_OR_ZOMBIE)
-            && decoded_fn_has_host_block(item).may_have_host_block()
+            && (flags.contains(ThinFlags::HAS_HOST_BLOCK)
+                || (flags.contains(ThinFlags::HAS_HOST_OR_ZOMBIE)
+                    && matches!(
+                        decoded_fn_has_host_block(item),
+                        HostBlockCheck::DecodedHasHostBlock
+                    )))
         {
             chunk.flags.set(SummaryBits::ANY_CHA_GLOBAL_INCOMPLETE);
         }
@@ -630,9 +641,11 @@ pub(super) fn scan_summary_chunk(
                     chunk.ref_edges.push((method_idx, idx_u32, false));
                 }
             }
-            // A `VtableMethod::TraitVPtr` supertrait upcast entry is recorded in `item.refs`
-            // pointing at the supertrait vtable; disqualify that supertrait principal so CHA never
-            // devirtualizes an upcast trait object to one subtrait implementor.
+            // `VtableMethod::TraitVPtr` supertrait entries only observe the supertrait principal
+            // when a reachable `CastKind::DynUpcast` (or opaque boundary) actually upcasts to it;
+            // `thin.dyn_disqualified_traits()` already records every `DynUpcast` target principal.
+            // Still verify every referenced vtable carries a valid vtable summary so malformed
+            // supertrait entries fail closed.
             for dep in &item.refs {
                 if dep == name {
                     continue;
@@ -641,13 +654,13 @@ pub(super) fn scan_summary_chunk(
                     .get(dep.as_str())
                     .map(|&dep_idx| entries[dep_idx as usize].1)
                     .or_else(|| table.get(dep));
-                if let Some(sup_def) = dep_item
-                    .filter(|dep_item| dep_item.kind == ItemKind::Vtable)
-                    .and_then(valid_thin)
-                    .and_then(ThinSummary::as_vtable)
-                    .and_then(|vf| vf.trait_ref)
-                {
-                    chunk.disqualified_traits.push(sup_def);
+                if dep_item.is_some_and(|dep_item| {
+                    dep_item.kind == ItemKind::Vtable
+                        && valid_thin(dep_item)
+                            .and_then(ThinSummary::as_vtable)
+                            .is_none()
+                }) {
+                    chunk.flags.set(SummaryBits::ANY_VTABLE_MISSING_FACT);
                 }
             }
         } else if item.kind == ItemKind::Vtable {

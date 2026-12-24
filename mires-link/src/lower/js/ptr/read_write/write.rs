@@ -95,8 +95,7 @@ impl<'a> JsCx<'a> {
         }
         if !is_slot_pointee(table, pointee) {
             let ptr_expr = pointer.into_expr();
-            let mut stmts =
-                super::super::super::emit::places::raw_slot_field_init_guards_expr(&ptr_expr);
+            let mut stmts = self.raw_slot_field_init_guards_expr(&ptr_expr);
             stmts.extend(self.write_indirect(pointee, IndirectDest::InPlace(ptr_expr), value)?);
             return Ok(stmts);
         }
@@ -172,19 +171,66 @@ impl<'a> JsCx<'a> {
         let slot = pointer.into_slot_unchecked();
         if table.is_indirect(pointee) {
             match unwrap_rt_box(slot.into_expr()) {
-                Ok((prefix, inner)) => {
+                Ok((mut prefix, inner)) => {
+                    let (inner_prefix, inner_tail) = super::super::peel_seq(inner);
+                    prefix.extend(inner_prefix);
                     let mut stmts: Vec<Stmt> = prefix.into_iter().map(jsast::expr_stmt).collect();
-                    stmts.extend(self.overwrite_indirect(pointee, inner, value)?);
+                    match inner_tail {
+                        Expr::Index(base, key) => {
+                            stmts.extend(self.write_indirect(
+                                pointee,
+                                IndirectDest::Slot {
+                                    base: *base,
+                                    key: super::super::SlotKey::Index(*key),
+                                },
+                                value,
+                            )?);
+                        }
+                        Expr::Member(base, name) => {
+                            stmts.extend(self.raw_slot_parent_init_guards(base.as_ref()));
+                            stmts.extend(self.write_indirect(
+                                pointee,
+                                IndirectDest::Slot {
+                                    base: *base,
+                                    key: super::super::SlotKey::Field(name),
+                                },
+                                value,
+                            )?);
+                        }
+                        Expr::Call(callee, mut args)
+                            if super::super::match_shim_member(&callee)
+                                == Some(ShimHelper::TrackElem)
+                                && args.len() >= 2 =>
+                        {
+                            let key = args.remove(1).into_value();
+                            let base = args.remove(0).into_value();
+                            if let (Some(base), Some(key)) = (base, key) {
+                                stmts.extend(self.write_indirect(
+                                    pointee,
+                                    IndirectDest::Slot {
+                                        base,
+                                        key: super::super::SlotKey::Index(key),
+                                    },
+                                    value,
+                                )?);
+                            } else {
+                                stmts.extend(self.overwrite_indirect(
+                                    pointee,
+                                    Expr::Call(callee, args),
+                                    value,
+                                )?);
+                            }
+                        }
+                        other => {
+                            stmts.extend(self.overwrite_indirect(pointee, other, value)?);
+                        }
+                    }
                     return Ok(stmts);
                 }
                 Err(raw_slot) => {
                     let (mut stmts, target) = SlotExpr::from_expr(raw_slot).element_target(self);
                     if let jsast::AssignTarget::Member { object: parent, .. } = &target {
-                        stmts.extend(
-                            super::super::super::emit::places::raw_slot_parent_init_guards(
-                                parent.as_ref(),
-                            ),
-                        );
+                        stmts.extend(self.raw_slot_parent_init_guards(parent.as_ref()));
                     }
                     stmts.extend(self.write_indirect(
                         pointee,
@@ -197,9 +243,7 @@ impl<'a> JsCx<'a> {
         }
         let (mut stmts, target) = slot.element_target(self);
         if let jsast::AssignTarget::Member { object: parent, .. } = &target {
-            stmts.extend(
-                super::super::super::emit::places::raw_slot_parent_init_guards(parent.as_ref()),
-            );
+            stmts.extend(self.raw_slot_parent_init_guards(parent.as_ref()));
         }
         stmts.push(super::super::super::place::assign_slot_target_stmt(
             target, value,
@@ -304,10 +348,57 @@ impl<'a> JsCx<'a> {
             TypeKind::Integer {
                 width: IntWidth::W64,
                 ..
-            } => vec![jsast::expr_stmt(shim_call(
-                ShimHelper::W2StoreI64,
-                vec![p.clone(), v.clone()],
-            ))],
+            } => {
+                let mut pair_stmts = Vec::new();
+                let pair = super::super::super::i64_pair::BigIntExpr::from_bigint(v.clone())
+                    .materialize_and_unpack(self, &mut pair_stmts)
+                    .materialize(self, &mut pair_stmts);
+                let lo = pair.lo.into_expr();
+                let hi = pair.hi.into_expr();
+                let (bind_idx, idx) = self.temp(idx_shift(3));
+                let fast = vec![
+                    bind_idx,
+                    jsast::assign_stmt(
+                        jsast::AssignTarget::index(w2_view(ShimHelper::W2I32), idx.clone()),
+                        lo.clone(),
+                    ),
+                    jsast::assign_stmt(
+                        jsast::AssignTarget::index(
+                            w2_view(ShimHelper::W2I32),
+                            jsast::binary(BinOp::Add, idx, jsast::num(1)),
+                        ),
+                        hi.clone(),
+                    ),
+                ];
+                let (bind_off, off) = self.temp(byte_off());
+                let slow = vec![
+                    bind_off,
+                    jsast::expr_stmt(jsast::method_call(
+                        w2_view(ShimHelper::W2Dv),
+                        "setInt32",
+                        vec![off.clone(), lo, Expr::Bool(true)],
+                    )),
+                    jsast::expr_stmt(jsast::method_call(
+                        w2_view(ShimHelper::W2Dv),
+                        "setInt32",
+                        vec![
+                            jsast::binary(BinOp::Add, off, jsast::num(4)),
+                            hi,
+                            Expr::Bool(true),
+                        ],
+                    )),
+                ];
+                pair_stmts.push(jsast::if_else(
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::binary(BinOp::BitAnd, p.clone(), jsast::num(3)),
+                        jsast::num(0),
+                    ),
+                    fast,
+                    slow,
+                ));
+                pair_stmts
+            }
             _ if is_thin_ptr => aligned_or_dv_store(3, ShimHelper::W2U32, 3, "setUint32"),
             _ => return None,
         };
@@ -331,9 +422,7 @@ impl<'a> JsCx<'a> {
         } else {
             let (mut w1_stmts, target) = SlotExpr::from_expr(p.clone()).element_target(self);
             if let jsast::AssignTarget::Member { object: parent, .. } = &target {
-                w1_stmts.extend(
-                    super::super::super::emit::places::raw_slot_parent_init_guards(parent.as_ref()),
-                );
+                w1_stmts.extend(self.raw_slot_parent_init_guards(parent.as_ref()));
             }
             w1_stmts.push(super::super::super::place::assign_slot_target_stmt(
                 target,

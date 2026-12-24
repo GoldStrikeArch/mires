@@ -224,7 +224,7 @@ fn uniform_int_tag_keys_covers_2_to_12_keys_and_skips_zst() {
         Some(vec!["_0".to_owned()])
     );
 
-    // Padding drops pure ZST key `_z: undefined` and pads absent `_0: undefined`.
+    // Padding drops pure ZST key `_z: undefined` and pads absent `_0` with Smi `0`.
     let padded_a = pad_uniform_int_tag_expr(
         &interns.types,
         &interns,
@@ -242,13 +242,10 @@ fn uniform_int_tag_keys_covers_2_to_12_keys_and_skips_zst() {
         e2,
         jsast::object_of(vec![(TAG, jsast::num(1))]),
     );
-    assert_eq!(
-        jsast::expr_to_string(&padded_b),
-        "{ TAG: 1, _0: undefined }"
-    );
+    assert_eq!(jsast::expr_to_string(&padded_b), "{ TAG: 1, _0: 0 }");
 
     // Float-only uniform key `_0$f` pads absent variants with `-0` (V8 Double repr),
-    // while non-float sibling key `_0` still pads with `undefined`.
+    // while Smi-only sibling key `_0` pads with `0` (V8 Smi repr).
     let f64_ty = TypeId(3);
     interns.intern_type(TypeDescriptor {
         id: f64_ty,
@@ -293,7 +290,7 @@ fn uniform_int_tag_keys_covers_2_to_12_keys_and_skips_zst() {
     );
     assert_eq!(
         jsast::expr_to_string(&padded_f),
-        "{ TAG: 0, _0$f: x, _0: undefined }"
+        "{ TAG: 0, _0$f: x, _0: 0 }"
     );
     let padded_u = pad_uniform_int_tag_expr(
         &interns.types,
@@ -309,7 +306,7 @@ fn uniform_int_tag_keys_covers_2_to_12_keys_and_skips_zst() {
         fresh_container_for(&interns.types, &interns, e_float, true).expect("fresh enum container");
     assert_eq!(
         jsast::expr_to_string(&fresh_f),
-        "{ TAG: undefined, _0$f: -0, _0: undefined }"
+        "{ TAG: 0, _0$f: -0, _0: 0 }"
     );
 
     // 12-key enum is accepted; 13-key enum is rejected.
@@ -369,7 +366,7 @@ fn fresh_container_for_initializes_monomorphic_structs_and_int_tag_enums() {
         jsast::expr_to_string(
             &fresh_container_for(&interns.types, &interns, s_plain, true).unwrap()
         ),
-        "{ x: undefined, y: undefined }"
+        "{ x: 0, y: 0 }"
     );
     assert_eq!(
         jsast::expr_to_string(
@@ -393,7 +390,7 @@ fn fresh_container_for_initializes_monomorphic_structs_and_int_tag_enums() {
         "{}"
     );
 
-    // Uniform IntTag enum pre-populates TAG and payload keys when optimized.
+    // Uniform IntTag enum pre-populates TAG and payload keys with typed placeholders when optimized.
     let e_tok = TypeId(22);
     let de_tok = mk_int_tag_enum(
         &mut interns,
@@ -408,7 +405,7 @@ fn fresh_container_for_initializes_monomorphic_structs_and_int_tag_enums() {
     interns.intern_type(de_tok);
     assert_eq!(
         jsast::expr_to_string(&fresh_container_for(&interns.types, &interns, e_tok, true).unwrap()),
-        "{ TAG: undefined, _0: undefined, _1: undefined }"
+        "{ TAG: 0, _0: 0, _1: 0 }"
     );
     assert_eq!(
         jsast::expr_to_string(
@@ -467,7 +464,7 @@ fn clone_int_tag_enum_avoids_object_assign_and_preserves_uniform_shape() {
     );
     assert_eq!(
         deep_js,
-        "v.TAG === 0 ? { TAG: 0, a: v.a.slice(), b: undefined } : { TAG: v.TAG, a: v.a, b: v.b }"
+        "v.TAG === 0 ? { TAG: 0, a: v.a.slice(), b: 0 } : { TAG: v.TAG, a: v.a, b: v.b }"
     );
 
     // 3. Large (>8-variant) IntTag enum helper pads explicit case arms and replaces default
@@ -506,7 +503,7 @@ fn clone_int_tag_enum_avoids_object_assign_and_preserves_uniform_shape() {
         "large IntTag clone helper must not emit Object.assign:\n{helper_js}"
     );
     assert!(
-        helper_js.contains("{ TAG: 0, a: $v.a.slice(), b: undefined }"),
+        helper_js.contains("{ TAG: 0, a: $v.a.slice(), b: 0 }"),
         "deep case arm must be padded to uniform hidden class:\n{helper_js}"
     );
     assert!(
@@ -756,7 +753,7 @@ fn omits_zst_fields_on_internal_structs_and_preserves_host_or_exported_structs()
         jsast::expr_to_string(
             &fresh_container_for(&interns.types, &interns, s_internal, true).unwrap()
         ),
-        "{ ptr: undefined }"
+        "{ ptr: 0 }"
     );
     assert_eq!(
         jsast::expr_to_string(&clone_expr(
@@ -867,7 +864,7 @@ fn omits_zst_fields_on_internal_structs_and_preserves_host_or_exported_structs()
         jsast::expr_to_string(
             &fresh_container_for(&interns.types, &interns, s_exported, true).unwrap()
         ),
-        "{ ptr: undefined, _marker: undefined }"
+        "{ ptr: 0, _marker: undefined }"
     );
 }
 
@@ -1367,9 +1364,11 @@ fn pod_flat_clone_uninit_fresh_container_and_zero_value() {
         FlatPlans {
             pod_flat: Some(&pf),
             flat_i64_array: None,
+            flat_fields: None,
             split_i64_fields: None,
             soa: None,
             native_map_iters: None,
+            string_capacity_observed: None,
         },
     )
     .expect("enum helper");
@@ -2153,4 +2152,1441 @@ fn repr_u128_and_i128_discriminant_literals_and_resign_mask_preserve_high_bit() 
     assert_eq!(resign(false, 64, (-1i128) as u128), u64::MAX as i128);
     assert_eq!(resign(true, 8, (-1i128) as u128), -1);
     assert_eq!(resign(false, 8, (-1i128) as u128), 255);
+}
+
+#[test]
+fn typed_placeholders_preserve_v8_shapes_and_fail_closed_on_maybe_uninit_and_mixed_keys() {
+    use crate::plan::abi_flat::{LaneComponent, ProductNode, TaggedLane, TaggedShape};
+    use mires_object::jir::types::{
+        FloatWidth, JsShape, PointerForm, StructBoundaryKind, TransparentField, VariantIdx,
+    };
+
+    let mut interns = Interns::new();
+    let u32_ty = TypeId(1);
+    let f64_ty = TypeId(2);
+    let bool_ty = TypeId(3);
+    let str_ty = TypeId(4);
+    let ref_str_ty = TypeId(5);
+    let i64_ty = TypeId(6);
+    let arr_ty = TypeId(7);
+    let pair_ty = TypeId(8);
+    let maybe_uninit_pair_ty = TypeId(9);
+    let zst_ty = TypeId(10);
+
+    interns.intern_type(mk_u32(u32_ty));
+    interns.intern_type(TypeDescriptor {
+        id: f64_ty,
+        name: None,
+        kind: TypeKind::Float(FloatWidth::F64),
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(8).unwrap()),
+        js: JsFacts::plain(f64_ty),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: bool_ty,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: LayoutFacts::sized(1, std::num::NonZeroU64::MIN),
+        js: JsFacts::plain(bool_ty),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: str_ty,
+        name: None,
+        kind: TypeKind::Str,
+        layout: LayoutFacts::unknown(false),
+        js: JsFacts::plain(str_ty),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: ref_str_ty,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: str_ty,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            shape: JsShape::Pointer(PointerForm::FatSlice),
+            ..JsFacts::plain(ref_str_ty)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: i64_ty,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: true,
+            width: IntWidth::W64,
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(8).unwrap()),
+        js: JsFacts {
+            shape: JsShape::Int(IntFacts {
+                signed: true,
+                width: IntWidth::W64,
+            }),
+            ..JsFacts::plain(i64_ty)
+        },
+    });
+    interns.intern_type(mk_arr(arr_ty, u32_ty, 4));
+    let d_pair = mk_struct(
+        &mut interns,
+        pair_ty,
+        801,
+        &[("a", u32_ty), ("b", f64_ty)],
+        RepresentationCandidate::None,
+    );
+    interns.intern_type(d_pair);
+    interns.intern_type(mk_zst(zst_ty));
+
+    // Transparent `MaybeUninit<Pair>` wrapper (`crosses_transparent_union = true`).
+    let mut mu_desc = mk_struct(
+        &mut interns,
+        maybe_uninit_pair_ty,
+        802,
+        &[("value", pair_ty)],
+        RepresentationCandidate::None,
+    );
+    mu_desc.js.transparent = Some(TransparentField {
+        field: mires_object::jir::types::FieldIdx(0),
+        ty: pair_ty,
+    });
+    mu_desc.js.peeled = pair_ty;
+    mu_desc.js.crosses_transparent_union = true;
+    interns.intern_type(mu_desc);
+
+    // 1. Plain struct with mixed field types + `MaybeUninit` + `split_i64_fields`.
+    let rich_ty = TypeId(20);
+    let d_rich = mk_struct(
+        &mut interns,
+        rich_ty,
+        803,
+        &[
+            ("i", u32_ty),
+            ("f", f64_ty),
+            ("b", bool_ty),
+            ("s", ref_str_ty),
+            ("big", i64_ty),
+            ("split", i64_ty),
+            ("obj", pair_ty),
+            ("mu", maybe_uninit_pair_ty),
+        ],
+        RepresentationCandidate::None,
+    );
+    interns.intern_type(d_rich);
+    let split = std::collections::BTreeSet::from([(rich_ty, 5u32)]);
+    let fresh_rich = fresh_container_for_with_plans(
+        &interns.types,
+        &interns,
+        rich_ty,
+        true,
+        None,
+        None,
+        Some(&split),
+    )
+    .expect("fresh rich struct");
+    assert_eq!(
+        jsast::expr_to_string(&fresh_rich),
+        r#"{ i: 0, f: -0, b: false, s: "", big: null, split$lo: 0, split$hi: 0, obj: null, mu: undefined }"#
+    );
+
+    // 2. `StdHashMap` boundary struct stays empty `{}` so `v.size !== undefined || v.c !== undefined`
+    //    guards never misfire.
+    let hm_ty = TypeId(21);
+    let mut d_hm = mk_struct(
+        &mut interns,
+        hm_ty,
+        804,
+        &[("c", u32_ty)],
+        RepresentationCandidate::None,
+    );
+    if let Some(meta) = d_hm.struct_meta_mut() {
+        meta.boundary_kind = StructBoundaryKind::StdHashMap;
+    }
+    interns.intern_type(d_hm);
+    assert_eq!(
+        jsast::expr_to_string(&fresh_container_for(&interns.types, &interns, hm_ty, true).unwrap()),
+        "{}"
+    );
+
+    // 3. Uniform IntTag enum with typed joins across variants:
+    //    - `k_int_float`: u32 + f64 -> `-0` (keeps Double)
+    //    - `k_heap`: Pair + [u32; 4] + &str -> `null` (keeps HeapObject)
+    //    - `k_bool`: bool -> `false`
+    //    - `k_str`: &str -> `""`
+    //    - `k_mixed`: u32 + Pair -> `undefined` (genuinely polymorphic)
+    //    - `k_mu`: MaybeUninit<Pair> -> `undefined`
+    let e_join = TypeId(22);
+    let d_join = mk_int_tag_enum(
+        &mut interns,
+        e_join,
+        805,
+        &[
+            (
+                "V0",
+                &[
+                    ("k_int_float", u32_ty),
+                    ("k_heap", pair_ty),
+                    ("k_bool", bool_ty),
+                    ("k_str", ref_str_ty),
+                    ("k_mixed", u32_ty),
+                    ("k_mu", maybe_uninit_pair_ty),
+                ],
+            ),
+            (
+                "V1",
+                &[
+                    ("k_int_float", f64_ty),
+                    ("k_heap", arr_ty),
+                    ("k_mixed", pair_ty),
+                ],
+            ),
+            ("V2", &[("k_heap", ref_str_ty)]),
+            ("Empty", &[]),
+        ],
+    );
+    interns.intern_type(d_join);
+    let padded_empty = pad_uniform_int_tag_expr(
+        &interns.types,
+        &interns,
+        e_join,
+        jsast::object_of(vec![(TAG, jsast::num(3))]),
+    );
+    assert_eq!(
+        jsast::expr_to_string(&padded_empty),
+        r#"{ TAG: 3, k_int_float: -0, k_heap: null, k_bool: false, k_str: "", k_mixed: undefined, k_mu: undefined }"#
+    );
+    let fresh_join =
+        fresh_container_for(&interns.types, &interns, e_join, true).expect("fresh enum");
+    assert_eq!(
+        jsast::expr_to_string(&fresh_join),
+        r#"{ TAG: 0, k_int_float: -0, k_heap: null, k_bool: false, k_str: "", k_mixed: undefined, k_mu: undefined }"#
+    );
+
+    // 4. `tagged_product_canonical_value` with slot reuse emits typed inactive placeholders on
+    //    uniform IntTag enums when `optimized == true`.
+    let e_reuse = TypeId(23);
+    let d_reuse = mk_int_tag_enum(
+        &mut interns,
+        e_reuse,
+        806,
+        &[("Num", &[("n", u32_ty)]), ("Flt", &[("f", f64_ty)])],
+    );
+    interns.intern_type(d_reuse);
+    let tagged = TaggedShape {
+        ty: e_reuse,
+        payload_lanes: 1,
+        fields: vec![(0, 0), (1, 0)],
+        lanes: vec![
+            TaggedLane {
+                variant: 0,
+                field: 0,
+                slot_offset: 0,
+                present_variants: vec![0],
+                node: ProductNode::Leaf {
+                    ty: u32_ty,
+                    components: vec![LaneComponent::Value],
+                },
+                may_hold_object: vec![false],
+            },
+            TaggedLane {
+                variant: 1,
+                field: 0,
+                slot_offset: 0,
+                present_variants: vec![1],
+                node: ProductNode::Leaf {
+                    ty: f64_ty,
+                    components: vec![LaneComponent::Value],
+                },
+                may_hold_object: vec![false],
+            },
+        ],
+    };
+    let rebuilt = product::tagged_product_canonical_value(
+        &interns.types,
+        &interns,
+        &tagged,
+        jsast::id("t"),
+        vec![jsast::id("p")],
+        true,
+    )
+    .expect("canonical tagged product");
+    assert_eq!(
+        jsast::expr_to_string(&rebuilt),
+        "{ TAG: t, n: t === 0 ? p : 0, f: t === 1 ? p : -0 }"
+    );
+    let _ = VariantIdx(0);
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "unit test constructs AABB/Node/BigFlat fixtures and verifies fresh_container, uninit, zero_value, and Speed/Size clones"
+)]
+#[test]
+fn flat_fields_fresh_container_uninit_zero_and_clone_including_release_size() {
+    use std::num::NonZeroU64;
+
+    use mires_object::index_vec::IndexVec;
+    use mires_object::jir::types::{AdtKind, FloatWidth, StructMeta};
+
+    use crate::plan::flat_fields::{
+        FlatArrayLayout, FlatFieldsEntry, FlatFieldsPlan, FlatLeaf, FlatLeafKind, FlatStep,
+        FlatStructField, FlatStructLayout,
+    };
+
+    let mut interns = Interns::new();
+    let f64_ty = TypeId(1);
+    let u32_ty = TypeId(2);
+    let arr2_ty = TypeId(3);
+    let aabb_ty = TypeId(4);
+    let node_ty = TypeId(5);
+    let big_flat_ty = TypeId(6);
+
+    interns.intern_type(TypeDescriptor {
+        id: f64_ty,
+        name: None,
+        kind: TypeKind::Float(FloatWidth::F64),
+        layout: LayoutFacts::sized(8, NonZeroU64::new(8).unwrap()),
+        js: JsFacts::plain(f64_ty),
+    });
+    interns.intern_type(mk_u32(u32_ty));
+    interns.intern_type(TypeDescriptor {
+        id: arr2_ty,
+        name: None,
+        kind: TypeKind::Array {
+            element: f64_ty,
+            length: 2,
+        },
+        layout: LayoutFacts::sized(16, NonZeroU64::new(8).unwrap()),
+        js: JsFacts {
+            is_indirect: true,
+            needs_clone: true,
+            ..JsFacts::plain(arr2_ty)
+        },
+    });
+    let mk_struct =
+        |interns: &mut Interns, id: TypeId, hash: u64, name: &str, fs: &[(&str, TypeId)]| {
+            let sname = interns.intern_str(name);
+            let mut fields = IndexVec::new();
+            let mut off = 0u64;
+            for &(fname, fty) in fs {
+                let fid = interns.intern_str(fname);
+                fields.push(FieldDescriptor {
+                    key: FieldKey::Name(fid),
+                    ty: fty,
+                    offset: off,
+                });
+                off += 8;
+            }
+            TypeDescriptor {
+                id,
+                name: Some(sname),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: hash,
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                    kind: AdtKind::Struct {
+                        name: sname,
+                        fields,
+                        meta: StructMeta::default(),
+                    },
+                },
+                layout: LayoutFacts::sized(off.max(8), NonZeroU64::new(8).unwrap()),
+                js: JsFacts {
+                    is_indirect: true,
+                    needs_clone: true,
+                    ..JsFacts::plain(id)
+                },
+            }
+        };
+    let d_aabb = mk_struct(
+        &mut interns,
+        aabb_ty,
+        10,
+        "AABB",
+        &[("lower", arr2_ty), ("upper", arr2_ty)],
+    );
+    interns.intern_type(d_aabb);
+    let d_node = mk_struct(
+        &mut interns,
+        node_ty,
+        11,
+        "Node",
+        &[("bbox", aabb_ty), ("id", u32_ty)],
+    );
+    interns.intern_type(d_node);
+    // 4 deep-cloning array fields so `struct_needs_clone_helper_size` triggers in `ClonePolicy::Size`.
+    let d_big = mk_struct(
+        &mut interns,
+        big_flat_ty,
+        12,
+        "BigFlat",
+        &[
+            ("a", arr2_ty),
+            ("b", arr2_ty),
+            ("c", arr2_ty),
+            ("d", arr2_ty),
+        ],
+    );
+    interns.intern_type(d_big);
+
+    let mut entries = BTreeMap::new();
+    entries.insert(
+        arr2_ty,
+        FlatFieldsEntry::StandaloneArray(FlatArrayLayout {
+            len: 2,
+            elem_ty: f64_ty,
+            elem_kind: FlatLeafKind::DirectScalar,
+            keys: vec!["_0".into(), "_1".into()],
+        }),
+    );
+    entries.insert(
+        aabb_ty,
+        FlatFieldsEntry::FlattenedStruct(FlatStructLayout {
+            fields: vec![
+                FlatStructField::FlatArray {
+                    prefix: "lower".into(),
+                    array_ty: arr2_ty,
+                    len: 2,
+                    elem_ty: f64_ty,
+                    elem_kind: FlatLeafKind::DirectScalar,
+                    keys: vec!["lower$0".into(), "lower$1".into()],
+                },
+                FlatStructField::FlatArray {
+                    prefix: "upper".into(),
+                    array_ty: arr2_ty,
+                    len: 2,
+                    elem_ty: f64_ty,
+                    elem_kind: FlatLeafKind::DirectScalar,
+                    keys: vec!["upper$0".into(), "upper$1".into()],
+                },
+            ],
+            total_js_keys: 4,
+        }),
+    );
+    entries.insert(
+        node_ty,
+        FlatFieldsEntry::FlattenedStruct(FlatStructLayout {
+            fields: vec![
+                FlatStructField::FlatStruct {
+                    prefix: "bbox".into(),
+                    child_ty: aabb_ty,
+                    child_is_flattened: true,
+                    leaves: vec![
+                        FlatLeaf {
+                            suffix: "lower$0".into(),
+                            full_key: "bbox$lower$0".into(),
+                            ty: f64_ty,
+                            kind: FlatLeafKind::DirectScalar,
+                            path: vec![FlatStep::Field(0), FlatStep::ConstIndex(0)],
+                        },
+                        FlatLeaf {
+                            suffix: "lower$1".into(),
+                            full_key: "bbox$lower$1".into(),
+                            ty: f64_ty,
+                            kind: FlatLeafKind::DirectScalar,
+                            path: vec![FlatStep::Field(0), FlatStep::ConstIndex(1)],
+                        },
+                        FlatLeaf {
+                            suffix: "upper$0".into(),
+                            full_key: "bbox$upper$0".into(),
+                            ty: f64_ty,
+                            kind: FlatLeafKind::DirectScalar,
+                            path: vec![FlatStep::Field(1), FlatStep::ConstIndex(0)],
+                        },
+                        FlatLeaf {
+                            suffix: "upper$1".into(),
+                            full_key: "bbox$upper$1".into(),
+                            ty: f64_ty,
+                            kind: FlatLeafKind::DirectScalar,
+                            path: vec![FlatStep::Field(1), FlatStep::ConstIndex(1)],
+                        },
+                    ],
+                },
+                FlatStructField::Direct {
+                    key: "id".into(),
+                    ty: u32_ty,
+                },
+            ],
+            total_js_keys: 5,
+        }),
+    );
+    entries.insert(
+        big_flat_ty,
+        FlatFieldsEntry::FlattenedStruct(FlatStructLayout {
+            fields: ["a", "b", "c", "d"]
+                .into_iter()
+                .map(|p| FlatStructField::FlatArray {
+                    prefix: p.into(),
+                    array_ty: arr2_ty,
+                    len: 2,
+                    elem_ty: f64_ty,
+                    elem_kind: FlatLeafKind::DirectScalar,
+                    keys: vec![format!("{p}$0"), format!("{p}$1")],
+                })
+                .collect(),
+            total_js_keys: 8,
+        }),
+    );
+    let ff = FlatFieldsPlan::from_entries(entries);
+    let plans = FlatPlans {
+        flat_fields: Some(&ff),
+        ..FlatPlans::default()
+    };
+
+    // 1. fresh_container uses typed_placeholder_expr (`-0` for f64, `0` for u32).
+    assert_eq!(
+        jsast::expr_to_string(
+            &fresh_container_for_with_flat_plans(&interns.types, &interns, arr2_ty, true, plans)
+                .unwrap()
+        ),
+        "{ _0: -0, _1: -0 }"
+    );
+    assert_eq!(
+        jsast::expr_to_string(
+            &fresh_container_for_with_flat_plans(&interns.types, &interns, node_ty, true, plans)
+                .unwrap()
+        ),
+        "{ bbox$lower$0: -0, bbox$lower$1: -0, bbox$upper$0: -0, bbox$upper$1: -0, id: 0 }"
+    );
+
+    // 2. uninit and zero_value emit flat `{ _0: 0, _1: 0 }` and flat leaf zeros.
+    assert_eq!(
+        jsast::expr_to_string(&uninit_with_flat_plans(&interns.types, arr2_ty, plans)),
+        "{ _0: 0, _1: 0 }"
+    );
+    assert_eq!(
+        jsast::expr_to_string(&uninit_with_flat_plans(&interns.types, node_ty, plans)),
+        "{ bbox$lower$0: 0, bbox$lower$1: 0, bbox$upper$0: 0, bbox$upper$1: 0, id: 0 }"
+    );
+    let heap = crate::analysis::heap::HeapPlan::default();
+    assert_eq!(
+        jsast::expr_to_string(
+            &zero_value_for_heap_plan_with_flat_plans(
+                &interns.types,
+                &interns,
+                arr2_ty,
+                &heap,
+                plans,
+            )
+            .unwrap()
+        ),
+        "{ _0: 0, _1: 0 }"
+    );
+    assert_eq!(
+        jsast::expr_to_string(
+            &zero_value_for_heap_plan_with_flat_plans(
+                &interns.types,
+                &interns,
+                node_ty,
+                &heap,
+                plans,
+            )
+            .unwrap()
+        ),
+        "{ bbox$lower$0: 0, bbox$lower$1: 0, bbox$upper$0: 0, bbox$upper$1: 0, id: 0 }"
+    );
+
+    // 3. clone_expr clones StandaloneArray and FlattenedStruct by leaf keys (ZERO `.slice()`).
+    let nc = crate::lower::NestedClone::default();
+    let cloned_arr = jsast::expr_to_string(&clone_expr_with_flat_plans(
+        &interns.types,
+        &interns,
+        arr2_ty,
+        jsast::id("v"),
+        nc,
+        ClonePolicy::Speed,
+        plans,
+    ));
+    assert_eq!(cloned_arr, "{ _0: v._0, _1: v._1 }");
+    let cloned_node = jsast::expr_to_string(&clone_expr_with_flat_plans(
+        &interns.types,
+        &interns,
+        node_ty,
+        jsast::id("n"),
+        nc,
+        ClonePolicy::Speed,
+        plans,
+    ));
+    assert_eq!(
+        cloned_node,
+        "{ bbox$lower$0: n.bbox$lower$0, bbox$lower$1: n.bbox$lower$1, bbox$upper$0: n.bbox$upper$0, bbox$upper$1: n.bbox$upper$1, id: n.id }"
+    );
+    // Fresh object literal elides redundant clone.
+    let fresh_lit = jsast::object_of(vec![("_0", jsast::num(1)), ("_1", jsast::num(2))]);
+    assert_eq!(
+        jsast::expr_to_string(&clone_expr_with_flat_plans(
+            &interns.types,
+            &interns,
+            arr2_ty,
+            fresh_lit,
+            nc,
+            ClonePolicy::Speed,
+            plans,
+        )),
+        "{ _0: 1, _1: 2 }"
+    );
+    // ReleaseSize outlined struct clone helper also uses flattened leaf keys (ZERO `.slice()`).
+    let helper_name = JsName::new(clone_helper_name(big_flat_ty, nc, ClonePolicy::Size));
+    let helper = build_clone_helper_lowering(
+        &helper_name,
+        &interns.types,
+        &interns,
+        big_flat_ty,
+        nc,
+        ClonePolicy::Size,
+        plans,
+    )
+    .expect("ReleaseSize flat struct helper");
+    let helper_js = jsast::stmt_to_string(&helper.decl);
+    assert!(
+        helper_js.contains("a$0: $v.a$0")
+            && helper_js.contains("d$1: $v.d$1")
+            && !helper_js.contains(".slice("),
+        "ReleaseSize helper must clone flattened keys without .slice():\n{helper_js}"
+    );
+}
+
+#[test]
+fn native_string_zero_and_clone_omit_cap_when_capacity_unobserved() {
+    use std::num::NonZeroU64;
+
+    use mires_object::index_vec::IndexVec;
+    use mires_object::jir::types::{AdtKind, StructMeta};
+
+    let mut interns = Interns::new();
+    let str_ty = TypeId(100);
+    let s_string = interns.intern_str("String");
+    let s_vec = interns.intern_str("vec");
+    let u32_ty = TypeId(101);
+    interns.intern_type(mk_u32(u32_ty));
+    let mut fields = IndexVec::new();
+    fields.push(FieldDescriptor {
+        key: FieldKey::Name(s_vec),
+        ty: u32_ty,
+        offset: 0,
+    });
+    interns.intern_type(TypeDescriptor {
+        id: str_ty,
+        name: Some(s_string),
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 3,
+                local_hash: 1,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_string,
+                fields,
+                meta: StructMeta {
+                    candidate: mires_object::jir::types::StructCandidate::String,
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(24, NonZeroU64::new(8).unwrap()),
+        js: JsFacts {
+            is_indirect: true,
+            needs_clone: true,
+            ..JsFacts::plain(str_ty)
+        },
+    });
+
+    // Zero value: unobserved -> `{ s: "" }`; observed or `heap == None` -> `{ s: "", cap: 0 }`.
+    let heap_no_cap =
+        crate::analysis::heap::HeapPlan::test_unregistered().with_string_capacity_observed(false);
+    let heap_cap =
+        crate::analysis::heap::HeapPlan::test_unregistered().with_string_capacity_observed(true);
+    assert_eq!(
+        jsast::expr_to_string(
+            &zero_value_for_heap_plan_with_flat_plans(
+                &interns.types,
+                &interns,
+                str_ty,
+                &heap_no_cap,
+                FlatPlans::default(),
+            )
+            .unwrap()
+        ),
+        r#"{ s: "" }"#
+    );
+    assert_eq!(
+        jsast::expr_to_string(
+            &zero_value_for_heap_plan_with_flat_plans(
+                &interns.types,
+                &interns,
+                str_ty,
+                &heap_cap,
+                FlatPlans::default(),
+            )
+            .unwrap()
+        ),
+        r#"{ s: "", cap: 0 }"#
+    );
+    assert_eq!(
+        jsast::expr_to_string(
+            &zero_value_for_heap(&interns.types, &interns, str_ty, true, false).unwrap()
+        ),
+        r#"{ s: "", cap: 0 }"#
+    );
+
+    // Clone: `Some(false)` -> `{ s: v.s }`; `Some(true)` or `None` -> `{ s: v.s, cap: v.cap }`.
+    let nc = crate::lower::NestedClone {
+        native_string: true,
+        ..crate::lower::NestedClone::default()
+    };
+    assert_eq!(
+        jsast::expr_to_string(&clone_expr_with_flat_plans(
+            &interns.types,
+            &interns,
+            str_ty,
+            jsast::id("v"),
+            nc,
+            ClonePolicy::Speed,
+            FlatPlans {
+                string_capacity_observed: Some(false),
+                ..FlatPlans::default()
+            },
+        )),
+        "{ s: v.s }"
+    );
+    assert_eq!(
+        jsast::expr_to_string(&clone_expr_with_flat_plans(
+            &interns.types,
+            &interns,
+            str_ty,
+            jsast::id("v"),
+            nc,
+            ClonePolicy::Speed,
+            FlatPlans {
+                string_capacity_observed: Some(true),
+                ..FlatPlans::default()
+            },
+        )),
+        "{ s: v.s, cap: v.cap }"
+    );
+    assert_eq!(
+        jsast::expr_to_string(&clone_expr_with_flat_plans(
+            &interns.types,
+            &interns,
+            str_ty,
+            jsast::id("v"),
+            nc,
+            ClonePolicy::Speed,
+            FlatPlans::default(),
+        )),
+        "{ s: v.s, cap: v.cap }"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end compact per-variant IntTag normalization, fresh/zero/clone, and Node execution test"
+)]
+fn compact_per_variant_int_tag_shapes_normalize_fresh_zero_clone_and_execute_in_node() {
+    let mut interns = Interns::new();
+    let u32_ty = TypeId(1);
+    let zst_ty = TypeId(2);
+    let arr_ty = TypeId(3);
+    let ptr_ty = TypeId(4);
+    interns.intern_type(mk_u32(u32_ty));
+    interns.intern_type(mk_zst(zst_ty));
+    interns.intern_type(mk_arr(arr_ty, u32_ty, 2));
+    // Non-cloning heap-object-like thin reference (`needs_clone = false`, `PlaceholderKind::HeapObj`).
+    interns.intern_type(TypeDescriptor {
+        id: ptr_ty,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: arr_ty,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: ptr_ty,
+            byte_element: false,
+            shape: mires_object::jir::types::JsShape::Pointer(
+                mires_object::jir::types::PointerForm::Thin,
+            ),
+        },
+    });
+
+    // 1. 5-variant disjoint enum (7 distinct union keys, max variant = 2 non-ZST fields + ZST):
+    //    must select `CompactPerVariant`.
+    let e_map = TypeId(50);
+    let mut d_map = mk_int_tag_enum(
+        &mut interns,
+        e_map,
+        500,
+        &[
+            ("Empty", &[]),
+            (
+                "Value",
+                &[("key_hash", u32_ty), ("entry", ptr_ty), ("_m", zst_ty)],
+            ),
+            ("Collision", &[("key_hash", u32_ty), ("entries", arr_ty)]),
+            ("Bitmap", &[("bitmap", u32_ty), ("nodes", arr_ty)]),
+            (
+                "Array",
+                &[("count", u32_ty), ("nodes", arr_ty), ("index", u32_ty)],
+            ),
+        ],
+    );
+    if let TypeKind::Adt {
+        kind: mires_object::jir::types::AdtKind::Enum {
+            ref mut tag_layout, ..
+        },
+        ..
+    } = d_map.kind
+    {
+        *tag_layout = EnumTagLayout::Direct(IntWidth::W8);
+    }
+    interns.intern_type(d_map);
+    assert!(matches!(
+        int_tag_shape(&interns.types, &interns, e_map),
+        Some(IntTagShape::CompactPerVariant { ref variants, ref union_keys })
+            if variants.len() == 5 && union_keys.len() == 7
+    ));
+    assert_eq!(uniform_int_tag_keys(&interns.types, &interns, e_map), None);
+
+    // 2. 3-variant 6-key shallow enum (each variant has 2 fields): `CompactPerVariant`.
+    let e_node = TypeId(51);
+    let d_node = mk_int_tag_enum(
+        &mut interns,
+        e_node,
+        501,
+        &[
+            ("Signal", &[("current", u32_ty), ("pending", ptr_ty)]),
+            ("Computed", &[("value", u32_ty), ("getter", ptr_ty)]),
+            ("Effect", &[("run", ptr_ty), ("cleanup", ptr_ty)]),
+        ],
+    );
+    interns.intern_type(d_node);
+    assert!(matches!(
+        int_tag_shape(&interns.types, &interns, e_node),
+        Some(IntTagShape::CompactPerVariant { ref variants, ref union_keys })
+            if variants.len() == 3 && union_keys.len() == 6
+    ));
+
+    // 3. Fail-closed / monomorphic preservation checks:
+    //    - 3-variant small <= 4 merged-key enum stays `Uniform`.
+    let e_small3 = TypeId(52);
+    let d_small3 = mk_int_tag_enum(
+        &mut interns,
+        e_small3,
+        502,
+        &[
+            ("Unchanged", &[]),
+            ("Removed", &[]),
+            ("Replaced", &[("_0", ptr_ty)]),
+        ],
+    );
+    interns.intern_type(d_small3);
+    assert!(matches!(
+        int_tag_shape(&interns.types, &interns, e_small3),
+        Some(IntTagShape::Uniform(_))
+    ));
+    //    - 2-variant 6-key enum stays `Uniform`.
+    let e_two6 = TypeId(53);
+    let d_two6 = mk_int_tag_enum(
+        &mut interns,
+        e_two6,
+        503,
+        &[
+            ("Left", &[("a", u32_ty), ("b", u32_ty), ("c", u32_ty)]),
+            ("Right", &[("d", u32_ty), ("e", u32_ty), ("f", u32_ty)]),
+        ],
+    );
+    interns.intern_type(d_two6);
+    assert!(matches!(
+        int_tag_shape(&interns.types, &interns, e_two6),
+        Some(IntTagShape::Uniform(_))
+    ));
+    //    - Host-boundary enum fails closed (`None`).
+    let e_host = TypeId(54);
+    let mut d_host = mk_int_tag_enum(
+        &mut interns,
+        e_host,
+        504,
+        &[
+            ("A", &[("k0", u32_ty), ("k1", u32_ty)]),
+            ("B", &[("k2", u32_ty), ("k3", u32_ty)]),
+            ("C", &[("k4", u32_ty), ("k5", u32_ty)]),
+        ],
+    );
+    if let TypeKind::Adt {
+        ref mut boundary, ..
+    } = d_host.kind
+    {
+        *boundary = PinnedBoundary::Host;
+    }
+    interns.intern_type(d_host);
+    assert_eq!(int_tag_shape(&interns.types, &interns, e_host), None);
+
+    // 4. Literal normalization keeps ONLY variant's own non-ZST keys (and strips ZST `_m`).
+    let lit_empty = pad_uniform_int_tag_expr(
+        &interns.types,
+        &interns,
+        e_map,
+        jsast::object_of(vec![(TAG, jsast::num(0))]),
+    );
+    assert_eq!(jsast::expr_to_string(&lit_empty), "{ TAG: 0 }");
+
+    let lit_val = pad_uniform_int_tag_expr(
+        &interns.types,
+        &interns,
+        e_map,
+        jsast::object_of(vec![
+            (TAG, jsast::num(1)),
+            ("key_hash", jsast::id("h")),
+            ("entry", jsast::id("e")),
+            ("_m", jsast::undefined()),
+        ]),
+    );
+    assert_eq!(
+        jsast::expr_to_string(&lit_val),
+        "{ TAG: 1, key_hash: h, entry: e }"
+    );
+
+    let lit_comp = pad_uniform_int_tag_expr(
+        &interns.types,
+        &interns,
+        e_node,
+        jsast::object_of(vec![
+            (TAG, jsast::num(1)),
+            ("value", jsast::id("v")),
+            ("getter", jsast::id("g")),
+        ]),
+    );
+    assert_eq!(
+        jsast::expr_to_string(&lit_comp),
+        "{ TAG: 1, value: v, getter: g }"
+    );
+
+    // 5. `fresh_container_for` pre-populates only `{ TAG: 0 }` (slot 0) on compact enums.
+    assert_eq!(
+        jsast::expr_to_string(&fresh_container_for(&interns.types, &interns, e_map, true).unwrap()),
+        "{ TAG: 0 }"
+    );
+
+    // 6. `zero_value` emits only variant 0's own fields.
+    assert_eq!(
+        jsast::expr_to_string(&zero_value(&interns.types, &interns, e_map).unwrap()),
+        "{ TAG: 0 }"
+    );
+
+    // 7. Shallow & deep clones emit compact per-variant literals (NEVER `Object.assign`, NEVER
+    //    copying `$rc`), and `ClonePolicy::Size` outlines to a compact `switch ($v.TAG)` helper.
+    let node_clone_js = jsast::expr_to_string(&clone_expr(
+        &interns.types,
+        &interns,
+        e_node,
+        jsast::id("v"),
+    ));
+    assert!(
+        !node_clone_js.contains("Object.assign"),
+        "compact shallow enum clone must not use Object.assign: {node_clone_js}"
+    );
+    assert_eq!(
+        node_clone_js,
+        "v.TAG === 0 ? { TAG: 0, current: v.current, pending: v.pending } : v.TAG === 1 ? { TAG: 1, value: v.value, getter: v.getter } : { TAG: 2, run: v.run, cleanup: v.cleanup }"
+    );
+
+    let map_clone_js =
+        jsast::expr_to_string(&clone_expr(&interns.types, &interns, e_map, jsast::id("v")));
+    assert!(
+        !map_clone_js.contains("Object.assign"),
+        "compact deep enum clone must not use Object.assign: {map_clone_js}"
+    );
+    assert!(
+        map_clone_js.contains("{ TAG: 0 }")
+            && map_clone_js
+                .contains("{ TAG: 2, key_hash: v.key_hash, entries: v.entries.slice() }"),
+        "compact deep enum clone must rebuild exact per-variant objects:\n{map_clone_js}"
+    );
+
+    assert!(type_needs_clone_helper(
+        &interns.types,
+        &interns,
+        e_map,
+        ClonePolicy::Size
+    ));
+    let size_helper = build_large_enum_clone_lowering(
+        &JsName::new("$clone_map".to_owned()),
+        &interns.types,
+        &interns,
+        e_map,
+        crate::lower::NestedClone::default(),
+        ClonePolicy::Size,
+        FlatPlans::default(),
+    )
+    .expect("compact Size clone helper");
+    let size_helper_js = jsast::stmt_to_string(&size_helper.decl);
+    assert!(
+        !size_helper_js.contains("Object.assign"),
+        "compact Size clone helper must not use Object.assign:\n{size_helper_js}"
+    );
+
+    // 8. Execute both inline clone and outlined Size helper in Node.js verifying `$rc` is never
+    //    copied and nested arrays are deep-cloned.
+    let script = format!(
+        r#"
+        const assert = require('assert');
+        const cloneNode = (v) => ({node_clone_js});
+        const cloneMap = (v) => ({map_clone_js});
+        {size_helper_js}
+
+        const n0 = {{ TAG: 1, value: 42, getter: {{ fn: 1 }}, $rc: 7 }};
+        const n1 = cloneNode(n0);
+        assert.deepStrictEqual(Object.keys(n1), ['TAG', 'value', 'getter']);
+        assert.strictEqual(n1.value, 42);
+        assert.strictEqual(n1.getter, n0.getter);
+        assert.strictEqual('$rc' in n1, false);
+
+        const m0 = {{ TAG: 2, key_hash: 99, entries: [1, 2], $rc: 3 }};
+        const m1 = cloneMap(m0);
+        assert.deepStrictEqual(Object.keys(m1), ['TAG', 'key_hash', 'entries']);
+        assert.notStrictEqual(m1.entries, m0.entries);
+        assert.deepStrictEqual(m1.entries, [1, 2]);
+        assert.strictEqual('$rc' in m1, false);
+
+        const mEmpty = cloneMap({{ TAG: 0, $rc: 5 }});
+        assert.deepStrictEqual(Object.keys(mEmpty), ['TAG']);
+        assert.strictEqual(mEmpty.TAG, 0);
+
+        const m2 = $clone_map(m0);
+        assert.deepStrictEqual(Object.keys(m2), ['TAG', 'key_hash', 'entries']);
+        assert.notStrictEqual(m2.entries, m0.entries);
+        assert.strictEqual('$rc' in m2, false);
+        const mEmpty2 = $clone_map({{ TAG: 0, $rc: 5 }});
+        assert.deepStrictEqual(Object.keys(mEmpty2), ['TAG']);
+        console.log('OK');
+        "#
+    );
+    let out = std::process::Command::new("node")
+        .args(["-e", &script])
+        .output()
+        .expect("run node");
+    assert!(
+        out.status.success(),
+        "node failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
+}
+
+#[test]
+fn tagged_small_enum_virtual_product_helpers_handle_unit_and_shared_key_variants() {
+    use crate::plan::abi_flat::{LaneComponent, ProductNode, TaggedLane, TaggedShape};
+
+    let mut interns = Interns::new();
+    let u32_ty = TypeId(1);
+    let ptr_ty = TypeId(2);
+    interns.intern_type(mk_u32(u32_ty));
+    interns.intern_type(TypeDescriptor {
+        id: ptr_ty,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: u32_ty,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: ptr_ty,
+            byte_element: false,
+            shape: mires_object::jir::types::JsShape::Pointer(
+                mires_object::jir::types::PointerForm::Thin,
+            ),
+        },
+    });
+
+    // 1. 3-variant `UpdateResult`-shaped enum: `Unchanged | Removed | Replaced(ptr)` (Uniform).
+    let e_upd = TypeId(60);
+    let d_upd = mk_int_tag_enum(
+        &mut interns,
+        e_upd,
+        600,
+        &[
+            ("Unchanged", &[]),
+            ("Removed", &[]),
+            ("Replaced", &[("_0", ptr_ty)]),
+        ],
+    );
+    interns.intern_type(d_upd);
+    let shape_upd = TaggedShape {
+        ty: e_upd,
+        payload_lanes: 1,
+        fields: vec![(2, 0)],
+        lanes: vec![TaggedLane {
+            variant: 2,
+            field: 0,
+            present_variants: vec![2],
+            node: ProductNode::Leaf {
+                ty: ptr_ty,
+                components: vec![LaneComponent::Value],
+            },
+            may_hold_object: vec![true],
+            slot_offset: 0,
+        }],
+    };
+    assert!(shape_upd.is_small_virtual_enum(&interns.types));
+    assert_eq!(shape_upd.active_variants_for_slot(0), vec![2]);
+    assert!(shape_upd.slot_may_hold_object(0));
+    assert_eq!(
+        tagged_construct_slot_writes(&interns.types, &interns, &shape_upd, 0, &[]),
+        Some((jsast::num(0), Vec::new()))
+    );
+    assert_eq!(
+        tagged_construct_slot_writes(&interns.types, &interns, &shape_upd, 2, &[jsast::id("n")]),
+        Some((jsast::num(2), vec![(0, jsast::id("n"))]))
+    );
+    assert_eq!(
+        jsast::expr_to_string(
+            &tagged_field_from_slots(
+                &interns.types,
+                &interns,
+                &shape_upd,
+                2,
+                0,
+                &[jsast::id("p")]
+            )
+            .expect("field read")
+        ),
+        "p"
+    );
+    assert_eq!(
+        jsast::expr_to_string(
+            &tagged_variant_canonical_value(
+                &interns.types,
+                &interns,
+                &shape_upd,
+                0,
+                &[jsast::id("p")],
+                true
+            )
+            .expect("canonical v0")
+        ),
+        "{ TAG: 0, _0: null }"
+    );
+    assert_eq!(
+        jsast::expr_to_string(
+            &tagged_variant_canonical_value(
+                &interns.types,
+                &interns,
+                &shape_upd,
+                2,
+                &[jsast::id("p")],
+                true
+            )
+            .expect("canonical v2")
+        ),
+        "{ TAG: 2, _0: p }"
+    );
+
+    // 2. Shared key at DIFFERENT field indices: `V0 { x: u32, y: ptr } | V1 { y: ptr } | V2`.
+    let e_shared = TypeId(61);
+    let d_shared = mk_int_tag_enum(
+        &mut interns,
+        e_shared,
+        601,
+        &[
+            ("V0", &[("x", u32_ty), ("y", ptr_ty)]),
+            ("V1", &[("y", ptr_ty)]),
+            ("V2", &[]),
+        ],
+    );
+    interns.intern_type(d_shared);
+    let shape_shared = TaggedShape {
+        ty: e_shared,
+        payload_lanes: 2,
+        fields: vec![(0, 0), (0, 1), (1, 0)],
+        lanes: vec![
+            TaggedLane {
+                variant: 0,
+                field: 0,
+                present_variants: vec![0],
+                node: ProductNode::Leaf {
+                    ty: u32_ty,
+                    components: vec![LaneComponent::Value],
+                },
+                may_hold_object: vec![false],
+                slot_offset: 0,
+            },
+            TaggedLane {
+                variant: 0,
+                field: 1,
+                present_variants: vec![0, 1],
+                node: ProductNode::Leaf {
+                    ty: ptr_ty,
+                    components: vec![LaneComponent::Value],
+                },
+                may_hold_object: vec![true],
+                slot_offset: 1,
+            },
+        ],
+    };
+    assert_eq!(shape_shared.active_variants_for_slot(0), vec![0]);
+    assert!(!shape_shared.slot_may_hold_object(0));
+    assert_eq!(shape_shared.active_variants_for_slot(1), vec![0, 1]);
+    assert!(shape_shared.slot_may_hold_object(1));
+    // Variant 1 field 0 (`y`) must resolve to slot 1 (shared with Variant 0 field 1)!
+    assert_eq!(
+        jsast::expr_to_string(
+            &tagged_field_from_slots(
+                &interns.types,
+                &interns,
+                &shape_shared,
+                1,
+                0,
+                &[jsast::id("s0"), jsast::id("s1")]
+            )
+            .expect("v1.y reads slot 1")
+        ),
+        "s1"
+    );
+    assert_eq!(
+        tagged_construct_slot_writes(
+            &interns.types,
+            &interns,
+            &shape_shared,
+            1,
+            &[jsast::id("yv")]
+        ),
+        Some((jsast::num(1), vec![(1, jsast::id("yv"))]))
+    );
+}
+
+#[test]
+fn flat_fields_unboxed_string_fresh_uninit_zero_and_clone() {
+    use std::collections::BTreeMap;
+    use std::num::NonZeroU64;
+
+    use crate::lower::js::value::clone_helpers::{build_clone_helper_lowering, clone_helper_name};
+    use crate::plan::flat_fields::{
+        FlatFieldsEntry, FlatFieldsPlan, FlatStructField, FlatStructLayout,
+    };
+    use mires_object::index_vec::IndexVec;
+    use mires_object::item::JsName;
+    use mires_object::jir::types::{
+        AdtKind, FieldDescriptor, FieldKey, IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts,
+        NominalAbi, PinnedBoundary, StructCandidate, StructMeta, TypeDescriptor, TypeKind,
+    };
+
+    let mut interns = Interns::new();
+    let u32_ty = TypeId(1);
+    let string_ty = TypeId(2);
+    let entry_ty = TypeId(3);
+    let big_entry_ty = TypeId(4);
+
+    let mut u32_js = JsFacts::plain(u32_ty);
+    u32_js.shape = JsShape::Int(IntFacts {
+        width: IntWidth::W32,
+        signed: false,
+    });
+    interns.types.insert(TypeDescriptor {
+        id: u32_ty,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+        js: u32_js,
+    });
+
+    let mut add_struct = |id: TypeId, hash: u64, name: &str, flds: &[(&str, TypeId)], cand| {
+        let s_name = interns.intern_str(name);
+        let fields: IndexVec<_, _> = flds
+            .iter()
+            .enumerate()
+            .map(|(i, (k, fty))| FieldDescriptor {
+                key: FieldKey::Name(interns.intern_str(k)),
+                ty: *fty,
+                offset: (i * 24) as u64,
+            })
+            .collect();
+        interns.types.insert(TypeDescriptor {
+            id,
+            name: Some(s_name),
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: hash,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: s_name,
+                    fields,
+                    meta: StructMeta {
+                        candidate: cand,
+                        ..StructMeta::default()
+                    },
+                },
+            },
+            layout: LayoutFacts::sized((flds.len() * 24) as u64, NonZeroU64::new(8).unwrap()),
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(id)
+            },
+        });
+    };
+
+    add_struct(
+        string_ty,
+        100,
+        "String",
+        &[("vec", u32_ty)],
+        StructCandidate::String,
+    );
+    add_struct(
+        entry_ty,
+        101,
+        "Entry",
+        &[("key", string_ty), ("val", u32_ty)],
+        StructCandidate::None,
+    );
+    // 4 `String` fields so `struct_needs_clone_helper_size` outlines a `ReleaseSize` clone helper.
+    add_struct(
+        big_entry_ty,
+        102,
+        "BigEntry",
+        &[
+            ("k0", string_ty),
+            ("k1", string_ty),
+            ("k2", string_ty),
+            ("k3", string_ty),
+        ],
+        StructCandidate::None,
+    );
+
+    let mut entries = BTreeMap::new();
+    entries.insert(
+        entry_ty,
+        FlatFieldsEntry::FlattenedStruct(FlatStructLayout {
+            fields: vec![
+                FlatStructField::UnboxedString {
+                    key: "key".into(),
+                    ty: string_ty,
+                },
+                FlatStructField::Direct {
+                    key: "val".into(),
+                    ty: u32_ty,
+                },
+            ],
+            total_js_keys: 2,
+        }),
+    );
+    entries.insert(
+        big_entry_ty,
+        FlatFieldsEntry::FlattenedStruct(FlatStructLayout {
+            fields: ["k0", "k1", "k2", "k3"]
+                .into_iter()
+                .map(|k| FlatStructField::UnboxedString {
+                    key: k.into(),
+                    ty: string_ty,
+                })
+                .collect(),
+            total_js_keys: 4,
+        }),
+    );
+    let ff = FlatFieldsPlan::from_entries(entries);
+    let plans = FlatPlans {
+        flat_fields: Some(&ff),
+        string_capacity_observed: Some(false),
+        ..FlatPlans::default()
+    };
+    let heap = crate::analysis::heap::HeapPlan::default()
+        .with_native_string(true)
+        .with_string_capacity_observed(false);
+
+    // 1. fresh_container, uninit, and zero_value emit bare `""` (NOT `{ s: "" }`).
+    assert_eq!(
+        jsast::expr_to_string(
+            &fresh_container_for_with_flat_plans(&interns.types, &interns, entry_ty, true, plans)
+                .unwrap()
+        ),
+        r#"{ key: "", val: 0 }"#
+    );
+    assert_eq!(
+        jsast::expr_to_string(&uninit_with_flat_plans(&interns.types, entry_ty, plans)),
+        r#"{ key: "", val: 0 }"#
+    );
+    assert_eq!(
+        jsast::expr_to_string(
+            &zero_value_for_heap_plan_with_flat_plans(
+                &interns.types,
+                &interns,
+                entry_ty,
+                &heap,
+                plans,
+            )
+            .unwrap()
+        ),
+        r#"{ key: "", val: 0 }"#
+    );
+
+    // 2. clone_expr copies the bare string property directly (ZERO `{ s: ... }` wrapper).
+    let nc = crate::lower::NestedClone {
+        native_string: true,
+        ..crate::lower::NestedClone::default()
+    };
+    let cloned = jsast::expr_to_string(&clone_expr_with_flat_plans(
+        &interns.types,
+        &interns,
+        entry_ty,
+        jsast::id("e"),
+        nc,
+        ClonePolicy::Speed,
+        plans,
+    ));
+    assert_eq!(cloned, "{ key: e.key, val: e.val }");
+
+    // 3. Fresh literal of Entry with UnboxedString elides redundant clone completely.
+    let fresh = jsast::object_of(vec![("key", jsast::string("abc")), ("val", jsast::num(7))]);
+    assert_eq!(
+        jsast::expr_to_string(&clone_expr_with_flat_plans(
+            &interns.types,
+            &interns,
+            entry_ty,
+            fresh,
+            nc,
+            ClonePolicy::Speed,
+            plans,
+        )),
+        r#"{ key: "abc", val: 7 }"#
+    );
+
+    // 4. ReleaseSize outlined clone helper copies bare string properties directly too.
+    let helper_name = JsName::new(clone_helper_name(big_entry_ty, nc, ClonePolicy::Size));
+    let helper = build_clone_helper_lowering(
+        &helper_name,
+        &interns.types,
+        &interns,
+        big_entry_ty,
+        nc,
+        ClonePolicy::Size,
+        plans,
+    )
+    .expect("ReleaseSize UnboxedString struct clone helper");
+    let helper_js = jsast::stmt_to_string(&helper.decl);
+    assert!(
+        helper_js.contains("k0: $v.k0")
+            && helper_js.contains("k3: $v.k3")
+            && !helper_js.contains("{ s:")
+            && !helper_js.contains(".s"),
+        "ReleaseSize clone helper for UnboxedString struct must copy bare string props:\n{helper_js}"
+    );
 }

@@ -1479,10 +1479,9 @@ impl EstimateCx<'_> {
                 if table.is_primitive_enum(*ty) {
                     return 2;
                 }
-                if table
-                    .enum_repr(*ty)
-                    .is_some_and(EnumRepr::is_null_or_sentinel_niche)
-                {
+                if table.enum_repr(*ty).is_some_and(|repr| {
+                    repr.is_null_or_sentinel_niche() || repr.tagged_int().is_some()
+                }) {
                     return 4;
                 }
                 let n = fields.len() as u64;
@@ -1545,9 +1544,14 @@ impl EstimateCx<'_> {
                         | EnumRepr::Specialized(SpecializedEnumRepr::IntTag { fieldless: true }),
                     ) => 0,
                     Some(EnumRepr::Specialized(
+                        SpecializedEnumRepr::ZeroNicheU32 { .. }
+                        | SpecializedEnumRepr::TaggedInt(_),
+                    )) => 4,
+                    Some(EnumRepr::Specialized(
                         SpecializedEnumRepr::NullNiche { .. }
                         | SpecializedEnumRepr::SentinelNiche { .. }
-                        | SpecializedEnumRepr::ErrBox { .. },
+                        | SpecializedEnumRepr::ErrBox { .. }
+                        | SpecializedEnumRepr::TypeofUnion(_),
                     )) => 10,
                     _ => 5,
                 }

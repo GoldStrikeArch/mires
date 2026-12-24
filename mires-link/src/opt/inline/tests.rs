@@ -3264,7 +3264,7 @@ fn speed_vec_index_nonnull_location_inlines_while_ta_vec_resize_stays_outline() 
     let p_vec = idx_b.param(ref_vec_u8_ty, O);
     let p_i = idx_b.param(u32_ty, O);
     let p_loc = idx_b.param(ref_loc_ty, O);
-    let _slice = idx_b.op(
+    let slice = idx_b.op(
         FuncBuilder::ENTRY,
         OpKind::Call {
             callee: RCallee::Direct {
@@ -3289,11 +3289,22 @@ fn speed_vec_index_nonnull_location_inlines_while_ta_vec_resize_stays_outline() 
         u32_ty,
         O,
     );
+    let idx_v = idx_b.op(
+        FuncBuilder::ENTRY,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: slice,
+            r: p_i,
+            ty: u32_ty,
+        },
+        u32_ty,
+        O,
+    );
     let out_v = idx_b.op(
         FuncBuilder::ENTRY,
         OpKind::Binary {
             op: BinaryOp::Add,
-            l: p_i,
+            l: idx_v,
             r: line_v,
             ty: u32_ty,
         },
@@ -7218,4 +7229,4297 @@ fn cross_object_inline_of_mires_host_init_remaps_closure_type_and_lowers() {
             .as_deref(),
         Some("init_sentinel(undefined)")
     );
+}
+
+#[test]
+fn phase_o_protects_all_nine_intercepted_vec_methods_and_allows_ineligible_fallbacks() {
+    use crate::jir::semantic::StandardOperation;
+    use crate::jir::types::{
+        AdtKind, DropKind, FieldDescriptor, FieldKey, HeapAllocator, IntFacts, IntWidth, JsFacts,
+        JsShape, LayoutFacts, NominalAbi, PinnedBoundary, PointerForm, StructCandidate, StructMeta,
+        TypeDescriptor, TypeKind,
+    };
+    use crate::lower::js::host::ItemEntry;
+    use mires_object::index_vec::IndexVec;
+    use std::borrow::Cow;
+    use std::num::NonZeroU64;
+
+    const O: OriginId = OriginId(0);
+    let item = |h: u64| ItemId {
+        definition: DefinitionId {
+            crate_id: 2,
+            local_hash: h,
+        },
+        instantiation: 0,
+    };
+
+    let mut interns = Interns::new();
+    let len_sym = interns.intern_str("len");
+    let x_sym = interns.intern_str("x");
+
+    let unit_ty = TypeId(1);
+    let usize_ty = TypeId(2);
+    let i32_ty = TypeId(3);
+    let non_prim_ty = TypeId(4);
+    let drop_elem_ty = TypeId(5);
+    let vec_i32 = TypeId(10);
+    let ref_vec_i32 = TypeId(11);
+    let mut_vec_i32 = TypeId(12);
+    let slice_i32 = TypeId(13);
+    let ref_slice_i32 = TypeId(14);
+    let vec_non_prim = TypeId(20);
+    let ref_vec_non_prim = TypeId(21);
+    let mut_vec_non_prim = TypeId(22);
+    let slice_non_prim = TypeId(23);
+    let ref_slice_non_prim = TypeId(24);
+    let vec_drop = TypeId(30);
+    let mut_vec_drop = TypeId(31);
+    let vec_custom_alloc = TypeId(40);
+    let mut_vec_custom_alloc = TypeId(41);
+
+    interns.intern_type(TypeDescriptor {
+        id: unit_ty,
+        name: None,
+        kind: TypeKind::Tuple(Vec::new()),
+        layout: LayoutFacts::zst(),
+        js: JsFacts::plain(unit_ty),
+    });
+    let mk_int = |id: TypeId, signed: bool| TypeDescriptor {
+        id,
+        name: None,
+        kind: TypeKind::Integer {
+            signed,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            shape: JsShape::Int(IntFacts {
+                signed,
+                width: IntWidth::W32,
+            }),
+            ..JsFacts::plain(id)
+        },
+    };
+    interns.intern_type(mk_int(usize_ty, false));
+    interns.intern_type(mk_int(i32_ty, true));
+
+    let mk_struct = |id: TypeId, hash: u64, own_drop: bool| {
+        let mut layout = LayoutFacts::sized(8, NonZeroU64::new(4).unwrap());
+        if own_drop {
+            layout.drop = DropKind::Own;
+        }
+        TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 9,
+                    local_hash: hash,
+                },
+                args: Vec::new(),
+                abi: NominalAbi::Rust,
+                boundary: PinnedBoundary::None,
+                kind: AdtKind::Struct {
+                    name: x_sym,
+                    fields: IndexVec::from(vec![FieldDescriptor {
+                        key: FieldKey::Name(x_sym),
+                        ty: i32_ty,
+                        offset: 0,
+                    }]),
+                    meta: StructMeta::default(),
+                },
+            },
+            layout,
+            js: JsFacts {
+                is_indirect: true,
+                needs_clone: true,
+                ..JsFacts::plain(id)
+            },
+        }
+    };
+    interns.intern_type(mk_struct(non_prim_ty, 1, false));
+    interns.intern_type(mk_struct(drop_elem_ty, 2, true));
+
+    let mk_vec = |id: TypeId, elem: TypeId, alloc: HeapAllocator| TypeDescriptor {
+        id,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 100,
+            },
+            args: vec![elem],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: len_sym,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(len_sym),
+                    ty: usize_ty,
+                    offset: 0,
+                }]),
+                meta: StructMeta {
+                    candidate: StructCandidate::Vec(alloc),
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(12, NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(id)
+        },
+    };
+    let mk_ref = |id: TypeId, pointee: TypeId, mutable: bool, form: PointerForm| TypeDescriptor {
+        id,
+        name: None,
+        kind: TypeKind::Reference { pointee, mutable },
+        layout: LayoutFacts::sized(
+            if form == PointerForm::FatSlice { 8 } else { 4 },
+            NonZeroU64::new(4).unwrap(),
+        ),
+        js: JsFacts {
+            shape: JsShape::Pointer(form),
+            ..JsFacts::plain(id)
+        },
+    };
+    let mk_slice = |id: TypeId, elem: TypeId| TypeDescriptor {
+        id,
+        name: None,
+        kind: TypeKind::Slice(elem),
+        layout: LayoutFacts::unsized_layout(0, NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(id)
+        },
+    };
+
+    interns.intern_type(mk_vec(vec_i32, i32_ty, HeapAllocator::Global));
+    interns.intern_type(mk_ref(ref_vec_i32, vec_i32, false, PointerForm::Thin));
+    interns.intern_type(mk_ref(mut_vec_i32, vec_i32, true, PointerForm::Thin));
+    interns.intern_type(mk_slice(slice_i32, i32_ty));
+    interns.intern_type(mk_ref(
+        ref_slice_i32,
+        slice_i32,
+        false,
+        PointerForm::FatSlice,
+    ));
+
+    interns.intern_type(mk_vec(vec_non_prim, non_prim_ty, HeapAllocator::Global));
+    interns.intern_type(mk_ref(
+        ref_vec_non_prim,
+        vec_non_prim,
+        false,
+        PointerForm::Thin,
+    ));
+    interns.intern_type(mk_ref(
+        mut_vec_non_prim,
+        vec_non_prim,
+        true,
+        PointerForm::Thin,
+    ));
+    interns.intern_type(mk_slice(slice_non_prim, non_prim_ty));
+    interns.intern_type(mk_ref(
+        ref_slice_non_prim,
+        slice_non_prim,
+        false,
+        PointerForm::FatSlice,
+    ));
+
+    interns.intern_type(mk_vec(vec_drop, drop_elem_ty, HeapAllocator::Global));
+    interns.intern_type(mk_ref(mut_vec_drop, vec_drop, true, PointerForm::Thin));
+
+    interns.intern_type(mk_vec(vec_custom_alloc, i32_ty, HeapAllocator::Custom));
+    interns.intern_type(mk_ref(
+        mut_vec_custom_alloc,
+        vec_custom_alloc,
+        true,
+        PointerForm::Thin,
+    ));
+
+    // Tiny leaf callees: eligible 9 + `VecClear` on `needs_drop` + static-only `VecClone`
+    // (called via `CallSemantic::Ordinary`) MUST stay outline; ineligible 5 MUST inline!
+    struct Case {
+        name: &'static str,
+        hash: u64,
+        std_op: StandardOperation,
+        call_semantic_ordinary: bool,
+        params: Vec<TypeId>,
+        ret: TypeId,
+        expect_protected: bool,
+    }
+    let cases = vec![
+        Case {
+            name: "ok_clear",
+            hash: 10,
+            std_op: StandardOperation::VecClear,
+            call_semantic_ordinary: false,
+            params: vec![mut_vec_i32],
+            ret: unit_ty,
+            expect_protected: true,
+        },
+        Case {
+            name: "ok_clear_drop",
+            hash: 11,
+            std_op: StandardOperation::VecClear,
+            call_semantic_ordinary: false,
+            params: vec![mut_vec_drop],
+            ret: unit_ty,
+            expect_protected: true,
+        },
+        Case {
+            name: "ok_truncate",
+            hash: 12,
+            std_op: StandardOperation::VecTruncate,
+            call_semantic_ordinary: false,
+            params: vec![mut_vec_drop, usize_ty],
+            ret: unit_ty,
+            expect_protected: true,
+        },
+        Case {
+            name: "ok_remove",
+            hash: 13,
+            std_op: StandardOperation::VecRemove,
+            call_semantic_ordinary: false,
+            params: vec![mut_vec_drop, usize_ty],
+            ret: drop_elem_ty,
+            expect_protected: true,
+        },
+        Case {
+            name: "ok_swap_remove",
+            hash: 14,
+            std_op: StandardOperation::VecSwapRemove,
+            call_semantic_ordinary: false,
+            params: vec![mut_vec_drop, usize_ty],
+            ret: drop_elem_ty,
+            expect_protected: true,
+        },
+        Case {
+            name: "ok_insert",
+            hash: 15,
+            std_op: StandardOperation::VecInsert,
+            call_semantic_ordinary: false,
+            params: vec![mut_vec_i32, usize_ty, i32_ty],
+            ret: unit_ty,
+            expect_protected: true,
+        },
+        Case {
+            name: "ok_split_off",
+            hash: 16,
+            std_op: StandardOperation::VecSplitOff,
+            call_semantic_ordinary: false,
+            params: vec![mut_vec_i32, usize_ty],
+            ret: vec_i32,
+            expect_protected: true,
+        },
+        Case {
+            name: "ok_extend_from_slice",
+            hash: 17,
+            std_op: StandardOperation::VecExtendFromSlice,
+            call_semantic_ordinary: false,
+            params: vec![mut_vec_i32, ref_slice_i32],
+            ret: unit_ty,
+            expect_protected: true,
+        },
+        Case {
+            name: "ok_clone",
+            hash: 18,
+            std_op: StandardOperation::VecClone,
+            call_semantic_ordinary: false,
+            params: vec![ref_vec_i32],
+            ret: vec_i32,
+            expect_protected: true,
+        },
+        Case {
+            name: "ok_clone_static_ordinary",
+            hash: 19,
+            std_op: StandardOperation::VecClone,
+            call_semantic_ordinary: true,
+            params: vec![ref_vec_i32],
+            ret: vec_i32,
+            expect_protected: true,
+        },
+        Case {
+            name: "ok_remove_static_track_caller",
+            hash: 21,
+            std_op: StandardOperation::VecRemove,
+            call_semantic_ordinary: true,
+            params: vec![mut_vec_drop, usize_ty],
+            ret: drop_elem_ty,
+            expect_protected: true,
+        },
+        Case {
+            name: "ok_slice_to_vec",
+            hash: 20,
+            std_op: StandardOperation::SliceToVec,
+            call_semantic_ordinary: false,
+            params: vec![ref_slice_i32],
+            ret: vec_i32,
+            expect_protected: true,
+        },
+        // Ineligible sites MUST NOT be blocked from Phase O inlining:
+        Case {
+            name: "bad_clone_non_prim",
+            hash: 30,
+            std_op: StandardOperation::VecClone,
+            call_semantic_ordinary: false,
+            params: vec![ref_vec_non_prim],
+            ret: vec_non_prim,
+            expect_protected: false,
+        },
+        Case {
+            name: "bad_slice_to_vec_non_prim",
+            hash: 31,
+            std_op: StandardOperation::SliceToVec,
+            call_semantic_ordinary: false,
+            params: vec![ref_slice_non_prim],
+            ret: vec_non_prim,
+            expect_protected: false,
+        },
+        Case {
+            name: "bad_extend_non_prim",
+            hash: 32,
+            std_op: StandardOperation::VecExtendFromSlice,
+            call_semantic_ordinary: false,
+            params: vec![mut_vec_non_prim, ref_slice_non_prim],
+            ret: unit_ty,
+            expect_protected: false,
+        },
+        Case {
+            name: "bad_insert_drop",
+            hash: 33,
+            std_op: StandardOperation::VecInsert,
+            call_semantic_ordinary: false,
+            params: vec![mut_vec_drop, usize_ty, drop_elem_ty],
+            ret: unit_ty,
+            expect_protected: false,
+        },
+        Case {
+            name: "bad_clear_custom_alloc",
+            hash: 34,
+            std_op: StandardOperation::VecClear,
+            call_semantic_ordinary: false,
+            params: vec![mut_vec_custom_alloc],
+            ret: unit_ty,
+            expect_protected: false,
+        },
+    ];
+
+    let mut funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> = BTreeMap::new();
+    let mut items = ItemIndex::new();
+    let mut sizes: BTreeMap<JsName, u64> = BTreeMap::new();
+    let mut case_syms = Vec::new();
+    for c in &cases {
+        let sym = interns.intern_str(c.name);
+        case_syms.push(sym);
+        let is_track_caller = c.hash == 21;
+        let mut sig_args = c.params.clone();
+        if is_track_caller {
+            // Trailing implicit `#[track_caller]` `&Location` parameter in callee signature.
+            sig_args.push(usize_ty);
+        }
+        let sig = Signature {
+            arguments: sig_args.clone(),
+            result: c.ret,
+            abi: AbiSignature {
+                parameters: sig_args.len() as u16,
+                caller_location: is_track_caller,
+                inline: InlineHint::Hint,
+                ..AbiSignature::default()
+            },
+        };
+        let mut b = FuncBuilder::new(item(c.hash), sig);
+        for &pty in &sig_args {
+            let _ = b.param(pty, O);
+        }
+        if c.ret == unit_ty {
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        } else {
+            let v = b.op(FuncBuilder::ENTRY, OpKind::Const(ConstTree::Unit), c.ret, O);
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(v)));
+        }
+        let verified = b.finish().into_verified::<PreAbi>(&interns.types).unwrap();
+        let jn = JsName::new(c.name.to_owned());
+        funcs.insert(jn.clone(), Ok(verified));
+        sizes.insert(jn, 32);
+        items.insert(
+            item(c.hash),
+            ItemEntry {
+                name: c.name.to_owned(),
+                params: Some(sig_args.len()),
+                result: Some(c.ret),
+                arguments: sig_args,
+                caller_location: is_track_caller,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: Some(c.std_op),
+            },
+        );
+    }
+
+    // Build caller invoking every case once.
+    let caller_params = vec![
+        mut_vec_i32,
+        ref_vec_i32,
+        ref_slice_i32,
+        mut_vec_non_prim,
+        ref_vec_non_prim,
+        ref_slice_non_prim,
+        mut_vec_drop,
+        mut_vec_custom_alloc,
+        usize_ty,
+        i32_ty,
+        drop_elem_ty,
+    ];
+    let mut cb = FuncBuilder::new(
+        item(1),
+        Signature {
+            arguments: caller_params.clone(),
+            result: unit_ty,
+            abi: AbiSignature {
+                parameters: caller_params.len() as u16,
+                ..AbiSignature::default()
+            },
+        },
+    );
+    let mut pmap: BTreeMap<TypeId, ValueId> = BTreeMap::new();
+    for &pty in &caller_params {
+        let vid = cb.param(pty, O);
+        pmap.insert(pty, vid);
+    }
+    for (c, &sym) in cases.iter().zip(&case_syms) {
+        let call_args: Vec<ValueId> = c.params.iter().map(|t| pmap[t]).collect();
+        let call_kind = OpKind::Call {
+            callee: RCallee::Direct {
+                item: item(c.hash),
+                link_name: sym,
+            },
+            args: call_args,
+            track_caller: if c.hash == 21 {
+                CallerLocation::Forward
+            } else {
+                CallerLocation::None
+            },
+            semantic: if c.call_semantic_ordinary {
+                CallSemantic::Ordinary
+            } else {
+                CallSemantic::Standard(c.std_op)
+            },
+        };
+        if c.ret == unit_ty {
+            cb.effect(FuncBuilder::ENTRY, call_kind, O);
+        } else {
+            let _ = cb.op(FuncBuilder::ENTRY, call_kind, c.ret, O);
+        }
+    }
+    cb.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+    let caller_func = cb.finish().into_verified::<PreAbi>(&interns.types).unwrap();
+    // Verify `callee_is_inline_leaf` treats a caller holding all 9 intercepted `Vec` ops as leaf!
+    let mut leaf_b = FuncBuilder::new(
+        item(2),
+        Signature {
+            arguments: vec![mut_vec_i32, ref_vec_i32, ref_slice_i32, usize_ty, i32_ty],
+            result: unit_ty,
+            abi: AbiSignature::default(),
+        },
+    );
+    let lp_mv = leaf_b.param(mut_vec_i32, O);
+    let lp_rv = leaf_b.param(ref_vec_i32, O);
+    let lp_rs = leaf_b.param(ref_slice_i32, O);
+    let lp_u = leaf_b.param(usize_ty, O);
+    let lp_i = leaf_b.param(i32_ty, O);
+    for (std_op, args, ret) in [
+        (StandardOperation::VecClear, vec![lp_mv], None),
+        (StandardOperation::VecTruncate, vec![lp_mv, lp_u], None),
+        (
+            StandardOperation::VecRemove,
+            vec![lp_mv, lp_u],
+            Some(i32_ty),
+        ),
+        (
+            StandardOperation::VecSwapRemove,
+            vec![lp_mv, lp_u],
+            Some(i32_ty),
+        ),
+        (StandardOperation::VecInsert, vec![lp_mv, lp_u, lp_i], None),
+        (
+            StandardOperation::VecSplitOff,
+            vec![lp_mv, lp_u],
+            Some(vec_i32),
+        ),
+        (
+            StandardOperation::VecExtendFromSlice,
+            vec![lp_mv, lp_rs],
+            None,
+        ),
+        (StandardOperation::VecClone, vec![lp_rv], Some(vec_i32)),
+        (StandardOperation::SliceToVec, vec![lp_rs], Some(vec_i32)),
+    ] {
+        let kind = OpKind::Call {
+            callee: RCallee::Direct {
+                item: item(10),
+                link_name: case_syms[0],
+            },
+            args,
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Standard(std_op),
+        };
+        if let Some(rty) = ret {
+            let _ = leaf_b.op(FuncBuilder::ENTRY, kind, rty, O);
+        } else {
+            leaf_b.effect(FuncBuilder::ENTRY, kind, O);
+        }
+    }
+    leaf_b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+    assert!(
+        callee_is_inline_leaf(&leaf_b.finish()),
+        "all 9 intercepted Vec methods must count as inline-lowered ops in callee_is_inline_leaf"
+    );
+
+    let caller_name = JsName::new("caller".to_owned());
+    funcs.insert(caller_name.clone(), Ok(caller_func));
+    sizes.insert(caller_name.clone(), 500);
+
+    let interns_map: BTreeMap<JsName, &Interns> =
+        funcs.keys().map(|name| (name.clone(), &interns)).collect();
+    let graph = callgraph::build(&funcs, &interns_map);
+    let mut metadata: BTreeMap<JsName, Metadata<'_>> = funcs
+        .keys()
+        .map(|name| {
+            (
+                name.clone(),
+                Metadata {
+                    universe: &interns,
+                    interns: Cow::Borrowed(&interns),
+                    origins: None,
+                    header: None,
+                    summary: None,
+                },
+            )
+        })
+        .collect();
+
+    let stats = run_with_config(
+        &mut funcs,
+        &mut metadata,
+        InlineConfig {
+            graph: &graph,
+            items: &items,
+            measure: &|name, func, _| {
+                if name != &caller_name {
+                    return Some((sizes[name], BTreeSet::new()));
+                }
+                let remaining_calls = func
+                    .blocks
+                    .iter()
+                    .flat_map(|b| b.all_ops())
+                    .filter(|op| matches!(op.kind, OpKind::Call { .. }))
+                    .count() as u64;
+                Some((100 + remaining_calls * 24, BTreeSet::new()))
+            },
+            sole_referrer: &|_, _| false,
+            zombie_free: &|_| true,
+            program_bytes: 50_000,
+            sizes: &sizes,
+            allow_std_post_repr: true,
+            profile: Some(crate::opts::Profile::ReleaseSpeed),
+            call_retargets: None,
+            fat_str: false,
+        },
+    );
+
+    let caller_after = funcs[&caller_name].as_ref().unwrap();
+    let remaining: BTreeSet<ItemId> = caller_after
+        .blocks
+        .iter()
+        .flat_map(|b| b.all_ops())
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                callee: RCallee::Direct { item: id, .. },
+                ..
+            } => Some(*id),
+            _ => None,
+        })
+        .collect();
+
+    for c in &cases {
+        let id = item(c.hash);
+        if c.expect_protected {
+            assert!(
+                remaining.contains(&id),
+                "eligible native Vec method `{}` ({:?}) MUST stay protected from Phase O inlining",
+                c.name,
+                c.std_op
+            );
+        } else {
+            assert!(
+                !remaining.contains(&id),
+                "ineligible fallback `{}` ({:?}) MUST NOT be blocked from Phase O inlining",
+                c.name,
+                c.std_op
+            );
+        }
+    }
+    assert_eq!(
+        stats.applied, 5,
+        "expected exactly the 5 ineligible fallback sites to inline (declined={:?})",
+        stats.declined
+    );
+}
+
+#[test]
+fn speed_recursive_caller_cap_allows_tiny_helpers_and_rejects_large_variants() {
+    use std::borrow::Cow;
+
+    let mut prog = Prog::new();
+    let s_rec_dispatch = prog.strid("rec_dispatch");
+    let s_tiny_leaf = prog.strid("tiny_leaf");
+    let s_large_scc_variant = prog.strid("large_scc_variant");
+    let s_large_nonrec_sole = prog.strid("large_nonrec_sole");
+    let s_rec_large = prog.strid("rec_large");
+    let s_tiny_leaf_b = prog.strid("tiny_leaf_b");
+    let s_medium_helper = prog.strid("medium_helper");
+
+    let mk_direct_call = |id: u64, sym: StrId, arg: ValueId| OpKind::Call {
+        callee: RCallee::Direct {
+            item: item(id),
+            link_name: sym,
+        },
+        args: vec![arg],
+        track_caller: CallerLocation::None,
+        semantic: CallSemantic::Ordinary,
+    };
+
+    // Tiny acyclic leaf (<= 25 ops, <= 3 blocks): always allowed into recursive callers.
+    let mk_tiny_leaf = |id: u64| {
+        let mut b = FuncBuilder::new(item(id), sig(1));
+        let p = b.param(I32, O);
+        let one = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            I32,
+            O,
+        );
+        let sum = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: p,
+                r: one,
+                ty: I32,
+            },
+            I32,
+            O,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(sum)));
+        b.finish()
+    };
+
+    // Multi-block helper with > SPEED_RECURSIVE_TINY_OPS ops (30 adds across 4 blocks).
+    let mk_multi_block_helper = |id: u64, hint: InlineHint, call_back: Option<(u64, StrId)>| {
+        let mut s = sig(1);
+        s.abi.inline = hint;
+        let mut b = FuncBuilder::new(item(id), s);
+        let p = b.param(I32, O);
+        let b1 = b.block();
+        let b2 = b.block();
+        let b_ret = b.block();
+        let one = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            I32,
+            O,
+        );
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Switch {
+                scrut: p,
+                scrut_ty: I32,
+                cases: vec![SwitchCase::bare(0, b1)],
+                default: BlockTarget::bare(b2),
+            },
+        );
+        let mut v1 = p;
+        for _ in 0..16 {
+            v1 = b.op(
+                b1,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: v1,
+                    r: one,
+                    ty: I32,
+                },
+                I32,
+                O,
+            );
+        }
+        if let Some((cb_id, cb_sym)) = call_back {
+            v1 = b.op(b1, mk_direct_call(cb_id, cb_sym, v1), I32, O);
+        }
+        b.terminate(b1, RTerm::Goto(BlockTarget::new(b_ret, vec![v1])));
+        let mut v2 = p;
+        for _ in 0..16 {
+            v2 = b.op(
+                b2,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: v2,
+                    r: one,
+                    ty: I32,
+                },
+                I32,
+                O,
+            );
+        }
+        b.terminate(b2, RTerm::Goto(BlockTarget::new(b_ret, vec![v2])));
+        let res = b.block_param(b_ret, I32, O);
+        b.terminate(b_ret, RTerm::Return(Some(res)));
+        b.finish()
+    };
+
+    // Self-recursive dispatcher `rec_dispatch` (1_200 B) calling:
+    // - `tiny_leaf` (100 B, tiny -> MUST inline)
+    // - `large_scc_variant` (2_400 B, sole caller, mutually recursive -> MUST reject)
+    // - `large_nonrec_sole` (3_400 B, sole caller, non-recursive -> MUST reject)
+    // - self (`rec_dispatch`)
+    let rec_dispatch = {
+        let mut b = FuncBuilder::new(item(100), sig(1));
+        let p = b.param(I32, O);
+        let arm_tiny = b.block();
+        let arm_scc = b.block();
+        let arm_nonrec = b.block();
+        let arm_self = b.block();
+        let b_ret = b.block();
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Switch {
+                scrut: p,
+                scrut_ty: I32,
+                cases: vec![
+                    SwitchCase::bare(0, arm_tiny),
+                    SwitchCase::bare(1, arm_scc),
+                    SwitchCase::bare(2, arm_nonrec),
+                ],
+                default: BlockTarget::bare(arm_self),
+            },
+        );
+        let r0 = b.op(arm_tiny, mk_direct_call(101, s_tiny_leaf, p), I32, O);
+        b.terminate(arm_tiny, RTerm::Goto(BlockTarget::new(b_ret, vec![r0])));
+        let r1 = b.op(arm_scc, mk_direct_call(102, s_large_scc_variant, p), I32, O);
+        b.terminate(arm_scc, RTerm::Goto(BlockTarget::new(b_ret, vec![r1])));
+        let r2 = b.op(
+            arm_nonrec,
+            mk_direct_call(103, s_large_nonrec_sole, p),
+            I32,
+            O,
+        );
+        b.terminate(arm_nonrec, RTerm::Goto(BlockTarget::new(b_ret, vec![r2])));
+        let r3 = b.op(arm_self, mk_direct_call(100, s_rec_dispatch, p), I32, O);
+        b.terminate(arm_self, RTerm::Goto(BlockTarget::new(b_ret, vec![r3])));
+        let out = b.block_param(b_ret, I32, O);
+        b.terminate(b_ret, RTerm::Return(Some(out)));
+        b.finish()
+    };
+
+    // Already-large self-recursive caller `rec_large` (4_500 B > SPEED_RECURSIVE_CALLER_CAP):
+    // - `tiny_leaf_b` (96 B, tiny -> MUST still inline)
+    // - `medium_helper` (500 B, > 25 ops, #[inline] -> MUST reject)
+    let rec_large = {
+        let mut b = FuncBuilder::new(item(110), sig(1));
+        let p = b.param(I32, O);
+        let arm_tiny = b.block();
+        let arm_med = b.block();
+        let arm_self = b.block();
+        let b_ret = b.block();
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Switch {
+                scrut: p,
+                scrut_ty: I32,
+                cases: vec![SwitchCase::bare(0, arm_tiny), SwitchCase::bare(1, arm_med)],
+                default: BlockTarget::bare(arm_self),
+            },
+        );
+        let r0 = b.op(arm_tiny, mk_direct_call(104, s_tiny_leaf_b, p), I32, O);
+        b.terminate(arm_tiny, RTerm::Goto(BlockTarget::new(b_ret, vec![r0])));
+        let r1 = b.op(arm_med, mk_direct_call(105, s_medium_helper, p), I32, O);
+        b.terminate(arm_med, RTerm::Goto(BlockTarget::new(b_ret, vec![r1])));
+        let r2 = b.op(arm_self, mk_direct_call(110, s_rec_large, p), I32, O);
+        b.terminate(arm_self, RTerm::Goto(BlockTarget::new(b_ret, vec![r2])));
+        let out = b.block_param(b_ret, I32, O);
+        b.terminate(b_ret, RTerm::Return(Some(out)));
+        b.finish()
+    };
+
+    prog.add("rec_dispatch", rec_dispatch);
+    prog.add("tiny_leaf", mk_tiny_leaf(101));
+    prog.add(
+        "large_scc_variant",
+        mk_multi_block_helper(102, InlineHint::None, Some((100, s_rec_dispatch))),
+    );
+    prog.add(
+        "large_nonrec_sole",
+        mk_multi_block_helper(103, InlineHint::None, None),
+    );
+    prog.add("rec_large", rec_large);
+    prog.add("tiny_leaf_b", mk_tiny_leaf(104));
+    prog.add(
+        "medium_helper",
+        mk_multi_block_helper(105, InlineHint::Hint, None),
+    );
+
+    let interns = &prog.interns;
+    let interns_map: BTreeMap<JsName, &Interns> = prog
+        .funcs
+        .keys()
+        .map(|name| (name.clone(), interns))
+        .collect();
+    let graph = callgraph::build(&prog.funcs, &interns_map);
+    let rec_dispatch_name = JsName::new("rec_dispatch".to_owned());
+    let rec_large_name = JsName::new("rec_large".to_owned());
+    let large_scc_name = JsName::new("large_scc_variant".to_owned());
+    assert!(graph.recursive(&rec_dispatch_name));
+    assert!(graph.recursive(&large_scc_name));
+    assert!(graph.recursive(&rec_large_name));
+
+    let sizes = BTreeMap::from([
+        (rec_dispatch_name.clone(), 1_200),
+        (JsName::new("tiny_leaf".to_owned()), 100),
+        (large_scc_name, 2_400),
+        (JsName::new("large_nonrec_sole".to_owned()), 3_400),
+        (rec_large_name.clone(), 4_500),
+        (JsName::new("tiny_leaf_b".to_owned()), 96),
+        (JsName::new("medium_helper".to_owned()), 500),
+    ]);
+    let mut metadata: BTreeMap<JsName, Metadata<'_>> = prog
+        .funcs
+        .keys()
+        .map(|name| {
+            (
+                name.clone(),
+                Metadata {
+                    universe: interns,
+                    interns: Cow::Borrowed(interns),
+                    origins: None,
+                    header: None,
+                    summary: None,
+                },
+            )
+        })
+        .collect();
+
+    let stats = run_with_config(
+        &mut prog.funcs,
+        &mut metadata,
+        InlineConfig {
+            graph: &graph,
+            items: &ItemIndex::new(),
+            measure: &|name, func, _| {
+                let mut refs = BTreeSet::new();
+                for blk in &func.blocks {
+                    for op in blk.all_ops() {
+                        if let OpKind::Call {
+                            callee: RCallee::Direct { link_name, .. },
+                            ..
+                        } = &op.kind
+                        {
+                            if let Some(s) = interns.str(*link_name) {
+                                refs.insert(JsName::new(s.to_owned()));
+                            }
+                        }
+                    }
+                }
+                let base = sizes[name];
+                // Simulate realistic net<=0 sole-caller growth when inlining callees into the
+                // recursive dispatchers: each inlined callee adds ~90% of its footprint.
+                let mut bytes = base;
+                if name == &rec_dispatch_name {
+                    if !refs.contains("tiny_leaf") {
+                        bytes += 40;
+                    }
+                    if !refs.contains("large_scc_variant") {
+                        bytes += 2_200;
+                    }
+                    if !refs.contains("large_nonrec_sole") {
+                        bytes += 3_200;
+                    }
+                } else if name == &rec_large_name {
+                    if !refs.contains("tiny_leaf_b") {
+                        bytes += 40;
+                    }
+                    if !refs.contains("medium_helper") {
+                        bytes += 420;
+                    }
+                }
+                Some((bytes, refs))
+            },
+            sole_referrer: &|callee, caller| {
+                (caller == &rec_dispatch_name
+                    && matches!(
+                        callee.as_str(),
+                        "tiny_leaf" | "large_scc_variant" | "large_nonrec_sole"
+                    ))
+                    || (caller == &rec_large_name
+                        && matches!(callee.as_str(), "tiny_leaf_b" | "medium_helper"))
+            },
+            zombie_free: &|_| true,
+            program_bytes: 100_000,
+            sizes: &sizes,
+            allow_std_post_repr: true,
+            profile: Some(crate::opts::Profile::ReleaseSpeed),
+            call_retargets: None,
+            fat_str: false,
+        },
+    );
+
+    let direct_callees = |name: &JsName| -> BTreeSet<ItemId> {
+        prog.funcs[name]
+            .as_ref()
+            .unwrap()
+            .blocks
+            .iter()
+            .flat_map(|b| b.all_ops())
+            .filter_map(|op| match &op.kind {
+                OpKind::Call {
+                    callee: RCallee::Direct { item: id, .. },
+                    ..
+                } => Some(*id),
+                _ => None,
+            })
+            .collect()
+    };
+
+    let rd_callees = direct_callees(&rec_dispatch_name);
+    assert!(
+        !rd_callees.contains(&item(101)),
+        "tiny_leaf must inline into recursive caller"
+    );
+    assert!(
+        rd_callees.contains(&item(102)),
+        "large multi-block SCC variant handler must NOT bloat recursive dispatcher"
+    );
+    assert!(
+        rd_callees.contains(&item(103)),
+        "large non-recursive sole-caller helper must NOT bloat recursive dispatcher past cap"
+    );
+
+    let rl_callees = direct_callees(&rec_large_name);
+    assert!(
+        !rl_callees.contains(&item(104)),
+        "tiny_leaf_b must still inline into recursive caller above SPEED_RECURSIVE_CALLER_CAP"
+    );
+    assert!(
+        rl_callees.contains(&item(105)),
+        "non-tiny medium_helper must be rejected once recursive caller exceeds SPEED_RECURSIVE_CALLER_CAP"
+    );
+    assert_eq!(
+        stats.applied, 2,
+        "only the two tiny leaf helpers should inline into recursive callers (declined={:?})",
+        stats.declined
+    );
+}
+
+#[test]
+fn speed_cold_diverging_block_and_callee_rejected_even_in_compact_caller() {
+    use std::borrow::Cow;
+
+    let mut prog = Prog::new();
+    let s_hot = prog.strid("hot_leaf");
+    let s_cold_unreach = prog.strid("cold_unreach_helper");
+    let s_cold_throw = prog.strid("cold_throw_helper");
+    let s_always_div = prog.strid("always_diverges_helper");
+
+    let mk_call = |id: u64, sym: StrId, arg: ValueId| OpKind::Call {
+        callee: RCallee::Direct {
+            item: item(id),
+            link_name: sym,
+        },
+        args: vec![arg],
+        track_caller: CallerLocation::None,
+        semantic: CallSemantic::Ordinary,
+    };
+
+    let mk_returning_leaf = |id: u64, delta: u128| {
+        let mut b = FuncBuilder::new(item(id), sig(1));
+        let p = b.param(I32, O);
+        let c = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Scalar {
+                bits: delta,
+                width: IntWidth::W32,
+            }),
+            I32,
+            O,
+        );
+        let r = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: p,
+                r: c,
+                ty: I32,
+            },
+            I32,
+            O,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r)));
+        b.finish()
+    };
+
+    let always_diverges = {
+        let mut b = FuncBuilder::new(item(204), sig(1));
+        let _ = b.param(I32, O);
+        b.terminate(FuncBuilder::ENTRY, RTerm::Unreachable);
+        b.finish()
+    };
+
+    // Compact hot caller (512 B — well below 4 KiB) with 1 normal arm and 3 cold diverging arms.
+    let compact_hot = {
+        let mut b = FuncBuilder::new(item(200), sig(1));
+        let p = b.param(I32, O);
+        let b_hot = b.block();
+        let b_unreach = b.block();
+        let b_throw = b.block();
+        let b_div_callee = b.block();
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Switch {
+                scrut: p,
+                scrut_ty: I32,
+                cases: vec![
+                    SwitchCase::bare(0, b_hot),
+                    SwitchCase::bare(1, b_unreach),
+                    SwitchCase::bare(2, b_throw),
+                ],
+                default: BlockTarget::bare(b_div_callee),
+            },
+        );
+        let r_hot = b.op(b_hot, mk_call(201, s_hot, p), I32, O);
+        b.terminate(b_hot, RTerm::Return(Some(r_hot)));
+
+        let _ = b.op(b_unreach, mk_call(202, s_cold_unreach, p), I32, O);
+        b.terminate(b_unreach, RTerm::Unreachable);
+
+        let _ = b.op(b_throw, mk_call(203, s_cold_throw, p), I32, O);
+        b.terminate(b_throw, RTerm::Throw(Some(p)));
+
+        let r_div = b.op(b_div_callee, mk_call(204, s_always_div, p), I32, O);
+        b.terminate(b_div_callee, RTerm::Return(Some(r_div)));
+        b.finish()
+    };
+
+    prog.add("compact_hot", compact_hot);
+    prog.add("hot_leaf", mk_returning_leaf(201, 1));
+    prog.add("cold_unreach_helper", mk_returning_leaf(202, 2));
+    prog.add("cold_throw_helper", mk_returning_leaf(203, 3));
+    prog.add("always_diverges_helper", always_diverges);
+
+    let interns = &prog.interns;
+    let interns_map: BTreeMap<JsName, &Interns> = prog
+        .funcs
+        .keys()
+        .map(|name| (name.clone(), interns))
+        .collect();
+    let graph = callgraph::build(&prog.funcs, &interns_map);
+    let caller_name = JsName::new("compact_hot".to_owned());
+    let sizes = BTreeMap::from([
+        (caller_name.clone(), 512),
+        (JsName::new("hot_leaf".to_owned()), 120),
+        (JsName::new("cold_unreach_helper".to_owned()), 120),
+        (JsName::new("cold_throw_helper".to_owned()), 120),
+        (JsName::new("always_diverges_helper".to_owned()), 120),
+    ]);
+    let mut metadata: BTreeMap<JsName, Metadata<'_>> = prog
+        .funcs
+        .keys()
+        .map(|name| {
+            (
+                name.clone(),
+                Metadata {
+                    universe: interns,
+                    interns: Cow::Borrowed(interns),
+                    origins: None,
+                    header: None,
+                    summary: None,
+                },
+            )
+        })
+        .collect();
+
+    let stats = run_with_config(
+        &mut prog.funcs,
+        &mut metadata,
+        InlineConfig {
+            graph: &graph,
+            items: &ItemIndex::new(),
+            measure: &|name, func, _| {
+                let mut refs = BTreeSet::new();
+                for blk in &func.blocks {
+                    for op in blk.all_ops() {
+                        if let OpKind::Call {
+                            callee: RCallee::Direct { link_name, .. },
+                            ..
+                        } = &op.kind
+                        {
+                            if let Some(s) = interns.str(*link_name) {
+                                refs.insert(JsName::new(s.to_owned()));
+                            }
+                        }
+                    }
+                }
+                let inlined = 4u64.saturating_sub(refs.len() as u64);
+                let bytes = if name == &caller_name {
+                    512 + inlined * 60
+                } else {
+                    sizes[name]
+                };
+                Some((bytes, refs))
+            },
+            sole_referrer: &|callee, caller| caller == &caller_name && callee != &caller_name,
+            zombie_free: &|_| true,
+            program_bytes: 50_000,
+            sizes: &sizes,
+            allow_std_post_repr: true,
+            profile: Some(crate::opts::Profile::ReleaseSpeed),
+            call_retargets: None,
+            fat_str: false,
+        },
+    );
+
+    let remaining: BTreeSet<ItemId> = prog.funcs[&caller_name]
+        .as_ref()
+        .unwrap()
+        .blocks
+        .iter()
+        .flat_map(|b| b.all_ops())
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                callee: RCallee::Direct { item: id, .. },
+                ..
+            } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !remaining.contains(&item(201)),
+        "hot_leaf on live return path must inline"
+    );
+    assert!(
+        remaining.contains(&item(202)),
+        "call in cold Unreachable block must NOT inline under ReleaseSpeed"
+    );
+    assert!(
+        remaining.contains(&item(203)),
+        "call in cold Throw block must NOT inline under ReleaseSpeed"
+    );
+    assert!(
+        remaining.contains(&item(204)),
+        "always-diverging callee must NOT inline under ReleaseSpeed"
+    );
+    assert_eq!(
+        stats.applied, 1,
+        "only the hot live-path call should inline (declined={:?})",
+        stats.declined
+    );
+}
+
+#[test]
+fn speed_flat_struct_mutator_hot_loop_closure_and_sole_wrapper_collapse() {
+    use crate::jir::types::{FieldDescriptor, FieldKey, FloatWidth, PointerForm};
+    use std::borrow::Cow;
+    use std::num::NonZeroU64;
+
+    let mut interns = Interns::new();
+    let unit_ty = TypeId(10);
+    let i32_ty = TypeId(11);
+    let f64_ty = TypeId(12);
+    let bbox_ty = TypeId(13);
+    let mut_bbox_ty = TypeId(14);
+    let ref_bbox_ty = TypeId(15);
+    let closure_ty = TypeId(16);
+    let mut_closure_ty = TypeId(17);
+
+    let s_bbox = interns.intern_str("BBox");
+    let s_min_x = interns.intern_str("min_x");
+    let s_min_y = interns.intern_str("min_y");
+    let s_max_x = interns.intern_str("max_x");
+    let s_max_y = interns.intern_str("max_y");
+    let s_bbox_extend = interns.intern_str("bbox_extend");
+    let s_visitor_closure = interns.intern_str("visitor_closure");
+    let s_heavy_body = interns.intern_str("heavy_body");
+
+    interns.intern_type(TypeDescriptor {
+        id: unit_ty,
+        name: None,
+        kind: TypeKind::Tuple(Vec::new()),
+        layout: LayoutFacts::zst(),
+        js: JsFacts::plain(unit_ty),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: i32_ty,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: true,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            shape: JsShape::Int(IntFacts {
+                signed: true,
+                width: IntWidth::W32,
+            }),
+            ..JsFacts::plain(i32_ty)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: f64_ty,
+        name: None,
+        kind: TypeKind::Float(FloatWidth::F64),
+        layout: LayoutFacts::sized(8, NonZeroU64::new(8).unwrap()),
+        js: JsFacts::plain(f64_ty),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: bbox_ty,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 1,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_bbox,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_min_x),
+                        ty: f64_ty,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_min_y),
+                        ty: f64_ty,
+                        offset: 8,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_max_x),
+                        ty: f64_ty,
+                        offset: 16,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_max_y),
+                        ty: f64_ty,
+                        offset: 24,
+                    },
+                ]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(32, NonZeroU64::new(8).unwrap()),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(bbox_ty)
+        },
+    });
+    let mk_ref = |id: TypeId, pointee: TypeId, mutable: bool| TypeDescriptor {
+        id,
+        name: None,
+        kind: TypeKind::Reference { pointee, mutable },
+        layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            shape: JsShape::Pointer(PointerForm::Thin),
+            ..JsFacts::plain(id)
+        },
+    };
+    interns.intern_type(mk_ref(mut_bbox_ty, bbox_ty, true));
+    interns.intern_type(mk_ref(ref_bbox_ty, bbox_ty, false));
+    interns.intern_type(TypeDescriptor {
+        id: closure_ty,
+        name: None,
+        kind: TypeKind::Closure {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 2,
+            },
+            upvars: Vec::new(),
+            fn_pointer_shim: None,
+        },
+        layout: LayoutFacts::zst(),
+        js: JsFacts::plain(closure_ty),
+    });
+    interns.intern_type(mk_ref(mut_closure_ty, closure_ty, true));
+
+    // A: Non-trivial acyclic `&mut BBox` mutator leaf (`BBox::extend` shape, 2 blocks so
+    // `trivial_pure_leaf == false` and it exercises `FLAT_MUTATOR` directly).
+    let bbox_extend = {
+        let mut b = FuncBuilder::new(
+            item(301),
+            Signature {
+                arguments: vec![mut_bbox_ty, ref_bbox_ty],
+                result: unit_ty,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let _dst = b.param(mut_bbox_ty, O);
+        let _src = b.param(ref_bbox_ty, O);
+        let b_done = b.block();
+        let flag = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            i32_ty,
+            O,
+        );
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Switch {
+                scrut: flag,
+                scrut_ty: i32_ty,
+                cases: vec![SwitchCase::bare(0, b_done)],
+                default: BlockTarget::bare(b_done),
+            },
+        );
+        b.terminate(b_done, RTerm::Return(None));
+        b.finish()
+    };
+
+    // Large non-looping caller (> SPEED_NON_LOOP_GROWTH_CAP) invoking `bbox_extend`.
+    let large_non_loop = {
+        let mut b = FuncBuilder::new(
+            item(300),
+            Signature {
+                arguments: vec![mut_bbox_ty, ref_bbox_ty],
+                result: unit_ty,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let dst = b.param(mut_bbox_ty, O);
+        let src = b.param(ref_bbox_ty, O);
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(301),
+                    link_name: s_bbox_extend,
+                },
+                args: vec![dst, src],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            O,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        b.finish()
+    };
+
+    // B: Hot-loop `FnMut` visitor closure (`5_200 B`, <= SPEED_HOT_LOOP_CLOSURE_FOOTPRINT;
+    // > 4 ops so `trivial_pure_leaf == false` and non-loop callers cannot bypass the size cap).
+    let visitor_closure = {
+        let mut b = FuncBuilder::new(
+            item(302),
+            Signature {
+                arguments: vec![mut_closure_ty, i32_ty],
+                result: i32_ty,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let _env = b.param(mut_closure_ty, O);
+        let x = b.param(i32_ty, O);
+        let one = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            i32_ty,
+            O,
+        );
+        let mut acc = x;
+        for _ in 0..6 {
+            acc = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: acc,
+                    r: one,
+                    ty: i32_ty,
+                },
+                i32_ty,
+                O,
+            );
+        }
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(acc)));
+        b.finish()
+    };
+
+    // Looping driver (`2_500 B` -> `7_500 B <= SPEED_HOT_LOOP_CLOSURE_CALLER_CAP`).
+    let loop_driver = {
+        let mut b = FuncBuilder::new(
+            item(303),
+            Signature {
+                arguments: vec![mut_closure_ty, i32_ty],
+                result: i32_ty,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let env = b.param(mut_closure_ty, O);
+        let n = b.param(i32_ty, O);
+        let hdr = b.block();
+        let body = b.block();
+        let exit = b.block();
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Goto(BlockTarget::new(hdr, vec![n])),
+        );
+        let cur = b.block_param(hdr, i32_ty, O);
+        b.terminate(
+            hdr,
+            RTerm::Switch {
+                scrut: cur,
+                scrut_ty: i32_ty,
+                cases: vec![SwitchCase::bare(0, exit)],
+                default: BlockTarget::bare(body),
+            },
+        );
+        let next = b.op(
+            body,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(302),
+                    link_name: s_visitor_closure,
+                },
+                args: vec![env, cur],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            i32_ty,
+            O,
+        );
+        b.terminate(body, RTerm::Goto(BlockTarget::new(hdr, vec![next])));
+        b.terminate(exit, RTerm::Return(Some(cur)));
+        b.finish()
+    };
+
+    // Non-looping driver calling the same 5_200 B closure outside any loop -> MUST stay outline.
+    let cold_driver = {
+        let mut b = FuncBuilder::new(
+            item(304),
+            Signature {
+                arguments: vec![mut_closure_ty, i32_ty],
+                result: i32_ty,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let env = b.param(mut_closure_ty, O);
+        let x = b.param(i32_ty, O);
+        let r = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(302),
+                    link_name: s_visitor_closure,
+                },
+                args: vec![env, x],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            i32_ty,
+            O,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r)));
+        b.finish()
+    };
+
+    // C: Tiny sole-caller trampoline (`200 B`) forwarding to non-trivial heavy sole callee (`8_000 B`).
+    let heavy_body = {
+        let mut b = FuncBuilder::new(
+            item(306),
+            Signature {
+                arguments: vec![i32_ty],
+                result: i32_ty,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let x = b.param(i32_ty, O);
+        let one = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            i32_ty,
+            O,
+        );
+        let mut acc = x;
+        for _ in 0..6 {
+            acc = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: acc,
+                    r: one,
+                    ty: i32_ty,
+                },
+                i32_ty,
+                O,
+            );
+        }
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(acc)));
+        b.finish()
+    };
+    let trampoline = {
+        let mut b = FuncBuilder::new(
+            item(305),
+            Signature {
+                arguments: vec![i32_ty],
+                result: i32_ty,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let x = b.param(i32_ty, O);
+        let r = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(306),
+                    link_name: s_heavy_body,
+                },
+                args: vec![x],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            i32_ty,
+            O,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r)));
+        b.finish()
+    };
+
+    let mut funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> = BTreeMap::new();
+    for (name, f) in [
+        ("large_non_loop", large_non_loop),
+        ("bbox_extend", bbox_extend),
+        ("visitor_closure", visitor_closure),
+        ("loop_driver", loop_driver),
+        ("cold_driver", cold_driver),
+        ("trampoline", trampoline),
+        ("heavy_body", heavy_body),
+    ] {
+        let vf = f.into_verified::<PreAbi>(&interns.types).unwrap();
+        funcs.insert(JsName::new(name.to_owned()), Ok(vf));
+    }
+    let large_non_loop_name = JsName::new("large_non_loop".to_owned());
+    let loop_driver_name = JsName::new("loop_driver".to_owned());
+    let cold_driver_name = JsName::new("cold_driver".to_owned());
+    let trampoline_name = JsName::new("trampoline".to_owned());
+
+    let sizes = BTreeMap::from([
+        (large_non_loop_name.clone(), 12_000),
+        (JsName::new("bbox_extend".to_owned()), 380),
+        (JsName::new("visitor_closure".to_owned()), 5_200),
+        (loop_driver_name.clone(), 2_500),
+        (cold_driver_name.clone(), 2_500),
+        (trampoline_name.clone(), 200),
+        (JsName::new("heavy_body".to_owned()), 8_000),
+    ]);
+    let interns_map: BTreeMap<JsName, &Interns> =
+        funcs.keys().map(|name| (name.clone(), &interns)).collect();
+    let graph = callgraph::build(&funcs, &interns_map);
+    let mut metadata: BTreeMap<JsName, Metadata<'_>> = funcs
+        .keys()
+        .map(|name| {
+            (
+                name.clone(),
+                Metadata {
+                    universe: &interns,
+                    interns: Cow::Borrowed(&interns),
+                    origins: None,
+                    header: None,
+                    summary: None,
+                },
+            )
+        })
+        .collect();
+
+    let stats = run_with_config(
+        &mut funcs,
+        &mut metadata,
+        InlineConfig {
+            graph: &graph,
+            items: &ItemIndex::new(),
+            measure: &|name, func, _| {
+                let mut refs = BTreeSet::new();
+                for blk in &func.blocks {
+                    for op in blk.all_ops() {
+                        if let OpKind::Call {
+                            callee: RCallee::Direct { link_name, .. },
+                            ..
+                        } = &op.kind
+                        {
+                            if let Some(s) = interns.str(*link_name) {
+                                refs.insert(JsName::new(s.to_owned()));
+                            }
+                        }
+                    }
+                }
+                let bytes = if name == &large_non_loop_name && !refs.contains("bbox_extend") {
+                    12_270
+                } else if (name == &loop_driver_name || name == &cold_driver_name)
+                    && !refs.contains("visitor_closure")
+                {
+                    7_500
+                } else if name == &trampoline_name && !refs.contains("heavy_body") {
+                    8_080
+                } else {
+                    sizes[name]
+                };
+                Some((bytes, refs))
+            },
+            sole_referrer: &|callee, caller| {
+                caller == &trampoline_name && callee.as_str() == "heavy_body"
+            },
+            zombie_free: &|_| true,
+            program_bytes: 100_000,
+            sizes: &sizes,
+            allow_std_post_repr: true,
+            profile: Some(crate::opts::Profile::ReleaseSpeed),
+            call_retargets: None,
+            fat_str: false,
+        },
+    );
+
+    let has_call = |caller: &JsName, target: ItemId| -> bool {
+        funcs[caller]
+            .as_ref()
+            .unwrap()
+            .blocks
+            .iter()
+            .flat_map(|b| b.all_ops())
+            .any(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::Call {
+                        callee: RCallee::Direct { item: id, .. },
+                        ..
+                    } if *id == target
+                )
+            })
+    };
+
+    assert!(
+        !has_call(&large_non_loop_name, item(301)),
+        "tiny acyclic &mut SmallFlatStruct mutator must inline past SPEED_NON_LOOP_GROWTH_CAP"
+    );
+    assert!(
+        !has_call(&loop_driver_name, item(302)),
+        "hot-loop FnMut visitor closure must inline up to SPEED_HOT_LOOP_CLOSURE_CALLER_CAP"
+    );
+    assert!(
+        has_call(&cold_driver_name, item(302)),
+        "large closure outside any loop must NOT inline into cold non-looping caller"
+    );
+    assert!(
+        !has_call(&trampoline_name, item(306)),
+        "tiny sole-caller trampoline must collapse into its sole callee when net <= 0"
+    );
+    assert_eq!(
+        stats.applied, 3,
+        "expected flat mutator + hot-loop closure + sole trampoline collapse (declined={:?})",
+        stats.declined
+    );
+}
+
+#[test]
+fn speed_calibration_preserves_protected_stdlib_hooks_and_inline_never() {
+    use crate::jir::semantic::StandardOperation;
+    use crate::jir::types::{FieldDescriptor, FieldKey, FloatWidth, PointerForm};
+    use crate::lower::js::host::ItemEntry;
+    use std::borrow::Cow;
+    use std::num::NonZeroU64;
+
+    let mut interns = Interns::new();
+    let unit_ty = TypeId(1);
+    let i32_ty = TypeId(2);
+    let u8_ty = TypeId(3);
+    let usize_ty = TypeId(4);
+    let f64_ty = TypeId(5);
+    let bbox_ty = TypeId(6);
+    let mut_bbox_ty = TypeId(7);
+    let closure_ty = TypeId(8);
+    let mut_closure_ty = TypeId(9);
+    let vec_i32 = TypeId(10);
+    let mut_vec_i32 = TypeId(11);
+    let rc_i32 = TypeId(12);
+    let ref_rc_i32 = TypeId(13);
+    let slice_i32 = TypeId(14);
+    let mut_slice_i32 = TypeId(15);
+    let slice_u8 = TypeId(16);
+    let ref_slice_u8 = TypeId(17);
+
+    let s_bbox = interns.intern_str("BBox");
+    let s_x = interns.intern_str("x");
+    let s_len = interns.intern_str("len");
+    let s_ptr = interns.intern_str("ptr");
+
+    interns.intern_type(TypeDescriptor {
+        id: unit_ty,
+        name: None,
+        kind: TypeKind::Tuple(Vec::new()),
+        layout: LayoutFacts::zst(),
+        js: JsFacts::plain(unit_ty),
+    });
+    let mk_int = |id: TypeId, signed: bool, width: IntWidth, size: u64| TypeDescriptor {
+        id,
+        name: None,
+        kind: TypeKind::Integer { signed, width },
+        layout: LayoutFacts::sized(size, NonZeroU64::new(size).unwrap()),
+        js: JsFacts {
+            shape: JsShape::Int(IntFacts { signed, width }),
+            ..JsFacts::plain(id)
+        },
+    };
+    interns.intern_type(mk_int(i32_ty, true, IntWidth::W32, 4));
+    interns.intern_type(mk_int(u8_ty, false, IntWidth::W8, 1));
+    interns.intern_type(mk_int(usize_ty, false, IntWidth::W32, 4));
+    interns.intern_type(TypeDescriptor {
+        id: f64_ty,
+        name: None,
+        kind: TypeKind::Float(FloatWidth::F64),
+        layout: LayoutFacts::sized(8, NonZeroU64::new(8).unwrap()),
+        js: JsFacts::plain(f64_ty),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: bbox_ty,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 3,
+                local_hash: 1,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_bbox,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(s_x),
+                    ty: f64_ty,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(8, NonZeroU64::new(8).unwrap()),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(bbox_ty)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: closure_ty,
+        name: None,
+        kind: TypeKind::Closure {
+            def: DefinitionId {
+                crate_id: 3,
+                local_hash: 2,
+            },
+            upvars: Vec::new(),
+            fn_pointer_shim: None,
+        },
+        layout: LayoutFacts::zst(),
+        js: JsFacts::plain(closure_ty),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: vec_i32,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 100,
+            },
+            args: vec![i32_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_len,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(s_len),
+                    ty: usize_ty,
+                    offset: 0,
+                }]),
+                meta: StructMeta {
+                    candidate: StructCandidate::Vec(HeapAllocator::Global),
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(12, NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(vec_i32)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: rc_i32,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 101,
+            },
+            args: vec![i32_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_ptr,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(s_ptr),
+                    ty: usize_ty,
+                    offset: 0,
+                }]),
+                meta: StructMeta {
+                    candidate: StructCandidate::Rc(HeapAllocator::Global),
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(rc_i32)
+        },
+    });
+    let mk_slice = |id: TypeId, elem: TypeId| TypeDescriptor {
+        id,
+        name: None,
+        kind: TypeKind::Slice(elem),
+        layout: LayoutFacts::unsized_layout(0, NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(id)
+        },
+    };
+    let mk_ref = |id: TypeId, pointee: TypeId, mutable: bool, form: PointerForm| TypeDescriptor {
+        id,
+        name: None,
+        kind: TypeKind::Reference { pointee, mutable },
+        layout: LayoutFacts::sized(
+            if form == PointerForm::FatSlice { 8 } else { 4 },
+            NonZeroU64::new(4).unwrap(),
+        ),
+        js: JsFacts {
+            shape: JsShape::Pointer(form),
+            ..JsFacts::plain(id)
+        },
+    };
+    interns.intern_type(mk_slice(slice_i32, i32_ty));
+    interns.intern_type(mk_slice(slice_u8, u8_ty));
+    interns.intern_type(mk_ref(mut_bbox_ty, bbox_ty, true, PointerForm::Thin));
+    interns.intern_type(mk_ref(mut_closure_ty, closure_ty, true, PointerForm::Thin));
+    interns.intern_type(mk_ref(mut_vec_i32, vec_i32, true, PointerForm::Thin));
+    interns.intern_type(mk_ref(ref_rc_i32, rc_i32, false, PointerForm::Thin));
+    interns.intern_type(mk_ref(
+        mut_slice_i32,
+        slice_i32,
+        true,
+        PointerForm::FatSlice,
+    ));
+    interns.intern_type(mk_ref(ref_slice_u8, slice_u8, false, PointerForm::FatSlice));
+
+    struct HookCase {
+        name: &'static str,
+        hash: u64,
+        hint: InlineHint,
+        semantic: CallSemantic,
+        item_std: Option<StandardOperation>,
+        params: Vec<TypeId>,
+        ret: TypeId,
+        expect_inlined: bool,
+    }
+    let cases = vec![
+        HookCase {
+            name: "never_flat_mutator",
+            hash: 401,
+            hint: InlineHint::Never,
+            semantic: CallSemantic::Ordinary,
+            item_std: None,
+            params: vec![mut_bbox_ty],
+            ret: unit_ty,
+            expect_inlined: false,
+        },
+        HookCase {
+            name: "never_visitor_closure",
+            hash: 402,
+            hint: InlineHint::Never,
+            semantic: CallSemantic::Ordinary,
+            item_std: None,
+            params: vec![mut_closure_ty, i32_ty],
+            ret: i32_ty,
+            expect_inlined: false,
+        },
+        HookCase {
+            name: "std_vec_push",
+            hash: 403,
+            hint: InlineHint::Hint,
+            semantic: CallSemantic::Standard(StandardOperation::NativeVecPush),
+            item_std: Some(StandardOperation::NativeVecPush),
+            params: vec![mut_vec_i32, i32_ty],
+            ret: unit_ty,
+            expect_inlined: false,
+        },
+        HookCase {
+            name: "std_vec_clear",
+            hash: 404,
+            hint: InlineHint::Hint,
+            semantic: CallSemantic::Standard(StandardOperation::VecClear),
+            item_std: Some(StandardOperation::VecClear),
+            params: vec![mut_vec_i32],
+            ret: unit_ty,
+            expect_inlined: false,
+        },
+        HookCase {
+            name: "std_rc_clone",
+            hash: 405,
+            hint: InlineHint::Hint,
+            semantic: CallSemantic::Standard(StandardOperation::RcClone),
+            item_std: Some(StandardOperation::RcClone),
+            params: vec![ref_rc_i32],
+            ret: rc_i32,
+            expect_inlined: false,
+        },
+        HookCase {
+            name: "std_slice_sort",
+            hash: 406,
+            hint: InlineHint::Hint,
+            semantic: CallSemantic::Standard(StandardOperation::SliceSort),
+            item_std: Some(StandardOperation::SliceSort),
+            params: vec![mut_slice_i32],
+            ret: unit_ty,
+            expect_inlined: false,
+        },
+        HookCase {
+            name: "std_slice_contains_u8",
+            hash: 407,
+            hint: InlineHint::Hint,
+            semantic: CallSemantic::Standard(StandardOperation::SliceContainsU8),
+            item_std: Some(StandardOperation::SliceContainsU8),
+            params: vec![ref_slice_u8, u8_ty],
+            ret: i32_ty,
+            expect_inlined: false,
+        },
+        HookCase {
+            name: "ordinary_tiny_leaf",
+            hash: 408,
+            hint: InlineHint::None,
+            semantic: CallSemantic::Ordinary,
+            item_std: None,
+            params: vec![i32_ty],
+            ret: i32_ty,
+            expect_inlined: true,
+        },
+    ];
+
+    let mut funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> = BTreeMap::new();
+    let mut items = ItemIndex::new();
+    let mut sizes: BTreeMap<JsName, u64> = BTreeMap::new();
+    let mut syms = Vec::new();
+    for c in &cases {
+        let sym = interns.intern_str(c.name);
+        syms.push(sym);
+        let mut b = FuncBuilder::new(
+            item(c.hash),
+            Signature {
+                arguments: c.params.clone(),
+                result: c.ret,
+                abi: AbiSignature {
+                    parameters: c.params.len() as u16,
+                    inline: c.hint,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let mut pvals = Vec::new();
+        for &pty in &c.params {
+            pvals.push(b.param(pty, O));
+        }
+        if c.ret == unit_ty {
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        } else if c.ret == i32_ty && c.params.contains(&i32_ty) {
+            let i_val = c
+                .params
+                .iter()
+                .zip(&pvals)
+                .find_map(|(&ty, &v)| (ty == i32_ty).then_some(v))
+                .unwrap();
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(i_val)));
+        } else {
+            let v = b.op(FuncBuilder::ENTRY, OpKind::Const(ConstTree::Unit), c.ret, O);
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(v)));
+        }
+        let vf = b.finish().into_verified::<PreAbi>(&interns.types).unwrap();
+        let jn = JsName::new(c.name.to_owned());
+        funcs.insert(jn.clone(), Ok(vf));
+        sizes.insert(jn, 80);
+        items.insert(
+            item(c.hash),
+            ItemEntry {
+                name: c.name.to_owned(),
+                params: Some(c.params.len()),
+                result: Some(c.ret),
+                arguments: c.params.clone(),
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: c.item_std,
+            },
+        );
+    }
+
+    // Hot looping caller invoking all 8 callees inside the loop body.
+    let caller_params = vec![
+        mut_bbox_ty,
+        mut_closure_ty,
+        mut_vec_i32,
+        ref_rc_i32,
+        mut_slice_i32,
+        ref_slice_u8,
+        i32_ty,
+        u8_ty,
+    ];
+    let loop_caller = {
+        let mut b = FuncBuilder::new(
+            item(400),
+            Signature {
+                arguments: caller_params.clone(),
+                result: i32_ty,
+                abi: AbiSignature {
+                    parameters: caller_params.len() as u16,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let mut pmap: BTreeMap<TypeId, ValueId> = BTreeMap::new();
+        for &pty in &caller_params {
+            let v = b.param(pty, O);
+            pmap.insert(pty, v);
+        }
+        let hdr = b.block();
+        let body = b.block();
+        let exit = b.block();
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Goto(BlockTarget::new(hdr, vec![pmap[&i32_ty]])),
+        );
+        let cur = b.block_param(hdr, i32_ty, O);
+        b.terminate(
+            hdr,
+            RTerm::Switch {
+                scrut: cur,
+                scrut_ty: i32_ty,
+                cases: vec![SwitchCase::bare(0, exit)],
+                default: BlockTarget::bare(body),
+            },
+        );
+        let mut next = cur;
+        for (c, &sym) in cases.iter().zip(&syms) {
+            let call_args: Vec<ValueId> = c
+                .params
+                .iter()
+                .map(|t| if *t == i32_ty { next } else { pmap[t] })
+                .collect();
+            let kind = OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(c.hash),
+                    link_name: sym,
+                },
+                args: call_args,
+                track_caller: CallerLocation::None,
+                semantic: c.semantic.clone(),
+            };
+            if c.ret == unit_ty {
+                b.effect(body, kind, O);
+            } else {
+                let res = b.op(body, kind, c.ret, O);
+                if c.ret == i32_ty {
+                    next = res;
+                }
+            }
+        }
+        b.terminate(body, RTerm::Goto(BlockTarget::new(hdr, vec![next])));
+        b.terminate(exit, RTerm::Return(Some(cur)));
+        b.finish().into_verified::<PreAbi>(&interns.types).unwrap()
+    };
+
+    let caller_name = JsName::new("loop_caller".to_owned());
+    funcs.insert(caller_name.clone(), Ok(loop_caller));
+    sizes.insert(caller_name.clone(), 1_000);
+
+    let interns_map: BTreeMap<JsName, &Interns> =
+        funcs.keys().map(|name| (name.clone(), &interns)).collect();
+    let graph = callgraph::build(&funcs, &interns_map);
+    // Pre-repr (`allow_std_post_repr: false`): `std_rc_clone` (and all other std hooks) MUST stay
+    // outline so Phase B1 `RcCellPlan` / `NativeMap` sees intact call boundaries.
+    let mut pre_repr_funcs = funcs.clone();
+    let mut pre_repr_meta: BTreeMap<JsName, Metadata<'_>> = pre_repr_funcs
+        .keys()
+        .map(|name| {
+            (
+                name.clone(),
+                Metadata {
+                    universe: &interns,
+                    interns: Cow::Borrowed(&interns),
+                    origins: None,
+                    header: None,
+                    summary: None,
+                },
+            )
+        })
+        .collect();
+    let pre_stats = run_with_config(
+        &mut pre_repr_funcs,
+        &mut pre_repr_meta,
+        InlineConfig {
+            graph: &graph,
+            items: &items,
+            measure: &|name, func, _| {
+                if name != &caller_name {
+                    return Some((sizes[name], BTreeSet::new()));
+                }
+                let calls = func
+                    .blocks
+                    .iter()
+                    .flat_map(|b| b.all_ops())
+                    .filter(|op| matches!(op.kind, OpKind::Call { .. }))
+                    .count() as u64;
+                Some((900 + calls * 16, BTreeSet::new()))
+            },
+            sole_referrer: &|callee, caller| caller == &caller_name && callee != &caller_name,
+            zombie_free: &|_| true,
+            program_bytes: 50_000,
+            sizes: &sizes,
+            allow_std_post_repr: false,
+            profile: Some(crate::opts::Profile::ReleaseSpeed),
+            call_retargets: None,
+            fat_str: false,
+        },
+    );
+    let pre_remaining: BTreeSet<ItemId> = pre_repr_funcs[&caller_name]
+        .as_ref()
+        .unwrap()
+        .blocks
+        .iter()
+        .flat_map(|b| b.all_ops())
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                callee: RCallee::Direct { item: id, .. },
+                ..
+            } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    for c in &cases {
+        if c.expect_inlined {
+            assert!(
+                !pre_remaining.contains(&item(c.hash)),
+                "ordinary control callee `{}` must inline in pre-repr",
+                c.name
+            );
+        } else {
+            assert!(
+                pre_remaining.contains(&item(c.hash)),
+                "pre-repr protected hook / #[inline(never)] `{}` MUST remain outline",
+                c.name
+            );
+        }
+    }
+    assert_eq!(
+        pre_stats.applied, 1,
+        "pre-repr: only the single ordinary leaf control site should inline (declined={:?})",
+        pre_stats.declined
+    );
+
+    // Post-repr (`allow_std_post_repr: true`): committed `Rc` items have already been replaced by
+    // native bodies (no longer in `funcs`), while post-repr std hooks (`VecPush`, `VecClear`,
+    // `SliceSort`, `SliceContainsU8`) and `#[inline(never)]` MUST still remain outline.
+    funcs.remove(&JsName::new("std_rc_clone".to_owned()));
+    let mut metadata: BTreeMap<JsName, Metadata<'_>> = funcs
+        .keys()
+        .map(|name| {
+            (
+                name.clone(),
+                Metadata {
+                    universe: &interns,
+                    interns: Cow::Borrowed(&interns),
+                    origins: None,
+                    header: None,
+                    summary: None,
+                },
+            )
+        })
+        .collect();
+
+    let stats = run_with_config(
+        &mut funcs,
+        &mut metadata,
+        InlineConfig {
+            graph: &graph,
+            items: &items,
+            measure: &|name, func, _| {
+                if name != &caller_name {
+                    return Some((sizes[name], BTreeSet::new()));
+                }
+                let calls = func
+                    .blocks
+                    .iter()
+                    .flat_map(|b| b.all_ops())
+                    .filter(|op| matches!(op.kind, OpKind::Call { .. }))
+                    .count() as u64;
+                Some((900 + calls * 16, BTreeSet::new()))
+            },
+            sole_referrer: &|callee, caller| caller == &caller_name && callee != &caller_name,
+            zombie_free: &|_| true,
+            program_bytes: 50_000,
+            sizes: &sizes,
+            allow_std_post_repr: true,
+            profile: Some(crate::opts::Profile::ReleaseSpeed),
+            call_retargets: None,
+            fat_str: false,
+        },
+    );
+
+    let remaining: BTreeSet<ItemId> = funcs[&caller_name]
+        .as_ref()
+        .unwrap()
+        .blocks
+        .iter()
+        .flat_map(|b| b.all_ops())
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                callee: RCallee::Direct { item: id, .. },
+                ..
+            } => Some(*id),
+            _ => None,
+        })
+        .collect();
+
+    for c in &cases {
+        if c.expect_inlined {
+            assert!(
+                !remaining.contains(&item(c.hash)),
+                "ordinary control callee `{}` must inline",
+                c.name
+            );
+        } else {
+            assert!(
+                remaining.contains(&item(c.hash)),
+                "protected hook / #[inline(never)] `{}` MUST remain outline",
+                c.name
+            );
+        }
+    }
+    assert_eq!(
+        stats.applied, 1,
+        "only the single ordinary leaf control site should inline (declined={:?})",
+        stats.declined
+    );
+}
+
+#[test]
+fn pre_repr_protects_host_map_vacant_entry_and_into_iter_methods_by_adt_name() {
+    use std::num::NonZeroU64;
+
+    let mut interns = Interns::default();
+    let map_crate = 42u64;
+    let s_vac = interns.intern_str("VacantEntry");
+    let s_into = interns.intern_str("IntoIter");
+    let s_other = interns.intern_str("HelperStruct");
+    let u32_ty = TypeId(10);
+    let vac_ty = TypeId(11);
+    let into_ty = TypeId(12);
+    let ref_mut_into = TypeId(13);
+    let other_ty = TypeId(14);
+    interns.intern_type(TypeDescriptor {
+        id: u32_ty,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+        js: JsFacts::plain(u32_ty),
+    });
+    let mk_struct_ty = |id: TypeId, name: StrId, hash: u64| TypeDescriptor {
+        id,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: map_crate,
+                local_hash: hash,
+            },
+            args: vec![u32_ty, u32_ty],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name,
+                fields: IndexVec::new(),
+                meta: mires_object::jir::types::StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(8, NonZeroU64::new(4).unwrap()),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(id)
+        },
+    };
+    interns.intern_type(mk_struct_ty(vac_ty, s_vac, 1));
+    interns.intern_type(mk_struct_ty(into_ty, s_into, 2));
+    interns.intern_type(mk_struct_ty(other_ty, s_other, 3));
+    interns.intern_type(TypeDescriptor {
+        id: ref_mut_into,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: into_ty,
+            mutable: true,
+        },
+        layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+        js: JsFacts::plain(ref_mut_into),
+    });
+
+    let mk_fn = |hash: u64, arg0: TypeId| {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: map_crate,
+                    local_hash: hash,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+                arguments: vec![arg0],
+                result: u32_ty,
+            },
+        );
+        let _p = b.param(arg0, O);
+        let c = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            u32_ty,
+            O,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(c)));
+        b.finish()
+    };
+
+    let vac_insert = mk_fn(101, vac_ty);
+    let into_len = mk_fn(102, ref_mut_into);
+    let other_helper = mk_fn(103, other_ty);
+
+    assert!(
+        super::is_pre_repr_protected_map_callee(
+            &JsName::new("mires$collections$map$impl_8_insert$hdeadbeef".to_owned()),
+            &vac_insert,
+            &interns,
+            None,
+        ),
+        "VacantEntry::insert with mangled impl name omitting `Entry` must stay protected pre-repr"
+    );
+    assert!(
+        super::is_pre_repr_protected_map_callee(
+            &JsName::new("mires$collections$map$impl_20_len$hdeadbeef".to_owned()),
+            &into_len,
+            &interns,
+            None,
+        ),
+        "IntoIter::len with mangled impl name omitting `Iter` must stay protected pre-repr"
+    );
+    assert!(
+        !super::is_pre_repr_protected_map_callee(
+            &JsName::new("mires$collections$map$impl_9_helper$hdeadbeef".to_owned()),
+            &other_helper,
+            &interns,
+            None,
+        ),
+        "unrelated helper struct method must NOT be over-protected"
+    );
+}
+
+#[test]
+fn inlines_sole_caller_tiny_mutually_recursive_loop_helper_once() {
+    use std::borrow::Cow;
+
+    let mut prog = Prog::new();
+    let s_drop_node = prog.strid("drop_node");
+    let s_drop_vec = prog.strid("drop_vec_helper");
+    let id_node = item(880);
+    let id_vec = item(881);
+
+    // `drop_node(n)` calls `drop_vec_helper(n)` when `n > 0` (sole direct call site!).
+    let drop_node = {
+        let mut b = FuncBuilder::new(id_node, sig(1));
+        let n = b.param(I32, O);
+        let bb_call = b.block();
+        let bb_done = b.block();
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Switch {
+                scrut: n,
+                scrut_ty: I32,
+                cases: vec![SwitchCase::bare(0, bb_done)],
+                default: BlockTarget::bare(bb_call),
+            },
+        );
+        let r = b.op(
+            bb_call,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_vec,
+                    link_name: s_drop_vec,
+                },
+                args: vec![n],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            I32,
+            O,
+        );
+        b.terminate(bb_call, RTerm::Return(Some(r)));
+        let z = b.op(
+            bb_done,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            I32,
+            O,
+        );
+        b.terminate(bb_done, RTerm::Return(Some(z)));
+        b.finish()
+    };
+
+    // `drop_vec_helper(n)` is a tiny 3-block looping helper (`<= 25` ops, `<= 8` blocks) calling
+    // back into `drop_node(i)` (mutual recursion: `drop_node -> drop_vec_helper -> drop_node`).
+    let drop_vec = {
+        let mut b = FuncBuilder::new(id_vec, sig(1));
+        let n = b.param(I32, O);
+        let bb_loop = b.block();
+        let i_phi = b.block_param(bb_loop, I32, O);
+        let bb_body = b.block();
+        let bb_exit = b.block();
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Goto(BlockTarget::new(bb_loop, vec![n])),
+        );
+        b.terminate(
+            bb_loop,
+            RTerm::Switch {
+                scrut: i_phi,
+                scrut_ty: I32,
+                cases: vec![SwitchCase::bare(0, bb_exit)],
+                default: BlockTarget::bare(bb_body),
+            },
+        );
+        let one = b.op(
+            bb_body,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            I32,
+            O,
+        );
+        let next = b.op(
+            bb_body,
+            OpKind::Binary {
+                op: BinaryOp::Sub,
+                l: i_phi,
+                r: one,
+                ty: I32,
+            },
+            I32,
+            O,
+        );
+        let _rec = b.op(
+            bb_body,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_node,
+                    link_name: s_drop_node,
+                },
+                args: vec![next],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            I32,
+            O,
+        );
+        b.terminate(bb_body, RTerm::Goto(BlockTarget::new(bb_loop, vec![next])));
+        b.terminate(bb_exit, RTerm::Return(Some(i_phi)));
+        b.finish()
+    };
+
+    prog.add("drop_node", drop_node);
+    prog.add("drop_vec_helper", drop_vec);
+
+    let n_node = JsName::new("drop_node".to_owned());
+    let n_vec = JsName::new("drop_vec_helper".to_owned());
+    let interns_map: BTreeMap<JsName, &Interns> = prog
+        .funcs
+        .keys()
+        .map(|name| (name.clone(), &prog.interns))
+        .collect();
+    let graph = callgraph::build(&prog.funcs, &interns_map);
+    assert!(
+        graph.recursive(&n_vec) && graph.recursive(&n_node),
+        "both functions must be in the mutual-recursion SCC"
+    );
+
+    let items: crate::lower::js::host::ItemIndex = BTreeMap::new();
+    let sizes: BTreeMap<JsName, u64> =
+        BTreeMap::from([(n_node.clone(), 160), (n_vec.clone(), 110)]);
+    let mut metadata: BTreeMap<JsName, Metadata<'_>> = prog
+        .funcs
+        .keys()
+        .map(|name| {
+            (
+                name.clone(),
+                Metadata {
+                    universe: &prog.interns,
+                    interns: Cow::Borrowed(&prog.interns),
+                    origins: None,
+                    header: None,
+                    summary: None,
+                },
+            )
+        })
+        .collect();
+
+    let stats = run_with_config(
+        &mut prog.funcs,
+        &mut metadata,
+        InlineConfig {
+            graph: &graph,
+            items: &items,
+            measure: &|_, func, _| {
+                let ops = func.blocks.iter().map(|b| b.plain_ops.len()).sum::<usize>() as u64;
+                Some((80 + ops * 12, BTreeSet::new()))
+            },
+            sole_referrer: &|callee, caller| callee == &n_vec && caller == &n_node,
+            zombie_free: &|_| true,
+            program_bytes: 50_000,
+            sizes: &sizes,
+            allow_std_post_repr: true,
+            profile: Some(crate::opts::Profile::ReleaseSpeed),
+            call_retargets: None,
+            fat_str: false,
+        },
+    );
+
+    assert_eq!(
+        stats.applied, 1,
+        "sole-caller tiny looping mutually-recursive helper must inline once (declined={:?})",
+        stats.declined
+    );
+    let node_func = prog.funcs[&n_node].as_ref().unwrap().as_func();
+    let callees: Vec<ItemId> = node_func
+        .blocks
+        .iter()
+        .flat_map(|b| b.all_ops())
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                callee: RCallee::Direct { item: id, .. },
+                ..
+            } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !callees.contains(&id_vec),
+        "drop_vec_helper must be eliminated from drop_node"
+    );
+    assert!(
+        callees.contains(&id_node),
+        "drop_node must now call itself via direct self-recursion"
+    );
+}
+
+#[test]
+fn fold_pure_aggregate_fields_elides_transient_tuple_and_preserves_soundness_guards() {
+    use super::eligibility::{clean_candidate, fold_pure_aggregate_fields};
+    use crate::jir::repr::CarrierPolicy;
+    use crate::jir::semantic::DefinitionId;
+    use crate::jir::types::{
+        AdtKind, FieldDescriptor, FieldKey, JsFacts, LayoutFacts, NominalAbi, PinnedBoundary,
+        StructMeta,
+    };
+
+    let mut interns = Interns::new();
+    let align4 = std::num::NonZeroU64::new(4).unwrap();
+    let s_u = interns.intern_str("MyUnion");
+    let s_s = interns.intern_str("NeedsClonePair");
+    let s_f0 = interns.intern_str("f0");
+    let s_f1 = interns.intern_str("f1");
+
+    let t_i32 = I32;
+    let t_tuple = TypeId(600);
+    let t_union = TypeId(601);
+    let t_clone_box = TypeId(602);
+    let t_clone_pair = TypeId(603);
+
+    interns.types.insert(TypeDescriptor {
+        id: t_i32,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: true,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, align4),
+        js: JsFacts::plain(t_i32),
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_tuple,
+        name: None,
+        kind: TypeKind::Tuple(vec![t_i32, t_i32]),
+        layout: LayoutFacts::sized(8, align4),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(t_tuple)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_union,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 601,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Union {
+                name: s_u,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(s_f0),
+                    ty: t_i32,
+                    offset: 0,
+                }]),
+                opaque: false,
+            },
+        },
+        layout: LayoutFacts::sized(4, align4),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(t_union)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_clone_box,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 602,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_s,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(s_f0),
+                    ty: t_i32,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(4, align4),
+        js: JsFacts {
+            is_indirect: true,
+            needs_clone: true,
+            ..JsFacts::plain(t_clone_box)
+        },
+    });
+    interns.types.insert(TypeDescriptor {
+        id: t_clone_pair,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 603,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_s,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_f0),
+                        ty: t_clone_box,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(s_f1),
+                        ty: t_i32,
+                        offset: 4,
+                    },
+                ]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(8, align4),
+        js: JsFacts {
+            is_indirect: true,
+            ..JsFacts::plain(t_clone_pair)
+        },
+    });
+
+    let mk_sig = |args: Vec<TypeId>, res: TypeId| Signature {
+        arguments: args.clone(),
+        result: res,
+        abi: AbiSignature {
+            parameters: args.len() as u16,
+            ..AbiSignature::default()
+        },
+    };
+
+    // 1. Positive: chained tuple packing (`Aggregate([a, b]) -> Field(0), Field(1) -> Goto`)
+    //    folds cleanly through `clean_candidate`, collapsing forwarder blocks so `a, b` flow
+    //    directly into `Binary::Add` with ZERO `Aggregate` ops remaining.
+    let mut f_pos = {
+        let mut b = FuncBuilder::new(item(610), mk_sig(vec![t_i32, t_i32], t_i32));
+        let p0 = b.param(t_i32, O);
+        let p1 = b.param(t_i32, O);
+        let bb_fwd = b.block();
+        let bb1 = b.block();
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Goto(BlockTarget::new(bb_fwd, vec![p0, p1])),
+        );
+        let fwd_0 = b.block_param(bb_fwd, t_i32, O);
+        let fwd_1 = b.block_param(bb_fwd, t_i32, O);
+        let agg = b.op(
+            bb_fwd,
+            OpKind::Aggregate {
+                ty: t_tuple,
+                variant: 0,
+                active_field: None,
+                fields: vec![fwd_0, fwd_1],
+            },
+            t_tuple,
+            O,
+        );
+        let f0 = b.op(
+            bb_fwd,
+            OpKind::Field {
+                base: agg,
+                variant: None,
+                field: 0,
+            },
+            t_i32,
+            O,
+        );
+        let f1 = b.op(
+            bb_fwd,
+            OpKind::Field {
+                base: agg,
+                variant: None,
+                field: 1,
+            },
+            t_i32,
+            O,
+        );
+        b.terminate(bb_fwd, RTerm::Goto(BlockTarget::new(bb1, vec![f0, f1])));
+        let b0 = b.block_param(bb1, t_i32, O);
+        let b1 = b.block_param(bb1, t_i32, O);
+        let sum = b.op(
+            bb1,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: b0,
+                r: b1,
+                ty: t_i32,
+            },
+            t_i32,
+            O,
+        );
+        b.terminate(bb1, RTerm::Return(Some(sum)));
+        b.finish()
+    };
+    let cleaned = clean_candidate(f_pos.clone(), &interns, CarrierPolicy::BASELINE, None)
+        .expect("clean_candidate must verify folded tuple");
+    assert_eq!(
+        cleaned.as_func().blocks.len(),
+        2,
+        "non-entry folded tuple forwarder block must collapse (3 -> 2 blocks)"
+    );
+    assert!(
+        !cleaned.as_func().blocks.iter().any(|b| b
+            .all_ops()
+            .any(|op| matches!(op.kind, OpKind::Aggregate { .. } | OpKind::Field { .. }))),
+        "transient tuple Aggregate and Field ops must be eliminated"
+    );
+    assert!(fold_pure_aggregate_fields(&mut f_pos, &interns.types));
+
+    // 2. Negative: Union aggregate must NOT fold.
+    let mut f_union = {
+        let mut b = FuncBuilder::new(item(611), mk_sig(vec![t_i32], t_i32));
+        let p0 = b.param(t_i32, O);
+        let u = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Aggregate {
+                ty: t_union,
+                variant: 0,
+                active_field: None,
+                fields: vec![p0],
+            },
+            t_union,
+            O,
+        );
+        let f0 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Field {
+                base: u,
+                variant: None,
+                field: 0,
+            },
+            t_i32,
+            O,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(f0)));
+        b.finish()
+    };
+    assert!(
+        !fold_pure_aggregate_fields(&mut f_union, &interns.types),
+        "SOUNDNESS: union aggregate must never fold"
+    );
+
+    // 3. Negative: Mutated/escaping aggregate (`SetField` on `agg`) must NOT fold.
+    let mut f_mut = {
+        let mut b = FuncBuilder::new(item(612), mk_sig(vec![t_i32, t_i32], t_i32));
+        let p0 = b.param(t_i32, O);
+        let p1 = b.param(t_i32, O);
+        let agg = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Aggregate {
+                ty: t_tuple,
+                variant: 0,
+                active_field: None,
+                fields: vec![p0, p1],
+            },
+            t_tuple,
+            O,
+        );
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::SetField {
+                base: agg,
+                variant: None,
+                field: 0,
+                v: p1,
+            },
+            O,
+        );
+        let f0 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Field {
+                base: agg,
+                variant: None,
+                field: 0,
+            },
+            t_i32,
+            O,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(f0)));
+        b.finish()
+    };
+    assert!(
+        !fold_pure_aggregate_fields(&mut f_mut, &interns.types),
+        "SOUNDNESS: mutated aggregate must never fold"
+    );
+
+    // 4. Negative: `needs_clone` field projected twice from the same aggregate must NOT fold.
+    let mut f_dup_clone = {
+        let mut b = FuncBuilder::new(item(613), mk_sig(vec![t_clone_box, t_i32], t_clone_box));
+        let p0 = b.param(t_clone_box, O);
+        let p1 = b.param(t_i32, O);
+        let agg = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Aggregate {
+                ty: t_clone_pair,
+                variant: 0,
+                active_field: None,
+                fields: vec![p0, p1],
+            },
+            t_clone_pair,
+            O,
+        );
+        let _a = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Field {
+                base: agg,
+                variant: None,
+                field: 0,
+            },
+            t_clone_box,
+            O,
+        );
+        let b2 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Field {
+                base: agg,
+                variant: None,
+                field: 0,
+            },
+            t_clone_box,
+            O,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(b2)));
+        b.finish()
+    };
+    assert!(
+        !fold_pure_aggregate_fields(&mut f_dup_clone, &interns.types),
+        "SOUNDNESS: duplicate projection of needs_clone field must fail closed"
+    );
+}
+
+#[test]
+fn speed_recursive_loop_caller_inlines_compact_acyclic_scc_helper_and_guards_nonloop() {
+    use std::borrow::Cow;
+
+    let mut prog = Prog::new();
+    let s_hot_scc = prog.strid("hot_loop_scc");
+    let s_peer_scc = prog.strid("peer_scc");
+    let s_compact_helper = prog.strid("compact_scc_helper");
+    let s_looping_helper = prog.strid("looping_scc_helper");
+    let s_nonloop_rec = prog.strid("nonloop_rec");
+    let s_nonloop_helper = prog.strid("nonloop_helper");
+
+    let mk_direct_call = |id: u64, sym: StrId, arg: ValueId| OpKind::Call {
+        callee: RCallee::Direct {
+            item: item(id),
+            link_name: sym,
+        },
+        args: vec![arg],
+        track_caller: CallerLocation::None,
+        semantic: CallSemantic::Ordinary,
+    };
+
+    // Compact acyclic helper (~60 ops: > SPEED_INTRA_SCC_SMALL_MAX_OPS=48, <= 128) that calls
+    // `peer_scc` (placing it inside the mutual-recursion SCC with `hot_loop_scc`).
+    let mk_acyclic_helper = |id: u64, cb: Option<(u64, StrId)>| {
+        let mut b = FuncBuilder::new(item(id), sig(1));
+        let p = b.param(I32, O);
+        let b1 = b.block();
+        let b2 = b.block();
+        let b_ret = b.block();
+        let one = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            I32,
+            O,
+        );
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Switch {
+                scrut: p,
+                scrut_ty: I32,
+                cases: vec![SwitchCase::bare(0, b1)],
+                default: BlockTarget::bare(b2),
+            },
+        );
+        let mut v1 = p;
+        for _ in 0..30 {
+            v1 = b.op(
+                b1,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: v1,
+                    r: one,
+                    ty: I32,
+                },
+                I32,
+                O,
+            );
+        }
+        if let Some((cb_id, cb_sym)) = cb {
+            v1 = b.op(b1, mk_direct_call(cb_id, cb_sym, v1), I32, O);
+        }
+        b.terminate(b1, RTerm::Goto(BlockTarget::new(b_ret, vec![v1])));
+        let mut v2 = p;
+        for _ in 0..30 {
+            v2 = b.op(
+                b2,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: v2,
+                    r: one,
+                    ty: I32,
+                },
+                I32,
+                O,
+            );
+        }
+        b.terminate(b2, RTerm::Goto(BlockTarget::new(b_ret, vec![v2])));
+        let res = b.block_param(b_ret, I32, O);
+        b.terminate(b_ret, RTerm::Return(Some(res)));
+        b.finish()
+    };
+
+    // Same size (~490 B), ALSO inside the SCC, but contains a loop -> MUST NOT get the
+    // acyclic loop-helper cap bump or intra-SCC loop exemption!
+    let looping_helper = {
+        let mut b = FuncBuilder::new(item(704), sig(1));
+        let p = b.param(I32, O);
+        let hdr = b.block();
+        let body = b.block();
+        let exit = b.block();
+        let one = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            I32,
+            O,
+        );
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Goto(BlockTarget::new(hdr, vec![p])),
+        );
+        let iv = b.block_param(hdr, I32, O);
+        b.terminate(
+            hdr,
+            RTerm::Switch {
+                scrut: iv,
+                scrut_ty: I32,
+                cases: vec![SwitchCase::bare(0, exit)],
+                default: BlockTarget::bare(body),
+            },
+        );
+        let mut next = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Sub,
+                l: iv,
+                r: one,
+                ty: I32,
+            },
+            I32,
+            O,
+        );
+        // > SPEED_RECURSIVE_TINY_OPS (25) ops inside the loop so it is non-tiny and tests
+        // the `!callee_has_loop` guard on loop-nested intra-SCC helpers.
+        for _ in 0..35 {
+            next = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: next,
+                    r: one,
+                    ty: I32,
+                },
+                I32,
+                O,
+            );
+        }
+        let called = b.op(body, mk_direct_call(702, s_peer_scc, next), I32, O);
+        b.terminate(body, RTerm::Goto(BlockTarget::new(hdr, vec![called])));
+        b.terminate(exit, RTerm::Return(Some(iv)));
+        b.finish()
+    };
+
+    // Mutual-recursion caller `hot_loop_scc` (4_800 B in `(4_096..=8_192]`): calls
+    // `compact_scc_helper` and `looping_scc_helper` inside its hot loop, and `peer_scc` on exit.
+    let hot_loop_scc = {
+        let mut b = FuncBuilder::new(item(701), sig(1));
+        let p = b.param(I32, O);
+        let hdr = b.block();
+        let arm_compact = b.block();
+        let arm_looping = b.block();
+        let exit = b.block();
+        let one = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            I32,
+            O,
+        );
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Goto(BlockTarget::new(hdr, vec![p])),
+        );
+        let cur = b.block_param(hdr, I32, O);
+        b.terminate(
+            hdr,
+            RTerm::Switch {
+                scrut: cur,
+                scrut_ty: I32,
+                cases: vec![SwitchCase::bare(0, exit), SwitchCase::bare(1, arm_looping)],
+                default: BlockTarget::bare(arm_compact),
+            },
+        );
+        let r1 = b.op(
+            arm_compact,
+            mk_direct_call(703, s_compact_helper, cur),
+            I32,
+            O,
+        );
+        let n1 = b.op(
+            arm_compact,
+            OpKind::Binary {
+                op: BinaryOp::Sub,
+                l: r1,
+                r: one,
+                ty: I32,
+            },
+            I32,
+            O,
+        );
+        b.terminate(arm_compact, RTerm::Goto(BlockTarget::new(hdr, vec![n1])));
+        let r2 = b.op(
+            arm_looping,
+            mk_direct_call(704, s_looping_helper, cur),
+            I32,
+            O,
+        );
+        b.terminate(arm_looping, RTerm::Goto(BlockTarget::new(hdr, vec![r2])));
+        let done = b.op(exit, mk_direct_call(702, s_peer_scc, cur), I32, O);
+        b.terminate(exit, RTerm::Return(Some(done)));
+        b.finish()
+    };
+
+    // Mutual-recursion peer `peer_scc` (3_200 B) calling `hot_loop_scc`.
+    let peer_scc = {
+        let mut b = FuncBuilder::new(item(702), sig(1));
+        let p = b.param(I32, O);
+        let r = b.op(
+            FuncBuilder::ENTRY,
+            mk_direct_call(701, s_hot_scc, p),
+            I32,
+            O,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(r)));
+        b.finish()
+    };
+
+    // Negative control: self-recursive caller `nonloop_rec` (4_800 B > SPEED_RECURSIVE_CALLER_CAP)
+    // calling `nonloop_helper` (490 B, 60 ops, acyclic) OUTSIDE any loop -> MUST decline!
+    let nonloop_rec = {
+        let mut b = FuncBuilder::new(item(705), sig(1));
+        let p = b.param(I32, O);
+        let arm_h = b.block();
+        let arm_self = b.block();
+        let b_ret = b.block();
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Switch {
+                scrut: p,
+                scrut_ty: I32,
+                cases: vec![SwitchCase::bare(0, arm_h)],
+                default: BlockTarget::bare(arm_self),
+            },
+        );
+        let r0 = b.op(arm_h, mk_direct_call(706, s_nonloop_helper, p), I32, O);
+        b.terminate(arm_h, RTerm::Goto(BlockTarget::new(b_ret, vec![r0])));
+        let r1 = b.op(arm_self, mk_direct_call(705, s_nonloop_rec, p), I32, O);
+        b.terminate(arm_self, RTerm::Goto(BlockTarget::new(b_ret, vec![r1])));
+        let out = b.block_param(b_ret, I32, O);
+        b.terminate(b_ret, RTerm::Return(Some(out)));
+        b.finish()
+    };
+
+    prog.add("hot_loop_scc", hot_loop_scc);
+    prog.add("peer_scc", peer_scc);
+    prog.add(
+        "compact_scc_helper",
+        mk_acyclic_helper(703, Some((702, s_peer_scc))),
+    );
+    prog.add("looping_scc_helper", looping_helper);
+    prog.add("nonloop_rec", nonloop_rec);
+    prog.add("nonloop_helper", mk_acyclic_helper(706, None));
+
+    let interns = &prog.interns;
+    let interns_map: BTreeMap<JsName, &Interns> = prog
+        .funcs
+        .keys()
+        .map(|name| (name.clone(), interns))
+        .collect();
+    let graph = callgraph::build(&prog.funcs, &interns_map);
+    let hot_name = JsName::new("hot_loop_scc".to_owned());
+    let peer_name = JsName::new("peer_scc".to_owned());
+    let compact_name = JsName::new("compact_scc_helper".to_owned());
+    let looping_name = JsName::new("looping_scc_helper".to_owned());
+    let nonloop_rec_name = JsName::new("nonloop_rec".to_owned());
+    let nonloop_helper_name = JsName::new("nonloop_helper".to_owned());
+    assert!(graph.sccs.iter().any(|scc| {
+        scc.contains(&hot_name) && scc.contains(&compact_name) && scc.contains(&looping_name)
+    }));
+    assert!(graph.recursive(&nonloop_rec_name));
+
+    let sizes = BTreeMap::from([
+        (hot_name.clone(), 4_800),
+        (peer_name, 3_200),
+        (compact_name, 490),
+        (looping_name, 490),
+        (nonloop_rec_name.clone(), 4_800),
+        (nonloop_helper_name.clone(), 490),
+    ]);
+    let mut metadata: BTreeMap<JsName, Metadata<'_>> = prog
+        .funcs
+        .keys()
+        .map(|name| {
+            (
+                name.clone(),
+                Metadata {
+                    universe: interns,
+                    interns: Cow::Borrowed(interns),
+                    origins: None,
+                    header: None,
+                    summary: None,
+                },
+            )
+        })
+        .collect();
+
+    let stats = run_with_config(
+        &mut prog.funcs,
+        &mut metadata,
+        InlineConfig {
+            graph: &graph,
+            items: &ItemIndex::new(),
+            measure: &|name, func, _| {
+                let mut refs = BTreeSet::new();
+                for blk in &func.blocks {
+                    for op in blk.all_ops() {
+                        if let OpKind::Call {
+                            callee: RCallee::Direct { link_name, .. },
+                            ..
+                        } = &op.kind
+                        {
+                            if let Some(s) = interns.str(*link_name) {
+                                refs.insert(JsName::new(s.to_owned()));
+                            }
+                        }
+                    }
+                }
+                let mut bytes = sizes[name];
+                if name == &hot_name {
+                    if !refs.contains("compact_scc_helper") {
+                        bytes += 440;
+                    }
+                    if !refs.contains("looping_scc_helper") {
+                        bytes += 440;
+                    }
+                } else if name == &nonloop_rec_name && !refs.contains("nonloop_helper") {
+                    bytes += 440;
+                }
+                Some((bytes, refs))
+            },
+            sole_referrer: &|callee, caller| {
+                (caller == &hot_name
+                    && matches!(callee.as_str(), "compact_scc_helper" | "looping_scc_helper"))
+                    || (caller == &nonloop_rec_name && callee == &nonloop_helper_name)
+            },
+            zombie_free: &|_| true,
+            program_bytes: 100_000,
+            sizes: &sizes,
+            allow_std_post_repr: true,
+            profile: Some(crate::opts::Profile::ReleaseSpeed),
+            call_retargets: None,
+            fat_str: false,
+        },
+    );
+
+    let direct_callees = |name: &JsName| -> BTreeSet<ItemId> {
+        prog.funcs[name]
+            .as_ref()
+            .unwrap()
+            .blocks
+            .iter()
+            .flat_map(|b| b.all_ops())
+            .filter_map(|op| match &op.kind {
+                OpKind::Call {
+                    callee: RCallee::Direct { item: id, .. },
+                    ..
+                } => Some(*id),
+                _ => None,
+            })
+            .collect()
+    };
+
+    let hot_callees = direct_callees(&hot_name);
+    assert!(
+        !hot_callees.contains(&item(703)),
+        "compact acyclic intra-SCC helper called inside hot loop must inline once (stats={stats:?})"
+    );
+    assert!(
+        hot_callees.contains(&item(704)),
+        "loop-containing intra-SCC helper must NOT inline into recursive loop caller"
+    );
+    let nonloop_callees = direct_callees(&nonloop_rec_name);
+    assert!(
+        nonloop_callees.contains(&item(706)),
+        "non-loop call in 4_800 B recursive caller must still decline at SPEED_RECURSIVE_CALLER_CAP"
+    );
+}
+
+#[test]
+fn w7_4_miss_a_loop_acyclic_sole_helper_is_budget_free_under_speed_first() {
+    use super::cost::{CostModel, CostPolicy, SiteCostInput, SiteFlags};
+    use super::eligibility::Criterion;
+
+    // --- Miss A: 1_134 B loop-nested acyclic sole-caller helper under tight budget ---
+    {
+        let mut acyclic_b = FuncBuilder::new(item(801), sig(1));
+        let p = acyclic_b.param(I32, O);
+        let mut acc = p;
+        for _ in 0..8 {
+            acc = acyclic_b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: acc,
+                    r: p,
+                    ty: I32,
+                },
+                I32,
+                O,
+            );
+        }
+        acyclic_b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(acc)));
+        let acyclic_callee = acyclic_b.finish();
+
+        let mut looping_b = FuncBuilder::new(item(802), sig(1));
+        let lp = looping_b.param(I32, O);
+        let hdr = looping_b.block();
+        let exit = looping_b.block();
+        looping_b.terminate(FuncBuilder::ENTRY, RTerm::Goto(BlockTarget::bare(hdr)));
+        looping_b.terminate(
+            hdr,
+            RTerm::Switch {
+                scrut: lp,
+                scrut_ty: I32,
+                cases: vec![SwitchCase::bare(0, exit)],
+                default: BlockTarget::bare(hdr),
+            },
+        );
+        looping_b.terminate(exit, RTerm::Return(Some(lp)));
+        let looping_callee = looping_b.finish();
+
+        let mut cost = CostModel::new(CostPolicy::SpeedFirst, 1_000);
+        cost.budget = 384;
+        cost.growth = 24;
+        let caller = JsName::new("check_dirty_like".to_owned());
+        let site = Site {
+            block: RBlockId(1),
+            op: 0,
+            callee: JsName::new("update_helper".to_owned()),
+            has_track_caller: false,
+            host_boundary: false,
+        };
+        let eval = |callee_func: &Func, callee_bytes: u64| {
+            cost.evaluate_site(&SiteCostInput {
+                caller: &caller,
+                site: &site,
+                criterion: Criterion::SoleCaller,
+                flags: SiteFlags::default()
+                    .with_if(SiteFlags::IS_SOLE, true)
+                    .with_if(SiteFlags::IN_LOOP, true),
+                limit: 5_184,
+                bytes: 2_592,
+                after: 3_214,
+                callee_bytes,
+                removed: 0,
+                callee_func,
+            })
+        };
+        assert!(
+            eval(&acyclic_callee, 1_134).is_ok(),
+            "1_134 B acyclic loop-nested sole helper must be budget-free under SpeedFirst"
+        );
+        assert!(
+            eval(&acyclic_callee, 1_400).is_ok(),
+            "1_400 B acyclic loop-nested sole helper (<= SPEED_LOOP_ACYCLIC_HELPER_FOOTPRINT) must be budget-free"
+        );
+        assert_eq!(
+            eval(&looping_callee, 1_400).err(),
+            Some(InlineDecline::CostRejected),
+            "1_400 B looping helper (> SPEED_LOOP_CALLEE_FOOTPRINT) must stay budget-gated"
+        );
+    }
+}
+
+#[test]
+fn w7_4_miss_b_compact_inline_always_non_leaf_inlines_past_non_loop_growth_cap() {
+    use crate::jir::semantic::CallSemantic;
+    use std::borrow::Cow;
+
+    // --- Miss B: 298 B #[inline(always)] acyclic non-leaf helper past SPEED_NON_LOOP_GROWTH_CAP ---
+    {
+        let mut prog = Prog::new();
+        let s_ctor = prog.interns.intern_str("create_elem_sink");
+        let s_always = prog.interns.intern_str("direct_elem_always");
+        let s_hint = prog.interns.intern_str("direct_elem_hint");
+
+        let ctor_sink = {
+            let mut b = FuncBuilder::new(item(813), sig(1));
+            let p = b.param(I32, O);
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(p)));
+            b.finish()
+        };
+
+        let mk_non_leaf_helper = |id: u64, hint: InlineHint| {
+            let mut s = sig(1);
+            s.abi.inline = hint;
+            let mut b = FuncBuilder::new(item(id), s);
+            let p = b.param(I32, O);
+            let elem = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(813),
+                        link_name: s_ctor,
+                    },
+                    args: vec![p],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                I32,
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(elem)));
+            b.finish()
+        };
+
+        let caller_fn = {
+            let mut b = FuncBuilder::new(item(810), sig(1));
+            let p = b.param(I32, O);
+            let call_direct = |id: u64, name: StrId, arg: ValueId| OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(id),
+                    link_name: name,
+                },
+                args: vec![arg],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            };
+            let a1 = b.op(FuncBuilder::ENTRY, call_direct(811, s_always, p), I32, O);
+            let a2 = b.op(FuncBuilder::ENTRY, call_direct(811, s_always, a1), I32, O);
+            let a3 = b.op(FuncBuilder::ENTRY, call_direct(811, s_always, a2), I32, O);
+            let h1 = b.op(FuncBuilder::ENTRY, call_direct(812, s_hint, a3), I32, O);
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(h1)));
+            b.finish()
+        };
+
+        prog.add("node_wrapper_like", caller_fn);
+        prog.add(
+            "direct_elem_always",
+            mk_non_leaf_helper(811, InlineHint::Always),
+        );
+        prog.add(
+            "direct_elem_hint",
+            mk_non_leaf_helper(812, InlineHint::Hint),
+        );
+        prog.add("create_elem_sink", ctor_sink);
+
+        let interns = &prog.interns;
+        let interns_map: BTreeMap<JsName, &Interns> =
+            prog.funcs.keys().map(|n| (n.clone(), interns)).collect();
+        let graph = callgraph::build(&prog.funcs, &interns_map);
+        let caller_name = JsName::new("node_wrapper_like".to_owned());
+        let always_name = JsName::new("direct_elem_always".to_owned());
+        let hint_name = JsName::new("direct_elem_hint".to_owned());
+        let sink_name = JsName::new("create_elem_sink".to_owned());
+        let sizes = BTreeMap::from([
+            (caller_name.clone(), 7_926),
+            (always_name, 298),
+            (hint_name, 298),
+            (sink_name, 2_000),
+        ]);
+        let mut metadata: BTreeMap<JsName, Metadata<'_>> = prog
+            .funcs
+            .keys()
+            .map(|n| {
+                (
+                    n.clone(),
+                    Metadata {
+                        universe: interns,
+                        interns: Cow::Borrowed(interns),
+                        origins: None,
+                        header: None,
+                        summary: None,
+                    },
+                )
+            })
+            .collect();
+
+        let _stats = run_with_config(
+            &mut prog.funcs,
+            &mut metadata,
+            InlineConfig {
+                graph: &graph,
+                items: &ItemIndex::new(),
+                measure: &|name, func, _| {
+                    let mut refs = BTreeSet::new();
+                    let mut always_calls = 0u64;
+                    let mut hint_calls = 0u64;
+                    for blk in &func.blocks {
+                        for op in blk.all_ops() {
+                            if let OpKind::Call {
+                                callee: RCallee::Direct { link_name, .. },
+                                ..
+                            } = &op.kind
+                            {
+                                if let Some(s) = interns.str(*link_name) {
+                                    refs.insert(JsName::new(s.to_owned()));
+                                    if s == "direct_elem_always" {
+                                        always_calls += 1;
+                                    } else if s == "direct_elem_hint" {
+                                        hint_calls += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let bytes = if name == &caller_name {
+                        7_926 + (3 - always_calls) * 141 + (1 - hint_calls) * 141
+                    } else {
+                        sizes[name]
+                    };
+                    Some((bytes, refs))
+                },
+                sole_referrer: &|_, _| false,
+                zombie_free: &|_| true,
+                program_bytes: 1_200_000,
+                sizes: &sizes,
+                allow_std_post_repr: true,
+                profile: Some(crate::opts::Profile::ReleaseSpeed),
+                call_retargets: None,
+                fat_str: false,
+            },
+        );
+        let remaining_callees: BTreeSet<ItemId> = prog.funcs[&caller_name]
+            .as_ref()
+            .unwrap()
+            .blocks
+            .iter()
+            .flat_map(|b| b.all_ops())
+            .filter_map(|op| match &op.kind {
+                OpKind::Call {
+                    callee: RCallee::Direct { item: id, .. },
+                    ..
+                } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !remaining_callees.contains(&item(811)),
+            "all 3 sites of 298 B #[inline(always)] acyclic host helper must inline past SPEED_NON_LOOP_GROWTH_CAP"
+        );
+        assert!(
+            remaining_callees.contains(&item(812)),
+            "non-always #[inline] helper with delta=141 must stay capped above SPEED_NON_LOOP_GROWTH_CAP"
+        );
+    }
+}
+
+#[test]
+fn w7_4_miss_c_closure_taking_helper_at_param_one_inlines_in_hot_loop() {
+    use super::eligibility::{callee_is_closure, callee_takes_closure_param};
+    use crate::jir::semantic::CallSemantic;
+    use crate::jir::types::TypeKind;
+    use std::borrow::Cow;
+
+    // --- Miss C: OnceCell::get_or_init-shaped closure-taking helper (closure at param index 1) ---
+    {
+        const CLOSURE_TY: TypeId = TypeId(90);
+        let mut prog = Prog::new();
+        prog.interns.intern_type(TypeDescriptor {
+            id: CLOSURE_TY,
+            name: None,
+            kind: TypeKind::Closure {
+                def: item(825).definition,
+                upvars: Vec::new(),
+                fn_pointer_shim: None,
+            },
+            layout: LayoutFacts::sized(0, std::num::NonZeroU64::MIN),
+            js: JsFacts::plain(CLOSURE_TY),
+        });
+        let s_get_or_init = prog.interns.intern_str("once_cell_get_or_init");
+        let s_closure_body = prog.interns.intern_str("init_closure");
+
+        let get_or_init_sig = Signature {
+            abi: AbiSignature {
+                parameters: 2,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+            arguments: vec![I32, CLOSURE_TY],
+            result: I32,
+        };
+        let get_or_init = {
+            let mut b = FuncBuilder::new(item(821), get_or_init_sig);
+            let self_p = b.param(I32, O);
+            let f_p = b.param(CLOSURE_TY, O);
+            let res = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(822),
+                        link_name: s_closure_body,
+                    },
+                    args: vec![f_p],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                I32,
+                O,
+            );
+            let sum = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: self_p,
+                    r: res,
+                    ty: I32,
+                },
+                I32,
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(sum)));
+            b.finish()
+        };
+        assert!(!callee_is_closure(&get_or_init, &prog.interns.types));
+        assert!(callee_takes_closure_param(
+            &get_or_init,
+            &prog.interns.types
+        ));
+
+        let init_closure = {
+            let mut b = FuncBuilder::new(
+                item(822),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 1,
+                        spread: None,
+                        caller_location: false,
+                        inline: InlineHint::None,
+                    },
+                    arguments: vec![CLOSURE_TY],
+                    result: I32,
+                },
+            );
+            let _f = b.param(CLOSURE_TY, O);
+            let c = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 7,
+                    width: IntWidth::W32,
+                }),
+                I32,
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(c)));
+            b.finish()
+        };
+
+        let loop_caller = {
+            let mut b = FuncBuilder::new(
+                item(820),
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 2,
+                        spread: None,
+                        caller_location: false,
+                        inline: InlineHint::None,
+                    },
+                    arguments: vec![I32, CLOSURE_TY],
+                    result: I32,
+                },
+            );
+            let p = b.param(I32, O);
+            let f = b.param(CLOSURE_TY, O);
+            let hdr = b.block();
+            let body = b.block();
+            let exit = b.block();
+            let one = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 1,
+                    width: IntWidth::W32,
+                }),
+                I32,
+                O,
+            );
+            b.terminate(
+                FuncBuilder::ENTRY,
+                RTerm::Goto(BlockTarget::new(hdr, vec![p])),
+            );
+            let cur = b.block_param(hdr, I32, O);
+            b.terminate(
+                hdr,
+                RTerm::Switch {
+                    scrut: cur,
+                    scrut_ty: I32,
+                    cases: vec![SwitchCase::bare(0, exit)],
+                    default: BlockTarget::bare(body),
+                },
+            );
+            let got = b.op(
+                body,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(821),
+                        link_name: s_get_or_init,
+                    },
+                    args: vec![cur, f],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                I32,
+                O,
+            );
+            let next = b.op(
+                body,
+                OpKind::Binary {
+                    op: BinaryOp::Sub,
+                    l: got,
+                    r: one,
+                    ty: I32,
+                },
+                I32,
+                O,
+            );
+            b.terminate(body, RTerm::Goto(BlockTarget::new(hdr, vec![next])));
+            b.terminate(exit, RTerm::Return(Some(cur)));
+            b.finish()
+        };
+
+        prog.add("hot_loop_caller", loop_caller);
+        prog.add("once_cell_get_or_init", get_or_init);
+        prog.add("init_closure", init_closure);
+
+        let interns = &prog.interns;
+        let interns_map: BTreeMap<JsName, &Interns> =
+            prog.funcs.keys().map(|n| (n.clone(), interns)).collect();
+        let graph = callgraph::build(&prog.funcs, &interns_map);
+        let caller_name = JsName::new("hot_loop_caller".to_owned());
+        let helper_name = JsName::new("once_cell_get_or_init".to_owned());
+        let closure_name = JsName::new("init_closure".to_owned());
+        // 1_350 B exceeds SPEED_LOOP_CALLEE_FOOTPRINT (1_280) so ONLY the closure-taking helper
+        // path (up to SPEED_LOOP_ACYCLIC_HELPER_FOOTPRINT = 1_536) qualifies it!
+        let sizes = BTreeMap::from([
+            (caller_name.clone(), 1_200),
+            (helper_name.clone(), 1_350),
+            (closure_name, 400),
+        ]);
+        let mut metadata: BTreeMap<JsName, Metadata<'_>> = prog
+            .funcs
+            .keys()
+            .map(|n| {
+                (
+                    n.clone(),
+                    Metadata {
+                        universe: interns,
+                        interns: Cow::Borrowed(interns),
+                        origins: None,
+                        header: None,
+                        summary: None,
+                    },
+                )
+            })
+            .collect();
+
+        let _stats = run_with_config(
+            &mut prog.funcs,
+            &mut metadata,
+            InlineConfig {
+                graph: &graph,
+                items: &ItemIndex::new(),
+                measure: &|name, func, _| {
+                    let mut refs = BTreeSet::new();
+                    for blk in &func.blocks {
+                        for op in blk.all_ops() {
+                            if let OpKind::Call {
+                                callee: RCallee::Direct { link_name, .. },
+                                ..
+                            } = &op.kind
+                            {
+                                if let Some(s) = interns.str(*link_name) {
+                                    refs.insert(JsName::new(s.to_owned()));
+                                }
+                            }
+                        }
+                    }
+                    let mut bytes = sizes[name];
+                    if name == &caller_name && !refs.contains(&helper_name) {
+                        bytes += 900;
+                    }
+                    Some((bytes, refs))
+                },
+                sole_referrer: &|_, _| false,
+                zombie_free: &|_| true,
+                program_bytes: 1_000, // tiny budget: relies on hot_loop_closure_helper being budget-free
+                sizes: &sizes,
+                allow_std_post_repr: true,
+                profile: Some(crate::opts::Profile::ReleaseSpeed),
+                call_retargets: None,
+                fat_str: false,
+            },
+        );
+        let remaining_callees: BTreeSet<ItemId> = prog.funcs[&caller_name]
+            .as_ref()
+            .unwrap()
+            .blocks
+            .iter()
+            .flat_map(|b| b.all_ops())
+            .filter_map(|op| match &op.kind {
+                OpKind::Call {
+                    callee: RCallee::Direct { item: id, .. },
+                    ..
+                } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !remaining_callees.contains(&item(821)),
+            "OnceCell::get_or_init-shaped closure-taking helper (param[1] closure) must inline in hot loop"
+        );
+    }
+}
+
+#[test]
+fn w8_3_nonloop_intra_scc_compact_helper_and_inline_always_512_footprint() {
+    use crate::jir::semantic::CallSemantic;
+    use std::borrow::Cow;
+
+    // --- Miss 1: non-loop mutual-recursion SCC caller (<= SPEED_RECURSIVE_CALLER_CAP) inlining
+    // a shared acyclic intra-SCC helper with 48 < ops <= 96 and failing closed on >96 ops,
+    // looping helper, or oversized (> SPEED_RECURSIVE_CALLER_CAP) caller. ---
+    {
+        let run_scc_case =
+            |caller_bytes: u64, helper_extra_ops: usize, helper_loops: bool| -> bool {
+                let mut prog = Prog::new();
+                let s_caller = prog.interns.intern_str("read_computed_like");
+                let s_helper = prog.interns.intern_str("update_computed_like");
+
+                let helper_fn = {
+                    let mut b = FuncBuilder::new(item(902), sig(1));
+                    let p = b.param(I32, O);
+                    let mut acc = p;
+                    let work_bb = if helper_loops {
+                        let hdr = b.block();
+                        b.terminate(FuncBuilder::ENTRY, RTerm::Goto(BlockTarget::bare(hdr)));
+                        hdr
+                    } else {
+                        FuncBuilder::ENTRY
+                    };
+                    for _ in 0..helper_extra_ops {
+                        acc = b.op(
+                            work_bb,
+                            OpKind::Binary {
+                                op: BinaryOp::Add,
+                                l: acc,
+                                r: p,
+                                ty: I32,
+                            },
+                            I32,
+                            O,
+                        );
+                    }
+                    let rec = b.op(
+                        work_bb,
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: item(901),
+                                link_name: s_caller,
+                            },
+                            args: vec![acc],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                        I32,
+                        O,
+                    );
+                    if helper_loops {
+                        let exit = b.block();
+                        b.terminate(
+                            work_bb,
+                            RTerm::Switch {
+                                scrut: rec,
+                                scrut_ty: I32,
+                                cases: vec![SwitchCase::bare(0, exit)],
+                                default: BlockTarget::bare(work_bb),
+                            },
+                        );
+                        b.terminate(exit, RTerm::Return(Some(rec)));
+                    } else {
+                        b.terminate(work_bb, RTerm::Return(Some(rec)));
+                    }
+                    b.finish()
+                };
+
+                let caller_fn = {
+                    let mut b = FuncBuilder::new(item(901), sig(1));
+                    let p = b.param(I32, O);
+                    let b_base = b.block();
+                    let b_dirty = b.block();
+                    b.terminate(
+                        FuncBuilder::ENTRY,
+                        RTerm::Switch {
+                            scrut: p,
+                            scrut_ty: I32,
+                            cases: vec![SwitchCase::bare(0, b_base)],
+                            default: BlockTarget::bare(b_dirty),
+                        },
+                    );
+                    b.terminate(b_base, RTerm::Return(Some(p)));
+                    let res = b.op(
+                        b_dirty,
+                        OpKind::Call {
+                            callee: RCallee::Direct {
+                                item: item(902),
+                                link_name: s_helper,
+                            },
+                            args: vec![p],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                        },
+                        I32,
+                        O,
+                    );
+                    b.terminate(b_dirty, RTerm::Return(Some(res)));
+                    b.finish()
+                };
+
+                prog.add("read_computed_like", caller_fn);
+                prog.add("update_computed_like", helper_fn);
+                let interns = &prog.interns;
+                let interns_map: BTreeMap<JsName, &Interns> =
+                    prog.funcs.keys().map(|n| (n.clone(), interns)).collect();
+                let graph = callgraph::build(&prog.funcs, &interns_map);
+                let caller_name = JsName::new("read_computed_like".to_owned());
+                let helper_name = JsName::new("update_computed_like".to_owned());
+                assert!(graph.recursive(&caller_name) && graph.recursive(&helper_name));
+
+                let sizes =
+                    BTreeMap::from([(caller_name.clone(), caller_bytes), (helper_name, 700)]);
+                let mut metadata: BTreeMap<JsName, Metadata<'_>> = prog
+                    .funcs
+                    .keys()
+                    .map(|n| {
+                        (
+                            n.clone(),
+                            Metadata {
+                                universe: interns,
+                                interns: Cow::Borrowed(interns),
+                                origins: None,
+                                header: None,
+                                summary: None,
+                            },
+                        )
+                    })
+                    .collect();
+
+                let _stats = run_with_config(
+                    &mut prog.funcs,
+                    &mut metadata,
+                    InlineConfig {
+                        graph: &graph,
+                        items: &ItemIndex::new(),
+                        measure: &|name, func, _| {
+                            let mut refs = BTreeSet::new();
+                            let mut calls_helper = false;
+                            for blk in &func.blocks {
+                                for op in blk.all_ops() {
+                                    if let OpKind::Call {
+                                        callee: RCallee::Direct { link_name, .. },
+                                        ..
+                                    } = &op.kind
+                                    {
+                                        if let Some(s) = interns.str(*link_name) {
+                                            refs.insert(JsName::new(s.to_owned()));
+                                            if s == "update_computed_like" {
+                                                calls_helper = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let bytes = if name == &caller_name {
+                                if calls_helper {
+                                    caller_bytes
+                                } else {
+                                    caller_bytes + 360
+                                }
+                            } else {
+                                700
+                            };
+                            Some((bytes, refs))
+                        },
+                        // Shared (`sole_referrer = false`), like ThinLTO after another caller inlines it.
+                        sole_referrer: &|_, _| false,
+                        zombie_free: &|_| true,
+                        program_bytes: 50_000,
+                        sizes: &sizes,
+                        allow_std_post_repr: true,
+                        profile: Some(crate::opts::Profile::ReleaseSpeed),
+                        call_retargets: None,
+                        fat_str: false,
+                    },
+                );
+                !prog.funcs[&caller_name]
+                    .as_ref()
+                    .unwrap()
+                    .blocks
+                    .iter()
+                    .flat_map(|b| b.all_ops())
+                    .any(|op| {
+                        matches!(
+                            op.kind,
+                            OpKind::Call {
+                                callee: RCallee::Direct { item: id, .. },
+                                ..
+                            } if id == item(902)
+                        )
+                    })
+            };
+
+        assert!(
+            run_scc_case(1_800, 60, false),
+            "61-op (<= 96) acyclic 700 B shared intra-SCC helper must inline into 1_800 B non-loop caller"
+        );
+        assert!(
+            !run_scc_case(1_800, 100, false),
+            "101-op (> 96) intra-SCC helper must NOT inline into non-loop caller"
+        );
+        assert!(
+            !run_scc_case(4_500, 60, false),
+            "caller > SPEED_RECURSIVE_CALLER_CAP (4_096) must NOT inline non-loop intra-SCC helper"
+        );
+        assert!(
+            !run_scc_case(1_800, 60, true),
+            "loop-containing intra-SCC helper must NOT inline into non-loop caller"
+        );
+    }
+
+    // --- Miss 2: 397 B (<= 512 B) #[inline(always)] acyclic non-leaf helper past
+    // SPEED_NON_LOOP_GROWTH_CAP inlines, while >512 B #[inline(always)] and 397 B #[inline] decline. ---
+    {
+        let mut prog = Prog::new();
+        let s_sink = prog.interns.intern_str("elem_ctor_sink");
+        let s_fit = prog.interns.intern_str("direct_elem_397");
+        let s_big = prog.interns.intern_str("direct_elem_540");
+        let s_hint = prog.interns.intern_str("direct_elem_hint_397");
+
+        let sink_fn = {
+            let mut b = FuncBuilder::new(item(914), sig(1));
+            let p = b.param(I32, O);
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(p)));
+            b.finish()
+        };
+        let mk_helper = |id: u64, hint: InlineHint| {
+            let mut s = sig(1);
+            s.abi.inline = hint;
+            let mut b = FuncBuilder::new(item(id), s);
+            let p = b.param(I32, O);
+            let v = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: item(914),
+                        link_name: s_sink,
+                    },
+                    args: vec![p],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                },
+                I32,
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(v)));
+            b.finish()
+        };
+        let caller_fn = {
+            let mut b = FuncBuilder::new(item(910), sig(1));
+            let p = b.param(I32, O);
+            let call = |id: u64, name: StrId, arg: ValueId| OpKind::Call {
+                callee: RCallee::Direct {
+                    item: item(id),
+                    link_name: name,
+                },
+                args: vec![arg],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            };
+            let a1 = b.op(FuncBuilder::ENTRY, call(911, s_fit, p), I32, O);
+            let a2 = b.op(FuncBuilder::ENTRY, call(911, s_fit, a1), I32, O);
+            let a3 = b.op(FuncBuilder::ENTRY, call(911, s_fit, a2), I32, O);
+            let b1 = b.op(FuncBuilder::ENTRY, call(912, s_big, a3), I32, O);
+            let h1 = b.op(FuncBuilder::ENTRY, call(913, s_hint, b1), I32, O);
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(h1)));
+            b.finish()
+        };
+
+        prog.add("node_wrapper_w8", caller_fn);
+        prog.add("direct_elem_397", mk_helper(911, InlineHint::Always));
+        prog.add("direct_elem_540", mk_helper(912, InlineHint::Always));
+        prog.add("direct_elem_hint_397", mk_helper(913, InlineHint::Hint));
+        prog.add("elem_ctor_sink", sink_fn);
+
+        let interns = &prog.interns;
+        let interns_map: BTreeMap<JsName, &Interns> =
+            prog.funcs.keys().map(|n| (n.clone(), interns)).collect();
+        let graph = callgraph::build(&prog.funcs, &interns_map);
+        let caller_name = JsName::new("node_wrapper_w8".to_owned());
+        let sizes = BTreeMap::from([
+            (caller_name.clone(), 8_395),
+            (JsName::new("direct_elem_397".to_owned()), 397),
+            (JsName::new("direct_elem_540".to_owned()), 540),
+            (JsName::new("direct_elem_hint_397".to_owned()), 397),
+            (JsName::new("elem_ctor_sink".to_owned()), 2_000),
+        ]);
+        let mut metadata: BTreeMap<JsName, Metadata<'_>> = prog
+            .funcs
+            .keys()
+            .map(|n| {
+                (
+                    n.clone(),
+                    Metadata {
+                        universe: interns,
+                        interns: Cow::Borrowed(interns),
+                        origins: None,
+                        header: None,
+                        summary: None,
+                    },
+                )
+            })
+            .collect();
+
+        let _stats = run_with_config(
+            &mut prog.funcs,
+            &mut metadata,
+            InlineConfig {
+                graph: &graph,
+                items: &ItemIndex::new(),
+                measure: &|name, func, _| {
+                    let mut refs = BTreeSet::new();
+                    let mut fit_calls = 0u64;
+                    let mut big_calls = 0u64;
+                    let mut hint_calls = 0u64;
+                    for blk in &func.blocks {
+                        for op in blk.all_ops() {
+                            if let OpKind::Call {
+                                callee: RCallee::Direct { link_name, .. },
+                                ..
+                            } = &op.kind
+                            {
+                                if let Some(s) = interns.str(*link_name) {
+                                    refs.insert(JsName::new(s.to_owned()));
+                                    match s {
+                                        "direct_elem_397" => fit_calls += 1,
+                                        "direct_elem_540" => big_calls += 1,
+                                        "direct_elem_hint_397" => hint_calls += 1,
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let bytes = if name == &caller_name {
+                        8_395
+                            + (3 - fit_calls) * 226
+                            + (1 - big_calls) * 226
+                            + (1 - hint_calls) * 226
+                    } else {
+                        sizes[name]
+                    };
+                    Some((bytes, refs))
+                },
+                sole_referrer: &|_, _| false,
+                zombie_free: &|_| true,
+                program_bytes: 1_200_000,
+                sizes: &sizes,
+                allow_std_post_repr: true,
+                profile: Some(crate::opts::Profile::ReleaseSpeed),
+                call_retargets: None,
+                fat_str: false,
+            },
+        );
+        let remaining: BTreeSet<ItemId> = prog.funcs[&caller_name]
+            .as_ref()
+            .unwrap()
+            .blocks
+            .iter()
+            .flat_map(|b| b.all_ops())
+            .filter_map(|op| match &op.kind {
+                OpKind::Call {
+                    callee: RCallee::Direct { item: id, .. },
+                    ..
+                } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !remaining.contains(&item(911)),
+            "397 B (<= 512 B) #[inline(always)] acyclic helper with delta=226 must inline all 3 sites"
+        );
+        assert!(
+            remaining.contains(&item(912)),
+            "540 B (> 512 B) #[inline(always)] helper must stay capped above SPEED_NON_LOOP_GROWTH_CAP"
+        );
+        assert!(
+            remaining.contains(&item(913)),
+            "397 B #[inline] (non-always) helper must stay capped above SPEED_NON_LOOP_GROWTH_CAP"
+        );
+    }
 }
