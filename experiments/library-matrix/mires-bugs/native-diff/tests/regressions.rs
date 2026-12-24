@@ -1,4 +1,4 @@
-//! Tests that pass natively and fail through Mires. Move a test to its feature's file once fixed.
+//! Comparisons against native Rust for compiler regressions.
 use mires_native_diff::byte_key;
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -28,12 +28,9 @@ fn unwinds<T>(f: impl FnOnce() -> T) {
     assert_eq!(drops.get(), 1);
 }
 
-// "capacity overflow" aborts in release profiles, so it skips destructors and `catch_unwind`.
-// Regressed in 12203e40.
 macro_rules! capacity_overflow {
     ($($name:ident: $body:expr;)*) => {$(
         #[test]
-        #[ignore = "open bug: capacity overflow aborts"]
         fn $name() {
             unwinds(|| $body);
         }
@@ -61,30 +58,48 @@ capacity_overflow! {
     vec_option_from_elem: vec![None::<Rc<u8>>; bb(HUGE)];
     vec_u64_resize: { let mut v = vec![1u64]; v.resize(bb(HUGE), 0); v };
     vec_rc_collect: EndlessHint.collect::<Vec<_>>();
-}
-
-// The same abort. These already failed before 12203e40.
-capacity_overflow! {
     vec_tuple_with_capacity: Vec::<(f64, f64)>::with_capacity(bb(HUGE));
     vec_tuple_reserve: { let mut v = vec![(1.0, 2.0)]; v.reserve(bb(HUGE)); v };
+    vec_zst_push: { let mut v = vec![(); bb(HUGE)]; v.push(()); v };
     map_with_capacity: HashMap::<u32, u32>::with_capacity(bb(HUGE)).len();
     map_reserve: { let mut m = HashMap::<String, u32>::new(); m.reserve(bb(HUGE)); m.len() };
+    map_u64_reserve: { let mut m = HashMap::from([(5u64, 8u64)]); m.reserve(bb(HUGE)); m.len() };
     set_with_capacity: HashSet::<u64>::with_capacity(bb(HUGE)).len();
+    set_reserve: { let mut s = HashSet::<u32>::new(); s.reserve(bb(HUGE)); s.len() };
 }
 
 #[test]
-#[ignore = "open bug: BTreeMap with byte-array keys crashes in release profiles"]
+fn fallible_reserve_preserves_contents() {
+    let mut values = vec![Some(Rc::new(3u32))];
+    assert!(values.try_reserve(bb(HUGE)).is_err());
+    assert!(values.try_reserve_exact(bb(HUGE)).is_err());
+    assert_eq!(values.len(), 1);
+    assert_eq!(values[0].as_deref(), Some(&3));
+}
+
+#[test]
+fn resize_overflow_drops_fill_value() {
+    let fill = Rc::new(3u32);
+    let mut values = vec![None];
+    unwinds(|| values.resize(bb(HUGE), Some(fill.clone())));
+    assert_eq!(Rc::strong_count(&fill), 1);
+    assert_eq!(values, [None]);
+}
+
+#[test]
 fn byte_array_btree_key() {
     let mut map = BTreeMap::new();
     for i in 0..bb(60u32) {
         map.insert(byte_key(i), i);
     }
     assert_eq!(map.len(), 50);
-    assert_eq!(map.get(&byte_key(3)), Some(&53));
+    for i in 0..50 {
+        let expected = if i < 10 { i + 50 } else { i };
+        assert_eq!(map.get(&byte_key(i)), Some(&expected));
+    }
 }
 
 #[test]
-#[ignore = "open bug: sorting byte arrays duplicates and loses elements in dev"]
 fn byte_array_sort() {
     let mut keys: Vec<[u8; 4]> = (0..bb(60)).map(byte_key).collect();
     keys.sort();
@@ -95,6 +110,29 @@ fn byte_array_sort() {
         assert_eq!(count, if i < 10 { 2 } else { 1 }, "wrong count for key {i}");
     }
     assert!(keys.windows(2).all(|pair| pair[0] <= pair[1]), "{keys:?}");
+}
+
+#[test]
+fn sort_subslice_of_chunks() {
+    for n in [2, 3, 16, 17, 35] {
+        let mut data = vec![255u8; (n + 2) * 2];
+        let (chunks, _) = data.as_chunks_mut::<2>();
+        for (i, row) in chunks[1..=n].iter_mut().enumerate() {
+            *row = [((n - i) % 5) as u8, i as u8];
+        }
+        chunks[1..=n].sort_by_key(|row| row[0]);
+        let mut pos = 2;
+        for k in 0..5 {
+            for i in 0..n {
+                if (n - i) % 5 == k {
+                    assert_eq!((data[pos], data[pos + 1]), (k as u8, i as u8));
+                    pos += 2;
+                }
+            }
+        }
+        assert_eq!(&data[..2], &[255, 255]);
+        assert_eq!(&data[pos..], &[255, 255]);
+    }
 }
 
 #[repr(C)]
@@ -112,7 +150,6 @@ struct Outer {
 const _: () = assert!(std::mem::offset_of!(Outer, inner.a) == 0);
 
 #[test]
-#[ignore = "open bug: a struct and its first field compare as different addresses"]
 fn first_field_address() {
     let outer = Outer {
         inner: Inner { a: 1, b: 2 },
@@ -124,4 +161,15 @@ fn first_field_address() {
         outer as *const Outer,
         &outer.inner.a as *const u32
     ));
+    let parent = outer as *const Outer;
+    let inner = &outer.inner as *const Inner;
+    assert!(std::ptr::addr_eq(parent, inner));
+    assert!(std::ptr::addr_eq(inner, &outer.inner.a));
+    assert!(!std::ptr::addr_eq(parent, &outer.inner.b));
+    assert!(!std::ptr::addr_eq(parent, &outer.c));
+
+    let pair = bb(Inner { a: 1, b: 2 });
+    assert!(std::ptr::addr_eq(&pair, &pair.a));
+    assert!(!std::ptr::addr_eq(&pair, &pair.b));
+    assert!(!std::ptr::addr_eq(parent, &pair));
 }

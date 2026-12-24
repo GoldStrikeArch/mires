@@ -5507,7 +5507,7 @@ fn a_raw_view_boxes_a_held_object_until_a_step_reaches_storage() {
     );
     assert_eq!(
         js,
-        "function f($v0, $v1) {\n  let $v12;\n  same(__rt.box($v0.w), __rt.box($v0.s));\n  same({ $b: $v0.h, $o: \"p\", $f: 1 }, { $b: $v0.xs, $o: $v1 });\n  $v12 = $v0.pt;\n  same({ $b: $v0.s, $o: \"_0\" }, __rt.box($v12));\n}\n"
+        "function f($v0, $v1) {\n  let $v12;\n  same(__rt.box($v0.w), __rt.box($v0.s));\n  same({ $b: $v0.h, $o: \"p\", $f: 1 }, { $b: $v0.xs, $o: $v1 });\n  $v12 = $v0.pt;\n  same({ $b: $v0.s, $o: \"_0\", $bo: 0 }, __rt.box($v12));\n}\n"
     );
 }
 

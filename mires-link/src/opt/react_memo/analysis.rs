@@ -960,8 +960,9 @@ fn collect_direct_program_facts(
         for block in &func.blocks {
             for op in block.all_ops() {
                 if !is_no_memo
-                    && (super::common::is_no_memo_marker_op(op, interns)
+                    && (super::common::is_no_memo_marker_op(func, op, interns)
                         || super::common::is_no_memo_marker_wrapper_call(
+                            func,
                             op,
                             interns,
                             &no_memo_marker_wrappers,

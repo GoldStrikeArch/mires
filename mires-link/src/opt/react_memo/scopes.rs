@@ -232,8 +232,9 @@ pub(super) fn strip_no_memo_markers(
                 let mut sites: Vec<(RBlockId, usize)> = Vec::new();
                 for (bi, blk) in func.blocks.iter_enumerated() {
                     for (oi, op) in blk.plain_ops.iter().enumerate() {
-                        if super::common::is_no_memo_marker_op(op, interns)
+                        if super::common::is_no_memo_marker_op(func, op, interns)
                             || super::common::is_no_memo_marker_wrapper_call(
+                                func,
                                 op,
                                 interns,
                                 &facts.no_memo_marker_wrappers,
@@ -253,20 +254,8 @@ pub(super) fn strip_no_memo_markers(
                 // Remove in reverse op index order per block so removals never shift earlier indices.
                 for (bi, oi) in sites.into_iter().rev() {
                     let op = &mut candidate.blocks[bi].plain_ops[oi];
-                    if let Some(res) = op.result {
-                        let ty = candidate.values[res].ty;
-                        if interns.types.is_zst(ty) {
-                            op.kind = OpKind::Const(ConstTree::Unit);
-                        } else {
-                            let width = interns
-                                .types
-                                .get(ty)
-                                .and_then(|d| d.layout.size())
-                                .and_then(|s| u8::try_from(s).ok())
-                                .and_then(mires_object::jir::types::IntWidth::from_bytes)
-                                .unwrap_or(mires_object::jir::types::IntWidth::W32);
-                            op.kind = OpKind::Const(ConstTree::Scalar { bits: 0, width });
-                        }
+                    if op.result.is_some() {
+                        op.kind = OpKind::Const(ConstTree::Unit);
                     } else {
                         candidate.blocks[bi].plain_ops.remove(oi);
                     }

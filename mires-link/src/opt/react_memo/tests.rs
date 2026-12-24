@@ -41066,6 +41066,83 @@ fn mutable_box_inlined_node_ref_standard_ops_rc_counts_and_passthrough_read() {
 }
 
 #[test]
+fn no_memo_wrapper_must_return_unit_on_a_finite_path() {
+    let mut interns = base_interns();
+    let section = interns.intern_str(HostIntrinsic::NoMemo.section_name());
+    let entry = FuncBuilder::ENTRY;
+    let marked = |result| {
+        let mut b = FuncBuilder::new(
+            HostMutTestEnv::item_id(96310),
+            HostMutTestEnv::sig(Vec::new(), result),
+        );
+        HostMutTestEnv::marker(&mut b, 96311, section, Vec::new(), UNIT);
+        let tail = b.block();
+        b.terminate(entry, RTerm::Goto(BlockTarget::new(tail, Vec::new())));
+        (b, tail)
+    };
+    let is_wrapper = |b: FuncBuilder| {
+        let func = b.finish().into_verified::<PreAbi>(&interns.types).unwrap();
+        is_pure_no_memo_marker_fn(&func, &interns)
+    };
+
+    let (mut normal, tail) = marked(UNIT);
+    normal.terminate(tail, RTerm::Return(None));
+    assert!(is_wrapper(normal));
+
+    let (mut diverging, tail) = marked(UNIT);
+    diverging.terminate(tail, RTerm::Goto(BlockTarget::new(tail, Vec::new())));
+    assert!(!is_wrapper(diverging));
+
+    let (mut throwing, tail) = marked(UNIT);
+    throwing.terminate(tail, RTerm::Throw(None));
+    assert!(!is_wrapper(throwing));
+
+    let (mut returning, tail) = marked(U32);
+    let value = returning.op(
+        tail,
+        OpKind::Const(ConstTree::Scalar {
+            bits: 42,
+            width: IntWidth::W32,
+        }),
+        U32,
+        O,
+    );
+    returning.terminate(tail, RTerm::Return(Some(value)));
+    assert!(!is_wrapper(returning));
+}
+
+#[test]
+fn no_memo_marker_requires_typed_payload_and_unit_result() {
+    let mut interns = base_interns();
+    let section = interns.intern_str(HostIntrinsic::NoMemo.section_name());
+    let mut b = FuncBuilder::new(
+        HostMutTestEnv::item_id(96320),
+        HostMutTestEnv::sig(Vec::new(), UNIT),
+    );
+    let entry = FuncBuilder::ENTRY;
+    b.effect(
+        entry,
+        OpKind::Call {
+            callee: RCallee::Direct {
+                item: HostMutTestEnv::item_id(96321),
+                link_name: section,
+            },
+            args: Vec::new(),
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+        },
+        O,
+    );
+    let value = HostMutTestEnv::marker(&mut b, 96322, section, Vec::new(), U32);
+    HostMutTestEnv::marker(&mut b, 96323, section, vec![value], UNIT);
+    b.terminate(entry, RTerm::Return(None));
+    let func = b.finish();
+    for op in &func.blocks[entry].plain_ops {
+        assert!(!is_no_memo_marker_op(&func, op, &interns));
+    }
+}
+
+#[test]
 fn no_memo_marker_excludes_hook_component_and_strips_marker() {
     let mut env = HostMutTestEnv::new();
     let e = FuncBuilder::ENTRY;
@@ -41260,7 +41337,7 @@ fn no_memo_marker_excludes_hook_component_and_strips_marker() {
         func.blocks
             .iter()
             .flat_map(|blk| blk.all_ops())
-            .any(|op| super::common::is_no_memo_marker_op(op, ins))
+            .any(|op| super::common::is_no_memo_marker_op(func, op, ins))
     };
 
     assert!(
@@ -41292,7 +41369,12 @@ fn no_memo_marker_excludes_hook_component_and_strips_marker() {
             .blocks
             .iter()
             .flat_map(|blk| blk.all_ops())
-            .any(|op| super::common::is_no_memo_marker_wrapper_call(op, via_ins, &wrapper_set)),
+            .any(|op| super::common::is_no_memo_marker_wrapper_call(
+                via_func,
+                op,
+                via_ins,
+                &wrapper_set
+            )),
         "direct call to pure mark_no_memo() helper MUST be stripped to zero JS statements"
     );
     let user_func = funcs[&JsName::from("user_js_block_with_token")]

@@ -116,8 +116,8 @@ globalThis.__rt.offset_from = (a, b, es) => {
 //
 // A pointer that is an object is one of two things, and only one of them is a
 // slot. A reference to an aggregate IS that aggregate, and two of those are
-// equal exactly when `===` said so -- which is why a `buf` has to be there
-// before the fields are compared. Without that test two unrelated records
+// usually distinct unless one is an offset-zero subobject of the other.
+// Only compare slot fields when a buffer is present. Otherwise two unrelated records
 // compare `undefined` against `undefined` three times and every pair of them is
 // equal: `Rc::ptr_eq` on two separate allocations answered true, because
 // `ptr::addr_eq` casts both to `*const ()` and a cast to a zero sized pointee is
@@ -135,11 +135,7 @@ globalThis.__rt.ptr_eq = (a, b) => {
     const ab = a.$b;
     if (ab === b.$b) {
       if (ab === undefined) {
-        if (
-          !("$b" in a) && !("$b" in b) &&
-          (globalThis.__rt._element_view_of === null || !_has_views ||
-            (a[globalThis.__rt._view_sym] === undefined && b[globalThis.__rt._view_sym] === undefined))
-        ) return false;
+        if (!("$b" in a) && !("$b" in b)) return _ptr_eq_bare(a, b);
       } else if (
         ab !== null && (typeof ab === "object" || typeof ab === "string") &&
         a.$s === b.$s && a.$w === b.$w && a.$es === b.$es
@@ -170,6 +166,36 @@ globalThis.__rt.ptr_eq = (a, b) => {
   }
   return _ptr_eq_slow(a, b);
 };
+function _ptr_eq_bare(a, b) {
+  if (globalThis.__rt._boxes !== null) {
+    // Erasure exposes a held object. Follow live owned fields only.
+    // Rust by-value containment is acyclic, but host objects needn't be.
+    const prefixRoot = (value) => {
+      let seen;
+      for (;;) {
+        const slot = globalThis.__rt._boxes.get(value);
+        if (slot === undefined || slot.$f !== 1 || slot.$bo !== 0 ||
+            slot.$b[slot.$o] !== value) return value;
+        if (seen === undefined) seen = new Set();
+        if (seen.has(value)) return undefined;
+        seen.add(value);
+        value = slot.$b;
+      }
+    };
+    const root = prefixRoot(a);
+    if (root !== undefined && root === prefixRoot(b)) return true;
+  }
+  if (globalThis.__rt._element_view_of === null) return false;
+  const aEv = globalThis.__rt._element_view_of.get(a);
+  const bEv = globalThis.__rt._element_view_of.get(b);
+  if (aEv === undefined && bEv === undefined) return false;
+  if (aEv !== undefined && bEv !== undefined) {
+    return aEv.buf === bEv.buf && aEv.off === bEv.off;
+  }
+  const ev = aEv !== undefined ? aEv : bEv;
+  const other = aEv !== undefined ? b : a;
+  return ev.buf === other && ev.off === 0;
+}
 function _ptr_eq_slow(a, b) {
   if (typeof a === "number" && globalThis.__rt._live_addrs !== null && a >= 4096) {
     a = globalThis.__rt.resolve_addr(a);
@@ -260,6 +286,7 @@ function _ptr_eq_slow(a, b) {
           if (pv.bo !== undefined) {
             o = (inB ? o : (es !== undefined ? o * es : o)) + pv.bo;
             inB = true;
+            hasBo = true;
             key = pv.key;
           } else if (pv.key !== undefined) {
             key = pv.key;
@@ -529,18 +556,7 @@ function _ptr_eq_slow(a, b) {
   let l = a, r = b;
   const aSlot = "$b" in l;
   const bSlot = "$b" in r;
-  if (!aSlot && !bSlot) {
-    if (globalThis.__rt._element_view_of === null) return false;
-    const aEv = globalThis.__rt._element_view_of.get(l);
-    const bEv = globalThis.__rt._element_view_of.get(r);
-    if (aEv === undefined && bEv === undefined) return false;
-    if (aEv !== undefined && bEv !== undefined) {
-      return aEv.buf === bEv.buf && aEv.off === bEv.off;
-    }
-    const ev = aEv !== undefined ? aEv : bEv;
-    const other = aEv !== undefined ? r : l;
-    return ev.buf === other && ev.off === 0;
-  }
+  if (!aSlot && !bSlot) return _ptr_eq_bare(l, r);
   const resolveBare = (bare, other) => {
     let op = other;
     while (op.$pr !== undefined) op = op.$pr;
@@ -560,19 +576,22 @@ function _ptr_eq_slow(a, b) {
         return block !== undefined && block.es > 1 ? { $b: slot.$b, $o: slot.$o, $es: block.es } : slot;
       }
     }
-    return bare;
+    // A bare aggregate may have no box at all. Only a known layout offset
+    // can identify a projection with its parent: a named slot also defaults
+    // to offset zero when the actual field offset is unknown.
+    const field = unwrapSide(other);
+    return field.hasBo && field.b === bare && (field.o >>> 0) === 0;
   };
   if (!aSlot) {
     const res = resolveBare(l, r);
-    if (res === true) return true;
+    if (typeof res === "boolean") return res;
     l = res;
   }
   if (!bSlot) {
     const res = resolveBare(r, l);
-    if (res === true) return true;
+    if (typeof res === "boolean") return res;
     r = res;
   }
-  if (!("$b" in l) || !("$b" in r)) return false;
   const ls = unwrapSide(l);
   const rs = unwrapSide(r);
   const la = bareAddr(ls);
@@ -635,8 +654,9 @@ function _ptr_eq_slow(a, b) {
   const rb = rs.b, ro = rs.o, rKey = rs.key, rInB = rs.inB, rHasBo = rs.hasBo, rEs = rs.es, rEvEs = rs.evEs, rFlat = rs.flat, rPev = rs.pev, rPevOff = rs.pevOff;
   if (lb === rb && typeof lb !== "number" && (lKey === rKey || (lHasBo && rHasBo) || (lHasBo && rKey === undefined) || (rHasBo && lKey === undefined))) {
     if (lKey !== undefined && lKey === rKey) {
-      if (lHasBo && !rHasBo && !rInB && ro === 0 && l.$s === undefined) return true;
-      if (rHasBo && !lHasBo && !lInB && lo === 0 && r.$s === undefined) return true;
+      // A matching key names the start of the field, not every element of its view.
+      if (lHasBo && !rHasBo && !rInB && ro === 0 && l.$s === undefined) return lPevOff === 0;
+      if (rHasBo && !lHasBo && !lInB && lo === 0 && r.$s === undefined) return rPevOff === 0;
     }
     if (lInB && rInB) return (lo >>> 0) === (ro >>> 0);
     if (!lInB && !rInB) return lo * rFlat === ro * lFlat;

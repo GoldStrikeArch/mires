@@ -120,7 +120,7 @@ pub fn op_purity(kind: &OpKind) -> Purity {
         | OpKind::Assert { .. }
         | OpKind::SpillWrite { .. } => Purity::Effect,
         OpKind::NativeMap(op) => {
-            if op.may_abort() || op.action.is_mutating() {
+            if op.may_panic() || op.action.is_mutating() {
                 Purity::Effect
             } else if op.action.is_pure_no_heap() {
                 Purity::Const

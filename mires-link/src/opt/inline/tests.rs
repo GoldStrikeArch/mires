@@ -6845,6 +6845,33 @@ fn clean_candidate_preserves_splice_invalid_attribution_without_eager_verify() {
 }
 
 #[test]
+fn invoke_safe_requires_native_map_capacity_check_to_be_elided() {
+    use super::eligibility::callee_invoke_safe;
+    use crate::jir::repr::{NativeMapAction, NativeMapMeta, NativeMapOp, NativeMapStorage};
+
+    let interns = Interns::new();
+    for checks_hash_capacity in [false, true] {
+        let mut b = FuncBuilder::new(item(1), sig(1));
+        let cap = b.param(I32, O);
+        let op = NativeMapOp {
+            meta: NativeMapMeta {
+                map_ty: I32,
+                key_ty: I32,
+                storage: NativeMapStorage::JsSet,
+                checks_hash_capacity,
+            },
+            action: NativeMapAction::WithCapacity { cap },
+        };
+        let set = b.op(FuncBuilder::ENTRY, OpKind::NativeMap(Box::new(op)), I32, O);
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(set)));
+        assert_eq!(
+            callee_invoke_safe(&b.finish(), &interns),
+            !checks_hash_capacity
+        );
+    }
+}
+
+#[test]
 fn invoke_safe_allows_pure_host_intrinsics_with_one_ordinary_call_and_rejects_two() {
     use super::eligibility::callee_invoke_safe;
 

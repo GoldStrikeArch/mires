@@ -1270,6 +1270,9 @@ pub(super) fn callee_invoke_safe<'a>(callee: &Func, interns: impl Into<InternsVi
         for op in b.all_ops() {
             let ok = match &op.kind {
                 OpKind::Assert { .. } => false,
+                // A checked native map op cannot itself carry an Invoke edge. Keep its
+                // enclosing call so a capacity panic still reaches the caller's cleanup.
+                OpKind::NativeMap(map) => !map.may_panic(),
                 OpKind::Drop {
                     glue: crate::jir::semantic::DropGlue::None,
                     ..

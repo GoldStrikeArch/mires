@@ -492,8 +492,8 @@ impl CollectionEmitter<'_, '_> {
                 ),
                 vec![jsast::expr_stmt(emit_rt_call(
                     self.helpers,
-                    ShimHelper::JsAbort,
-                    vec![jsast::string("capacity overflow")],
+                    ShimHelper::CapOverflow,
+                    vec![],
                 ))],
             ),
             jsast::ret(jsast::new(jsast::id(self.ctor_name()), vec![])),
@@ -636,8 +636,8 @@ impl CollectionEmitter<'_, '_> {
                         ),
                         vec![jsast::expr_stmt(emit_rt_call(
                             self.helpers,
-                            ShimHelper::JsAbort,
-                            vec![jsast::string("capacity overflow")],
+                            ShimHelper::CapOverflow,
+                            vec![],
                         ))],
                     ),
                     jsast::ret_void(),
@@ -2172,8 +2172,8 @@ impl<'a, 'b> NestedStrEmitter<'a, 'b> {
                         ),
                         vec![jsast::expr_stmt(emit_rt_call(
                             self.helpers,
-                            ShimHelper::JsAbort,
-                            vec![jsast::string("capacity overflow")],
+                            ShimHelper::CapOverflow,
+                            vec![],
                         ))],
                     ),
                     jsast::ret(Self::new_carrier()),
@@ -2221,8 +2221,8 @@ impl<'a, 'b> NestedStrEmitter<'a, 'b> {
                         ),
                         vec![jsast::expr_stmt(emit_rt_call(
                             self.helpers,
-                            ShimHelper::JsAbort,
-                            vec![jsast::string("capacity overflow")],
+                            ShimHelper::CapOverflow,
+                            vec![],
                         ))],
                     ),
                     jsast::ret_void(),

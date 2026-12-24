@@ -458,12 +458,43 @@ globalThis.__rt.slice_sort_val = (buf, off, len, isLess, cmpFn) => {
 // references directly to `cmpFn` with zero slot wrapper allocations.
 globalThis.__rt.slice_sort_ind = (buf, off, len, isLess, cmpFn) => {
   if (len < 2) return;
+  // Chunk reads alias their source slots. Compare the live views (including any
+  // interior mutations), then save the values before overwriting their storage.
+  // Follow only layers created by chunking or projecting POD fields as arrays.
+  // An array-valued reference inside a row must stay a reference.
+  let depth = 0;
+  if (globalThis.__rt._chunk_view_of !== null || globalThis.__rt._pod_view_of !== null) {
+    let storage = buf;
+    for (;;) {
+      const element = globalThis.__rt._element_view_of !== null
+        ? globalThis.__rt._element_view_of.get(storage) : undefined;
+      if (element !== undefined) storage = element.buf;
+      const chunk = globalThis.__rt._chunk_view_of !== null
+        ? globalThis.__rt._chunk_view_of.get(storage) : undefined;
+      if (chunk === undefined) break;
+      storage = chunk.buf;
+      depth++;
+    }
+    if (globalThis.__rt._pod_view_of !== null) {
+      const pod = globalThis.__rt._pod_view_of.get(storage);
+      if (pod !== undefined && pod.arrayRows === true) depth++;
+    }
+  }
+  function snapshot(row, levels) {
+    // A borrowed typed array may override slice() to return another view.
+    const copy = new Array(row.length);
+    for (let i = 0; i < copy.length; i++) {
+      copy[i] = levels === 1 ? row[i] : snapshot(row[i], levels - 1);
+    }
+    return copy;
+  }
   if (len === 2) {
     const v0 = buf[off];
     const v1 = buf[off + 1];
     if (cmpFn(isLess, v1, v0)) {
+      const saved = depth ? snapshot(v0, depth) : v0;
       buf[off] = v1;
-      buf[off + 1] = v0;
+      buf[off + 1] = saved;
       globalThis.__rt.sync_boxes(buf, off, 2);
     }
     return;
@@ -481,8 +512,9 @@ globalThis.__rt.slice_sort_ind = (buf, off, len, isLess, cmpFn) => {
             j--;
           }
           changed = true;
+          const saved = depth ? snapshot(vi, depth) : vi;
           for (let k = i; k > j + 1; k--) buf[k] = buf[k - 1];
-          buf[j + 1] = vi;
+          buf[j + 1] = saved;
         }
       }
     } finally {
@@ -541,6 +573,9 @@ globalThis.__rt.slice_sort_ind = (buf, off, len, isLess, cmpFn) => {
     b = t;
   }
   if (!changed) return;
+  if (depth) {
+    for (let i = 0; i < len; i++) a[i] = snapshot(a[i], depth);
+  }
   for (let i = 0; i < len; i++) buf[off + i] = a[i];
   globalThis.__rt.sync_boxes(buf, off, len);
 };

@@ -738,6 +738,7 @@ define_runtime_registry! {
         // -----------------------------------------------------------------------------------------
         // Catchable-throwing, callback-invoking, Proxy-constructing, and host/HostBox helpers
         // -----------------------------------------------------------------------------------------
+        CapOverflow => ("_cap_overflow", READ_WRITE_ALLOC_THROW.union(DIVERGE), false, arity!(0)),
         JsPanicError => ("js_panic_error", WRITE_ALLOC_THROW, false, arity!(1)),
         JsCatchUnwind => ("js_catch_unwind", READ_WRITE_THROW, false, arity!(2)),
         BstrUtf8Bytes => ("bstr_utf8_bytes", READ_ALLOC_THROW, false, arity!(1)),
@@ -1396,6 +1397,8 @@ mod tests {
         assert!(ShimHelper::AllocError.effects().diverges());
         assert!(ShimHelper::JsAbort.effects().diverges());
         assert!(!ShimHelper::JsAbort.effects().may_throw());
+        assert!(ShimHelper::CapOverflow.effects().may_throw());
+        assert!(ShimHelper::CapOverflow.effects().diverges());
         assert!(ShimHelper::JsPanicError.effects().may_throw());
         assert!(!ShimHelper::Sfp.effects().is_pure());
         assert!(!ShimHelper::Sfp.effects().may_throw());

@@ -1068,7 +1068,6 @@ impl<'a> JsCx<'a> {
         let owned_slot = !is_union_agg_step;
         let parent_needs_bo0 = field_offset == 0
             && owned_slot
-            && table.is_indirect(field_ty)
             && field_descriptors(table, parent_peeled, state.variant)
                 .is_some_and(|fs| fs.len() == 1 || fs.iter().any(|f| f.offset > 0));
         state.meta = if owned_slot || is_smi || parent_slot.is_some() {

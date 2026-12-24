@@ -451,12 +451,9 @@ globalThis.__rt.unwindow_slice = (p, len) => {
 // chunk_slice(p, len, width): `from_raw_parts` where the element of the slice
 // is itself an array -- `as_chunks::<width>()`, and the tail of `align_to`.
 //
-// Whether that is expressible is a property of the buffer, not of the type, so
-// it is asked here. A plain slot into a buffer whose elements really are those
-// arrays rebuilds into a slice over them, unchanged. A window slot spans `width`
-// consecutive elements of a flat buffer, and a plain slot over bare elements
-// holds no arrays at all: neither buffer has a place holding a chunk, so there
-// is nothing for the slice to name and throwing is the honest answer.
+// A plain slot names a whole array, even an uninitialized slot in a fixed
+// [MaybeUninit<[E; N]>; M]. A window instead spans `width` consecutive elements
+// of flat storage. Raw heap storage can also be flat before its first write.
 globalThis.__rt._chunk_views = null;
 globalThis.__rt._chunk_view_of = null;
 
@@ -506,6 +503,15 @@ globalThis.__rt.chunk_slice = (p, len, width) => {
     const isTyped = ArrayBuffer.isView(srcBuf) && !(srcBuf instanceof DataView);
     const isArr = !isTyped && Array.isArray(srcBuf);
     const srcBlk = isArr ? globalThis.__rt._blk_get(srcBuf) : undefined;
+    // Resolve the allocation before deciding whether an empty slot holds a
+    // whole array. A retyped block with aggregate clone glue has element slots,
+    // while a view into spare raw heap capacity still has flat storage.
+    if (p.$w === undefined && isArr &&
+        (srcBlk === undefined || (srcBlk.typed === srcBuf && srcBlk.cl !== undefined)) &&
+        Number.isInteger(p.$o) && p.$o >= 0 && p.$o + len <= p.$b.length &&
+        p.$b[p.$o] === undefined) {
+      return { $b: p.$b, $o: p.$o, $l: len };
+    }
     const arrValid = isArr && (srcBlk === undefined || srcBlk.typed === undefined || srcBlk.typed === srcBuf);
     if ((isTyped || arrValid) && typeof baseOff === "number" && baseOff >= 0 && baseOff + len * width <= srcBuf.length) {
       if (len === 0 && !isTyped && srcBuf.length === 0) {

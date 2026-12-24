@@ -33,22 +33,34 @@ use crate::opt::memo_slots::{call_host_intrinsic, is_memo_cache_alloc};
 // Shared React descriptor & type classifiers
 // =================================================================================================
 
-/// Returns `true` if `op` is the compile-time `mires.host.nomemo` opt-out marker emitted by
-/// `mires_react::__private::mark_no_memo()` (`mires::__mires_no_memo_marker()`).
-pub(super) fn is_no_memo_marker_op(op: &Op, interns: &Interns) -> bool {
-    if call_host_intrinsic(op, interns) == Some(HostIntrinsic::NoMemo) {
-        return true;
-    }
+fn is_unit(ty: TypeId, interns: &Interns) -> bool {
     matches!(
-        &op.kind,
-        OpKind::Host {
-            payload: HostPayload::Marker { section, .. },
-            ..
-        } if interns
-            .str(*section)
-            .and_then(HostIntrinsic::from_section)
-            == Some(HostIntrinsic::NoMemo)
+        interns.types.get(ty).map(|desc| &desc.kind),
+        Some(TypeKind::Tuple(fields)) if fields.is_empty()
     )
+}
+
+/// Only the typed, zero-argument host marker is erasable. An ordinary function may have
+/// a matching link name, and a non-unit result cannot be replaced by a marker.
+pub(super) fn is_no_memo_marker_op(func: &Func, op: &Op, interns: &Interns) -> bool {
+    let (OpKind::Call {
+        semantic: CallSemantic::Host(HostPayload::Marker { section, .. }),
+        args,
+        ..
+    }
+    | OpKind::Host {
+        payload: HostPayload::Marker { section, .. },
+        args,
+    }) = &op.kind
+    else {
+        return false;
+    };
+    args.is_empty()
+        && interns.str(*section).and_then(HostIntrinsic::from_section)
+            == Some(HostIntrinsic::NoMemo)
+        && op
+            .result
+            .is_none_or(|v| is_unit(func.values[v].ty, interns))
 }
 
 /// Returns `true` if `func` is a zero-parameter wrapper whose sole effect is executing a
@@ -59,18 +71,25 @@ pub(super) fn is_no_memo_marker_op(op: &Op, interns: &Interns) -> bool {
 /// even when the inliner has not run (e.g. `release-fast`), without ever propagating `no_memo`
 /// from an ordinary `#[component(no_memo)]` child component to its parent.
 pub(super) fn is_pure_no_memo_marker_fn(func: &Func, interns: &Interns) -> bool {
-    if !func.params().is_empty() {
+    if !func.params().is_empty()
+        || !func.sig.arguments.is_empty()
+        || !is_unit(func.sig.result, interns)
+    {
         return false;
     }
+    // Erasing a call must preserve termination, even when the caller ignores its result.
+    // Follow only unconditional edges. More steps than blocks would revisit a block.
+    let mut next = RBlockId(0);
     let mut saw_marker = false;
-    for block in &func.blocks {
-        for op in block.all_ops() {
-            if is_no_memo_marker_op(op, interns) {
+    for _ in 0..func.blocks.len() {
+        let block = &func.blocks[next];
+        for op in &block.plain_ops {
+            if is_no_memo_marker_op(func, op, interns) {
                 saw_marker = true;
                 continue;
             }
             match &op.kind {
-                OpKind::Const(_)
+                OpKind::Const(ConstTree::Unit)
                 | OpKind::Copy(_)
                 | OpKind::Move(_)
                 | OpKind::CellLoad(_)
@@ -79,12 +98,18 @@ pub(super) fn is_pure_no_memo_marker_fn(func: &Func, interns: &Interns) -> bool 
                 _ => return false,
             }
         }
+        match &block.term {
+            RTerm::Return(_) => return saw_marker,
+            RTerm::Goto(target) => next = target.block,
+            _ => return false,
+        }
     }
-    saw_marker
+    false
 }
 
 /// Returns `true` if `op` is a direct call to a pure `no_memo` marker wrapper function.
 pub(super) fn is_no_memo_marker_wrapper_call(
+    func: &Func,
     op: &Op,
     interns: &Interns,
     wrappers: &BTreeSet<JsName>,
@@ -97,8 +122,11 @@ pub(super) fn is_no_memo_marker_wrapper_call(
         OpKind::Call {
             callee: RCallee::Direct { link_name, .. },
             semantic: CallSemantic::Ordinary,
+            args,
             ..
-        } if interns.str(*link_name).is_some_and(|s| wrappers.contains(s))
+        } if args.is_empty()
+            && interns.str(*link_name).is_some_and(|s| wrappers.contains(s))
+            && op.result.is_none_or(|v| is_unit(func.values[v].ty, interns))
     )
 }
 

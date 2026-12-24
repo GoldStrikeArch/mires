@@ -828,7 +828,7 @@ pub struct NativeMapOp {
 
 impl NativeMapOp {
     #[inline]
-    pub const fn may_abort(&self) -> bool {
+    pub const fn may_panic(&self) -> bool {
         self.meta.checks_hash_capacity
             && matches!(
                 self.action,

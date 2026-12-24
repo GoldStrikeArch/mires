@@ -1,15 +1,14 @@
 #!/usr/bin/env bash
 # Runs every test natively and through Mires and compares results and output.
-# Usage: run.sh [--open] [profile...]   (default: release-speed release-size dev)
-#   --open  require exactly the known failures and their passing controls in each profile
+# Usage: run.sh [--regressions] [profile...]   (default: release-speed release-size dev)
+#   --regressions  run just the compiler regressions and the no_memo probe
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../../../.." && pwd)"
-open=0
-if [ "${1:-}" = "--open" ]; then
-	open=1
-	shift
-fi
+case "${1:-}" in
+	--regressions|--open) regressions=1; shift ;;
+	*) regressions=0 ;;
+esac
 [ $# -gt 0 ] || set -- release-speed release-size dev
 unset CARGO_INCREMENTAL
 compiler="$repo/target/release/cargo-mires"
@@ -23,11 +22,10 @@ for profile in "$@"; do
 	out="$repo/build/library-matrix/native-diff/$profile"
 	args=(test --manifest-path "$here/Cargo.toml" --mires-root "$repo" --profile "$profile"
 		--target-dir "$out" --compare-stdout)
-	if [ "$open" = 0 ]; then
-		"$compiler" "${args[@]}"
-		continue
+	if [ "$regressions" = 1 ]; then
+		args+=(--test regressions)
 	fi
-	node "$here/check-open.mjs" "$profile" "$compiler" "${args[@]}" --test open_bugs -- --ignored
+	"$compiler" "${args[@]}"
 	"$compiler" build --manifest-path "$here/no-memo/Cargo.toml" --mires-root "$repo" \
 		--profile "$profile" --panic abort --ecma-target 2020 --runtime inline \
 		--out-dir "$out/no-memo/dist" --no-dts --no-source-map --target-dir "$out/no-memo/target"

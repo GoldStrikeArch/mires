@@ -161,7 +161,7 @@ fn scan_presence(
                     }
                     OpKind::Host { .. }
                         if !p.has(ReactMemoPresence::NO_MEMO_MARKER)
-                            && common::is_no_memo_marker_op(op, interns) =>
+                            && common::is_no_memo_marker_op(func, op, interns) =>
                     {
                         p.set(ReactMemoPresence::NO_MEMO_MARKER);
                     }

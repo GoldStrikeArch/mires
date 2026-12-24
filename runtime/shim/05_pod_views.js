@@ -2454,7 +2454,7 @@ globalThis.__rt.pod_byte_array_view = (p, size, dag, signed) => {
     },
   });
   views.set(cacheKey, view);
-  globalThis.__rt._pod_view_of.set(view, { buf: srcBuf });
+  globalThis.__rt._pod_view_of.set(view, { buf: srcBuf, arrayRows: true });
   return { $b: view, $o: off };
 };
 
@@ -3360,7 +3360,7 @@ globalThis.__rt.pod_elem_array_view = (p, count, dag) => {
     },
   });
   views.set(cacheKey, view);
-  globalThis.__rt._pod_view_of.set(view, { buf: srcBuf });
+  globalThis.__rt._pod_view_of.set(view, { buf: srcBuf, arrayRows: true });
   return { $b: view, $o: off };
 };
 

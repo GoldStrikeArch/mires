@@ -1085,7 +1085,7 @@ fn op_may_trap_or_diverge(
         | OpKind::VtableEq { .. }
         | OpKind::SpillRead(_)
         | OpKind::SpillWrite { .. } => false,
-        OpKind::NativeMap(m) => m.may_abort(),
+        OpKind::NativeMap(m) => m.may_panic(),
         OpKind::BorrowView { path, .. } | OpKind::RawView { path, .. } => path.iter().any(|step| {
             matches!(
                 step,

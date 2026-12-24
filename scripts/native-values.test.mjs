@@ -3977,3 +3977,91 @@ test("Track 2.1: adversarial in-place retyped fresh-alloc cases (CE 1-8) remain 
   assert.equal(rt.ptr_eq({ $b: s8.$b, $o: 8, $s: s8.$s }, { $b: a8.$b, $o: 8 }), true);
   rt.dealloc(a8, 16, 8);
 });
+
+test("indirect sort permutes live chunks without overwriting unread values", () => {
+  for (const len of [2, 3, 16, 17, 33, 60]) {
+    for (const width of [2, 4]) {
+      const rows = Array.from({ length: len }, (_, i) => [(len - i) % 5, i, i + 1, i + 2].slice(0, width));
+      const guard = Array(width).fill(255);
+      const expected = [guard, ...rows.slice().sort((a, b) => a[0] - b[0]), guard].flat();
+      const storage = [guard, ...rows, guard].flat();
+      for (const buf of [storage.slice(), Uint8Array.from(storage), Buffer.from(storage)]) {
+        const chunks = rt.chunk_slice({ $b: buf, $o: 0, $w: width }, len + 2, width);
+        const first = chunks.$b[1];
+        rt.slice_sort_ind(chunks.$b, 1, len, null, (_, a, b) => a[0] < b[0]);
+        assert.deepEqual(Array.from(buf), expected);
+        assert.equal(first, chunks.$b[1]);
+        assert.deepEqual(Array.from(first), expected.slice(width, 2 * width));
+      }
+    }
+  }
+});
+
+test("sorting POD array views moves fields without changing their backing objects", () => {
+  for (const [view, leaf] of [[rt.pod_byte_array_slice, 0], [rt.pod_elem_array_slice, 1]]) {
+    const rows = [{ a: 3, b: 30 }, { a: 1, b: 10 }, { a: 2, b: 20 }];
+    const first = rows[0];
+    const dag = [leaf, ["s", [], [0, "a", 0, 1], [1, "b", 0, 1]]];
+    const slice = view({ $b: rows, $o: 0, $l: 3 }, 2, dag);
+    rt.slice_sort_ind(slice.$b, 0, 3, null, (_, a, b) => a[0] < b[0]);
+    assert.equal(rows[0], first);
+    assert.deepEqual(rows, [{ a: 1, b: 10 }, { a: 2, b: 20 }, { a: 3, b: 30 }]);
+  }
+});
+
+test("nested chunks move through subslices without cloning reference elements", () => {
+  const refs = Array.from({ length: 20 }, (_, i) => [i]);
+  const data = refs.slice();
+  const pairs = rt.chunk_slice({ $b: data, $o: 0, $w: 2 }, 10, 2).$b;
+  const groups = rt.chunk_slice({ $b: pairs, $o: 0, $w: 2 }, 5, 2).$b;
+  const middle = rt._element_view(groups, 1, 3);
+  rt.slice_sort_ind(middle, 0, 3, null, (_, a, b) => a[0][0][0] > b[0][0][0]);
+  for (let i = 0; i < data.length; i++) {
+    const group = Math.floor(i / 4);
+    const src = group === 0 || group === 4 ? group : 4 - group;
+    assert.equal(data[i], refs[src * 4 + i % 4]);
+  }
+});
+
+test("chunk sort observes comparator writes and preserves them on unwind", () => {
+  for (const len of [2, 8, 30]) {
+    const data = Array.from({ length: len }, (_, i) => [len - i, 0]).flat();
+    const chunks = rt.chunk_slice({ $b: data, $o: 0, $w: 2 }, len, 2).$b;
+    assert.throws(() => rt.slice_sort_ind(chunks, 0, len, null, (_, a) => {
+      a[1] = 42;
+      throw new Error("stop");
+    }), /stop/);
+    assert.equal(data[3], 42);
+    rt.slice_sort_ind(chunks, 0, len, null, (_, a, b) => {
+      a[1] = a[0] + 1;
+      b[1] = b[0] + 1;
+      return a[0] < b[0];
+    });
+    assert.deepEqual(data, Array.from({ length: len }, (_, i) => [i + 1, i + 2]).flat());
+  }
+});
+
+test("uninitialized array slots keep their stride, explicit windows still span flat storage", () => {
+  const slots = new Array(11);
+  for (const len of [1, 5]) {
+    const slice = rt.chunk_slice({ $b: slots, $o: 2 }, len, 4);
+    assert.equal(slice.$b, slots);
+    assert.equal(slice.$o, 2);
+    assert.equal(slice.$l, len);
+  }
+  const flat = new Array(12);
+  rt.chunk_slice({ $b: flat, $o: 2, $w: 4 }, 2, 4).$b[1] = [1, 2, 3, 4];
+  assert.deepEqual(flat.slice(6, 10), [1, 2, 3, 4]);
+  const heap = rt.alloc(16, 1);
+  const spare = rt._element_view(heap.$b, 2, 12, 1);
+  rt.chunk_slice({ $b: spare, $o: 0 }, 3, 4).$b[1] = [9, 8, 7, 6];
+  assert.deepEqual(heap.$b.slice(6, 10), [9, 8, 7, 6]);
+  rt.chunk_slice(heap, 3, 4).$b[1] = [4, 3, 2, 1];
+  assert.deepEqual(heap.$b.slice(4, 8), [4, 3, 2, 1]);
+  rt.dealloc(heap, 16, 1);
+  const aggregate = rt.unscale(rt.alloc(12, 4), 4, () => [0, 0, 0, 0], row => row.slice());
+  assert.equal(rt.chunk_slice(aggregate, 3, 4).$b, aggregate.$b);
+  rt.dealloc(aggregate, 12, 4);
+  assert.throws(() => rt.chunk_slice({ $b: slots, $o: 0, $s: 4 }, 2, 4), /holds no/);
+  assert.throws(() => rt.chunk_slice({ $b: slots, $o: 9 }, 3, 4), /holds no/);
+});

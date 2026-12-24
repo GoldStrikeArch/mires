@@ -310,7 +310,7 @@ pub struct EffectsOptions {
     /// Whether a custom or conflicting `#[global_allocator]` is present (so `Registry` alloc/free
     /// ops may call into unwinding `__rust_alloc` / `__rust_dealloc`).
     pub has_custom_allocator: bool,
-    /// Whether `OpKind::Assert` can trigger a catchable unwind (rather than aborting).
+    /// Whether assertions and capacity checks can trigger a catchable unwind.
     pub has_unwinding_panic: bool,
 }
 
@@ -501,7 +501,7 @@ struct Cx<'a> {
     /// Whether a custom or conflicting `#[global_allocator]` is present (so `Registry` alloc/free
     /// ops may call into unwinding `__rust_alloc` / `__rust_dealloc`).
     has_custom_allocator: bool,
-    /// Whether `OpKind::Assert` can trigger a catchable unwind (rather than aborting).
+    /// Whether assertions and capacity checks can trigger a catchable unwind.
     has_unwinding_panic: bool,
 }
 
@@ -1092,6 +1092,14 @@ impl Facts {
         self.summary.purity = self.summary.purity.max(purity);
     }
 
+    fn record_panic(&mut self, scan: &EffectScanCx<'_>) {
+        if scan.cx.has_unwinding_panic {
+            self.summary.may_unwind = true;
+        } else {
+            self.summary.may_abort = true;
+        }
+    }
+
     fn opaque(&mut self) {
         self.purity(Purity::Effect);
         self.summary.may_unwind = true;
@@ -1115,18 +1123,12 @@ impl Facts {
                     self.purity(Purity::Effect);
                 }
             }
-            OpKind::Assert { .. } => {
-                if scan.cx.has_unwinding_panic {
-                    self.summary.may_unwind = true;
-                } else {
-                    self.summary.may_abort = true;
-                }
-            }
+            OpKind::Assert { .. } => self.record_panic(scan),
             OpKind::SpillRead(_) => self.purity(Purity::Read),
             OpKind::SpillWrite { .. } => self.purity(Purity::Effect),
             OpKind::NativeMap(op) => {
-                if op.may_abort() {
-                    self.summary.may_abort = true;
+                if op.may_panic() {
+                    self.record_panic(scan);
                 }
                 if op.action.is_pure_no_heap() || op.action.is_alloc() {
                     // Pure computation or fresh frame-local collection allocation.
@@ -2452,6 +2454,81 @@ mod tests {
                 .as_summary()
                 .may_unwind
         );
+    }
+
+    #[test]
+    fn native_map_capacity_effects_agree_with_invoke_pruning() {
+        use crate::jir::repr::{NativeMapAction, NativeMapMeta, NativeMapOp, NativeMapStorage};
+        use crate::opt::prune_invoke::{classify_op_throw, DirectThrowReason, OpThrow};
+
+        let mut prog = Prog::new();
+        for (name, checks_hash_capacity) in [("new", true), ("reserve", true), ("safe", false)] {
+            let mut b = FuncBuilder::new(id(1), sig(2));
+            let map = b.param(TY, O);
+            let cap = b.param(TY, O);
+            let meta = NativeMapMeta {
+                map_ty: TY,
+                key_ty: TY,
+                storage: NativeMapStorage::JsSet,
+                checks_hash_capacity,
+            };
+            let result = if name == "reserve" {
+                let action = NativeMapAction::Reserve {
+                    map,
+                    additional: cap,
+                };
+                b.effect(
+                    FuncBuilder::ENTRY,
+                    OpKind::NativeMap(Box::new(NativeMapOp { meta, action })),
+                    O,
+                );
+                None
+            } else {
+                let action = NativeMapAction::WithCapacity { cap };
+                Some(b.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::NativeMap(Box::new(NativeMapOp { meta, action })),
+                    TY,
+                    O,
+                ))
+            };
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(result));
+            prog.add(name, b.finish());
+        }
+        let interns = prog
+            .funcs
+            .keys()
+            .map(|name| (name.clone(), &prog.interns))
+            .collect();
+        let graph = prog.graph();
+        for has_unwinding_panic in [true, false] {
+            let summaries = compute_with_options(
+                &prog.funcs,
+                &interns,
+                &graph,
+                EffectsOptions {
+                    has_custom_allocator: false,
+                    has_unwinding_panic,
+                },
+            );
+            for (name, func) in &prog.funcs {
+                let checked = name.as_str() != "safe";
+                let summary = summaries.get(name).unwrap().as_summary();
+                assert_eq!(summary.may_unwind, checked && has_unwinding_panic);
+                assert_eq!(summary.may_abort, checked && !has_unwinding_panic);
+                let func = func.as_ref().unwrap();
+                let op = &func.blocks[FuncBuilder::ENTRY].plain_ops[0];
+                let throw = classify_op_throw(func, op, &prog.interns, || has_unwinding_panic);
+                assert_eq!(
+                    throw,
+                    if summary.may_unwind {
+                        OpThrow::DirectThrow(DirectThrowReason::CapacityOverflow)
+                    } else {
+                        OpThrow::CannotThrow
+                    }
+                );
+            }
+        }
     }
 
     #[test]

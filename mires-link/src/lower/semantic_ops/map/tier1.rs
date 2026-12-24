@@ -1855,8 +1855,8 @@ pub(super) fn emit_tier1_i64_op(
                     ),
                     vec![jsast::expr_stmt(emit_rt_call(
                         helpers,
-                        ShimHelper::JsAbort,
-                        vec![jsast::string("capacity overflow")],
+                        ShimHelper::CapOverflow,
+                        vec![],
                     ))],
                 ),
                 jsast::let_("$cap", jsast::num(8)),
@@ -2040,8 +2040,8 @@ pub(super) fn emit_tier1_i64_op(
                 jsast::binary(BinOp::Gt, jsast::id("$tot"), jsast::num(HASH_MAX_ITEMS_32)),
                 vec![jsast::expr_stmt(emit_rt_call(
                     helpers,
-                    ShimHelper::JsAbort,
-                    vec![jsast::string("capacity overflow")],
+                    ShimHelper::CapOverflow,
+                    vec![],
                 ))],
             ));
             stmts.push(jsast::const_(

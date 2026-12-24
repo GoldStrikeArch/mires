@@ -321,6 +321,7 @@ pub(crate) enum DirectThrowReason<'a> {
     NonSysrootRuntime(&'a str),
     ThrowingSysrootRuntime(&'a str),
     UnwindingAssert,
+    CapacityOverflow,
 }
 
 impl fmt::Display for DirectThrowReason<'_> {
@@ -356,6 +357,7 @@ impl fmt::Display for DirectThrowReason<'_> {
             Self::ThrowingSysrootRuntime(m) => {
                 write!(f, "sysroot runtime member `{m}` may throw")
             }
+            Self::CapacityOverflow => f.write_str("capacity overflow may unwind"),
             Self::UnwindingAssert => f.write_str("assert may throw catchable panic"),
         }
     }
@@ -533,6 +535,13 @@ pub(crate) fn classify_op_throw<'a>(
                 RCallee::Indirect { signature, .. } => OpThrow::IndirectCall {
                     signature: *signature,
                 },
+            }
+        }
+        OpKind::NativeMap(map) if map.may_panic() => {
+            if has_unwinding_panic() {
+                OpThrow::DirectThrow(DirectThrowReason::CapacityOverflow)
+            } else {
+                OpThrow::CannotThrow
             }
         }
         OpKind::Assert { .. } => {

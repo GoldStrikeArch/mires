@@ -1987,8 +1987,8 @@ globalThis.__rt.offset_from = (a, b, es) => {
 //
 // A pointer that is an object is one of two things, and only one of them is a
 // slot. A reference to an aggregate IS that aggregate, and two of those are
-// equal exactly when `===` said so -- which is why a `buf` has to be there
-// before the fields are compared. Without that test two unrelated records
+// usually distinct unless one is an offset-zero subobject of the other.
+// Only compare slot fields when a buffer is present. Otherwise two unrelated records
 // compare `undefined` against `undefined` three times and every pair of them is
 // equal: `Rc::ptr_eq` on two separate allocations answered true, because
 // `ptr::addr_eq` casts both to `*const ()` and a cast to a zero sized pointee is
@@ -2006,11 +2006,7 @@ globalThis.__rt.ptr_eq = (a, b) => {
     const ab = a.$b;
     if (ab === b.$b) {
       if (ab === undefined) {
-        if (
-          !("$b" in a) && !("$b" in b) &&
-          (globalThis.__rt._element_view_of === null || !_has_views ||
-            (a[globalThis.__rt._view_sym] === undefined && b[globalThis.__rt._view_sym] === undefined))
-        ) return false;
+        if (!("$b" in a) && !("$b" in b)) return _ptr_eq_bare(a, b);
       } else if (
         ab !== null && (typeof ab === "object" || typeof ab === "string") &&
         a.$s === b.$s && a.$w === b.$w && a.$es === b.$es
@@ -2041,6 +2037,36 @@ globalThis.__rt.ptr_eq = (a, b) => {
   }
   return _ptr_eq_slow(a, b);
 };
+function _ptr_eq_bare(a, b) {
+  if (globalThis.__rt._boxes !== null) {
+    // Erasure exposes a held object. Follow live owned fields only.
+    // Rust by-value containment is acyclic, but host objects needn't be.
+    const prefixRoot = (value) => {
+      let seen;
+      for (;;) {
+        const slot = globalThis.__rt._boxes.get(value);
+        if (slot === undefined || slot.$f !== 1 || slot.$bo !== 0 ||
+            slot.$b[slot.$o] !== value) return value;
+        if (seen === undefined) seen = new Set();
+        if (seen.has(value)) return undefined;
+        seen.add(value);
+        value = slot.$b;
+      }
+    };
+    const root = prefixRoot(a);
+    if (root !== undefined && root === prefixRoot(b)) return true;
+  }
+  if (globalThis.__rt._element_view_of === null) return false;
+  const aEv = globalThis.__rt._element_view_of.get(a);
+  const bEv = globalThis.__rt._element_view_of.get(b);
+  if (aEv === undefined && bEv === undefined) return false;
+  if (aEv !== undefined && bEv !== undefined) {
+    return aEv.buf === bEv.buf && aEv.off === bEv.off;
+  }
+  const ev = aEv !== undefined ? aEv : bEv;
+  const other = aEv !== undefined ? b : a;
+  return ev.buf === other && ev.off === 0;
+}
 function _ptr_eq_slow(a, b) {
   if (typeof a === "number" && globalThis.__rt._live_addrs !== null && a >= 4096) {
     a = globalThis.__rt.resolve_addr(a);
@@ -2131,6 +2157,7 @@ function _ptr_eq_slow(a, b) {
           if (pv.bo !== undefined) {
             o = (inB ? o : (es !== undefined ? o * es : o)) + pv.bo;
             inB = true;
+            hasBo = true;
             key = pv.key;
           } else if (pv.key !== undefined) {
             key = pv.key;
@@ -2400,18 +2427,7 @@ function _ptr_eq_slow(a, b) {
   let l = a, r = b;
   const aSlot = "$b" in l;
   const bSlot = "$b" in r;
-  if (!aSlot && !bSlot) {
-    if (globalThis.__rt._element_view_of === null) return false;
-    const aEv = globalThis.__rt._element_view_of.get(l);
-    const bEv = globalThis.__rt._element_view_of.get(r);
-    if (aEv === undefined && bEv === undefined) return false;
-    if (aEv !== undefined && bEv !== undefined) {
-      return aEv.buf === bEv.buf && aEv.off === bEv.off;
-    }
-    const ev = aEv !== undefined ? aEv : bEv;
-    const other = aEv !== undefined ? r : l;
-    return ev.buf === other && ev.off === 0;
-  }
+  if (!aSlot && !bSlot) return _ptr_eq_bare(l, r);
   const resolveBare = (bare, other) => {
     let op = other;
     while (op.$pr !== undefined) op = op.$pr;
@@ -2431,19 +2447,22 @@ function _ptr_eq_slow(a, b) {
         return block !== undefined && block.es > 1 ? { $b: slot.$b, $o: slot.$o, $es: block.es } : slot;
       }
     }
-    return bare;
+    // A bare aggregate may have no box at all. Only a known layout offset
+    // can identify a projection with its parent: a named slot also defaults
+    // to offset zero when the actual field offset is unknown.
+    const field = unwrapSide(other);
+    return field.hasBo && field.b === bare && (field.o >>> 0) === 0;
   };
   if (!aSlot) {
     const res = resolveBare(l, r);
-    if (res === true) return true;
+    if (typeof res === "boolean") return res;
     l = res;
   }
   if (!bSlot) {
     const res = resolveBare(r, l);
-    if (res === true) return true;
+    if (typeof res === "boolean") return res;
     r = res;
   }
-  if (!("$b" in l) || !("$b" in r)) return false;
   const ls = unwrapSide(l);
   const rs = unwrapSide(r);
   const la = bareAddr(ls);
@@ -2506,8 +2525,9 @@ function _ptr_eq_slow(a, b) {
   const rb = rs.b, ro = rs.o, rKey = rs.key, rInB = rs.inB, rHasBo = rs.hasBo, rEs = rs.es, rEvEs = rs.evEs, rFlat = rs.flat, rPev = rs.pev, rPevOff = rs.pevOff;
   if (lb === rb && typeof lb !== "number" && (lKey === rKey || (lHasBo && rHasBo) || (lHasBo && rKey === undefined) || (rHasBo && lKey === undefined))) {
     if (lKey !== undefined && lKey === rKey) {
-      if (lHasBo && !rHasBo && !rInB && ro === 0 && l.$s === undefined) return true;
-      if (rHasBo && !lHasBo && !lInB && lo === 0 && r.$s === undefined) return true;
+      // A matching key names the start of the field, not every element of its view.
+      if (lHasBo && !rHasBo && !rInB && ro === 0 && l.$s === undefined) return lPevOff === 0;
+      if (rHasBo && !lHasBo && !lInB && lo === 0 && r.$s === undefined) return rPevOff === 0;
     }
     if (lInB && rInB) return (lo >>> 0) === (ro >>> 0);
     if (!lInB && !rInB) return lo * rFlat === ro * lFlat;
@@ -4532,12 +4552,9 @@ globalThis.__rt.unwindow_slice = (p, len) => {
 // chunk_slice(p, len, width): `from_raw_parts` where the element of the slice
 // is itself an array -- `as_chunks::<width>()`, and the tail of `align_to`.
 //
-// Whether that is expressible is a property of the buffer, not of the type, so
-// it is asked here. A plain slot into a buffer whose elements really are those
-// arrays rebuilds into a slice over them, unchanged. A window slot spans `width`
-// consecutive elements of a flat buffer, and a plain slot over bare elements
-// holds no arrays at all: neither buffer has a place holding a chunk, so there
-// is nothing for the slice to name and throwing is the honest answer.
+// A plain slot names a whole array, even an uninitialized slot in a fixed
+// [MaybeUninit<[E; N]>; M]. A window instead spans `width` consecutive elements
+// of flat storage. Raw heap storage can also be flat before its first write.
 globalThis.__rt._chunk_views = null;
 globalThis.__rt._chunk_view_of = null;
 
@@ -4587,6 +4604,15 @@ globalThis.__rt.chunk_slice = (p, len, width) => {
     const isTyped = ArrayBuffer.isView(srcBuf) && !(srcBuf instanceof DataView);
     const isArr = !isTyped && Array.isArray(srcBuf);
     const srcBlk = isArr ? globalThis.__rt._blk_get(srcBuf) : undefined;
+    // Resolve the allocation before deciding whether an empty slot holds a
+    // whole array. A retyped block with aggregate clone glue has element slots,
+    // while a view into spare raw heap capacity still has flat storage.
+    if (p.$w === undefined && isArr &&
+        (srcBlk === undefined || (srcBlk.typed === srcBuf && srcBlk.cl !== undefined)) &&
+        Number.isInteger(p.$o) && p.$o >= 0 && p.$o + len <= p.$b.length &&
+        p.$b[p.$o] === undefined) {
+      return { $b: p.$b, $o: p.$o, $l: len };
+    }
     const arrValid = isArr && (srcBlk === undefined || srcBlk.typed === undefined || srcBlk.typed === srcBuf);
     if ((isTyped || arrValid) && typeof baseOff === "number" && baseOff >= 0 && baseOff + len * width <= srcBuf.length) {
       if (len === 0 && !isTyped && srcBuf.length === 0) {
@@ -8947,7 +8973,7 @@ globalThis.__rt.pod_byte_array_view = (p, size, dag, signed) => {
     },
   });
   views.set(cacheKey, view);
-  globalThis.__rt._pod_view_of.set(view, { buf: srcBuf });
+  globalThis.__rt._pod_view_of.set(view, { buf: srcBuf, arrayRows: true });
   return { $b: view, $o: off };
 };
 
@@ -9853,7 +9879,7 @@ globalThis.__rt.pod_elem_array_view = (p, count, dag) => {
     },
   });
   views.set(cacheKey, view);
-  globalThis.__rt._pod_view_of.set(view, { buf: srcBuf });
+  globalThis.__rt._pod_view_of.set(view, { buf: srcBuf, arrayRows: true });
   return { $b: view, $o: off };
 };
 
@@ -15746,12 +15772,43 @@ globalThis.__rt.slice_sort_val = (buf, off, len, isLess, cmpFn) => {
 // references directly to `cmpFn` with zero slot wrapper allocations.
 globalThis.__rt.slice_sort_ind = (buf, off, len, isLess, cmpFn) => {
   if (len < 2) return;
+  // Chunk reads alias their source slots. Compare the live views (including any
+  // interior mutations), then save the values before overwriting their storage.
+  // Follow only layers created by chunking or projecting POD fields as arrays.
+  // An array-valued reference inside a row must stay a reference.
+  let depth = 0;
+  if (globalThis.__rt._chunk_view_of !== null || globalThis.__rt._pod_view_of !== null) {
+    let storage = buf;
+    for (;;) {
+      const element = globalThis.__rt._element_view_of !== null
+        ? globalThis.__rt._element_view_of.get(storage) : undefined;
+      if (element !== undefined) storage = element.buf;
+      const chunk = globalThis.__rt._chunk_view_of !== null
+        ? globalThis.__rt._chunk_view_of.get(storage) : undefined;
+      if (chunk === undefined) break;
+      storage = chunk.buf;
+      depth++;
+    }
+    if (globalThis.__rt._pod_view_of !== null) {
+      const pod = globalThis.__rt._pod_view_of.get(storage);
+      if (pod !== undefined && pod.arrayRows === true) depth++;
+    }
+  }
+  function snapshot(row, levels) {
+    // A borrowed typed array may override slice() to return another view.
+    const copy = new Array(row.length);
+    for (let i = 0; i < copy.length; i++) {
+      copy[i] = levels === 1 ? row[i] : snapshot(row[i], levels - 1);
+    }
+    return copy;
+  }
   if (len === 2) {
     const v0 = buf[off];
     const v1 = buf[off + 1];
     if (cmpFn(isLess, v1, v0)) {
+      const saved = depth ? snapshot(v0, depth) : v0;
       buf[off] = v1;
-      buf[off + 1] = v0;
+      buf[off + 1] = saved;
       globalThis.__rt.sync_boxes(buf, off, 2);
     }
     return;
@@ -15769,8 +15826,9 @@ globalThis.__rt.slice_sort_ind = (buf, off, len, isLess, cmpFn) => {
             j--;
           }
           changed = true;
+          const saved = depth ? snapshot(vi, depth) : vi;
           for (let k = i; k > j + 1; k--) buf[k] = buf[k - 1];
-          buf[j + 1] = vi;
+          buf[j + 1] = saved;
         }
       }
     } finally {
@@ -15829,6 +15887,9 @@ globalThis.__rt.slice_sort_ind = (buf, off, len, isLess, cmpFn) => {
     b = t;
   }
   if (!changed) return;
+  if (depth) {
+    for (let i = 0; i < len; i++) a[i] = snapshot(a[i], depth);
+  }
   for (let i = 0; i < len; i++) buf[off + i] = a[i];
   globalThis.__rt.sync_boxes(buf, off, len);
 };

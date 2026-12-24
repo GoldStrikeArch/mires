@@ -85,9 +85,9 @@ pub struct FieldPlaceMeta {
     pub parent_size: u64,
     /// Whether this field requires explicit `$bo` address metadata even at `field_offset == 0`
     /// and `parent_size <= 16`: true for numeric tuple indexes (`$o: 0/1/...`, where numeric
-    /// indexing would otherwise be misinterpreted as array stride) or offset-0 indirect fields of
-    /// non-transparent structs/tuples needing explicit `$bo: 0` so `addr()` resolves against the
-    /// parent container instead of dereferencing `$f: 1`.
+    /// indexing would otherwise be misinterpreted as array stride) or offset-zero fields of
+    /// non-transparent aggregates. Pointer equality needs to distinguish a known zero byte
+    /// offset from a named field whose layout is unknown, even for scalar fields.
     pub needs_zero_offset_addr_meta: bool,
 }
 

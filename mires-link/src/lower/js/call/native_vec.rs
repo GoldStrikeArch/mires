@@ -340,6 +340,16 @@ impl JsCx<'_> {
             }
         }
 
+        // `resize` owns its fill value even when allocation fails before the first clone.
+        let drop_on_unwind = match &shrink_drop {
+            VecElemDrop::Active(action)
+                if self.plans.track_panic_unwind
+                    && matches!(&js_mode, Some(JsArrayResizeMode::FastCloneElem(_))) =>
+            {
+                Some(action)
+            }
+            _ => None,
+        };
         let mut setup = Vec::new();
         let v_expr = self.expr_of(*v_v)?;
         let v = self.bind_atom(&mut setup, v_expr).into_expr();
@@ -361,10 +371,7 @@ impl JsCx<'_> {
                             nl.clone(),
                             jsast::num(info.max_elems as f64),
                         ),
-                        vec![jsast::expr_stmt(call_rt(
-                            ShimHelper::JsAbort,
-                            vec![jsast::string("capacity overflow")],
-                        ))],
+                        vec![jsast::expr_stmt(call_rt(ShimHelper::CapOverflow, vec![]))],
                     ),
                     jsast::expr_stmt(jsast::compound_assign(
                         jsast::CompoundOp::Add,
@@ -433,16 +440,30 @@ impl JsCx<'_> {
                 // `HOLEY_ELEMENTS`.
                 let mode = js_mode.as_ref().expect("JsArray resize mode classified");
                 let needs_drop_val = matches!(mode, JsArrayResizeMode::FastCloneElem(_));
+                let overflow = if let Some(callee) = resize_fallback_callee
+                    .as_ref()
+                    .filter(|_| self.plans.track_panic_unwind && needs_drop_val)
+                {
+                    // ThinLTO may lack the element glue. Rust's resize landing pad owns the value.
+                    jsast::expr_stmt(jsast::call(
+                        jsast::id(callee.as_str()),
+                        vec![v.clone(), nl.clone(), val.clone()],
+                    ))
+                } else {
+                    self.wrap_unwind_elem_drop(
+                        &info,
+                        &val,
+                        drop_on_unwind,
+                        jsast::expr_stmt(call_rt(ShimHelper::CapOverflow, vec![])),
+                    )
+                };
                 let mut grow_body = vec![jsast::if_(
                     jsast::binary(
                         jsast::BinOp::Gt,
                         nl.clone(),
                         jsast::num(info.max_elems as f64),
                     ),
-                    vec![jsast::expr_stmt(call_rt(
-                        ShimHelper::JsAbort,
-                        vec![jsast::string("capacity overflow")],
-                    ))],
+                    vec![overflow],
                 )];
                 if let JsArrayResizeMode::FastCloneElem(clone_kind) = mode {
                     if !matches!(clone_kind, FastVecCloneElem::SliceOnly) {
@@ -523,7 +544,7 @@ impl JsCx<'_> {
                                 self.emit_standalone_elem_drop_stmts(&info, &val, action);
                             let mut stmts = Vec::new();
                             if self.plans.track_panic_unwind && val_may_unwind {
-                                stmts.push(self.wrap_insert_unwind_drop(
+                                stmts.push(self.wrap_unwind_elem_drop(
                                     &info,
                                     &val,
                                     Some(action),
@@ -638,17 +659,22 @@ impl JsCx<'_> {
                         nl.clone(),
                         jsast::member(jsast::member(v.clone(), "buf"), "length"),
                     ),
-                    vec![jsast::expr_stmt(call_rt(
-                        ShimHelper::NvReserveArr,
-                        vec![
-                            v.clone(),
-                            ol.clone(),
-                            jsast::binary(jsast::BinOp::Sub, nl.clone(), ol.clone()),
-                            jsast::num(info.min_cap as f64),
-                            Expr::Bool(false),
-                            jsast::num(info.max_elems as f64),
-                        ],
-                    ))],
+                    vec![self.wrap_unwind_elem_drop(
+                        &info,
+                        &val,
+                        drop_on_unwind,
+                        jsast::expr_stmt(call_rt(
+                            ShimHelper::NvReserveArr,
+                            vec![
+                                v.clone(),
+                                ol.clone(),
+                                jsast::binary(jsast::BinOp::Sub, nl.clone(), ol.clone()),
+                                jsast::num(info.min_cap as f64),
+                                Expr::Bool(false),
+                                jsast::num(info.max_elems as f64),
+                            ],
+                        )),
+                    )],
                 )];
                 if let JsArrayResizeMode::FastCloneElem(clone_kind) = mode {
                     if !matches!(clone_kind, FastVecCloneElem::SliceOnly) {
@@ -695,7 +721,7 @@ impl JsCx<'_> {
                                 self.emit_standalone_elem_drop_stmts(&info, &val, action);
                             let mut stmts = Vec::new();
                             if self.plans.track_panic_unwind && val_may_unwind {
-                                stmts.push(self.wrap_insert_unwind_drop(
+                                stmts.push(self.wrap_unwind_elem_drop(
                                     &info,
                                     &val,
                                     Some(action),
@@ -1697,7 +1723,7 @@ impl JsCx<'_> {
 
     /// Resolves the direct unflattened `Vec::insert` callee (plus optional `#[track_caller]`
     /// location argument) so a bare-array `Vec::insert` under `panic=unwind` with
-    /// `VecElemDrop::Unavailable` can delegate strictly the `index > len` OOB panic path to Rust's
+    /// `VecElemDrop::Unavailable` can delegate the bounds and capacity panic paths to Rust's
     /// unwind pad without ever mutating the bare array.
     fn resolve_direct_vec_insert_fallback_callee(
         &mut self,
@@ -2377,7 +2403,7 @@ impl JsCx<'_> {
         }
     }
 
-    fn wrap_insert_unwind_drop(
+    fn wrap_unwind_elem_drop(
         &mut self,
         info: &NativeVecInfo,
         val: &Expr,
@@ -2432,7 +2458,7 @@ impl JsCx<'_> {
 
     #[expect(
         clippy::too_many_lines,
-        reason = "exhaustive NativeVecStorage arms for Vec::insert with exact unwind-drop and bare OOB fallback"
+        reason = "exhaustive NativeVecStorage arms for Vec::insert with exact unwind-drop and bare panic fallback"
     )]
     fn lower_native_vec_insert(
         &mut self,
@@ -2445,9 +2471,9 @@ impl JsCx<'_> {
         };
         // Under `panic=abort` (`!track_panic_unwind`), panicking on `index > len` or capacity
         // overflow aborts without running destructors. Under `panic=unwind`, we must drop `val`
-        // before propagating the unwind error (or delegate the OOB panic branch to Rust's
+        // before propagating the unwind error (or delegate the panic branch to Rust's
         // `Vec::insert` unwind pad on a bare array when `drop_glue` is absent in ThinLTO).
-        let mut bare_oob_fallback: Option<(String, Option<Expr>)> = None;
+        let mut bare_panic_fallback: Option<(String, Option<Expr>)> = None;
         let drop_on_unwind = if !self.plans.track_panic_unwind {
             None
         } else {
@@ -2456,10 +2482,10 @@ impl JsCx<'_> {
                 VecElemDrop::Active(action) => Some(action),
                 VecElemDrop::Unavailable => {
                     if info.is_bare() {
-                        bare_oob_fallback =
+                        bare_panic_fallback =
                             self.resolve_direct_vec_insert_fallback_callee(op, args.len())?;
                     }
-                    if bare_oob_fallback.is_none() {
+                    if bare_panic_fallback.is_none() {
                         return Ok(None);
                     }
                     None
@@ -2475,7 +2501,7 @@ impl JsCx<'_> {
         let val = self.bind_temp_if_needed(val_expr, &mut setup);
         let (bl, l) = self.temp(info.len_expr(v.clone()));
         setup.push(bl);
-        let oob_stmt = if let Some((callee_name, loc_arg)) = bare_oob_fallback.as_ref() {
+        let oob_stmt = if let Some((callee_name, loc_arg)) = bare_panic_fallback.as_ref() {
             let mut fb_args = vec![v.clone(), idx.clone(), val.clone()];
             if let Some(loc) = loc_arg {
                 fb_args.push(loc.clone());
@@ -2493,17 +2519,17 @@ impl JsCx<'_> {
                     l.clone(),
                 ),
             )?;
-            self.wrap_insert_unwind_drop(info, &val, drop_on_unwind.as_ref(), oob_panic)
+            self.wrap_unwind_elem_drop(info, &val, drop_on_unwind.as_ref(), oob_panic)
         };
         setup.push(jsast::if_(
             jsast::binary(jsast::BinOp::Gt, idx.clone(), l.clone()),
-            vec![oob_stmt],
+            vec![oob_stmt.clone()],
         ));
         match info.storage {
             NativeVecStorage::Zst => {
-                let cap_panic = self.vec_panic_stmt(jsast::string("capacity overflow"));
+                let cap_panic = jsast::expr_stmt(call_rt(ShimHelper::CapOverflow, vec![]));
                 let cap_stmt =
-                    self.wrap_insert_unwind_drop(info, &val, drop_on_unwind.as_ref(), cap_panic);
+                    self.wrap_unwind_elem_drop(info, &val, drop_on_unwind.as_ref(), cap_panic);
                 setup.push(jsast::if_(
                     jsast::binary(jsast::BinOp::Ge, l.clone(), jsast::num(4_294_967_295.0)),
                     vec![cap_stmt],
@@ -2514,7 +2540,7 @@ impl JsCx<'_> {
                 ));
             }
             NativeVecStorage::TypedArray(kind) => {
-                let grow_stmt = self.wrap_insert_unwind_drop(
+                let grow_stmt = self.wrap_unwind_elem_drop(
                     info,
                     &val,
                     drop_on_unwind.as_ref(),
@@ -2561,14 +2587,12 @@ impl JsCx<'_> {
                 tracked,
                 ..
             } => {
-                let cap_stmt = if bare_oob_fallback.is_some() {
-                    jsast::expr_stmt(call_rt(
-                        ShimHelper::JsAbort,
-                        vec![jsast::string("capacity overflow")],
-                    ))
+                let cap_stmt = if bare_panic_fallback.is_some() {
+                    // Same original call, now with a valid index and a full vector.
+                    oob_stmt
                 } else {
-                    let cap_panic = self.vec_panic_stmt(jsast::string("capacity overflow"));
-                    self.wrap_insert_unwind_drop(info, &val, drop_on_unwind.as_ref(), cap_panic)
+                    let cap_panic = jsast::expr_stmt(call_rt(ShimHelper::CapOverflow, vec![]));
+                    self.wrap_unwind_elem_drop(info, &val, drop_on_unwind.as_ref(), cap_panic)
                 };
                 setup.push(jsast::if_(
                     jsast::binary(
@@ -2662,7 +2686,7 @@ impl JsCx<'_> {
                 tracked,
                 ..
             } => {
-                let grow_stmt = self.wrap_insert_unwind_drop(
+                let grow_stmt = self.wrap_unwind_elem_drop(
                     info,
                     &val,
                     drop_on_unwind.as_ref(),
@@ -3079,7 +3103,7 @@ impl JsCx<'_> {
                             jsast::binary(jsast::BinOp::Add, ol, sl.clone()),
                             jsast::num(info.max_elems as f64),
                         ),
-                        vec![self.vec_panic_stmt(jsast::string("capacity overflow"))],
+                        vec![jsast::expr_stmt(call_rt(ShimHelper::CapOverflow, vec![]))],
                     ),
                 ];
                 let b = if bare {
@@ -3306,7 +3330,7 @@ impl JsCx<'_> {
                             nl.clone(),
                             jsast::num(info.max_elems as f64),
                         ),
-                        vec![self.vec_panic_stmt(jsast::string("capacity overflow"))],
+                        vec![jsast::expr_stmt(call_rt(ShimHelper::CapOverflow, vec![]))],
                     ),
                     jsast::assign_stmt(jsast::AssignTarget::member(dst, "len"), nl),
                     jsast::assign_stmt(jsast::AssignTarget::member(src, "len"), jsast::num(0)),
@@ -3393,7 +3417,7 @@ impl JsCx<'_> {
                         jsast::binary(jsast::BinOp::Add, ol.clone(), sl.clone()),
                         jsast::num(info.max_elems as f64),
                     ),
-                    vec![self.vec_panic_stmt(jsast::string("capacity overflow"))],
+                    vec![jsast::expr_stmt(call_rt(ShimHelper::CapOverflow, vec![]))],
                 ),
             ];
             let db = if bare {
@@ -4252,10 +4276,7 @@ impl JsCx<'_> {
                 let cap = self.bind_atom(&mut setup, cap).into_expr();
                 setup.push(jsast::if_(
                     jsast::binary(jsast::BinOp::Gt, cap, jsast::num(info.max_elems as f64)),
-                    vec![jsast::expr_stmt(call_rt(
-                        ShimHelper::JsAbort,
-                        vec![jsast::string("capacity overflow")],
-                    ))],
+                    vec![jsast::expr_stmt(call_rt(ShimHelper::CapOverflow, vec![]))],
                 ));
                 Ok(Some(Lowered::Value(
                     setup,
@@ -4271,10 +4292,7 @@ impl JsCx<'_> {
                 let cap = self.bind_atom(&mut setup, cap).into_expr();
                 setup.push(jsast::if_(
                     jsast::binary(jsast::BinOp::Gt, cap, jsast::num(info.max_elems as f64)),
-                    vec![jsast::expr_stmt(call_rt(
-                        ShimHelper::JsAbort,
-                        vec![jsast::string("capacity overflow")],
-                    ))],
+                    vec![jsast::expr_stmt(call_rt(ShimHelper::CapOverflow, vec![]))],
                 ));
                 Ok(Some(Lowered::Value(
                     setup,
@@ -4475,7 +4493,7 @@ impl JsCx<'_> {
     ///
     /// Preserves exact IEEE-754 `-0.0` vs `+0.0` semantics (only `+0.0` / zero-bit scalars skip
     /// `.fill()`), left-to-right argument evaluation (`elem` before `n`), empty-vec sentinel on
-    /// `n === 0`, capacity overflow aborts on `n > max_elems`, and fails closed on indirect or
+    /// `n === 0`, capacity overflow panics on `n > max_elems`, and fails closed on indirect or
     /// droppable/clonable elements so object references can never alias across slots.
     fn lower_native_vec_from_elem(
         &mut self,
@@ -4683,10 +4701,7 @@ impl JsCx<'_> {
                             n_atom.clone(),
                             jsast::num(info.max_elems as f64),
                         ),
-                        vec![jsast::expr_stmt(call_rt(
-                            ShimHelper::JsAbort,
-                            vec![jsast::string("capacity overflow")],
-                        ))],
+                        vec![jsast::expr_stmt(call_rt(ShimHelper::CapOverflow, vec![]))],
                     ));
                     let b = self.emit_bare_packed_fill_loop(&mut setup, n_atom, val);
                     return Ok(Some(Lowered::Value(setup, b)));
@@ -4764,10 +4779,7 @@ impl JsCx<'_> {
                         n_atom.clone(),
                         jsast::num(info.max_elems as f64),
                     ),
-                    vec![jsast::expr_stmt(call_rt(
-                        ShimHelper::JsAbort,
-                        vec![jsast::string("capacity overflow")],
-                    ))],
+                    vec![jsast::expr_stmt(call_rt(ShimHelper::CapOverflow, vec![]))],
                 ));
                 Ok(Some(Lowered::Value(
                     setup,
@@ -4906,10 +4918,7 @@ impl JsCx<'_> {
                                 n_atom.clone(),
                                 jsast::num(info.max_elems as f64),
                             ),
-                            vec![jsast::expr_stmt(call_rt(
-                                ShimHelper::JsAbort,
-                                vec![jsast::string("capacity overflow")],
-                            ))],
+                            vec![jsast::expr_stmt(call_rt(ShimHelper::CapOverflow, vec![]))],
                         ));
                         let b = self.emit_bare_packed_fill_loop(&mut setup, n_atom, val);
                         return Ok(Some(Lowered::Value(setup, b)));
@@ -4923,10 +4932,7 @@ impl JsCx<'_> {
                             n_atom.clone(),
                             jsast::num(info.max_elems as f64),
                         ),
-                        vec![jsast::expr_stmt(call_rt(
-                            ShimHelper::JsAbort,
-                            vec![jsast::string("capacity overflow")],
-                        ))],
+                        vec![jsast::expr_stmt(call_rt(ShimHelper::CapOverflow, vec![]))],
                     ));
                     let (bb, b) = self.temp(jsast::array(Vec::new()));
                     let (bi, i_name) = self.temp_var(jsast::num(0));
@@ -5444,10 +5450,7 @@ impl JsCx<'_> {
                         jsast::binary(jsast::BinOp::Add, used, add),
                         jsast::num(limit),
                     ),
-                    vec![jsast::expr_stmt(call_rt(
-                        ShimHelper::JsAbort,
-                        vec![jsast::string("capacity overflow")],
-                    ))],
+                    vec![jsast::expr_stmt(call_rt(ShimHelper::CapOverflow, vec![]))],
                 ));
                 Ok(Some(Lowered::Done(setup)))
             }
@@ -5629,10 +5632,7 @@ impl JsCx<'_> {
                 };
                 Ok(Some(Lowered::Done(vec![jsast::if_(
                     jsast::binary(jsast::BinOp::Ge, info.len_expr(v), jsast::num(limit)),
-                    vec![jsast::expr_stmt(call_rt(
-                        ShimHelper::JsAbort,
-                        vec![jsast::string("capacity overflow")],
-                    ))],
+                    vec![jsast::expr_stmt(call_rt(ShimHelper::CapOverflow, vec![]))],
                 )])))
             }
             NativeVecStorage::TypedArray(kind) => {
@@ -5654,6 +5654,20 @@ impl JsCx<'_> {
                         jsast::num(info.max_elems as f64),
                     ],
                 ))])))
+            }
+        }
+    }
+
+    fn zst_push_overflow_stmt(&mut self, info: &NativeVecInfo) -> Option<Stmt> {
+        let overflow = jsast::expr_stmt(call_rt(ShimHelper::CapOverflow, vec![]));
+        if !self.plans.track_panic_unwind {
+            return Some(overflow);
+        }
+        match self.resolve_vec_elem_drop(info) {
+            VecElemDrop::Noop => Some(overflow),
+            VecElemDrop::Unavailable => None,
+            VecElemDrop::Active(action) => {
+                Some(self.wrap_unwind_elem_drop(info, &jsast::undefined(), Some(&action), overflow))
             }
         }
     }
@@ -5692,6 +5706,9 @@ impl JsCx<'_> {
                 if !jsast::is_droppable(&val_expr) {
                     setup.push(jsast::expr_stmt(val_expr));
                 }
+                let Some(overflow) = self.zst_push_overflow_stmt(info) else {
+                    return Ok(None);
+                };
                 let (bl, l) = self.temp(jsast::member(v.clone(), "len"));
                 setup.push(bl);
                 setup.push(jsast::if_(
@@ -5700,10 +5717,7 @@ impl JsCx<'_> {
                         l.clone(),
                         jsast::num(4_294_967_295.0),
                     ),
-                    vec![jsast::expr_stmt(call_rt(
-                        ShimHelper::JsAbort,
-                        vec![jsast::string("capacity overflow")],
-                    ))],
+                    vec![overflow],
                 ));
                 setup.push(jsast::assign_stmt(
                     jsast::AssignTarget::member(v, "len"),
@@ -11798,6 +11812,7 @@ assert.strictEqual(v7.buf.length, 1);
              Object.prototype.buf = ['POLLUTED'];\n\
              let unwindDepth = 0;\n\
              const __rt = {{\n\
+               _cap_overflow() {{ this.js_abort('capacity overflow'); }},\n\
                js_abort(msg) {{ const e = new Error('ABORT: ' + msg); e.__abort = true; throw e; }},\n\
                js_panic_error(msg) {{ return new Error('PANIC: ' + msg); }},\n\
                is_abort(e) {{ return !!(e && e.__abort); }},\n\
@@ -12940,6 +12955,7 @@ assert.strictEqual(v7.buf.length, 1);
              const fallbackLog = [];\n\
              const __rt = {{\n\
                js_abort: (m) => {{ const e = new Error('ABORT: ' + m); e._mires_abort = true; throw e; }},\n\
+               _cap_overflow() {{ this.js_panic_error('capacity overflow'); }},\n\
                js_panic_error: (m) => {{ throw new Error('PANIC: ' + m); }},\n\
                is_abort: (e) => !!(e && e._mires_abort),\n\
                unwind_enter: () => {{ unwindDepth++; }},\n\
@@ -13032,6 +13048,13 @@ assert.strictEqual(v7.buf.length, 1);
              assert.strictEqual(r_fill2.$rc, 0);\n\
              assert.strictEqual(r_sh.$rc, 0);\n\
              assert.deepStrictEqual(dropped, [11, 13]);\n\
+             dropped.length = 0;\n\
+             const full = {{ $rc: 1, v: {{ id: 14 }} }};\n\
+             assert.throws(() => cnt_resize_rc(vr, 0xffffffff, full), /PANIC: capacity overflow/);\n\
+             assert.strictEqual(full.$rc, 0);\n\
+             assert.deepStrictEqual(dropped, [14]);\n\
+             assert.deepStrictEqual(vr, [r_fill]);\n\
+             assert.strictEqual(unwindDepth, 0);\n\
              dropped.length = 0;\n\
              // Unwind double-panic abort when shrinking tail panics AND val drop also panics!\n\
              const p1 = {{ $rc: 1, v: {{ id: 91, panic: true }} }};\n\
@@ -14159,6 +14182,7 @@ assert.strictEqual(v7.buf.length, 1);
              const emptyAlign4 = Object.freeze([]);\n\
              const __rt = {{\n\
                _nv_ea: () => emptyAlign4,\n\
+               _cap_overflow() {{ this.js_abort('capacity overflow'); }},\n\
                js_abort(msg) {{ const e = new Error('ABORT: ' + msg); e.__abort = true; throw e; }},\n\
              }};\n\
              {js_clone_rc_bare}\n{js_clone_opt_bare}\n{js_clone_arc_unpacked}\n\
@@ -14474,6 +14498,7 @@ assert.strictEqual(v7.buf.length, 1);
             "'use strict';\n\
              const assert = require('node:assert/strict');\n\
              const __rt = {{\n\
+               _cap_overflow() {{ this.js_abort('capacity overflow'); }},\n\
                js_abort(msg) {{ throw new Error('ABORT: ' + msg); }},\n\
                nv_reserve_u32(v, len, add) {{ const nb = new Uint32Array(Math.max(len + add, v.buf.length * 2, 4)); nb.set(v.buf.subarray(0, len)); v.buf = nb; }},\n\
                nv_reserve_arr(v, len, add) {{ const cap = Math.max(len + add, v.buf.length * 2, 4); const nb = new Array(cap); for (let i = 0; i < len; i++) nb[i] = v.buf[i]; v.buf = nb; }},\n\

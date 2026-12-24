@@ -16,6 +16,56 @@ function runtime(code = source) {
 // `NonNull::new` on a fresh allocation, exactly as the emitted code spells it.
 const nonNull = (rt, p) => rt.addr(p, 1) >>> 0
 
+test('ptr_eq uses layout offsets for fields projected through a POD element view', () => {
+  for (const boxed of [false, true]) {
+    const rt = runtime()
+    const outer = { first: { x: 1, y: 2 }, second: { x: 1, y: 2 } }
+    const parent = boxed ? rt.erase_indirect(rt.box(outer), 16) : outer
+    const pair = [0, ['s', [], [0, 'x', 0, 1], [1, 'y', 0, 1]]]
+    const field = (name, offset) => ({ $b: outer, $o: name, $f: 1, $bo: offset })
+    const project = (p, i) => rt.erase(rt.pod_elem_view(p, 2, pair, i), 4, 'u32')
+    const first = project(field('first', 0), 0)
+    const next = project(field('first', 0), 1)
+    const second = project(field('second', 8), 0)
+    const check = (a, b, expected) => {
+      assert.equal(rt.ptr_eq(a, b), expected)
+      assert.equal(rt.ptr_eq(b, a), expected)
+    }
+    check(parent, first, true)
+    check(parent, next, false)
+    check(parent, second, false)
+    check(parent, field('first', undefined), false)
+    check({ ...outer }, first, false)
+    check(field('second', 8), second, true)
+    // The same field can be named by a slot lacking explicit layout metadata.
+    check(field('second', undefined), rt.erase(field('second', 8), 8), true)
+    check(field('first', undefined), first, true)
+    check(field('first', undefined), next, false)
+  }
+})
+
+test('ptr_eq follows live, owned, zero-offset fields after pointer erasure', () => {
+  const rt = runtime()
+  const outer = { first: { nested: { x: 1 } }, second: { nested: { x: 1 } } }
+  const first = rt._track_field(outer, 'first', 0, 8)
+  const nested = rt._track_field(first, 'nested', 0, 4)
+  const second = rt._track_field(outer, 'second', 4, 8)
+  assert.equal(rt.ptr_eq(outer, first), true)
+  assert.equal(rt.ptr_eq(nested, outer), true)
+  assert.equal(rt.ptr_eq(outer, second), false)
+  assert.equal(rt.ptr_eq(outer, { $b: outer, $o: 'first', $bo: 0 }), true)
+  const holder = { reference: nested }
+  assert.equal(rt.ptr_eq(holder, nested), false)
+  outer.first = { nested: { x: 1 } }
+  assert.equal(rt.ptr_eq(outer, nested), false)
+  const a = {}
+  const b = { child: a }
+  a.child = b
+  rt._track_field(a, 'child', 0, 4)
+  rt._track_field(b, 'child', 0, 4)
+  assert.equal(rt.ptr_eq(a, b), false)
+})
+
 // Mints well over 2^20 small blocks with interleaved frees, holding a sliding window of live
 // blocks, and checks every invariant the pointer model promises for each one.
 function churn(rt, total, window, sizes) {

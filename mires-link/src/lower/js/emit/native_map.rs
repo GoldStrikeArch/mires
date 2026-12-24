@@ -77,10 +77,7 @@ impl<'a> JsCx<'a> {
                     let cap_ref = self.bind_if_complex(cap_expr.clone(), &mut prelude);
                     prelude.push(jsast::if_(
                         jsast::binary(BinOp::Gt, cap_ref, jsast::num(HASH_MAX_ITEMS_32)),
-                        vec![jsast::expr_stmt(shim_call(
-                            ShimHelper::JsAbort,
-                            vec![jsast::string("capacity overflow")],
-                        ))],
+                        vec![jsast::expr_stmt(shim_call(ShimHelper::CapOverflow, vec![]))],
                     ));
                 }
                 let expr = if let Some(layout) = meta.tier1_layout() {
@@ -271,10 +268,7 @@ impl<'a> JsCx<'a> {
                             ),
                             jsast::num(HASH_MAX_ITEMS_32),
                         ),
-                        vec![jsast::expr_stmt(shim_call(
-                            ShimHelper::JsAbort,
-                            vec![jsast::string("capacity overflow")],
-                        ))],
+                        vec![jsast::expr_stmt(shim_call(ShimHelper::CapOverflow, vec![]))],
                     ));
                     if let Some(layout) = meta.tier1_layout() {
                         prelude.push(jsast::expr_stmt(shim_call(

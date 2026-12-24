@@ -36,13 +36,8 @@ if (isMainThread) {
   const plain = await invoke(file, 2)
   assert.deepEqual(plain, { kind: 'still running' })
   const marked = await invoke(file, 1)
-  if (profile === 'release-speed') {
-    assert.deepEqual(marked, { kind: 'return', value: 0 }, 'recheck the no_memo divergence bug')
-    console.log(`${profile}: reproduced no_memo returning 0, controls passed`)
-  } else {
-    assert.deepEqual(marked, plain)
-    console.log(`${profile}: no_memo and plain calls both still running after 500 ms, controls passed`)
-  }
+  assert.deepEqual(marked, plain)
+  console.log(`${profile}: no_memo and plain calls both still running after 500 ms, controls passed`)
 } else {
   const { inspect, pushMarkers } = await import(pathToFileURL(workerData.file))
   if (workerData.which === 0) {

@@ -3140,8 +3140,8 @@ fn synth_soa_helper(name: &JsName, kind: ItemKind, refs: Vec<JsName>, decl: &Stm
 
 fn soa_capacity_overflow_stmt() -> Stmt {
     jsast::expr_stmt(super::shim_call(
-        mires_runtime::rt_helper::ShimHelper::JsAbort,
-        vec![jsast::string("capacity overflow")],
+        mires_runtime::rt_helper::ShimHelper::CapOverflow,
+        vec![],
     ))
 }
 

@@ -649,6 +649,16 @@ pub(super) fn try_lower_slice_sort_verified(
             .is_some_and(|&cmp_ty| is_standard_partial_ord_lt(input, cmp_ty));
     let is_indirect = input.table.is_indirect(sig.elem_ty);
     let pass_direct_elem = is_indirect || cmp.elem_arg_mode == SliceSortElemArgMode::DirectValue;
+    // A slice of arrays can be backed by windows into a flat allocation. Both
+    // native sort and the inline indirect sort retain references across stores.
+    // The runtime helper recognizes these windows and moves their contents.
+    let may_alias_chunks = is_indirect
+        && crate::plan::pod_flat::PodFlatPlan::flat_array_shape(
+            input.table,
+            input.plans.pod_flat,
+            sig.elem_ty,
+        )
+        .is_some();
     // Tier-1 native `Array.prototype.sort(cmp3way)` soundness preconditions:
     // 1. ES2020+ target (`EcmaTarget::Es2020 | Latest` guarantees ES2019+ spec-stable sort;
     //    `Es2018` fails closed to Tier-2 stable merge/insertion sort).
@@ -667,6 +677,7 @@ pub(super) fn try_lower_slice_sort_verified(
                 input.opts.ecma_target(),
                 mires_object::opts::EcmaTarget::Es2020 | mires_object::opts::EcmaTarget::Latest
             ) && !input.plans.track_panic_unwind
+                && !may_alias_chunks
                 && !elem_needs_sort_box_tracking(input, sig.elem_ty)
                 && !elem_may_be_js_undefined(input.table, sig.elem_ty, sig.elem_desc)
                 && (pass_direct_elem
@@ -703,6 +714,7 @@ pub(super) fn try_lower_slice_sort_verified(
             native_3way_ord,
         )
     } else if is_indirect
+        && !may_alias_chunks
         && input.opts.is_optimized()
         && input.opts.profile() != Some(mires_object::opts::Profile::ReleaseSize)
     {
