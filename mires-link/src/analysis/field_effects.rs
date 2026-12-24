@@ -22,12 +22,13 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use mires_jir_ssa::repr::{
     CellId, Func, NativeMapAction, Op, OpKind, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
 };
+use mires_marker_abi::host::HostIntrinsic;
 use mires_object::index_vec::IndexVec;
 use mires_object::item::ItemKind;
 use mires_object::jir::interns::{Interns, StrId};
 use mires_object::jir::semantic::{
-    Body, CallSemantic, CastKind, DefinitionId, DropGlue, Signature, StandardOperation, TypeId,
-    VtableBody, VtableMethod,
+    Body, CallSemantic, CastKind, DefinitionId, DropGlue, HostPayload, Signature,
+    StandardOperation, TypeId, VtableBody, VtableMethod,
 };
 use mires_object::jir::types::{
     AdtKind, BoundaryKind, FieldIdx, IntWidth, StructCandidate, TypeKind, TypeTable, VariantIdx,
@@ -297,14 +298,17 @@ impl FieldEffects {
                 match semantic {
                     CallSemantic::Host(_) => {
                         if !interns.is_some_and(|i| {
-                            classify_pure_js_string_op(func, table, i, semantic, args, op.result)
+                            is_no_memo_host_marker(semantic, i)
+                                || classify_pure_js_string_op(
+                                    func, table, i, semantic, args, op.result,
+                                )
                                 .is_some()
                         }) {
                             return FnEffectSummary::default();
                         }
                         return summary;
                     }
-                    CallSemantic::RawParts => return summary,
+                    CallSemantic::RawParts | CallSemantic::Ordinary => {}
                     CallSemantic::GlobalAllocator => {
                         if self.has_custom_allocator {
                             return FnEffectSummary::default();
@@ -325,7 +329,6 @@ impl FieldEffects {
                             return summary;
                         }
                     }
-                    CallSemantic::Ordinary => {}
                 }
                 match callee {
                     RCallee::Nop => summary,
@@ -1578,7 +1581,9 @@ fn scan_call_for_fn_effects(
     );
     match semantic {
         CallSemantic::Host(_) => {
-            if classify_pure_js_string_op(func, table, interns, semantic, args, op.result).is_none()
+            if !is_no_memo_host_marker(semantic, interns)
+                && classify_pure_js_string_op(func, table, interns, semantic, args, op.result)
+                    .is_none()
             {
                 *summary = FnEffectSummary::default();
             }
@@ -1600,16 +1605,13 @@ fn scan_call_for_fn_effects(
             // Standard ops that may invoke user Drop/Clone/Ord/Eq fall through to resolve
             // `callee` in the callgraph (failing closed if replaced by an opaque NativeBody).
         }
-        CallSemantic::RawParts => {
-            return;
-        }
         CallSemantic::GlobalAllocator => {
             if has_custom_allocator {
                 *summary = FnEffectSummary::default();
             }
             return;
         }
-        CallSemantic::Ordinary => {}
+        CallSemantic::Ordinary | CallSemantic::RawParts => {}
     }
 
     match callee {
@@ -4331,6 +4333,23 @@ fn find_def_op(func: &Func, val: mires_jir_ssa::repr::ValueId) -> Option<&OpKind
     None
 }
 
+/// Returns `true` iff `semantic` is the compile-time `mires.host.nomemo` opt-out marker, which
+/// takes zero arguments and lowers to zero JS statements (no `Vec`-resize or host side effects).
+fn is_no_memo_host_marker(semantic: &CallSemantic, interns: &Interns) -> bool {
+    matches!(
+        semantic,
+        CallSemantic::Host(HostPayload::Marker {
+            section,
+            helpers,
+            ..
+        }) if helpers.is_empty()
+            && interns
+                .str(*section)
+                .and_then(HostIntrinsic::from_section)
+                == Some(HostIntrinsic::NoMemo)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroU64;
@@ -6423,6 +6442,249 @@ mod tests {
             assert!(
                 !fe_bad.closed_world,
                 "SOUNDNESS: {bad} must fail closed (`closed_world=false`)"
+            );
+        }
+    }
+
+    #[test]
+    fn raw_parts_direct_callee_propagates_vec_resize_and_no_memo_is_effect_free() {
+        let mut interns = build_base_interns();
+        let raw_u32_ty = TypeId(40);
+        interns.types.insert(make_desc(
+            raw_u32_ty,
+            TypeKind::RawPointer {
+                pointee: u32_ty(),
+                mutable: false,
+            },
+            4,
+            false,
+        ));
+        let s_clear_ptr = interns.intern_str("clear_pointer");
+        let s_direct_caller = interns.intern_str("direct_caller");
+        let s_unknown_raw = interns.intern_str("unknown_raw_parts_callee");
+        let s_slice_from_parts = interns.intern_str("slice_from_parts");
+        let s_nomemo_sec = interns.intern_str(HostIntrinsic::NoMemo.section_name());
+
+        // `fn clear_pointer(v: &mut Vec<u32>) -> *const u32`: clears `v` then returns ptr.
+        let f_clear_ptr = {
+            let mut b = FuncBuilder::new(
+                test_item_id(90),
+                dummy_sig(vec![ref_mut_vec_a_ty()], raw_u32_ty),
+            );
+            let p_v = b.param(ref_mut_vec_a_ty(), NO_ORIGIN);
+            let bb0 = FuncBuilder::ENTRY;
+            b.effect(
+                bb0,
+                OpKind::Call {
+                    callee: RCallee::Nop,
+                    semantic: CallSemantic::Standard(StandardOperation::VecClear),
+                    args: vec![p_v],
+                    track_caller: CallerLocation::None,
+                },
+                NO_ORIGIN,
+            );
+            let ptr = b.op(
+                bb0,
+                OpKind::Const(mires_object::jir::semantic::ConstTree::Scalar {
+                    bits: 0,
+                    width: IntWidth::W32,
+                }),
+                raw_u32_ty,
+                NO_ORIGIN,
+            );
+            b.terminate(bb0, RTerm::Return(Some(ptr)));
+            b.finish()
+        };
+
+        // `fn direct_caller(v: &mut Vec<u32>)`: calls `clear_pointer(v)` with `CallSemantic::RawParts`.
+        let f_direct_caller = {
+            let mut b = FuncBuilder::new(
+                test_item_id(91),
+                dummy_sig(vec![ref_mut_vec_a_ty()], unit_ty()),
+            );
+            let p_v = b.param(ref_mut_vec_a_ty(), NO_ORIGIN);
+            let bb0 = FuncBuilder::ENTRY;
+            let _ = b.op(
+                bb0,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: test_item_id(90),
+                        link_name: s_clear_ptr,
+                    },
+                    semantic: CallSemantic::RawParts,
+                    args: vec![p_v],
+                    track_caller: CallerLocation::None,
+                },
+                raw_u32_ty,
+                NO_ORIGIN,
+            );
+            let u = make_unit(&mut b, bb0);
+            b.terminate(bb0, RTerm::Return(Some(u)));
+            b.finish()
+        };
+
+        // `fn transitive_caller(v: &mut Vec<u32>)`: calls `direct_caller(v)`.
+        let f_transitive_caller = {
+            let mut b = FuncBuilder::new(
+                test_item_id(92),
+                dummy_sig(vec![ref_mut_vec_a_ty()], unit_ty()),
+            );
+            let p_v = b.param(ref_mut_vec_a_ty(), NO_ORIGIN);
+            let bb0 = FuncBuilder::ENTRY;
+            let u = b.op(
+                bb0,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: test_item_id(91),
+                        link_name: s_direct_caller,
+                    },
+                    semantic: CallSemantic::Ordinary,
+                    args: vec![p_v],
+                    track_caller: CallerLocation::None,
+                },
+                unit_ty(),
+                NO_ORIGIN,
+            );
+            b.terminate(bb0, RTerm::Return(Some(u)));
+            b.finish()
+        };
+
+        // `fn unknown_raw_parts_caller(v: &mut Vec<u32>)`: calls unanalyzed Direct `RawParts`.
+        let f_unknown_raw = {
+            let mut b = FuncBuilder::new(
+                test_item_id(93),
+                dummy_sig(vec![ref_mut_vec_a_ty()], unit_ty()),
+            );
+            let p_v = b.param(ref_mut_vec_a_ty(), NO_ORIGIN);
+            let bb0 = FuncBuilder::ENTRY;
+            let _ = b.op(
+                bb0,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: test_item_id(999),
+                        link_name: s_unknown_raw,
+                    },
+                    semantic: CallSemantic::RawParts,
+                    args: vec![p_v],
+                    track_caller: CallerLocation::None,
+                },
+                raw_u32_ty,
+                NO_ORIGIN,
+            );
+            let u = make_unit(&mut b, bb0);
+            b.terminate(bb0, RTerm::Return(Some(u)));
+            b.finish()
+        };
+
+        // `fn pure_slice_from_parts_caller(p: *const u32, len: u32)`: calls sysroot `slice_from_parts`.
+        let f_pure_rt = {
+            let mut b = FuncBuilder::new(
+                test_item_id(94),
+                dummy_sig(vec![raw_u32_ty, u32_ty()], unit_ty()),
+            );
+            let p = b.param(raw_u32_ty, NO_ORIGIN);
+            let len = b.param(u32_ty(), NO_ORIGIN);
+            let bb0 = FuncBuilder::ENTRY;
+            let _ = b.op(
+                bb0,
+                OpKind::Call {
+                    callee: RCallee::Runtime {
+                        member: s_slice_from_parts,
+                        sysroot: true,
+                    },
+                    semantic: CallSemantic::RawParts,
+                    args: vec![p, len],
+                    track_caller: CallerLocation::None,
+                },
+                raw_u32_ty,
+                NO_ORIGIN,
+            );
+            let u = make_unit(&mut b, bb0);
+            b.terminate(bb0, RTerm::Return(Some(u)));
+            b.finish()
+        };
+
+        // `fn no_memo_marker_caller()`: invokes `HostIntrinsic::NoMemo` marker.
+        let f_no_memo = {
+            let mut b = FuncBuilder::new(test_item_id(95), dummy_sig(vec![], unit_ty()));
+            let bb0 = FuncBuilder::ENTRY;
+            let u = b.op(
+                bb0,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: test_item_id(998),
+                        link_name: s_nomemo_sec,
+                    },
+                    semantic: CallSemantic::Host(HostPayload::Marker {
+                        section: s_nomemo_sec,
+                        def: DefinitionId {
+                            crate_id: 1,
+                            local_hash: 998,
+                        },
+                        helpers: Vec::new(),
+                    }),
+                    args: Vec::new(),
+                    track_caller: CallerLocation::None,
+                },
+                unit_ty(),
+                NO_ORIGIN,
+            );
+            b.terminate(bb0, RTerm::Return(Some(u)));
+            b.finish()
+        };
+
+        let mut table = BTreeMap::new();
+        let mut funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
+        for (n, id, func) in [
+            ("clear_pointer", 90, f_clear_ptr),
+            ("direct_caller", 91, f_direct_caller),
+            ("transitive_caller", 92, f_transitive_caller),
+            ("unknown_raw_parts_caller", 93, f_unknown_raw),
+            ("pure_slice_from_parts_caller", 94, f_pure_rt),
+            ("no_memo_marker_caller", 95, f_no_memo),
+        ] {
+            let (jn, item) = make_link_item(n, id, interns.clone(), dummy_fn_body(id));
+            table.insert(jn.clone(), item);
+            funcs.insert(jn, Ok(func));
+        }
+
+        let live: BTreeSet<JsName> = table.keys().cloned().collect();
+        let fe = analyze(&table, &funcs, &BTreeMap::new(), &live, false);
+
+        for name in ["clear_pointer", "direct_caller", "transitive_caller"] {
+            let s = &fe.fn_effects[&JsName::from(name)];
+            assert!(
+                !s.vec_resize.is_disjoint_from(vec_a_ty()),
+                "SOUNDNESS: {name} must record Vec<A> resize across CallSemantic::RawParts: {s:?}"
+            );
+            assert!(
+                s.vec_resize.is_disjoint_from(vec_b_ty()),
+                "{name} should stay disjoint from unrelated Vec<B>: {s:?}"
+            );
+        }
+
+        // Direct `op_effect_summary` at the `CallSemantic::RawParts` call site must also report
+        // `vec_a_ty()` resized (blocking stale `v.len()` CSE / BCE across the call).
+        let direct_fn = funcs[&JsName::from("direct_caller")].as_ref().unwrap();
+        let direct_call_op = &direct_fn.blocks[FuncBuilder::ENTRY].plain_ops[0];
+        let op_sum =
+            fe.op_effect_summary(direct_fn, &interns.types, Some(&interns), direct_call_op);
+        assert!(
+            !op_sum.vec_resize.is_disjoint_from(vec_a_ty()),
+            "SOUNDNESS: op_effect_summary for Direct CallSemantic::RawParts must record Vec<A> resize: {op_sum:?}"
+        );
+
+        let unk = &fe.fn_effects[&JsName::from("unknown_raw_parts_caller")];
+        assert!(
+            unk.may_call_external && !unk.vec_resize.is_disjoint_from(vec_a_ty()),
+            "SOUNDNESS: unanalyzed Direct CallSemantic::RawParts must fail closed: {unk:?}"
+        );
+
+        for pure_name in ["pure_slice_from_parts_caller", "no_memo_marker_caller"] {
+            let s = &fe.fn_effects[&JsName::from(pure_name)];
+            assert!(
+                !s.may_call_external && s.vec_resize.is_disjoint_from(vec_a_ty()),
+                "{pure_name} must remain effect-free: {s:?}"
             );
         }
     }

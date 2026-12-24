@@ -41069,19 +41069,29 @@ fn mutable_box_inlined_node_ref_standard_ops_rc_counts_and_passthrough_read() {
 fn no_memo_marker_excludes_hook_component_and_strips_marker() {
     let mut env = HostMutTestEnv::new();
     let e = FuncBuilder::ENTRY;
-    let marker_encoded = mires_marker_abi::block::Block {
+    let s_nomemo_section = env.interns.intern_str(HostIntrinsic::NoMemo.section_name());
+    let s_marker = env.interns.intern_str("__mires_no_memo_marker");
+    let s_wrapper = env.interns.intern_str("mark_no_memo_helper");
+    let fake_block_encoded = mires_marker_abi::block::Block {
         slots: 0,
-        text: r#"(void "__mires_react_no_memo_v1")"#.to_owned(),
+        text: r#"arr.push("__mires_react_no_memo_v1")"#.to_owned(),
     }
     .encode();
-    let marker_bytes = env.interns.intern_bytes(
-        marker_encoded
+    let fake_block_bytes = env.interns.intern_bytes(
+        fake_block_encoded
             .strip_prefix(mires_marker_abi::block::PREFIX)
             .unwrap()
             .as_bytes(),
     );
-    let s_marker = env.interns.intern_str("__mires_no_memo_marker");
-    let s_wrapper = env.interns.intern_str("mark_no_memo_helper");
+    let s_fake_block = env.interns.intern_str("user_js_block");
+
+    let mk_nomemo_payload = |salt: u64| {
+        CallSemantic::Host(HostPayload::Marker {
+            section: s_nomemo_section,
+            def: HostMutTestEnv::item_id(salt).definition,
+            helpers: Vec::new(),
+        })
+    };
 
     let build_hook_comp = |env: &HostMutTestEnv,
                            salt: u64,
@@ -41113,7 +41123,7 @@ fn no_memo_marker_excludes_hook_component_and_strips_marker() {
                         },
                         args: Vec::new(),
                         track_caller: CallerLocation::None,
-                        semantic: CallSemantic::Host(HostPayload::Block(marker_bytes)),
+                        semantic: mk_nomemo_payload(salt + 1),
                     }
                 },
                 O,
@@ -41148,7 +41158,31 @@ fn no_memo_marker_excludes_hook_component_and_strips_marker() {
                 },
                 args: Vec::new(),
                 track_caller: CallerLocation::None,
-                semantic: CallSemantic::Host(HostPayload::Block(marker_bytes)),
+                semantic: mk_nomemo_payload(96301),
+            },
+            O,
+        );
+        b.terminate(e, RTerm::Return(None));
+        b.finish()
+    };
+
+    // Negative control: an ordinary user `mires::js!` block containing the old marker string
+    // must NEVER be mistaken for `HostIntrinsic::NoMemo` or stripped!
+    let f_user_block = {
+        let mut b = FuncBuilder::new(
+            HostMutTestEnv::item_id(96500),
+            HostMutTestEnv::sig(Vec::new(), UNIT),
+        );
+        b.effect(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(96501),
+                    link_name: s_fake_block,
+                },
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Block(fake_block_bytes)),
             },
             O,
         );
@@ -41176,6 +41210,11 @@ fn no_memo_marker_excludes_hook_component_and_strips_marker() {
             "comp_no_memo_via_wrapper",
             HostMutTestEnv::item_id(96400),
             f_no_memo_via_wrapper,
+        ),
+        (
+            "user_js_block_with_token",
+            HostMutTestEnv::item_id(96500),
+            f_user_block,
         ),
     ] {
         let jn = JsName::from(name);
@@ -41255,6 +41294,23 @@ fn no_memo_marker_excludes_hook_component_and_strips_marker() {
             .flat_map(|blk| blk.all_ops())
             .any(|op| super::common::is_no_memo_marker_wrapper_call(op, via_ins, &wrapper_set)),
         "direct call to pure mark_no_memo() helper MUST be stripped to zero JS statements"
+    );
+    let user_func = funcs[&JsName::from("user_js_block_with_token")]
+        .as_ref()
+        .unwrap();
+    assert!(
+        user_func
+            .blocks
+            .iter()
+            .flat_map(|blk| blk.all_ops())
+            .any(|op| matches!(
+                &op.kind,
+                OpKind::Call {
+                    semantic: CallSemantic::Host(HostPayload::Block(b)),
+                    ..
+                } if *b == fake_block_bytes
+            )),
+        "user mires::js! block containing __mires_react_no_memo_v1 MUST NEVER be stripped"
     );
 }
 
@@ -43180,4 +43236,269 @@ fn non_devirtualized_virtual_and_indirect_calls_fail_closed_ignoring_cold_panics
             "{name} must fail closed in op_reads_mutable_host_box"
         );
     }
+}
+
+#[test]
+fn raw_parts_direct_callee_tracks_host_mutation_and_non_zero_arg_ref_forwarding() {
+    use devirt_mb_tys::*;
+    let mut fx = DevirtMutableBoxFixture::new();
+    fx.seed_common_helpers();
+    let e = FuncBuilder::ENTRY;
+    let s_propset = fx.env.interns.intern_str("mires.host.propset");
+    let s_mut_host_raw = fx.env.interns.intern_str("mutate_host_raw_parts");
+    let s_fwd_second = fx.env.interns.intern_str("forward_second_raw_parts");
+    let s_unknown_raw = fx.env.interns.intern_str("unknown_raw_parts_helper");
+    let s_slice_from_parts = fx.env.interns.intern_str("slice_from_parts");
+    let s_key = fx.env.interns.intern_str("k");
+
+    // 1. Direct `RawParts` callee that mutates a `JsObject` parameter via `PropSet`.
+    let id_mut_host = HostMutTestEnv::item_id(99501);
+    {
+        let mut b = FuncBuilder::new(id_mut_host, HostMutTestEnv::sig(vec![JS_VAL, U32], U32));
+        let obj = b.param(JS_VAL, O);
+        let val = b.param(U32, O);
+        let key = b.op(e, OpKind::Const(ConstTree::Str(s_key)), JS_VAL, O);
+        let _ = HostMutTestEnv::marker(&mut b, 99502, s_propset, vec![obj, key, val], UNIT);
+        b.terminate(e, RTerm::Return(Some(val)));
+        fx.add_fn("mutate_host_raw_parts", id_mut_host, b.finish(), &[]);
+    }
+
+    // 2. Caller invoking `mutate_host_raw_parts` with `CallSemantic::RawParts`.
+    {
+        let id = HostMutTestEnv::item_id(99503);
+        let mut b = FuncBuilder::new(id, HostMutTestEnv::sig(vec![JS_VAL, U32], U32));
+        let obj = b.param(JS_VAL, O);
+        let val = b.param(U32, O);
+        let out = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_mut_host,
+                    link_name: s_mut_host_raw,
+                },
+                args: vec![obj, val],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::RawParts,
+            },
+            U32,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(out)));
+        fx.add_fn(
+            "caller_mutates_host_via_raw_parts",
+            id,
+            b.finish(),
+            &["mutate_host_raw_parts"],
+        );
+    }
+
+    // 3. Multi-arg Direct `RawParts` callee forwarding `args[1]` (`Ref<u32>`) instead of `args[0]`.
+    let id_fwd_second = HostMutTestEnv::item_id(99504);
+    {
+        let mut b = FuncBuilder::new(
+            id_fwd_second,
+            HostMutTestEnv::sig(vec![U32, REF_INDIRECT], REF_INDIRECT),
+        );
+        let _p0 = b.param(U32, O);
+        let p1 = b.param(REF_INDIRECT, O);
+        b.terminate(e, RTerm::Return(Some(p1)));
+        fx.add_fn("forward_second_raw_parts", id_fwd_second, b.finish(), &[]);
+    }
+
+    // 4. Caller passing `REF_INDIRECT` as `args[1]` into `CallSemantic::RawParts` and reading it.
+    {
+        let id = HostMutTestEnv::item_id(99505);
+        let mut b = FuncBuilder::new(id, HostMutTestEnv::sig(vec![U32, REF_INDIRECT], U32));
+        let dummy = b.param(U32, O);
+        let r = b.param(REF_INDIRECT, O);
+        let fwd = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_fwd_second,
+                    link_name: s_fwd_second,
+                },
+                args: vec![dummy, r],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::RawParts,
+            },
+            REF_INDIRECT,
+            O,
+        );
+        let h = b.op(
+            e,
+            OpKind::Field {
+                base: fwd,
+                variant: None,
+                field: 0,
+            },
+            HOST_HANDLE,
+            O,
+        );
+        let hb = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: HOST_BOX_U32,
+                variant: 0,
+                active_field: None,
+                fields: vec![h],
+            },
+            HOST_BOX_U32,
+            O,
+        );
+        let val = HostMutTestEnv::marker(&mut b, 99506, fx.s_boxval, vec![hb], U32);
+        b.terminate(e, RTerm::Return(Some(val)));
+        fx.add_fn(
+            "caller_reads_ref_forwarded_from_arg1_raw_parts",
+            id,
+            b.finish(),
+            &["forward_second_raw_parts"],
+        );
+    }
+
+    // 5. Unanalyzed Direct `RawParts` callee -> must fail closed for host mutation, and when its
+    //    return value is a `HostBox` read via `BoxVal`, it must NOT assume `args[0]` passthrough
+    //    (must become opaque and enter `reads_mutable_box_anywhere`).
+    {
+        let id = HostMutTestEnv::item_id(99507);
+        let mut b = FuncBuilder::new(id, HostMutTestEnv::sig(vec![JS_VAL], U32));
+        let obj = b.param(JS_VAL, O);
+        let out = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(99599),
+                    link_name: s_unknown_raw,
+                },
+                args: vec![obj],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::RawParts,
+            },
+            U32,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(out)));
+        fx.add_fn("caller_unknown_raw_parts", id, b.finish(), &[]);
+    }
+    {
+        let id = HostMutTestEnv::item_id(99509);
+        let mut b = FuncBuilder::new(id, HostMutTestEnv::sig(vec![STATE_U32], U32));
+        let st = b.param(STATE_U32, O);
+        let hb = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(99599),
+                    link_name: s_unknown_raw,
+                },
+                args: vec![st],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::RawParts,
+            },
+            HOST_BOX_U32,
+            O,
+        );
+        let val = HostMutTestEnv::marker(&mut b, 99510, fx.s_boxval, vec![hb], U32);
+        b.terminate(e, RTerm::Return(Some(val)));
+        fx.add_fn(
+            "caller_reads_box_from_unknown_raw_parts",
+            id,
+            b.finish(),
+            &[],
+        );
+    }
+
+    // 6. Positive control: sysroot `slice_from_parts` with `CallSemantic::RawParts` stays pure/readonly.
+    {
+        let id = HostMutTestEnv::item_id(99508);
+        let mut b = FuncBuilder::new(id, HostMutTestEnv::sig(vec![JS_VAL, U32], U32));
+        let p = b.param(JS_VAL, O);
+        let len = b.param(U32, O);
+        let out = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Runtime {
+                    member: s_slice_from_parts,
+                    sysroot: true,
+                },
+                args: vec![p, len],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::RawParts,
+            },
+            U32,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(out)));
+        fx.add_fn("caller_sysroot_slice_from_parts", id, b.finish(), &[]);
+    }
+
+    let diag = super::analysis::analyze_program(&fx.table, &fx.funcs, &fx.live, &fx.items);
+
+    assert!(
+        !diag
+            .host_args_readonly
+            .contains(&JsName::from("caller_mutates_host_via_raw_parts")),
+        "SOUNDNESS: Direct CallSemantic::RawParts mutating host arg MUST NOT enter host_args_readonly"
+    );
+    assert!(
+        !diag
+            .host_args_readonly
+            .contains(&JsName::from("caller_unknown_raw_parts")),
+        "SOUNDNESS: unanalyzed Direct CallSemantic::RawParts MUST NOT enter host_args_readonly"
+    );
+    assert!(
+        diag.host_args_readonly
+            .contains(&JsName::from("caller_sysroot_slice_from_parts")),
+        "sysroot slice_from_parts with CallSemantic::RawParts must stay host_args_readonly"
+    );
+
+    // Check `classify_host_mutation` directly at each call site.
+    for (fname, expect_mut) in [
+        ("caller_mutates_host_via_raw_parts", true),
+        ("caller_unknown_raw_parts", true),
+        ("caller_sysroot_slice_from_parts", false),
+    ] {
+        let f = fx.funcs[&JsName::from(fname)].as_ref().unwrap();
+        let ins = fx.table[&JsName::from(fname)].jir.interns().unwrap();
+        let call_op = &f.blocks[e].plain_ops[0];
+        let target = super::common::classify_call_host_mutation(
+            call_op,
+            f,
+            ins,
+            &fx.items,
+            &diag.host_args_readonly,
+        );
+        if expect_mut {
+            assert_ne!(
+                target,
+                super::common::HostMutationTarget::None,
+                "SOUNDNESS: {fname} call op must not classify as HostMutationTarget::None"
+            );
+        } else {
+            assert_eq!(
+                target,
+                super::common::HostMutationTarget::None,
+                "{fname} sysroot slice_from_parts must classify as HostMutationTarget::None"
+            );
+        }
+    }
+
+    // `forward_second_raw_parts` forwards `args[1]` (`REF_INDIRECT`): reading its result must
+    // preserve `ParamOrigins` through `args[1]` and flag `caller_reads_ref_forwarded_from_arg1_raw_parts`.
+    let mb = &diag.mutable_box;
+    assert!(
+        mb.reads_mutable_box_anywhere
+            .contains(&JsName::from("caller_reads_ref_forwarded_from_arg1_raw_parts")),
+        "SOUNDNESS: CallSemantic::RawParts forwarding args[1] Ref must flag reads_mutable_box_anywhere"
+    );
+    assert!(
+        mb.reads_mutable_box_anywhere
+            .contains(&JsName::from("caller_reads_box_from_unknown_raw_parts")),
+        "SOUNDNESS: unanalyzed Direct CallSemantic::RawParts returning HostBox must stay opaque (not assume arg0 State passthrough)"
+    );
+    assert!(
+        !mb.reads_mutable_box_anywhere
+            .contains(&JsName::from("caller_sysroot_slice_from_parts")),
+        "sysroot slice_from_parts must not poison reads_mutable_box_anywhere"
+    );
 }

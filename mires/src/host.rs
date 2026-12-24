@@ -1328,6 +1328,17 @@ pub fn abort(message: &str) -> ! {
     host_abort(message)
 }
 
+/// Compile-time opt-out marker for compiler-inserted memoization (such as `#[component(no_memo)]`
+/// or direct-to-HTML SSR paths). Lowers to a zero-cost no-op in both `dev` and release builds.
+#[doc(hidden)]
+#[cfg_attr(
+    mires,
+    allow(unsafe_code, reason = "host marker link_section lowered by mires")
+)]
+#[cfg_attr(mires, unsafe(link_section = "mires.host.nomemo"))]
+#[inline(never)]
+pub fn __mires_no_memo_marker() {}
+
 macro_rules! js_obj_marker {
     (wide $name:ident $(, $k:ident, $v:ident)* $(,)?) => {
         js_obj_marker!(

@@ -1067,7 +1067,7 @@ fn collect_sync_and_boxref_callees(
                 }
                 if let OpKind::Call {
                     callee: RCallee::Direct { link_name, .. },
-                    semantic: CallSemantic::Ordinary,
+                    semantic: CallSemantic::Ordinary | CallSemantic::RawParts,
                     ..
                 } = &op.kind
                 {

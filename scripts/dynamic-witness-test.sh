@@ -95,7 +95,8 @@ assert_family_emitted() {
 
 assert_family_emitted "24_enum_repr" "enum_repr" '__rt\.js_abort\((6e6|6[0-9]{6})\)|dynamic witness \[enum_repr\]'
 assert_family_emitted "421_safe_rust_regressions" "slice_forward" '__rt\.js_abort\((4e6|4[0-9]{6})\)|dynamic witness \[slice_forward\]'
-assert_family_emitted "12_slice_iter" "abi_flat" '__rt\.js_abort\((5e6|5[0-9]{6})\)|dynamic witness \[abi_flat\]'
+assert_family_emitted "21_vec" "abi_flat" '__rt\.js_abort\((5e6|5[0-9]{6})\)|dynamic witness \[abi_flat\]'
+assert_family_emitted "421_safe_rust_regressions" "abi_flat (niche product)" 'dynamic witness \[abi_flat\]'
 assert_family_emitted "465_pod_homogeneous_byte_views" "pod_flat" '__rt\.js_abort\((7e6|7[0-9]{6})\)|dynamic witness \[pod_flat\]'
 assert_family_emitted "13_sort" "slice_sort/bce/licm" '__rt\.js_abort\(([13]|10)(e6|[0-9]{6})\)|dynamic witness \[(slice_sort|bce|licm)\]'
 

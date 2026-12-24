@@ -33,28 +33,22 @@ use crate::opt::memo_slots::{call_host_intrinsic, is_memo_cache_alloc};
 // Shared React descriptor & type classifiers
 // =================================================================================================
 
-pub(super) const NO_MEMO_MARKER_TOKEN: &str = "__mires_react_no_memo_v1";
-
-/// Returns `true` if `op` is the compile-time `#[component(no_memo)]` opt-out marker emitted by
-/// `mires_react::__private::mark_no_memo()`.
+/// Returns `true` if `op` is the compile-time `mires.host.nomemo` opt-out marker emitted by
+/// `mires_react::__private::mark_no_memo()` (`mires::__mires_no_memo_marker()`).
 pub(super) fn is_no_memo_marker_op(op: &Op, interns: &Interns) -> bool {
-    let payload = match &op.kind {
-        OpKind::Call { semantic, .. } => semantic.host_payload(),
-        OpKind::Host { payload, .. } => Some(payload),
-        _ => None,
-    };
-    let Some(HostPayload::Block(bytes_id)) = payload else {
-        return false;
-    };
-    let Some(raw) = interns.bytes(*bytes_id) else {
-        return false;
-    };
-    let Ok(text) = std::str::from_utf8(raw) else {
-        return false;
-    };
-    mires_marker_abi::block::Block::decode(text)
-        .ok()
-        .is_some_and(|b| b.text.contains(NO_MEMO_MARKER_TOKEN))
+    if call_host_intrinsic(op, interns) == Some(HostIntrinsic::NoMemo) {
+        return true;
+    }
+    matches!(
+        &op.kind,
+        OpKind::Host {
+            payload: HostPayload::Marker { section, .. },
+            ..
+        } if interns
+            .str(*section)
+            .and_then(HostIntrinsic::from_section)
+            == Some(HostIntrinsic::NoMemo)
+    )
 }
 
 /// Returns `true` if `func` is a zero-parameter wrapper whose sole effect is executing a
@@ -2437,13 +2431,14 @@ enum HostAliasNode {
     Cell(CellId),
 }
 
-enum HostMutationTarget {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum HostMutationTarget {
     None,
     Arg(usize),
     AllHostArgs,
 }
 
-fn classify_call_host_mutation(
+pub(super) fn classify_call_host_mutation(
     op: &Op,
     func: &Func,
     interns: &Interns,
@@ -2524,6 +2519,7 @@ fn classify_call_host_mutation(
             | HostIntrinsic::OpaqueFromJs
             | HostIntrinsic::Init
             | HostIntrinsic::Once
+            | HostIntrinsic::NoMemo
             | HostIntrinsic::Callback0
             | HostIntrinsic::Callback1
             | HostIntrinsic::Callback2
@@ -2584,11 +2580,19 @@ fn classify_call_host_mutation(
         };
     }
     match semantic {
-        CallSemantic::GlobalAllocator | CallSemantic::RawParts | CallSemantic::Standard(_) => {
-            HostMutationTarget::None
-        }
-        CallSemantic::Ordinary => match callee {
+        CallSemantic::GlobalAllocator | CallSemantic::Standard(_) => HostMutationTarget::None,
+        CallSemantic::Ordinary | CallSemantic::RawParts => match callee {
             RCallee::Nop => HostMutationTarget::None,
+            RCallee::Runtime {
+                sysroot: true,
+                member,
+            } if matches!(semantic, CallSemantic::RawParts)
+                && interns.str(*member).is_some_and(|m| {
+                    matches!(m, "slice_from_parts" | "str_from_parts" | "byte_slice_ref")
+                }) =>
+            {
+                HostMutationTarget::None
+            }
             RCallee::Direct { link_name, .. } => {
                 let is_ro = interns
                     .str(*link_name)
@@ -2961,7 +2965,10 @@ impl HostMutationGraph {
                         .push(HostAliasNode::Val(a0));
                 }
             }
-        } else if matches!(semantic, CallSemantic::Standard(_) | CallSemantic::RawParts) {
+        } else if matches!(semantic, CallSemantic::Standard(_))
+            || (matches!(semantic, CallSemantic::RawParts)
+                && matches!(callee, RCallee::Runtime { sysroot: true, .. }))
+        {
             if may_hold_host(func.values[r].ty) {
                 if let Some(&a0) = args.first() {
                     if may_hold_host(func.values[a0].ty) {
@@ -2969,8 +2976,10 @@ impl HostMutationGraph {
                     }
                 }
             }
-        } else if let (CallSemantic::Ordinary, RCallee::Direct { link_name, .. }) =
-            (semantic, callee)
+        } else if let (
+            CallSemantic::Ordinary | CallSemantic::RawParts,
+            RCallee::Direct { link_name, .. },
+        ) = (semantic, callee)
         {
             if may_hold_host(func.values[r].ty)
                 && interns

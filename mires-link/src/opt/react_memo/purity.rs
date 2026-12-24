@@ -1042,6 +1042,7 @@ fn tracked_host_op_does_not_escape(
                     | HostIntrinsic::Settled
                     | HostIntrinsic::Task
                     | HostIntrinsic::ImportChunk
+                    | HostIntrinsic::NoMemo
                     | HostIntrinsic::Throw
                     | HostIntrinsic::Abort
                     | HostIntrinsic::Invoke
@@ -1965,6 +1966,7 @@ impl RenderAuditCtx<'_> {
             | HostIntrinsic::OpaqueFromJs
             | HostIntrinsic::Init
             | HostIntrinsic::Once
+            | HostIntrinsic::NoMemo
             | HostIntrinsic::Map(MapIntrinsic::Len | MapIntrinsic::Has | MapIntrinsic::TryGet) => {}
         }
         true
@@ -2348,6 +2350,7 @@ fn check_host_intrinsic_args_readonly(
         | HostIntrinsic::OpaqueFromJs
         | HostIntrinsic::Init
         | HostIntrinsic::Once
+        | HostIntrinsic::NoMemo
         | HostIntrinsic::Callback0
         | HostIntrinsic::Callback1
         | HostIntrinsic::Callback2
@@ -2500,11 +2503,19 @@ pub(super) fn check_local_host_args_readonly(
                         }
                     }
                     match semantic {
-                        CallSemantic::GlobalAllocator
-                        | CallSemantic::RawParts
-                        | CallSemantic::Standard(_) => {}
-                        CallSemantic::Ordinary => match callee {
+                        CallSemantic::GlobalAllocator | CallSemantic::Standard(_) => {}
+                        CallSemantic::Ordinary | CallSemantic::RawParts => match callee {
                             RCallee::Nop => {}
+                            RCallee::Runtime {
+                                sysroot: true,
+                                member,
+                            } if matches!(semantic, CallSemantic::RawParts)
+                                && interns.str(*member).is_some_and(|m| {
+                                    matches!(
+                                        m,
+                                        "slice_from_parts" | "str_from_parts" | "byte_slice_ref"
+                                    )
+                                }) => {}
                             RCallee::Direct { link_name, .. } => {
                                 let cname = interns.str(*link_name)?;
                                 if let Some(&mask) =

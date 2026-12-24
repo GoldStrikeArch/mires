@@ -582,6 +582,7 @@ pub(super) fn classify_opaque_host_intrinsic(intrinsic: HostIntrinsic) -> Option
         | H::VecArr
         | H::RawToJs
         | H::RawFromJs
+        | H::NoMemo
         | H::Map(_) => None,
     }
 }

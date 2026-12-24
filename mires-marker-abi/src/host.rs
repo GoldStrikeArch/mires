@@ -295,6 +295,8 @@ define_host_intrinsics! {
         Once => "once",
         /// `mires.host.importchunk`: emit a typed dynamic `import("./<chunk>.<ext>")`.
         ImportChunk => "importchunk",
+        /// `mires.host.nomemo`: compile-time memoization opt-out marker (lowers to a no-op).
+        NoMemo => "nomemo",
     },
     map: [New, Len, Clear, Has, Set, Del, TryGet, TryGetMut, Keys, Values],
 }

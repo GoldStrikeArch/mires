@@ -2480,7 +2480,7 @@ iso_specs=(
 )
 
 for spec in "${iso_specs[@]}"; do
-	IFS='|' read -r iso_name iso_comp iso_expected <<<"$spec"
+	iso_name="${spec%%|*}"
 	iso_dir="$tmp/$iso_name"
 	mkdir -p "$iso_dir/src"
 	cat >"$iso_dir/Cargo.toml" <<EOF

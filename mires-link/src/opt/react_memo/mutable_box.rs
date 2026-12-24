@@ -825,14 +825,18 @@ fn lookup_forwarded_call_origins(
         }
         return ParamOrigins::new();
     }
-    if matches!(semantic, CallSemantic::RawParts) {
+    if matches!(semantic, CallSemantic::RawParts)
+        && matches!(callee, RCallee::Runtime { sysroot: true, .. })
+    {
         return args
             .first()
             .map(|&a0| val_origins[a0].clone())
             .unwrap_or_default();
     }
-    if let (CallSemantic::Ordinary | CallSemantic::Standard(_), RCallee::Direct { link_name, .. }) =
-        (semantic, callee)
+    if let (
+        CallSemantic::Ordinary | CallSemantic::Standard(_) | CallSemantic::RawParts,
+        RCallee::Direct { link_name, .. },
+    ) = (semantic, callee)
     {
         if let Some(summary) = ctx
             .interns
@@ -2704,10 +2708,12 @@ fn is_opaque_host_box_producer(
             if let Some(intr) = call_host_intrinsic(op, interns) {
                 !(intr == HostIntrinsic::BoxNew && args.len() == 1)
                     && !(is_handle_passthrough_intrinsic(intr) && args.len() == 1)
-            } else if matches!(semantic, CallSemantic::RawParts) {
+            } else if matches!(semantic, CallSemantic::RawParts)
+                && matches!(callee, RCallee::Runtime { sysroot: true, .. })
+            {
                 false
             } else if let (
-                CallSemantic::Ordinary | CallSemantic::Standard(_),
+                CallSemantic::Ordinary | CallSemantic::Standard(_) | CallSemantic::RawParts,
                 RCallee::Direct { link_name, .. },
             ) = (semantic, callee)
             {
@@ -2972,12 +2978,16 @@ fn collect_entry_param_unpacked(
                             derived[args[0]]
                         }
                         Some(_) => false,
-                        None if matches!(semantic, CallSemantic::RawParts) => {
+                        None if matches!(semantic, CallSemantic::RawParts)
+                            && matches!(callee, RCallee::Runtime { sysroot: true, .. }) =>
+                        {
                             args.first().is_some_and(|&a0| derived[a0])
                         }
                         None => match (semantic, callee) {
                             (
-                                CallSemantic::Ordinary | CallSemantic::Standard(_),
+                                CallSemantic::Ordinary
+                                | CallSemantic::Standard(_)
+                                | CallSemantic::RawParts,
                                 RCallee::Direct { link_name, .. },
                             ) => interns
                                 .str(*link_name)
@@ -5136,14 +5146,16 @@ fn step_forward_op(ctx: &MutPropCtx<'_>, st: &mut MutPropState<'_>, op: &Op) -> 
                     st.vals[res] = true;
                     changed = true;
                 }
-            } else if matches!(semantic, CallSemantic::RawParts) {
+            } else if matches!(semantic, CallSemantic::RawParts)
+                && matches!(callee, RCallee::Runtime { sysroot: true, .. })
+            {
                 if let Some(&a0) = args.first() {
                     if forward_arg_taint(a0, &ParamFieldAccess::Whole, res, ctx, st) {
                         changed = true;
                     }
                 }
             } else if let (
-                CallSemantic::Ordinary | CallSemantic::Standard(_),
+                CallSemantic::Ordinary | CallSemantic::Standard(_) | CallSemantic::RawParts,
                 RCallee::Direct { link_name, .. },
             ) = (semantic, callee)
             {

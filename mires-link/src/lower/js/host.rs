@@ -173,6 +173,15 @@ pub fn lower_call_lowered(cx: &mut JsCx<'_>, op: &Op) -> Res<super::call::Lowere
                     jsast::rt_call(ShimHelper::HostBadRead.js_name(), call_args),
                 )]));
             }
+            Some(Family::Host(HostIntrinsic::NoMemo)) => {
+                if !args.is_empty() {
+                    return Err(decline(
+                        OpClass::Host,
+                        format!("`{}` takes no arguments", HostIntrinsic::NoMemo),
+                    ));
+                }
+                return Ok(super::call::Lowered::Done(Vec::new()));
+            }
             Some(Family::Host(HostIntrinsic::Throw)) => {
                 let [arg] = args.as_slice() else {
                     return Err(decline(
@@ -710,6 +719,12 @@ fn host_marker(
                 setup,
                 jsast::rt_call(ShimHelper::Settled.js_name(), vec![value, arrow]),
             ));
+        }
+        HostIntrinsic::NoMemo => {
+            if !args.is_empty() {
+                return wrong("takes no arguments");
+            }
+            return Ok(jsast::undefined());
         }
         HostIntrinsic::ObjLit => return lower_obj_lit(cx, args),
         HostIntrinsic::ArrLit => return lower_arr_lit(cx, args),

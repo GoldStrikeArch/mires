@@ -617,6 +617,7 @@ pub(crate) const fn host_intrinsic_addr_free_arg_mode(
         | H::OpaqueFromJs
         | H::Init
         | H::Once
-        | H::ImportChunk => M::MayObserveOrEscape,
+        | H::ImportChunk
+        | H::NoMemo => M::MayObserveOrEscape,
     }
 }

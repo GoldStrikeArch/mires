@@ -131,6 +131,9 @@ fn scan_presence(
                                 HostIntrinsic::SlotSet => {
                                     p.set(ReactMemoPresence::SLOT_SET);
                                 }
+                                HostIntrinsic::NoMemo => {
+                                    p.set(ReactMemoPresence::NO_MEMO_MARKER);
+                                }
                                 _ => {}
                             }
                         } else if semantic.host_payload().is_some() {
@@ -153,11 +156,6 @@ fn scan_presence(
                                 )
                             {
                                 p.set(ReactMemoPresence::ISLAND_DISPATCH_MARKER);
-                            }
-                            if !p.has(ReactMemoPresence::NO_MEMO_MARKER)
-                                && common::is_no_memo_marker_op(op, interns)
-                            {
-                                p.set(ReactMemoPresence::NO_MEMO_MARKER);
                             }
                         }
                     }

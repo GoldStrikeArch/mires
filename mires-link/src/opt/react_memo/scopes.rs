@@ -254,14 +254,19 @@ pub(super) fn strip_no_memo_markers(
                 for (bi, oi) in sites.into_iter().rev() {
                     let op = &mut candidate.blocks[bi].plain_ops[oi];
                     if let Some(res) = op.result {
-                        let width = interns
-                            .types
-                            .get(candidate.values[res].ty)
-                            .and_then(|d| d.layout.size())
-                            .and_then(|s| u8::try_from(s).ok())
-                            .and_then(mires_object::jir::types::IntWidth::from_bytes)
-                            .unwrap_or(mires_object::jir::types::IntWidth::W32);
-                        op.kind = OpKind::Const(ConstTree::Scalar { bits: 0, width });
+                        let ty = candidate.values[res].ty;
+                        if interns.types.is_zst(ty) {
+                            op.kind = OpKind::Const(ConstTree::Unit);
+                        } else {
+                            let width = interns
+                                .types
+                                .get(ty)
+                                .and_then(|d| d.layout.size())
+                                .and_then(|s| u8::try_from(s).ok())
+                                .and_then(mires_object::jir::types::IntWidth::from_bytes)
+                                .unwrap_or(mires_object::jir::types::IntWidth::W32);
+                            op.kind = OpKind::Const(ConstTree::Scalar { bits: 0, width });
+                        }
                     } else {
                         candidate.blocks[bi].plain_ops.remove(oi);
                     }

@@ -2322,7 +2322,8 @@ fn classify_host_intrinsic_effect(intrinsic: HostIntrinsic) -> HostCallEffect {
         | HostIntrinsic::RawFromJs
         | HostIntrinsic::OpaqueToJs
         | HostIntrinsic::OpaqueFromJs
-        | HostIntrinsic::Abort => HostCallEffect::PureNonReentrant,
+        | HostIntrinsic::Abort
+        | HostIntrinsic::NoMemo => HostCallEffect::PureNonReentrant,
         HostIntrinsic::BigIntRange
         | HostIntrinsic::Uint8ArrayLength
         | HostIntrinsic::Uint8ArrayIntoBytes
@@ -2444,7 +2445,8 @@ fn is_repr_opaque_host_payload(interns: &Interns, payload: &HostPayload) -> bool
                 | HostIntrinsic::VecArr
                 | HostIntrinsic::RawToJs
                 | HostIntrinsic::RawFromJs
-                | HostIntrinsic::ImportChunk => false,
+                | HostIntrinsic::ImportChunk
+                | HostIntrinsic::NoMemo => false,
             }
         }
         HostPayload::Extern(_) | HostPayload::Block(_) => false,

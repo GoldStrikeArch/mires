@@ -515,6 +515,7 @@ fn classify_marker_section(section: &str) -> MarkerUnwind {
                 | HostIntrinsic::RawFromJs
                 | HostIntrinsic::OpaqueToJs
                 | HostIntrinsic::OpaqueFromJs
+                | HostIntrinsic::NoMemo
                 | HostIntrinsic::Map(_),
             ) => MarkerUnwind::NonThrowing,
             Some(

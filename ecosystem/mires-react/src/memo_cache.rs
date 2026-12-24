@@ -49,7 +49,5 @@ impl MemoCache {
 #[inline(always)]
 pub fn mark_no_memo() {
     #[cfg(mires)]
-    {
-        let _ = mires::js!(r#"(void "__mires_react_no_memo_v1")"#);
-    }
+    mires::__mires_no_memo_marker();
 }
