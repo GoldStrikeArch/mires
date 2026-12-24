@@ -26,7 +26,17 @@ pub struct SyntheticEvent(HostHandle);
 #[derive(Clone, Copy)]
 pub struct MouseEvent(HostHandle);
 
-/// React form input change event handle (`React.ChangeEvent<HTMLInputElement>`).
+/// React `<input>` change event handle (`React.ChangeEvent<HTMLInputElement>`).
+///
+/// `<input>` rejects textarea/select change handlers at compile time:
+///
+/// ```compile_fail
+/// use mires_react::prelude::*;
+///
+/// fn rejects_textarea_change_on_input(on_change: Callback<TextAreaChangeEvent>) -> Element {
+///     rsx! { <input on_change={on_change} /> }
+/// }
+/// ```
 #[js_opaque(
     ts = "React.ChangeEvent<HTMLInputElement>",
     ts_import = "* as React from \"react\"",
@@ -34,6 +44,44 @@ pub struct MouseEvent(HostHandle);
 )]
 #[derive(Clone, Copy)]
 pub struct ChangeEvent(HostHandle);
+
+/// React `<textarea>` change event handle (`React.ChangeEvent<HTMLTextAreaElement>`).
+///
+/// `<textarea>` rejects input-only [`ChangeEvent`] handlers at compile time:
+///
+/// ```compile_fail
+/// use mires_react::prelude::*;
+///
+/// fn rejects_input_change_on_textarea(on_change: Callback<ChangeEvent>) -> Element {
+///     rsx! { <textarea on_change={on_change} /> }
+/// }
+/// ```
+#[js_opaque(
+    ts = "React.ChangeEvent<HTMLTextAreaElement>",
+    ts_import = "* as React from \"react\"",
+    extends = SyntheticEvent
+)]
+#[derive(Clone, Copy)]
+pub struct TextAreaChangeEvent(HostHandle);
+
+/// React `<select>` change event handle (`React.ChangeEvent<HTMLSelectElement>`).
+///
+/// `<select>` rejects input-only [`ChangeEvent`] handlers at compile time:
+///
+/// ```compile_fail
+/// use mires_react::prelude::*;
+///
+/// fn rejects_input_change_on_select(on_change: Callback<ChangeEvent>) -> Element {
+///     rsx! { <select on_change={on_change} /> }
+/// }
+/// ```
+#[js_opaque(
+    ts = "React.ChangeEvent<HTMLSelectElement>",
+    ts_import = "* as React from \"react\"",
+    extends = SyntheticEvent
+)]
+#[derive(Clone, Copy)]
+pub struct SelectChangeEvent(HostHandle);
 
 /// React form submission/reset event handle (`React.FormEvent`).
 #[js_opaque(
@@ -96,6 +144,8 @@ impl_synthetic_event_methods!(
     SyntheticEvent,
     MouseEvent,
     ChangeEvent,
+    TextAreaChangeEvent,
+    SelectChangeEvent,
     FormEvent,
     KeyboardEvent,
     FocusEvent,
@@ -120,6 +170,38 @@ impl ChangeEvent {
     #[must_use]
     pub fn target_checked(&self) -> bool {
         ev_target_checked(self.as_value()).unwrap_or(false)
+    }
+}
+
+impl TextAreaChangeEvent {
+    /// Views this event as a base [`SyntheticEvent`].
+    #[must_use]
+    pub fn as_synthetic(self) -> SyntheticEvent {
+        SyntheticEvent(self.0)
+    }
+
+    /// Reads `event.target.value`, returning an empty string if absent.
+    #[must_use]
+    pub fn target_value(&self) -> String {
+        ev_target_value(self.as_value())
+            .unwrap_or_default()
+            .to_string()
+    }
+}
+
+impl SelectChangeEvent {
+    /// Views this event as a base [`SyntheticEvent`].
+    #[must_use]
+    pub fn as_synthetic(self) -> SyntheticEvent {
+        SyntheticEvent(self.0)
+    }
+
+    /// Reads `event.target.value`, returning an empty string if absent.
+    #[must_use]
+    pub fn target_value(&self) -> String {
+        ev_target_value(self.as_value())
+            .unwrap_or_default()
+            .to_string()
     }
 }
 

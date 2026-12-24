@@ -211,7 +211,10 @@ pub(super) fn emit_zero_param_support(ctx: &ComponentEmitCtx<'_>) -> TokenStream
                 ::mires_react::__private::mires::JsFn::<
                     (::mires_react::__private::mires::JsValue,),
                     ::mires_react::__private::mires::JsValue,
-                >::new(|_raw: ::mires_react::__private::mires::JsValue| #ssr_fn_ident #turbofish().as_value())
+                >::new(|_raw: ::mires_react::__private::mires::JsValue| {
+                    ::mires_react::__private::mark_no_memo();
+                    #ssr_fn_ident #turbofish().as_value()
+                })
             }
         });
         wrap_register_call(ctx, &props_ty, ssr_closure)
@@ -238,6 +241,7 @@ pub(super) fn emit_zero_param_support(ctx: &ComponentEmitCtx<'_>) -> TokenStream
             pub fn __mires_ssr_render #decl_gen(_props: #props_ty) -> ::mires_react::__private::SsrHtml
             #where_clause
             {
+                ::mires_react::__private::mark_no_memo();
                 #ssr_render_body
             }
         }
@@ -452,10 +456,12 @@ fn emit_props_register_call(bctx: &PropsBuilderCtx<'_>) -> TokenStream {
                     (::mires_react::__private::mires::JsValue,),
                     ::mires_react::__private::mires::JsValue,
                 >::new(|__mires_raw: ::mires_react::__private::mires::JsValue| {
+                    ::mires_react::__private::mark_no_memo();
                     ::mires_react::__private::unpack_rust_props::<
                         #unpacked_ty,
                         ::mires_react::__private::SsrHtml,
                     >(__mires_raw, |__mires_p: &#unpacked_ty| {
+                        ::mires_react::__private::mark_no_memo();
                         #convert_owned
                         #ssr_fn_ident #turbofish(#(__mires_owned.#param_idents),*)
                     })
@@ -532,6 +538,7 @@ fn emit_props_marker_impl(bctx: &PropsBuilderCtx<'_>) -> TokenStream {
             pub fn __mires_ssr_render #decl_gen(props: #props_ty) -> ::mires_react::__private::SsrHtml
             #where_clause
             {
+                ::mires_react::__private::mark_no_memo();
                 #ssr_render_body
             }
         }

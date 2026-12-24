@@ -46,6 +46,117 @@ function releaseWebpackSession(id, session) {
   }
 }
 
+function normalizeSlashPath(value) {
+  return typeof value === "string" ? value.replace(/\\/g, "/") : "";
+}
+
+function hasFallbackOutputTemplate(value) {
+  const normalized = normalizeSlashPath(value);
+  return normalized.includes("/fallback/") || normalized.startsWith("fallback/");
+}
+
+function hasFallbackPlugin(plugins) {
+  return (
+    Array.isArray(plugins) &&
+    plugins.some((plugin) => plugin && typeof plugin === "object" && plugin.isDevFallback === true)
+  );
+}
+
+/**
+ * Returns `true` when `config` / `context` identifies Next.js's internal dev-only client fallback
+ * compiler (responsible for emitting `fallback-build-manifest.json` so Next can serve its dev
+ * error overlay and keep HMR connected when the main app compiler fails).
+ */
+export function isNextDevFallbackWebpackConfig(config, context = null) {
+  if (!config || typeof config !== "object") {
+    return false;
+  }
+
+  if (context && typeof context === "object") {
+    if (context.dev !== true || context.isServer === true) {
+      return false;
+    }
+    if (context.nextRuntime === "nodejs" || context.nextRuntime === "edge") {
+      return false;
+    }
+  } else {
+    if (config.mode !== "development") {
+      return false;
+    }
+    const target = config.target;
+    if (
+      target === "node" ||
+      target === "webworker" ||
+      (typeof target === "string" && target.startsWith("node")) ||
+      (Array.isArray(target) &&
+        target.some(
+          (entry) =>
+            typeof entry === "string" && (entry === "webworker" || entry.startsWith("node"))
+        ))
+    ) {
+      return false;
+    }
+  }
+
+  const name = typeof config.name === "string" ? config.name : "";
+  if (name === "server" || name === "edge-server") {
+    return false;
+  }
+  if (name === "client-fallback" || name.endsWith("-fallback")) {
+    return true;
+  }
+
+  const cacheName =
+    config.cache && typeof config.cache === "object" && typeof config.cache.name === "string"
+      ? config.cache.name
+      : "";
+  if (cacheName.endsWith("-fallback")) {
+    return true;
+  }
+
+  if (
+    hasFallbackOutputTemplate(config.output?.filename) ||
+    hasFallbackOutputTemplate(config.output?.chunkFilename)
+  ) {
+    return true;
+  }
+
+  if (hasFallbackPlugin(config.plugins)) {
+    return true;
+  }
+
+  const outputPath = normalizeSlashPath(config.output?.path).replace(/\/+$/, "");
+  if (outputPath.endsWith("/fallback") && !(cacheName.length > 0 && !cacheName.endsWith("-fallback"))) {
+    return true;
+  }
+
+  return false;
+}
+
+function isNextDevFallbackCompiler(compiler) {
+  if (!compiler || typeof compiler !== "object") {
+    return false;
+  }
+  const options = compiler.options && typeof compiler.options === "object" ? compiler.options : {};
+  const mode =
+    typeof options.mode === "string"
+      ? options.mode
+      : compiler.watchMode === true
+        ? "development"
+        : undefined;
+  const name =
+    typeof options.name === "string" && options.name.length > 0
+      ? options.name
+      : typeof compiler.name === "string"
+        ? compiler.name
+        : undefined;
+  return isNextDevFallbackWebpackConfig({
+    ...options,
+    mode,
+    name,
+  });
+}
+
 export { WEBPACK_LOADER_PATH };
 
 /**
@@ -68,6 +179,14 @@ export class MiresWebpackPlugin {
   }
 
   apply(compiler) {
+    // Next.js's internal dev fallback client compiler builds only Next's error-overlay shell and
+    // `fallback-build-manifest.json` (never user `virtual:mires` modules). Attaching Rust build
+    // errors to it aborts manifest emission and leaves open tabs stuck on `Internal Server Error`
+    // without an overlay or HMR client.
+    if (isNextDevFallbackCompiler(compiler)) {
+      return;
+    }
+
     const session = this.session;
     const sessionId = retainWebpackSession(session);
     let released = false;

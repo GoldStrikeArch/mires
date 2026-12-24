@@ -17,7 +17,7 @@ use mires_runtime::rt_helper::ShimHelper;
 use crate::analysis::heap::HeapPlan;
 
 use super::classify::{
-    classify, classify_return, CodecHostKind, ConvertMode, Dir, MarshalPlan, ReturnPlan,
+    classify, classify_return, CodecHostKind, ConvertMode, MarshalPlan, ReturnPlan,
 };
 use super::helpers::MarshalEmitter;
 use super::{
@@ -2900,22 +2900,22 @@ fn marshal_plan_unifies_classification_across_directions_and_modes() {
     // Verify hoisting policy matches native_string / typed_heap settings.
     assert!(classify(&cx, str_ty, in_bstr)
         .1
-        .is_worth_hoisting(&cx, Dir::JsToRust));
+        .is_worth_hoisting(&cx, in_bstr));
     assert!(!classify(&cx, str_ty, out_bstr)
         .1
-        .is_worth_hoisting(&cx, Dir::RustToJs));
+        .is_worth_hoisting(&cx, out_bstr));
     assert!(!classify(&cx, box_i32, in_bstr)
         .1
-        .is_worth_hoisting(&cx, Dir::JsToRust));
+        .is_worth_hoisting(&cx, in_bstr));
     assert!(!classify(&cx, opt_i32, in_bstr)
         .1
-        .is_worth_hoisting(&cx, Dir::JsToRust));
+        .is_worth_hoisting(&cx, in_bstr));
     assert!(classify(&cx, host_hm, in_bstr)
         .1
-        .is_worth_hoisting(&cx, Dir::JsToRust));
+        .is_worth_hoisting(&cx, in_bstr));
     assert!(classify(&cx, host_hs, in_bstr)
         .1
-        .is_worth_hoisting(&cx, Dir::JsToRust));
+        .is_worth_hoisting(&cx, in_bstr));
 }
 
 #[test]
@@ -7055,6 +7055,835 @@ fn f32_aggregates_props_and_callbacks_apply_fround_in_node() {
         assert.throws(
           () => fromjs_f32_checked("bad"),
           (err) => err instanceof TypeError && err.message.includes("expected number for f32")
+        );
+        "#
+    );
+    run_node_script(&script);
+}
+
+#[test]
+fn fixed_size_f32_and_f64_arrays_normalize_to_plain_js_arrays_in_node() {
+    let mut tt = TestTypes::new();
+    let f32_ty = tt.float_ty(32);
+    let f64_ty = tt.float_ty(64);
+    let arr_f32_4 = tt.array_ty(f32_ty, 4);
+    let arr_f64_8 = tt.array_ty(f64_ty, 8);
+    let arr_f64_2 = tt.array_ty(f64_ty, 2);
+    let ref_thin_f32_4 = tt.shared_ref(arr_f32_4, PointerForm::Thin);
+    let ref_slot_f32_4 = tt.shared_ref(arr_f32_4, PointerForm::Slot);
+    let ref_thin_f64_8 = tt.shared_ref(arr_f64_8, PointerForm::Thin);
+    let ref_thin_f64_2 = tt.shared_ref(arr_f64_2, PointerForm::Thin);
+
+    let heap = HeapPlan::test_unregistered();
+    let cx = BoundaryCx {
+        table: &tt.interns.types,
+        interns: &tt.interns,
+        heap: &heap,
+        str_repr: crate::lower::StrWireRepr::Bytes,
+    };
+    let mk_sig = |args: Vec<TypeId>, result: TypeId| Signature {
+        abi: AbiSignature {
+            parameters: args.len() as u16,
+            ..AbiSignature::default()
+        },
+        arguments: args,
+        result,
+    };
+
+    for arr_ty in [arr_f32_4, arr_f64_8, arr_f64_2] {
+        assert!(needs_rust_to_js(&cx, arr_ty));
+        let out_sig = mk_sig(Vec::new(), arr_ty);
+        assert!(needs_js_export_wrapper_with_checks(&cx, &out_sig, false));
+        assert!(needs_js_export_wrapper_with_checks(&cx, &out_sig, true));
+    }
+    assert!(needs_js_to_rust(&cx, arr_f32_4));
+    assert!(!needs_js_to_rust(&cx, arr_f64_8));
+    assert!(!needs_js_to_rust(&cx, arr_f64_2));
+
+    let wrap = |name: &str, inner: &str, sig: &Signature, checked: bool| {
+        build_js_export_wrapper_with_checks(&cx, name, inner, sig, None, checked)
+            .unwrap_or_else(|| panic!("expected wrapper for {name}"))
+    };
+
+    let diag_sig = mk_sig(vec![f32_ty], arr_f32_4);
+    let first4_sig = mk_sig(vec![arr_f32_4], f32_ty);
+    let diag_unchecked = wrap("diagonal_unchecked", "inner_diagonal", &diag_sig, false);
+    let diag_src = jsast::stmt_to_string(&diag_unchecked);
+    assert!(
+        diag_src.contains("Array.from(") && !diag_src.contains(".slice("),
+        "expected Array.from normalization for [f32; 4]:\n{diag_src}"
+    );
+
+    let stmts = vec![
+        wrap("diagonal_checked", "inner_diagonal", &diag_sig, true),
+        diag_unchecked,
+        wrap("first4_checked", "inner_first4", &first4_sig, true),
+        wrap("first4_unchecked", "inner_first4", &first4_sig, false),
+        wrap(
+            "f64_8_checked",
+            "inner_id",
+            &mk_sig(vec![arr_f64_8], arr_f64_8),
+            true,
+        ),
+        wrap(
+            "f64_8_out_unchecked",
+            "inner_ret_f64_8",
+            &mk_sig(vec![], arr_f64_8),
+            false,
+        ),
+        wrap(
+            "f64_2_checked",
+            "inner_id",
+            &mk_sig(vec![arr_f64_2], arr_f64_2),
+            true,
+        ),
+        wrap(
+            "f64_2_out_unchecked",
+            "inner_ret_f64_2",
+            &mk_sig(vec![], arr_f64_2),
+            false,
+        ),
+        jsast::function(
+            "async_out_f32_4",
+            vec!["$p0".to_owned()],
+            lower_export_out_body(&cx, "$p0", arr_f32_4),
+        ),
+        jsast::function(
+            "tojs_thin_f32_4",
+            vec!["$p0".to_owned()],
+            lower_marshal_to_js_body(&cx, "$p0", ref_thin_f32_4),
+        ),
+        jsast::function(
+            "tojs_slot_f32_4",
+            vec!["$p0".to_owned()],
+            lower_marshal_to_js_body(&cx, "$p0", ref_slot_f32_4),
+        ),
+        jsast::function(
+            "tojson_f32_4",
+            vec!["$p0".to_owned()],
+            lower_marshal_to_json_body(&cx, "$p0", ref_thin_f32_4),
+        ),
+        jsast::function(
+            "fromjson_f32_4",
+            vec!["$p0".to_owned()],
+            lower_marshal_from_json_body(&cx, "$p0", arr_f32_4),
+        ),
+        jsast::function(
+            "tojson_f64_8",
+            vec!["$p0".to_owned()],
+            lower_marshal_to_json_body(&cx, "$p0", ref_thin_f64_8),
+        ),
+        jsast::function(
+            "tojson_f64_2",
+            vec!["$p0".to_owned()],
+            lower_marshal_to_json_body(&cx, "$p0", ref_thin_f64_2),
+        ),
+    ];
+    let program_src = jsast::program_to_string(&stmts);
+
+    let script = format!(
+        r#"
+        const __rt = {{
+          read_array(p, n) {{
+            const held = p.$b[p.$o];
+            if ((Array.isArray(held) || ArrayBuffer.isView(held)) && held.length === n) return held;
+            return Array.prototype.slice.call(p.$b, p.$o, p.$o + n);
+          }},
+        }};
+        let lastDiagBuf = null;
+        let lastFirst4Arg = null;
+        const backedF64_8 = new Float64Array([1.00000001, 16777217, -0, 3.5, -4.25, 0, Infinity, -Infinity]);
+        const backedF64_2_plain = [1.00000001, 16777217];
+
+        function inner_diagonal(v) {{
+          lastDiagBuf = new Float32Array(4).fill(v);
+          return lastDiagBuf;
+        }}
+        function inner_first4(values) {{
+          lastFirst4Arg = values;
+          return values[0];
+        }}
+        function inner_id(x) {{ return x; }}
+        function inner_ret_f64_8() {{ return backedF64_8; }}
+        function inner_ret_f64_2() {{ return backedF64_2_plain; }}
+
+        {program_src}
+
+        for (const [diag, first4] of [
+          [diagonal_checked, first4_checked],
+          [diagonal_unchecked, first4_unchecked],
+        ]) {{
+          const values = diag(2);
+          assert.strictEqual(Array.isArray(values), true);
+          assert.strictEqual(values instanceof Float32Array, false);
+          assert.deepStrictEqual(values, [2, 2, 2, 2]);
+          assert.deepStrictEqual(values.map((n) => n.toFixed(2)), ["2.00", "2.00", "2.00", "2.00"]);
+          assert.strictEqual(JSON.stringify(values), "[2,2,2,2]");
+          assert.strictEqual(first4(values), 2);
+          assert.strictEqual(values.push(5), 5);
+          values[0] = 99;
+          assert.strictEqual(lastDiagBuf[0], 2, "mutating returned JS array must not mutate Float32Array");
+
+          assert.strictEqual(first4([1.00000001, 16777217, -0, 2]), 1);
+          assert.strictEqual(Array.isArray(lastFirst4Arg), true);
+          assert.strictEqual(lastFirst4Arg[0], 1);
+          assert.strictEqual(lastFirst4Arg[1], 16777216);
+          assert.ok(Object.is(lastFirst4Arg[2], -0));
+        }}
+
+        assert.throws(
+          () => first4_checked(new Float32Array([1, 2, 3, 4])),
+          (e) => e instanceof TypeError && e.message.includes("expected 4-element array")
+        );
+        assert.throws(
+          () => first4_checked([1, 2, 3]),
+          (e) => e instanceof TypeError && e.message.includes("expected 4-element array")
+        );
+        assert.throws(
+          () => first4_checked([1, "bad", 3, 4]),
+          (e) => e instanceof TypeError && e.message.includes("[1]: expected number for f32")
+        );
+
+        const rawF32 = new Float32Array([1.5, -2.25, 3, 4]);
+        for (const out of [
+          async_out_f32_4(rawF32),
+          tojs_thin_f32_4(rawF32),
+          tojs_slot_f32_4({{ $b: [rawF32], $o: 0 }}),
+          tojson_f32_4(rawF32),
+        ]) {{
+          assert.strictEqual(Array.isArray(out), true);
+          assert.deepStrictEqual(out, [1.5, -2.25, 3, 4]);
+          assert.strictEqual(JSON.stringify(out), "[1.5,-2.25,3,4]");
+          out[0] = 77;
+          assert.strictEqual(rawF32[0], 1.5);
+        }}
+        const decodedF32 = fromjson_f32_4([1.00000001, 16777217, -0, 2]);
+        assert.strictEqual(Array.isArray(decodedF32), true);
+        assert.deepStrictEqual(decodedF32, [1, 16777216, -0, 2]);
+        assert.ok(Object.is(decodedF32[2], -0));
+
+        const f64Out8 = f64_8_out_unchecked();
+        assert.strictEqual(Array.isArray(f64Out8), true);
+        assert.strictEqual(f64Out8 instanceof Float64Array, false);
+        assert.strictEqual(f64Out8[0], 1.00000001);
+        assert.strictEqual(f64Out8[1], 16777217);
+        assert.ok(Object.is(f64Out8[2], -0));
+        f64Out8[0] = 0;
+        assert.strictEqual(backedF64_8[0], 1.00000001);
+        const f64Checked8 = f64_8_checked([1.00000001, 16777217, -0, 3, 4, 5, 6, 7]);
+        assert.strictEqual(Array.isArray(f64Checked8), true);
+        assert.strictEqual(f64Checked8[0], 1.00000001);
+        assert.strictEqual(f64Checked8[1], 16777217);
+        assert.strictEqual(JSON.stringify(tojson_f64_8(new Float64Array([1, 2, 3, 4, 5, 6, 7, 8]))), "[1,2,3,4,5,6,7,8]");
+
+        const f64Out2 = f64_2_out_unchecked();
+        assert.strictEqual(Array.isArray(f64Out2), true);
+        assert.notStrictEqual(f64Out2, backedF64_2_plain, "plain JS Array output must be detached");
+        assert.deepStrictEqual(f64Out2, [1.00000001, 16777217]);
+        f64Out2[0] = 0;
+        assert.strictEqual(backedF64_2_plain[0], 1.00000001);
+        assert.deepStrictEqual(f64_2_checked([1.00000001, 16777217]), [1.00000001, 16777217]);
+        assert.strictEqual(JSON.stringify(tojson_f64_2(new Float64Array([1.5, 2.5]))), "[1.5,2.5]");
+        assert.strictEqual(JSON.stringify(tojson_f64_2([1.5, 2.5])), "[1.5,2.5]");
+        "#
+    );
+    run_node_script(&script);
+}
+
+#[test]
+fn fixed_size_int_bool_and_char_arrays_normalize_to_plain_js_arrays_in_node() {
+    let mut tt = TestTypes::new();
+    let bool_ty = tt.bool_ty();
+    let u8_ty = tt.int(false, 8);
+    let i32_ty = tt.int(true, 32);
+    let i64_ty = tt.int(true, 64);
+    let u64_ty = tt.int(false, 64);
+    let char_ty = tt.char_ty();
+
+    let arr_i32_4 = tt.array_ty(i32_ty, 4);
+    let arr_u8_4 = tt.array_ty(u8_ty, 4);
+    let arr_bool_4 = tt.array_ty(bool_ty, 4);
+    let arr_i64_2 = tt.array_ty(i64_ty, 2);
+    let arr_u64_2 = tt.array_ty(u64_ty, 2);
+    let arr_char_2 = tt.array_ty(char_ty, 2);
+
+    let ref_thin_i32_4 = tt.shared_ref(arr_i32_4, PointerForm::Thin);
+    let ref_thin_u8_4 = tt.shared_ref(arr_u8_4, PointerForm::Thin);
+    let ref_thin_i64_2 = tt.shared_ref(arr_i64_2, PointerForm::Thin);
+    let ref_thin_char_2 = tt.shared_ref(arr_char_2, PointerForm::Thin);
+
+    let heap = HeapPlan::test_unregistered();
+    let cx = BoundaryCx {
+        table: &tt.interns.types,
+        interns: &tt.interns,
+        heap: &heap,
+        str_repr: crate::lower::StrWireRepr::Bytes,
+    };
+    let mk_sig = |args: Vec<TypeId>, result: TypeId| Signature {
+        abi: AbiSignature {
+            parameters: args.len() as u16,
+            ..AbiSignature::default()
+        },
+        arguments: args,
+        result,
+    };
+
+    for arr_ty in [
+        arr_i32_4, arr_u8_4, arr_bool_4, arr_i64_2, arr_u64_2, arr_char_2,
+    ] {
+        assert!(needs_rust_to_js(&cx, arr_ty));
+    }
+    assert!(needs_js_to_rust(&cx, arr_char_2));
+    for arr_ty in [arr_i32_4, arr_u8_4, arr_bool_4, arr_i64_2, arr_u64_2] {
+        assert!(!needs_js_to_rust(&cx, arr_ty));
+    }
+
+    let wrap = |name: &str, inner: &str, sig: &Signature, checked: bool| {
+        build_js_export_wrapper_with_checks(&cx, name, inner, sig, None, checked)
+            .unwrap_or_else(|| panic!("expected wrapper for {name}"))
+    };
+
+    let stmts = vec![
+        wrap(
+            "i32_4_checked",
+            "inner_i32_4",
+            &mk_sig(vec![arr_i32_4], arr_i32_4),
+            true,
+        ),
+        wrap(
+            "i32_4_out_unchecked",
+            "inner_ret_i32_4",
+            &mk_sig(vec![], arr_i32_4),
+            false,
+        ),
+        wrap(
+            "u8_4_checked",
+            "inner_u8_4",
+            &mk_sig(vec![arr_u8_4], arr_u8_4),
+            true,
+        ),
+        wrap(
+            "u8_4_out_unchecked",
+            "inner_ret_u8_4",
+            &mk_sig(vec![], arr_u8_4),
+            false,
+        ),
+        wrap(
+            "bool_4_checked",
+            "inner_id",
+            &mk_sig(vec![arr_bool_4], arr_bool_4),
+            true,
+        ),
+        wrap(
+            "bool_4_out_unchecked",
+            "inner_id",
+            &mk_sig(vec![arr_bool_4], arr_bool_4),
+            false,
+        ),
+        wrap(
+            "i64_2_checked",
+            "inner_i64_2",
+            &mk_sig(vec![arr_i64_2], arr_i64_2),
+            true,
+        ),
+        wrap(
+            "i64_2_out_unchecked",
+            "inner_ret_i64_2",
+            &mk_sig(vec![], arr_i64_2),
+            false,
+        ),
+        wrap(
+            "u64_2_checked",
+            "inner_u64_2",
+            &mk_sig(vec![arr_u64_2], arr_u64_2),
+            true,
+        ),
+        wrap(
+            "char_2_checked",
+            "inner_char_2",
+            &mk_sig(vec![arr_char_2], arr_char_2),
+            true,
+        ),
+        wrap(
+            "char_2_unchecked",
+            "inner_char_2",
+            &mk_sig(vec![arr_char_2], arr_char_2),
+            false,
+        ),
+        jsast::function(
+            "tojson_i32_4",
+            vec!["$p0".to_owned()],
+            lower_marshal_to_json_body(&cx, "$p0", ref_thin_i32_4),
+        ),
+        jsast::function(
+            "tojson_u8_4",
+            vec!["$p0".to_owned()],
+            lower_marshal_to_json_body(&cx, "$p0", ref_thin_u8_4),
+        ),
+        jsast::function(
+            "tojson_i64_2",
+            vec!["$p0".to_owned()],
+            lower_marshal_to_json_body(&cx, "$p0", ref_thin_i64_2),
+        ),
+        jsast::function(
+            "fromjson_i64_2",
+            vec!["$p0".to_owned()],
+            lower_marshal_from_json_body(&cx, "$p0", arr_i64_2),
+        ),
+        jsast::function(
+            "tojson_char_2",
+            vec!["$p0".to_owned()],
+            lower_marshal_to_json_body(&cx, "$p0", ref_thin_char_2),
+        ),
+        jsast::function(
+            "fromjson_char_2",
+            vec!["$p0".to_owned()],
+            lower_marshal_from_json_body(&cx, "$p0", arr_char_2),
+        ),
+    ];
+    let program_src = jsast::program_to_string(&stmts);
+
+    let script = format!(
+        r#"
+        const backedI32_4 = new Int32Array([-2147483648, -1, 0, 2147483647]);
+        const backedU8_4 = new Uint8Array([0, 1, 128, 255]);
+        const backedI64_2 = new BigInt64Array([-9007199254740991n, 42n]);
+
+        function inner_id(x) {{ return x; }}
+        function inner_i32_4(x) {{ return new Int32Array(x); }}
+        function inner_ret_i32_4() {{ return backedI32_4; }}
+        function inner_u8_4(x) {{ return new Uint8Array(x); }}
+        function inner_ret_u8_4() {{ return backedU8_4; }}
+        function inner_i64_2(x) {{ return new BigInt64Array(x); }}
+        function inner_ret_i64_2() {{ return backedI64_2; }}
+        function inner_u64_2(x) {{ return new BigUint64Array(x); }}
+        function inner_char_2(x) {{ return new Uint32Array(x); }}
+
+        {program_src}
+
+        for (const out of [
+          i32_4_out_unchecked(),
+          i32_4_checked([-2147483648, -1, 0, 2147483647]),
+          tojson_i32_4(backedI32_4),
+        ]) {{
+          assert.strictEqual(Array.isArray(out), true);
+          assert.strictEqual(out instanceof Int32Array, false);
+          assert.deepStrictEqual(out, [-2147483648, -1, 0, 2147483647]);
+          assert.strictEqual(JSON.stringify(out), "[-2147483648,-1,0,2147483647]");
+          out[0] = 0;
+          assert.strictEqual(backedI32_4[0], -2147483648);
+        }}
+
+        for (const out of [
+          u8_4_out_unchecked(),
+          u8_4_checked([0, 1, 128, 255]),
+          tojson_u8_4(backedU8_4),
+        ]) {{
+          assert.strictEqual(Array.isArray(out), true);
+          assert.strictEqual(out instanceof Uint8Array, false);
+          assert.deepStrictEqual(out, [0, 1, 128, 255]);
+          assert.strictEqual(JSON.stringify(out), "[0,1,128,255]");
+          out[0] = 99;
+          assert.strictEqual(backedU8_4[0], 0);
+        }}
+        assert.throws(() => u8_4_checked([0, 1, 2, 256]), TypeError);
+
+        const boolSrc = [true, false, true, false];
+        for (const out of [bool_4_checked(boolSrc), bool_4_out_unchecked(boolSrc)]) {{
+          assert.strictEqual(Array.isArray(out), true);
+          assert.notStrictEqual(out, boolSrc);
+          assert.deepStrictEqual(out, [true, false, true, false]);
+        }}
+
+        for (const out of [i64_2_out_unchecked(), i64_2_checked([-9007199254740991n, 42n])]) {{
+          assert.strictEqual(Array.isArray(out), true);
+          assert.deepStrictEqual(out, [-9007199254740991n, 42n]);
+        }}
+        const u64Out = u64_2_checked([0n, 18446744073709551615n]);
+        assert.strictEqual(Array.isArray(u64Out), true);
+        assert.deepStrictEqual(u64Out, [0n, 18446744073709551615n]);
+        const i64JsonOut = tojson_i64_2(backedI64_2);
+        assert.strictEqual(Array.isArray(i64JsonOut), true);
+        assert.deepStrictEqual(i64JsonOut, [-9007199254740991, 42]);
+        assert.deepStrictEqual(fromjson_i64_2([-5, 42n]), [-5n, 42n]);
+
+        for (const fn of [char_2_checked, char_2_unchecked]) {{
+          const out = fn(["A", "\u{{1f680}}"]);
+          assert.strictEqual(Array.isArray(out), true);
+          assert.deepStrictEqual(out, ["A", "\u{{1f680}}"]);
+        }}
+        const charJsonOut = tojson_char_2(new Uint32Array([65, 0x1f680]));
+        assert.strictEqual(Array.isArray(charJsonOut), true);
+        assert.deepStrictEqual(charJsonOut, ["A", "\u{{1f680}}"]);
+        assert.deepStrictEqual(fromjson_char_2(["A", "\u{{1f680}}"]), [65, 0x1f680]);
+        "#
+    );
+    run_node_script(&script);
+}
+
+#[test]
+fn nested_and_composite_fixed_arrays_normalize_in_checked_unchecked_and_json_modes_in_node() {
+    let mut tt = TestTypes::new();
+    let unit = tt.unit();
+    let u8_ty = tt.int(false, 8);
+    let i32_ty = tt.int(true, 32);
+    let usize_ty = tt.int(false, 32);
+    let f32_ty = tt.float_ty(32);
+    let string_ty = tt.string(u8_ty, usize_ty, unit);
+
+    let arr_str_2 = tt.array_ty(string_ty, 2);
+    let arr_f32_2 = tt.array_ty(f32_ty, 2);
+    let mat_2x2 = tt.array_ty(arr_f32_2, 2);
+    let arr_f32_4 = tt.array_ty(f32_ty, 4);
+    let holder_ty = tt.plain_struct("Holder", &[("arr", arr_f32_4), ("tag", i32_ty)]);
+    let opt_arr_f32_4 = tt.option(
+        arr_f32_4,
+        EnumRepr::Wire(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false }),
+    );
+    let vec_arr_f32_4 = tt.vec(arr_f32_4, usize_ty, unit);
+
+    let ref_arr_str_2 = tt.shared_ref(arr_str_2, PointerForm::Thin);
+    let ref_mat_2x2 = tt.shared_ref(mat_2x2, PointerForm::Thin);
+    let ref_holder = tt.shared_ref(holder_ty, PointerForm::Thin);
+    let ref_opt_arr = tt.shared_ref(opt_arr_f32_4, PointerForm::Thin);
+    let ref_vec_arr = tt.shared_ref(vec_arr_f32_4, PointerForm::Thin);
+
+    let heap = HeapPlan::test_unregistered();
+    let cx = BoundaryCx {
+        table: &tt.interns.types,
+        interns: &tt.interns,
+        heap: &heap,
+        str_repr: crate::lower::StrWireRepr::HostUtf16,
+    };
+    let mk_sig = |args: Vec<TypeId>, result: TypeId| Signature {
+        abi: AbiSignature {
+            parameters: args.len() as u16,
+            ..AbiSignature::default()
+        },
+        arguments: args,
+        result,
+    };
+
+    for ty in [arr_str_2, mat_2x2, holder_ty, opt_arr_f32_4, vec_arr_f32_4] {
+        assert!(needs_rust_to_js(&cx, ty));
+        assert!(needs_js_to_rust(&cx, ty));
+    }
+    let out_export = ConvertMode::export_out();
+    assert!(!classify(&cx, arr_f32_4, out_export)
+        .1
+        .is_worth_hoisting(&cx, out_export));
+    assert!(classify(&cx, arr_str_2, out_export)
+        .1
+        .is_worth_hoisting(&cx, out_export));
+    assert!(classify(&cx, mat_2x2, out_export)
+        .1
+        .is_worth_hoisting(&cx, out_export));
+
+    let wrap = |name: &str, inner: &str, sig: &Signature, checked: bool| {
+        build_js_export_wrapper_with_checks(&cx, name, inner, sig, None, checked)
+            .unwrap_or_else(|| panic!("expected wrapper for {name}"))
+    };
+    let to_json_fn = |name: &str, ty: TypeId| {
+        jsast::function(
+            name,
+            vec!["$p0".to_owned()],
+            lower_marshal_to_json_body(&cx, "$p0", ty),
+        )
+    };
+    let from_json_fn = |name: &str, ty: TypeId| {
+        jsast::function(
+            name,
+            vec!["$p0".to_owned()],
+            lower_marshal_from_json_body(&cx, "$p0", ty),
+        )
+    };
+
+    let stmts = vec![
+        wrap(
+            "str_arr_checked",
+            "inner_id",
+            &mk_sig(vec![arr_str_2], arr_str_2),
+            true,
+        ),
+        wrap(
+            "str_arr_unchecked",
+            "inner_id",
+            &mk_sig(vec![arr_str_2], arr_str_2),
+            false,
+        ),
+        wrap(
+            "mat_checked",
+            "inner_mat",
+            &mk_sig(vec![mat_2x2], mat_2x2),
+            true,
+        ),
+        wrap(
+            "mat_unchecked",
+            "inner_mat",
+            &mk_sig(vec![mat_2x2], mat_2x2),
+            false,
+        ),
+        wrap(
+            "holder_checked",
+            "inner_holder",
+            &mk_sig(vec![holder_ty], holder_ty),
+            true,
+        ),
+        wrap(
+            "holder_unchecked",
+            "inner_holder",
+            &mk_sig(vec![holder_ty], holder_ty),
+            false,
+        ),
+        wrap(
+            "opt_arr_checked",
+            "inner_opt_arr",
+            &mk_sig(vec![opt_arr_f32_4], opt_arr_f32_4),
+            true,
+        ),
+        wrap(
+            "opt_arr_unchecked",
+            "inner_opt_arr",
+            &mk_sig(vec![opt_arr_f32_4], opt_arr_f32_4),
+            false,
+        ),
+        wrap(
+            "vec_arr_checked",
+            "inner_vec_arr",
+            &mk_sig(vec![vec_arr_f32_4], vec_arr_f32_4),
+            true,
+        ),
+        wrap(
+            "vec_arr_unchecked",
+            "inner_vec_arr",
+            &mk_sig(vec![vec_arr_f32_4], vec_arr_f32_4),
+            false,
+        ),
+        to_json_fn("tojson_str_arr", ref_arr_str_2),
+        from_json_fn("fromjson_str_arr", arr_str_2),
+        to_json_fn("tojson_mat", ref_mat_2x2),
+        from_json_fn("fromjson_mat", mat_2x2),
+        to_json_fn("tojson_holder", ref_holder),
+        from_json_fn("fromjson_holder", holder_ty),
+        to_json_fn("tojson_opt_arr", ref_opt_arr),
+        from_json_fn("fromjson_opt_arr", opt_arr_f32_4),
+        to_json_fn("tojson_vec_arr", ref_vec_arr),
+        from_json_fn("fromjson_vec_arr", vec_arr_f32_4),
+    ];
+    let program_src = jsast::program_to_string(&stmts);
+
+    let script = format!(
+        r#"
+        const __rt = {{
+          hstr_in(s) {{ return s; }},
+        }};
+        let lastInnerMat = null;
+        let lastInnerHolder = null;
+        let lastInnerVec = null;
+
+        function inner_id(x) {{ return x; }}
+        function inner_mat(m) {{
+          lastInnerMat = [new Float32Array(m[0]), new Float32Array(m[1])];
+          return lastInnerMat;
+        }}
+        function inner_holder(h) {{
+          lastInnerHolder = {{ arr: new Float32Array(h.arr), tag: h.tag }};
+          return lastInnerHolder;
+        }}
+        function inner_opt_arr(o) {{
+          if (o.TAG === "None") return o;
+          return {{ TAG: "Some", _0: new Float32Array(o._0) }};
+        }}
+        function inner_vec_arr(v) {{
+          const buf = Array.from({{ length: v.len }}, (_, i) => new Float32Array(v.buf[i]));
+          lastInnerVec = {{ buf, len: v.len }};
+          return lastInnerVec;
+        }}
+
+        {program_src}
+
+        for (const fn of [str_arr_checked, str_arr_unchecked]) {{
+          const out = fn(["hello", "world"]);
+          assert.strictEqual(Array.isArray(out), true);
+          assert.deepStrictEqual(out, ["hello", "world"]);
+        }}
+        assert.throws(
+          () => str_arr_checked(["ok", 42]),
+          (e) => e instanceof TypeError && e.message.includes("[1]: expected string")
+        );
+        assert.deepStrictEqual(tojson_str_arr(fromjson_str_arr(["alpha", "beta"])), ["alpha", "beta"]);
+
+        for (const fn of [mat_checked, mat_unchecked]) {{
+          const out = fn([[1.00000001, 2], [16777217, -0]]);
+          assert.strictEqual(Array.isArray(out) && Array.isArray(out[0]) && Array.isArray(out[1]), true);
+          assert.strictEqual(out[0] instanceof Float32Array, false);
+          assert.deepStrictEqual(out, [[1, 2], [16777216, -0]]);
+          assert.ok(Object.is(out[1][1], -0));
+          assert.strictEqual(JSON.stringify(out), "[[1,2],[16777216,0]]");
+          out[0][0] = 99;
+          assert.strictEqual(lastInnerMat[0][0], 1);
+        }}
+        assert.throws(
+          () => mat_checked([[1, 2], ["bad", 4]]),
+          (e) => e instanceof TypeError && e.message.includes("[1]: [0]: expected number for f32")
+        );
+        const matRust = fromjson_mat([[1.00000001, 2], [3, 4]]);
+        const matJson = tojson_mat([new Float32Array(matRust[0]), new Float32Array(matRust[1])]);
+        assert.strictEqual(Array.isArray(matJson) && Array.isArray(matJson[0]), true);
+        assert.strictEqual(JSON.stringify(matJson), "[[1,2],[3,4]]");
+
+        for (const fn of [holder_checked, holder_unchecked]) {{
+          const out = fn({{ arr: [1.00000001, 16777217, 3, 4], tag: 7 }});
+          assert.strictEqual(Array.isArray(out.arr), true);
+          assert.strictEqual(out.arr instanceof Float32Array, false);
+          assert.deepStrictEqual(out, {{ arr: [1, 16777216, 3, 4], tag: 7 }});
+          assert.strictEqual(JSON.stringify(out), '{{"arr":[1,16777216,3,4],"tag":7}}');
+          out.arr[0] = 99;
+          assert.strictEqual(lastInnerHolder.arr[0], 1);
+        }}
+        assert.throws(
+          () => holder_checked({{ arr: [1, 2, "x", 4], tag: 7 }}),
+          (e) => e instanceof TypeError && e.message.includes("arr: [2]: expected number for f32")
+        );
+        const holderRust = fromjson_holder({{ arr: [1.00000001, 2, 3, 4], tag: 9 }});
+        const holderJson = tojson_holder({{ arr: new Float32Array(holderRust.arr), tag: holderRust.tag }});
+        assert.strictEqual(Array.isArray(holderJson.arr), true);
+        assert.strictEqual(JSON.stringify(holderJson), '{{"arr":[1,2,3,4],"tag":9}}');
+
+        for (const fn of [opt_arr_checked, opt_arr_unchecked]) {{
+          assert.strictEqual(fn(undefined), undefined);
+          assert.strictEqual(fn(null), undefined);
+          const out = fn([1.00000001, 2, 3, 4]);
+          assert.strictEqual(Array.isArray(out), true);
+          assert.deepStrictEqual(out, [1, 2, 3, 4]);
+        }}
+        assert.strictEqual(tojson_opt_arr({{ TAG: "None" }}), null);
+        const optSomeJson = tojson_opt_arr({{ TAG: "Some", _0: new Float32Array([5, 6, 7, 8]) }});
+        assert.strictEqual(Array.isArray(optSomeJson), true);
+        assert.strictEqual(JSON.stringify(optSomeJson), "[5,6,7,8]");
+        assert.deepStrictEqual(fromjson_opt_arr(null), {{ TAG: "None" }});
+        assert.deepStrictEqual(fromjson_opt_arr([1.00000001, 2, 3, 4]), {{ TAG: "Some", _0: [1, 2, 3, 4] }});
+
+        for (const fn of [vec_arr_checked, vec_arr_unchecked]) {{
+          const out = fn([[1.00000001, 2, 3, 4], [16777217, 6, 7, 8]]);
+          assert.strictEqual(Array.isArray(out) && Array.isArray(out[0]) && Array.isArray(out[1]), true);
+          assert.deepStrictEqual(out, [[1, 2, 3, 4], [16777216, 6, 7, 8]]);
+          assert.strictEqual(JSON.stringify(out), "[[1,2,3,4],[16777216,6,7,8]]");
+          out[0][0] = 99;
+          assert.strictEqual(lastInnerVec.buf[0][0], 1);
+        }}
+        const vecRust = fromjson_vec_arr([[1.00000001, 2, 3, 4]]);
+        const vecJson = tojson_vec_arr({{ buf: [new Float32Array(vecRust.buf[0])], len: 1 }});
+        assert.strictEqual(Array.isArray(vecJson[0]), true);
+        assert.strictEqual(JSON.stringify(vecJson), "[[1,2,3,4]]");
+        "#
+    );
+    run_node_script(&script);
+}
+
+#[test]
+fn zst_fixed_arrays_in_json_codec_emit_arrays_and_validate_in_node() {
+    let mut tt = TestTypes::new();
+    let unit = tt.unit();
+    let i32_ty = tt.int(true, 32);
+    let f32_ty = tt.float_ty(32);
+
+    let mut mk_zst_array = |element: TypeId, length: u64| {
+        let id = tt.id();
+        tt.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Array { element, length },
+            layout: LayoutFacts::zst(),
+            js: JsFacts {
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                byte_element: false,
+                shape: mires_object::jir::types::JsShape::Plain,
+            },
+        });
+        id
+    };
+    let arr_unit_3 = mk_zst_array(unit, 3);
+    let arr_f32_0 = mk_zst_array(f32_ty, 0);
+    let zst_holder_ty = tt.plain_struct(
+        "ZstHolder",
+        &[("units", arr_unit_3), ("empty", arr_f32_0), ("n", i32_ty)],
+    );
+    let ref_unit_3 = tt.shared_ref(arr_unit_3, PointerForm::Thin);
+    let ref_f32_0 = tt.shared_ref(arr_f32_0, PointerForm::Thin);
+    let ref_zst_holder = tt.shared_ref(zst_holder_ty, PointerForm::Thin);
+
+    let heap = HeapPlan::test_unregistered();
+    let cx = BoundaryCx {
+        table: &tt.interns.types,
+        interns: &tt.interns,
+        heap: &heap,
+        str_repr: crate::lower::StrWireRepr::HostUtf16,
+    };
+
+    let stmts = vec![
+        jsast::function(
+            "tojson_unit_3",
+            vec!["$p0".to_owned()],
+            lower_marshal_to_json_body(&cx, "$p0", ref_unit_3),
+        ),
+        jsast::function(
+            "fromjson_unit_3",
+            vec!["$p0".to_owned()],
+            lower_marshal_from_json_body(&cx, "$p0", arr_unit_3),
+        ),
+        jsast::function(
+            "tojson_f32_0",
+            vec!["$p0".to_owned()],
+            lower_marshal_to_json_body(&cx, "$p0", ref_f32_0),
+        ),
+        jsast::function(
+            "fromjson_f32_0",
+            vec!["$p0".to_owned()],
+            lower_marshal_from_json_body(&cx, "$p0", arr_f32_0),
+        ),
+        jsast::function(
+            "tojson_zst_holder",
+            vec!["$p0".to_owned()],
+            lower_marshal_to_json_body(&cx, "$p0", ref_zst_holder),
+        ),
+        jsast::function(
+            "fromjson_zst_holder",
+            vec!["$p0".to_owned()],
+            lower_marshal_from_json_body(&cx, "$p0", zst_holder_ty),
+        ),
+    ];
+    let program_src = jsast::program_to_string(&stmts);
+
+    let script = format!(
+        r#"
+        {program_src}
+
+        assert.deepStrictEqual(tojson_unit_3(undefined), [null, null, null]);
+        assert.deepStrictEqual(fromjson_unit_3([null, undefined, null]), [undefined, undefined, undefined]);
+        assert.throws(
+          () => fromjson_unit_3([null, 1, null]),
+          (e) => e instanceof TypeError && e.message.includes("[1]: expected null or undefined")
+        );
+
+        assert.deepStrictEqual(tojson_f32_0(undefined), []);
+        assert.deepStrictEqual(fromjson_f32_0([]), []);
+        assert.throws(
+          () => fromjson_f32_0([1]),
+          (e) => e instanceof TypeError && e.message.includes("expected 0-element array")
+        );
+
+        assert.deepStrictEqual(
+          tojson_zst_holder({{ units: undefined, empty: undefined, n: 5 }}),
+          {{ units: [null, null, null], empty: [], n: 5 }}
+        );
+        assert.deepStrictEqual(
+          fromjson_zst_holder({{ units: [null, null, null], empty: [], n: 5 }}),
+          {{ units: [undefined, undefined, undefined], empty: [], n: 5 }}
         );
         "#
     );

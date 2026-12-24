@@ -276,7 +276,7 @@ fn walks_up_parent_directory_for_subfolder_crate_and_adds_react_plugin() {
     assert_eq!(pkg["scripts"]["prebuild"], "node prepare.js");
     assert_eq!(
         pkg["scripts"]["build"],
-        r#"cargo mires types --manifest-path "./crates/ui/Cargo.toml" && tsc -b && vite build"#
+        r#"cargo mires types --manifest-path "./crates/ui/Cargo.toml" --js-dir . && tsc -b && vite build"#
     );
 
     let vite_cfg = fs::read_to_string(js_root.join("vite.config.ts")).unwrap();
@@ -330,7 +330,8 @@ workspace = true
             has_src_lib: true,
             ..CargoPatchOptions::default()
         },
-    );
+    )
+    .unwrap();
     assert!(
         patched.contains("crate-type = [\"cdylib\", \"rlib\"]"),
         "{patched}"
@@ -1127,7 +1128,8 @@ fn add_nextjs_persists_use_client_in_cargo_metadata() {
             has_src_lib: false,
             ..CargoPatchOptions::default()
         },
-    );
+    )
+    .unwrap();
     assert!(patched.contains("use-client = true"), "{patched}");
     assert!(
         notes.iter().any(|n| n.contains("use-client = true")),
@@ -1145,7 +1147,8 @@ fn add_nextjs_persists_use_client_in_cargo_metadata() {
             has_src_lib: false,
             ..CargoPatchOptions::default()
         },
-    );
+    )
+    .unwrap();
     assert!(kept.contains("use-client = false"), "{kept}");
     assert!(!kept.contains("use-client = true"), "{kept}");
 
@@ -1674,7 +1677,7 @@ fn discovers_single_child_js_app_and_rejects_ambiguous_children_atomically() {
     assert_eq!(web_pkg["devDependencies"]["unplugin-mires"], "^0.2.1");
     assert_eq!(
         web_pkg["scripts"]["build"],
-        r#"cargo mires types --manifest-path "../Cargo.toml" && tsc -b && vite build"#
+        r#"cargo mires types --manifest-path "../Cargo.toml" --js-dir . && tsc -b && vite build"#
     );
 
     let root_gi = fs::read_to_string(root.join(".gitignore")).unwrap();
@@ -1853,7 +1856,7 @@ fn explicit_js_dir_supports_sibling_app_bundlers_and_errors_cleanly() {
     assert_eq!(frontend_pkg["devDependencies"]["unplugin-mires"], "^0.2.1");
     assert_eq!(
         frontend_pkg["scripts"]["typecheck"],
-        r#"cargo mires types --manifest-path "../crate/Cargo.toml" && tsc --noEmit"#
+        r#"cargo mires types --manifest-path "../crate/Cargo.toml" --js-dir . && tsc --noEmit"#
     );
     assert_eq!(vite_report.js_root, Some(rel_frontend.clone()));
     assert_eq!(vite_report.js_package_manager, JsPackageManager::Yarn);
@@ -2058,7 +2061,8 @@ fn add_persists_and_updates_js_dir_metadata_for_sibling_and_child_apps_with_spac
             js_dir: CargoJsDirPatch::Set("../shop ui"),
             ..CargoPatchOptions::default()
         },
-    );
+    )
+    .unwrap();
     assert!(
         updated.contains("js_dir = \"../shop ui\" # keep note\n"),
         "expected inline comment preserved:\n{updated}"
@@ -2075,9 +2079,625 @@ fn add_persists_and_updates_js_dir_metadata_for_sibling_and_child_apps_with_spac
             js_dir: CargoJsDirPatch::Colocated,
             ..CargoPatchOptions::default()
         },
-    );
+    )
+    .unwrap();
     assert!(
         !coloc_fresh.contains("js-dir"),
         "co-located project must not emit js-dir:\n{coloc_fresh}"
     );
+}
+
+#[test]
+fn cargo_toml_editing_handles_all_nine_manifest_variants_with_cargo_metadata() {
+    use crate::metadata::try_load_sysroot_metadata;
+
+    let cases = [
+        ("default", "", false),
+        (
+            "aliased",
+            "[package.metadata.mires]\njs_dir = \"old\"     # durable",
+            true,
+        ),
+        (
+            "ordinary",
+            "[package.metadata.mires]\njs-dir = \"old\"     # durable",
+            true,
+        ),
+        ("dotted", "metadata.mires.js-dir = \"old\"", false),
+        (
+            "inline",
+            "metadata.mires = { js-dir = \"old\", format = \"esm\" }",
+            false,
+        ),
+        (
+            "quoted",
+            "[package.metadata.\"mires\"]\n\"js-dir\" = \"old\"",
+            false,
+        ),
+        (
+            "single",
+            "[package.metadata.mires]\n'js-dir'= 'old'  # durable",
+            true,
+        ),
+        (
+            "multi",
+            "[package.metadata.mires]\njs-dir = \"\"\"\nold\"\"\"",
+            false,
+        ),
+        (
+            "literal",
+            "[package.metadata.mires]\njs-dir = '''\nold'''",
+            false,
+        ),
+    ];
+
+    let base = temp_dir("toml-nine-variants");
+    for (name, extra, has_durable_comment) in cases {
+        let dir = base.join(name);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("src").join("lib.rs"),
+            "pub fn total() -> i32 { 42 }\n",
+        )
+        .unwrap();
+        let initial = format!(
+            "[package]\nname = \"metatest\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{extra}\n"
+        );
+        let manifest = dir.join("Cargo.toml");
+        fs::write(&manifest, &initial).unwrap();
+
+        for app in [dir.clone(), dir.join("web app")] {
+            fs::create_dir_all(&app).unwrap();
+            fs::write(
+                app.join("package.json"),
+                "{\"name\":\"app\",\"private\":true,\"type\":\"module\"}\n",
+            )
+            .unwrap();
+        }
+
+        let add_web = AddCliOptions {
+            path: PathBuf::from("."),
+            esbuild: true,
+            js_dir: Some(PathBuf::from("web app")),
+            ..AddCliOptions::default()
+        };
+
+        // 1. Dry-run preserves Cargo.toml byte-for-byte.
+        add_to_project_with_cwd(
+            &AddCliOptions {
+                dry_run: true,
+                ..add_web.clone()
+            },
+            &dir,
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&manifest).unwrap(), initial, "{name}");
+
+        // 2. Apply wiring to `"web app"` and validate via real `cargo metadata`.
+        add_to_project_with_cwd(&add_web, &dir).unwrap();
+        let after_add = fs::read_to_string(&manifest).unwrap();
+        if has_durable_comment {
+            assert!(
+                after_add.contains("# durable"),
+                "{name}: comment lost:\n{after_add}"
+            );
+        }
+        let meta_after = try_load_sysroot_metadata(Some(&manifest), None)
+            .unwrap_or_else(|e| panic!("{name}: cargo metadata failed after add: {e}\n{after_add}"))
+            .expect("expected package metadata");
+        assert_eq!(
+            meta_after.js_dir.as_deref(),
+            Some("web app"),
+            "{name}:\n{after_add}"
+        );
+
+        // 3. Repeating the exact command is byte-for-byte idempotent.
+        let repeat = add_to_project_with_cwd(&add_web, &dir).unwrap();
+        assert_eq!(
+            fs::read_to_string(&manifest).unwrap(),
+            after_add,
+            "{name}: repeat mutated Cargo.toml"
+        );
+        assert!(
+            repeat
+                .actions
+                .iter()
+                .all(|a| a.status == ActionStatus::Unchanged),
+            "{name}: expected all unchanged on repeat: {:?}",
+            repeat.actions
+        );
+
+        // 4. Retargeting to `.` updates `js-dir` to `"."` and passes `cargo metadata`.
+        let switch_dot = AddCliOptions {
+            path: PathBuf::from("."),
+            esbuild: true,
+            js_dir: Some(PathBuf::from(".")),
+            ..AddCliOptions::default()
+        };
+        add_to_project_with_cwd(&switch_dot, &dir).unwrap();
+        let after_switch = fs::read_to_string(&manifest).unwrap();
+        let meta_switched = try_load_sysroot_metadata(Some(&manifest), None)
+            .unwrap_or_else(|e| {
+                panic!("{name}: cargo metadata failed after switch: {e}\n{after_switch}")
+            })
+            .expect("expected package metadata");
+        assert_eq!(
+            meta_switched.js_dir.as_deref(),
+            Some("."),
+            "{name}:\n{after_switch}"
+        );
+    }
+
+    fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
+fn cargo_toml_editing_handles_nested_inline_tables_dotted_inserts_and_multiline_edge_cases() {
+    use super::toml_doc::TomlDoc;
+
+    let deps = DependencySpecs::resolve(None).unwrap();
+
+    // 1. `[package.metadata]` with inline table `mires = { 'js-dir' = 'old' }` + `--nextjs`
+    //    inserts `use-client = true` inside the inline table and updates `'js-dir'` in place.
+    let inline_under_meta = concat!(
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n",
+        "[package.metadata]\nmires = { 'js-dir' = 'old' } # inline note\n",
+    );
+    let (patched, _) = patch_cargo_toml(
+        inline_under_meta,
+        &deps,
+        CargoPatchOptions {
+            use_client: true,
+            js_dir: CargoJsDirPatch::Set("../web"),
+            ..CargoPatchOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        patched.contains("mires = { 'js-dir' = \"../web\", use-client = true } # inline note"),
+        "{patched}"
+    );
+    assert!(!patched.contains("[package.metadata.mires]"), "{patched}");
+    assert!(TomlDoc::parse(&patched).is_ok(), "{patched}");
+
+    // 2. Empty inline table `mires = {}` receives both `use-client` and `js-dir`.
+    let empty_inline = concat!(
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n",
+        "[package.metadata]\nmires = {}\n",
+    );
+    let (patched_empty, _) = patch_cargo_toml(
+        empty_inline,
+        &deps,
+        CargoPatchOptions {
+            use_client: true,
+            js_dir: CargoJsDirPatch::Set("web"),
+            ..CargoPatchOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        patched_empty.contains("mires = { use-client = true, js-dir = \"web\" }"),
+        "{patched_empty}"
+    );
+    assert!(TomlDoc::parse(&patched_empty).is_ok(), "{patched_empty}");
+
+    // 3. Multiline TOML 1.1 inline table with trailing comma.
+    let multiline_inline = concat!(
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n",
+        "[package.metadata]\nmires = {\n  format = \"esm\",\n}\n",
+    );
+    let (patched_ml_inline, _) = patch_cargo_toml(
+        multiline_inline,
+        &deps,
+        CargoPatchOptions {
+            js_dir: CargoJsDirPatch::Set("web"),
+            ..CargoPatchOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        patched_ml_inline.contains("  js-dir = \"web\","),
+        "{patched_ml_inline}"
+    );
+    assert!(
+        TomlDoc::parse(&patched_ml_inline).is_ok(),
+        "{patched_ml_inline}"
+    );
+
+    // 4. Nested inline table `metadata = { mires = { 'js-dir' = 'old' } }` and ancestor inline
+    //    table `metadata = { other = 1 }` without `mires` yet.
+    let nested_inline = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nmetadata = { mires = { 'js-dir' = 'old' } }\n";
+    let (patched_nested, _) = patch_cargo_toml(
+        nested_inline,
+        &deps,
+        CargoPatchOptions {
+            js_dir: CargoJsDirPatch::Set("../app"),
+            ..CargoPatchOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        patched_nested.contains("metadata = { mires = { 'js-dir' = \"../app\" } }"),
+        "{patched_nested}"
+    );
+    assert!(TomlDoc::parse(&patched_nested).is_ok(), "{patched_nested}");
+
+    let ancestor_inline =
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nmetadata = { other = 1 }\n";
+    let (patched_anc, _) = patch_cargo_toml(
+        ancestor_inline,
+        &deps,
+        CargoPatchOptions {
+            js_dir: CargoJsDirPatch::Set("../app"),
+            ..CargoPatchOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        !patched_anc.contains("[package.metadata.mires]"),
+        "{patched_anc}"
+    );
+    assert!(
+        patched_anc.contains("mires = { format = \"esm\", dts = true, js-dir = \"../app\" }"),
+        "{patched_anc}"
+    );
+    assert!(TomlDoc::parse(&patched_anc).is_ok(), "{patched_anc}");
+
+    // 5. Dotted key under `[package.metadata]` without `js-dir` yet inserts dotted sibling keys.
+    let dotted_missing = concat!(
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n",
+        "[package.metadata]\nmires.format = \"esm\"\n",
+    );
+    let (patched_dotted, _) = patch_cargo_toml(
+        dotted_missing,
+        &deps,
+        CargoPatchOptions {
+            use_client: true,
+            js_dir: CargoJsDirPatch::Set("../web"),
+            ..CargoPatchOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        patched_dotted.contains("mires.use-client = true\n"),
+        "{patched_dotted}"
+    );
+    assert!(
+        patched_dotted.contains("mires.js-dir = \"../web\"\n"),
+        "{patched_dotted}"
+    );
+    assert!(
+        !patched_dotted.contains("[package.metadata.mires]"),
+        "{patched_dotted}"
+    );
+    assert!(TomlDoc::parse(&patched_dotted).is_ok(), "{patched_dotted}");
+
+    // 6. Multiline basic string with escaped newline, quotes, trailing comment, and idempotence.
+    let ml_same = concat!(
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n",
+        "[dependencies]\nmires = \"0.2\"\n\n",
+        "[lints.rust]\nunexpected_cfgs = { level = \"warn\", check-cfg = ['cfg(mires)'] }\n\n",
+        "[package.metadata.mires]\njs-dir = \"\"\"\nweb \\\n  app\"\"\" # keep\n",
+    );
+    let (kept_same, notes_same) = patch_cargo_toml(
+        ml_same,
+        &deps,
+        CargoPatchOptions {
+            js_dir: CargoJsDirPatch::Set("web app"),
+            ..CargoPatchOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        kept_same, ml_same,
+        "already-matching multiline string must be idempotent"
+    );
+    assert!(notes_same.is_empty(), "{notes_same:?}");
+
+    let (updated_ml, _) = patch_cargo_toml(
+        ml_same,
+        &deps,
+        CargoPatchOptions {
+            js_dir: CargoJsDirPatch::Set("other app"),
+            ..CargoPatchOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        updated_ml.contains("js-dir = \"other app\" # keep\n"),
+        "expected multiline value replaced cleanly keeping trailing comment:\n{updated_ml}"
+    );
+    assert!(TomlDoc::parse(&updated_ml).is_ok(), "{updated_ml}");
+}
+
+#[test]
+fn cargo_toml_editing_fails_closed_atomically_on_malformed_and_conflicting_manifests() {
+    let invalid_cases = [
+        (
+            "unclosed-quote",
+            "[package]\nname = \"broken\nversion = \"0.1.0\"\n",
+        ),
+        (
+            "unclosed-inline-table",
+            "[package]\nname = \"broken\"\nversion = \"0.1.0\"\nmetadata.mires = { js-dir = \"old\"\n",
+        ),
+        (
+            "unclosed-array",
+            "[package]\nname = \"broken\"\nversion = \"0.1.0\"\n[lib]\ncrate-type = [\"rlib\"\n",
+        ),
+        (
+            "duplicate-quoted-key",
+            "[package]\nname = \"broken\"\nversion = \"0.1.0\"\n[package.metadata.mires]\njs-dir = \"a\"\n'js-dir' = \"b\"\n",
+        ),
+        (
+            "redefined-dotted-table",
+            "[package]\nname = \"broken\"\nversion = \"0.1.0\"\nmetadata.mires.js-dir = \"a\"\n[package.metadata.mires]\ndts = true\n",
+        ),
+        (
+            "extended-inline-table",
+            "[package]\nname = \"broken\"\nversion = \"0.1.0\"\nmetadata.mires = { js-dir = \"a\" }\nmetadata.mires.dts = true\n",
+        ),
+        (
+            "non-table-mires",
+            "[package]\nname = \"broken\"\nversion = \"0.1.0\"\nmetadata.mires = \"not-a-table\"\n",
+        ),
+        (
+            "non-string-js-dir",
+            "[package]\nname = \"broken\"\nversion = \"0.1.0\"\n[package.metadata.mires]\njs-dir = 123\n",
+        ),
+        (
+            "conflicting-aliases",
+            "[package]\nname = \"broken\"\nversion = \"0.1.0\"\n[package.metadata.mires]\njs-dir = \"a\"\njs_dir = \"b\"\n",
+        ),
+    ];
+
+    for (tag, bad_toml) in invalid_cases {
+        let root = temp_dir(&format!("bad-toml-{tag}"));
+        let orig_pkg = "{\"name\": \"app\", \"devDependencies\": {\"vite\": \"^6.0.0\"}}\n";
+        fs::write(root.join("Cargo.toml"), bad_toml).unwrap();
+        fs::write(root.join("package.json"), orig_pkg).unwrap();
+
+        let err = add_to_project(&AddCliOptions {
+            path: root.clone(),
+            vite: true,
+            js_dir: Some(root.clone()),
+            ..AddCliOptions::default()
+        })
+        .expect_err(&format!(
+            "{tag}: malformed/conflicting Cargo.toml must fail closed"
+        ))
+        .to_string();
+        assert!(
+            err.contains("no files were modified"),
+            "{tag}: unexpected error message: {err}"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("Cargo.toml")).unwrap(),
+            bad_toml,
+            "{tag}: Cargo.toml must remain untouched"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("package.json")).unwrap(),
+            orig_pkg,
+            "{tag}: package.json must remain untouched"
+        );
+        assert!(
+            !root.join("vite.config.ts").exists(),
+            "{tag}: vite.config.ts must not be created"
+        );
+        assert!(
+            !root.join(".gitignore").exists(),
+            "{tag}: .gitignore must not be created"
+        );
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[test]
+fn two_js_apps_sharing_one_crate_emit_js_dir_dot_in_typecheck_scripts() {
+    let repo = temp_dir("two-apps-shared-crate");
+    let crate_dir = repo.join("price rules");
+    let app_a = repo.join("app a");
+    let app_b = repo.join("app b");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(crate_dir.join("src")).unwrap();
+    fs::create_dir_all(&app_a).unwrap();
+    fs::create_dir_all(&app_b).unwrap();
+
+    fs::write(
+        crate_dir.join("Cargo.toml"),
+        "[package]\nname = \"price-rules\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(crate_dir.join("src").join("lib.rs"), "").unwrap();
+    fs::write(
+        app_a.join("package.json"),
+        "{\n  \"name\": \"app-a\",\n  \"scripts\": {\n    \"build\": \"tsc --noEmit && node build.mjs\"\n  }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        app_b.join("package.json"),
+        "{\n  \"name\": \"app-b\",\n  \"scripts\": {\n    \"typecheck\": \"tsc -b\"\n  }\n}\n",
+    )
+    .unwrap();
+
+    // Wire first app, then second app, against the same Rust crate.
+    add_to_project_with_cwd(
+        &AddCliOptions {
+            path: PathBuf::from("price rules"),
+            esbuild: true,
+            js_dir: Some(PathBuf::from("app a")),
+            ..AddCliOptions::default()
+        },
+        &repo,
+    )
+    .unwrap();
+    add_to_project_with_cwd(
+        &AddCliOptions {
+            path: PathBuf::from("price rules"),
+            esbuild: true,
+            js_dir: Some(PathBuf::from("app b")),
+            ..AddCliOptions::default()
+        },
+        &repo,
+    )
+    .unwrap();
+
+    let pkg_a: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(app_a.join("package.json")).unwrap()).unwrap();
+    let pkg_b: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(app_b.join("package.json")).unwrap()).unwrap();
+    assert_eq!(
+        pkg_a["scripts"]["build"],
+        "cargo mires types --manifest-path \"../price rules/Cargo.toml\" --js-dir . && tsc --noEmit && node build.mjs"
+    );
+    assert_eq!(
+        pkg_b["scripts"]["typecheck"],
+        "cargo mires types --manifest-path \"../price rules/Cargo.toml\" --js-dir . && tsc -b"
+    );
+
+    // `[package.metadata.mires].js-dir` stays persisted in `Cargo.toml` for ad hoc runs.
+    let cargo = fs::read_to_string(crate_dir.join("Cargo.toml")).unwrap();
+    assert!(cargo.contains("js-dir = \"../app b\"\n"), "{cargo}");
+
+    fs::remove_dir_all(&repo).unwrap();
+}
+
+#[test]
+fn discovers_unambiguous_monorepo_sibling_js_app_and_rejects_ambiguity_atomically() {
+    // 1. Monorepo with `apps/web` beside `crates/ui`: `cargo mires add crates/ui --vite` without
+    //    `--js-dir` wires `apps/web` and does NOT drop a stray `vite.config.ts` in `crates/ui`.
+    let repo = temp_dir("monorepo-apps-web-beside-crates-ui");
+    let crate_dir = repo.join("crates").join("ui");
+    let web_dir = repo.join("apps").join("web");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(crate_dir.join("src")).unwrap();
+    fs::create_dir_all(&web_dir).unwrap();
+
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        crate_dir.join("Cargo.toml"),
+        "[package]\nname = \"ui\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(crate_dir.join("src").join("lib.rs"), "").unwrap();
+    fs::write(
+        web_dir.join("package.json"),
+        "{\n  \"name\": \"web\",\n  \"scripts\": {\n    \"build\": \"tsc -b && vite build\"\n  },\n  \"devDependencies\": {\n    \"vite\": \"^6.0.0\"\n  }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        web_dir.join("vite.config.ts"),
+        "import { defineConfig } from \"vite\";\nexport default defineConfig({ plugins: [] });\n",
+    )
+    .unwrap();
+
+    let opts = AddCliOptions {
+        path: PathBuf::from("crates").join("ui"),
+        vite: true,
+        ..AddCliOptions::default()
+    };
+    let report = add_to_project_with_cwd(&opts, &repo).unwrap();
+
+    assert!(
+        !crate_dir.join("vite.config.ts").exists(),
+        "must not create a stray vite.config.ts in crates/ui"
+    );
+    let web_vite = fs::read_to_string(web_dir.join("vite.config.ts")).unwrap();
+    assert!(
+        web_vite.contains("crateDir: \"../../crates/ui\""),
+        "{web_vite}"
+    );
+    let web_pkg: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(web_dir.join("package.json")).unwrap()).unwrap();
+    assert_eq!(
+        web_pkg["scripts"]["build"],
+        "cargo mires types --manifest-path \"../../crates/ui/Cargo.toml\" --js-dir . && tsc -b && vite build"
+    );
+    let cargo = fs::read_to_string(crate_dir.join("Cargo.toml")).unwrap();
+    assert!(cargo.contains("js-dir = \"../../apps/web\"\n"), "{cargo}");
+    assert_eq!(report.js_root, Some(PathBuf::from("apps").join("web")));
+
+    // Idempotent on second run.
+    let rerun = add_to_project_with_cwd(&opts, &repo).unwrap();
+    assert!(rerun
+        .actions
+        .iter()
+        .all(|a| a.status == ActionStatus::Unchanged));
+
+    // 2. Adding a second sibling JS app (`apps/admin`) makes discovery ambiguous: fails atomically
+    //    with a clear `--js-dir` prompt and touches zero files.
+    let admin_dir = repo.join("apps").join("admin");
+    fs::create_dir_all(&admin_dir).unwrap();
+    let orig_admin_pkg = "{\"name\": \"admin\"}\n";
+    fs::write(admin_dir.join("package.json"), orig_admin_pkg).unwrap();
+
+    let err = add_to_project_with_cwd(&opts, &repo)
+        .expect_err("multiple sibling JS apps must require --js-dir")
+        .to_string();
+    assert!(err.contains("--js-dir"), "{err}");
+    assert!(err.contains("no files were modified"), "{err}");
+    assert_eq!(
+        fs::read_to_string(admin_dir.join("package.json")).unwrap(),
+        orig_admin_pkg
+    );
+    assert!(!admin_dir.join("vite.config.ts").exists());
+
+    // 3. Explicit `--js-dir apps/admin` resolves ambiguity cleanly.
+    add_to_project_with_cwd(
+        &AddCliOptions {
+            js_dir: Some(PathBuf::from("apps").join("admin")),
+            ..opts
+        },
+        &repo,
+    )
+    .unwrap();
+    assert!(admin_dir.join("vite.config.ts").is_file());
+    let updated_cargo = fs::read_to_string(crate_dir.join("Cargo.toml")).unwrap();
+    assert!(
+        updated_cargo.contains("js-dir = \"../../apps/admin\"\n"),
+        "{updated_cargo}"
+    );
+
+    fs::remove_dir_all(&repo).unwrap();
+
+    // 4. Cargo `[workspace]` without `.git` still discovers `apps/web` beside `crates/ui`.
+    let ws_only = temp_dir("monorepo-ws-only-no-git");
+    let ws_crate = ws_only.join("crates").join("ui");
+    let ws_web = ws_only.join("apps").join("web");
+    fs::create_dir_all(ws_crate.join("src")).unwrap();
+    fs::create_dir_all(&ws_web).unwrap();
+    fs::write(
+        ws_only.join("Cargo.toml"),
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        ws_crate.join("Cargo.toml"),
+        "[package]\nname = \"ui\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(ws_crate.join("src").join("lib.rs"), "").unwrap();
+    fs::write(
+        ws_web.join("package.json"),
+        "{\"name\": \"web\", \"devDependencies\": {\"vite\": \"^6.0.0\"}}\n",
+    )
+    .unwrap();
+    add_to_project_with_cwd(
+        &AddCliOptions {
+            path: PathBuf::from("crates").join("ui"),
+            vite: true,
+            ..AddCliOptions::default()
+        },
+        &ws_only,
+    )
+    .unwrap();
+    assert!(!ws_crate.join("vite.config.ts").exists());
+    assert!(ws_web.join("vite.config.ts").is_file());
+    fs::remove_dir_all(&ws_only).unwrap();
 }

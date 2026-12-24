@@ -35,10 +35,21 @@ export interface MiresWebpackCompilation {
 }
 
 export interface MiresWebpackCompiler {
+  readonly name?: string;
   readonly context?: string;
   readonly watchMode?: boolean;
   readonly options?: {
+    readonly name?: string;
     readonly mode?: "development" | "production" | "none";
+    readonly target?: string | readonly string[];
+    readonly cache?: false | { readonly name?: string; [key: string]: unknown };
+    readonly output?: {
+      readonly path?: string;
+      readonly filename?: string | ((...args: unknown[]) => string);
+      readonly chunkFilename?: string | ((...args: unknown[]) => string);
+      [key: string]: unknown;
+    };
+    readonly plugins?: readonly unknown[];
   };
   readonly modifiedFiles?: ReadonlySet<string>;
   readonly removedFiles?: ReadonlySet<string>;
@@ -86,6 +97,15 @@ export interface MiresWebpackCompiler {
 }
 
 export const WEBPACK_LOADER_PATH: string;
+
+export function isNextDevFallbackWebpackConfig(
+  config: Record<string, unknown> | null | undefined,
+  context?: {
+    readonly dev?: boolean;
+    readonly isServer?: boolean;
+    readonly nextRuntime?: "nodejs" | "edge";
+  } | null
+): boolean;
 
 export declare class MiresWebpackPlugin {
   readonly options: MiresBundlerOptions;

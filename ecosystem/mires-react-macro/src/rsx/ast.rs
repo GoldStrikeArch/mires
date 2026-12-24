@@ -88,6 +88,8 @@ pub(crate) enum AttrValue {
 pub(crate) enum ReactEventKind {
     Mouse,
     Change,
+    TextAreaChange,
+    SelectChange,
     Form,
     Keyboard,
     Focus,
@@ -95,11 +97,16 @@ pub(crate) enum ReactEventKind {
 }
 
 impl ReactEventKind {
-    pub(super) fn from_js_event_name(js_event_name: &str) -> Self {
+    pub(super) fn from_js_event_name_for_tag(tag: &str, js_event_name: &str) -> Self {
         match js_event_name {
             "onClick" | "onDoubleClick" | "onMouseDown" | "onMouseUp" | "onMouseEnter"
             | "onMouseLeave" | "onMouseMove" => Self::Mouse,
-            "onChange" | "onInput" => Self::Change,
+            "onChange" | "onInput" => match tag {
+                "input" => Self::Change,
+                "textarea" => Self::TextAreaChange,
+                "select" => Self::SelectChange,
+                _ => Self::Form,
+            },
             "onSubmit" => Self::Form,
             "onKeyDown" | "onKeyUp" | "onKeyPress" => Self::Keyboard,
             "onFocus" | "onBlur" => Self::Focus,
@@ -111,6 +118,8 @@ impl ReactEventKind {
         match self {
             Self::Mouse => "MouseEvent",
             Self::Change => "ChangeEvent",
+            Self::TextAreaChange => "TextAreaChangeEvent",
+            Self::SelectChange => "SelectChangeEvent",
             Self::Form => "FormEvent",
             Self::Keyboard => "KeyboardEvent",
             Self::Focus => "FocusEvent",

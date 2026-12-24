@@ -549,12 +549,68 @@ fn use_cached_snapshot_fn<T: PartialEq + 'static>(
     })
 }
 
+#[inline(always)]
+pub(crate) const fn subscriber_is_stateless<Sub>() -> bool {
+    core::mem::size_of::<Sub>() == 0
+}
+
+#[inline(always)]
+fn wrap_subscribe_result(unsub: Option<Box<dyn FnOnce()>>) -> JsValue {
+    match unsub {
+        Some(unsub) => {
+            let slot = RefCell::new(Some(unsub));
+            let unsub_fn: JsFn<(), ()> = JsFn::new(move || {
+                if let Some(run) = slot.borrow_mut().take() {
+                    run();
+                }
+            });
+            unsub_fn.as_value()
+        }
+        None => JsValue::undefined(),
+    }
+}
+
+#[inline(always)]
+fn make_subscribe_js_fn<Sub: Fn(Callback<()>) -> Option<Box<dyn FnOnce()>> + 'static>(
+    subscribe: Sub,
+) -> JsFn<(JsValue,), JsValue> {
+    JsFn::new(move |on_store_change: JsValue| -> JsValue {
+        let notify = Callback::new(move |()| {
+            let _ = mires::invoke(on_store_change, JsValue::undefined(), &[]);
+        });
+        wrap_subscribe_result(subscribe(notify))
+    })
+}
+
+#[inline(always)]
+fn use_subscribe_js<Sub: Fn(Callback<()>) -> Option<Box<dyn FnOnce()>> + 'static>(
+    subscribe: Sub,
+) -> JsValue {
+    if const { subscriber_is_stateless::<Sub>() } {
+        // Zero-sized subscribers (non-capturing closures or `fn` items) cannot capture props or
+        // state, so pinning one JS wrapper in a ref avoids unsubscribe/resubscribe churn on global
+        // stores. Because `size_of::<Sub>() == 0` is constant per monomorphization, hook call
+        // order stays static.
+        use_stable_js_fn(move || make_subscribe_js_fn(subscribe))
+    } else {
+        // Capturing closures (and `fn` pointers) may depend on props or state (e.g. a selected
+        // room or key); creating a fresh JS function identity each render lets React unsubscribe
+        // the old subscription and re-subscribe with the new closure.
+        make_subscribe_js_fn(subscribe).as_value()
+    }
+}
+
 /// Subscribes to an external mutable store (`React.useSyncExternalStore`).
 ///
-/// The JS `subscribe` and snapshot wrappers are cached in refs across renders while forwarding to
-/// the latest Rust closures, so React never unsubscribes and resubscribes on re-render. Snapshots
-/// are compared by `PartialEq` and cached by handle identity so React's `Object.is` check never
-/// enters an infinite re-render loop when the store's value has not changed.
+/// Non-capturing `subscribe` closures and function items (`size_of::<Sub>() == 0`) reuse a single
+/// ref-cached JS wrapper across renders to avoid unsubscribe/resubscribe churn on global stores.
+/// Capturing `subscribe` closures (and function pointers) allocate a fresh JS function identity on
+/// each render so React unsubscribes and re-subscribes when captured props or state change,
+/// matching standard React `useSyncExternalStore` semantics.
+///
+/// Snapshot getters update synchronously during render before React reads the snapshot; returned
+/// values are compared by `PartialEq` and cached by handle identity so React's `Object.is` check
+/// never enters an infinite re-render loop when the store's value has not changed.
 #[must_use]
 pub fn use_sync_external_store<T: PartialEq + 'static>(
     subscribe: impl Fn(Callback<()>) -> Option<Box<dyn FnOnce()>> + 'static,
@@ -569,26 +625,7 @@ pub fn use_sync_external_store<T: PartialEq + 'static>(
         }
     }
 
-    let subscribe_ref = use_latest_ref(subscribe);
-    let subscribe_js = use_stable_js_fn(|| {
-        JsFn::new(move |on_store_change: JsValue| -> JsValue {
-            let notify = Callback::new(move |()| {
-                let _ = mires::invoke(on_store_change, JsValue::undefined(), &[]);
-            });
-            match subscribe_ref.with_ref(|sub| sub(notify)) {
-                Some(unsub) => {
-                    let slot = RefCell::new(Some(unsub));
-                    let unsub_fn: JsFn<(), ()> = JsFn::new(move || {
-                        if let Some(run) = slot.borrow_mut().take() {
-                            run();
-                        }
-                    });
-                    unsub_fn.as_value()
-                }
-                None => JsValue::undefined(),
-            }
-        })
-    });
+    let subscribe_js = use_subscribe_js(subscribe);
     let get_snapshot_js = use_cached_snapshot_fn(get_snapshot);
 
     let raw = match get_server_snapshot {

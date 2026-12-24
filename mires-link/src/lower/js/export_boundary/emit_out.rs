@@ -50,12 +50,8 @@ impl MarshalEmitter<'_, '_> {
             MarshalPlan::HostHashMap(info) => self.mires_js_hashmap_rust_to_js(expr, info),
             MarshalPlan::HostHashSet(info) => self.mires_js_hashset_rust_to_js(expr, info),
             MarshalPlan::Tuple(elems) => self.tuple_convert(expr, elems, Dir::RustToJs),
-            MarshalPlan::Array { elem_ty, .. } => {
-                if self.is_json_codec() && !self.needs_rust_to_js_value(*elem_ty) {
-                    jsast::method_call(expr, "slice", Vec::new())
-                } else {
-                    self.array_convert(expr, *elem_ty, Dir::RustToJs)
-                }
+            MarshalPlan::Array { elem_ty, length } => {
+                self.array_rust_to_js(expr, *elem_ty, *length)
             }
             MarshalPlan::Struct { ty, fields } => self.struct_rust_to_js(expr, *ty, fields),
             MarshalPlan::EnumNiche { repr, payload_ty } => {
@@ -80,6 +76,42 @@ impl MarshalEmitter<'_, '_> {
                 tag_key,
             } => self.enum_codec_rust_to_js(expr, *ty, *repr, variants, *tag_key),
         }
+    }
+
+    fn array_rust_to_js(&mut self, expr: Expr, elem_ty: TypeId, length: u64) -> Expr {
+        if length == 0 {
+            return if matches!(expr, Expr::Undefined) {
+                jsast::array(Vec::new())
+            } else {
+                self.bind_once_rust(expr, "arr", |_, _| jsast::array(Vec::new()))
+            };
+        }
+        if self.cx.table.is_zst(elem_ty) {
+            let fill = if self.is_json_codec() {
+                jsast::null()
+            } else {
+                jsast::undefined()
+            };
+            let make = || {
+                jsast::method_call(
+                    jsast::new(jsast::id("Array"), vec![jsast::num(length as f64)]),
+                    "fill",
+                    vec![fill],
+                )
+            };
+            return if matches!(expr, Expr::Undefined) {
+                make()
+            } else {
+                self.bind_once_rust(expr, "arr", |_, _| make())
+            };
+        }
+        if !self.needs_rust_to_js_value(elem_ty) {
+            // Internal fixed-size numeric arrays may be backed by a `TypedArray`; `Array.from`
+            // always returns a fresh, detached plain JS `Array` matching the `.d.mts` tuple/array
+            // contract (whereas `.slice()` on a `TypedArray` still returns a `TypedArray`).
+            return jsast::method_call(jsast::id("Array"), "from", vec![expr]);
+        }
+        self.array_convert(expr, elem_ty, Dir::RustToJs)
     }
 
     fn box_rust_to_js(&mut self, expr: Expr, info: &BoxInfo) -> Expr {

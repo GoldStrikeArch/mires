@@ -201,7 +201,7 @@ pub fn ReleaseNoteModal(
                                 <textarea
                                     rows={3}
                                     value={highlights.get()}
-                                    on_change={move |ev: ChangeEvent| set_highlights.set(ev.target_value())}
+                                    on_change={move |ev: TextAreaChangeEvent| set_highlights.set(ev.target_value())}
                                     placeholder="Lucide SVG icons\nRadix UI Dialog"
                                 />
                             </label>

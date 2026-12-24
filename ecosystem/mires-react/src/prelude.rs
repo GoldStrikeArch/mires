@@ -10,7 +10,7 @@ pub use crate::element::{
 };
 pub use crate::events::{
     Callback, ChangeEvent, FocusEvent, FormEvent, IntoEventHandler, KeyboardEvent, MouseEvent,
-    SyntheticEvent,
+    SelectChangeEvent, SyntheticEvent, TextAreaChangeEvent,
 };
 pub use crate::hooks::{
     create_context, create_js_context, try_use_js_context, use_callback, use_context,

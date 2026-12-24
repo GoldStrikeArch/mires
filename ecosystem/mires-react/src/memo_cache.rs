@@ -40,12 +40,12 @@ impl MemoCache {
     }
 }
 
-/// Compile-time opt-out marker emitted by `#[component(no_memo)]` and
-/// `#[component(export, no_memo)]`.
+/// Compile-time opt-out marker emitted by `#[component(no_memo)]`,
+/// `#[component(export, no_memo)]`, and compiled direct-to-HTML SSR paths.
 ///
 /// Recognized and stripped to zero JS statements by `mires-link`'s `react_memo` pass so neither
-/// explicit `c(0)` anchoring nor synthetic hook/hookless memoization injects a `useMemoCache`
-/// call for the component.
+/// explicit `c(0)` anchoring nor synthetic hook/hookless memoization injects a dispatcher-dependent
+/// `useMemoCache` call into the marked function.
 #[inline(always)]
 pub fn mark_no_memo() {
     #[cfg(mires)]

@@ -18,7 +18,7 @@ pub use crate::dom_island::{
 };
 pub use crate::events::{
     Callback, ChangeEvent, FocusEvent, FormEvent, IntoOptionalCallback, KeyboardEvent, MouseEvent,
-    SyntheticEvent,
+    SelectChangeEvent, SyntheticEvent, TextAreaChangeEvent,
 };
 pub use crate::hooks::{make_state_init_thunk, use_state_with_thunk, StateInitThunk};
 pub use crate::memo_cache::{mark_no_memo, memo_sentinel, MemoCache};

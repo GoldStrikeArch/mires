@@ -90,6 +90,10 @@ Under `panic=abort`, panics bypass cleanup. A host exception can propagate back 
 
 In either mode, [runtime aborts](runtime/shim/00_core.js) and recognized JS stack overflows bypass Rust cleanup and `catch_unwind`, even though JS can observe a thrown error. Separate runtime instances in the same realm recognize an abort by object identity. An ordinary host `Error` with a matching message still unwinds.
 
+## React SSR
+
+Exported `#[component]` functions work with framework-managed SSR (`react-dom/server` in Next.js, TanStack Start, React Router, or a host server entry) under default `mires-react` features. Calling `mires_react::render_to_string` or `mires_react::render_to_static_markup` directly from Rust (compiled direct-to-HTML SSR with automatic fallback to `react-dom/server` for unsupported hooks such as `use_id`) is opt-in via `mires-react = { ..., features = ["ssr"] }`, keeping client bundles free of SSR runtime code and hooks inlineable.
+
 ## ES modules
 
 Minification preserves public exports and imported names. [Chunking](mires-link/src/link/chunks.rs) keeps entry-specific dependencies out of unrelated entries and gives shared definitions a single owner. Entries produced by one split link share Rust statics, thread-local storage, and runtime allocation and pointer identity (independent compilations in the same realm keep separate statics and heaps). Function declarations can participate in import cycles. A cycle that reads an uninitialized binding is a link error.

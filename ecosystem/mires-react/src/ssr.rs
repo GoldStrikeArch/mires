@@ -411,6 +411,7 @@ pub fn ssr_with_context<T, C: SsrContext<T> + ?Sized, R: SsrCarrier>(
     value: T,
     body: impl FnOnce() -> R,
 ) -> R {
+    crate::__private::mark_no_memo();
     #[cfg(mires)]
     {
         let map = ssr_ctx_map();
@@ -424,6 +425,7 @@ pub fn ssr_with_context<T, C: SsrContext<T> + ?Sized, R: SsrCarrier>(
         js_map_set(map, key, ctx.ssr_encode_value(value));
         let body_slot = core::cell::RefCell::new(Some(body));
         let res = mires::try_host(|| {
+            crate::__private::mark_no_memo();
             let f = body_slot
                 .borrow_mut()
                 .take()
@@ -719,6 +721,7 @@ pub(crate) fn ssr_read_js_context<T>(ctx: &JsContext<T>) -> T {
 #[cfg(mires)]
 #[must_use]
 pub(crate) fn try_compiled_ssr(element: Element) -> Option<JsString> {
+    crate::__private::mark_no_memo();
     let el_val = element.as_value();
     if !el_val.is_object() {
         return None;
@@ -733,7 +736,10 @@ pub(crate) fn try_compiled_ssr(element: Element) -> Option<JsString> {
     }
     let props = mires::js_prop_get(el_val, "props");
     let prev_active = SSR_ACTIVE.swap(true, Ordering::Relaxed);
-    let res = mires::try_host(move || js_fn_call1(ssr_fn, JsValue::undefined(), props));
+    let res = mires::try_host(move || {
+        crate::__private::mark_no_memo();
+        js_fn_call1(ssr_fn, JsValue::undefined(), props)
+    });
     SSR_ACTIVE.store(prev_active, Ordering::Relaxed);
     match res {
         Ok(html) if html.is_string() => Some(html.read::<JsString>()),

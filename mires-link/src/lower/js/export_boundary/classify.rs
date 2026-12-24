@@ -287,8 +287,9 @@ pub(super) enum MarshalPlan<'a> {
     /// Tuple `(T0, T1, ...)` with at least one converting element (or any non-empty tuple in
     /// `JsonCodec`).
     Tuple(&'a [TypeId]),
-    /// Fixed-length array `[T; N]` whose element type requires conversion (or any array in
-    /// `JsonCodec`).
+    /// Fixed-length array `[T; N]`. Always normalizes to a fresh plain JS `Array` on `RustToJs`
+    /// (internal numeric arrays may be backed by a `TypedArray`), and converts/validates on
+    /// `JsToRust` when checked, in `JsonCodec`, or when `elem_ty` requires conversion.
     Array { elem_ty: TypeId, length: u64 },
     /// Nominal struct with at least one converting field or an `ExportSchema` (or any non-unit
     /// struct in `JsonCodec`).
@@ -357,7 +358,8 @@ impl MarshalPlan<'_> {
 
     /// Whether hoisting a non-cyclic type (with `uses >= 2`) into a named helper reduces emitted
     /// code size rather than wrapping an already tiny inline expression.
-    pub(super) fn is_worth_hoisting(&self, cx: &BoundaryCx<'_>, dir: Dir) -> bool {
+    pub(super) fn is_worth_hoisting(&self, cx: &BoundaryCx<'_>, mode: ConvertMode) -> bool {
+        let dir = mode.dir();
         match self {
             Self::Identity
             | Self::StrRef
@@ -378,6 +380,14 @@ impl MarshalPlan<'_> {
                 Dir::JsToRust => !cx.heap.has_typed_heap(),
                 Dir::RustToJs => false,
             },
+            Self::Array { elem_ty, length } => match dir {
+                Dir::JsToRust => true,
+                Dir::RustToJs => {
+                    *length > 0
+                        && !cx.table.is_zst(*elem_ty)
+                        && needs_conversion(cx, *elem_ty, mode)
+                }
+            },
             Self::Vec { .. }
             | Self::Slice { .. }
             | Self::MapEntries(_)
@@ -387,7 +397,6 @@ impl MarshalPlan<'_> {
             | Self::HostHashMap(_)
             | Self::HostHashSet(_)
             | Self::Tuple(_)
-            | Self::Array { .. }
             | Self::Struct { .. }
             | Self::EnumNiche { .. }
             | Self::EnumFieldless { .. }
@@ -713,6 +722,7 @@ pub(super) fn classify<'a>(
             if mode.is_unchecked_export() =>
         {
             match &plan {
+                MarshalPlan::Array { .. } if mode.dir() == Dir::RustToJs => true,
                 MarshalPlan::Struct { ty, fields }
                     if has_export_schema(cx, *ty) || is_tuple_fields(cx, *ty, 0, fields) =>
                 {
@@ -796,7 +806,9 @@ fn needs_conversion_inner(
         MarshalPlan::Tuple(elems) => elems
             .iter()
             .any(|&elem| needs_conversion_inner(cx, elem, mode, visited)),
-        MarshalPlan::Array { elem_ty, .. } => needs_conversion_inner(cx, elem_ty, mode, visited),
+        MarshalPlan::Array { elem_ty, .. } => {
+            mode.dir() == Dir::RustToJs || needs_conversion_inner(cx, elem_ty, mode, visited)
+        }
         MarshalPlan::Struct { ty, fields } => {
             has_export_schema(cx, ty)
                 || is_tuple_fields(cx, ty, 0, fields)

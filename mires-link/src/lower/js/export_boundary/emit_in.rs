@@ -1359,6 +1359,18 @@ impl MarshalEmitter<'_, '_> {
     fn array_js_to_rust(&mut self, expr: Expr, elem_ty: TypeId, length: u64) -> Expr {
         let policy = self.input_policy();
         if !policy.check_shape {
+            if length == 0 {
+                return self.bind_once(expr, "arr", |_, _| jsast::array(Vec::new()));
+            }
+            if self.cx.table.is_zst(elem_ty) {
+                return self.bind_once(expr, "arr", |_, _| {
+                    jsast::method_call(
+                        jsast::new(jsast::id("Array"), vec![jsast::num(length as f64)]),
+                        "fill",
+                        vec![jsast::undefined()],
+                    )
+                });
+            }
             return self.array_convert(expr, elem_ty, Dir::JsToRust);
         }
         self.iife_block("arr", expr, |this, a_id| {
@@ -1367,6 +1379,18 @@ impl MarshalEmitter<'_, '_> {
                 length as usize,
                 format!("expected {length}-element array"),
             )];
+            if length == 0 {
+                stmts.push(jsast::ret(jsast::array(Vec::new())));
+                return stmts;
+            }
+            if !policy.strict_codec && this.cx.table.is_zst(elem_ty) {
+                stmts.push(jsast::ret(jsast::method_call(
+                    jsast::new(jsast::id("Array"), vec![jsast::num(length as f64)]),
+                    "fill",
+                    vec![jsast::undefined()],
+                )));
+                return stmts;
+            }
             if policy.wrap_field_errors {
                 let (loop_stmts, out_id) =
                     this.decode_array_loop_codec(a_id, jsast::num(length as f64), elem_ty, true);
@@ -1378,7 +1402,7 @@ impl MarshalEmitter<'_, '_> {
                 let out = if elem_needs {
                     this.array_convert(a_id, elem_ty, Dir::JsToRust)
                 } else {
-                    a_id
+                    jsast::method_call(jsast::id("Array"), "from", vec![a_id])
                 };
                 stmts.push(jsast::ret(out));
             }

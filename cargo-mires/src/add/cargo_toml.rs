@@ -3,12 +3,16 @@
 use std::fs;
 use std::path::Path;
 
-use crate::error::{io_err, Result};
+use crate::error::{io_err, MiresError, Result};
 use crate::scaffold::DependencySpecs;
 
+use super::toml_doc::{
+    format_toml_string_literal, insert_into_array, replace_span, ArrayElementKind, Node,
+    TableState, TomlDoc, TomlValue,
+};
 use super::{ActionStatus, AddAction, PlannedWrite};
 
-const CHECK_CFG_LINE: &str = "unexpected_cfgs = { level = \"warn\", check-cfg = ['cfg(mires)'] }";
+const CHECK_CFG_VALUE: &str = "{ level = \"warn\", check-cfg = ['cfg(mires)'] }";
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) enum CargoJsDirPatch<'a> {
@@ -36,16 +40,52 @@ pub(super) struct GitignoreRequirements {
     pub(super) target_dir: bool,
 }
 
+struct StringKeyUpsert<'a> {
+    table: &'a [&'a str],
+    header_literal: &'a str,
+    canonical_key: &'a str,
+    aliases: &'a [&'a str],
+    new_value: &'a str,
+    insert_if_missing: bool,
+}
+
+/// Validate that `content` is syntactically and structurally valid TOML.
+pub(super) fn validate_cargo_toml(content: &str) -> Result<()> {
+    parse_validated(content).map(|_| ())
+}
+
+fn parse_validated(content: &str) -> Result<TomlDoc> {
+    TomlDoc::parse(content).map_err(|err| {
+        MiresError::Config(format!(
+            "invalid `Cargo.toml` TOML ({err}); no files were modified"
+        ))
+    })
+}
+
+fn insert_entries_checked(
+    doc: &TomlDoc,
+    content: &str,
+    table: &[&str],
+    header_literal: &str,
+    entries: &[(&str, String)],
+) -> Result<String> {
+    doc.insert_entries_into_table(content, table, header_literal, entries)
+        .map_err(|msg| MiresError::Config(format!("{msg} (no files were modified)")))
+}
+
 pub(super) fn patch_cargo_toml(
     raw: &str,
     deps: &DependencySpecs,
     opts: CargoPatchOptions<'_>,
-) -> (String, Vec<String>) {
+) -> Result<(String, Vec<String>)> {
+    // Fail closed if the existing manifest is not valid TOML.
+    let _ = parse_validated(raw)?;
+
     let mut content = raw.to_owned();
     let mut notes = Vec::new();
 
     if opts.has_src_lib {
-        if let Some((updated, note)) = ensure_lib_cdylib_crate_type(&content) {
+        if let Some((updated, note)) = ensure_lib_cdylib_crate_type(&content)? {
             content = updated;
             notes.push(note);
         }
@@ -57,683 +97,374 @@ pub(super) fn patch_cargo_toml(
         needed_deps.push(("mires-web", deps.mires_web.as_str()));
     }
 
-    let mut missing_deps = Vec::new();
+    let doc = parse_validated(&content)?;
+    let mut missing_deps: Vec<(&str, String)> = Vec::new();
     for (name, spec) in needed_deps {
-        if !toml_has_dependency(&content, name) {
-            missing_deps.push(format!("{name} = {spec}"));
+        if !toml_has_dependency(&doc, name) {
+            missing_deps.push((name, spec.to_owned()));
             notes.push(format!("added `{name}`"));
         }
     }
     if !missing_deps.is_empty() {
-        content =
-            insert_into_toml_table(&content, &["dependencies"], "[dependencies]", &missing_deps);
+        content = insert_entries_checked(
+            &doc,
+            &content,
+            &["dependencies"],
+            "[dependencies]",
+            &missing_deps,
+        )?;
     }
 
-    if let Some((updated, note)) = ensure_unexpected_cfgs_lint(&content) {
+    if let Some((updated, note)) = ensure_unexpected_cfgs_lint(&content)? {
         content = updated;
         notes.push(note);
     }
 
-    if !has_toml_table(&content, &["package", "metadata", "mires"]) {
-        if !content.ends_with('\n') {
-            content.push('\n');
-        }
-        content.push_str("\n[package.metadata.mires]\nformat = \"esm\"\ndts = true\n");
-        let mut extras = Vec::new();
-        if opts.use_client {
-            content.push_str("use-client = true\n");
-            extras.push("`use-client = true`".to_owned());
-        }
-        if let CargoJsDirPatch::Set(js_dir) = opts.js_dir {
-            let quoted = format_toml_string_literal(js_dir);
-            content.push_str(&format!("js-dir = {quoted}\n"));
-            extras.push(format!("`js-dir = {quoted}`"));
-        }
-        if extras.is_empty() {
-            notes.push("added `[package.metadata.mires]`".to_owned());
-        } else {
-            notes.push(format!(
-                "added `[package.metadata.mires]` ({})",
-                extras.join(", ")
-            ));
-        }
-    } else {
-        if opts.use_client
-            && !toml_table_has_any_key(
-                &content,
-                &["package", "metadata", "mires"],
-                &["use-client", "use_client"],
-            )
-        {
-            content = insert_into_toml_table(
-                &content,
-                &["package", "metadata", "mires"],
-                "[package.metadata.mires]",
-                &["use-client = true".to_owned()],
-            );
-            notes.push("added `use-client = true` to `[package.metadata.mires]`".to_owned());
-        }
+    patch_mires_metadata(&mut content, opts, &mut notes)?;
 
-        match opts.js_dir {
-            CargoJsDirPatch::Keep => {}
-            CargoJsDirPatch::Colocated => {
-                if let Some((updated, note)) = upsert_toml_table_string_key(
-                    &content,
-                    &["package", "metadata", "mires"],
-                    "[package.metadata.mires]",
-                    "js-dir",
-                    &["js-dir", "js_dir"],
-                    ".",
-                    false,
-                ) {
-                    content = updated;
+    // Validate the final proposed manifest before returning so malformed output can never be
+    // written to disk.
+    TomlDoc::parse(&content).map_err(|err| {
+        MiresError::Config(format!(
+            "proposed `Cargo.toml` edit produced invalid TOML ({err}); no files were modified"
+        ))
+    })?;
+
+    Ok((content, notes))
+}
+
+fn patch_mires_metadata(
+    content: &mut String,
+    opts: CargoPatchOptions<'_>,
+    notes: &mut Vec<String>,
+) -> Result<()> {
+    const MIRES_TABLE: &[&str] = &["package", "metadata", "mires"];
+    const MIRES_HEADER: &str = "[package.metadata.mires]";
+
+    let doc = parse_validated(content)?;
+    match doc.table_state(MIRES_TABLE) {
+        TableState::NonTable => Err(MiresError::Config(
+            "`[package.metadata.mires]` must be a TOML table (no files were modified)".to_owned(),
+        )),
+        TableState::Missing | TableState::ImplicitSuper => {
+            let mut entries: Vec<(&str, String)> =
+                vec![("format", "\"esm\"".to_owned()), ("dts", "true".to_owned())];
+            let mut extras = Vec::new();
+            if opts.use_client {
+                entries.push(("use-client", "true".to_owned()));
+                extras.push("`use-client = true`".to_owned());
+            }
+            if let CargoJsDirPatch::Set(js_dir) = opts.js_dir {
+                let quoted = format_toml_string_literal(js_dir);
+                entries.push(("js-dir", quoted.clone()));
+                extras.push(format!("`js-dir = {quoted}`"));
+            }
+            *content = insert_entries_checked(&doc, content, MIRES_TABLE, MIRES_HEADER, &entries)?;
+            if extras.is_empty() {
+                notes.push(format!("added `{MIRES_HEADER}`"));
+            } else {
+                notes.push(format!("added `{MIRES_HEADER}` ({})", extras.join(", ")));
+            }
+            Ok(())
+        }
+        TableState::Defined(mires_tid) => {
+            if opts.use_client
+                && !doc.table(mires_tid).children.contains_key("use-client")
+                && !doc.table(mires_tid).children.contains_key("use_client")
+            {
+                *content = insert_entries_checked(
+                    &doc,
+                    content,
+                    MIRES_TABLE,
+                    MIRES_HEADER,
+                    &[("use-client", "true".to_owned())],
+                )?;
+                notes.push(format!("added `use-client = true` to `{MIRES_HEADER}`"));
+            }
+
+            let js_dir_upsert = match opts.js_dir {
+                CargoJsDirPatch::Keep => None,
+                CargoJsDirPatch::Colocated => Some(StringKeyUpsert {
+                    table: MIRES_TABLE,
+                    header_literal: MIRES_HEADER,
+                    canonical_key: "js-dir",
+                    aliases: &["js-dir", "js_dir"],
+                    new_value: ".",
+                    insert_if_missing: false,
+                }),
+                CargoJsDirPatch::Set(js_dir) => Some(StringKeyUpsert {
+                    table: MIRES_TABLE,
+                    header_literal: MIRES_HEADER,
+                    canonical_key: "js-dir",
+                    aliases: &["js-dir", "js_dir"],
+                    new_value: js_dir,
+                    insert_if_missing: true,
+                }),
+            };
+            if let Some(spec) = js_dir_upsert {
+                if let Some((updated, note)) = upsert_toml_table_string_key(content, &spec)? {
+                    *content = updated;
                     notes.push(note);
                 }
             }
-            CargoJsDirPatch::Set(js_dir) => {
-                if let Some((updated, note)) = upsert_toml_table_string_key(
-                    &content,
-                    &["package", "metadata", "mires"],
-                    "[package.metadata.mires]",
-                    "js-dir",
-                    &["js-dir", "js_dir"],
-                    js_dir,
-                    true,
-                ) {
-                    content = updated;
-                    notes.push(note);
-                }
-            }
+            Ok(())
         }
     }
-
-    (content, notes)
 }
 
 /// Extract `[package] name = "..."` from a `Cargo.toml` manifest.
 pub(super) fn parse_package_name(content: &str) -> Option<String> {
-    let lines: Vec<&str> = content.lines().collect();
-    let (start, end) = find_toml_table_range(&lines, &["package"])?;
-    for line in lines.iter().take(end).skip(start + 1) {
-        let stripped = strip_toml_comment(line).trim();
-        if let Some((lhs, rhs)) = split_toml_key_value(stripped) {
-            if lhs == "name" {
-                return parse_toml_string_literal(rhs).filter(|name| !name.is_empty());
-            }
-        }
+    let doc = TomlDoc::parse(content).ok()?;
+    match &doc.get_value(&["package", "name"])?.value {
+        TomlValue::String(name) if !name.is_empty() => Some(name.clone()),
+        _ => None,
     }
-    None
+}
+
+/// Returns `true` if `content` parses as TOML and contains a table at `expected`.
+pub(super) fn has_toml_table(content: &str, expected: &[&str]) -> bool {
+    TomlDoc::parse(content).is_ok_and(|doc| doc.has_table(expected))
 }
 
 /// Returns `true` if `[workspace]` in `workspace_toml` excludes `rel_posix` (a POSIX path
 /// relative to the workspace root).
 pub(super) fn workspace_excludes_rel_path(workspace_toml: &str, rel_posix: &str) -> bool {
-    let lines: Vec<&str> = workspace_toml.lines().collect();
-    let Some((start, end)) = find_toml_table_range(&lines, &["workspace"]) else {
+    let Ok(doc) = TomlDoc::parse(workspace_toml) else {
         return false;
     };
-
-    let mut collecting = false;
-    let mut raw_array = String::new();
-    for line in lines.iter().take(end).skip(start + 1) {
-        let stripped = strip_toml_comment(line).trim();
-        if stripped.is_empty() {
-            continue;
-        }
-        if !collecting {
-            let Some((lhs, rhs)) = split_toml_key_value(stripped) else {
-                continue;
-            };
-            if lhs != "exclude" {
-                continue;
-            }
-            if let Some(open) = rhs.find('[') {
-                collecting = true;
-                raw_array.push_str(&rhs[open + 1..]);
-            }
-        } else {
-            raw_array.push(' ');
-            raw_array.push_str(stripped);
-        }
-        if collecting {
-            if let Some(close) = raw_array.find(']') {
-                raw_array.truncate(close);
-                break;
-            }
-        }
-    }
-
-    if !collecting {
+    let Some(TomlValue::Array(arr)) = doc.get_value(&["workspace", "exclude"]).map(|e| &e.value)
+    else {
         return false;
-    }
+    };
 
     let rel_norm = rel_posix.trim_start_matches("./").trim_end_matches('/');
-    extract_toml_string_literals(&raw_array)
-        .into_iter()
-        .any(|pat| {
-            let pat_norm = pat.trim_start_matches("./").trim_end_matches('/');
-            if let Some(prefix) = pat_norm.strip_suffix("/*") {
-                !prefix.is_empty() && rel_norm.starts_with(&format!("{prefix}/"))
-            } else {
-                !pat_norm.is_empty()
-                    && (rel_norm == pat_norm || rel_norm.starts_with(&format!("{pat_norm}/")))
-            }
-        })
-}
-
-fn toml_table_has_any_key(content: &str, table: &[&str], keys: &[&str]) -> bool {
-    let lines: Vec<&str> = content.lines().collect();
-    let Some((start, end)) = find_toml_table_range(&lines, table) else {
-        return false;
-    };
-    lines.iter().take(end).skip(start + 1).any(|line| {
-        let stripped = strip_toml_comment(line).trim();
-        split_toml_key_value(stripped).is_some_and(|(lhs, _)| keys.contains(&lhs))
+    arr.elements.iter().any(|elem| {
+        let ArrayElementKind::String(pat) = &elem.value else {
+            return false;
+        };
+        let pat_norm = pat.trim_start_matches("./").trim_end_matches('/');
+        if let Some(prefix) = pat_norm.strip_suffix("/*") {
+            !prefix.is_empty() && rel_norm.starts_with(&format!("{prefix}/"))
+        } else {
+            !pat_norm.is_empty()
+                && (rel_norm == pat_norm || rel_norm.starts_with(&format!("{pat_norm}/")))
+        }
     })
-}
-
-fn format_toml_string_literal(value: &str) -> String {
-    serde_json::to_string(value).expect("invariant: serializing Rust &str to TOML basic string")
 }
 
 fn upsert_toml_table_string_key(
     content: &str,
-    table: &[&str],
-    header_literal: &str,
-    canonical_key: &str,
-    aliases: &[&str],
-    new_value: &str,
-    insert_if_missing: bool,
-) -> Option<(String, String)> {
-    let lines: Vec<&str> = content.lines().collect();
-    let (start, end) = find_toml_table_range(&lines, table)?;
-    let quoted = format_toml_string_literal(new_value);
+    spec: &StringKeyUpsert<'_>,
+) -> Result<Option<(String, String)>> {
+    let doc = parse_validated(content)?;
+    let TableState::Defined(tid) = doc.table_state(spec.table) else {
+        return Ok(None);
+    };
 
-    for (idx, line) in lines.iter().enumerate().take(end).skip(start + 1) {
-        let code_part = strip_toml_comment(line);
-        let stripped = code_part.trim();
-        if let Some((lhs, rhs)) = split_toml_key_value(stripped) {
-            if aliases.contains(&lhs) {
-                if parse_toml_string_literal(rhs).as_deref() == Some(new_value) {
-                    return None;
-                }
-                let comment_part = &line[code_part.len()..];
-                let indent_len = code_part.len() - code_part.trim_start().len();
-                let indent = &code_part[..indent_len];
-                let updated_line = if comment_part.is_empty() {
-                    format!("{indent}{lhs} = {quoted}")
-                } else {
-                    let trailing_ws_len = code_part.len() - code_part.trim_end().len();
-                    let sep = if trailing_ws_len > 0 {
-                        &code_part[code_part.len() - trailing_ws_len..]
-                    } else {
-                        " "
-                    };
-                    format!("{indent}{lhs} = {quoted}{sep}{comment_part}")
-                };
-                let mut out_lines: Vec<String> = lines.iter().map(|l| (*l).to_owned()).collect();
-                out_lines[idx] = updated_line;
-                return Some((
-                    rejoin_lines(&out_lines, content.ends_with('\n')),
-                    format!("updated `{lhs} = {quoted}` in `{header_literal}`"),
-                ));
-            }
+    let children = &doc.table(tid).children;
+    let matches: Vec<(&str, &Node)> = spec
+        .aliases
+        .iter()
+        .filter_map(|&alias| children.get(alias).map(|node| (alias, node)))
+        .collect();
+
+    if matches.len() > 1 {
+        let names = matches
+            .iter()
+            .map(|(k, _)| format!("`{k}`"))
+            .collect::<Vec<_>>()
+            .join(" and ");
+        return Err(MiresError::Config(format!(
+            "conflicting keys {names} in `{}` (no files were modified)",
+            spec.header_literal
+        )));
+    }
+
+    let quoted = format_toml_string_literal(spec.new_value);
+
+    if let Some(&(matched_key, node)) = matches.first() {
+        let Node::Value(entry) = node else {
+            return Err(MiresError::Config(format!(
+                "`{}.{matched_key}` must be a string, not a table (no files were modified)",
+                spec.header_literal
+            )));
+        };
+        let TomlValue::String(existing) = &entry.value else {
+            return Err(MiresError::Config(format!(
+                "`{}.{matched_key}` must be a string (no files were modified)",
+                spec.header_literal
+            )));
+        };
+        if existing == spec.new_value {
+            return Ok(None);
         }
-    }
-
-    if !insert_if_missing {
-        return None;
-    }
-
-    let updated = insert_into_toml_table(
-        content,
-        table,
-        header_literal,
-        &[format!("{canonical_key} = {quoted}")],
-    );
-    Some((
-        updated,
-        format!("added `{canonical_key} = {quoted}` to `{header_literal}`"),
-    ))
-}
-
-fn parse_toml_string_literal(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
-        return serde_json::from_str::<String>(trimmed).ok();
-    }
-    if let Some(inner) = trimmed
-        .strip_prefix('\'')
-        .and_then(|s| s.strip_suffix('\''))
-    {
-        return Some(inner.to_owned());
-    }
-    None
-}
-
-fn extract_toml_string_literals(raw: &str) -> Vec<String> {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' => {
-                let start = i;
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'\\' {
-                        i += 2;
-                        continue;
-                    }
-                    if bytes[i] == b'"' {
-                        i += 1;
-                        if let Ok(decoded) = serde_json::from_str::<String>(&raw[start..i]) {
-                            out.push(decoded);
-                        }
-                        break;
-                    }
-                    i += 1;
-                }
-            }
-            b'\'' => {
-                i += 1;
-                let start = i;
-                while i < bytes.len() && bytes[i] != b'\'' {
-                    i += 1;
-                }
-                if i < bytes.len() {
-                    out.push(raw[start..i].to_owned());
-                    i += 1;
-                }
-            }
-            _ => i += 1,
-        }
-    }
-    out
-}
-
-fn ensure_lib_cdylib_crate_type(content: &str) -> Option<(String, String)> {
-    let lines: Vec<&str> = content.lines().collect();
-    if let Some((start, end)) = find_toml_table_range(&lines, &["lib"]) {
-        for (idx, line) in lines.iter().enumerate().take(end).skip(start + 1) {
-            let stripped = strip_toml_comment(line).trim();
-            if let Some((lhs, rhs)) = split_toml_key_value(stripped) {
-                if lhs == "crate-type" || lhs == "crate_type" {
-                    if rhs.contains("\"cdylib\"") || rhs.contains("'cdylib'") {
-                        return None;
-                    }
-                    // Single-line array: inject `"cdylib"` cleanly.
-                    if let Some(open) = line.find('[') {
-                        let insert_at = open + 1;
-                        let rest_trimmed = line[insert_at..].trim_start();
-                        let updated_line = if rest_trimmed.starts_with(']') {
-                            format!("{}\"cdylib\"{}", &line[..insert_at], &line[insert_at..])
-                        } else {
-                            format!("{}\"cdylib\", {}", &line[..insert_at], &line[insert_at..])
-                        };
-                        let mut out_lines: Vec<String> =
-                            lines.iter().map(|l| (*l).to_owned()).collect();
-                        out_lines[idx] = updated_line;
-                        return Some((
-                            rejoin_lines(&out_lines, content.ends_with('\n')),
-                            "added `\"cdylib\"` to `[lib].crate-type`".to_owned(),
-                        ));
-                    }
-                    return None;
-                }
-            }
-        }
-        let updated = insert_into_toml_table(
-            content,
-            &["lib"],
-            "[lib]",
-            &["crate-type = [\"cdylib\", \"rlib\"]".to_owned()],
-        );
-        return Some((
+        let updated = replace_span(content, entry.value_span, &quoted);
+        return Ok(Some((
             updated,
-            "added `crate-type = [\"cdylib\", \"rlib\"]` to `[lib]`".to_owned(),
-        ));
+            format!(
+                "updated `{matched_key} = {quoted}` in `{}`",
+                spec.header_literal
+            ),
+        )));
     }
 
-    let updated = insert_into_toml_table(
+    if !spec.insert_if_missing {
+        return Ok(None);
+    }
+
+    let updated = insert_entries_checked(
+        &doc,
         content,
-        &["lib"],
-        "[lib]",
-        &["crate-type = [\"cdylib\", \"rlib\"]".to_owned()],
-    );
-    Some((
+        spec.table,
+        spec.header_literal,
+        &[(spec.canonical_key, quoted.clone())],
+    )?;
+    Ok(Some((
         updated,
-        "added `[lib]` `crate-type = [\"cdylib\", \"rlib\"]`".to_owned(),
-    ))
+        format!(
+            "added `{} = {quoted}` to `{}`",
+            spec.canonical_key, spec.header_literal
+        ),
+    )))
 }
 
-fn ensure_unexpected_cfgs_lint(content: &str) -> Option<(String, String)> {
+fn ensure_lib_cdylib_crate_type(content: &str) -> Result<Option<(String, String)>> {
+    let doc = parse_validated(content)?;
+    match doc.table_state(&["lib"]) {
+        TableState::NonTable => Err(MiresError::Config(
+            "`[lib]` must be a TOML table (no files were modified)".to_owned(),
+        )),
+        TableState::Defined(lib_tid) => {
+            let children = &doc.table(lib_tid).children;
+            if let Some((key, node)) = ["crate-type", "crate_type"]
+                .into_iter()
+                .find_map(|k| children.get(k).map(|n| (k, n)))
+            {
+                let Node::Value(entry) = node else {
+                    return Err(MiresError::Config(format!(
+                        "`[lib].{key}` must be an array of strings (no files were modified)"
+                    )));
+                };
+                let TomlValue::Array(arr) = &entry.value else {
+                    return Err(MiresError::Config(format!(
+                        "`[lib].{key}` must be an array of strings (no files were modified)"
+                    )));
+                };
+                if arr
+                    .elements
+                    .iter()
+                    .any(|e| matches!(&e.value, ArrayElementKind::String(s) if s == "cdylib"))
+                {
+                    return Ok(None);
+                }
+                let updated = insert_into_array(content, arr, "\"cdylib\"");
+                return Ok(Some((
+                    updated,
+                    "added `\"cdylib\"` to `[lib].crate-type`".to_owned(),
+                )));
+            }
+
+            let updated = insert_entries_checked(
+                &doc,
+                content,
+                &["lib"],
+                "[lib]",
+                &[("crate-type", "[\"cdylib\", \"rlib\"]".to_owned())],
+            )?;
+            Ok(Some((
+                updated,
+                "added `crate-type = [\"cdylib\", \"rlib\"]` to `[lib]`".to_owned(),
+            )))
+        }
+        TableState::Missing | TableState::ImplicitSuper => {
+            let updated = insert_entries_checked(
+                &doc,
+                content,
+                &["lib"],
+                "[lib]",
+                &[("crate-type", "[\"cdylib\", \"rlib\"]".to_owned())],
+            )?;
+            Ok(Some((
+                updated,
+                "added `[lib]` `crate-type = [\"cdylib\", \"rlib\"]`".to_owned(),
+            )))
+        }
+    }
+}
+
+fn ensure_unexpected_cfgs_lint(content: &str) -> Result<Option<(String, String)>> {
+    let doc = parse_validated(content)?;
+
     // Respect workspace-inherited lints (`[lints]\nworkspace = true` or `lints.workspace = true`).
-    let lines: Vec<&str> = content.lines().collect();
-    if let Some((start, end)) = find_toml_table_range(&lines, &["lints"]) {
-        for line in lines.iter().take(end).skip(start + 1) {
-            let stripped = strip_toml_comment(line).trim();
-            if let Some((lhs, rhs)) = split_toml_key_value(stripped) {
-                if lhs == "workspace" && rhs.trim() == "true" {
-                    return None;
-                }
-                if lhs == "rust.unexpected_cfgs" && rhs.contains("cfg(mires)") {
-                    return None;
+    if matches!(
+        doc.get_value(&["lints", "workspace"]).map(|e| &e.value),
+        Some(TomlValue::Bool(true))
+    ) {
+        return Ok(None);
+    }
+
+    if let Some(node) = doc.get_node(&["lints", "rust", "unexpected_cfgs"]) {
+        if let Node::Table(uc_tid) = node {
+            let children = &doc.table(*uc_tid).children;
+            if let Some(Node::Value(entry)) = children
+                .get("check-cfg")
+                .or_else(|| children.get("check_cfg"))
+            {
+                if let TomlValue::Array(arr) = &entry.value {
+                    let already_has = arr.elements.iter().any(|e| {
+                        matches!(&e.value, ArrayElementKind::String(s) if s.contains("cfg(mires)"))
+                    });
+                    if already_has {
+                        return Ok(None);
+                    }
+                    let updated = insert_into_array(content, arr, "'cfg(mires)'");
+                    return Ok(Some((
+                        updated,
+                        "added `cfg(mires)` to `[lints.rust]`".to_owned(),
+                    )));
                 }
             }
         }
+        return Ok(None);
     }
 
-    if has_toml_table(content, &["lints", "rust", "unexpected_cfgs"]) {
-        return None;
-    }
-
-    if let Some((start, end)) = find_toml_table_range(&lines, &["lints", "rust"]) {
-        for (idx, line) in lines.iter().enumerate().take(end).skip(start + 1) {
-            let stripped = strip_toml_comment(line).trim();
-            if let Some((lhs, rhs)) = split_toml_key_value(stripped) {
-                if lhs == "unexpected_cfgs" {
-                    if rhs.contains("cfg(mires)") {
-                        return None;
-                    }
-                    if let Some(check_cfg_pos) = line.find("check-cfg") {
-                        if let Some(rel_open) = line[check_cfg_pos..].find('[') {
-                            let insert_at = check_cfg_pos + rel_open + 1;
-                            let rest_trimmed = line[insert_at..].trim_start();
-                            let updated_line = if rest_trimmed.starts_with(']') {
-                                format!("{}'cfg(mires)'{}", &line[..insert_at], &line[insert_at..])
-                            } else {
-                                format!(
-                                    "{}'cfg(mires)', {}",
-                                    &line[..insert_at],
-                                    &line[insert_at..]
-                                )
-                            };
-                            let mut out_lines: Vec<String> =
-                                lines.iter().map(|l| (*l).to_owned()).collect();
-                            out_lines[idx] = updated_line;
-                            return Some((
-                                rejoin_lines(&out_lines, content.ends_with('\n')),
-                                "added `cfg(mires)` to `[lints.rust]`".to_owned(),
-                            ));
-                        }
-                    }
-                    return None;
-                }
-            }
-        }
-        let updated = insert_into_toml_table(
-            content,
-            &["lints", "rust"],
-            "[lints.rust]",
-            &[CHECK_CFG_LINE.to_owned()],
-        );
-        return Some((updated, "added `cfg(mires)` to `[lints.rust]`".to_owned()));
-    }
-
-    let updated = insert_into_toml_table(
+    let existed = matches!(doc.table_state(&["lints", "rust"]), TableState::Defined(_));
+    let updated = insert_entries_checked(
+        &doc,
         content,
         &["lints", "rust"],
         "[lints.rust]",
-        &[CHECK_CFG_LINE.to_owned()],
-    );
-    Some((updated, "added `[lints.rust]` `cfg(mires)`".to_owned()))
-}
-
-/// Strip `# ...` comments from a single TOML line while respecting single- and double-quoted strings.
-fn strip_toml_comment(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    let mut in_single = false;
-    let mut in_double = false;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' if in_double => {
-                i += 2;
-                continue;
-            }
-            b'"' if !in_single => {
-                in_double = !in_double;
-            }
-            b'\'' if !in_double => {
-                in_single = !in_single;
-            }
-            b'#' if !in_single && !in_double => {
-                return &line[..i];
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    line
-}
-
-/// Parse a TOML `[table.header]` (skipping `[[array_of_tables]]`) into normalized path segments.
-fn parse_toml_table_header(stripped: &str) -> Option<Vec<String>> {
-    let trimmed = stripped.trim();
-    if !trimmed.starts_with('[') || !trimmed.ends_with(']') {
-        return None;
-    }
-    if trimmed.starts_with("[[") {
-        return None;
-    }
-    let inner = trimmed[1..trimmed.len() - 1].trim();
-    parse_toml_dotted_key(inner)
-}
-
-fn parse_toml_dotted_key(raw: &str) -> Option<Vec<String>> {
-    let bytes = raw.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-    let mut parts = Vec::new();
-    while i < len {
-        while i < len && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= len {
-            break;
-        }
-        let seg = if bytes[i] == b'"' {
-            i += 1;
-            let mut buf = String::new();
-            let mut closed = false;
-            while i < len {
-                if bytes[i] == b'\\' && i + 1 < len {
-                    buf.push(bytes[i + 1] as char);
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == b'"' {
-                    i += 1;
-                    closed = true;
-                    break;
-                }
-                buf.push(bytes[i] as char);
-                i += 1;
-            }
-            if !closed {
-                return None;
-            }
-            buf
-        } else if bytes[i] == b'\'' {
-            i += 1;
-            let start = i;
-            while i < len && bytes[i] != b'\'' {
-                i += 1;
-            }
-            if i >= len {
-                return None;
-            }
-            let s = raw[start..i].to_owned();
-            i += 1;
-            s
-        } else {
-            let start = i;
-            while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'.' {
-                i += 1;
-            }
-            raw[start..i].to_owned()
-        };
-        if seg.is_empty() {
-            return None;
-        }
-        parts.push(seg);
-        while i < len && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i < len {
-            if bytes[i] == b'.' {
-                i += 1;
-            } else {
-                return None;
-            }
-        }
-    }
-    (!parts.is_empty()).then_some(parts)
-}
-
-/// Split `key = value` outside quoted keys (so `target.'cfg(mires)' = ...` splits cleanly).
-fn split_toml_key_value(stripped: &str) -> Option<(&str, &str)> {
-    let bytes = stripped.as_bytes();
-    let mut i = 0;
-    let mut in_single = false;
-    let mut in_double = false;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' if in_double => {
-                i += 2;
-                continue;
-            }
-            b'"' if !in_single => in_double = !in_double,
-            b'\'' if !in_double => in_single = !in_single,
-            b'=' if !in_single && !in_double => {
-                return Some((stripped[..i].trim(), stripped[i + 1..].trim()));
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
-
-pub(super) fn has_toml_table(content: &str, expected: &[&str]) -> bool {
-    content.lines().any(|line| {
-        let stripped = strip_toml_comment(line);
-        parse_toml_table_header(stripped).is_some_and(|segs| {
-            segs.len() == expected.len() && segs.iter().zip(expected).all(|(a, b)| a == b)
-        })
-    })
-}
-
-fn is_toml_any_header(stripped: &str) -> bool {
-    let trimmed = stripped.trim();
-    trimmed.starts_with('[') && trimmed.ends_with(']')
-}
-
-fn find_toml_table_range(lines: &[&str], expected: &[&str]) -> Option<(usize, usize)> {
-    let mut start = None;
-    for (idx, line) in lines.iter().enumerate() {
-        let stripped = strip_toml_comment(line);
-        if is_toml_any_header(stripped) {
-            if let Some(segs) = parse_toml_table_header(stripped) {
-                if segs.len() == expected.len() && segs.iter().zip(expected).all(|(a, b)| a == b) {
-                    start = Some(idx);
-                    continue;
-                }
-            }
-            if let Some(s) = start {
-                return Some((s, idx));
-            }
-        }
-    }
-    start.map(|s| (s, lines.len()))
+        &[("unexpected_cfgs", CHECK_CFG_VALUE.to_owned())],
+    )?;
+    let note = if existed {
+        "added `cfg(mires)` to `[lints.rust]`".to_owned()
+    } else {
+        "added `[lints.rust]` `cfg(mires)`".to_owned()
+    };
+    Ok(Some((updated, note)))
 }
 
 /// Returns `true` if `dep_name` is already declared in `[dependencies]`, `[dependencies.<name>]`,
-/// `[target.<cfg>.dependencies]`, or `[target.<cfg>.dependencies.<name>]`.
-fn toml_has_dependency(content: &str, dep_name: &str) -> bool {
-    let mut in_dep_table = false;
-    for line in content.lines() {
-        let stripped = strip_toml_comment(line).trim();
-        if stripped.is_empty() {
-            continue;
-        }
-        if is_toml_any_header(stripped) {
-            in_dep_table = false;
-            if let Some(segs) = parse_toml_table_header(stripped) {
-                let s: Vec<&str> = segs.iter().map(String::as_str).collect();
-                match s.as_slice() {
-                    ["dependencies"] => in_dep_table = true,
-                    ["dependencies", name] if *name == dep_name => return true,
-                    ["target", _, "dependencies"] => in_dep_table = true,
-                    ["target", _, "dependencies", name] if *name == dep_name => return true,
-                    _ => {}
-                }
-            }
-            continue;
-        }
-        if in_dep_table {
-            if let Some((lhs, _)) = split_toml_key_value(stripped) {
-                if let Some(keys) = parse_toml_dotted_key(lhs) {
-                    if keys.first().map(String::as_str) == Some(dep_name) {
-                        return true;
-                    }
-                }
-            }
-        }
+/// `[target.<cfg>.dependencies]`, or `[target.<cfg>.dependencies.<name>]` (in any TOML spelling).
+fn toml_has_dependency(doc: &TomlDoc, dep_name: &str) -> bool {
+    if doc
+        .get_table_id(&["dependencies"])
+        .is_some_and(|tid| doc.table(tid).children.contains_key(dep_name))
+    {
+        return true;
     }
-    false
-}
-
-fn insert_into_toml_table(
-    content: &str,
-    expected_path: &[&str],
-    header_literal: &str,
-    entries: &[String],
-) -> String {
-    let lines: Vec<&str> = content.lines().collect();
-    let Some((start, end)) = find_toml_table_range(&lines, expected_path) else {
-        let mut out = content.to_owned();
-        if !out.ends_with('\n') {
-            out.push('\n');
-        }
-        out.push('\n');
-        out.push_str(header_literal);
-        out.push('\n');
-        for entry in entries {
-            out.push_str(entry);
-            out.push('\n');
-        }
-        return out;
+    let Some(target_tid) = doc.get_table_id(&["target"]) else {
+        return false;
     };
-
-    // Insert right after the last non-blank line inside the existing section.
-    let mut insert_at = start + 1;
-    for (idx, line) in lines.iter().enumerate().take(end).skip(start + 1) {
-        if !line.trim().is_empty() {
-            insert_at = idx + 1;
-        }
-    }
-
-    let mut out_lines: Vec<String> = Vec::with_capacity(lines.len() + entries.len());
-    for line in &lines[..insert_at] {
-        out_lines.push((*line).to_owned());
-    }
-    for entry in entries {
-        out_lines.push(entry.clone());
-    }
-    for line in &lines[insert_at..] {
-        out_lines.push((*line).to_owned());
-    }
-    rejoin_lines(&out_lines, content.ends_with('\n'))
-}
-
-fn rejoin_lines(lines: &[String], had_trailing_newline: bool) -> String {
-    let mut joined = lines.join("\n");
-    if had_trailing_newline || !joined.ends_with('\n') {
-        joined.push('\n');
-    }
-    joined
+    doc.table(target_tid).children.values().any(|cfg_node| {
+        let Node::Table(cfg_tid) = cfg_node else {
+            return false;
+        };
+        let Some(Node::Table(deps_tid)) = doc.table(*cfg_tid).children.get("dependencies") else {
+            return false;
+        };
+        doc.table(*deps_tid).children.contains_key(dep_name)
+    })
 }
 
 fn gitignore_ignores_mires_env(raw: &str) -> bool {

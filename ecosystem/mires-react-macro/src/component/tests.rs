@@ -1488,3 +1488,135 @@ fn ssr_provider_dispatch_preserves_fast_path_and_handles_refs_turbofish_and_cont
         );
     }
 }
+
+#[test]
+fn ssr_companions_and_render_wrappers_emit_mark_no_memo_while_client_keeps_memo_anchor() {
+    // Internal component using `use_id` + `use_context`: client keeps MemoCache::new(0_u32)
+    // without mark_no_memo(), while SSR companion and __mires_ssr_render emit mark_no_memo().
+    let nested_id = expand_ok(
+        "",
+        r#"fn Line() -> Element {
+            let id = use_id();
+            let theme = THEME.with(|c| use_context(c).with(|t| t.clone()));
+            rsx! { <p id={id}>{theme}</p> }
+        }"#,
+    );
+    let client_end = if cfg!(feature = "ssr") {
+        nested_id
+            .find("fn __mires_ssr_Line")
+            .expect("SSR companion follows client fn")
+    } else {
+        nested_id
+            .find("struct __MiresBuilder_Line")
+            .expect("support follows client fn")
+    };
+    let client_fn = &nested_id[..client_end];
+    assert!(
+        client_fn.contains("MemoCache :: new (0_u32)"),
+        "client component must keep MemoCache::new(0_u32):\n{client_fn}"
+    );
+    assert!(
+        !client_fn.contains("mark_no_memo"),
+        "client component must not be marked no_memo:\n{client_fn}"
+    );
+    if cfg!(feature = "ssr") {
+        let ssr_render_pos = nested_id
+            .find("pub fn __mires_ssr_render")
+            .expect("emits __mires_ssr_render");
+        let ssr_companion = &nested_id[client_end..ssr_render_pos];
+        let ssr_render = &nested_id[ssr_render_pos..];
+        assert!(
+            ssr_companion.contains("mark_no_memo ()"),
+            "generated SSR companion must call mark_no_memo():\n{ssr_companion}"
+        );
+        assert!(
+            !ssr_companion.contains("MemoCache :: new"),
+            "generated SSR companion must never emit MemoCache::new:\n{ssr_companion}"
+        );
+        assert!(
+            ssr_render.contains("mark_no_memo ()"),
+            "generated __mires_ssr_render must call mark_no_memo():\n{ssr_render}"
+        );
+    }
+
+    // Exported component with props and early return (non-direct-tail SSR companion + root SSR
+    // closure): client wrapper keeps MemoCache::new(0_u32), SSR companion, IIFE closure,
+    // __mires_ssr_render, and register_component_with_ssr closures emit mark_no_memo().
+    let props_comp = expand_ok(
+        "export",
+        r#"pub fn Profile(title: String, empty: bool) -> Element {
+            if empty {
+                return rsx! { <p>"empty"</p> };
+            }
+            rsx! { <section><h1>{title}</h1><Line /></section> }
+        }"#,
+    );
+    if cfg!(feature = "ssr") {
+        let ssr_fn_pos = props_comp
+            .find("fn __mires_ssr_Profile")
+            .expect("emits __mires_ssr_Profile");
+        let support_pos = props_comp
+            .find("pub struct __MiresMissing_Profile")
+            .expect("support follows SSR companion");
+        let ssr_companion = &props_comp[ssr_fn_pos..support_pos];
+        assert!(
+            ssr_companion.matches("mark_no_memo ()").count() >= 2,
+            "non-direct-tail SSR companion and its inner Element closure must both call mark_no_memo():\n{ssr_companion}"
+        );
+
+        let reg_pos = props_comp
+            .find("let __mires_ssr_func =")
+            .expect("emits root SSR closure");
+        let reg_end = props_comp[reg_pos..]
+            .find("register_component_with_ssr")
+            .expect("calls register_component_with_ssr");
+        let reg_slice = &props_comp[reg_pos..reg_pos + reg_end];
+        assert!(
+            reg_slice.matches("mark_no_memo ()").count() >= 2,
+            "props root SSR JsFn and unpack_rust_props closures must both call mark_no_memo():\n{reg_slice}"
+        );
+
+        let ssr_render_pos = props_comp
+            .find("pub fn __mires_ssr_render")
+            .expect("emits __mires_ssr_render");
+        let export_pos = props_comp
+            .find("pub struct ProfileProps")
+            .expect("emits ProfileProps");
+        let ssr_render_slice = &props_comp[ssr_render_pos..export_pos];
+        assert!(
+            ssr_render_slice.contains("mark_no_memo ()"),
+            "props __mires_ssr_render must call mark_no_memo():\n{ssr_render_slice}"
+        );
+
+        let export_slice = &props_comp[export_pos..];
+        assert!(
+            export_slice.contains("MemoCache :: new (0_u32)"),
+            "exported client wrapper must retain MemoCache::new(0_u32):\n{export_slice}"
+        );
+        assert!(
+            !export_slice.contains("mark_no_memo"),
+            "exported client wrapper must not be marked no_memo:\n{export_slice}"
+        );
+    }
+
+    // Zero-param root SSR registration closure also calls mark_no_memo().
+    let zero_param = expand_ok(
+        "export",
+        r#"pub fn AppShell() -> Element {
+            rsx! { <main><Line /></main> }
+        }"#,
+    );
+    if cfg!(feature = "ssr") {
+        let reg_pos = zero_param
+            .find("let __mires_ssr_func =")
+            .expect("emits zero-param root SSR closure");
+        let reg_end = zero_param[reg_pos..]
+            .find("register_component_with_ssr")
+            .expect("calls register_component_with_ssr");
+        let reg_slice = &zero_param[reg_pos..reg_pos + reg_end];
+        assert!(
+            reg_slice.contains("mark_no_memo ()"),
+            "zero-param root SSR closure must call mark_no_memo():\n{reg_slice}"
+        );
+    }
+}

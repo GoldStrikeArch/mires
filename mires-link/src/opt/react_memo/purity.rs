@@ -2568,6 +2568,18 @@ pub(super) fn check_local_host_args_readonly(
     Some(callees)
 }
 
+/// Returns `true` if `link_item` names `alloc::fmt::format`, `std::fmt::format`, or
+/// `alloc::fmt::format::format_inner`.
+pub(super) fn is_format_inner_link_item(sym: &str, link_item: &LinkItem) -> bool {
+    matches!(
+        link_item.debug_path.as_str(),
+        "alloc::fmt::format" | "std::fmt::format" | "alloc::fmt::format::format_inner"
+    ) || (link_item.debug_path == "fmt::format::format_inner"
+        && sym.starts_with("alloc$fmt$format$format_inner$h"))
+        || (link_item.debug_path == "fmt::format"
+            && (sym.starts_with("alloc$fmt$format$h") || sym.starts_with("std$fmt$format$h")))
+}
+
 /// Returns `true` if every `FormatArgumentNew*` op in `func` formats only built-in primitive /
 /// `&str` / `String` types (never an arbitrary user `Display` impl that could have side effects).
 /// Recognizes a direct `std::fmt::format` / `alloc::fmt::format` / MIR-inlined
@@ -2599,14 +2611,7 @@ pub(super) fn is_inlined_format_inner_call(
     let Some(link_item) = table.get(sym) else {
         return false;
     };
-    let is_format_fn = matches!(
-        link_item.debug_path.as_str(),
-        "alloc::fmt::format" | "std::fmt::format" | "alloc::fmt::format::format_inner"
-    ) || (link_item.debug_path == "fmt::format::format_inner"
-        && sym.starts_with("alloc$fmt$format$format_inner$h"))
-        || (link_item.debug_path == "fmt::format"
-            && (sym.starts_with("alloc$fmt$format$h") || sym.starts_with("std$fmt$format$h")));
-    if !is_format_fn {
+    if !is_format_inner_link_item(sym, link_item) {
         return false;
     }
     let Some(res_desc) = interns.types.get(interns.types.peeled(func.values[res].ty)) else {

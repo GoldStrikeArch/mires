@@ -1,5 +1,13 @@
 //! Ergonomic, zero-`unsafe` React 19 bindings, hooks, events, client DOM mounting, SSR,
 //! `rsx!`, and `#[component]` runtime support for `mires`.
+//!
+//! ## Server-side rendering
+//!
+//! Framework-managed SSR (`react-dom/server` in Next.js, TanStack Start, React Router, or a host
+//! server entry) works with default features. Calling `mires_react::render_to_string` or
+//! `mires_react::render_to_static_markup` directly from Rust (compiled direct-to-HTML SSR) is
+//! opt-in so client bundles stay lean; enable `features = ["ssr"]` on `mires-react` in
+//! `Cargo.toml`.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -37,7 +45,7 @@ pub use element::{
 };
 pub use events::{
     Callback, ChangeEvent, FocusEvent, FormEvent, IntoEventHandler, KeyboardEvent, MouseEvent,
-    SyntheticEvent,
+    SelectChangeEvent, SyntheticEvent, TextAreaChangeEvent,
 };
 pub use hooks::{
     create_context, create_js_context, try_use_js_context, use_callback, use_context,
@@ -79,6 +87,8 @@ mod tests {
         assert_eq!(size_of::<SyntheticEvent>(), size_of::<HostHandle>());
         assert_eq!(size_of::<MouseEvent>(), size_of::<HostHandle>());
         assert_eq!(size_of::<ChangeEvent>(), size_of::<HostHandle>());
+        assert_eq!(size_of::<TextAreaChangeEvent>(), size_of::<HostHandle>());
+        assert_eq!(size_of::<SelectChangeEvent>(), size_of::<HostHandle>());
         assert_eq!(size_of::<FormEvent>(), size_of::<HostHandle>());
         assert_eq!(size_of::<KeyboardEvent>(), size_of::<HostHandle>());
         assert_eq!(size_of::<FocusEvent>(), size_of::<HostHandle>());
@@ -118,6 +128,22 @@ mod tests {
         assert_eq!(
             ChangeEvent::__MIRES_TS_TYPE,
             "React.ChangeEvent<HTMLInputElement>"
+        );
+        assert_eq!(
+            TextAreaChangeEvent::__MIRES_TS_TYPE,
+            "React.ChangeEvent<HTMLTextAreaElement>"
+        );
+        assert_eq!(
+            TextAreaChangeEvent::__MIRES_TS_IMPORT,
+            "* as React from \"react\""
+        );
+        assert_eq!(
+            SelectChangeEvent::__MIRES_TS_TYPE,
+            "React.ChangeEvent<HTMLSelectElement>"
+        );
+        assert_eq!(
+            SelectChangeEvent::__MIRES_TS_IMPORT,
+            "* as React from \"react\""
         );
         assert_eq!(FormEvent::__MIRES_TS_TYPE, "React.FormEvent");
         assert_eq!(KeyboardEvent::__MIRES_TS_TYPE, "React.KeyboardEvent");
@@ -420,6 +446,12 @@ mod tests {
         assert_into_event::<MouseEvent, Option<JsFn<(MouseEvent,), ()>>>();
         assert_into_event::<ChangeEvent, Callback<ChangeEvent>>();
         assert_into_event::<ChangeEvent, Option<Callback<ChangeEvent>>>();
+        assert_into_event::<TextAreaChangeEvent, fn(TextAreaChangeEvent)>();
+        assert_into_event::<TextAreaChangeEvent, Callback<TextAreaChangeEvent>>();
+        assert_into_event::<TextAreaChangeEvent, Option<Callback<TextAreaChangeEvent>>>();
+        assert_into_event::<SelectChangeEvent, fn(SelectChangeEvent)>();
+        assert_into_event::<SelectChangeEvent, Callback<SelectChangeEvent>>();
+        assert_into_event::<SelectChangeEvent, Option<Callback<SelectChangeEvent>>>();
         assert_into_event::<KeyboardEvent, Callback<KeyboardEvent>>();
         assert_into_event::<FormEvent, Callback<FormEvent>>();
         assert_into_event::<FocusEvent, Callback<FocusEvent>>();
@@ -431,6 +463,8 @@ mod tests {
             container: JsValue,
             mouse: MouseEvent,
             change: ChangeEvent,
+            textarea_change: TextAreaChangeEvent,
+            select_change: SelectChangeEvent,
             key_ev: KeyboardEvent,
             form_ev: FormEvent,
             focus_ev: FocusEvent,
@@ -445,6 +479,8 @@ mod tests {
                 container,
                 mouse,
                 change,
+                textarea_change,
+                select_change,
                 key_ev,
                 form_ev,
                 focus_ev,
@@ -471,6 +507,16 @@ mod tests {
             let _ = (
                 change.target_value(),
                 change.target_checked(),
+                textarea_change.target_value(),
+                textarea_change.target(),
+                textarea_change.current_target(),
+                textarea_change.as_synthetic(),
+                SyntheticEvent::from(textarea_change),
+                select_change.target_value(),
+                select_change.target(),
+                select_change.current_target(),
+                select_change.as_synthetic(),
+                SyntheticEvent::from(select_change),
                 key_ev.key(),
                 key_ev.code(),
                 key_ev.alt_key(),
@@ -549,15 +595,24 @@ mod tests {
             }
         }
 
-        fn check_ergonomics(on_toggle: Callback<MouseEvent>) -> Element {
+        fn check_ergonomics(
+            on_toggle: Callback<MouseEvent>,
+            on_area_change: Callback<TextAreaChangeEvent>,
+            on_select_change: Callback<SelectChangeEvent>,
+            on_form_change: Callback<FormEvent>,
+        ) -> Element {
             rsx! {
                 <>
                     <DemoCard title="No Subtitle">
                         <input on_change={move |e| { let _ = e.target_value(); }} />
+                        <textarea on_change={on_area_change} on_input={move |e| { let _ = e.target_value(); }} />
+                        <select on_change={on_select_change} on_input={move |e| { let _ = e.target_value(); }}>
+                            <option value="a">"A"</option>
+                        </select>
                         <button on_click={on_toggle}>"Toggle"</button>
                     </DemoCard>
                     <DemoCard title="Lit Subtitle" subtitle="Direct string literal">
-                        <form on_submit={move |e| e.prevent_default()}>
+                        <form on_change={on_form_change} on_submit={move |e| e.prevent_default()}>
                             <button on_click={move |e| e.stop_propagation()}>"Submit"</button>
                         </form>
                     </DemoCard>
@@ -574,7 +629,53 @@ mod tests {
             }
         }
 
-        let _keep: fn(Callback<MouseEvent>) -> Element = check_ergonomics;
+        type ErgonomicsFn = fn(
+            Callback<MouseEvent>,
+            Callback<TextAreaChangeEvent>,
+            Callback<SelectChangeEvent>,
+            Callback<FormEvent>,
+        ) -> Element;
+        let _keep: ErgonomicsFn = check_ergonomics;
+    }
+
+    #[test]
+    fn use_sync_external_store_distinguishes_stateless_and_capturing_subscribers() {
+        type Unsubscribe = Option<Box<dyn FnOnce()>>;
+        type SubFnPtr = fn(Callback<()>) -> Unsubscribe;
+
+        fn global_sub(_cb: Callback<()>) -> Unsubscribe {
+            None
+        }
+
+        fn check_stateless<F: Fn(Callback<()>) -> Unsubscribe + 'static>(_: &F) -> bool {
+            crate::hooks::subscriber_is_stateless::<F>()
+        }
+
+        let non_capturing = |_cb: Callback<()>| None;
+        let room = String::from("lobby");
+        let capturing = move |_cb: Callback<()>| {
+            let _ = &room;
+            None
+        };
+        let fn_ptr: SubFnPtr = global_sub;
+
+        assert!(check_stateless(&global_sub));
+        assert!(check_stateless(&non_capturing));
+        assert!(!check_stateless(&capturing));
+        assert!(!check_stateless(&fn_ptr));
+
+        fn check_room_subscriber_typechecks(room: String) -> State<Vec<String>> {
+            let room_sub = room.clone();
+            use_sync_external_store(
+                move |_cb| {
+                    let _ = &room_sub;
+                    None
+                },
+                move || vec![room.clone()],
+                None::<fn() -> Vec<String>>,
+            )
+        }
+        let _keep: fn(String) -> State<Vec<String>> = check_room_subscriber_typechecks;
     }
 
     #[test]
@@ -1114,6 +1215,8 @@ mod tests {
             cb: Callback<MouseEvent>,
             opt_cb: Option<Callback<MouseEvent>>,
             opt_change: Option<Callback<ChangeEvent>>,
+            opt_textarea_change: Option<Callback<TextAreaChangeEvent>>,
+            opt_select_change: Option<Callback<SelectChangeEvent>>,
             opt_key: Option<Callback<KeyboardEvent>>,
             opt_jsfn: Option<JsFn<(MouseEvent,), ()>>,
         }
@@ -1124,6 +1227,8 @@ mod tests {
             let _: JsValue = Some(args.cb).into_event_handler();
             let _: JsValue = None::<Callback<MouseEvent>>.into_event_handler();
             let _: JsValue = None::<&Callback<MouseEvent>>.into_event_handler();
+            let _: JsValue = args.opt_textarea_change.into_event_handler();
+            let _: JsValue = args.opt_select_change.into_event_handler();
             let _: JsValue = args.opt_jsfn.into_event_handler();
             let _: JsValue = None::<JsFn<(MouseEvent,), ()>>.into_event_handler();
         }
@@ -1133,6 +1238,8 @@ mod tests {
                 cb,
                 opt_cb,
                 opt_change,
+                opt_textarea_change,
+                opt_select_change,
                 opt_key,
                 opt_jsfn,
             } = args;
@@ -1144,12 +1251,32 @@ mod tests {
                     <button on_click={opt_cb.as_ref()}>"OptRef"</button>
                     <button on_click={opt_jsfn}>"OptJsFn"</button>
                     <input on_change={opt_change} on_key_down={opt_key} />
+                    <textarea on_change={opt_textarea_change} />
+                    <select on_change={opt_select_change} />
                 </div>
             }
         }
 
+        #[component(export)]
+        pub fn TextAreaField(
+            on_change: Callback<TextAreaChangeEvent>,
+            #[props(html = "textarea")] rest: RestProps,
+        ) -> Element {
+            rsx! { <textarea on_change={on_change} {...rest} /> }
+        }
+
+        #[component(export)]
+        pub fn SelectField(
+            on_change: Callback<SelectChangeEvent>,
+            #[props(html = "select")] rest: RestProps,
+        ) -> Element {
+            rsx! { <select on_change={on_change} {...rest} /> }
+        }
+
         let _keep_trait: fn(HandlerArgs) = check_into_event_handler;
         let _keep: fn(HandlerArgs) -> Element = check_rsx_optional_handlers;
+        let _keep_ta: fn(Callback<TextAreaChangeEvent>, RestProps) -> Element = TextAreaField;
+        let _keep_sel: fn(Callback<SelectChangeEvent>, RestProps) -> Element = SelectField;
     }
 
     #[test]

@@ -11,7 +11,7 @@ import {
   resolveFrom,
   toPosixRelativeImport,
 } from "./core.mjs";
-import { MiresWebpackPlugin } from "./webpack.mjs";
+import { isNextDevFallbackWebpackConfig, MiresWebpackPlugin } from "./webpack.mjs";
 
 const TURBOPACK_LOADER_PATH = path.join(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -1058,6 +1058,14 @@ export function withMires(nextConfig = {}, miresOptions = {}) {
   return {
     ...nextConfig,
     webpack(config, context = {}) {
+      // Skip Next.js's internal dev fallback client compiler (which emits
+      // `fallback-build-manifest.json` for Next's error overlay and contains no Mires modules) so
+      // Rust compile failures never suppress the overlay or break HMR recovery, while preserving
+      // any user-supplied `webpack` hook.
+      if (isNextDevFallbackWebpackConfig(config, context)) {
+        return userWebpack ? userWebpack(config, context) : config;
+      }
+
       const profile = effectiveOptions.profile ?? (context.dev ? "dev" : "release-speed");
       const projectRoot =
         effectiveOptions.projectRoot ??

@@ -232,7 +232,13 @@ pub(super) fn strip_no_memo_markers(
                 let mut sites: Vec<(RBlockId, usize)> = Vec::new();
                 for (bi, blk) in func.blocks.iter_enumerated() {
                     for (oi, op) in blk.plain_ops.iter().enumerate() {
-                        if super::common::is_no_memo_marker_op(op, interns) {
+                        if super::common::is_no_memo_marker_op(op, interns)
+                            || super::common::is_no_memo_marker_wrapper_call(
+                                op,
+                                interns,
+                                &facts.no_memo_marker_wrappers,
+                            )
+                        {
                             sites.push((bi, oi));
                         }
                     }

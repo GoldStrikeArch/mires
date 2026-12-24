@@ -245,4 +245,25 @@ fn extern_components_support_generics_mixins_class_alias_and_extra_attrs() {
     assert!(out.contains("pub fn class"), "{out}");
     assert!(out.contains("pub fn __mires_lit_class"), "{out}");
     assert!(out.contains("where T : 'static"), "{out}");
+
+    // Textarea and select mixins use element-specific change event types.
+    let controls = expand_ok(
+        r#"
+        module = "ui";
+
+        #[props(html = "textarea")]
+        pub fn TextArea();
+
+        #[props(html = "select")]
+        pub fn Picker();
+        "#,
+    );
+    assert!(
+        controls.contains("Callback < :: mires_react :: __private :: TextAreaChangeEvent >"),
+        "{controls}"
+    );
+    assert!(
+        controls.contains("Callback < :: mires_react :: __private :: SelectChangeEvent >"),
+        "{controls}"
+    );
 }

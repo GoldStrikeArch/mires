@@ -5,6 +5,7 @@ mod js_lexer;
 mod js_patch;
 mod js_project;
 mod ordered_json;
+mod toml_doc;
 
 #[cfg(test)]
 mod tests;
@@ -20,7 +21,8 @@ use crate::scaffold::DependencySpecs;
 
 use cargo_toml::{
     has_toml_table, parse_package_name, patch_cargo_toml, plan_gitignore_update,
-    workspace_excludes_rel_path, CargoJsDirPatch, CargoPatchOptions, GitignoreRequirements,
+    validate_cargo_toml, workspace_excludes_rel_path, CargoJsDirPatch, CargoPatchOptions,
+    GitignoreRequirements,
 };
 use js_project::{
     find_existing_esbuild_config, find_existing_next_config, find_existing_vite_config,
@@ -281,6 +283,7 @@ pub(crate) fn add_to_project_with_cwd(opts: &AddCliOptions, cwd: &Path) -> Resul
             err,
         )
     })?;
+    validate_cargo_toml(&old_cargo)?;
     if has_toml_table(&old_cargo, &["workspace"]) && !has_toml_table(&old_cargo, &["package"]) {
         let members = crate::metadata::workspace_member_dirs(&cargo_toml_path);
         let paths = members
@@ -314,7 +317,13 @@ pub(crate) fn add_to_project_with_cwd(opts: &AddCliOptions, cwd: &Path) -> Resul
         ));
     }
     let js_location = if wants_js_bundler {
-        Some(locate_js_project_root(&fs_root, &display_root, opts, cwd)?)
+        Some(locate_js_project_root(
+            &fs_root,
+            &display_root,
+            &old_cargo,
+            opts,
+            cwd,
+        )?)
     } else {
         None
     };
@@ -338,7 +347,7 @@ pub(crate) fn add_to_project_with_cwd(opts: &AddCliOptions, cwd: &Path) -> Resul
             has_src_lib,
             js_dir: js_dir_patch,
         },
-    );
+    )?;
     if new_cargo != old_cargo {
         planned_writes.push(PlannedWrite {
             path: cargo_toml_path.clone(),
@@ -720,9 +729,12 @@ fn child_display_path(display_root: &Path, child_name: &str) -> PathBuf {
     }
 }
 
+const MONOREPO_JS_CONTAINERS: &[&str] = &["apps", "web", "packages"];
+
 fn locate_js_project_root(
     abs_crate: &Path,
     display_root: &Path,
+    crate_cargo_toml: &str,
     opts: &AddCliOptions,
     cwd: &Path,
 ) -> Result<JsProjectLocation> {
@@ -777,20 +789,17 @@ fn locate_js_project_root(
     }
 
     match child_candidates.len() {
-        0 => Ok(JsProjectLocation {
-            js_root: abs_crate.to_path_buf(),
-            crate_dir_posix: ".".to_owned(),
-        }),
+        0 => {}
         1 => {
             let (_, child_abs) = child_candidates
                 .into_iter()
                 .next()
                 .expect("invariant: child_candidates has length 1");
             let crate_dir_posix = compute_crate_dir_posix(&child_abs, abs_crate);
-            Ok(JsProjectLocation {
+            return Ok(JsProjectLocation {
                 js_root: child_abs,
                 crate_dir_posix,
-            })
+            });
         }
         _ => {
             let formatted: Vec<String> = child_candidates
@@ -805,14 +814,120 @@ fn locate_js_project_root(
                 .next()
                 .expect("invariant: child_candidates has length > 1");
             let first_path = child_display_path(display_root, first_name);
-            Err(MiresError::Config(format!(
+            return Err(MiresError::Config(format!(
                 "multiple child JS projects found in `{}` ({}); pass `--js-dir <DIR>` to select one, for example `--js-dir {}` (no files were modified)",
                 display_root.display(),
                 formatted.join(", "),
                 format_shell_path(&first_path),
-            )))
+            )));
         }
     }
+
+    // 3. When no ancestor or child JS project exists, scan sibling/monorepo JS apps under an
+    //    enclosing `.git` or Cargo `[workspace]` root (e.g. `apps/web` beside `crates/ui`).
+    if let Some(repo_root) = find_enclosing_monorepo_root(abs_crate, crate_cargo_toml) {
+        let sibling_candidates = discover_monorepo_js_projects(&repo_root, abs_crate, opts);
+        match sibling_candidates.len() {
+            0 => {}
+            1 => {
+                let (_, js_abs) = sibling_candidates
+                    .into_iter()
+                    .next()
+                    .expect("invariant: sibling_candidates has length 1");
+                let crate_dir_posix = compute_crate_dir_posix(&js_abs, abs_crate);
+                return Ok(JsProjectLocation {
+                    js_root: js_abs,
+                    crate_dir_posix,
+                });
+            }
+            _ => {
+                let display_paths: Vec<PathBuf> = sibling_candidates
+                    .values()
+                    .map(|p| display_js_root(p, cwd, false))
+                    .collect();
+                let formatted: Vec<String> = display_paths
+                    .iter()
+                    .map(|p| format!("`{}`", p.display()))
+                    .collect();
+                let first_path = display_paths
+                    .first()
+                    .expect("invariant: sibling_candidates has length > 1");
+                return Err(MiresError::Config(format!(
+                    "multiple sibling JS projects found in `{}` ({}); pass `--js-dir <DIR>` to select one, for example `--js-dir {}` (no files were modified)",
+                    repo_root.display(),
+                    formatted.join(", "),
+                    format_shell_path(first_path),
+                )));
+            }
+        }
+    }
+
+    Ok(JsProjectLocation {
+        js_root: abs_crate.to_path_buf(),
+        crate_dir_posix: ".".to_owned(),
+    })
+}
+
+fn find_enclosing_monorepo_root(abs_crate: &Path, crate_cargo_toml: &str) -> Option<PathBuf> {
+    if abs_crate.join(".git").exists() {
+        return None;
+    }
+    if let Some(git_root) = ancestors_up_to_git(abs_crate)
+        .into_iter()
+        .skip(1)
+        .find(|anc| anc.join(".git").exists())
+    {
+        return Some(git_root.to_path_buf());
+    }
+    find_enclosing_workspace_root(abs_crate, crate_cargo_toml).map(|(ws_root, _)| ws_root)
+}
+
+fn discover_monorepo_js_projects(
+    repo_root: &Path,
+    abs_crate: &Path,
+    opts: &AddCliOptions,
+) -> BTreeMap<String, PathBuf> {
+    let mut candidates = BTreeMap::new();
+    let Ok(entries) = fs::read_dir(repo_root) else {
+        return candidates;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || SKIP_CHILD_JS_DIRS.contains(&name.as_str()) {
+            continue;
+        }
+        let is_crate_or_ancestor = abs_crate.starts_with(&path);
+        if !is_crate_or_ancestor && dir_has_js_project_markers(&path, opts) {
+            candidates.insert(name, path);
+            continue;
+        }
+        if MONOREPO_JS_CONTAINERS.contains(&name.as_str()) {
+            let Ok(sub_entries) = fs::read_dir(&path) else {
+                continue;
+            };
+            for sub in sub_entries.flatten() {
+                let sub_path = sub.path();
+                if !sub_path.is_dir() {
+                    continue;
+                }
+                let sub_name = sub.file_name().to_string_lossy().into_owned();
+                if sub_name.starts_with('.')
+                    || SKIP_CHILD_JS_DIRS.contains(&sub_name.as_str())
+                    || abs_crate.starts_with(&sub_path)
+                {
+                    continue;
+                }
+                if dir_has_js_project_markers(&sub_path, opts) {
+                    candidates.insert(format!("{name}/{sub_name}"), sub_path);
+                }
+            }
+        }
+    }
+    candidates
 }
 
 fn dir_has_js_project_markers(dir: &Path, opts: &AddCliOptions) -> bool {

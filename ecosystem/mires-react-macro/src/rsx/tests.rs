@@ -125,8 +125,8 @@ fn html_event_handlers_map_snake_and_camel_to_typed_events() {
         ("MouseEvent", "onMouseEnter", "h_me"),
         ("MouseEvent", "onMouseLeave", "h_ml"),
         ("MouseEvent", "onMouseMove", "h_mm"),
-        ("ChangeEvent", "onChange", "h_ch"),
-        ("ChangeEvent", "onInput", "h_in"),
+        ("FormEvent", "onChange", "h_ch"),
+        ("FormEvent", "onInput", "h_in"),
         ("FormEvent", "onSubmit", "h_sub"),
         ("KeyboardEvent", "onKeyDown", "h_kd"),
         ("KeyboardEvent", "onKeyUp", "h_ku"),
@@ -142,6 +142,65 @@ fn html_event_handlers_map_snake_and_camel_to_typed_events() {
         );
         assert!(out.contains(&needle), "missing `{needle}` in:\n{out}");
     }
+}
+
+#[test]
+fn change_and_input_events_specialize_by_html_tag() {
+    let input = expand_ok(r#"<input on_change={h_ch} on_input={h_in} />"#);
+    assert!(
+        input.contains(
+            r#""onChange" , :: mires_react :: __private :: event_val :: < :: mires_react :: __private :: ChangeEvent , _ > (h_ch)"#
+        ),
+        "{input}"
+    );
+    assert!(
+        input.contains(
+            r#""onInput" , :: mires_react :: __private :: event_val :: < :: mires_react :: __private :: ChangeEvent , _ > (h_in)"#
+        ),
+        "{input}"
+    );
+
+    let textarea = expand_ok(r#"<textarea on_change={h_ch} onInput={h_in} />"#);
+    assert!(
+        textarea.contains(
+            r#""onChange" , :: mires_react :: __private :: event_val :: < :: mires_react :: __private :: TextAreaChangeEvent , _ > (h_ch)"#
+        ),
+        "{textarea}"
+    );
+    assert!(
+        textarea.contains(
+            r#""onInput" , :: mires_react :: __private :: event_val :: < :: mires_react :: __private :: TextAreaChangeEvent , _ > (h_in)"#
+        ),
+        "{textarea}"
+    );
+
+    let select = expand_ok(r#"<select onChange={h_ch} on_input={h_in} />"#);
+    assert!(
+        select.contains(
+            r#""onChange" , :: mires_react :: __private :: event_val :: < :: mires_react :: __private :: SelectChangeEvent , _ > (h_ch)"#
+        ),
+        "{select}"
+    );
+    assert!(
+        select.contains(
+            r#""onInput" , :: mires_react :: __private :: event_val :: < :: mires_react :: __private :: SelectChangeEvent , _ > (h_in)"#
+        ),
+        "{select}"
+    );
+
+    let div = expand_ok(r#"<div on_change={h_ch} on_input={h_in} />"#);
+    assert!(
+        div.contains(
+            r#""onChange" , :: mires_react :: __private :: event_val :: < :: mires_react :: __private :: FormEvent , _ > (h_ch)"#
+        ),
+        "{div}"
+    );
+    assert!(
+        div.contains(
+            r#""onInput" , :: mires_react :: __private :: event_val :: < :: mires_react :: __private :: FormEvent , _ > (h_in)"#
+        ),
+        "{div}"
+    );
 }
 
 #[test]

@@ -14,6 +14,64 @@ const REACT_CLIENT_IMPORT_SPECIFIERS = new Set([
 ]);
 const PARTS_SPECIFIER_RE = /^\.\/(?:[^/]+\.)?parts\/.+\.(?:m?js)$/;
 const IGNORED_SCAN_DIRS = new Set(["target", "node_modules", ".git", ".next"]);
+const ANSI_ESCAPE_RE = /\x1B\[[0-9;?]*[ -/]*[@-~]/g;
+const RUST_ERROR_LINE_RE = /^error(?:\[([A-Za-z0-9_-]+)\])?:\s*(.+)$/;
+const RUST_SPAN_ARROW_RE = /^-->\s+(.+?:\d+(?::\d+)?)\s*$/;
+const DIAGNOSTIC_BOUNDARY_RE = /^(?:error|warning|note|help)(?:\[[^\]]+\])?:/i;
+const GENERIC_CARGO_ERROR_RE =
+  /^error:\s*(?:could not compile\b|aborting due to\b|`cargo(?:\s+rustc)?`\s+failed\b|build failed\b|process didn't exit successfully\b)/i;
+
+function stripAnsiEscapes(text) {
+  return text.replace(ANSI_ESCAPE_RE, "");
+}
+
+function extractRustErrorHeadline(detail) {
+  if (typeof detail !== "string" || detail.trim().length === 0) {
+    return null;
+  }
+  const lines = detail.split(/\r?\n/);
+  let fallback = null;
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = stripAnsiEscapes(lines[i]).trim();
+    if (!RUST_ERROR_LINE_RE.test(trimmed)) {
+      continue;
+    }
+    let loc = null;
+    for (let j = i + 1; j < Math.min(lines.length, i + 4); j += 1) {
+      const next = stripAnsiEscapes(lines[j]).trim();
+      if (next.length === 0 || DIAGNOSTIC_BOUNDARY_RE.test(next)) {
+        break;
+      }
+      const spanMatch = RUST_SPAN_ARROW_RE.exec(next);
+      if (spanMatch) {
+        loc = spanMatch[1].trim();
+        break;
+      }
+    }
+    const candidate = loc && !trimmed.includes(loc) ? `${trimmed} (${loc})` : trimmed;
+    if (!GENERIC_CARGO_ERROR_RE.test(trimmed)) {
+      return candidate;
+    }
+    if (fallback === null) {
+      fallback = candidate;
+    }
+  }
+  return fallback;
+}
+
+function formatTurbopackBuildError(exitDesc, detail) {
+  const trimmed = typeof detail === "string" ? detail.trim() : "";
+  const prefix = `mires-turbopack-loader: build failed (${exitDesc})`;
+  if (!trimmed) {
+    return prefix;
+  }
+  const headline = extractRustErrorHeadline(trimmed);
+  const firstLine = stripAnsiEscapes(trimmed.split(/\r?\n/, 1)[0] ?? "").trim();
+  if (headline && headline !== firstLine) {
+    return `${prefix}:\n${headline}\n\n${trimmed}`;
+  }
+  return `${prefix}:\n${trimmed}`;
+}
 const LOCK_POLL_MS = 25;
 const LOCK_MAX_WAIT_MS = 120000;
 const LOCK_STALE_MS = 180000;
@@ -1446,7 +1504,8 @@ module.exports = function miresTurbopackLoader(source) {
       }
       if (res.status !== 0) {
         const detail = (res.stderr || res.stdout || "").trim();
-        return recordFailure(`mires-turbopack-loader: build failed (exit ${res.status}):\n${detail}`);
+        const exitDesc = res.signal ? `signal ${res.signal}` : `exit ${res.status}`;
+        return recordFailure(formatTurbopackBuildError(exitDesc, detail));
       }
 
       const trimmed = (res.stdout || "").trim();

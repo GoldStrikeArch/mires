@@ -205,12 +205,12 @@ pub fn HydrateFormApp(initial_account: String) -> Element {
             <textarea
                 class="pre-area"
                 value={bio_val}
-                on_change={move |e: ChangeEvent| set_bio.set(e.target_value())}
+                on_change={move |e: TextAreaChangeEvent| set_bio.set(e.target_value())}
             />
             <select
                 class="pre-select"
                 value={plan_val}
-                on_change={move |e: ChangeEvent| set_plan.set(e.target_value())}
+                on_change={move |e: SelectChangeEvent| set_plan.set(e.target_value())}
             >
                 <option value="free">"Free"</option>
                 <option value="pro">"Pro"</option>

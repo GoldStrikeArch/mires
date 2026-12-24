@@ -149,6 +149,7 @@ pub(super) struct ProgramReactFacts {
     pub(super) graph: Callgraph,
     pub(super) c0_anchors: BTreeMap<JsName, C0Anchor>,
     pub(super) no_memo_fns: BTreeSet<JsName>,
+    pub(super) no_memo_marker_wrappers: BTreeSet<JsName>,
     #[cfg_attr(
         not(test),
         expect(
@@ -907,10 +908,12 @@ pub(super) fn direct_react_hook_return_summary(
 struct DirectProgramFacts {
     c0_anchors: BTreeMap<JsName, C0Anchor>,
     no_memo_fns: BTreeSet<JsName>,
+    no_memo_marker_wrappers: BTreeSet<JsName>,
     has_nonzero_cache: BTreeSet<JsName>,
     direct_hook: BTreeSet<JsName>,
     direct_jsx: BTreeSet<JsName>,
     direct_reads_cap: BTreeSet<JsName>,
+    direct_throw_host: BTreeSet<JsName>,
 }
 
 struct RenderPuritySets {
@@ -926,10 +929,21 @@ fn collect_direct_program_facts(
 ) -> DirectProgramFacts {
     let mut c0_anchors: BTreeMap<JsName, C0Anchor> = BTreeMap::new();
     let mut no_memo_fns: BTreeSet<JsName> = BTreeSet::new();
+    let mut no_memo_marker_wrappers: BTreeSet<JsName> = BTreeSet::new();
     let mut has_nonzero_cache: BTreeSet<JsName> = BTreeSet::new();
     let mut direct_hook: BTreeSet<JsName> = BTreeSet::new();
     let mut direct_jsx: BTreeSet<JsName> = BTreeSet::new();
     let mut direct_reads_cap: BTreeSet<JsName> = BTreeSet::new();
+    let mut direct_throw_host: BTreeSet<JsName> = BTreeSet::new();
+
+    for name in live {
+        let (Some(Ok(func)), Some(&interns)) = (funcs.get(name), interns_map.get(name)) else {
+            continue;
+        };
+        if super::common::is_pure_no_memo_marker_fn(func, interns) {
+            no_memo_marker_wrappers.insert(name.clone());
+        }
+    }
 
     for name in live {
         let (Some(Ok(func)), Some(&interns)) = (funcs.get(name), interns_map.get(name)) else {
@@ -942,9 +956,17 @@ fn collect_direct_program_facts(
         let mut calls_h = false;
         let mut makes_jsx = false;
         let mut reads_cap = false;
+        let mut throws_host = false;
         for block in &func.blocks {
             for op in block.all_ops() {
-                if !is_no_memo && super::common::is_no_memo_marker_op(op, interns) {
+                if !is_no_memo
+                    && (super::common::is_no_memo_marker_op(op, interns)
+                        || super::common::is_no_memo_marker_wrapper_call(
+                            op,
+                            interns,
+                            &no_memo_marker_wrappers,
+                        ))
+                {
                     is_no_memo = true;
                 }
                 if !calls_h && super::common::is_direct_react_hook_call(op, interns) {
@@ -958,6 +980,9 @@ fn collect_direct_program_facts(
                 }
                 if !reads_cap && op_directly_reads_capacity(op, func, interns) {
                     reads_cap = true;
+                }
+                if !throws_host && call_host_intrinsic(op, interns) == Some(HostIntrinsic::Throw) {
+                    throws_host = true;
                 }
             }
         }
@@ -982,15 +1007,20 @@ fn collect_direct_program_facts(
         if reads_cap {
             direct_reads_cap.insert(name.clone());
         }
+        if throws_host {
+            direct_throw_host.insert(name.clone());
+        }
     }
 
     DirectProgramFacts {
         c0_anchors,
         no_memo_fns,
+        no_memo_marker_wrappers,
         has_nonzero_cache,
         direct_hook,
         direct_jsx,
         direct_reads_cap,
+        direct_throw_host,
     }
 }
 
@@ -1064,6 +1094,7 @@ fn propagate_scc_reachability(
     calls_react_hook: &mut BTreeSet<JsName>,
     produces_jsx: &mut BTreeSet<JsName>,
     reads_capacity: &mut BTreeSet<JsName>,
+    may_throw_host: &mut BTreeSet<JsName>,
 ) {
     for _ in 0..8 {
         let mut progress = false;
@@ -1071,10 +1102,14 @@ fn propagate_scc_reachability(
             let mut scc_hook = scc.iter().any(|m| calls_react_hook.contains(m));
             let mut scc_jsx = scc.iter().any(|m| produces_jsx.contains(m));
             let mut scc_cap = scc.iter().any(|m| reads_capacity.contains(m));
+            let mut scc_throw = scc.iter().any(|m| may_throw_host.contains(m));
             for m in scc {
                 for c in sync_callees.get(m).into_iter().flatten() {
                     if calls_react_hook.contains(c) {
                         scc_hook = true;
+                    }
+                    if may_throw_host.contains(c) {
+                        scc_throw = true;
                     }
                 }
                 let direct = graph.callees.get(m).into_iter().flatten();
@@ -1085,6 +1120,11 @@ fn propagate_scc_reachability(
                     }
                     if reads_capacity.contains(c) {
                         scc_cap = true;
+                    }
+                }
+                for c in extra_callees.get(m).into_iter().flatten() {
+                    if may_throw_host.contains(c) {
+                        scc_throw = true;
                     }
                 }
             }
@@ -1102,12 +1142,47 @@ fn propagate_scc_reachability(
                 if scc_cap && reads_capacity.insert(m.clone()) {
                     progress = true;
                 }
+                if scc_throw && may_throw_host.insert(m.clone()) {
+                    progress = true;
+                }
             }
         }
         if !progress {
             break;
         }
     }
+}
+
+fn compute_must_call_react_hook(
+    graph: &Callgraph,
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    interns_map: &BTreeMap<JsName, &Interns>,
+    calls_react_hook: &BTreeSet<JsName>,
+    may_throw_host: &BTreeSet<JsName>,
+) -> BTreeSet<JsName> {
+    // Propagate bottom-up on non-recursive singleton SCCs: a function enters
+    // `must_call_react_hook` only when every normal-return path AND every pre-hook JS
+    // throw/bailout path executes a direct React hook or a callee already in
+    // `must_call_react_hook`. Callers of conditionally-hooked wrappers (such as `use_state` or
+    // `use_id` while `SSR_ACTIVE` is live) fail closed rather than hoisting `c(N)` ahead of the
+    // SSR check and crashing outside React render.
+    let mut must_call_react_hook: BTreeSet<JsName> = BTreeSet::new();
+    for scc in &graph.sccs {
+        if scc.len() != 1 {
+            continue;
+        }
+        let name = &scc[0];
+        if graph.recursive(name) || !calls_react_hook.contains(name) {
+            continue;
+        }
+        let (Some(Ok(func)), Some(&interns)) = (funcs.get(name), interns_map.get(name)) else {
+            continue;
+        };
+        if calls_hook_unconditionally(func, interns, &must_call_react_hook, may_throw_host) {
+            must_call_react_hook.insert(name.clone());
+        }
+    }
+    must_call_react_hook
 }
 
 fn classify_local_render_purity(
@@ -1288,13 +1363,16 @@ pub(super) fn analyze_program_with_rcfree(
     let DirectProgramFacts {
         c0_anchors,
         no_memo_fns,
+        no_memo_marker_wrappers,
         has_nonzero_cache,
         direct_hook,
         direct_jsx,
         direct_reads_cap,
+        direct_throw_host,
     } = collect_direct_program_facts(funcs, &interns_map, live);
 
-    // 2. Propagate `calls_react_hook`, `produces_jsx`, and `reads_capacity` bottom-up on SCCs.
+    // 2. Propagate `calls_react_hook`, `produces_jsx`, `reads_capacity`, and `may_throw_host`
+    //    bottom-up on SCCs.
     //    `calls_react_hook` only follows *synchronous* call edges (direct `CallSemantic::Ordinary`
     //    calls and `HostIntrinsic::BoxRef` closures on reachable blocks), never deferred
     //    `HostIntrinsic::Once`/`Init`/`Callback` function references (e.g. `ToggleRow::__mires_component`).
@@ -1303,6 +1381,7 @@ pub(super) fn analyze_program_with_rcfree(
     let mut calls_react_hook = direct_hook;
     let mut produces_jsx = direct_jsx;
     let mut reads_capacity = direct_reads_cap;
+    let mut may_throw_host = direct_throw_host;
     propagate_scc_reachability(
         &graph,
         &sync_callees,
@@ -1310,30 +1389,17 @@ pub(super) fn analyze_program_with_rcfree(
         &mut calls_react_hook,
         &mut produces_jsx,
         &mut reads_capacity,
+        &mut may_throw_host,
     );
 
     // 2b. Propagate `must_call_react_hook` bottom-up on non-recursive singleton SCCs.
-    //     Unlike `calls_react_hook` (may-call), a function enters `must_call_react_hook` only when
-    //     every normal-return path executes a direct React hook or a callee already in
-    //     `must_call_react_hook`. Callers of conditionally-hooked wrappers (such as
-    //     `mires_react::hooks::use_state` while `SSR_ACTIVE` is live) must fail closed rather than
-    //     receiving an unguarded entry `react/compiler-runtime::c(N)` that crashes outside render.
-    let mut must_call_react_hook: BTreeSet<JsName> = BTreeSet::new();
-    for scc in &graph.sccs {
-        if scc.len() != 1 {
-            continue;
-        }
-        let name = &scc[0];
-        if graph.recursive(name) || !calls_react_hook.contains(name) {
-            continue;
-        }
-        let (Some(Ok(func)), Some(&interns)) = (funcs.get(name), interns_map.get(name)) else {
-            continue;
-        };
-        if calls_hook_unconditionally(func, interns, &must_call_react_hook) {
-            must_call_react_hook.insert(name.clone());
-        }
-    }
+    let must_call_react_hook = compute_must_call_react_hook(
+        &graph,
+        funcs,
+        &interns_map,
+        &calls_react_hook,
+        &may_throw_host,
+    );
 
     let unconditional_custom_hooks: BTreeSet<JsName> = live
         .iter()
@@ -1491,7 +1557,8 @@ pub(super) fn analyze_program_with_rcfree(
     // 3c. Compute whole-program mutable-`HostBox` / `react::useRef` summaries bottom-up on SCCs
     //     so hook-return stability, component scope planning, custom-hook memoization, and keyed
     //     list caching never key mutable box/ref reads on unchanged JS object identity.
-    let mutable_box = analyze_mutable_boxes_program(&graph, funcs, &interns_map, live, items);
+    let mutable_box =
+        analyze_mutable_boxes_program(&graph, table, funcs, &interns_map, live, items);
 
     // 4. Compute bottom-up `HookReturnSummary` for all non-recursive hook-calling wrappers.
     let mut hook_returns: BTreeMap<JsName, HookReturnSummary> = BTreeMap::new();
@@ -1544,6 +1611,7 @@ pub(super) fn analyze_program_with_rcfree(
         graph,
         c0_anchors,
         no_memo_fns,
+        no_memo_marker_wrappers,
         has_nonzero_cache,
         calls_react_hook,
         unconditional_custom_hooks,

@@ -204,7 +204,7 @@ fn wire_typecheck_scripts(
             .chars()
             .all(|c| c.is_alphanumeric() || "./_- ".contains(c))
         {
-            format!(" --manifest-path \"{crate_dir_posix}/Cargo.toml\"")
+            format!(" --manifest-path \"{crate_dir_posix}/Cargo.toml\" --js-dir .")
         } else {
             return Err(MiresError::Config(format!(
                 "cannot safely quote `{crate_dir_posix}` in {key} script, add `cargo mires types` manually before tsc"

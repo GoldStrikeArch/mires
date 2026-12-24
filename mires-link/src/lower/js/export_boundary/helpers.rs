@@ -249,7 +249,7 @@ impl FinalizedMarshalPool {
         if self.cyclic.contains(&key) {
             return true;
         }
-        self.uses.get(&key).copied().unwrap_or(0) >= 2 && plan.is_worth_hoisting(cx, mode.dir())
+        self.uses.get(&key).copied().unwrap_or(0) >= 2 && plan.is_worth_hoisting(cx, mode)
     }
 
     fn alloc_name(&mut self, dir: Dir) -> String {
@@ -562,7 +562,13 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
     pub(super) fn array_convert(&mut self, expr: Expr, elem_ty: TypeId, dir: Dir) -> Expr {
         let e_name = self.fresh("e");
         let converted = self.convert(jsast::id(e_name.clone()), elem_ty, dir);
-        jsast::method_call(expr, "map", vec![jsast::arrow(vec![e_name], converted)])
+        // Always use `Array.from(src, fn)` instead of `src.map(fn)`: internal fixed-size numeric
+        // arrays may be backed by a `TypedArray`, whose `.map()` returns another `TypedArray`.
+        jsast::method_call(
+            jsast::id("Array"),
+            "from",
+            vec![expr, jsast::arrow(vec![e_name], converted)],
+        )
     }
 
     pub(super) fn enum_niche_convert(

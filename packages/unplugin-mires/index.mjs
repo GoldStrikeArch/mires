@@ -6,6 +6,8 @@ import {
   DEFAULT_VIRTUAL_ID,
   defaultDtsShimFilename,
   DTS_SHIM_HEADER,
+  extractRustErrorHeadline,
+  formatCargoBuildError,
   renderVirtualDtsShim,
   resolveMiresLinkBinary,
   runCargoMiresBuild,
@@ -26,7 +28,10 @@ import {
 } from "./react-refresh.mjs";
 import miresRollupPlugin from "./rollup.mjs";
 import miresVitePlugin, { extractErrorLocation } from "./vite.mjs";
-import miresWebpackPlugin, { MiresWebpackPlugin } from "./webpack.mjs";
+import miresWebpackPlugin, {
+  isNextDevFallbackWebpackConfig,
+  MiresWebpackPlugin,
+} from "./webpack.mjs";
 
 export {
   buildCargoMiresArgs,
@@ -40,8 +45,11 @@ export {
   extractErrorLocation,
   extractMiresComponentFactories,
   extractReactComponentExports,
+  extractRustErrorHeadline,
+  formatCargoBuildError,
   getMiresTurbopackAliases,
   getMiresTurbopackConfig,
+  isNextDevFallbackWebpackConfig,
   miresBunPlugin,
   miresEsbuildPlugin,
   miresRollupPlugin,

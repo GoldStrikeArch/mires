@@ -112,6 +112,8 @@ npm install
 
 Mark a Rust component with `#[component(export)]` and import it with `import { HelloCard } from "virtual:mires"` in TSX. The [Vite template](cargo-mires/src/scaffold/templates.rs) shows how props and children cross the boundary, including how `on_select` becomes `onSelect`. For custom build scripts run `cargo mires types` before `tsc` on clean checkouts. Use `--nextjs` in place of `--vite` for Next.js.
 
+Framework-managed SSR via `react-dom/server` (Next.js, TanStack Start, React Router, or a host server entry) works with default `mires-react` features. To call `mires_react::render_to_string` or `mires_react::render_to_static_markup` directly from Rust (compiled direct-to-HTML SSR), enable `features = ["ssr"]` on `mires-react` in `Cargo.toml`.
+
 To use npm components inside Rust, install the package and generate only the bindings you use. With TypeScript 7, install `npm install -D @typescript/typescript6` alongside it for the compiler API. Use `--ts-resolve` to require that API or `--no-ts-resolve` for the Rust parser.
 
 ```sh

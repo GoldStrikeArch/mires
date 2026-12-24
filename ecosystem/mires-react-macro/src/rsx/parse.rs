@@ -258,6 +258,7 @@ fn parse_html_element(input: ParseStream<'_>, head: TagHead) -> syn::Result<RsxN
         let (raw_name, attr_span) = parse_html_attr_name(input)?;
         let value = parse_attr_value(input, attr_span)?;
         classify_html_attr(
+            head.display(),
             &raw_name,
             attr_span,
             value,
@@ -292,6 +293,7 @@ fn parse_html_element(input: ParseStream<'_>, head: TagHead) -> syn::Result<RsxN
 }
 
 fn classify_html_attr(
+    tag: &str,
     raw_name: &str,
     attr_span: Span,
     value: AttrValue,
@@ -314,7 +316,7 @@ fn classify_html_attr(
         *has_children_attr = Some(attr_span);
     }
 
-    if let Some((js_event_name, event_kind)) = parse_event_attr(raw_name) {
+    if let Some((js_event_name, event_kind)) = parse_event_attr(tag, raw_name) {
         let handler = match value {
             AttrValue::Expr(expr) => expr,
             AttrValue::Lit(lit) => {
@@ -925,8 +927,8 @@ fn map_html_attr_name(name: &str) -> String {
 }
 
 /// Recognizes React event handler attributes (`on_snake_case` or camelCase `onX...`) and returns
-/// `(js_event_name, event_kind)`.
-fn parse_event_attr(name: &str) -> Option<(String, ReactEventKind)> {
+/// `(js_event_name, event_kind)` specialized for `tag`.
+fn parse_event_attr(tag: &str, name: &str) -> Option<(String, ReactEventKind)> {
     if name.contains('-') {
         return None;
     }
@@ -937,7 +939,7 @@ fn parse_event_attr(name: &str) -> Option<(String, ReactEventKind)> {
     } else {
         return None;
     };
-    let event_kind = ReactEventKind::from_js_event_name(&js_name);
+    let event_kind = ReactEventKind::from_js_event_name_for_tag(tag, &js_name);
     Some((js_name, event_kind))
 }
 

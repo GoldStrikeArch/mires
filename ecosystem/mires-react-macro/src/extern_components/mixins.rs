@@ -23,6 +23,8 @@ enum MixinPropKind {
     FocusEvent,
     KeyboardEvent,
     ChangeEvent,
+    TextAreaChangeEvent,
+    SelectChangeEvent,
     FormEvent,
 }
 
@@ -395,7 +397,12 @@ const TEXTAREA_MIXIN_PROPS: &[MixinPropSpec] = &[
     MixinPropSpec {
         rust_name: "on_change",
         js_key: "onChange",
-        kind: MixinPropKind::ChangeEvent,
+        kind: MixinPropKind::TextAreaChangeEvent,
+    },
+    MixinPropSpec {
+        rust_name: "on_input",
+        js_key: "onInput",
+        kind: MixinPropKind::TextAreaChangeEvent,
     },
 ];
 
@@ -433,7 +440,12 @@ const SELECT_MIXIN_PROPS: &[MixinPropSpec] = &[
     MixinPropSpec {
         rust_name: "on_change",
         js_key: "onChange",
-        kind: MixinPropKind::ChangeEvent,
+        kind: MixinPropKind::SelectChangeEvent,
+    },
+    MixinPropSpec {
+        rust_name: "on_input",
+        js_key: "onInput",
+        kind: MixinPropKind::SelectChangeEvent,
     },
 ];
 
@@ -680,12 +692,20 @@ fn emit_single_mixin_setter(spec: &MixinPropSpec) -> TokenStream {
         | MixinPropKind::FocusEvent
         | MixinPropKind::KeyboardEvent
         | MixinPropKind::ChangeEvent
+        | MixinPropKind::TextAreaChangeEvent
+        | MixinPropKind::SelectChangeEvent
         | MixinPropKind::FormEvent => {
             let ev_ty = match spec.kind {
                 MixinPropKind::MouseEvent => quote! { ::mires_react::__private::MouseEvent },
                 MixinPropKind::FocusEvent => quote! { ::mires_react::__private::FocusEvent },
                 MixinPropKind::KeyboardEvent => quote! { ::mires_react::__private::KeyboardEvent },
                 MixinPropKind::ChangeEvent => quote! { ::mires_react::__private::ChangeEvent },
+                MixinPropKind::TextAreaChangeEvent => {
+                    quote! { ::mires_react::__private::TextAreaChangeEvent }
+                }
+                MixinPropKind::SelectChangeEvent => {
+                    quote! { ::mires_react::__private::SelectChangeEvent }
+                }
                 MixinPropKind::FormEvent => quote! { ::mires_react::__private::FormEvent },
                 _ => unreachable!(),
             };

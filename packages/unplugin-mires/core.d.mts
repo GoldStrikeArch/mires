@@ -327,6 +327,12 @@ export function stripSourceMappingUrl(code: string): string;
 export function isPathInsideDir(filePath: string, dirPath: string | null): boolean;
 export function toPosixRelativeImport(fromDir: string, targetPath: string): string;
 export function renderVirtualDtsShim(options: MiresVirtualDtsShimOptions): string | null;
+export function extractRustErrorHeadline(detail: string): string | null;
+export function formatCargoBuildError(
+  commandDesc: string,
+  exitDesc: string,
+  detail?: string
+): string;
 export function runCargoMiresBuild(options?: MiresBundlerOptions): Promise<MiresBuildReport>;
 export function runCargoMiresBuildSync(options?: MiresBundlerOptions): MiresBuildReport;
 export function createMiresBuildSession(

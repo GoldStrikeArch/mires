@@ -174,7 +174,7 @@ const L = new Set();
 export const ext = () => N;
 export const bump = () => {
   N += 1;
-  L.forEach((l) => l());
+  for (const l of [...L]) l();
 };
 export const useTick = () =>
   useSyncExternalStore(
@@ -323,7 +323,7 @@ export const mob = {
     this.c += 1;
     this.list.push("y" + this.c);
     mobVer += 1;
-    mobListeners.forEach((l) => l());
+    for (const l of [...mobListeners]) l();
   },
 };
 export const getMob = () => mob;
@@ -350,7 +350,7 @@ export function incV() {
   V.c += 1;
   V.o.t += "b";
   vSnap = { c: V.c, o: { t: V.o.t } };
-  vListeners.forEach((l) => l());
+  for (const l of [...vListeners]) l();
 }
 EOF
 
@@ -1219,6 +1219,115 @@ pub fn F32Threshold(value: f32, on_check: Callback<f64>) -> Element {
         </section>
     }
 }
+
+// --- Fixed-size `[T; N]` export/import contract consistency (`diagonal` -> `first4`, `f64`, `u8`).
+#[mires::js_export]
+pub fn arr_diagonal(v: f32) -> [f32; 4] {
+    [v; 4]
+}
+
+#[mires::js_export]
+pub fn arr_first4(values: [f32; 4]) -> f32 {
+    values[0]
+}
+
+#[mires::js_export]
+pub fn arr_f64_8(v: f64) -> [f64; 8] {
+    [v; 8]
+}
+
+#[mires::js_export]
+pub fn arr_sum8(values: [f64; 8]) -> f64 {
+    values.iter().sum()
+}
+
+#[mires::js_export]
+pub fn arr_u8_4(v: u8) -> [u8; 4] {
+    [v, v.wrapping_add(1), v.wrapping_add(2), v.wrapping_add(3)]
+}
+
+// --- Element-specific `ChangeEvent`, `TextAreaChangeEvent`, `SelectChangeEvent` contract.
+#[component(export)]
+pub fn TypedControls(
+    on_input: Callback<ChangeEvent>,
+    on_area: Callback<TextAreaChangeEvent>,
+    on_select: Callback<SelectChangeEvent>,
+) -> Element {
+    rsx! {
+        <form>
+            <input type="number" on_change={on_input} />
+            <textarea rows={2} on_change={on_area} />
+            <select on_change={on_select}>
+                <option value="a">"A"</option>
+            </select>
+        </form>
+    }
+}
+
+// --- `use_sync_external_store` resubscription across prop changes (`ChatRoom`).
+type ChatListeners = Vec<(u32, String, Callback<()>)>;
+thread_local! {
+    static CHAT_MSGS: RefCell<HashMap<String, Vec<String>>> = RefCell::new(HashMap::new());
+    static CHAT_SUBS: RefCell<(u32, ChatListeners)> = RefCell::new((0, Vec::new()));
+}
+fn chat_subscribe(room: &str, cb: Callback<()>) -> Option<Box<dyn FnOnce()>> {
+    let id = CHAT_SUBS.with(|s| {
+        let mut s = s.borrow_mut();
+        s.0 += 1;
+        let id = s.0;
+        s.1.push((id, room.to_owned(), cb));
+        id
+    });
+    Some(Box::new(move || {
+        CHAT_SUBS.with(|s| s.borrow_mut().1.retain(|x| x.0 != id));
+    }))
+}
+#[mires::js_export]
+pub fn chat_reset() {
+    CHAT_MSGS.with(|m| m.borrow_mut().clear());
+    CHAT_SUBS.with(|s| {
+        let mut s = s.borrow_mut();
+        s.0 = 0;
+        s.1.clear();
+    });
+}
+#[mires::js_export]
+pub fn chat_send(room: String, text: String) {
+    CHAT_MSGS.with(|m| m.borrow_mut().entry(room.clone()).or_default().push(text));
+    let listeners: Vec<Callback<()>> = CHAT_SUBS.with(|s| {
+        s.borrow()
+            .1
+            .iter()
+            .filter(|x| x.1 == room)
+            .map(|x| x.2)
+            .collect()
+    });
+    for cb in listeners {
+        cb.emit(());
+    }
+}
+#[mires::js_export]
+pub fn chat_listener_count(room: String) -> i32 {
+    CHAT_SUBS.with(|s| s.borrow().1.iter().filter(|x| x.1 == room).count() as i32)
+}
+#[component(export)]
+pub fn ChatRoom(room: String) -> Element {
+    let sub_room = room.clone();
+    let snap_room = room.clone();
+    let msgs = use_sync_external_store(
+        move |cb| chat_subscribe(&sub_room, cb),
+        move || {
+            CHAT_MSGS.with(|m| {
+                m.borrow()
+                    .get(&snap_room)
+                    .cloned()
+                    .unwrap_or_default()
+            })
+        },
+        None::<fn() -> Vec<String>>,
+    );
+    rsx! { <p data-testid="chat-room">{room}": "{msgs.with(|v| v.join(", "))}</p> }
+}
 EOF
 
 echo "==> Building react_release_parity across dev, release-fast, release-speed, and release-size"
@@ -1249,6 +1358,7 @@ const MAP = {
   react: "react.mjs",
   "react/jsx-runtime": "react-jsx-runtime.mjs",
   "react/compiler-runtime": "react-compiler-runtime.mjs",
+  "react-dom/server": "react-dom-server.mjs",
 };
 
 export async function resolve(specifier, context, nextResolve) {
@@ -1384,22 +1494,63 @@ export function useLayoutEffect(effect, deps) {
   useEffect(effect, deps);
 }
 
+export function createContext(defaultValue) {
+  return { _currentValue: defaultValue, Provider: Symbol.for("react.context.provider") };
+}
+
+export function useContext(ctx) {
+  __nextHook(() => null);
+  return ctx ? ctx._currentValue : undefined;
+}
+
 export function useSyncExternalStore(subscribe, getSnapshot) {
-  const slot = __nextHook(() => ({ subscribed: false, unsub: null }));
+  const slot = __nextHook(() => ({ subscribed: false, subscribe: null, unsub: null }));
   const inst = currentInstance;
-  if (!slot.subscribed) {
+  if (!slot.subscribed || !Object.is(slot.subscribe, subscribe)) {
     slot.subscribed = true;
-    slot.unsub = subscribe(() => {
-      if (!inst.unmounted && inst.onUpdate) inst.onUpdate();
+    slot.subscribe = subscribe;
+    pendingEffects.push(() => {
+      if (inst.unmounted) return;
+      if (typeof slot.unsub === "function") {
+        slot.unsub();
+        const idx = inst.cleanups.indexOf(slot.unsub);
+        if (idx >= 0) inst.cleanups.splice(idx, 1);
+        slot.unsub = null;
+      }
+      slot.unsub = subscribe(() => {
+        if (!inst.unmounted && inst.onUpdate) inst.onUpdate();
+      });
+      if (typeof slot.unsub === "function") {
+        inst.cleanups.push(slot.unsub);
+      }
     });
-    if (typeof slot.unsub === "function") {
-      inst.cleanups.push(slot.unsub);
-    }
   }
   return getSnapshot();
 }
 
 export const Fragment = Symbol.for("react.fragment");
+EOF
+
+cat >"$harness_dir/react-dom-server.mjs" <<'EOF'
+let ssrCalls = [];
+
+export function __resetSsrCalls() {
+  ssrCalls = [];
+}
+
+export function __getSsrCalls() {
+  return ssrCalls.slice();
+}
+
+export function renderToString(el) {
+  ssrCalls.push({ kind: "renderToString", el });
+  return `<react-ssr>${typeof el?.type === "function" ? el.type.name || "comp" : String(el?.type ?? "")}</react-ssr>`;
+}
+
+export function renderToStaticMarkup(el) {
+  ssrCalls.push({ kind: "renderToStaticMarkup", el });
+  return `<react-static>${typeof el?.type === "function" ? el.type.name || "comp" : String(el?.type ?? "")}</react-static>`;
+}
 EOF
 
 cat >"$harness_dir/react-compiler-runtime.mjs" <<'EOF'
@@ -2259,15 +2410,73 @@ for (const profile of ["dev", "release-fast", "release-speed", "release-size"]) 
     );
   }
 
+  // 11. Fixed-size `[T; N]` export/import representation consistency (`Array.isArray`, `.map`, `JSON.stringify`, round-trip).
+  {
+    const vals = mod.arrDiagonal(2);
+    assert.equal(Array.isArray(vals), true, `${profile}: arrDiagonal(2) must return a plain JS Array`);
+    assert.deepEqual(vals, [2, 2, 2, 2], `${profile}: arrDiagonal(2) contents`);
+    assert.deepEqual(
+      vals.map((n) => n.toFixed(2)),
+      ["2.00", "2.00", "2.00", "2.00"],
+      `${profile}: arrDiagonal(2).map(toFixed) must produce strings`
+    );
+    assert.equal(JSON.stringify(vals), "[2,2,2,2]", `${profile}: JSON.stringify(arrDiagonal(2))`);
+    assert.equal(typeof vals.push, "function", `${profile}: arrDiagonal(2) must have .push`);
+    assert.equal(mod.arrFirst4(vals), 2, `${profile}: arrFirst4(arrDiagonal(2)) round-trip`);
+    assert.equal(
+      mod.arrFirst4([1.00000001, 0, 0, 0]),
+      1,
+      `${profile}: arrFirst4 must narrow f32 elements with Math.fround`
+    );
+
+    const vals8 = mod.arrF648(1.5);
+    assert.equal(Array.isArray(vals8), true, `${profile}: arrF648(1.5) must return a plain JS Array`);
+    assert.equal(mod.arrSum8(vals8), 12, `${profile}: arrSum8(arrF648(1.5)) round-trip`);
+
+    const bytes4 = mod.arrU84(7);
+    assert.equal(Array.isArray(bytes4), true, `${profile}: arrU84(7) must return a plain JS Array`);
+    assert.deepEqual(bytes4, [7, 8, 9, 10], `${profile}: arrU84(7) contents`);
+  }
+
+  // 12. `use_sync_external_store` resubscription when `room` prop changes (`ChatRoom`).
+  {
+    mod.chatReset();
+    const r = createTreeRenderer(mod.ChatRoom);
+    r.render({ room: "alpha" });
+    assert.equal(textOf(byTestId(r.tree, "chat-room")), "alpha: ", `${profile}: initial alpha room`);
+    assert.equal(mod.chatListenerCount("alpha"), 1, `${profile}: subscribed to alpha`);
+
+    mod.chatSend("alpha", "hi");
+    assert.equal(textOf(byTestId(r.tree, "chat-room")), "alpha: hi", `${profile}: alpha receives message`);
+
+    r.render({ room: "beta" });
+    assert.equal(textOf(byTestId(r.tree, "chat-room")), "beta: ", `${profile}: switched to beta room`);
+    assert.equal(mod.chatListenerCount("alpha"), 0, `${profile}: unsubscribed from alpha on room switch`);
+    assert.equal(mod.chatListenerCount("beta"), 1, `${profile}: subscribed to beta on room switch`);
+
+    mod.chatSend("beta", "yo");
+    assert.equal(textOf(byTestId(r.tree, "chat-room")), "beta: yo", `${profile}: beta receives new message`);
+
+    mod.chatSend("alpha", "late");
+    assert.equal(textOf(byTestId(r.tree, "chat-room")), "beta: yo", `${profile}: alpha message does not disturb beta`);
+    r.unmount();
+    assert.equal(mod.chatListenerCount("beta"), 0, `${profile}: unsubscribed from beta on unmount`);
+  }
+
   console.log(`PARITY_${profile.toUpperCase().replace("-", "_")}_OK`);
 }
 EOF
 
-echo "==> Building isolated single-component parity crates (sort, VecDeque::retain, NodeRef iter)"
+echo "==> Building isolated single-component parity crates (sort, VecDeque::retain, NodeRef iter, Box<dyn Trait>)"
 iso_specs=(
 	"iso_sort|SoKey|h0/ba,h1/ba,h2/ab,h3/ab"
 	"iso_deque_retain|CbDequeRetain|h0/0,h1/0,h2/1,h3/1"
 	"iso_nodes_iter|NodesMountedIter|0/0,1/2,2/2,3/2"
+	"iso_dyn_boxes|DyBoxes|h0/5,h1/5,h2/9,h3/11"
+	"iso_dyn_mk|BdMk|h0/3,h1/3,h2/5,h3/6"
+	"iso_dyn_two|BdTwo|h0/2,h1/2,h2/22,h3/32"
+	"iso_dyn_form|BdForm|h0/false,false,h1/false,false,h2/true,false,h3/true,true"
+	"iso_dyn_rules|BdRules|h0/,h1/,h2/a big,h3/a big"
 )
 
 for spec in "${iso_specs[@]}"; do
@@ -2367,6 +2576,148 @@ pub fn NodesMountedIter() -> Element {
 }
 EOF
 			;;
+		iso_dyn_boxes)
+			cat >"$iso_dir/src/lib.rs" <<'EOF'
+#![forbid(unsafe_code)]
+use mires_react::prelude::*;
+trait Val { fn v(&self) -> i32; }
+impl Val for Ref<i32> { fn v(&self) -> i32 { self.get() } }
+struct Plus(Ref<i32>, i32);
+impl Val for Plus { fn v(&self) -> i32 { self.0.with_ref(|x| *x) + self.1 } }
+fn sum_box(xs: &[Box<dyn Val>]) -> i32 { let mut t = 0; for x in xs { t += x.v(); } t }
+#[component(export)]
+pub fn DyBoxes() -> Element {
+    let (st, set) = use_state(|| 0_i32);
+    let n = st.get();
+    let (a, b) = (use_ref(|| 0_i32), use_ref(|| 1_i32));
+    let v = sum_box(&[Box::new(a), Box::new(Plus(b, 3)), Box::new(Plus(a, 1))]);
+    rsx! {
+        <section>
+            <button type="button" on_click={move |_| set.update(|x| *x + 1)}>"+"</button>
+            <div>
+                <button type="button" class="inner" on_click={move |_| a.set(n + 1)}>"h"</button>
+                <p>{n}"/"{v}</p>
+            </div>
+        </section>
+    }
+}
+EOF
+			;;
+		iso_dyn_mk)
+			cat >"$iso_dir/src/lib.rs" <<'EOF'
+#![forbid(unsafe_code)]
+use mires_react::prelude::*;
+trait Val { fn v(&self) -> i32; }
+impl Val for Ref<i32> { fn v(&self) -> i32 { self.get() } }
+struct Plus(Ref<i32>, i32);
+impl Val for Plus { fn v(&self) -> i32 { self.0.with_ref(|x| *x) + self.1 } }
+fn mk_box(r: Ref<i32>, k: i32) -> Box<dyn Val> { if k == 0 { Box::new(r) } else { Box::new(Plus(r, k)) } }
+fn sum_box(xs: &[Box<dyn Val>]) -> i32 { let mut t = 0; for x in xs { t += x.v(); } t }
+#[component(export)]
+pub fn BdMk() -> Element {
+    let (st, set) = use_state(|| 0_i32);
+    let n = st.get();
+    let (a, b) = (use_ref(|| 0_i32), use_ref(|| 1_i32));
+    let v = sum_box(&[mk_box(a, 0), mk_box(b, 2)]);
+    rsx! {
+        <section>
+            <button type="button" on_click={move |_| set.update(|x| *x + 1)}>"+"</button>
+            <div>
+                <button type="button" class="inner" on_click={move |_| a.set(n + 1)}>"h"</button>
+                <p>{n}"/"{v}</p>
+            </div>
+        </section>
+    }
+}
+EOF
+			;;
+		iso_dyn_two)
+			cat >"$iso_dir/src/lib.rs" <<'EOF'
+#![forbid(unsafe_code)]
+use mires_react::prelude::*;
+trait Val { fn v(&self) -> i32; }
+impl Val for Ref<i32> { fn v(&self) -> i32 { self.get() } }
+struct Plus(Ref<i32>, i32);
+impl Val for Plus { fn v(&self) -> i32 { self.0.with_ref(|x| *x) + self.1 } }
+fn sum_two(x: Box<dyn Val>, y: Box<dyn Val>) -> i32 { x.v() * 10 + y.v() }
+#[component(export)]
+pub fn BdTwo() -> Element {
+    let (st, set) = use_state(|| 0_i32);
+    let n = st.get();
+    let (a, b) = (use_ref(|| 0_i32), use_ref(|| 1_i32));
+    let v = sum_two(Box::new(a), Box::new(Plus(b, 1)));
+    rsx! {
+        <section>
+            <button type="button" on_click={move |_| set.update(|x| *x + 1)}>"+"</button>
+            <div>
+                <button type="button" class="inner" on_click={move |_| a.set(n + 1)}>"h"</button>
+                <p>{n}"/"{v}</p>
+            </div>
+        </section>
+    }
+}
+EOF
+			;;
+		iso_dyn_form)
+			cat >"$iso_dir/src/lib.rs" <<'EOF'
+#![forbid(unsafe_code)]
+use mires_react::prelude::*;
+trait Field {
+    fn dirty(&self) -> bool;
+    fn show(&self) -> String { format!("{}", self.dirty()) }
+}
+struct Txt(Ref<String>);
+struct Num { r: Ref<i32>, init: i32 }
+impl Field for Txt { fn dirty(&self) -> bool { self.0.with_ref(|s| !s.is_empty()) } }
+impl Field for Num { fn dirty(&self) -> bool { self.r.get() != self.init } }
+fn dirty(fs: &[Box<dyn Field>]) -> String { fs.iter().map(|f| f.show()).collect::<Vec<_>>().join(",") }
+#[component(export)]
+pub fn BdForm() -> Element {
+    let (st, set) = use_state(|| 0_i32);
+    let n = st.get();
+    let (t, k) = (use_ref(String::new), use_ref(|| 0_i32));
+    let v = dirty(&[Box::new(Txt(t)), Box::new(Num { r: k, init: 0 })]);
+    rsx! {
+        <section>
+            <button type="button" on_click={move |_| set.update(|x| *x + 1)}>"+"</button>
+            <div>
+                <button type="button" class="inner" on_click={move |_| { t.set("x".into()); if n > 1 { k.set(n); } }}>"h"</button>
+                <p>{n}"/"{v}</p>
+            </div>
+        </section>
+    }
+}
+EOF
+			;;
+		iso_dyn_rules)
+			cat >"$iso_dir/src/lib.rs" <<'EOF'
+#![forbid(unsafe_code)]
+use mires_react::prelude::*;
+struct Form { rules: Vec<Box<dyn Fn() -> Option<String>>> }
+fn errs(f: &Form) -> String { f.rules.iter().filter_map(|r| r()).collect::<Vec<_>>().join(";") }
+#[component(export)]
+pub fn BdRules() -> Element {
+    let (st, set) = use_state(|| 0_i32);
+    let n = st.get();
+    let (a, b) = (use_ref(|| 0_i32), use_ref(|| 1_i32));
+    let v = errs(&Form {
+        rules: vec![
+            Box::new(move || (a.get() > 1).then(|| "a big".to_owned())),
+            Box::new(move || (b.get() > 5).then(|| "b big".to_owned())),
+        ],
+    });
+    rsx! {
+        <section>
+            <button type="button" on_click={move |_| set.update(|x| *x + 1)}>"+"</button>
+            <div>
+                <button type="button" class="inner" on_click={move |_| a.set(n + 1)}>"h"</button>
+                <p>{n}"/"{v}</p>
+            </div>
+        </section>
+    }
+}
+EOF
+			;;
 	esac
 	for profile in dev release-fast release-speed release-size; do
 		"$cargo_mires" build \
@@ -2457,6 +2808,11 @@ const ISO_CASES = [
   ["iso_sort", "SoKey", ["h0/ba", "h1/ba", "h2/ab", "h3/ab"]],
   ["iso_deque_retain", "CbDequeRetain", ["h0/0", "h1/0", "h2/1", "h3/1"]],
   ["iso_nodes_iter", "NodesMountedIter", ["0/0", "1/2", "2/2", "3/2"]],
+  ["iso_dyn_boxes", "DyBoxes", ["h0/5", "h1/5", "h2/9", "h3/11"]],
+  ["iso_dyn_mk", "BdMk", ["h0/3", "h1/3", "h2/5", "h3/6"]],
+  ["iso_dyn_two", "BdTwo", ["h0/2", "h1/2", "h2/22", "h3/32"]],
+  ["iso_dyn_form", "BdForm", ["h0/false,false", "h1/false,false", "h2/true,false", "h3/true,true"]],
+  ["iso_dyn_rules", "BdRules", ["h0/", "h1/", "h2/a big", "h3/a big"]],
 ];
 
 for (const [isoName, compName, expected] of ISO_CASES) {
@@ -2480,6 +2836,254 @@ for (const [isoName, compName, expected] of ISO_CASES) {
 }
 console.log("ISOLATED_PARITY_OK");
 EOF
+
+echo "==> Building compiled SSR nested use_id() bailout crate across all 4 profiles"
+ssr_dir="$tmp/ssr_nested_id"
+mkdir -p "$ssr_dir/src"
+cat >"$ssr_dir/Cargo.toml" <<EOF
+[package]
+name = "ssr_nested_id"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+mires = { path = "$root/mires" }
+mires-react = { path = "$root/ecosystem/mires-react", features = ["ssr"] }
+EOF
+cp "$root/Cargo.lock" "$ssr_dir/Cargo.lock"
+cat >"$ssr_dir/src/lib.rs" <<'EOF'
+#![forbid(unsafe_code)]
+use mires_react::prelude::*;
+
+thread_local! {
+    static THEME: Context<String> = create_context(String::from("light"));
+    static REGION: JsContext<String> = create_js_context(String::from("US"));
+}
+
+#[component]
+fn PlainLine() -> Element {
+    let id = use_id();
+    rsx! { <p id={id}>"Receipt"</p> }
+}
+
+#[component(export)]
+pub fn PlainReceipt() -> Element {
+    rsx! { <section><PlainLine /></section> }
+}
+
+#[component]
+fn CtxLine() -> Element {
+    let id = use_id();
+    let theme = THEME.with(|c| use_context(c));
+    let region = REGION.with(|c| use_js_context(c));
+    let label = format!("{} / {}", theme.with(|t| t.clone()), region);
+    rsx! { <p id={id}>{label}</p> }
+}
+
+#[component]
+fn Localized(region: String) -> Element {
+    REGION.with(|c| c.provider(region, rsx! { <CtxLine /> }))
+}
+
+#[component]
+fn WithTheme(theme: String, region: String) -> Element {
+    THEME.with(|c| c.provider(theme, rsx! { <article><CtxLine /><Localized region={region} /></article> }))
+}
+
+#[component(export)]
+pub fn ProfileCard(title: String, region: String) -> Element {
+    let (clicks, set_clicks) = use_state(|| 0_i32);
+    let caption = format!("Clicks {}", clicks.get());
+    rsx! {
+        <section>
+            <CtxLine />
+            <WithTheme theme={title} region={region} />
+            <button type="button" on_click={move |_| set_clicks.update(|x| *x + 1)}>{caption}</button>
+        </section>
+    }
+}
+
+#[mires::js_export]
+pub fn plain_html() -> String {
+    render_to_string(rsx! { <PlainReceipt /> })
+}
+
+#[mires::js_export]
+pub fn plain_static_html() -> String {
+    render_to_static_markup(rsx! { <PlainReceipt /> })
+}
+
+#[mires::js_export]
+pub fn profile_html(title: String, region: String) -> String {
+    render_to_string(rsx! { <ProfileCard title={title} region={region} /> })
+}
+
+#[mires::js_export]
+pub fn profile_static_html(title: String, region: String) -> String {
+    render_to_static_markup(rsx! { <ProfileCard title={title} region={region} /> })
+}
+EOF
+
+for profile in dev release-fast release-speed release-size; do
+	"$cargo_mires" build \
+		--manifest-path "$ssr_dir/Cargo.toml" \
+		--profile "$profile" \
+		--message-format json \
+		--out-dir "$ssr_dir/out-$profile" \
+		--target-dir "$target_dir" \
+		--mires-root "$root" >"$ssr_dir/report-$profile.json"
+done
+
+TMP_DIR="$tmp" HARNESS_DIR="$harness_dir" node --input-type=module <<'EOF'
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import moduleApi from "node:module";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const tmpDir = process.env.TMP_DIR;
+const harnessDir = process.env.HARNESS_DIR;
+moduleApi.register(pathToFileURL(path.join(harnessDir, "loader.mjs")).href, { data: { harnessDir } });
+const { __resetSsrCalls, __getSsrCalls } = await import("react-dom/server");
+
+for (const profile of ["dev", "release-fast", "release-speed", "release-size"]) {
+  const report = JSON.parse(fs.readFileSync(path.join(tmpDir, "ssr_nested_id", `report-${profile}.json`), "utf8"));
+  const mod = await import(`${pathToFileURL(report.program).href}?ssr=${profile}`);
+
+  __resetSsrCalls();
+  const h1 = mod.plainHtml();
+  const h2 = mod.plainStaticHtml();
+  const h3 = mod.profileHtml("Mint", "EN");
+  const h4 = mod.profileStaticHtml("Mint", "EN");
+  const calls = __getSsrCalls();
+
+  assert.ok(h1.startsWith("<react-ssr>"), `${profile}: plainHtml must bail out to renderToString, got ${h1}`);
+  assert.ok(h2.startsWith("<react-static>"), `${profile}: plainStaticHtml must bail out to renderToStaticMarkup, got ${h2}`);
+  assert.ok(h3.startsWith("<react-ssr>"), `${profile}: profileHtml must bail out to renderToString, got ${h3}`);
+  assert.ok(h4.startsWith("<react-static>"), `${profile}: profileStaticHtml must bail out to renderToStaticMarkup, got ${h4}`);
+  assert.equal(calls.length, 4, `${profile}: expected 4 delegated react-dom/server calls`);
+}
+console.log("SSR_NESTED_USE_ID_OK");
+EOF
+
+echo "==> Running seeded random nested-enum differential suite across dev, release-fast, release-speed, and release-size"
+enum_dir="$tmp/random_enums"
+mkdir -p "$enum_dir/src"
+cat >"$enum_dir/Cargo.toml" <<'EOF'
+[package]
+name = "random_enums"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+EOF
+python3 - <<'PY' >"$enum_dir/src/lib.rs"
+import random
+
+R = random.Random(20261224)
+N = 32
+out = []
+pool = {
+    "i32": ["-1", "0", "7", "i32::MIN"],
+    "u8": ["0", "255"],
+    "u32": ["0", "1", "u32::MAX"],
+    "usize": ["0", "9"],
+    "i64": ["-5", "0", "i64::MAX"],
+    "u64": ["0", "u64::MAX"],
+    "f64": ["0.0", "-0.5", "1e300"],
+    "bool": ["true", "false"],
+    "char": ["'\\0'", "'z'"],
+    "String": ["String::new()", "\"hé\".to_string()"],
+    "&'static str": ["\"\"", "\"s\""],
+    "Vec<i32>": ["vec![]", "vec![1, 2]"],
+    "NonZeroU32": ["NonZeroU32::MIN", "NonZeroU32::MAX"],
+    "(i32, bool)": ["(0, true)", "(-1, false)"],
+    "Rc<str>": ["Rc::from(\"r\")"],
+    "()": ["()"],
+    "Ordering": ["Ordering::Less", "Ordering::Equal", "Ordering::Greater"],
+    "[u8; 2]": ["[0, 1]"],
+    "S": ["S { a: 0, b: None }", "S { a: 3, b: Some(true) }"],
+}
+
+for i in range(8):
+    n = R.randint(1, 5)
+    d = R.random()
+    vs = [f"A{j}" for j in range(n)]
+    disc = [f" = {j * R.choice([1, 3]) - R.choice([0, 2])}" if d < 0.3 else "" for j in range(n)]
+    if len(set(disc)) != n and d < 0.3:
+        disc = [f" = {j - 1}" for j in range(n)]
+    attr = "#[repr(i8)] " if d < 0.15 else ""
+    out.append(f"{attr}#[derive(Clone, Copy, PartialEq, Debug)] pub enum C{i} {{ " + ", ".join(a + b for a, b in zip(vs, disc)) + " }")
+    pool[f"C{i}"] = [f"C{i}::{v}" for v in vs]
+
+def gen_ty():
+    t = R.choice(list(pool))
+    r = R.random()
+    v = pool[t]
+    if r < 0.15:
+        return f"Option<{t}>", ["None"] + [f"Some({x})" for x in v]
+    if r < 0.25:
+        return f"Box<{t}>", [f"Box::new({x})" for x in v]
+    if r < 0.32:
+        u = R.choice(list(pool))
+        return f"Result<{t}, {u}>", [f"Ok({x})" for x in v] + [f"Err({x})" for x in pool[u]]
+    return t, v
+
+tests = []
+for i in range(N):
+    vs = []
+    vals = []
+    for j in range(R.randint(2, 5)):
+        k = R.choice([0, 1, 1, 1, 1, 2])
+        fs = [gen_ty() for _ in range(k)]
+        if k == 0:
+            vs.append(f"V{j}")
+            vals.append(f"E{i}::V{j}")
+        else:
+            vs.append(f"V{j}(" + ", ".join(f[0] for f in fs) + ")")
+            for q in range(max(len(f[1]) for f in fs)):
+                vals.append(f"E{i}::V{j}(" + ", ".join(f[1][q % len(f[1])] for f in fs) + ")")
+    vals = vals[:14]
+    out.append(f"#[derive(Clone, PartialEq, Debug)] pub enum E{i} {{ " + ", ".join(vs) + " }")
+    tag = " ".join(f"E{i}::V{j}{'(..)' if '(' in v else ''} => {j}," for j, v in enumerate(vs))
+    arms = " ".join((f"{q} => {v}," if q < len(vals) - 1 else f"_ => {v},") for q, v in enumerate(vals))
+    out.append(f"#[inline(never)] fn mk{i}(i: usize) -> E{i} {{ match i {{ {arms} }} }}")
+    out.append(f"#[inline(never)] fn tag{i}(e: &E{i}) -> i32 {{ match e {{ {tag} }} }}")
+    tests.append(
+        f"#[test] fn e{i}() {{ "
+        f"let v: Vec<E{i}> = (0..{len(vals)}).map(|i| mk{i}(bb(i))).collect(); "
+        f"for e in &v {{ println!(\"{i} {{}} {{e:?}}\", tag{i}(e)); }} "
+        f"let mut w = v.clone(); w.reverse(); let l = w.len(); "
+        f"let old = std::mem::replace(&mut w[0], mk{i}(bb(0))); assert!(old == v[l - 1]); "
+        f"let o: Vec<Option<E{i}>> = w.into_iter().map(Some).chain([None]).collect(); "
+        f"println!(\"{{o:?}}\"); "
+        f"for (a, x) in v.iter().enumerate() {{ for (b, y) in v.iter().enumerate() {{ "
+        f"if a == b {{ assert!(x == y); }} else if tag{i}(x) != tag{i}(y) {{ assert!(x != y); }} "
+        f"}} }} }}"
+    )
+    if R.random() < 0.35:
+        pool[f"E{i}"] = vals[:5]
+
+print("#![allow(dead_code, unused)]")
+print("use std::{cmp::Ordering, hint::black_box as bb, num::NonZeroU32, rc::Rc};")
+print("#[derive(Clone, PartialEq, Debug)] pub struct S { a: i32, b: Option<bool> }")
+print("\n".join(out))
+print("\n".join(tests))
+PY
+
+for profile in dev release-fast release-speed release-size; do
+	"$cargo_mires" test \
+		--manifest-path "$enum_dir/Cargo.toml" \
+		--profile "$profile" \
+		--diff \
+		--target-dir "$target_dir" \
+		--mires-root "$root" >/dev/null
+done
+echo "RANDOM_ENUM_DIFF_OK"
 
 echo "==> Type-checking generated .d.mts with tsc --strict --exactOptionalPropertyTypes"
 mkdir -p "$ts_dir/node_modules/@types/react"
@@ -2519,11 +3123,30 @@ export interface ButtonHTMLAttributes<T> extends HTMLAttributes<T> {
   disabled?: boolean | undefined;
   type?: "submit" | "reset" | "button" | undefined;
 }
-export interface SyntheticEvent {
+export interface SyntheticEvent<T = Element> {
+  currentTarget: T;
   preventDefault(): void;
 }
-export interface MouseEvent extends SyntheticEvent {
+export interface MouseEvent<T = Element> extends SyntheticEvent<T> {
   button: number;
+}
+export interface ChangeEvent<T = Element> extends SyntheticEvent<T> {
+  target: T;
+}
+export interface Element {
+  tagName: string;
+}
+export interface HTMLInputElement extends Element {
+  value: string;
+  stepUp(): void;
+}
+export interface HTMLTextAreaElement extends Element {
+  value: string;
+  rows: number;
+}
+export interface HTMLSelectElement extends Element {
+  value: string;
+  selectedIndex: number;
 }
 export namespace JSX {
   export interface Element extends ReactElement<any> {}
@@ -2575,6 +3198,9 @@ import {
   OptionalClickButton,
   RestCard,
   SpreadCounter,
+  TypedControls,
+  arrDiagonal,
+  arrFirst4,
 } from "./react_release_parity.mjs";
 
 const p: ActionButtonProps = { label: "Save", disabled: true };
@@ -2595,17 +3221,36 @@ const ok1 = (
 const ok2 = <OptionalClickButton label="Run" onClick={undefined} />;
 const ok3 = <RestCard heading="Title" data-slot="card" aria-describedby="d1" />;
 const ok4 = <SpreadCounter extra={{ id: "s1" }} />;
+const ok5 = (
+  <TypedControls
+    onInput={(e) => { e.currentTarget.stepUp(); }}
+    onArea={(e) => { const _rows: number = e.currentTarget.rows; void _rows; }}
+    onSelect={(e) => { const _idx: number = e.currentTarget.selectedIndex; void _idx; }}
+  />
+);
+const diagVals = arrDiagonal(2);
+const diagLabels: string[] = diagVals.map((n) => n.toFixed(2));
+const diagFirst: number = arrFirst4(diagVals);
 void ok1;
 void ok2;
 void ok3;
 void ok4;
+void ok5;
+void diagLabels;
+void diagFirst;
 
 // @ts-expect-error wrong type for declared `label`
 const bad1 = <ActionButton label={42} />;
 // @ts-expect-error wrong type for HTML button attribute `disabled`
 const bad2 = <ActionButton label="Save" disabled="nope" />;
+// @ts-expect-error textarea change event must NOT expose HTMLInputElement.stepUp()
+const bad3 = <TypedControls onInput={() => {}} onArea={(e) => { e.currentTarget.stepUp(); }} onSelect={() => {}} />;
+// @ts-expect-error select change event must NOT expose HTMLInputElement.stepUp()
+const bad4 = <TypedControls onInput={() => {}} onArea={() => {}} onSelect={(e) => { e.currentTarget.stepUp(); }} />;
 void bad1;
 void bad2;
+void bad3;
+void bad4;
 EOF
 
 "$tsc_bin" -p "$ts_dir/tsconfig.json"

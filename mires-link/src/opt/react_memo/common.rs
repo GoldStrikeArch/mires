@@ -15,8 +15,7 @@ use crate::jir::decline::Decline;
 use crate::jir::interns::Interns;
 use crate::jir::origin::{CallerLocation, OriginId};
 use crate::jir::repr::{
-    CellId, Func, Op, OpKind, PreAbi, Proj, RBlock, RBlockId, RCallee, RTerm, Root, ValueId,
-    VerifiedFunc,
+    CellId, Func, Op, OpKind, PreAbi, Proj, RBlockId, RCallee, RTerm, Root, ValueId, VerifiedFunc,
 };
 use crate::jir::semantic::{
     CallSemantic, ConstTree, DefinitionId, DropGlue, HostPayload, ItemId, TypeId,
@@ -56,6 +55,57 @@ pub(super) fn is_no_memo_marker_op(op: &Op, interns: &Interns) -> bool {
     mires_marker_abi::block::Block::decode(text)
         .ok()
         .is_some_and(|b| b.text.contains(NO_MEMO_MARKER_TOKEN))
+}
+
+/// Returns `true` if `func` is a zero-parameter wrapper whose sole effect is executing a
+/// `no_memo` opt-out marker (such as an uninlined `mires_react::memo_cache::mark_no_memo()`
+/// in `release-fast`).
+///
+/// Recognizing pure marker wrappers lets `react_memo` propagate opt-out to their direct callers
+/// even when the inliner has not run (e.g. `release-fast`), without ever propagating `no_memo`
+/// from an ordinary `#[component(no_memo)]` child component to its parent.
+pub(super) fn is_pure_no_memo_marker_fn(func: &Func, interns: &Interns) -> bool {
+    if !func.params().is_empty() {
+        return false;
+    }
+    let mut saw_marker = false;
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            if is_no_memo_marker_op(op, interns) {
+                saw_marker = true;
+                continue;
+            }
+            match &op.kind {
+                OpKind::Const(_)
+                | OpKind::Copy(_)
+                | OpKind::Move(_)
+                | OpKind::CellLoad(_)
+                | OpKind::CellStore { .. } => {}
+                OpKind::Aggregate { fields, .. } if fields.is_empty() => {}
+                _ => return false,
+            }
+        }
+    }
+    saw_marker
+}
+
+/// Returns `true` if `op` is a direct call to a pure `no_memo` marker wrapper function.
+pub(super) fn is_no_memo_marker_wrapper_call(
+    op: &Op,
+    interns: &Interns,
+    wrappers: &BTreeSet<JsName>,
+) -> bool {
+    if wrappers.is_empty() {
+        return false;
+    }
+    matches!(
+        &op.kind,
+        OpKind::Call {
+            callee: RCallee::Direct { link_name, .. },
+            semantic: CallSemantic::Ordinary,
+            ..
+        } if interns.str(*link_name).is_some_and(|s| wrappers.contains(s))
+    )
 }
 
 pub(super) fn decode_extern_desc(op: &Op, interns: &Interns) -> Option<Descriptor> {
@@ -1743,39 +1793,73 @@ pub(super) fn can_reach_return(func: &Func) -> Vec<bool> {
 /// Returns `true` iff `func` can return normally AND every normal return path from entry executes
 /// at least one direct React hook call or a callee in `must_call_react_hook`, guaranteeing it is
 /// safe to prepend `react/compiler-runtime::c(N)` at entry block `RBlockId(0)`.
+/// Returns `true` iff every path from entry executes a React hook (directly or via
+/// `must_call_react_hook`) before returning normally OR throwing a catchable JS host value
+/// (`HostIntrinsic::Throw` / `may_throw_host`, such as `mires_react::ssr::bailout_to_react_ssr()`).
+///
+/// Functions with an early SSR bailout (`if is_ssr_active() { throw_value(sentinel) }`) before
+/// their hook call MUST return `false` so `custom_hooks` never hoists `react/compiler-runtime::c(N)`
+/// ahead of the bailout and crashes with `Cannot read properties of null (reading 'useMemoCache')`.
 pub(super) fn calls_hook_unconditionally(
     func: &Func,
     interns: &Interns,
     must_call_react_hook: &BTreeSet<JsName>,
+    may_throw_host: &BTreeSet<JsName>,
 ) -> bool {
     let reach_ret = can_reach_return(func);
     if !reach_ret[0] {
         return false;
     }
-    let block_calls_hook = |blk: &RBlock| -> bool {
-        blk.all_ops().any(|op| {
-            if is_direct_react_hook_call(op, interns) {
-                return true;
+    let op_is_hook = |op: &Op| -> bool {
+        if is_direct_react_hook_call(op, interns) {
+            return true;
+        }
+        if let OpKind::Call {
+            callee: RCallee::Direct { link_name, .. },
+            semantic: CallSemantic::Ordinary,
+            ..
+        } = &op.kind
+        {
+            if let Some(cname) = interns.str(*link_name) {
+                return must_call_react_hook.contains(cname);
             }
-            if let OpKind::Call {
-                callee: RCallee::Direct { link_name, .. },
-                semantic: CallSemantic::Ordinary,
-                ..
-            } = &op.kind
-            {
+        }
+        false
+    };
+    let op_throws_host = |op: &Op| -> bool {
+        if call_host_intrinsic(op, interns) == Some(HostIntrinsic::Throw) {
+            return true;
+        }
+        if let OpKind::Call {
+            callee: RCallee::Direct { link_name, .. },
+            semantic,
+            ..
+        } = &op.kind
+        {
+            if !semantic.is_host() {
                 if let Some(cname) = interns.str(*link_name) {
-                    return must_call_react_hook.contains(cname);
+                    return may_throw_host.contains(cname);
                 }
             }
-            false
-        })
+        }
+        false
     };
     let mut visited = vec![false; func.blocks.len()];
     let mut stack = vec![RBlockId(0)];
     visited[0] = true;
     while let Some(bi) = stack.pop() {
         let blk = &func.blocks[bi];
-        if block_calls_hook(blk) {
+        let mut saw_hook = false;
+        for op in blk.all_ops() {
+            if op_throws_host(op) {
+                return false;
+            }
+            if op_is_hook(op) {
+                saw_hook = true;
+                break;
+            }
+        }
+        if saw_hook {
             continue;
         }
         if matches!(blk.term, RTerm::Return(_)) {
@@ -1783,7 +1867,7 @@ pub(super) fn calls_hook_unconditionally(
         }
         blk.term.for_each_succ(|s| {
             let si = s.0 as usize;
-            if reach_ret[si] && !visited[si] {
+            if !visited[si] {
                 visited[si] = true;
                 stack.push(s);
             }

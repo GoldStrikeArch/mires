@@ -1100,6 +1100,79 @@ function spawnCapture(command, args, cwd, extraEnv = null) {
   });
 }
 
+const ANSI_ESCAPE_RE = /\x1B\[[0-9;?]*[ -/]*[@-~]/g;
+const RUST_ERROR_LINE_RE = /^error(?:\[([A-Za-z0-9_-]+)\])?:\s*(.+)$/;
+const RUST_SPAN_ARROW_RE = /^-->\s+(.+?:\d+(?::\d+)?)\s*$/;
+const DIAGNOSTIC_BOUNDARY_RE = /^(?:error|warning|note|help)(?:\[[^\]]+\])?:/i;
+const GENERIC_CARGO_ERROR_RE =
+  /^error:\s*(?:could not compile\b|aborting due to\b|`cargo(?:\s+rustc)?`\s+failed\b|build failed\b|process didn't exit successfully\b)/i;
+
+function stripAnsiEscapes(text) {
+  return text.replace(ANSI_ESCAPE_RE, "");
+}
+
+/**
+ * Extracts a concise Rust/Cargo diagnostic headline (including its primary `file:line:col` span
+ * when immediately present) from compiler stderr so dev overlays lead with the actionable error
+ * instead of Cargo progress lines such as `Compiling ...` or `Blocking waiting for file lock`.
+ */
+export function extractRustErrorHeadline(detail) {
+  if (typeof detail !== "string" || detail.trim().length === 0) {
+    return null;
+  }
+  const lines = detail.split(/\r?\n/);
+  let fallback = null;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = stripAnsiEscapes(lines[i]).trim();
+    if (!RUST_ERROR_LINE_RE.test(trimmed)) {
+      continue;
+    }
+
+    let loc = null;
+    for (let j = i + 1; j < Math.min(lines.length, i + 4); j += 1) {
+      const next = stripAnsiEscapes(lines[j]).trim();
+      if (next.length === 0 || DIAGNOSTIC_BOUNDARY_RE.test(next)) {
+        break;
+      }
+      const spanMatch = RUST_SPAN_ARROW_RE.exec(next);
+      if (spanMatch) {
+        loc = spanMatch[1].trim();
+        break;
+      }
+    }
+
+    const candidate = loc && !trimmed.includes(loc) ? `${trimmed} (${loc})` : trimmed;
+    if (!GENERIC_CARGO_ERROR_RE.test(trimmed)) {
+      return candidate;
+    }
+    if (fallback === null) {
+      fallback = candidate;
+    }
+  }
+
+  return fallback;
+}
+
+/**
+ * Formats a failed `cargo-mires` invocation error with the primary Rust diagnostic headline on the
+ * second line (displayed as the title in Next.js Webpack's Build Error overlay) while preserving
+ * the full verbatim Cargo/rustc output underneath.
+ */
+export function formatCargoBuildError(commandDesc, exitDesc, detail) {
+  const trimmed = typeof detail === "string" ? detail.trim() : "";
+  const prefix = `${commandDesc} failed (${exitDesc})`;
+  if (!trimmed) {
+    return prefix;
+  }
+  const headline = extractRustErrorHeadline(trimmed);
+  const firstLine = stripAnsiEscapes(trimmed.split(/\r?\n/, 1)[0] ?? "").trim();
+  if (headline && headline !== firstLine) {
+    return `${prefix}:\n${headline}\n\n${trimmed}`;
+  }
+  return `${prefix}:\n${trimmed}`;
+}
+
 /**
  * Runs `cargo-mires build --message-format=json` (falling back to `cargo mires` when
  * `cargo-mires` is not directly on `PATH`) and returns the validated JSON build report.
@@ -1157,7 +1230,7 @@ export async function runCargoMiresBuild(options = {}) {
     const detail = (result.stderr || result.stdout || "").trim();
     const exitDesc = result.signal ? `signal ${result.signal}` : `exit code ${result.code}`;
     throw new Error(
-      `\`${invokedCommand} ${invokedArgs.join(" ")}\` failed (${exitDesc})${detail ? `:\n${detail}` : ""}`
+      formatCargoBuildError(`\`${invokedCommand} ${invokedArgs.join(" ")}\``, exitDesc, detail)
     );
   }
 
@@ -1221,7 +1294,7 @@ export function runCargoMiresBuildSync(options = {}) {
     const detail = ((res.stderr || res.stdout) ?? "").trim();
     const exitDesc = res.signal ? `signal ${res.signal}` : `exit code ${res.status}`;
     throw new Error(
-      `\`${invokedCommand} ${invokedArgs.join(" ")}\` failed (${exitDesc})${detail ? `:\n${detail}` : ""}`
+      formatCargoBuildError(`\`${invokedCommand} ${invokedArgs.join(" ")}\``, exitDesc, detail)
     );
   }
 

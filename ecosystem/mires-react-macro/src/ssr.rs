@@ -56,10 +56,20 @@ pub(crate) fn generate_ssr_companion(
 
     let direct_html_tail =
         !contains_early_return(&ssr_fn.block) && try_rewrite_block_as_ssr_html(&mut ssr_fn.block);
-    if !direct_html_tail {
+    if direct_html_tail {
+        ssr_fn.block.stmts.insert(
+            0,
+            syn::parse_quote!(::mires_react::__private::mark_no_memo();),
+        );
+    } else {
         rewrite_block_for_ssr(&mut ssr_fn.block);
+        ssr_fn.block.stmts.insert(
+            0,
+            syn::parse_quote!(::mires_react::__private::mark_no_memo();),
+        );
         let rewritten_block = &ssr_fn.block;
         *ssr_fn.block = syn::parse_quote! {{
+            ::mires_react::__private::mark_no_memo();
             let __mires_ssr_el: ::mires_react::__private::Element =
                 (|| -> ::mires_react::__private::Element #rewritten_block)();
             ::mires_react::__private::ssr_child(__mires_ssr_el)
@@ -391,8 +401,12 @@ fn emit_ssr_provider_html(recv: &Expr, val_arg: &Expr, body_html: &Expr) -> Toke
         #(#setup)*
         let __mires_ssr_ctx =
             ::mires_react::__private::ssr_with_context_probe(#recv_ref).capture();
-        let __mires_ssr_res = __mires_ssr_ctx.eval_html(#val_arg, || #body_html);
+        let __mires_ssr_res = __mires_ssr_ctx.eval_html(#val_arg, || {
+            ::mires_react::__private::mark_no_memo();
+            #body_html
+        });
         __mires_ssr_res.finish_html(|__mires_ssr_v, __mires_ssr_b| {
+            ::mires_react::__private::mark_no_memo();
             ::mires_react::__private::ssr_child(
                 #recv_call.provider(
                     __mires_ssr_v,
@@ -413,8 +427,12 @@ fn emit_ssr_provider_expr(recv: &Expr, val_arg: &Expr, body_arg: &Expr) -> Token
         #(#setup)*
         let __mires_ssr_ctx =
             ::mires_react::__private::ssr_with_context_probe(#recv_ref).capture();
-        let __mires_ssr_res = __mires_ssr_ctx.eval(#val_arg, || #body_arg);
+        let __mires_ssr_res = __mires_ssr_ctx.eval(#val_arg, || {
+            ::mires_react::__private::mark_no_memo();
+            #body_arg
+        });
         __mires_ssr_res.finish(|__mires_ssr_v, __mires_ssr_b| {
+            ::mires_react::__private::mark_no_memo();
             #recv_call.provider(__mires_ssr_v, __mires_ssr_b)
         })
     }}
@@ -592,6 +610,21 @@ fn try_rewrite_expr_as_ssr_html(expr: &mut Expr) -> bool {
     }
 }
 
+fn prepend_no_memo_to_closure_body(body: &mut Expr) {
+    let marker_stmt: Stmt = syn::parse_quote!(::mires_react::__private::mark_no_memo(););
+    if let Expr::Block(eb) = body {
+        if eb.label.is_none() {
+            eb.block.stmts.insert(0, marker_stmt);
+            return;
+        }
+    }
+    let orig = body.clone();
+    *body = syn::parse_quote!({
+        #marker_stmt
+        #orig
+    });
+}
+
 fn rewrite_expr_for_ssr(expr: &mut Expr) {
     match expr {
         Expr::Macro(mac) if path_ends_with(&mac.mac.path, "rsx") => {
@@ -648,7 +681,10 @@ fn rewrite_expr_for_ssr(expr: &mut Expr) {
                 rewrite_expr_for_ssr(&mut arm.body);
             }
         }
-        Expr::Closure(cl) => rewrite_expr_for_ssr(&mut cl.body),
+        Expr::Closure(cl) => {
+            rewrite_expr_for_ssr(&mut cl.body);
+            prepend_no_memo_to_closure_body(&mut cl.body);
+        }
         Expr::Paren(ep) => rewrite_expr_for_ssr(&mut ep.expr),
         Expr::Group(eg) => rewrite_expr_for_ssr(&mut eg.expr),
         Expr::Tuple(et) => {

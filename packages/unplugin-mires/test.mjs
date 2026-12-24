@@ -14,6 +14,8 @@ import {
   buildCargoMiresArgs,
   createMiresBuildSession,
   defaultDtsShimFilename,
+  extractRustErrorHeadline,
+  formatCargoBuildError,
   indexEmittedFiles,
   resolveMiresLinkBinary,
   runCargoMiresBuild,
@@ -30,7 +32,12 @@ import {
 } from "./next.mjs";
 import { miresRollupPlugin } from "./rollup.mjs";
 import { miresPlugin as miresVitePlugin } from "./vite.mjs";
-import { MiresWebpackPlugin, miresWebpackPlugin, WEBPACK_LOADER_PATH } from "./webpack.mjs";
+import {
+  isNextDevFallbackWebpackConfig,
+  MiresWebpackPlugin,
+  miresWebpackPlugin,
+  WEBPACK_LOADER_PATH,
+} from "./webpack.mjs";
 
 const require = createRequire(import.meta.url);
 
@@ -177,6 +184,9 @@ test("index barrel exports all bundler adapters and core helpers", () => {
   assert.equal(typeof unpluginIndex.buildCargoMiresArgs, "function");
   assert.equal(typeof unpluginIndex.resolveMiresLinkBinary, "function");
   assert.equal(typeof unpluginIndex.shouldPrependUseClient, "function");
+  assert.equal(typeof unpluginIndex.extractRustErrorHeadline, "function");
+  assert.equal(typeof unpluginIndex.formatCargoBuildError, "function");
+  assert.equal(typeof unpluginIndex.isNextDevFallbackWebpackConfig, "function");
   assert.equal(typeof unpluginIndex.runCargoMiresBuild, "function");
   assert.equal(typeof unpluginIndex.runCargoMiresBuildSync, "function");
 });
@@ -3838,6 +3848,585 @@ test("vite plugin ignores in-flight rebuild completion (success and error) after
     }
   } finally {
     process.off("unhandledRejection", onUnhandled);
+    tmp.cleanup();
+  }
+});
+
+test("withMires skips Next.js dev fallback compiler while keeping real client, server, edge, and prod compilers working across errors and recovery", async () => {
+  const tmp = makeTempWorkspace();
+  try {
+    const fx = writeFixtureArtifacts(tmp.dir, { withReactImport: false });
+    let shouldFail = false;
+    let buildCount = 0;
+    const userWebpackCalls = [];
+
+    const nextConfig = withMires(
+      {
+        webpack(config, context) {
+          userWebpackCalls.push({
+            cacheName: config.cache?.name ?? null,
+            filename: config.output?.filename ?? null,
+            dev: context.dev,
+            isServer: context.isServer,
+          });
+          config.userHookRan = true;
+          return config;
+        },
+      },
+      {
+        crateDir: tmp.dir,
+        daemon: false,
+        execBuild: async () => {
+          buildCount += 1;
+          if (shouldFail) {
+            throw new Error(
+              formatCargoBuildError(
+                "`cargo-mires build`",
+                "exit code 1",
+                [
+                  "   Compiling demo v0.1.0 (/tmp/demo)",
+                  "error[E0308]: mismatched types",
+                  " --> src/lib.rs:8:34",
+                  "  |",
+                  "8 |     let _bad: i32 = false;",
+                ].join("\n")
+              )
+            );
+          }
+          return fx.report;
+        },
+      }
+    );
+
+    const hasMiresPlugin = (cfg) =>
+      Array.isArray(cfg.plugins) && cfg.plugins.some((p) => p instanceof MiresWebpackPlugin);
+
+    // 1. All Next 14/15/16 dev fallback client compiler variants must be bypassed (while still
+    //    invoking the user's own `webpack` hook!).
+    const fallbackConfigs = [
+      {
+        name: "client",
+        mode: "development",
+        cache: { type: "filesystem", name: "client-development-fallback" },
+        output: { path: path.join(tmp.dir, ".next"), filename: "static/chunks/[name].js" },
+        plugins: [],
+      },
+      {
+        name: "client",
+        mode: "development",
+        cache: false,
+        output: {
+          path: path.join(tmp.dir, ".next"),
+          filename: "static/chunks/fallback/[name].js",
+        },
+        plugins: [],
+      },
+      {
+        name: "client",
+        mode: "development",
+        cache: false,
+        output: {
+          path: path.join(tmp.dir, ".next"),
+          filename: "static\\chunks\\fallback\\[name].js",
+        },
+        plugins: [],
+      },
+      {
+        name: "client",
+        mode: "development",
+        cache: false,
+        output: {
+          path: path.join(tmp.dir, ".next"),
+          filename: "[name].js",
+          chunkFilename: "static/chunks/fallback/[name].js",
+        },
+        plugins: [],
+      },
+      {
+        name: "client",
+        mode: "development",
+        cache: false,
+        output: { path: path.join(tmp.dir, ".next", "fallback"), filename: "[name].js" },
+        plugins: [],
+      },
+      {
+        name: "client-fallback",
+        mode: "development",
+        cache: false,
+        output: { path: path.join(tmp.dir, ".next"), filename: "[name].js" },
+        plugins: [],
+      },
+      {
+        name: "client",
+        mode: "development",
+        cache: false,
+        output: { path: path.join(tmp.dir, ".next"), filename: "[name].js" },
+        plugins: [{ isDevFallback: true }],
+      },
+    ];
+
+    for (const cfg of fallbackConfigs) {
+      const out = nextConfig.webpack(cfg, { dev: true, isServer: false, dir: tmp.dir });
+      assert.equal(out.userHookRan, true, "user webpack hook must still run on fallback compiler");
+      assert.equal(
+        hasMiresPlugin(out),
+        false,
+        `fallback config (${JSON.stringify(cfg.cache)} / ${JSON.stringify(cfg.output)} / ${cfg.name}) must skip MiresWebpackPlugin`
+      );
+    }
+
+    // 2. Real dev client (including distDir === "fallback" edge case!), dev server, dev edge-server,
+    //    and production compilers MUST still attach MiresWebpackPlugin.
+    const devClientCfg = nextConfig.webpack(
+      {
+        name: "client",
+        mode: "development",
+        cache: { type: "filesystem", name: "client-development" },
+        output: { path: path.join(tmp.dir, ".next"), filename: "static/chunks/[name].js" },
+        plugins: [{ isDevFallback: false }],
+      },
+      { dev: true, isServer: false, dir: tmp.dir }
+    );
+    const devClientFallbackDistDirCfg = nextConfig.webpack(
+      {
+        name: "client",
+        mode: "development",
+        cache: { type: "filesystem", name: "client-development" },
+        output: { path: path.join(tmp.dir, "fallback"), filename: "static/chunks/[name].js" },
+        plugins: [],
+      },
+      { dev: true, isServer: false, dir: tmp.dir }
+    );
+    const devServerCfg = nextConfig.webpack(
+      {
+        name: "server",
+        mode: "development",
+        cache: { type: "filesystem", name: "server-development" },
+        output: { path: path.join(tmp.dir, ".next", "server"), filename: "[name].js" },
+        plugins: [],
+      },
+      { dev: true, isServer: true, nextRuntime: "nodejs", dir: tmp.dir }
+    );
+    const devEdgeCfg = nextConfig.webpack(
+      {
+        name: "edge-server",
+        mode: "development",
+        cache: { type: "filesystem", name: "edge-server-development" },
+        output: { path: path.join(tmp.dir, ".next", "server"), filename: "[name].js" },
+        plugins: [],
+      },
+      { dev: true, isServer: true, nextRuntime: "edge", dir: tmp.dir }
+    );
+    const prodClientCfg = nextConfig.webpack(
+      {
+        name: "client",
+        mode: "production",
+        cache: { type: "filesystem", name: "client-production-fallback" },
+        output: { path: path.join(tmp.dir, ".next"), filename: "static/chunks/fallback/[name].js" },
+        plugins: [],
+      },
+      { dev: false, isServer: false, dir: tmp.dir }
+    );
+
+    for (const [label, cfg] of [
+      ["dev client", devClientCfg],
+      ["dev client with distDir=fallback", devClientFallbackDistDirCfg],
+      ["dev server", devServerCfg],
+      ["dev edge-server", devEdgeCfg],
+      ["prod client", prodClientCfg],
+    ]) {
+      assert.equal(cfg.userHookRan, true, `${label}: user webpack hook must run`);
+      assert.equal(hasMiresPlugin(cfg), true, `${label}: must still attach MiresWebpackPlugin`);
+    }
+
+    assert.equal(userWebpackCalls.length, fallbackConfigs.length + 5);
+
+    // 3. Simulate Next.js dev error -> fallback manifest emission -> Rust repair -> recovery.
+    const createCompilerRunner = (cfg, { watchMode = true } = {}) => {
+      const hooks = {
+        watchRun: [],
+        beforeCompile: [],
+        thisCompilation: [],
+        afterCompile: [],
+        normalModuleFactory: [],
+        shutdown: [],
+      };
+      const compiler = {
+        name: cfg.name,
+        context: tmp.dir,
+        watchMode,
+        options: cfg,
+        hooks: {
+          watchRun: { tapPromise: (_n, fn) => hooks.watchRun.push(fn) },
+          beforeCompile: { tapPromise: (_n, fn) => hooks.beforeCompile.push(fn) },
+          thisCompilation: { tap: (_n, fn) => hooks.thisCompilation.push(fn) },
+          afterCompile: { tap: (_n, fn) => hooks.afterCompile.push(fn) },
+          normalModuleFactory: { tap: (_n, fn) => hooks.normalModuleFactory.push(fn) },
+          shutdown: { tap: (_n, fn) => hooks.shutdown.push(fn) },
+        },
+      };
+      for (const plugin of cfg.plugins) {
+        if (plugin && typeof plugin.apply === "function") {
+          plugin.apply(compiler);
+        }
+      }
+      return {
+        hooks,
+        async runCycle({ modifiedFiles } = {}) {
+          for (const fn of hooks.watchRun) {
+            await fn({ modifiedFiles, removedFiles: new Set() });
+          }
+          for (const fn of hooks.beforeCompile) {
+            await fn();
+          }
+          const sealHooks = [];
+          const compilation = {
+            errors: [],
+            fileDependencies: new Set(),
+            contextDependencies: new Set(),
+            hooks: { seal: { tap: (_n, cb) => sealHooks.push(cb) } },
+          };
+          for (const fn of hooks.thisCompilation) {
+            fn(compilation);
+          }
+          for (const fn of sealHooks) {
+            fn();
+          }
+          for (const fn of hooks.afterCompile) {
+            fn(compilation);
+          }
+          return compilation;
+        },
+        shutdown: () => hooks.shutdown.forEach((fn) => fn()),
+      };
+    };
+
+    const clientRunner = createCompilerRunner(devClientCfg);
+    const serverRunner = createCompilerRunner(devServerCfg);
+    const edgeRunner = createCompilerRunner(devEdgeCfg);
+    const fallbackRunner = createCompilerRunner(fallbackConfigs[0]);
+
+    // Initial clean build across real compilers.
+    const initialClient = await clientRunner.runCycle();
+    const initialServer = await serverRunner.runCycle();
+    assert.equal(initialClient.errors.length, 0);
+    assert.equal(initialServer.errors.length, 0);
+    assert.equal(buildCount, 1);
+
+    // Introduce a Rust E0308 compile error.
+    shouldFail = true;
+    const failedClient = await clientRunner.runCycle({ modifiedFiles: new Set([fx.rsFile]) });
+    const failedServer = await serverRunner.runCycle({ modifiedFiles: new Set() });
+    const failedEdge = await edgeRunner.runCycle({ modifiedFiles: new Set() });
+    const fallbackDuringError = await fallbackRunner.runCycle();
+
+    assert.equal(buildCount, 2);
+    assert.equal(failedClient.errors.length, 1, "real dev client must report Rust E0308");
+    assert.equal(failedServer.errors.length, 1, "real dev server must report Rust E0308");
+    assert.equal(failedEdge.errors.length, 1, "real dev edge-server must report Rust E0308");
+    assert.match(failedClient.errors[0].message, /error\[E0308\]: mismatched types \(src\/lib\.rs:8:34\)/);
+    assert.ok(failedClient.fileDependencies.has(fx.rsFile));
+    assert.equal(
+      fallbackDuringError.errors.length,
+      0,
+      "fallback compiler must remain error-free so fallback-build-manifest.json emits for Next overlay"
+    );
+
+    // Repair Rust file -> app compilers rebuild and recover cleanly.
+    shouldFail = false;
+    const recoveredClient = await clientRunner.runCycle({ modifiedFiles: new Set([fx.rsFile]) });
+    const recoveredServer = await serverRunner.runCycle({ modifiedFiles: new Set() });
+    assert.equal(buildCount, 3);
+    assert.equal(recoveredClient.errors.length, 0);
+    assert.equal(recoveredServer.errors.length, 0);
+
+    clientRunner.shutdown();
+    serverRunner.shutdown();
+    edgeRunner.shutdown();
+    fallbackRunner.shutdown();
+  } finally {
+    tmp.cleanup();
+  }
+});
+
+test("MiresWebpackPlugin directly guards Next.js dev fallback compilers while preserving cold-start error reporting on app compilers", async () => {
+  const tmp = makeTempWorkspace();
+  try {
+    const fx = writeFixtureArtifacts(tmp.dir, { withReactImport: false });
+    let shouldFail = true;
+    let buildCalls = 0;
+    const sharedSession = createMiresBuildSession({
+      crateDir: tmp.dir,
+      projectRoot: tmp.dir,
+      daemon: false,
+      execBuild: async () => {
+        buildCalls += 1;
+        if (shouldFail) {
+          throw new Error("cold-start E0308 failure");
+        }
+        return fx.report;
+      },
+    });
+
+    const attachAndInspect = (compiler) => {
+      const tapped = [];
+      const makeHook = (name) => ({
+        tap: (_p, fn) => tapped.push({ name, fn }),
+        tapPromise: (_p, fn) => tapped.push({ name, fn }),
+      });
+      const fullCompiler = {
+        context: tmp.dir,
+        hooks: {
+          beforeCompile: makeHook("beforeCompile"),
+          watchRun: makeHook("watchRun"),
+          thisCompilation: makeHook("thisCompilation"),
+          afterCompile: makeHook("afterCompile"),
+          normalModuleFactory: makeHook("normalModuleFactory"),
+          watchClose: makeHook("watchClose"),
+          shutdown: makeHook("shutdown"),
+        },
+        ...compiler,
+      };
+      const plugin = new MiresWebpackPlugin({ crateDir: tmp.dir, daemon: false }, sharedSession);
+      plugin.apply(fullCompiler);
+      return tapped;
+    };
+
+    // Direct plugin application onto Next dev fallback compilers must be a complete no-op.
+    assert.equal(
+      attachAndInspect({
+        name: "client",
+        watchMode: true,
+        options: {
+          name: "client",
+          mode: "development",
+          cache: { name: "client-development-fallback" },
+          output: { filename: "static/chunks/fallback/[name].js" },
+        },
+      }).length,
+      0
+    );
+    assert.equal(
+      attachAndInspect({
+        name: "client-fallback",
+        watchMode: true,
+        options: { mode: "development" },
+      }).length,
+      0
+    );
+    assert.equal(
+      isNextDevFallbackWebpackConfig({
+        name: "server",
+        mode: "development",
+        output: { filename: "static/chunks/fallback/[name].js" },
+      }),
+      false,
+      "server compiler must never be classified as dev fallback"
+    );
+    assert.equal(
+      isNextDevFallbackWebpackConfig({
+        name: "client",
+        mode: "development",
+        target: "node",
+        cache: { name: "client-development-fallback" },
+      }),
+      false,
+      "node-targeted compiler must never be classified as dev client fallback"
+    );
+
+    // Direct plugin application onto the real dev client compiler MUST still report cold-start
+    // failures even before `beforeResolve` ever runs, and recover after repair!
+    const realHooks = attachAndInspect({
+      name: "client",
+      watchMode: true,
+      options: {
+        name: "client",
+        mode: "development",
+        target: ["web", "es6"],
+        cache: { name: "client-development" },
+        output: { filename: "static/chunks/[name].js" },
+      },
+    });
+    assert.ok(realHooks.length > 0);
+
+    const runByName = async (name, ...args) => {
+      for (const h of realHooks.filter((entry) => entry.name === name)) {
+        await h.fn(...args);
+      }
+    };
+
+    await runByName("watchRun", { modifiedFiles: new Set(), removedFiles: new Set() });
+    await runByName("beforeCompile");
+    const coldSealHooks = [];
+    const coldCompilation = {
+      errors: [],
+      fileDependencies: new Set(),
+      contextDependencies: new Set(),
+      hooks: { seal: { tap: (_n, cb) => coldSealHooks.push(cb) } },
+    };
+    await runByName("thisCompilation", coldCompilation);
+    for (const cb of coldSealHooks) cb();
+    await runByName("afterCompile", coldCompilation);
+
+    assert.equal(buildCalls, 1);
+    assert.equal(coldCompilation.errors.length, 1);
+    assert.match(coldCompilation.errors[0].message, /cold-start E0308 failure/);
+
+    shouldFail = false;
+    await runByName("watchRun", { modifiedFiles: new Set([fx.rsFile]), removedFiles: new Set() });
+    await runByName("beforeCompile");
+    const recoveredCompilation = {
+      errors: [],
+      fileDependencies: new Set(),
+      contextDependencies: new Set(),
+      hooks: { seal: { tap: () => {} } },
+    };
+    await runByName("thisCompilation", recoveredCompilation);
+    await runByName("afterCompile", recoveredCompilation);
+    assert.equal(buildCalls, 2);
+    assert.equal(recoveredCompilation.errors.length, 0);
+    await runByName("shutdown");
+  } finally {
+    tmp.cleanup();
+  }
+});
+
+test("Cargo/rustc build errors surface the Rust diagnostic and source location as the overlay headline while preserving full stderr", async () => {
+  const tmp = makeTempWorkspace();
+  try {
+    const realisticStderr = [
+      "Blocking waiting for file lock on package cache",
+      "   Compiling existing v0.1.0 (/Users/dev/app)",
+      "warning: unused variable: `unused`",
+      " --> src/lib.rs:2:9",
+      "  |",
+      "2 |     let unused = 1;",
+      "  |         ^^^^^^",
+      "",
+      "error[E0308]: mismatched types",
+      " --> src/lib.rs:8:34",
+      "  |",
+      "8 |     let _bad_verification: i32 = false;",
+      "  |                            ---   ^^^^^ expected `i32`, found `bool`",
+      "",
+      "For more information about this error, try `rustc --explain E0308`.",
+      "error: could not compile `existing` (lib) due to 1 previous error",
+      "error: `cargo rustc` failed: exited with exit status: 101",
+    ].join("\n");
+
+    assert.equal(
+      extractRustErrorHeadline(realisticStderr),
+      "error[E0308]: mismatched types (src/lib.rs:8:34)"
+    );
+
+    // ANSI color codes are stripped cleanly from the headline.
+    const ansiStderr = [
+      "\x1b[1;32m   Compiling\x1b[0m demo v0.1.0 (/tmp/demo)",
+      "\x1b[1;31merror[E0425]\x1b[0m\x1b[1m: cannot find value `missing` in this scope\x1b[0m",
+      " \x1b[1;34m-->\x1b[0m src/app.rs:15:5",
+    ].join("\n");
+    assert.equal(
+      extractRustErrorHeadline(ansiStderr),
+      "error[E0425]: cannot find value `missing` in this scope (src/app.rs:15:5)"
+    );
+
+    // Parallel Cargo `error: build failed, waiting for other jobs...` is skipped in favor of real rustc error.
+    const parallelStderr = [
+      "   Compiling sub v0.1.0 (/tmp/sub)",
+      "error: build failed, waiting for other jobs to finish...",
+      "error[E0277]: the trait bound `Foo: Bar` is not satisfied",
+      " --> crates/sub/src/lib.rs:4:12",
+    ].join("\n");
+    assert.equal(
+      extractRustErrorHeadline(parallelStderr),
+      "error[E0277]: the trait bound `Foo: Bar` is not satisfied (crates/sub/src/lib.rs:4:12)"
+    );
+
+    // Falls back to generic Cargo error only when no specific diagnostic line exists.
+    assert.equal(
+      extractRustErrorHeadline("   Compiling app v0.1.0\nerror: could not compile `app` (lib)"),
+      "error: could not compile `app` (lib)"
+    );
+
+    // Plain single-line errors are not duplicated.
+    assert.equal(
+      formatCargoBuildError("`cargo-mires build`", "exit code 1", "simulated rustc error"),
+      "`cargo-mires build` failed (exit code 1):\nsimulated rustc error"
+    );
+    assert.equal(
+      formatCargoBuildError("`cargo-mires build`", "exit code 1", "error[E0308]: mismatched types"),
+      "`cargo-mires build` failed (exit code 1):\nerror[E0308]: mismatched types"
+    );
+
+    // End-to-end subprocess check for runCargoMiresBuild, runCargoMiresBuildSync, and turbopack-loader.cjs.
+    const fx = writeFixtureArtifacts(tmp.dir);
+    const mockBin = path.join(tmp.dir, "fake-rustc-err.mjs");
+    fs.writeFileSync(
+      mockBin,
+      `process.stderr.write(${JSON.stringify(`${realisticStderr}\n`)});\nprocess.exit(1);\n`,
+      "utf8"
+    );
+
+    let asyncErr = null;
+    try {
+      await runCargoMiresBuild({
+        crateDir: tmp.dir,
+        cargoMiresBin: [process.execPath, mockBin],
+      });
+    } catch (err) {
+      asyncErr = err;
+    }
+    assert.ok(asyncErr instanceof Error);
+    const asyncLines = asyncErr.message.split("\n");
+    assert.match(asyncLines[0], /failed \(exit code 1\):$/);
+    assert.equal(asyncLines[1], "error[E0308]: mismatched types (src/lib.rs:8:34)");
+    assert.ok(asyncErr.message.includes("Compiling existing v0.1.0 (/Users/dev/app)"));
+    assert.ok(asyncErr.message.includes("For more information about this error"));
+
+    let syncErr = null;
+    try {
+      runCargoMiresBuildSync({
+        crateDir: tmp.dir,
+        cargoMiresBin: [process.execPath, mockBin],
+      });
+    } catch (err) {
+      syncErr = err;
+    }
+    assert.ok(syncErr instanceof Error);
+    const syncLines = syncErr.message.split("\n");
+    assert.match(syncLines[0], /failed \(exit code 1\):$/);
+    assert.equal(syncLines[1], "error[E0308]: mismatched types (src/lib.rs:8:34)");
+    assert.ok(syncErr.message.includes("expected `i32`, found `bool`"));
+
+    const turbopackLoader = require(path.join(__dirname, "turbopack-loader.cjs"));
+    let turboErr = null;
+    try {
+      turbopackLoader.call(
+        {
+          resourcePath: path.join(tmp.dir, "entry.mires-entry.mjs"),
+          addDependency() {},
+          addContextDependency() {},
+          getOptions: () => ({
+            crateDir: tmp.dir,
+            cargoMiresBin: [process.execPath, mockBin],
+            profile: "dev",
+            cacheFile: path.join(tmp.dir, "cache.json"),
+            configKey: "headline-test",
+            turbopackRoot: tmp.dir,
+          }),
+        },
+        "// mires-turbopack-sentinel:{}\n"
+      );
+    } catch (err) {
+      turboErr = err;
+    }
+    assert.ok(turboErr instanceof Error);
+    const turboLines = turboErr.message.split("\n");
+    assert.equal(turboLines[0], "mires-turbopack-loader: build failed (exit 1):");
+    assert.equal(turboLines[1], "error[E0308]: mismatched types (src/lib.rs:8:34)");
+    assert.ok(turboErr.message.includes("Compiling existing v0.1.0 (/Users/dev/app)"));
+    assert.ok(fs.existsSync(fx.rsFile));
+  } finally {
     tmp.cleanup();
   }
 });
