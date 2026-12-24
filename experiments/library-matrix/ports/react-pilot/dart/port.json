@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "library": "react-pilot",
+  "language": "dart",
+  "react": true,
+  "entry": "src/main.dart",
+  "boundary": "dart:js_interop extension types view the React object the facade provides and the DOM; the output rows are JS arrays."
+}

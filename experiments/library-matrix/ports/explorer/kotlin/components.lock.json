@@ -6,11 +6,11 @@
     "experiments/library-matrix/tools/lib/composite.mjs": "70eeef486c1ea013dff81b7bb3cbd8f833864c47b25133a7f7a397f18c19b991"
   },
   "sources": {
-    "idb": "443a45188a978f08ac50311adf993c182065f6076842b0c6d994c0561342cceb",
-    "minisearch": "0cd4f07a76b554328aecfbb6a58cf019b113c869e3afcc87098c580e7811ebf9",
-    "marked": "d532ffd8b6493b952e97e09fced57175738d182752edeef8caee3bf4a84c11ff",
-    "fflate": "9e8fce6e21630a33d68a02291cfa5735509986b2a791a5e6b79eccf5639027f6",
-    "uplot": "f1e91143375fa5229e274d96103123191bae82fa8951796c7375d52055223610"
+    "idb": "d6cd1d511bcb9342caaad945faab0675741b4da172e74708fb4f713b7fc45753",
+    "minisearch": "1ecceb6857152547ba1a9e86bbd27ee05d40188e706ab334add71bc6728e7fcc",
+    "marked": "4601e345416f8c43378a87507bb7462c75b86c73931a44a77c194ea42e3f591d",
+    "fflate": "86cb01ab52df1fa2bcf419eb22570e7c2fdf83cf04e1e1d97fb196552163eb10",
+    "uplot": "7be907ba6222a32d3272cbd588e445d44ea8b4d6db8a5f2c86e758ab63f623e1"
   },
   "toolchain": {
     "gradle": "9.4.1",

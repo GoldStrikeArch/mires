@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "library": "tanstack-virtual",
+  "language": "dart",
+  "react": true,
+  "entry": "src/main.dart",
+  "boundary": "dart:js_interop extension types view the React object the facade provides, the scroll element, its observers and timers; the virtualizer crosses React as an external reference, and the output rows are JS arrays."
+}

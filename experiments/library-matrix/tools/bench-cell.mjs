@@ -6,11 +6,12 @@
 // experiments/browser-workloads/tools/timing-cell.mjs.
 import { writeSync } from 'node:fs'
 
-import { runCell } from './lib/protocol.mjs'
+import { prepareCell, runCell } from './lib/protocol.mjs'
 
 const chunks = []
 for await (const chunk of process.stdin) chunks.push(chunk)
-const result = await runCell(JSON.parse(Buffer.concat(chunks).toString('utf8')), {
+const config = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+const result = await (config.prepare ? prepareCell : runCell)(config, {
   heartbeat: (label) => writeSync(2, `\u0001heartbeat ${label}\n`),
 })
 process.stdout.write(JSON.stringify(result))

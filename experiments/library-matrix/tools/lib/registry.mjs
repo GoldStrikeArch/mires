@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { compilerIdentity } from '../../languages/rust/compile.mjs'
 
 export const harnessRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
 export const repositoryRoot = resolve(harnessRoot, '../..')
@@ -161,9 +162,8 @@ export const receiptPaths = (root) => ({
   work: resolve(root, 'work'),
 })
 
-// Every input a port's build reads from this harness: the port itself (minus dist/), its
-// language's builder directory, the shared builder modules, and the root package manifests
-// that pin Rollup, Terser, ReScript and Elm.
+// The reference binding is independent of the port bundle. Include shared inputs
+// here even when changing them also invalidates the reference's check receipts.
 export function sourceInventory(registry, port) {
   const files = {}
   const add = (path) => {
@@ -174,6 +174,34 @@ export function sourceInventory(registry, port) {
   for (const path of walkFiles(dirname(registry.languages[port.language].builderPath))) add(path)
   for (const name of ['common.mjs', 'opam.mjs']) add(resolve(harnessRoot, 'languages', name))
   for (const name of ['package.json', 'package-lock.json']) add(resolve(repositoryRoot, name))
+  const manifest = resolve(port.dir, 'port.json')
+  const settings = existsSync(manifest) ? readJson(manifest) : {}
+  if (settings.react) {
+    for (const name of ['package.json', 'package-lock.json', 'tools/prepare-references.mjs']) add(resolve(harnessRoot, name))
+    const modules = resolve(harnessRoot, 'node_modules')
+    const entry = resolve(modules, 'react-dom/matrix-entry.mjs')
+    if (existsSync(entry)) add(entry)
+    for (const file of walkFiles(resolve(modules, 'react-dom/matrix'))) add(file)
+    if (port.language === 'rescript') {
+      for (const file of walkFiles(resolve(modules, '@rescript/react'))) add(file)
+    }
+  }
+  if (port.language === 'rust') {
+    // The generated Cargo project always links the facade and its proc macro.
+    const crates = new Set(['mires', 'mires-macro'])
+    for (const spec of Object.values(settings.dependencies ?? {})) {
+      if (spec.startsWith('workspace:')) crates.add(spec.slice('workspace:'.length))
+    }
+    if (crates.has('ecosystem/mires-react')) crates.add('ecosystem/mires-react-macro')
+    add(resolve(repositoryRoot, 'Cargo.toml'))
+    if ([...crates].some(dir => dir.startsWith('ecosystem/'))) add(resolve(repositoryRoot, 'ecosystem/Cargo.toml'))
+    for (const dir of crates) {
+      add(resolve(repositoryRoot, dir, 'Cargo.toml'))
+      const build = resolve(repositoryRoot, dir, 'build.rs')
+      if (existsSync(build)) add(build)
+      for (const file of walkFiles(resolve(repositoryRoot, dir, 'src'))) add(file)
+    }
+  }
   const digest = sha256(JSON.stringify(Object.entries(files).sort()))
   return { digest, files }
 }
@@ -191,6 +219,16 @@ export function freshness(registry, paths, port) {
   const receipt = readJson(receiptPath)
   if (!receipt.built) return { fresh: false, status: 'build-failed', reasons: [`build receipt records a failed build (exit ${receipt.exitCode}${receipt.timedOut ? ', timed out' : ''})`], receipt }
   const reasons = []
+  if (port.language === 'rust') {
+    try {
+      for (const [tool, digest] of Object.entries(compilerIdentity())) {
+        if (receipt.meta?.toolchain?.[tool] !== digest) reasons.push(`Mires ${tool} changed since the build`)
+      }
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error
+      reasons.push(`Mires compiler unavailable: ${error.path}`)
+    }
+  }
   const recorded = new Map(receipt.artifacts.map((artifact) => [artifact.path, artifact]))
   const distDir = resolve(port.dir, 'dist')
   const present = walkFiles(distDir).map(repoPath)
@@ -401,9 +439,9 @@ export async function currentBinding(library) {
 // other code is stale, whatever the protocol version string says.
 export const HARNESS_CODE = {
   check: ['tools/lib/canonical.mjs', 'tools/lib/check-runner.mjs', 'tools/check.mjs', 'tools/check-cell.mjs', 'tools/lib/browser.mjs',
-    'tools/lib/page.mjs', 'tools/lib/cells.mjs', 'tools/lib/registry.mjs'],
-  bench: ['tools/lib/canonical.mjs', 'tools/lib/protocol.mjs', 'tools/bench.mjs', 'tools/bench-cell.mjs', 'tools/lib/browser.mjs',
-    'tools/lib/page.mjs', 'tools/lib/cells.mjs', 'tools/lib/registry.mjs'],
+    'tools/lib/page.mjs', 'tools/lib/safari.mjs', 'tools/lib/safari-page.mjs', 'tools/lib/cells.mjs', 'tools/lib/registry.mjs'],
+  bench: ['tools/lib/quiet.mjs', 'tools/lib/canonical.mjs', 'tools/lib/protocol.mjs', 'tools/bench.mjs', 'tools/bench-cell.mjs', 'tools/lib/browser.mjs',
+    'tools/lib/page.mjs', 'tools/lib/safari.mjs', 'tools/lib/safari-page.mjs', 'tools/lib/cells.mjs', 'tools/lib/registry.mjs'],
   build: ['tools/build.mjs', 'tools/lib/registry.mjs'],
 }
 

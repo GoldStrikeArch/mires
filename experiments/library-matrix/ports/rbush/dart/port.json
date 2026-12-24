@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "rbush",
+  "language": "dart",
+  "entry": "src/main.dart",
+  "boundary": "The input is read in place through a dart:js_interop extension type (ints and doubles); the result is a JSArray of rows of numbers and booleans."
+}

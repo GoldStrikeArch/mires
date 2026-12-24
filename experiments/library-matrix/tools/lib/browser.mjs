@@ -30,6 +30,7 @@ import { readFile } from 'node:fs/promises'
 import { extname, relative, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
+import { safariTransport } from './safari.mjs'
 import { stringifyPreservingNegZero } from './canonical.mjs'
 import { harnessRoot, repositoryRoot } from './registry.mjs'
 
@@ -64,9 +65,11 @@ export async function startServer(files) {
   for (const path of [...files, BOOTSTRAP]) served.set(`/${relative(repositoryRoot, path)}`, path)
   const requests = []
   const beats = new Map()
+  const safari = safariTransport()
   const server = createServer(async (request, response) => {
     try {
       const url = new URL(request.url, 'http://127.0.0.1')
+      if (safari.route(url, request, response)) return
       if (url.pathname === HEARTBEAT) {
         beats.set(url.searchParams.get('load'), { time: Date.now(), label: url.searchParams.get('label') })
         request.resume()
@@ -108,6 +111,7 @@ export async function startServer(files) {
   const origin = `http://127.0.0.1:${server.address().port}`
   return {
     origin,
+    safari: () => safari.open(origin, '/' + relative(repositoryRoot, BOOTSTRAP)),
     // `query` carries ?load=N (and, for a second instance of one module, &instance=b); the load
     // also becomes the path token, so the module's relative imports carry it too.
     url: (path, query = '') => {
@@ -129,7 +133,8 @@ async function helper() {
 }
 
 // A WebDriver session and the identity of the browser behind it, or { error } when it cannot start.
-export async function openBrowser(name, { scriptTimeoutMs = 600_000 } = {}) {
+export async function openBrowser(name, { scriptTimeoutMs = 600_000, server } = {}) {
+  if (name === 'safari' && server && process.env.MIRES_SAFARI_PAGE === '1') return server.safari()
   const { browserIdentity, createDriver } = await helper()
   let driver
   try {
@@ -170,6 +175,7 @@ export async function openBrowser(name, { scriptTimeoutMs = 600_000 } = {}) {
 // bootstrap removes the request and its per-load token from the DOM before importing the runner,
 // and both the bootstrap and the WebDriver listener capture the reporting builtins beforehand.
 export async function runInPage(driver, origin, load, moduleUrl, exportName, config) {
+  if (driver.runLocal) return driver.runLocal(load, moduleUrl, exportName, config)
   await driver.get(`${origin}/__load/${load}${PAGE}?load=${load}`)
   const token = randomUUID()
   const request = stringifyPreservingNegZero({ moduleUrl, exportName, config, heartbeatUrl: `${origin}${HEARTBEAT}?load=${load}`, token })
@@ -275,7 +281,7 @@ export async function runWatched(session, server, load, moduleUrl, exportName, c
     await forceClose(session)
     sessionLost = true
   } else {
-    await session.driver.get('about:blank').catch(() => {})
+    if (!session.driver.runLocal) await session.driver.get('about:blank').catch(() => {})
   }
   await new Promise((resolvePromise) => setTimeout(resolvePromise, 250))
   const ended = Date.now()

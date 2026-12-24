@@ -1,0 +1,346 @@
+{
+ "schema": 1,
+ "library": "tanstack-table",
+ "cases": [
+  {
+   "id": "mount",
+   "note": "the first page, untouched",
+   "input": {
+    "seed": 1,
+    "salt": 0,
+    "rows": 60,
+    "pageSize": 10,
+    "repeat": 1,
+    "script": [],
+    "detail": true
+   }
+  },
+  {
+   "id": "empty",
+   "note": "every action on no rows",
+   "input": {
+    "seed": 1,
+    "salt": 0,
+    "rows": 0,
+    "pageSize": 10,
+    "repeat": 1,
+    "script": [
+     "sort",
+     "page",
+     "filter",
+     "multisort",
+     "group",
+     "open",
+     "sort",
+     "expand",
+     "page",
+     "search",
+     "narrow",
+     "collapse",
+     "unsearch",
+     "ungroup",
+     "multisort",
+     "unfilter",
+     "page",
+     "unsort"
+    ],
+    "detail": true
+   }
+  },
+  {
+   "id": "sorting",
+   "note": "every comparator, ties and undefined ages",
+   "input": {
+    "seed": 2,
+    "salt": 0,
+    "rows": 200,
+    "pageSize": 10,
+    "repeat": 8,
+    "script": [
+     "sort",
+     "multisort",
+     "page",
+     "sort",
+     "unsort"
+    ],
+    "detail": true
+   }
+  },
+  {
+   "id": "filtering",
+   "note": "column filters",
+   "input": {
+    "seed": 3,
+    "salt": 0,
+    "rows": 200,
+    "pageSize": 10,
+    "repeat": 8,
+    "script": [
+     "filter",
+     "narrow",
+     "narrow",
+     "page",
+     "unfilter"
+    ],
+    "detail": true
+   }
+  },
+  {
+   "id": "search",
+   "note": "global filter, alone and with column filters",
+   "input": {
+    "seed": 4,
+    "salt": 0,
+    "rows": 200,
+    "pageSize": 10,
+    "repeat": 6,
+    "script": [
+     "search",
+     "search",
+     "filter",
+     "page",
+     "unsearch",
+     "unfilter"
+    ],
+    "detail": true
+   }
+  },
+  {
+   "id": "grouping",
+   "note": "one to three levels, aggregates",
+   "input": {
+    "seed": 5,
+    "salt": 0,
+    "rows": 150,
+    "pageSize": 10,
+    "repeat": 6,
+    "script": [
+     "group",
+     "open",
+     "expand",
+     "page",
+     "group",
+     "collapse",
+     "ungroup"
+    ],
+    "detail": true
+   }
+  },
+  {
+   "id": "grouped-sort",
+   "note": "sorting by aggregates",
+   "input": {
+    "seed": 6,
+    "salt": 0,
+    "rows": 150,
+    "pageSize": 10,
+    "repeat": 5,
+    "script": [
+     "group",
+     "expand",
+     "sort",
+     "multisort",
+     "page",
+     "group",
+     "sort"
+    ],
+    "detail": true
+   }
+  },
+  {
+   "id": "mixed",
+   "note": "everything",
+   "input": {
+    "seed": 7,
+    "salt": 0,
+    "rows": 300,
+    "pageSize": 25,
+    "repeat": 4,
+    "script": [
+     "sort",
+     "page",
+     "filter",
+     "multisort",
+     "group",
+     "open",
+     "sort",
+     "expand",
+     "page",
+     "search",
+     "narrow",
+     "collapse",
+     "unsearch",
+     "ungroup",
+     "multisort",
+     "unfilter",
+     "page",
+     "unsort"
+    ],
+    "detail": true
+   }
+  },
+  {
+   "id": "one-page",
+   "note": "one page holds every row",
+   "input": {
+    "seed": 8,
+    "salt": 0,
+    "rows": 40,
+    "pageSize": 1000,
+    "repeat": 2,
+    "script": [
+     "sort",
+     "page",
+     "filter",
+     "multisort",
+     "group",
+     "open",
+     "sort",
+     "expand",
+     "page",
+     "search",
+     "narrow",
+     "collapse",
+     "unsearch",
+     "ungroup",
+     "multisort",
+     "unfilter",
+     "page",
+     "unsort"
+    ],
+    "detail": true
+   }
+  },
+  {
+   "id": "salted",
+   "note": "other people",
+   "input": {
+    "seed": 9,
+    "salt": 500,
+    "rows": 300,
+    "pageSize": 10,
+    "repeat": 2,
+    "script": [
+     "sort",
+     "page",
+     "filter",
+     "multisort",
+     "group",
+     "open",
+     "sort",
+     "expand",
+     "page",
+     "search",
+     "narrow",
+     "collapse",
+     "unsearch",
+     "ungroup",
+     "multisort",
+     "unfilter",
+     "page",
+     "unsort"
+    ],
+    "detail": true
+   }
+  },
+  {
+   "id": "bench-small",
+   "note": "1,000 people",
+   "input": {
+    "seed": 41,
+    "salt": 0,
+    "rows": 1000,
+    "pageSize": 50,
+    "repeat": 1,
+    "script": [
+     "sort",
+     "multisort",
+     "page",
+     "group",
+     "expand",
+     "sort",
+     "page",
+     "narrow",
+     "open",
+     "search",
+     "unsearch",
+     "unfilter",
+     "ungroup",
+     "filter",
+     "multisort",
+     "search",
+     "unsearch",
+     "unfilter",
+     "unsort"
+    ],
+    "detail": false
+   }
+  },
+  {
+   "id": "bench-medium",
+   "note": "10,000 people",
+   "input": {
+    "seed": 42,
+    "salt": 0,
+    "rows": 10000,
+    "pageSize": 50,
+    "repeat": 1,
+    "script": [
+     "sort",
+     "multisort",
+     "page",
+     "group",
+     "expand",
+     "sort",
+     "page",
+     "narrow",
+     "open",
+     "search",
+     "unsearch",
+     "unfilter",
+     "ungroup",
+     "filter",
+     "multisort",
+     "search",
+     "unsearch",
+     "unfilter",
+     "unsort"
+    ],
+    "detail": false
+   }
+  },
+  {
+   "id": "bench-large",
+   "note": "50,000 people",
+   "input": {
+    "seed": 43,
+    "salt": 0,
+    "rows": 50000,
+    "pageSize": 50,
+    "repeat": 1,
+    "script": [
+     "sort",
+     "multisort",
+     "page",
+     "group",
+     "expand",
+     "sort",
+     "page",
+     "narrow",
+     "open",
+     "search",
+     "unsearch",
+     "unfilter",
+     "ungroup",
+     "filter",
+     "multisort",
+     "search",
+     "unsearch",
+     "unfilter",
+     "unsort"
+    ],
+    "detail": false
+   }
+  }
+ ]
+}

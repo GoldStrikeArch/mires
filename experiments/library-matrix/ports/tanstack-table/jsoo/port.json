@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "tanstack-table",
+  "language": "jsoo",
+  "entry": "src/main.ml",
+  "boundary": "A shared OCaml core reads the input through Host, whose class type reads it in place; texts are OCaml strings (JS strings at run time), and each step becomes a JS array of strings, numbers and arrays."
+}

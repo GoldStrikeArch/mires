@@ -1,0 +1,62 @@
+(* DeleteSet.js: the deleted clock ranges of each client. *)
+
+open Model
+
+let create () : delete_set = Table.create ()
+
+(* Sorts the ranges of each client and joins those that touch. *)
+let sort_and_merge (ds : delete_set) =
+  Table.iter ds (fun dels _ ->
+      Vec.sort dels (fun [@u] a b -> a.start - b.start);
+      (* i is the current range, j the insert position *)
+      let j = ref 1 in
+      for i = 1 to Vec.length dels - 1 do
+        let left = Vec.get dels (!j - 1) and right = Vec.get dels i in
+        if left.start + left.len >= right.start then
+          Vec.set dels (!j - 1)
+            {
+              start = left.start;
+              len = Encoder.max_int left.len (right.start + right.len - left.start);
+            }
+        else begin
+          if !j < i then Vec.set dels !j right;
+          incr j
+        end
+      done;
+      Vec.set_length dels !j)
+
+let of_store (store : store) =
+  let ds = create () in
+  Table.iter store (fun structs client ->
+      let items = Vec.create () in
+      let count = Vec.length structs in
+      let i = ref 0 in
+      while !i < count do
+        let struct_ = Vec.get structs !i in
+        if is_deleted struct_ then begin
+          let len = ref struct_.length in
+          while !i + 1 < count && is_deleted (Vec.get structs (!i + 1)) do
+            incr i;
+            len := !len + (Vec.get structs !i).length
+          done;
+          Vec.push items { start = struct_.id.clock; len = !len }
+        end;
+        incr i
+      done;
+      if Vec.length items > 0 then Table.set ds client items);
+  ds
+
+let write encoder (ds : delete_set) =
+  Encoder.write_var_uint encoder (Table.size ds);
+  let entries = Table.by_client ds in
+  for i = 0 to Vec.length entries - 1 do
+    let client, items = Vec.get entries i in
+    Encoder.write_var_uint encoder client;
+    let length = Vec.length items in
+    Encoder.write_var_uint encoder length;
+    for i = 0 to length - 1 do
+      let item = Vec.get items i in
+      Encoder.write_var_uint encoder item.start;
+      Encoder.write_var_uint encoder item.len
+    done
+  done

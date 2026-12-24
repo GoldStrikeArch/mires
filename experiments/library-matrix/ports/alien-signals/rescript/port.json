@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "alien-signals",
+  "language": "rescript",
+  "entry": "src/Index.res",
+  "boundary": "The input record is the corpus object itself (no conversion); the result is a JS array of int arrays built by the driver."
+}

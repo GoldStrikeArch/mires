@@ -195,7 +195,7 @@ await test('protocol: fresh input per call; hot-path divergence and argument mut
       { key: 'port-b', label: 'B', kind: 'port', url: `${port}?instance=b` },
     ],
     comparisons: [{ name: 'port/js', of: ['port-a', 'js'] }, { name: 'A/A', of: ['port-a', 'port-b'] }],
-    warmups: 1, samples: 3, minSampleMs: 2, baseIterations: 1, seed: 11, aaRange: [0.001, 1000], ...extra,
+    warmups: 1, samples: 3, minSampleMs: 2, baseIterations: 10, seed: 11, aaRange: [0.001, 1000], ...extra,
   })
   const hot = module('hot', 'let calls = 0; export function run(input) { calls++; return calls > 20 ? "" : input.text.toUpperCase() }')
   const hotCell = await runCell(config(hot))
@@ -234,58 +234,48 @@ await test('checker: the network guard blocks fetch during the port phase only',
   assert.deepEqual(allowed.guard.violations, [])
 })
 
-await test('protocol: bench variants give every timed call a distinct input; picks are crypto-seeded', async () => {
-  const variantModule = module('variant', 'export function variant(input, index) { return { text: input.text + " v" + index.toString(36) } }')
-  const contentMemo = module('content-memo', 'globalThis.__matrixContentHits = 0; const cache = new Map(); export function run(input) { const hit = cache.get(input.text); if (hit !== undefined) { globalThis.__matrixContentHits++; return hit } const out = input.text.toUpperCase(); cache.set(input.text, out); return out }')
+await test('protocol: oracle in a separate process, identical batches and disjoint challenges', async () => {
+  const variantUrl = module('variant', 'export function variant(input, k) { return { text: input.text, k } }')
+  const recorder = module('recorder', `
+    const tag = new URL(import.meta.url).searchParams.get("instance")
+    const seen = (globalThis.__matrixSeen ||= {})[tag] = []
+    export function run(input) { seen.push(input.k); return input.text.toUpperCase() }
+  `)
   const config = {
     library: 'self', port: 'p', case: 'a', design: 'triplet', input: { text: 'abc' }, output: { form: 'string', async: false },
     arms: [
-      { key: 'port-a', label: 'A', kind: 'port', url: `${contentMemo}?instance=a` },
-      { key: 'js', label: 'J', kind: 'reference', url: reference },
-      { key: 'port-b', label: 'B', kind: 'port', url: `${contentMemo}?instance=b` },
-    ],
-    comparisons: [{ name: 'port/js', of: ['port-a', 'js'] }], warmups: 1, samples: 6, minSampleMs: 2, baseIterations: 1, seed: 3, aaRange: [0.001, 1000],
-    variantUrl: variantModule, referenceUrl: reference,
-  }
-  const first = await runCell(config)
-  assert.equal(first.status, 'ok', JSON.stringify(first.error ?? first.mismatch))
-  for (const arm of first.arms) {
-    assert.equal(arm.verifiedOutputs, 2 * (2 + config.warmups + config.samples))
-  }
-  // Only the untimed final determinism call repeats the base input (once per port arm); no timed
-  // call shares an input value with any other call.
-  assert.equal(globalThis.__matrixContentHits, 2, 'no timed call may share an input value')
-  const second = await runCell(config)
-  assert.notEqual(first.pickSeed, second.pickSeed)
-  assert.equal(first.samplesBalanced, true)
-  const wrongVariant = module('wrong-on-variants', 'export function run(input) { return input.text.includes(" v") ? "" : input.text.toUpperCase() }')
-  const refused = await runCell({ ...config, arms: config.arms.map((arm) => (arm.kind === 'port' ? { ...arm, url: `${wrongVariant}?instance=${arm.key}` } : arm)) })
-  assert.equal(refused.status, 'output-mismatch')
-})
-
-await test('protocol: arms take disjoint variant ranges; an implausible A/A refuses the cell', async () => {
-  const variantModule = module('variant-k', 'export function variant(input, index) { return { text: input.text, k: index } }')
-  const recorder = module('recorder', 'const tag = new URL(import.meta.url).searchParams.get("instance"); (globalThis.__matrixSeen ||= {})[tag] = new Set(); export function run(input) { globalThis.__matrixSeen[tag].add(input.k); return input.text.toUpperCase() }')
-  const config = (extra = {}) => ({
-    library: 'self', port: 'p', case: 'a', design: 'triplet', input: { text: 'abc' }, output: { form: 'string', async: false },
-    arms: [
-      { key: 'port-a', label: 'A', kind: 'port', url: `${recorder}?instance=a` },
-      { key: 'js', label: 'J', kind: 'reference', url: reference },
-      { key: 'port-b', label: 'B', kind: 'port', url: `${recorder}?instance=b` },
+      { key: 'port-a', label: 'A', kind: 'port', url: recorder + '?instance=a' },
+      { key: 'js', label: 'J', kind: 'reference', url: recorder + '?instance=js' },
+      { key: 'port-b', label: 'B', kind: 'port', url: recorder + '?instance=b' },
     ],
     comparisons: [{ name: 'port/js', of: ['port-a', 'js'] }, { name: 'A/A', of: ['port-a', 'port-b'] }],
-    warmups: 1, samples: 6, minSampleMs: 2, baseIterations: 1, seed: 5, variantUrl: variantModule, referenceUrl: reference, ...extra,
-  })
-  const cell = await runCell(config({ aaRange: [0.001, 1000] }))
+    warmups: 1, samples: 6, minSampleMs: 2, baseIterations: 1, fixedIterations: 3, seed: 5,
+    variantUrl, referenceUrl: recorder + '?instance=js', aaRange: [0.001, 1000],
+    expectedChecksum: await digestText(canonicalText('ABC', 'string')),
+  }
+  const prepare = () => runNodeCell(resolve(harnessRoot, 'tools/bench-cell.mjs'),
+    { ...config, prepare: true, challengeCount: config.arms.length }, { cwd: harnessRoot, callTimeoutMs: 30000 })
+  const { plan } = await prepare()
+  assert.notEqual(plan.pickSeed, (await prepare()).plan.pickSeed)
+  assert.equal((await runCell(config)).status, 'error', 'a missing oracle plan must refuse timing')
+  for (const calls of Object.values(globalThis.__matrixSeen)) calls.length = 0
+  const cell = await runCell({ ...config, plan })
   assert.equal(cell.status, 'ok', JSON.stringify(cell.error ?? cell.mismatch))
-  const seen = globalThis.__matrixSeen
-  const overlap = [...seen.a].filter((k) => k !== undefined && seen.b.has(k))
-  assert.deepEqual(overlap, [], 'instances a and b must never get the same k')
-  const refused = await runCell(config({ aaRange: [5, 10] }))
+  assert.equal(cell.samplesBalanced, true)
+  for (const [index, tag] of ['a', 'js', 'b'].entries()) {
+    assert.deepEqual(globalThis.__matrixSeen[tag], [undefined, ...Array.from({length: 21}, (_, i) => i + 1), 22 + index, undefined])
+    assert.equal(cell.arms[index].verifiedOutputs, 1 + plan.selected.reduce((n, i) => n + (i === 2 ? 1 : 2), 0))
+  }
+  const wrong = module('wrong-variant', 'export function run(input) { return input.k ? "" : input.text.toUpperCase() }')
+  const bad = await runCell({ ...config, plan, arms: config.arms.map(arm => arm.kind === 'port' ? { ...arm, url: wrong } : arm) })
+  assert.equal(bad.status, 'output-mismatch')
+  assert.equal(bad.comparisons, undefined)
+  const refused = await runCell({ ...config, plan, aaRange: [1e10, 2e10] })
   assert.equal(refused.status, 'aa-out-of-range')
-  assert.deepEqual(refused.aaOutOfRange.range, [5, 10])
   assert.equal(refused.comparisons, undefined)
-  assert.equal(new Set([...seen.a].filter(Number.isInteger).map(k => k % 3)).size, 3)
+  const tampered = structuredClone(plan)
+  tampered.expected[3].inputDigest = 'wrong'
+  assert.equal((await runCell({ ...config, plan: tampered })).status, 'error')
 })
 
 await test('registry: literal dynamic imports are bound, computed ones are errors', async () => {

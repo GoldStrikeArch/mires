@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "library": "d3-force",
+  "language": "kotlin",
+  "boundary": "The input is read in place through an external interface; the result is an Array<Double>, a JS array of numbers."
+}

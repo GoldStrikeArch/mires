@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "library": "react-pilot",
+  "language": "elm",
+  "react": true,
+  "main": "src/Main.elm",
+  "host": "js/index.js",
+  "boundary": "Elm owns the state, update and view; a port carries the view as a tree of values that the JS host turns into React elements, and events return as messages."
+}

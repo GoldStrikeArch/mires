@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "library": "tanstack-virtual",
+  "language": "elm",
+  "react": true,
+  "main": "src/Main.elm",
+  "host": "js/index.js",
+  "boundary": "Elm owns the virtualizer's state, options, measurements, range, items and size cache, and the driver's choices and hash; the JS host holds the hook, the List component, the scroll element, its observers and its timer, and asks Elm through one pair of ports."
+}

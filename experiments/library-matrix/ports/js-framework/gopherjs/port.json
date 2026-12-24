@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "library": "js-framework",
+  "language": "gopherjs",
+  "react": true,
+  "package": "./src",
+  "boundary": "GopherJS calls React and the DOM through the js package. MakeWrapper carries Go props, reducer state and actions. Rows retain Go pointer identity through the props. The result is a js.S array."
+}

@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "immutable",
+  "language": "rescript",
+  "entry": "src/Index.res",
+  "boundary": "The input record is the corpus object itself (no conversion); keys are JS strings or ints, and the result is a JS array of arrays of ints."
+}

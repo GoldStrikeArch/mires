@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "library": "tanstack-virtual",
+  "language": "rust",
+  "react": true,
+  "entry": "src/lib.rs",
+  "crateName": "matrix_tanstack_virtual",
+  "dependencies": { "mires-react": "workspace:ecosystem/mires-react", "mires-web": "workspace:ecosystem/mires-web" },
+  "boundary": "mires-react components and hooks render through the bundled React; js_bindings view the scroll element, its observers and timers, and the output rows return as JS arrays."
+}

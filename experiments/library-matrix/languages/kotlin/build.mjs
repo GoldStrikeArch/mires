@@ -25,7 +25,7 @@
 // program. It is a JVM setting of the compiling process: no compiler flag and no emit patch.
 
 import {
-  existsSync, harnessRoot, main, mkdirSync, openPort, packageVersion, readText, removeFile, repositoryRoot, resolve, run,
+  existsSync, harnessRoot, linkReact, main, mkdirSync, openPort, packageVersion, readText, removeFile, repositoryRoot, resolve, run,
   stageSources, stripSourceMapComment, terser, commonTerserOptions, versionOf, writeBuildInfo, writeDist, writeFileSync,
 } from '../common.mjs'
 
@@ -59,7 +59,7 @@ await main(async () => {
   // would reuse the previous emit, and "reproduced" would prove nothing.
   run(gradle, ['-p', project, TASK, '--no-daemon', '--console=plain', '--rerun-tasks'], { cwd: project })
   if (!existsSync(output)) throw new Error(`Gradle Kotlin/JS output missing: ${output}`)
-  const program = stripSourceMapComment(readText(output))
+  const program = await linkReact(port, stripSourceMapComment(readText(output)))
   const terserOptions = commonTerserOptions({ passes: 2 })
   const min = await terser(program, terserOptions)
   await writeDist(port, {

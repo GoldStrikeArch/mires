@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "d3-force",
+  "language": "dart",
+  "entry": "src/main.dart",
+  "boundary": "The input is read in place through a dart:js_interop extension type; the result is a JSArray of numbers."
+}

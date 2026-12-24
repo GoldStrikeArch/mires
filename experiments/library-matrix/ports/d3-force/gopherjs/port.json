@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "d3-force",
+  "language": "gopherjs",
+  "package": "./src",
+  "boundary": "The input is read through *js.Object; the result is a slice of numbers that GopherJS converts to a JS array."
+}

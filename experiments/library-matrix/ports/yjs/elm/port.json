@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "library": "yjs",
+  "language": "elm",
+  "main": "src/Main.elm",
+  "host": "js/index.js",
+  "boundary": "The JS host sends the input through a port and returns the port message that answers it; Json.Decode reads the parameters and Json.Encode builds the rows.",
+  "elmJson": {
+    "type": "application",
+    "source-directories": [
+      "src"
+    ],
+    "elm-version": "0.19.2",
+    "dependencies": {
+      "direct": {
+        "elm/core": "1.0.5",
+        "elm/json": "1.1.3",
+        "elm/bytes": "1.0.8"
+      },
+      "indirect": {}
+    },
+    "test-dependencies": {
+      "direct": {},
+      "indirect": {}
+    }
+  }
+}

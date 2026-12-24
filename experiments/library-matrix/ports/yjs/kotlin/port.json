@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "library": "yjs",
+  "language": "kotlin",
+  "boundary": "The input is read in place through an external interface (Ints and a Boolean); the result is an Array<Array<Any?>>, a JS array of rows of numbers and, with detail, of strings, entries and values. Updates stay ByteArrays (Int8Array) inside the program."
+}

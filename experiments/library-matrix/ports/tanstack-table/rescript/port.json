@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "tanstack-table",
+  "language": "rescript",
+  "entry": "src/Index.res",
+  "boundary": "The input record is the corpus object itself (no conversion); the steps are JSON values, which are plain JS arrays, strings and numbers."
+}

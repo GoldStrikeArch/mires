@@ -1,0 +1,216 @@
+{
+ "schema": 1,
+ "library": "immutable",
+ "cases": [
+  {
+   "id": "empty",
+   "note": "no operations",
+   "input": {
+    "seed": 1,
+    "salt": 0,
+    "keyStyle": "text",
+    "stride": 1,
+    "keys": 20,
+    "mapOps": 0,
+    "listOps": 0,
+    "keep": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "tiny",
+   "note": "array map node only",
+   "input": {
+    "seed": 1,
+    "salt": 0,
+    "keyStyle": "text",
+    "stride": 1,
+    "keys": 6,
+    "mapOps": 60,
+    "listOps": 40,
+    "keep": 10,
+    "detail": true
+   }
+  },
+  {
+   "id": "array-to-index",
+   "note": "around the eight-entry limit",
+   "input": {
+    "seed": 2,
+    "salt": 0,
+    "keyStyle": "text",
+    "stride": 1,
+    "keys": 12,
+    "mapOps": 200,
+    "listOps": 80,
+    "keep": 20,
+    "detail": true
+   }
+  },
+  {
+   "id": "text-200",
+   "note": "bitmap-indexed nodes",
+   "input": {
+    "seed": 3,
+    "salt": 0,
+    "keyStyle": "text",
+    "stride": 1,
+    "keys": 200,
+    "mapOps": 1500,
+    "listOps": 600,
+    "keep": 100,
+    "detail": true
+   }
+  },
+  {
+   "id": "text-3000",
+   "note": "expands to hash-array nodes and packs again",
+   "input": {
+    "seed": 4,
+    "salt": 0,
+    "keyStyle": "text",
+    "stride": 1,
+    "keys": 3000,
+    "mapOps": 9000,
+    "listOps": 3000,
+    "keep": 700,
+    "detail": false
+   }
+  },
+  {
+   "id": "int-dense",
+   "note": "integer keys",
+   "input": {
+    "seed": 5,
+    "salt": 0,
+    "keyStyle": "int",
+    "stride": 1,
+    "keys": 500,
+    "mapOps": 3000,
+    "listOps": 100,
+    "keep": 300,
+    "detail": true
+   }
+  },
+  {
+   "id": "int-spread",
+   "note": "integer keys that share low bits",
+   "input": {
+    "seed": 6,
+    "salt": 0,
+    "keyStyle": "int",
+    "stride": 1048576,
+    "keys": 300,
+    "mapOps": 2500,
+    "listOps": 100,
+    "keep": 300,
+    "detail": true
+   }
+  },
+  {
+   "id": "collide-small",
+   "note": "equal hashes within the array map limit",
+   "input": {
+    "seed": 7,
+    "salt": 0,
+    "keyStyle": "collide",
+    "stride": 1,
+    "keys": 7,
+    "mapOps": 150,
+    "listOps": 10,
+    "keep": 25,
+    "detail": true
+   }
+  },
+  {
+   "id": "collide-large",
+   "note": "hash collision nodes",
+   "input": {
+    "seed": 8,
+    "salt": 0,
+    "keyStyle": "collide",
+    "stride": 1,
+    "keys": 120,
+    "mapOps": 1500,
+    "listOps": 10,
+    "keep": 150,
+    "detail": true
+   }
+  },
+  {
+   "id": "list-long",
+   "note": "list with a deep tail, negative origin and shifts",
+   "input": {
+    "seed": 9,
+    "salt": 0,
+    "keyStyle": "text",
+    "stride": 1,
+    "keys": 20,
+    "mapOps": 10,
+    "listOps": 12000,
+    "keep": 1500,
+    "detail": false
+   }
+  },
+  {
+   "id": "salted",
+   "note": "shifted keys and values",
+   "input": {
+    "seed": 10,
+    "salt": 7777,
+    "keyStyle": "text",
+    "stride": 1,
+    "keys": 400,
+    "mapOps": 2500,
+    "listOps": 1500,
+    "keep": 250,
+    "detail": true
+   }
+  },
+  {
+   "id": "bench-small",
+   "note": "5,000 map and list operations",
+   "input": {
+    "seed": 21,
+    "salt": 0,
+    "keyStyle": "text",
+    "stride": 1,
+    "keys": 2000,
+    "mapOps": 5000,
+    "listOps": 5000,
+    "keep": 100,
+    "detail": false
+   }
+  },
+  {
+   "id": "bench-medium",
+   "note": "50,000 map and list operations",
+   "input": {
+    "seed": 22,
+    "salt": 0,
+    "keyStyle": "text",
+    "stride": 1,
+    "keys": 20000,
+    "mapOps": 50000,
+    "listOps": 50000,
+    "keep": 500,
+    "detail": false
+   }
+  },
+  {
+   "id": "bench-large",
+   "note": "200,000 map and list operations",
+   "input": {
+    "seed": 23,
+    "salt": 0,
+    "keyStyle": "text",
+    "stride": 1,
+    "keys": 100000,
+    "mapOps": 200000,
+    "listOps": 200000,
+    "keep": 2000,
+    "detail": false
+   }
+  }
+ ]
+}

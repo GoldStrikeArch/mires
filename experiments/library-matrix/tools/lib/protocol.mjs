@@ -1,49 +1,11 @@
-// N-arm timing protocol for the library matrix. Browser-safe (no Node imports), so Node
-// (tools/bench-cell.mjs, a fresh process per cell) and every browser (a fresh page load per cell)
-// run the same code.
-//
-// Generalised from experiments/browser-workloads/tools/timing-protocol.mjs (protocol version 1,
-// two arms per cell), which is not modified: the steps, the calibration rule, the sink, the
-// mulberry32 seeding, the order statistics and the digest rule are that file's; what changes is
-// that a cell holds any number of arms, that arm orders come from a Williams design (balanced
-// Latin squares) instead of AB/BA blocks, that ratios are named comparisons between arm pairs, and
-// that outputs go through the library's canonical form and optional async contract.
-//
-// A cell runs, all inside one fresh process or page:
-//   1. the input's canonical-JSON digest must equal the one the driver computed;
-//   2. cold import of each arm, in seeded random order, each timed alone;
-//   3. one validation call per arm (`firstCallMs`, not a sample); every arm's canonical checksum
-//      must agree and equal `expectedChecksum` (the Node reference digest), or the cell stops with
-//      `checksum-mismatch` and no timings;
-//   4. per-arm calibration in seeded random order: `iterationsPerSample` = max(baseIterations,
-//      calls needed to fill minSampleMs);
-//   5. `warmups` rounds, then a second (warm) calibration per arm, whose iterations the samples
-//      use, then `samples` rounds; in a round every arm runs `iterationsPerSample` calls back to
-//      back, in an order taken from a Williams design whose rows are shuffled and whose arm labels
-//      are permuted per block (seeded), so every arm holds every position equally often and every
-//      arm directly follows every other equally often, within each block (`samplesBalanced` says
-//      whether the sample count is a whole number of blocks);
-//   6. one more call per arm whose checksum must still match (`nondeterministic` otherwise).
-// Every timed call receives its own input, made outside the timed region: a structuredClone of
-// the case input, or, when the library declares a bench variant (registry `bench.variant`), a
-// distinct variant(input, k) per call, so neither an identity cache nor a content cache can hit.
-// After every calibration, warmup and sample run, the outputs of two of its calls (one picked by
-// a crypto.getRandomValues-seeded stream, recorded as `pickSeed`, and the last one) must have the
-// expected checksum (the gate checksum, or the reference's output on the same variant); otherwise
-// the cell stops with `output-mismatch` and no ratio. `hooks.heartbeat(label)` reports liveness
-// (at most every 250 ms, never inside a timed batch) to the caller's hang watchdog. With fewer
-// than 20 samples the reported p95 is the maximum (`p95IsMax`).
-// Ratios are first arm / second arm of per-call milliseconds.
-
+// Node and browser timing use the same protocol. The driver runs prepareCell once
+// per workload and engine in a separate process or page. The timed realm receives
+// only a plan of call counts and digests. No measured instance is an oracle.
+// Each arm receives fresh objects with the same values in the same order. A final
+// disjoint challenge checks variants no other arm has seen, outside the measurements.
 import { canonicalText, describeEnvironment, digestText, errorRecord, inputText, isThenable } from './canonical.mjs'
 
-// 2: fresh inputs, in-sample output verification. 3: crypto-seeded output picks, bench variants,
-// warm re-calibration, p95IsMax, heartbeats. 4: disjoint variant ranges per arm, A/A range gate,
-// per-environment expected checksum. 5: browser cells run in the page realm (tools/lib/page.mjs),
-// and the input reaches the page as JSON text, in its key order. 6: -0-preserving cell transport
-// and pre-import builtin capture in page.mjs / browser.mjs. Receipts are bound to this code's
-// digest.
-export const PROTOCOL_VERSION = 'library-matrix/8 (sampled calibration, paired controls)'
+export const PROTOCOL_VERSION = 'library-matrix/9 (isolated oracle, matched batches)'
 
 const MAX_ITERATIONS = 1_000_000
 // Memory for the fresh input clones of one batch of timed calls (estimated at 4 bytes per
@@ -127,6 +89,71 @@ export function summarize(values) {
 
 const pause = () => new Promise((resolve) => setTimeout(resolve, 0))
 
+// The plan is independent of arm order and compiler. Inputs are generated here
+// and again in the measured realm, with digests checked at the sampled indices.
+export async function prepareCell(config, hooks = {}) {
+  try {
+    const { run } = await import(config.referenceUrl)
+    const variant = config.variantUrl ? (await import(config.variantUrl)).variant : null
+    if (config.variantUrl && typeof variant !== 'function') throw Error('Missing variant export')
+    const normalise = config.normalisationUrl ? (await import(config.normalisationUrl)).apply : value => value
+    const hash = value => digestText(canonicalText(normalise(value), config.output.form))
+    const invoke = async input => {
+      const result = run(input)
+      if (isThenable(result) !== Boolean(config.output.async)) throw Error('Reference violates async contract')
+      return result
+    }
+    const base = await hash(await invoke(structuredClone(config.input)))
+    if (base !== config.expectedChecksum) throw Error('Oracle disagrees with check receipt')
+    const pickSeed = globalThis.crypto.getRandomValues(new Uint32Array(1))[0]
+    const choose = mulberry32(pickSeed)
+    // Prefer a preregistered batch length, so independently resumed runs and
+    // different engines use exactly the same sequence. Calibrate other libraries
+    // on the isolated JS reference only.
+    let calls = config.fixedIterations
+    if (calls === undefined) {
+      let elapsed = 0
+      calls = 0
+      do {
+        const input = structuredClone(config.input)
+        const started = now()
+        const result = run(input)
+        if (isThenable(result)) await result
+        elapsed += now() - started
+        calls++
+      } while (elapsed < config.minSampleMs && calls < MAX_ITERATIONS)
+      calls = Math.max(config.baseIterations, calls)
+    }
+    if (!Number.isSafeInteger(calls) || calls < config.baseIterations || calls > MAX_ITERATIONS) throw Error('Invalid batch length')
+    const rounds = config.warmups + config.samples
+    const selected = Array.from({ length: rounds }, () => Math.floor(choose() * calls))
+    const expected = {}
+    if (variant) {
+      const indices = new Set()
+      for (const [round, pick] of selected.entries()) {
+        indices.add(round * calls + pick + 1)
+        indices.add((round + 1) * calls)
+      }
+      for (let i = 1; i <= config.challengeCount; i++) indices.add(rounds * calls + i)
+      for (const k of indices) {
+        hooks.heartbeat?.('oracle ' + k)
+        const input = variant(structuredClone(config.input), k)
+        const inputDigest = await digestText(inputText(input))
+        expected[k] = { inputDigest, digest: await hash(await invoke(structuredClone(input))) }
+      }
+    }
+    return { status: 'ok', plan: { base, calls, pickSeed, selected, expected } }
+  } catch (error) {
+    return { status: 'error', error: errorRecord(error) }
+  }
+}
+
+// A lightweight page request also keeps the Safari controller polling while
+// the host waits for AC power or quiet CPU readings between measurements.
+export function checkVisibility() {
+  return { status: 'ok', hidden: document.hidden }
+}
+
 export async function runCell(config, hooks = {}) {
   // Liveness for the caller's hang watchdog, at most every 250 ms (never inside a timed batch).
   let lastBeat = 0
@@ -166,7 +193,7 @@ export async function runCell(config, hooks = {}) {
     result.inputVerified = !config.expectedInputSha256 || config.expectedInputSha256 === result.inputSha256
     if (!result.inputVerified) return finish({ ...result, status: 'input-mismatch' }, arms)
 
-    arms = config.arms.map(({ key, label, kind, url, sha256 }) => ({ key, label, kind, url, sha256 }))
+    arms = config.arms.map(({ key, label, kind, url, sha256, sourceSha256 }) => ({ key, label, kind, url, sha256, sourceSha256 }))
     result.arms = arms
     result.importOrder = shuffled(arms.length, random).map((index) => arms[index].key)
     for (const key of result.importOrder) {
@@ -178,11 +205,7 @@ export async function runCell(config, hooks = {}) {
       arm.run = module.run
       if (typeof arm.run !== 'function') throw new Error(`${arm.url} does not export run()`)
     }
-    // Every call gets its own input, made outside the timed region, in batches of at most
-    // `poolSize` (bounded by INPUT_POOL_BYTES): a structuredClone of the pristine input, or, when
-    // the library declares a bench variant, `variant(input, k)` for a k no earlier call of this arm
-    // used (k >= 1), so that no call sees an input object or an input VALUE that another call has
-    // seen: neither an identity cache nor a content cache can hit.
+    // Bound the clone pool even for multi-megabyte inputs.
     const inputBytes = Math.max(64, 4 * inputText(config.input).length)
     const poolSize = Math.max(1, Math.min(MAX_ITERATIONS, Math.floor(INPUT_POOL_BYTES / inputBytes)))
     const variantModule = config.variantUrl ? await import(config.variantUrl) : null
@@ -192,7 +215,7 @@ export async function runCell(config, hooks = {}) {
       clonesPerBatch: poolSize,
       rule: variantModule ? 'one distinct variant(input, k) per call (k never repeats within an arm), made outside the timed region' : 'one fresh structuredClone per call, made outside the timed region',
     }
-    const makeInput = variantModule ? (k) => structuredClone(variantModule.variant(config.input, k)) : () => structuredClone(config.input)
+    const makeInput = variantModule ? (k) => structuredClone(variantModule.variant(structuredClone(config.input), k)) : () => structuredClone(config.input)
     const fresh = () => structuredClone(config.input)
     const digestOf = async (value) => digestText(canonicalText(normalise(value), config.output.form))
     const contract = (arm, value) => {
@@ -222,26 +245,17 @@ export async function runCell(config, hooks = {}) {
     if (!result.checksumsAgree || result.checksumMatchesExpected === false) return finish({ ...result, status: 'checksum-mismatch' }, arms)
     if (config.mode === 'checksum') return finish(result, arms)
 
-    // With variants, a kept output is checked against the reference's output on the same variant,
-    // computed outside the timed region (the reference arm, or the reference imported untimed).
-    let oracle = null
-    if (variantModule) {
-      const referenceArm = arms.find((arm) => arm.kind === 'reference')
-      oracle = referenceArm ? referenceArm.run : (await import(config.referenceUrl)).run
-      if (typeof oracle !== 'function') throw new Error('no reference to verify bench variants against')
-    }
-    const expectedFor = async (k) => {
-      if (!oracle) return result.checksum
-      let value = oracle(makeInput(k))
-      if (isThenable(value)) value = await value
-      return digestOf(value)
-    }
-
-    // `iterations` calls on fresh inputs. Only the calls are timed (a synchronous library's with no
-    // await inside the timed region; an async library's awaited one by one). Two outputs are kept
-    // for verification: the call at index `pick` and the last one. Picks come from a stream seeded
-    // by crypto.getRandomValues per cell (recorded as `pickSeed`), so a port cannot predict them
-    // from the cell's identity.
+    const plan = config.plan
+    if (!plan && variantModule) throw Error('Variants require an isolated oracle plan')
+    const iterations = plan?.calls ?? config.baseIterations
+    if (!Number.isSafeInteger(iterations) || iterations < config.baseIterations || iterations > MAX_ITERATIONS) throw Error('Invalid batch length')
+    if (plan && (plan.base !== result.checksum || plan.selected.length !== config.samples + config.warmups)) throw Error('Oracle plan mismatch')
+    if (plan) result.planDigest = await digestText(JSON.stringify(plan))
+    result.pickSeed = plan?.pickSeed
+    result.matchedInputs = true
+    result.calibration = config.fixedIterations ? 'fixed' : plan ? 'isolated reference' : 'base'
+    result.variantPicks = plan?.selected
+    const kOf = sequence => sequence + 1
     const timedSync = (arm, iterations, pick) => {
       const run = arm.run
       let elapsed = 0
@@ -252,7 +266,7 @@ export async function runCell(config, hooks = {}) {
         const count = Math.min(poolSize, iterations - done)
         const base = arm.nextVariant
         const pool = new Array(count)
-        for (let index = 0; index < count; index++) pool[index] = makeInput(kOf(arm, base + index))
+        for (let index = 0; index < count; index++) pool[index] = makeInput(kOf(base + index))
         arm.nextVariant += count
         const local = pick - done
         const started = now()
@@ -266,7 +280,7 @@ export async function runCell(config, hooks = {}) {
         elapsed += now() - started
         done += count
       }
-      return { elapsed, kept: [['seeded random call', picked, kOf(arm, arm.nextVariant - iterations + pick)], ['last call', last, kOf(arm, arm.nextVariant - 1)]] }
+      return { elapsed, kept: [['seeded random call', picked, kOf(arm.nextVariant - iterations + pick)], ['last call', last, kOf(arm.nextVariant - 1)]] }
     }
     const timedAsync = async (arm, iterations, pick) => {
       const run = arm.run
@@ -278,7 +292,7 @@ export async function runCell(config, hooks = {}) {
         const count = Math.min(poolSize, iterations - done)
         const base = arm.nextVariant
         const pool = new Array(count)
-        for (let index = 0; index < count; index++) pool[index] = makeInput(kOf(arm, base + index))
+        for (let index = 0; index < count; index++) pool[index] = makeInput(kOf(base + index))
         arm.nextVariant += count
         const local = pick - done
         const started = now()
@@ -293,108 +307,76 @@ export async function runCell(config, hooks = {}) {
         elapsed += now() - started
         done += count
       }
-      return { elapsed, kept: [['seeded random call', picked, kOf(arm, arm.nextVariant - iterations + pick)], ['last call', last, kOf(arm, arm.nextVariant - 1)]] }
+      return { elapsed, kept: [['seeded random call', picked, kOf(arm.nextVariant - iterations + pick)], ['last call', last, kOf(arm.nextVariant - 1)]] }
     }
-    // Each arm (each instance of the port, and the reference) takes variants from its own disjoint
-    // range. Rotate the residue in each block to avoid assigning e.g. even inputs to one arm. A cache the
-    // instances share through the realm (globalThis) cannot hit either.
-    arms.forEach((arm, index) => { arm.variantIndex = index })
-    const kOf = (arm, sequence) => 1 + (arm.variantIndex + sequence) % arms.length + arms.length * sequence
-    const pickSeed = globalThis.crypto?.getRandomValues ? globalThis.crypto.getRandomValues(new Uint32Array(1))[0] : null
-    if (pickSeed === null) throw new Error('crypto.getRandomValues is unavailable for the output picks')
-    result.pickSeed = pickSeed
-    const pickRandom = mulberry32(pickSeed)
-    for (const arm of arms) arm.nextVariant = 0
-    const timed = (arm, iterations) => {
-      const pick = Math.floor(pickRandom() * iterations)
-      return asynchronous ? timedAsync(arm, iterations, pick) : timedSync(arm, iterations, pick)
-    }
-    // The kept outputs of every calibration, warmup and sample run must have the expected
-    // checksum: a port that is wrong or cheap only on the hot path fails the cell.
-    const verify = async (arm, kept, phase, round) => {
-      for (const [which, value, k] of kept) {
-        let digest
-        try {
-          digest = await digestOf(value)
-        } catch (error) {
-          digest = `uncanonicalisable: ${error?.message ?? error}`
-        }
-        const expected = await expectedFor(k)
-        if (digest !== expected) {
-          result.mismatch = { arm: arm.key, phase, round, output: which, ...(variantModule ? { variant: k } : {}), digest, expected }
-          return false
-        }
+    const verify = async (arm, value, k, phase, round, which) => {
+      let digest
+      try {
+        digest = await digestOf(value)
+      } catch (error) {
+        digest = `uncanonicalisable: ${error?.message ?? error}`
       }
-      arm.verifiedOutputs = (arm.verifiedOutputs ?? 0) + kept.length
+      const expected = variantModule ? plan.expected[k]?.digest : result.checksum
+      if (!expected || digest !== expected) {
+        result.mismatch = { arm: arm.key, phase, round, output: which, ...(variantModule ? { variant: k } : {}), digest, expected }
+        return false
+      }
+      arm.verifiedOutputs++
       return true
     }
-    // Calibration: calls until minSampleMs, then iterationsPerSample = max(baseIterations, calls
-    // filling minSampleMs). It runs once on cold code and again after the warmups; the samples use
-    // the warm calibration.
-    const calibrate = async (arm, phase) => {
-      let calls = 0
-      let elapsed = 0
-      let picked
-      let last
-      do {
-        beat(`${arm.key} ${phase}`)
-        const run = asynchronous ? await timed(arm, 1) : timed(arm, 1)
-        elapsed += run.elapsed
-        calls++
-        // Reservoir sampling keeps a uniform pick without knowing the calibration length.
-        if (pickRandom() < 1 / calls) picked = run.kept[0]
-        last = run.kept[1]
-      } while (elapsed < config.minSampleMs && calls < MAX_ITERATIONS)
-      if (!(await verify(arm, [picked, last], phase, 0))) return null
-      const perCall = elapsed / calls
-      return {
-        calls,
-        milliseconds: elapsed,
-        iterationsPerSample: Math.max(config.baseIterations, Math.min(MAX_ITERATIONS, perCall > 0 ? Math.ceil(config.minSampleMs / perCall) : MAX_ITERATIONS)),
-      }
+    for (const arm of arms) {
+      arm.nextVariant = 0
+      arm.iterationsPerSample = iterations
+      arm.verifiedOutputs = 0
+      arm.sampleMs = []
     }
-
-    for (const index of shuffled(arms.length, random)) {
-      const arm = arms[index]
-      const cold = await calibrate(arm, 'calibration')
-      if (!cold) return finish({ ...result, status: 'output-mismatch' }, arms)
-      arm.calibration = { cold }
-      arm.iterationsPerSample = cold.iterationsPerSample
-    }
-    let round = 0
-    for (const order of balancedOrders(arms.length, config.warmups, random)) {
-      round++
-      for (const index of order) {
-        const arm = arms[index]
-        beat(`${arm.key} warmup ${round}`)
-        const run = asynchronous ? await timed(arm, arm.iterationsPerSample) : timed(arm, arm.iterationsPerSample)
-        if (!(await verify(arm, run.kept, 'warmup', round))) return finish({ ...result, status: 'output-mismatch' }, arms)
-      }
-      await pause()
-    }
-    for (const index of shuffled(arms.length, random)) {
-      const arm = arms[index]
-      const warm = await calibrate(arm, 'recalibration')
-      if (!warm) return finish({ ...result, status: 'output-mismatch' }, arms)
-      arm.calibration.warm = warm
-      arm.iterationsPerSample = warm.iterationsPerSample
-    }
-    for (const arm of arms) arm.sampleMs = []
     result.order = []
     result.samplesBalanced = config.samples % williamsRows(arms.length).length === 0
-    round = 0
-    for (const order of balancedOrders(arms.length, config.samples, random)) {
-      round++
-      result.order.push(order.map((index) => arms[index].label).join(''))
-      for (const index of order) {
-        const arm = arms[index]
-        beat(`${arm.key} sample ${round}`)
-        const run = asynchronous ? await timed(arm, arm.iterationsPerSample) : timed(arm, arm.iterationsPerSample)
-        if (!(run.elapsed > 0 && Number.isFinite(run.elapsed))) throw Error(`${arm.key} sample below timer resolution`)
-        arm.sampleMs.push(run.elapsed)
-        if (!(await verify(arm, run.kept, 'sample', round))) return finish({ ...result, status: 'output-mismatch' }, arms)
+    let sequence = 0
+    for (const [phase, rounds] of [['warmup', config.warmups], ['sample', config.samples]]) {
+      const orders = balancedOrders(arms.length, rounds, random)
+      for (const [offset, order] of orders.entries()) {
+        const round = offset + 1
+        if (phase === 'sample') result.order.push(order.map(index => arms[index].label).join(''))
+        const pick = plan?.selected[sequence] ?? 0
+        if (!Number.isInteger(pick) || pick < 0 || pick >= iterations) throw Error('Invalid oracle output pick')
+        if (variantModule) {
+          for (const i of new Set([pick, iterations - 1])) {
+            const k = kOf(sequence * iterations + i)
+            if (await digestText(inputText(makeInput(k))) !== plan.expected[k]?.inputDigest) throw Error('Variant input mismatch at ' + k)
+          }
+        }
+        const batch = []
+        for (const index of order) {
+          const arm = arms[index]
+          beat(`${arm.key} ${phase} ${round}`)
+          const run = asynchronous ? await timedAsync(arm, iterations, pick) : timedSync(arm, iterations, pick)
+          if (phase === 'sample') {
+            if (!(run.elapsed > 0 && Number.isFinite(run.elapsed))) throw Error(`${arm.key} sample below timer resolution`)
+            arm.sampleMs.push(run.elapsed)
+          }
+          batch.push([arm, run.kept])
+        }
+        for (const [arm, kept] of batch) {
+          for (const [which, value, k] of pick === iterations - 1 ? kept.slice(1) : kept) {
+            if (!(await verify(arm, value, k, phase, round, which))) return finish({ ...result, status: 'output-mismatch' }, arms)
+          }
+        }
+        sequence++
+        await pause()
       }
-      await pause()
+    }
+    if (variantModule) {
+      for (const [index, arm] of arms.entries()) {
+        const k = kOf(sequence * iterations + index)
+        beat(arm.key + ' disjoint variant', true)
+        const input = makeInput(k)
+        if (await digestText(inputText(input)) !== plan.expected[k]?.inputDigest) throw Error('Challenge input mismatch at ' + k)
+        let value = arm.run(input)
+        if (contract(arm, value)) value = await value
+        if (!(await verify(arm, value, k, 'challenge', 1, 'disjoint call'))) return finish({ ...result, status: 'output-mismatch' }, arms)
+        arm.challengeVariant = k
+      }
     }
     for (const arm of arms) {
       arm.finalChecksum = (await checksum(arm)).digest
@@ -425,10 +407,11 @@ export async function runCell(config, hooks = {}) {
     // was too noisy to read.
     const aaRange = Array.isArray(config.aaRange) && config.aaRange.length === 2 ? config.aaRange : [0.85, 1.18]
     result.aaRange = aaRange
-    const aa = result.comparisons.find((comparison) => comparison.name === 'A/A')
-    if (aa && !(aa.p50 >= aaRange[0] && aa.p50 <= aaRange[1])) {
+    const aa = result.comparisons.find(comparison => comparison.name.endsWith('A/A') &&
+      !(comparison.p50 >= aaRange[0] && comparison.p50 <= aaRange[1]))
+    if (aa) {
       result.status = 'aa-out-of-range'
-      result.aaOutOfRange = { p50: aa.p50, range: aaRange }
+      result.aaOutOfRange = { name: aa.name, p50: aa.p50, range: aaRange }
       delete result.comparisons
     }
   } catch (error) {

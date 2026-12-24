@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "tanstack-table",
+  "language": "melange",
+  "entry": "src/index.ml",
+  "boundary": "A shared OCaml core reads the input through Host, whose Js.t object type reads it in place with no conversion; each step becomes a JSON value, a plain JS array of strings, numbers and arrays."
+}

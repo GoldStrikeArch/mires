@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "yjs",
+  "language": "rescript",
+  "entry": "src/Index.res",
+  "boundary": "The input record is the corpus object itself (no conversion); the result is a JS array of rows, and an untagged value of the document is the JS value itself."
+}

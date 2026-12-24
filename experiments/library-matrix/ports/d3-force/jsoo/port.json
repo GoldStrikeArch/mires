@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "d3-force",
+  "language": "jsoo",
+  "entry": "src/main.ml",
+  "boundary": "The input is read in place through a class type; the result is a JS array of numbers built from an OCaml float array."
+}

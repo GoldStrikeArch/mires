@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "library": "yjs",
+  "language": "scalajs",
+  "boundary": "The input is read in place through an @js.native facade (Ints and a Boolean); the result is a js.Array of rows of numbers and, with detail, of strings, entries and values. Updates stay Uint8Arrays inside the program."
+}

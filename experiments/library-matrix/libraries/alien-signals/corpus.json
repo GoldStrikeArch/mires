@@ -1,0 +1,214 @@
+{
+ "schema": 1,
+ "library": "alien-signals",
+ "cases": [
+  {
+   "id": "one-signal",
+   "note": "a single source and effect",
+   "input": {
+    "seed": 1,
+    "salt": 0,
+    "width": 1,
+    "layers": 0,
+    "scopes": 1,
+    "effects": 1,
+    "steps": 10,
+    "writes": 2,
+    "churn": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "no-effects",
+   "note": "computeds are only read at the end",
+   "input": {
+    "seed": 1,
+    "salt": 0,
+    "width": 8,
+    "layers": 4,
+    "scopes": 0,
+    "effects": 4,
+    "steps": 10,
+    "writes": 2,
+    "churn": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "no-computeds",
+   "note": "effects read signals directly",
+   "input": {
+    "seed": 1,
+    "salt": 0,
+    "width": 8,
+    "layers": 0,
+    "scopes": 1,
+    "effects": 4,
+    "steps": 10,
+    "writes": 2,
+    "churn": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "diamond",
+   "note": "narrow deep graph",
+   "input": {
+    "seed": 2,
+    "salt": 0,
+    "width": 2,
+    "layers": 12,
+    "scopes": 1,
+    "effects": 4,
+    "steps": 30,
+    "writes": 2,
+    "churn": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "deep",
+   "note": "long chains",
+   "input": {
+    "seed": 3,
+    "salt": 0,
+    "width": 3,
+    "layers": 150,
+    "scopes": 1,
+    "effects": 4,
+    "steps": 10,
+    "writes": 2,
+    "churn": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "wide",
+   "note": "many subscribers",
+   "input": {
+    "seed": 4,
+    "salt": 0,
+    "width": 60,
+    "layers": 2,
+    "scopes": 4,
+    "effects": 16,
+    "steps": 30,
+    "writes": 5,
+    "churn": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "churn",
+   "note": "scopes disposed and created again",
+   "input": {
+    "seed": 5,
+    "salt": 0,
+    "width": 20,
+    "layers": 5,
+    "scopes": 6,
+    "effects": 8,
+    "steps": 60,
+    "writes": 3,
+    "churn": 1,
+    "detail": true
+   }
+  },
+  {
+   "id": "batch-heavy",
+   "note": "the same sources written repeatedly in a batch",
+   "input": {
+    "seed": 6,
+    "salt": 0,
+    "width": 5,
+    "layers": 6,
+    "scopes": 2,
+    "effects": 4,
+    "steps": 30,
+    "writes": 40,
+    "churn": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "no-batch",
+   "note": "only unbatched writes",
+   "input": {
+    "seed": 7,
+    "salt": 0,
+    "width": 12,
+    "layers": 5,
+    "scopes": 3,
+    "effects": 4,
+    "steps": 40,
+    "writes": 0,
+    "churn": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "salted",
+   "note": "shifted values, wrapping past 2^31",
+   "input": {
+    "seed": 8,
+    "salt": 120000000,
+    "width": 16,
+    "layers": 8,
+    "scopes": 3,
+    "effects": 8,
+    "steps": 40,
+    "writes": 4,
+    "churn": 7,
+    "detail": true
+   }
+  },
+  {
+   "id": "bench-small",
+   "note": "50 x 10 graph",
+   "input": {
+    "seed": 21,
+    "salt": 0,
+    "width": 50,
+    "layers": 10,
+    "scopes": 5,
+    "effects": 10,
+    "steps": 60,
+    "writes": 3,
+    "churn": 10,
+    "detail": false
+   }
+  },
+  {
+   "id": "bench-medium",
+   "note": "200 x 20 graph",
+   "input": {
+    "seed": 22,
+    "salt": 0,
+    "width": 200,
+    "layers": 20,
+    "scopes": 20,
+    "effects": 10,
+    "steps": 200,
+    "writes": 3,
+    "churn": 10,
+    "detail": false
+   }
+  },
+  {
+   "id": "bench-large",
+   "note": "2,000 x 25 graph",
+   "input": {
+    "seed": 23,
+    "salt": 0,
+    "width": 2000,
+    "layers": 25,
+    "scopes": 100,
+    "effects": 20,
+    "steps": 20,
+    "writes": 10,
+    "churn": 5,
+    "detail": false
+   }
+  }
+ ]
+}

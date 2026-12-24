@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "library": "yjs",
+  "language": "rust",
+  "entry": "src/lib.rs",
+  "crateName": "matrix_yjs",
+  "boundary": "Reads the parameters through mires-js as numbers and a bool and returns a JS array of rows of numbers and, with detail, of strings, entries and values. Updates stay Vec<u8> (Uint8Array) inside the program."
+}

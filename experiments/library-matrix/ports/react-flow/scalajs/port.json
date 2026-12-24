@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "react-flow",
+  "language": "scalajs",
+  "react": true,
+  "boundary": "Native facades import React and react-dom and view the DOM, Map and Set; Scala nodes, edges and stores pass through React as they are, and the output rows are js.Arrays."
+}

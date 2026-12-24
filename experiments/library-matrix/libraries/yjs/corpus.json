@@ -1,0 +1,149 @@
+{
+ "schema": 1,
+ "library": "yjs",
+ "cases": [
+  {
+   "id": "empty",
+   "note": "no edits",
+   "input": {
+    "seed": 1,
+    "salt": 0,
+    "peers": 2,
+    "edits": 0,
+    "syncEvery": 5,
+    "keys": 6,
+    "detail": true
+   }
+  },
+  {
+   "id": "one-peer",
+   "note": "a single author",
+   "input": {
+    "seed": 1,
+    "salt": 0,
+    "peers": 1,
+    "edits": 60,
+    "syncEvery": 5,
+    "keys": 6,
+    "detail": true
+   }
+  },
+  {
+   "id": "first-edits",
+   "note": "two authors",
+   "input": {
+    "seed": 1,
+    "salt": 0,
+    "peers": 2,
+    "edits": 20,
+    "syncEvery": 5,
+    "keys": 6,
+    "detail": true
+   }
+  },
+  {
+   "id": "concurrent",
+   "note": "authors rarely sync",
+   "input": {
+    "seed": 2,
+    "salt": 0,
+    "peers": 3,
+    "edits": 120,
+    "syncEvery": 40,
+    "keys": 6,
+    "detail": true
+   }
+  },
+  {
+   "id": "chatty",
+   "note": "authors sync after every edit",
+   "input": {
+    "seed": 3,
+    "salt": 0,
+    "peers": 3,
+    "edits": 120,
+    "syncEvery": 1,
+    "keys": 6,
+    "detail": true
+   }
+  },
+  {
+   "id": "map-conflicts",
+   "note": "many writes to two keys",
+   "input": {
+    "seed": 4,
+    "salt": 0,
+    "peers": 4,
+    "edits": 200,
+    "syncEvery": 12,
+    "keys": 2,
+    "detail": true
+   }
+  },
+  {
+   "id": "long",
+   "note": "a longer session",
+   "input": {
+    "seed": 5,
+    "salt": 0,
+    "peers": 3,
+    "edits": 800,
+    "syncEvery": 10,
+    "keys": 20,
+    "detail": true
+   }
+  },
+  {
+   "id": "salted",
+   "note": "other text and values",
+   "input": {
+    "seed": 6,
+    "salt": 40,
+    "peers": 4,
+    "edits": 400,
+    "syncEvery": 7,
+    "keys": 6,
+    "detail": true
+   }
+  },
+  {
+   "id": "bench-small",
+   "note": "2 authors, 500 edits",
+   "input": {
+    "seed": 51,
+    "salt": 0,
+    "peers": 2,
+    "edits": 500,
+    "syncEvery": 10,
+    "keys": 20,
+    "detail": false
+   }
+  },
+  {
+   "id": "bench-medium",
+   "note": "3 authors, 5,000 edits",
+   "input": {
+    "seed": 52,
+    "salt": 0,
+    "peers": 3,
+    "edits": 5000,
+    "syncEvery": 20,
+    "keys": 50,
+    "detail": false
+   }
+  },
+  {
+   "id": "bench-large",
+   "note": "4 authors, 20,000 edits",
+   "input": {
+    "seed": 53,
+    "salt": 0,
+    "peers": 4,
+    "edits": 20000,
+    "syncEvery": 50,
+    "keys": 200,
+    "detail": false
+   }
+  }
+ ]
+}

@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "tanstack-table",
+  "language": "dart",
+  "entry": "src/main.dart",
+  "boundary": "The input is read in place through a dart:js_interop extension type; each step is a Dart list of strings, numbers and lists that becomes a JSArray."
+}

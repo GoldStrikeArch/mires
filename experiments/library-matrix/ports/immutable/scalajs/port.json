@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "library": "immutable",
+  "language": "scalajs",
+  "boundary": "The input is read in place through a @js.native facade; keys are Scala Strings (JS strings) or Ints, and the result is a js.Array of js.Array[Int]."
+}

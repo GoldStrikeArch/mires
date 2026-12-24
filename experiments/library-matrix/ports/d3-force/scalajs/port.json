@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "library": "d3-force",
+  "language": "scalajs",
+  "boundary": "The input is read in place through a @js.native facade; the result is a js.Array of numbers."
+}

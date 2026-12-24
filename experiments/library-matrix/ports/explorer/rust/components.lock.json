@@ -6,41 +6,41 @@
     "experiments/library-matrix/tools/lib/composite.mjs": "70eeef486c1ea013dff81b7bb3cbd8f833864c47b25133a7f7a397f18c19b991"
   },
   "sources": {
-    "idb": "a0aa9d5f95f83e238601b5a45349e415ec59b262a3cc6d1b0b451e0eaad60b91",
-    "minisearch": "856eed02cf0f5b0dcdb089e6b2d27b05e080d2aa02e22e19da4bb07f8d208533",
-    "marked": "535451551fb7104707ae08e48d6068b233e1239a8f09e9a580545eb08baf133c",
-    "fflate": "b5d3b27b5450dd3cad68a7046af145ad71bf20cf57fa29b1a2b06c35c01fe5d8",
-    "uplot": "62d938c59efa2ac208683a478f4f73a571692a0f757c47978c7311295260749d"
+    "idb": "f7591bd92259f9c310dd1c3690c80c21605292748cd35b4a1f87f61a5100a1a1",
+    "minisearch": "1ef071c5b4094d9ed3c80213bbbc7c8306f386d62879403f3b5504d17152e00e",
+    "marked": "7e6ed93c3b515e6e884e9c4b96104301ce004b4989b5f21a47b75b64b68bf6e8",
+    "fflate": "b93f58cb8727236013689d9391a84a05b160aae3d697a5563074ec69c05430b8",
+    "uplot": "2c49b6ac0838a790294900a2aabd840ce149faf23aec53f905ab13cf46549a67"
   },
   "toolchain": {
     "compiler": "cargo-mires",
-    "backend": "8abd0612665a05eea5b3bf4f8dd164d9d64bdea35a61b5a3ec9ae58f82ed2c77",
-    "linker": "72d8894a0a4bd9797b06e27e494d258ff5d13200aa964d56b1bd5cff2a557c98",
-    "cli": "96e49958d56fa35a664cdaf0d3db3187105de66b5993c8fe167f86f268f5f826",
+    "backend": "05f3d42505e98c53c4b77e8a83b480b8e5848c60ed9ac22d6cf5d49754102daa",
+    "linker": "e8908be8afa46971f310358a74608e767f3cf8ea6924eef830e00aea09ddc4a2",
+    "cli": "5d2f008781653cd967a0ed50fe1df84205062e82a94e0365e5e6e4e4509fa590",
     "rustc": "rustc 1.102.0-nightly (a27f10be2 2026-12-13)",
     "rollup": "3.30.0",
     "terser": "5.31.6"
   },
   "artifacts": {
     "idb": {
-      "readable": "3fbb4620810f4828dd5f74b4ee13b8c57e26651baf79e531cc817d97331c2861",
-      "production": "661725ddadd09094012989da54736af912c26503a33d3550af3d0d18f5a5e1e3"
+      "readable": "ee6b17dafe400ae10808154f7d6cf51cf214a91ed292a86612b7bc6035e00290",
+      "production": "1a84b130f11a59380641726dac6a303c4d4b2a1c4bf6d218e22f619864a071d7"
     },
     "minisearch": {
-      "readable": "06d96c6f63485b60214d565ec992d1872f49bb059c73dbb3448ea18a8d393119",
-      "production": "330f934fa7e8f0dde23ce1cfa37be51a28418d9cb7748432c201938841d3e2cf"
+      "readable": "0a8b56f8d9a6916543ae2fd2f5aa798f9b2940bb0a890eb712ad241de769cb25",
+      "production": "e81eadb74e554f7d30fe0fb899e71d6ca30af14b3c10058ec1619fdea803e095"
     },
     "marked": {
-      "readable": "6897bb1069b05e50ae2d1594acb644193c619e49b324e2c6a87586a5ba0e7588",
-      "production": "809687763961dafecee900104b7377a7b698fc1ea6767780017b213ee346c577"
+      "readable": "b38c63e0aa17ae24a9ab21501796fea47f46a2f75422f680d5f3cc0f4c493d43",
+      "production": "f584936e34896fd6cddfe1c1670245770ae04a43d29be340ebc1302b6efaf1b8"
     },
     "fflate": {
-      "readable": "7c98336c41dc91531fb4324e745380c3489a4f418739eb0bd5ce9784472dddee",
-      "production": "3e4a3204ba896ecfe8fbc078022da89bfb6d47f37e5f0f4a5739dfed910ba1f8"
+      "readable": "898c1b192e8e0034fb71df1e99f550114d14d77b79853a991a2d587e177c0126",
+      "production": "2f8f992fa4a5f784ca2bd4afb18e345a3baef12f49aefaee97e7107360e82e28"
     },
     "uplot": {
-      "readable": "d3984f2794aa22810639a51f640c5428f5105a80e0166cf69d05226fd13660ab",
-      "production": "5c801fc521a503d04de214fdf2e1748cb25f85d9277e49016c1c8fe0f17b31b4"
+      "readable": "49af1404d4a10a36f6362143c0ef9b497223629ecd85adb8f1194b609bd32fcf",
+      "production": "09dde3b5cf11c6564847da99941ffd1d032b81302c0713d678c4ddb6eaac399b"
     }
   }
 }

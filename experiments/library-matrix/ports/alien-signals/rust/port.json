@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "library": "alien-signals",
+  "language": "rust",
+  "entry": "src/lib.rs",
+  "crateName": "matrix_alien_signals",
+  "boundary": "run(input: JsValue): Reflect.get reads the int and bool fields once into a Rust struct; the driver's Vec<Vec<i32>> is copied into plain JS arrays."
+}

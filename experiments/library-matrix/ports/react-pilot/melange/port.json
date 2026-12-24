@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "library": "react-pilot",
+  "language": "melange",
+  "react": true,
+  "entry": "src/index.ml",
+  "boundary": "Melange externals bind React, react-dom and the DOM; the output rows are JS arrays."
+}

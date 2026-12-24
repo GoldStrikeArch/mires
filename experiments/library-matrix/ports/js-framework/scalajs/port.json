@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "js-framework",
+  "language": "scalajs",
+  "react": true,
+  "boundary": "Native facades import React and react-dom and view the DOM; the output rows are js.Arrays."
+}

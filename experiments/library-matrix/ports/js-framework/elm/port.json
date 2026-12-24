@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "library": "js-framework",
+  "language": "elm",
+  "react": true,
+  "main": "src/Main.elm",
+  "host": "js/index.js",
+  "boundary": "Elm owns the state, the generator, the reducer and the row values; a port carries all rows and the selection to the JS host after every action, and the host's four React components send actions back."
+}

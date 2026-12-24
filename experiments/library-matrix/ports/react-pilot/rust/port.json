@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "library": "react-pilot",
+  "language": "rust",
+  "react": true,
+  "entry": "src/lib.rs",
+  "crateName": "matrix_react_pilot",
+  "dependencies": { "mires-react": "workspace:ecosystem/mires-react", "mires-web": "workspace:ecosystem/mires-web" },
+  "boundary": "mires-react components and hooks render through the bundled React; mires-web drives the page, and the rows return as JS arrays."
+}

@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "library": "rbush",
+  "language": "kotlin",
+  "boundary": "The input is read in place through an external interface (Ints and Doubles); the result is an Array<Array<Any>>, a JS array of rows of numbers and booleans."
+}

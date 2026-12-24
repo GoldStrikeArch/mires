@@ -178,6 +178,40 @@ export async function nodeResolvePlugin() {
   return nodeResolve({ browser: true, exportConditions: ['browser', 'import', 'default'] })
 }
 
+// React ports (port.json `"react": true`). Every port bundles the same production React, the module
+// tools/prepare-references.mjs builds from the pinned packages and the JS reference imports too.
+// Families that emit ES imports import `react`, `react-dom`, `react-dom/client`,
+// `react/jsx-runtime` or `react/compiler-runtime`; the others read
+// globalThis.__matrixReact = { React, ReactDOM, ReactDOMClient, JsxRuntime } while the program
+// starts, before the facade deletes it.
+const reactViews = resolve(harnessRoot, 'node_modules/react-dom/matrix')
+export const isReactModule = (id) => id.includes('/react-dom/matrix')
+export function reactPlugin() {
+  return {
+    name: 'matrix-react',
+    resolveId(id) {
+      return /^react(-dom)?(\/|$)/.test(id) ? resolve(reactViews, `${id.replace('/', '--')}.mjs`) : null
+    },
+  }
+}
+
+export async function linkReact(port, code, { global = false } = {}) {
+  if (!port.manifest.react) return code
+  const source = resolve(port.workDir, 'react-program.mjs')
+  const start = resolve(port.workDir, 'react-global.mjs')
+  const entry = resolve(port.workDir, 'react-entry.mjs')
+  writeFileSync(source, code)
+  writeFileSync(start, `import { React, ReactDOM, ReactDOMClient, JsxRuntime } from ${JSON.stringify(resolve(reactViews, '../matrix-entry.mjs'))}
+globalThis.__matrixReact = { React, ReactDOM, ReactDOMClient, JsxRuntime }
+`)
+  writeFileSync(entry, `${global ? `import ${JSON.stringify(start)}\n` : ''}import { run } from ${JSON.stringify(source)}
+${global ? 'delete globalThis.__matrixReact\n' : ''}export { run }
+`)
+  const bundle = await rollupBundle(entry, { plugins: [reactPlugin()] })
+  if (bundle.warnings.length) throw new Error(`Rollup warnings:\n${bundle.warnings.join('\n')}`)
+  return bundle.code
+}
+
 // Facade for families whose program publishes its exports object on globalThis.__matrixExports
 // during start-up (dart2js, js_of_ocaml). `prefix` and `suffix` wrap the program text (a function
 // binding environment names, for instance); the facade itself only loads and re-exports.

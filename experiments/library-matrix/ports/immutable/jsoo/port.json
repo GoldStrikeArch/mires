@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "immutable",
+  "language": "jsoo",
+  "entry": "src/main.ml",
+  "boundary": "A shared OCaml core reads the input through Host, whose class type reads it in place; keys are OCaml strings (JS strings at run time) or ints, and the result is a JS array of JS arrays."
+}

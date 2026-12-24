@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "rbush",
+  "language": "melange",
+  "entry": "src/index.ml",
+  "boundary": "The input is read in place through a Js.t object type (no conversion); the result is a JS array of rows of numbers and booleans."
+}

@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "library": "react-flow",
+  "language": "rescript",
+  "react": true,
+  "entry": "src/Index.res",
+  "boundary": "@rescript/react components render through the bundled React; externals drive the page, and the output rows are JS arrays."
+}

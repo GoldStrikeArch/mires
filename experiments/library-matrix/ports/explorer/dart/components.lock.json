@@ -6,14 +6,14 @@
     "experiments/library-matrix/tools/lib/composite.mjs": "70eeef486c1ea013dff81b7bb3cbd8f833864c47b25133a7f7a397f18c19b991"
   },
   "sources": {
-    "idb": "2bc16e8508eeeb41d7e23ee432217fcc0ed94ce3b86aa47a200b305159d27ee5",
-    "minisearch": "bacedde99924feefe513813581dec2544819e4d85dea6f82d97aa2f046abb808",
-    "marked": "e2b93cf4ce7faac9c84faec7867466346e007730ad5011364adfb5dfad6872a0",
-    "fflate": "9223e98382641f5f879b377887053f870e4a2fb62696e34134dee8b8aa5fcf4d",
-    "uplot": "fa5b77cc7b6cd33c05b972a66498ad7dc390a24a5351fa6e80d0c7cf6d9c063e"
+    "idb": "dd60082856077816f77e60e95b2fb4db9f042a9e787d529342f7a18118d44948",
+    "minisearch": "473bbbd744ea80f3b7fc34c25879c9d96d12cd9357910bfc7ee5451649167017",
+    "marked": "e33695cf9a2017b34f08857ffb1c2f7fea55e7710a9a08ecaedd9fb4182a16cb",
+    "fflate": "cad52e14ac715b6d92e2521cb51efe7c34d21ae06cbee18699fba9ad88a17aa9",
+    "uplot": "98fadbb18d4d3f503d2b4e98d44a083b0f9e8bda524c42502a34a8e8acfa93a0"
   },
   "toolchain": {
-    "dart": "Dart SDK version: 3.14.4 (stable) (Tue Dec 15 00:00:34 2026 -0800) on \"macos_arm64\"",
+    "dart": "Dart SDK version: 3.14.5 (stable) (Tue Dec 22 00:00:35 2026 -0800) on \"macos_arm64\"",
     "terser": "5.31.6"
   },
   "artifacts": {

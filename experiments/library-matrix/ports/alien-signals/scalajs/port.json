@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "library": "alien-signals",
+  "language": "scalajs",
+  "boundary": "The input is read in place through a @js.native facade (Ints and a Boolean); the result is a js.Array of js.Array[Int]. Exported with @JSExportTopLevel as a native ES module export."
+}

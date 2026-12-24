@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "library": "react-flow",
+  "language": "dart",
+  "react": true,
+  "entry": "src/main.dart",
+  "boundary": "dart:js_interop extension types view the React object the facade provides and the DOM; Dart nodes, edges and stores cross React as external references, and the output rows are JS arrays."
+}

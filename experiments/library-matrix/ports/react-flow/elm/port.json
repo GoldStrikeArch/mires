@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "library": "react-flow",
+  "language": "elm",
+  "react": true,
+  "main": "src/Main.elm",
+  "host": "js/index.js",
+  "boundary": "Elm owns the stores' data, the system functions, the application's nodes and edges and the driver's choices; the JS host holds the React components, their subscriptions and the DOM, and asks Elm through one pair of ports."
+}

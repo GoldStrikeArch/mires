@@ -9,12 +9,13 @@
 // define `run`. The builder generates rescript.json and package.json in the work directory.
 
 import {
-  existsSync, main, openPort, packageVersion, resolve, rollupBundle, nodeResolvePlugin, rootModules, run, stageSources,
+  cpSync, existsSync, harnessRoot, isReactModule, main, openPort, packageVersion, reactPlugin, resolve, rollupBundle, nodeResolvePlugin, rootModules, run, stageSources,
   terser, commonTerserOptions, versionOf, writeBuildInfo, writeDist, writeFileSync, relative,
 } from '../common.mjs'
 
 await main(async () => {
   const port = openPort('rescript')
+  const react = port.manifest.react === true
   const entry = port.manifest.entry || 'src/Index.res'
   const stage = stageSources(port)
   const name = `matrix-${port.library}-rescript`
@@ -24,22 +25,26 @@ await main(async () => {
     sources: [{ dir: 'src', subdirs: true }],
     'package-specs': { module: 'esmodule', 'in-source': false },
     suffix: '.res.mjs',
+    ...(react ? { jsx: { version: 4 }, dependencies: ['@rescript/react'] } : {}),
     ...(port.manifest.rescript || {}),
   }, null, 2)}\n`)
 
+  // The bindings package is compiled with the port, in the port's own copy.
+  if (react) cpSync(resolve(harnessRoot, 'node_modules/@rescript/react'), resolve(stage, 'node_modules/@rescript/react'), { recursive: true })
   const compiler = resolve(rootModules, '.bin/rescript')
   run(compiler, [], { cwd: stage })
   const emitted = resolve(stage, 'lib/es6', entry.replace(/\.res$/, '.res.mjs'))
   if (!existsSync(emitted)) throw new Error(`ReScript emit missing: ${emitted}`)
 
-  const bundle = await rollupBundle(emitted, { plugins: [await nodeResolvePlugin()] })
+  const bundle = await rollupBundle(emitted, { plugins: [...(react ? [reactPlugin()] : []), await nodeResolvePlugin()] })
   if (bundle.warnings.length) throw new Error(`Rollup warnings:\n${bundle.warnings.join('\n')}`)
   const min = await terser(bundle.code, commonTerserOptions())
 
   let program = 0
   let runtime = 0
   for (const [id, bytes] of Object.entries(bundle.modules)) {
-    if (id.includes('/node_modules/@rescript/runtime/')) runtime += bytes
+    if (isReactModule(id)) continue
+    if (id.includes('/node_modules/@rescript/')) runtime += bytes
     else program += bytes
   }
   await writeDist(port, {

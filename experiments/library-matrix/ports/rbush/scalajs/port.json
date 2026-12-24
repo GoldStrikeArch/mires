@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "library": "rbush",
+  "language": "scalajs",
+  "boundary": "The input is read in place through an @js.native facade (Ints and Doubles); the result is a js.Array of rows of numbers and booleans."
+}

@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "library": "js-framework",
+  "language": "jsoo",
+  "react": true,
+  "entry": "src/main.ml",
+  "boundary": "Js.Unsafe binds the React object the facade provides and the DOM; the output rows are JS arrays."
+}

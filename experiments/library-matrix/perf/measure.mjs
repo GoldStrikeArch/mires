@@ -1,7 +1,7 @@
-import { execFileSync, fork } from 'node:child_process'
+import { fork } from 'node:child_process'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { digestText, inputText, stringifyPreservingNegZero } from '../tools/lib/canonical.mjs'
+import { runPlannedNodeCell } from '../tools/lib/planned-node-cell.mjs'
 import { balancedOrders, mulberry32 } from '../tools/lib/protocol.mjs'
 import { harnessRoot } from '../tools/lib/registry.mjs'
 import { invoke } from '../stress/ipc.mjs'
@@ -23,15 +23,12 @@ export async function standard(spec, seed, attempt = 0) {
   const config = {
     library: spec.id, case: spec.name, port: 'rust', design: 'regression', arms,
     output: spec.output, input: spec.input, seed, samples, warmups, minSampleMs, baseIterations,
-    expectedInputSha256: await digestText(inputText(spec.input)), expectedChecksum: spec.checksum,
+    expectedChecksum: spec.checksum, expectedChecksumSource: 'matrix check receipt',
     normalisationUrl: spec.normalisation && url(spec.normalisation), variantUrl: spec.variant && url(spec.variant),
   }
-  const raw = execFileSync(process.execPath, [resolve(harnessRoot, 'tools/bench-cell.mjs')], {
-    input: stringifyPreservingNegZero(config), timeout: 300000, stdio: ['pipe', 'pipe', 'pipe'],
-    maxBuffer: 16 * 1024 * 1024,
-  })
-  const record = JSON.parse(raw)
-  if (record.status !== 'ok' || !record.samplesBalanced || !record.checksumsAgree ||
+  // Framework kernels have no JS control. Use the pinned build for their calibration.
+  const record = await runPlannedNodeCell(config, spec.files.npm ? 'npm' : 'baseline')
+  if (record.status !== 'ok' || !record.samplesBalanced || !record.checksumsAgree || !record.checksumMatchesExpected ||
       !record.deterministic || !record.inputVerified) throw Error(spec.name + ': ' + JSON.stringify(record))
   const times = Object.fromEntries(record.arms.map(a => [a.key, a.sampleMs.map(v => v / a.iterationsPerSample)]))
   return { times, record }

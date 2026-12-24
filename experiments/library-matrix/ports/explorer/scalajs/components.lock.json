@@ -6,11 +6,11 @@
     "experiments/library-matrix/tools/lib/composite.mjs": "70eeef486c1ea013dff81b7bb3cbd8f833864c47b25133a7f7a397f18c19b991"
   },
   "sources": {
-    "idb": "58ed1311b0f0a6a9d8a50ddabc4fb4061bb612c523d64f9280364032b1a79c3f",
-    "minisearch": "bf7b38fc6bab0c27b31f5888e95fd8844973503e6b41c4de7418030aa92da288",
-    "marked": "9f1dbc6bbea3dee18e6e81a6d189c259a85d62fd50a1f1410b443048d27fc4ef",
-    "fflate": "9475508a3f34dab9650d148f337b2636811f1535adc42430d5b58cc504c76ca8",
-    "uplot": "6323e26a79dc62853f651b45a37caf56be36e82a912250658221ed08cd33f66e"
+    "idb": "536460438b93aefb631b7a01cfef73059aff2029c718f6c717ec3f9ce31e1ff1",
+    "minisearch": "5024a82c23454e209f0f5e4d30c912c0bd3a709a036696e2838d9cad18d3806f",
+    "marked": "f8b704482eaa68e1baec75dea1eac5e5079a78ac222f58fffe651070af85ffea",
+    "fflate": "1969254503d0bb7835ac05c79069f13df4c1081321cb28ebb5994058a45b269c",
+    "uplot": "d07c40a07bd53366f0c48f1ef544ff9cd24c9de867fdefd3bafd58150deacfb6"
   },
   "toolchain": {
     "scalaCli": "Scala CLI version: 1.20.0 | Scala version (default): 3.10.1",

@@ -1,0 +1,141 @@
+{
+ "schema": 1,
+ "library": "tanstack-virtual",
+ "cases": [
+  {
+   "id": "mount",
+   "note": "no user actions",
+   "input": {
+    "seed": 1,
+    "salt": 0,
+    "count": 200,
+    "chunk": 50,
+    "grows": 2,
+    "height": 600,
+    "overscan": 5,
+    "steps": 0,
+    "detail": true
+   }
+  },
+  {
+   "id": "short",
+   "note": "a few actions",
+   "input": {
+    "seed": 1,
+    "salt": 0,
+    "count": 200,
+    "chunk": 50,
+    "grows": 2,
+    "height": 600,
+    "overscan": 5,
+    "steps": 6,
+    "detail": true
+   }
+  },
+  {
+   "id": "actions",
+   "note": "every action, no overscan",
+   "input": {
+    "seed": 2,
+    "salt": 0,
+    "count": 200,
+    "chunk": 50,
+    "grows": 2,
+    "height": 300,
+    "overscan": 0,
+    "steps": 30,
+    "detail": true
+   }
+  },
+  {
+   "id": "growing",
+   "note": "many small chunks",
+   "input": {
+    "seed": 3,
+    "salt": 0,
+    "count": 60,
+    "chunk": 5,
+    "grows": 20,
+    "height": 250,
+    "overscan": 2,
+    "steps": 60,
+    "detail": true
+   }
+  },
+  {
+   "id": "tall",
+   "note": "a tall window with a large overscan",
+   "input": {
+    "seed": 4,
+    "salt": 0,
+    "count": 400,
+    "chunk": 50,
+    "grows": 2,
+    "height": 900,
+    "overscan": 20,
+    "steps": 20,
+    "detail": true
+   }
+  },
+  {
+   "id": "salted",
+   "note": "other row sizes",
+   "input": {
+    "seed": 5,
+    "salt": 77,
+    "count": 1000,
+    "chunk": 50,
+    "grows": 2,
+    "height": 600,
+    "overscan": 3,
+    "steps": 40,
+    "detail": true
+   }
+  },
+  {
+   "id": "bench-small",
+   "note": "1,000 rows",
+   "input": {
+    "seed": 31,
+    "salt": 0,
+    "count": 1000,
+    "chunk": 100,
+    "grows": 5,
+    "height": 600,
+    "overscan": 5,
+    "steps": 100,
+    "detail": false
+   }
+  },
+  {
+   "id": "bench-medium",
+   "note": "20,000 rows",
+   "input": {
+    "seed": 32,
+    "salt": 0,
+    "count": 20000,
+    "chunk": 1000,
+    "grows": 10,
+    "height": 600,
+    "overscan": 5,
+    "steps": 300,
+    "detail": false
+   }
+  },
+  {
+   "id": "bench-large",
+   "note": "100,000 rows",
+   "input": {
+    "seed": 33,
+    "salt": 0,
+    "count": 100000,
+    "chunk": 5000,
+    "grows": 10,
+    "height": 600,
+    "overscan": 5,
+    "steps": 600,
+    "detail": false
+   }
+  }
+ ]
+}

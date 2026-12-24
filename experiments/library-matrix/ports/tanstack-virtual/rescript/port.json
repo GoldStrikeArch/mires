@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "library": "tanstack-virtual",
+  "language": "rescript",
+  "react": true,
+  "entry": "src/Index.res",
+  "boundary": "@rescript/react components render through the bundled React; externals reach the scroll element, its observers and timers, and the output rows are JS arrays."
+}

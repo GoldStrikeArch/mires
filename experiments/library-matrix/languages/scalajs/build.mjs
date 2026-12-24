@@ -13,7 +13,7 @@
 import { homedir } from 'node:os'
 
 import {
-  existsSync, main, openPort, packageVersion, readText, resolve, run, stageSources, stripSourceMapComment, terser,
+  existsSync, linkReact, main, openPort, packageVersion, readText, resolve, run, stageSources, stripSourceMapComment, terser,
   commonTerserOptions, versionOf, writeBuildInfo, writeDist, writeFileSync,
 } from '../common.mjs'
 
@@ -39,7 +39,7 @@ ${dependencies}`)
   for (const stale of [output, `${output}.map`]) if (existsSync(stale)) writeFileSync(stale, '')
   run('scala-cli', ['--power', 'package', stage, '--js', '--js-module-kind', 'es', '--js-mode', 'release', '-f', '-o', output],
     { cwd: stage, env })
-  const program = stripSourceMapComment(readText(output))
+  const program = await linkReact(port, stripSourceMapComment(readText(output)))
   if (!program.trim()) throw new Error(`scala-cli produced no release output: ${output}`)
   const min = await terser(program, commonTerserOptions())
   await writeDist(port, {

@@ -1,0 +1,5 @@
+{ "schema": 1, "library": "react-pilot", "cases": [
+  { "id": "small", "note": "three items", "input": { "count": 3, "clicks": 4 } },
+  { "id": "mount-only", "note": "no events", "input": { "count": 10, "clicks": 0 } },
+  { "id": "bench-list", "note": "300 items, 20 clicks", "input": { "count": 300, "clicks": 20 } }
+] }

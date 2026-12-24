@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "yjs",
+  "language": "jsoo",
+  "entry": "src/main.ml",
+  "boundary": "The input is read in place through a class type (numbers as OCaml ints); the result is a JS array of rows, and with `detail` the document's values are converted to JS values."
+}

@@ -1,0 +1,28 @@
+[package]
+name = "lane-fjadra"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+fjadra = "0.2.1"
+
+[target.'cfg(mires)'.dependencies]
+mires = { path = "../../../../mires" }
+
+[package.metadata.mires]
+format = "esm"
+runtime = "inline"
+dts = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(mires)'] }
+
+[profile.release]
+opt-level = 3
+codegen-units = 1

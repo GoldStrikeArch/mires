@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "alien-signals",
+  "language": "dart",
+  "entry": "src/main.dart",
+  "boundary": "The input is read through a dart:js_interop extension type (ints and a bool); the driver's List<List<int>> is copied into a JSArray of JSArrays. main() publishes run on globalThis.__matrixExports for the generated facade."
+}

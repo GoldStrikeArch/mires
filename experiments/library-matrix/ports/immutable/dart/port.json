@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "immutable",
+  "language": "dart",
+  "entry": "src/main.dart",
+  "boundary": "The input is read in place through a dart:js_interop extension type; keys are Dart strings (JS strings at run time) or ints, and the result is a JSArray of JSArrays of numbers."
+}

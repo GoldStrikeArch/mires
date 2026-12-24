@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "library": "tanstack-virtual",
+  "language": "melange",
+  "react": true,
+  "entry": "src/index.ml",
+  "boundary": "Melange externals bind React, react-dom, the scroll element, its observers and timers; the output rows are JS arrays."
+}

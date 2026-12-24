@@ -13,7 +13,7 @@
 // The port holds src/*.ml; the entry module (port.json `entry`, default src/index.ml) defines `run`.
 
 import {
-  existsSync, main, mkdirSync, nodeResolvePlugin, openPort, packageVersion, relative, resolve, rollupBundle, stageSources,
+  existsSync, isReactModule, main, mkdirSync, nodeResolvePlugin, openPort, packageVersion, reactPlugin, relative, resolve, rollupBundle, stageSources,
   terser, commonTerserOptions, writeBuildInfo, writeDist, writeFileSync,
 } from '../common.mjs'
 import { opamExec, opamRoot, opamSwitch, opamVersion, requireSwitch } from '../opam.mjs'
@@ -38,13 +38,14 @@ await main(async () => {
   const emitted = resolve(stage, '_build/default/src/out', entry.replace(/\.ml$/, '.js'))
   if (!existsSync(emitted)) throw new Error(`Melange emit missing: ${emitted}`)
 
-  const bundle = await rollupBundle(emitted, { plugins: [await nodeResolvePlugin()] })
+  const bundle = await rollupBundle(emitted, { plugins: [...(port.manifest.react ? [reactPlugin()] : []), await nodeResolvePlugin()] })
   if (bundle.warnings.length) throw new Error(`Rollup warnings:\n${bundle.warnings.join('\n')}`)
   const min = await terser(bundle.code, commonTerserOptions())
 
   let program = 0
   let runtime = 0
   for (const [id, bytes] of Object.entries(bundle.modules)) {
+    if (isReactModule(id)) continue
     if (id.includes('/node_modules/')) runtime += bytes
     else program += bytes
   }

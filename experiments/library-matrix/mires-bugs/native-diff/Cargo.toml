@@ -1,0 +1,14 @@
+[workspace]
+
+[package]
+name = "mires-native-diff"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dev-dependencies]
+miniz_oxide = "0.8.9"
+slab = "0.4.12"
+
+[lints.rust]
+unsafe_code = "deny"

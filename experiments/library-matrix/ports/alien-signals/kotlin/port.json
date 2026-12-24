@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "library": "alien-signals",
+  "language": "kotlin",
+  "boundary": "The input is read in place through an external interface (Ints and a Boolean); the result is an Array<Array<Int>>, a JS array of JS arrays. Exported with @JsExport as a native ES module export."
+}

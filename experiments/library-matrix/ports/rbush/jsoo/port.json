@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "rbush",
+  "language": "jsoo",
+  "entry": "src/main.ml",
+  "boundary": "The input is read in place through a class type (numbers as OCaml ints and floats); the result is a JS array of rows of numbers and booleans."
+}

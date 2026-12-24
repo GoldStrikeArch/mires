@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "library": "tanstack-virtual",
+  "language": "gopherjs",
+  "react": true,
+  "package": "./src",
+  "boundary": "GopherJS calls React, DOM observers and timers through the js package. MakeWrapper carries the virtualizer and props. Each render provides a fresh Go estimateSize closure. The result is a js.S array."
+}

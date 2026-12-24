@@ -6,11 +6,11 @@
     "experiments/library-matrix/tools/lib/composite.mjs": "70eeef486c1ea013dff81b7bb3cbd8f833864c47b25133a7f7a397f18c19b991"
   },
   "sources": {
-    "idb": "1e6eb01ee6b772ca52209c6c77a4ac21d8a0c6db9087558989e6b7b134e5d795",
-    "minisearch": "fc5a00326b67e7de046eb5cdf92a908ec8a9906312c4cb60d9af5a9474f36020",
-    "marked": "bd744626882f843159fa35d525f67ac96963d5fe7527a6ae67334b0c8fdbdc52",
-    "fflate": "3755a6533b54445fb2aeec047c5d2d146d7daa0cfebdd61956a5f1e7ce4a2293",
-    "uplot": "f7749835138af8884fda76e250b8ded5ebfc9479a8be09eef286867c726ff9ab"
+    "idb": "585bc793dc87ff15342096c2a223319a404b3c47cfceae036ff103a400010574",
+    "minisearch": "894e76b83d1aa1a8ba84812e8d5b23b76adfb2aa762e8bca52c3f3ac88d5fb96",
+    "marked": "084a920b4aa2f43ca80fe6d3760a2940f7d7395df5ec8f247e024644ebe8a1e9",
+    "fflate": "642c0c2443bb193c0ebab2eb432f6d5dd7402f042983fd662e79692b8671e24f",
+    "uplot": "77d11fbe09c5304aeb43e457bb455b58d23a39837eae61eea9d2e6bf59685cca"
   },
   "toolchain": {
     "elm": "0.19.2",

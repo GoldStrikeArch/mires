@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "library": "react-flow",
+  "language": "gopherjs",
+  "react": true,
+  "package": "./src",
+  "boundary": "GopherJS calls React and the DOM through the js package. Components read tagged fields on JS props. MakeWrapper preserves Go record identity in contexts, state and snapshots. The result is a js.S array."
+}

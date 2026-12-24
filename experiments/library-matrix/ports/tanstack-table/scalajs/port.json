@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "library": "tanstack-table",
+  "language": "scalajs",
+  "boundary": "The input is read in place through an @js.native facade; each step is a js.Array of strings, numbers and arrays."
+}

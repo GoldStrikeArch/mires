@@ -1,0 +1,244 @@
+{
+ "schema": 1,
+ "library": "dagre",
+ "cases": [
+  {
+   "id": "one",
+   "note": "a single node",
+   "input": {
+    "seed": 1,
+    "salt": 0,
+    "graphs": 1,
+    "nodes": 1,
+    "window": 4,
+    "dense": 30,
+    "labels": 20,
+    "rankdir": "TB",
+    "nodesep": 50,
+    "ranksep": 50,
+    "detail": true
+   }
+  },
+  {
+   "id": "two",
+   "note": "one edge",
+   "input": {
+    "seed": 1,
+    "salt": 0,
+    "graphs": 1,
+    "nodes": 2,
+    "window": 4,
+    "dense": 30,
+    "labels": 20,
+    "rankdir": "TB",
+    "nodesep": 50,
+    "ranksep": 50,
+    "detail": true
+   }
+  },
+  {
+   "id": "small",
+   "note": "six nodes, several graphs",
+   "input": {
+    "seed": 1,
+    "salt": 0,
+    "graphs": 12,
+    "nodes": 6,
+    "window": 4,
+    "dense": 30,
+    "labels": 20,
+    "rankdir": "TB",
+    "nodesep": 50,
+    "ranksep": 50,
+    "detail": true
+   }
+  },
+  {
+   "id": "chain",
+   "note": "a long chain with back edges",
+   "input": {
+    "seed": 20,
+    "salt": 0,
+    "graphs": 1,
+    "nodes": 40,
+    "window": 1,
+    "dense": 0,
+    "labels": 0,
+    "rankdir": "TB",
+    "nodesep": 50,
+    "ranksep": 50,
+    "detail": true
+   }
+  },
+  {
+   "id": "wide",
+   "note": "many children per node",
+   "input": {
+    "seed": 30,
+    "salt": 0,
+    "graphs": 1,
+    "nodes": 40,
+    "window": 40,
+    "dense": 10,
+    "labels": 20,
+    "rankdir": "TB",
+    "nodesep": 50,
+    "ranksep": 50,
+    "detail": true
+   }
+  },
+  {
+   "id": "dense",
+   "note": "two parents per node",
+   "input": {
+    "seed": 40,
+    "salt": 0,
+    "graphs": 3,
+    "nodes": 30,
+    "window": 6,
+    "dense": 100,
+    "labels": 20,
+    "rankdir": "TB",
+    "nodesep": 50,
+    "ranksep": 50,
+    "detail": true
+   }
+  },
+  {
+   "id": "labels",
+   "note": "every edge has a label",
+   "input": {
+    "seed": 50,
+    "salt": 0,
+    "graphs": 3,
+    "nodes": 25,
+    "window": 4,
+    "dense": 30,
+    "labels": 100,
+    "rankdir": "TB",
+    "nodesep": 50,
+    "ranksep": 50,
+    "detail": true
+   }
+  },
+  {
+   "id": "left-right",
+   "note": "rankdir LR",
+   "input": {
+    "seed": 60,
+    "salt": 0,
+    "graphs": 2,
+    "nodes": 30,
+    "window": 4,
+    "dense": 30,
+    "labels": 50,
+    "rankdir": "LR",
+    "nodesep": 50,
+    "ranksep": 50,
+    "detail": true
+   }
+  },
+  {
+   "id": "bottom-top",
+   "note": "rankdir BT, tight spacing",
+   "input": {
+    "seed": 70,
+    "salt": 0,
+    "graphs": 2,
+    "nodes": 30,
+    "window": 4,
+    "dense": 30,
+    "labels": 20,
+    "rankdir": "BT",
+    "nodesep": 10,
+    "ranksep": 20,
+    "detail": true
+   }
+  },
+  {
+   "id": "right-left",
+   "note": "rankdir RL",
+   "input": {
+    "seed": 80,
+    "salt": 0,
+    "graphs": 2,
+    "nodes": 30,
+    "window": 4,
+    "dense": 30,
+    "labels": 50,
+    "rankdir": "RL",
+    "nodesep": 50,
+    "ranksep": 50,
+    "detail": true
+   }
+  },
+  {
+   "id": "salted",
+   "note": "other node sizes",
+   "input": {
+    "seed": 90,
+    "salt": 300,
+    "graphs": 1,
+    "nodes": 60,
+    "window": 8,
+    "dense": 30,
+    "labels": 20,
+    "rankdir": "TB",
+    "nodesep": 50,
+    "ranksep": 50,
+    "detail": true
+   }
+  },
+  {
+   "id": "bench-small",
+   "note": "10 graphs of 30 nodes",
+   "input": {
+    "seed": 100,
+    "salt": 0,
+    "graphs": 10,
+    "nodes": 30,
+    "window": 6,
+    "dense": 30,
+    "labels": 20,
+    "rankdir": "TB",
+    "nodesep": 50,
+    "ranksep": 50,
+    "detail": false
+   }
+  },
+  {
+   "id": "bench-medium",
+   "note": "200 nodes",
+   "input": {
+    "seed": 200,
+    "salt": 0,
+    "graphs": 1,
+    "nodes": 200,
+    "window": 12,
+    "dense": 30,
+    "labels": 20,
+    "rankdir": "TB",
+    "nodesep": 50,
+    "ranksep": 50,
+    "detail": false
+   }
+  },
+  {
+   "id": "bench-large",
+   "note": "600 nodes",
+   "input": {
+    "seed": 300,
+    "salt": 0,
+    "graphs": 1,
+    "nodes": 600,
+    "window": 25,
+    "dense": 30,
+    "labels": 20,
+    "rankdir": "TB",
+    "nodesep": 50,
+    "ranksep": 50,
+    "detail": false
+   }
+  }
+ ]
+}

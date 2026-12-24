@@ -91,7 +91,7 @@ if (browserNames.length) {
     for (const browser of browserNames) {
       const targets = ports.filter((port) => libraries[port.library].environments.includes(browser))
       if (targets.length === 0) continue
-      let session = await openBrowser(registry.environments[browser].webdriver)
+      let session = await openBrowser(registry.environments[browser].webdriver, { server })
       if (session.error) {
         process.stdout.write(`${browser}: unavailable: ${session.error.split('\n')[0]}\n`)
         for (const port of targets) for (const artifactName of artifacts) {
@@ -109,7 +109,7 @@ if (browserNames.length) {
           }
           const { cell, sessionLost } = await browserCell(port, libraries[port.library], browser, artifactName, session, server, load)
           cells.push(cell)
-          if (sessionLost) session = await openBrowser(registry.environments[browser].webdriver)
+          if (sessionLost) session = await openBrowser(registry.environments[browser].webdriver, { server })
         }
       } finally {
         await session.driver?.quit().catch(() => {})

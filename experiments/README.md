@@ -1,7 +1,7 @@
 # Public comparisons
 
-The [library matrix](library-matrix/README.md) covers 15 npm libraries, an offline application
-(Explorer), a pilot and a runtime floor. [FingerprintJS](fingerprintjs-compare/README.md)
+The [library matrix](library-matrix/README.md) covers 25 npm libraries, an offline application
+(Explorer), two pilots (including React) and a runtime floor. [FingerprintJS](fingerprintjs-compare/README.md)
 has separate browser, package and kernel checks. Both use Rust through Mires, ReScript,
 Melange, js_of_ocaml, Scala.js, Dart, Kotlin/JS, Elm and GopherJS.
 
@@ -43,7 +43,7 @@ first to prepare the shared tools, and install the matrix dependencies as above.
 ```sh
 npm run build
 npm run node:check
-node tools/qualify.mjs check --library idb,ky,uplot,workbox,explorer --environments chrome
+npm run chrome:check
 npm run audit
 npm run selftest
 npm run node:bench -- --language rust
@@ -56,12 +56,20 @@ and verify the standalone builds before refreshing the affected lock with
 `node tools/lock-components.mjs --library explorer --language rust` and rebuilding
 `node tools/build.mjs --library explorer --language rust`. Substitute the affected language.
 
-The audit checks build and parity receipts, artifact hashes and 17 supplemental suites
-per language. The audit, timing and reporting commands require one toolchain per
+The audit checks build and parity receipts, artifact hashes and 28 supplemental suites
+per language. Use `npm run audit -- --jobs 3` to run independent verifiers concurrently.
+The audit, timing and reporting commands require one toolchain per
 language across the selected builds. Rebuild that language together after changing
 compilers. For browser-only tasks the Node run checks the runtime guard. Parity
 requires a browser where both implementations can perform the operation.
-Drop the language filter on `node:bench` to time all nine.
+`chrome:check` covers browser-only workloads and async host APIs. The React pilot
+supports Chrome and Firefox. `node:bench` selects every timed workload that supports
+Node. Drop the language filter to time all nine languages.
+
+See the [controlled comparison](library-matrix/README.md#controlled-comparison-of-the-ten-library-workloads)
+for the ten new workloads, the [published Rust crate comparison](library-matrix/crates/README.md)
+for separate native results and the [compiler regression tests](library-matrix/mires-bugs/native-diff/README.md)
+for native and Mires correctness checks.
 
 ## Interpreting a result
 

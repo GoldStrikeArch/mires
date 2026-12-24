@@ -15,7 +15,7 @@
 // writes pubspec.yaml (port.json `dependencies`, a pub dependency map) and runs `dart pub get`.
 
 import {
-  existsSync, globalExportsFacade, main, openPort, packageVersion, readText, removeFile, resolve, run, stageSources,
+  existsSync, globalExportsFacade, linkReact, main, openPort, packageVersion, readText, removeFile, resolve, run, stageSources,
   stripSourceMapComment, terser, commonTerserOptions, versionOf, writeBuildInfo, writeDist, writeFileSync,
 } from '../common.mjs'
 
@@ -44,10 +44,10 @@ await main(async () => {
   run(dart, ['compile', 'js', ...FLAGS, '-o', output, entry], { cwd: stage })
   if (!existsSync(output)) throw new Error(`dart2js produced no output: ${output}`)
   const program = stripSourceMapComment(readText(output))
-  const facade = globalExportsFacade(program, {
+  const facade = await linkReact(port, globalExportsFacade(program, {
     prefix: '(function (self, window, document, navigator, screen, location) {\n',
     suffix: '\n})(globalThis, void 0, void 0, void 0, void 0, void 0);',
-  })
+  }), { global: true })
   const min = await terser(facade, commonTerserOptions())
   await writeDist(port, {
     min,

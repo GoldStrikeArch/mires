@@ -21,7 +21,7 @@
 // the runtime is an empty Platform.worker compiled the same way (`elmRuntime`).
 
 import {
-  existsSync, main, mkdirSync, openPort, packageVersion, readText, relative, removeFile, resolve, rollupBundle, rootModules,
+  existsSync, isReactModule, main, mkdirSync, openPort, packageVersion, reactPlugin, readText, relative, removeFile, resolve, rollupBundle, rootModules,
   run, stageSources, terser, commonTerserOptions, versionOf, writeBuildInfo, writeDist, writeFileSync,
 } from '../common.mjs'
 
@@ -104,8 +104,9 @@ main =
     },
   })
   const entry = resolve(stage, host)
-  const readable = await rollupBundle(entry, { plugins: [alias(standardPath)] })
-  const bundled = await rollupBundle(entry, { plugins: [alias(productionPath)] })
+  const react = port.manifest.react ? [reactPlugin()] : []
+  const readable = await rollupBundle(entry, { plugins: [alias(standardPath), ...react] })
+  const bundled = await rollupBundle(entry, { plugins: [alias(productionPath), ...react] })
   for (const bundle of [readable, bundled]) if (bundle.warnings.length) throw new Error(`Rollup warnings:\n${bundle.warnings.join('\n')}`)
   const min = await terser(bundled.code, commonTerserOptions())
 
@@ -114,6 +115,7 @@ main =
   let elmRendered = 0
   let hostRendered = 0
   for (const [id, bytes] of Object.entries(readable.modules)) {
+    if (isReactModule(id)) continue
     if (id === standardPath) elmRendered += bytes
     else hostRendered += bytes
   }

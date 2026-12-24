@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "alien-signals",
+  "language": "melange",
+  "entry": "src/index.ml",
+  "boundary": "The input record is the corpus object itself (Melange records are JS objects, no conversion); the driver's int arrays are JS arrays."
+}

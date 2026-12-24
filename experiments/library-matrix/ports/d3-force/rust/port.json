@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "library": "d3-force",
+  "language": "rust",
+  "entry": "src/lib.rs",
+  "crateName": "matrix_d3_force",
+  "boundary": "The parameters are read from the corpus object as numbers through Reflect.get; the result is a JsArray of numbers."
+}

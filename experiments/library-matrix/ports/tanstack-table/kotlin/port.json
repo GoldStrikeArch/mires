@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "library": "tanstack-table",
+  "language": "kotlin",
+  "boundary": "The input is read in place through an external interface; each step is an Array<Any?>, a JS array of strings, numbers and arrays."
+}

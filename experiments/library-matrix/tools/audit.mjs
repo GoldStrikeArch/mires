@@ -3,18 +3,23 @@
 // tasks cannot substitute for its declared browser environment.
 import { verifyToolchains } from './lib/toolchains.mjs'
 import { readFileSync, existsSync } from 'node:fs'
-import { execFileSync } from 'node:child_process'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import { resolve } from 'node:path'
 import { compositeFreshness } from './lib/composite.mjs'
+import { auditEnvironments, supplementalCheck } from './lib/suites.mjs'
 import {
   artifactOf, checkReceiptProblem, currentBinding, guardProblem, harnessIdentity, harnessRoot, loadRegistry,
-  majorVersion, readJson, receiptPaths, receiptsRoot, repoPath, sha256, writeJson,
+  integerOption, majorVersion, parseOptions, readJson, receiptPaths, receiptsRoot, repoPath, sha256, usageError, writeJson,
 } from './lib/registry.mjs'
 
+const usage = 'usage: node tools/audit.mjs [--jobs N]'
+const options = parseOptions(process.argv.slice(2), { tool: 'audit.mjs', usage, known: ['jobs'] })
+const jobs = integerOption(options, 'jobs', 1, 1, message => usageError('audit.mjs', usage, message))
+const run = promisify(execFile)
 const registry = loadRegistry()
 const paths = receiptPaths(receiptsRoot({}))
 const check = harnessIdentity('check')
-const variantChecks = new Set(['pilot', 'minisearch', 'fflate', 'marked', 'earcut'])
 const output = resolve(paths.root, 'audit.json')
 const report = { started: new Date().toISOString(), node: process.version, passed: false, ports: [] }
 writeJson(output, report)
@@ -23,14 +28,12 @@ verifyToolchains(states.values())
 for (const library of Object.values(registry.libraries)) {
   const { binding, corpus, identity } = await currentBinding(library)
   if (identity.errors.length) throw Error(library.id + ': ' + identity.errors.join('; '))
-  for (const port of registry.ports.filter(p => p.library === library.id)) {
+  async function verifyPort(port) {
     const state = states.get(port.key)
     if (!state.fresh) throw Error(port.key + ': ' + state.reasons.join(', '))
     const artifact = artifactOf(state.receipt)
     const row = { port: port.key, sha256: artifact.sha256, checks: [] }
-    for (const env of ['node', 'chrome']) {
-      // Also exercise async host APIs in Chrome, even where Node provides a substitute.
-      if (env === 'chrome' && library.environments.includes('node') && !library.output.async) continue
+    for (const env of auditEnvironments(library)) {
       const path = resolve(paths.checks, port.key + '--' + env + '.json')
       const cell = existsSync(path) ? readJson(path) : null
       const guardOnly = !library.environments.includes(env)
@@ -54,16 +57,21 @@ for (const library of Object.values(registry.libraries)) {
       row.checks.push({ path: repoPath(path), sha256: sha256(readFileSync(path)), status: cell.status, cases: guardOnly ? 0 : cell.summary.equal })
     }
     if (library.bench) {
-      const generic = variantChecks.has(port.library)
-      const verifier = generic ? resolve(harnessRoot, 'tools/check-variants.mjs')
-        : resolve(harnessRoot, 'libraries', port.library, 'verify.mjs')
-      const args = generic ? [port.library, port.id]
-        : library.environments.includes('node') ? [port.language] : ['chrome', port.language]
-      const log = execFileSync(process.execPath, [verifier, ...args], { cwd: harnessRoot, encoding: 'utf8', timeout: 300000 })
-      row.supplemental = { verifier: repoPath(verifier), sha256: sha256(readFileSync(verifier)), log: log.trim() }
+      const { verifier, args } = supplementalCheck(library, port)
+      const { stdout } = await run(process.execPath, [verifier, ...args], { cwd: harnessRoot, encoding: 'utf8', timeout: 300000 })
+      row.supplemental = { verifier: repoPath(verifier), sha256: sha256(readFileSync(verifier)), log: stdout.trim() }
     }
     if (sha256(readFileSync(resolve(port.dir, 'dist/index.min.js'))) !== artifact.sha256) throw Error('Changed during audit: ' + port.key)
-    report.ports.push(row)
+    return row
+  }
+  // Each verifier gets a separate process. Keep receipt order independent of completion order.
+  const ports = registry.ports.filter(p => p.library === library.id)
+  for (let i = 0; i < ports.length; i += jobs) {
+    const results = await Promise.allSettled(ports.slice(i, i + jobs).map(verifyPort))
+    for (const result of results) {
+      if (result.status === 'rejected') throw result.reason
+      report.ports.push(result.value)
+    }
   }
   console.log(library.id, 'verified')
 }

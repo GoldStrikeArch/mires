@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "library": "rbush",
+  "language": "elm",
+  "main": "src/Main.elm",
+  "host": "js/index.js",
+  "boundary": "The JS host sends the input through a port and returns the port message that answers it; Json.Decode reads the parameters and Json.Encode builds the rows."
+}

@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "library": "tanstack-table",
+  "language": "rust",
+  "entry": "src/lib.rs",
+  "crateName": "matrix_tanstack_table",
+  "boundary": "The input is read through typed property getters; each step is a JsArray of strings, numbers and arrays."
+}

@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "library": "dagre",
+  "language": "rust",
+  "entry": "src/lib.rs",
+  "crateName": "matrix_dagre",
+  "boundary": "The parameters are read as numbers, a string and a boolean; the result is a JS array of rows of numbers and, with detail, of strings and points."
+}

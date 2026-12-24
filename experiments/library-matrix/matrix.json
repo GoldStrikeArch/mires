@@ -278,6 +278,127 @@
       "normalisation": null,
       "environments": ["chrome", "firefox", "safari"],
       "bench": { "cases": ["bench-offline"], "baseIterations": 1, "variant": "libraries/explorer/bench-variant.mjs" }
+    },
+    "rbush": {
+      "label": "rbush 4.0.1",
+      "npm": { "package": "rbush", "version": "4.0.1", "entry": "matrix-entry.mjs", "modules": "harness" },
+      "reference": "libraries/rbush/reference.mjs",
+      "contract": "libraries/rbush/CONTRACT.md",
+      "corpus": "libraries/rbush/corpus.json",
+      "output": { "form": "json", "async": false },
+      "normalisation": null,
+      "environments": ["node", "chrome", "firefox", "safari"],
+      "bench": { "iterations": { "bench-small": 25, "bench-medium": 2, "bench-large": 1 }, "cases": ["bench-small", "bench-medium", "bench-large"], "baseIterations": 1, "variant": "libraries/rbush/bench-variant.mjs" }
+    },
+    "alien-signals": {
+      "label": "alien-signals 3.2.1",
+      "npm": { "package": "alien-signals", "version": "3.2.1", "entry": "esm/index.mjs", "modules": "harness" },
+      "reference": "libraries/alien-signals/reference.mjs",
+      "contract": "libraries/alien-signals/CONTRACT.md",
+      "corpus": "libraries/alien-signals/corpus.json",
+      "output": { "form": "json", "async": false },
+      "normalisation": null,
+      "environments": ["node", "chrome", "firefox", "safari"],
+      "bench": { "iterations": { "bench-small": 13, "bench-medium": 1, "bench-large": 1 }, "cases": ["bench-small", "bench-medium", "bench-large"], "baseIterations": 1, "variant": "libraries/alien-signals/bench-variant.mjs" }
+    },
+    "d3-force": {
+      "label": "d3-force 3.0.1",
+      "npm": { "package": "d3-force", "version": "3.0.1", "entry": "matrix-entry.mjs", "modules": "harness" },
+      "reference": "libraries/d3-force/reference.mjs",
+      "contract": "libraries/d3-force/CONTRACT.md",
+      "corpus": "libraries/d3-force/corpus.json",
+      "output": { "form": "json", "async": false },
+      "normalisation": null,
+      "environments": ["node", "chrome", "firefox", "safari"],
+      "bench": { "iterations": { "bench-small": 1, "bench-medium": 1, "bench-large": 1 }, "cases": ["bench-small", "bench-medium", "bench-large"], "baseIterations": 1, "variant": "libraries/d3-force/bench-variant.mjs" }
+    },
+    "immutable": {
+      "label": "Immutable.js 5.2.1 Map + List",
+      "npm": { "package": "immutable", "version": "5.2.1", "entry": "dist/immutable.es.js", "modules": "harness" },
+      "reference": "libraries/immutable/reference.mjs",
+      "contract": "libraries/immutable/CONTRACT.md",
+      "corpus": "libraries/immutable/corpus.json",
+      "output": { "form": "json", "async": false },
+      "normalisation": null,
+      "environments": ["node", "chrome", "firefox", "safari"],
+      "bench": { "iterations": { "bench-small": 16, "bench-medium": 1, "bench-large": 1 }, "cases": ["bench-small", "bench-medium", "bench-large"], "baseIterations": 1, "variant": "libraries/immutable/bench-variant.mjs" }
+    },
+    "react-pilot": {
+      "label": "React pilot",
+      "npm": { "package": "react-dom", "version": "19.3.1", "entry": "matrix-entry.mjs", "modules": "harness" },
+      "reference": "libraries/react-pilot/reference.mjs",
+      "contract": "libraries/react-pilot/CONTRACT.md",
+      "corpus": "libraries/react-pilot/corpus.json",
+      "output": { "form": "json", "async": false },
+      "normalisation": null,
+      "environments": ["chrome", "firefox"],
+      "bench": { "cases": ["bench-list"], "baseIterations": 1, "variant": "libraries/react-pilot/bench-variant.mjs" }
+    },
+    "js-framework": {
+      "label": "js-framework-benchmark keyed React",
+      "npm": { "package": "react-dom", "version": "19.3.1", "entry": "matrix-entry.mjs", "modules": "harness" },
+      "reference": "libraries/js-framework/reference.mjs",
+      "contract": "libraries/js-framework/CONTRACT.md",
+      "corpus": "libraries/js-framework/corpus.json",
+      "output": { "form": "json", "async": false },
+      "normalisation": null,
+      "environments": ["chrome", "firefox", "safari"],
+      "bench": { "iterations": { "bench-small": 4, "bench-medium": 1, "bench-large": 1 }, "cases": ["bench-small", "bench-medium", "bench-large"], "baseIterations": 1, "variant": "libraries/js-framework/bench-variant.mjs" }
+    },
+    "tanstack-virtual": {
+      "label": "TanStack Virtual",
+      "npm": { "package": "@tanstack/react-virtual", "version": "3.15.4", "entry": "matrix-entry.mjs", "modules": "harness" },
+      "reference": "libraries/tanstack-virtual/reference.mjs",
+      "contract": "libraries/tanstack-virtual/CONTRACT.md",
+      "corpus": "libraries/tanstack-virtual/corpus.json",
+      "output": { "form": "json", "async": false },
+      "normalisation": null,
+      "environments": ["chrome", "firefox", "safari"],
+      "bench": { "iterations": { "bench-small": 2, "bench-medium": 1, "bench-large": 1 }, "restricted": "libraries/tanstack-virtual/restricted.mjs", "cases": ["bench-small", "bench-medium", "bench-large"], "baseIterations": 1, "variant": "libraries/tanstack-virtual/bench-variant.mjs" }
+    },
+    "tanstack-table": {
+      "label": "TanStack Table",
+      "npm": { "package": "@tanstack/table-core", "version": "9.3.4", "entry": "matrix-entry.mjs", "modules": "harness" },
+      "reference": "libraries/tanstack-table/reference.mjs",
+      "contract": "libraries/tanstack-table/CONTRACT.md",
+      "corpus": "libraries/tanstack-table/corpus.json",
+      "output": { "form": "json", "async": false },
+      "normalisation": null,
+      "environments": ["node", "chrome", "firefox", "safari"],
+      "bench": { "iterations": { "bench-small": 3, "bench-medium": 1, "bench-large": 1 }, "restricted": "libraries/tanstack-table/restricted.mjs", "cases": ["bench-small", "bench-medium", "bench-large"], "baseIterations": 1, "variant": "libraries/tanstack-table/bench-variant.mjs" }
+    },
+    "dagre": {
+      "label": "dagre",
+      "npm": { "package": "@dagrejs/dagre", "version": "3.1.5", "entry": "dist/dagre.esm.js", "modules": "harness" },
+      "reference": "libraries/dagre/reference.mjs",
+      "contract": "libraries/dagre/CONTRACT.md",
+      "corpus": "libraries/dagre/corpus.json",
+      "output": { "form": "json", "async": false },
+      "normalisation": null,
+      "environments": ["node", "chrome", "firefox", "safari"],
+      "bench": { "iterations": { "bench-small": 1, "bench-medium": 1, "bench-large": 1 }, "cases": ["bench-small", "bench-medium", "bench-large"], "baseIterations": 1, "variant": "libraries/dagre/bench-variant.mjs" }
+    },
+    "yjs": {
+      "label": "Yjs",
+      "npm": { "package": "yjs", "version": "13.6.33", "entry": "matrix-entry.mjs", "modules": "harness" },
+      "reference": "libraries/yjs/reference.mjs",
+      "contract": "libraries/yjs/CONTRACT.md",
+      "corpus": "libraries/yjs/corpus.json",
+      "output": { "form": "json", "async": false },
+      "normalisation": null,
+      "environments": ["node", "chrome", "firefox", "safari"],
+      "bench": { "iterations": { "bench-small": 6, "bench-medium": 1, "bench-large": 1 }, "cases": ["bench-small", "bench-medium", "bench-large"], "baseIterations": 1, "variant": "libraries/yjs/bench-variant.mjs" }
+    },
+    "react-flow": {
+      "label": "React Flow (core)",
+      "npm": { "package": "@xyflow/system", "version": "1.0.2", "entry": "matrix-entry.mjs", "modules": "harness" },
+      "reference": "libraries/react-flow/reference.mjs",
+      "contract": "libraries/react-flow/CONTRACT.md",
+      "corpus": "libraries/react-flow/corpus.json",
+      "output": { "form": "json", "async": false },
+      "normalisation": null,
+      "environments": ["chrome", "firefox", "safari"],
+      "bench": { "iterations": { "bench-small": 6, "bench-medium": 2, "bench-large": 1 }, "cases": ["bench-small", "bench-medium", "bench-large"], "baseIterations": 1, "variant": "libraries/react-flow/bench-variant.mjs" }
     }
   },
   "ports": {
@@ -298,6 +419,17 @@
     "ky": ["rust", "rescript", "melange", "jsoo", "scalajs", "dart", "kotlin", "elm", "gopherjs"],
     "uplot": ["rust", "rescript", "melange", "jsoo", "scalajs", "dart", "kotlin", "elm", "gopherjs"],
     "workbox": ["rust", "rescript", "melange", "jsoo", "scalajs", "dart", "kotlin", "elm", "gopherjs"],
-    "explorer": ["rust", "rescript", "melange", "jsoo", "scalajs", "dart", "kotlin", "elm", "gopherjs"]
+    "explorer": ["rust", "rescript", "melange", "jsoo", "scalajs", "dart", "kotlin", "elm", "gopherjs"],
+    "rbush": ["rust", "rescript", "melange", "jsoo", "scalajs", "dart", "kotlin", "elm", "gopherjs"],
+    "alien-signals": ["rust", "rescript", "melange", "jsoo", "scalajs", "dart", "kotlin", "elm", "gopherjs"],
+    "d3-force": ["rust", "rescript", "melange", "jsoo", "scalajs", "dart", "kotlin", "elm", "gopherjs"],
+    "immutable": ["rust", "rescript", "melange", "jsoo", "scalajs", "dart", "kotlin", "elm", "gopherjs"],
+    "react-pilot": ["rust", "rescript", "melange", "jsoo", "scalajs", "dart", "kotlin", "elm", "gopherjs"],
+    "js-framework": ["rust", "rescript", "melange", "jsoo", "scalajs", "dart", "kotlin", "elm", "gopherjs"],
+    "tanstack-virtual": ["rust", "rescript", "melange", "jsoo", "scalajs", "dart", "kotlin", "elm", "gopherjs"],
+    "tanstack-table": ["rust", "rescript", "melange", "jsoo", "scalajs", "dart", "kotlin", "elm", "gopherjs"],
+    "dagre": ["rust", "rescript", "melange", "jsoo", "scalajs", "dart", "kotlin", "elm", "gopherjs"],
+    "yjs": ["rust", "rescript", "melange", "jsoo", "scalajs", "dart", "kotlin", "elm", "gopherjs"],
+    "react-flow": ["rust", "rescript", "melange", "jsoo", "scalajs", "dart", "kotlin", "elm", "gopherjs"]
   }
 }

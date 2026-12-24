@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "alien-signals",
+  "language": "gopherjs",
+  "package": "./src",
+  "boundary": "The input's fields are read once through *js.Object into a Go struct; each result row is written into a plain JS array with SetIndex. Published on js.Module.exports."
+}

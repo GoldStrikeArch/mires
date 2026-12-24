@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "library": "rbush",
+  "language": "rust",
+  "entry": "src/lib.rs",
+  "crateName": "matrix_rbush",
+  "boundary": "Reads the parameters through mires-js as numbers and returns a JS array of rows of numbers and booleans. The generator, the tree and the driver run in Rust."
+}

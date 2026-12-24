@@ -18,7 +18,7 @@
 // the comparator's attribution of the emit into the prelude and its $packages blocks.
 
 import {
-  copyFileSync, existsSync, harnessRoot, main, mkdirSync, openPort, packageVersion, readText, removeFile,
+  copyFileSync, existsSync, harnessRoot, linkReact, main, mkdirSync, openPort, packageVersion, readText, removeFile,
   repositoryRoot, resolve, run, stageSources, terser, commonTerserOptions, writeBuildInfo, writeDist, writeFileSync,
 } from '../common.mjs'
 
@@ -81,7 +81,7 @@ await main(async () => {
     return readText(output)
   }
   const program = build(port.manifest.package || './src', resolve(out, 'program.js'))
-  const readable = facade(program)
+  const readable = await linkReact(port, facade(program), { global: true })
   const min = await terser(readable, commonTerserOptions())
   await writeDist(port, {
     min,

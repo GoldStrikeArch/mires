@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "immutable",
+  "language": "melange",
+  "entry": "src/index.ml",
+  "boundary": "A shared OCaml core reads the input through Host, whose Js.t object type reads it in place with no conversion; keys are JS strings or ints, and the result is a JS array of int arrays."
+}

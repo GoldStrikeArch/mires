@@ -6,11 +6,11 @@
     "experiments/library-matrix/tools/lib/composite.mjs": "70eeef486c1ea013dff81b7bb3cbd8f833864c47b25133a7f7a397f18c19b991"
   },
   "sources": {
-    "idb": "fe4f770d94b279c363f8cfacfaa906a1c4dcaca63ec1ac74d17b1d51f13e80cc",
-    "minisearch": "9805df4457252fdc2a8bcf37e33d07175b30b5313acffcb520e11fc8c78a1495",
-    "marked": "97e4451d20d710ac59181df485712b17646d5f0144f49af7a92b296cb2dfc151",
-    "fflate": "bbf7ffc7cd3a80fa9ed01847ac756e0069b7a55496d09026fec9e3f7ccad4270",
-    "uplot": "4c43ecf4445772a4f3eb0bfffaf42f7f5d2a3172f2dfc8796da7bf5c5c1bdd40"
+    "idb": "67475d5d1795e3665b9dc74442f6f59898f6fbb56eeafda7134d29f829e816a5",
+    "minisearch": "1b28e3ad801c55b08845c9621e4564bee41cbc3dd2f27959a586bea167a6d434",
+    "marked": "b0a6db6b3c707d3195fbaad9e65c7fb3822b48f705a86d92c7e128f6a95f13b5",
+    "fflate": "93e50e9beccaf02444c2a02340865e2e7e46c0459ff6a800b2a2de0dae972b14",
+    "uplot": "5e43f18dfdff1833fac9634bdaf27514595e7d7507df939505968d4fef11c203"
   },
   "toolchain": {
     "gopherjs": "GopherJS 1.21.0+go1.21.13",

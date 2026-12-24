@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "library": "react-pilot",
+  "language": "gopherjs",
+  "react": true,
+  "package": "./src",
+  "boundary": "The js package calls the React object the facade provides and the DOM; the output rows are js.S arrays."
+}

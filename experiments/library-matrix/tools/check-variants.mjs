@@ -2,11 +2,12 @@
 import assert from 'node:assert/strict'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { openBrowser, runWatched, startServer } from './lib/browser.mjs'
 import { inputText } from './lib/canonical.mjs'
 import { runCheck } from './lib/check-runner.mjs'
-import { loadCorpus, loadRegistry } from './lib/registry.mjs'
+import { currentBinding, harnessRoot, loadCorpus, loadRegistry, repositoryRoot } from './lib/registry.mjs'
 
-const [libraryId, language] = process.argv.slice(2)
+const [libraryId, language, environment] = process.argv.slice(2)
 const registry = loadRegistry()
 const library = registry.libraries[libraryId]
 const port = registry.ports.find(p => p.library === libraryId && p.id === language)
@@ -25,13 +26,37 @@ for (const id of library.bench.cases) {
     cases.push({ id: `${id}/${k}`, input: value })
   }
 }
-const result = await runCheck({
-  cases, output: library.output, guard: library.runtimeGuard,
-  referenceUrl: url(library.referencePath),
-  portUrl: url(resolve(port.dir, 'dist/index.min.js')),
-  allowedGlobals: registry.languages[language].runtimeGlobals,
-  normalisationUrl: library.normalisationPath && url(library.normalisationPath),
-})
+const config = { cases, output: library.output, guard: library.runtimeGuard,
+  allowedGlobals: registry.languages[port.language].runtimeGlobals }
+const artifact = resolve(port.dir, 'dist/index.min.js')
+const engine = environment ?? (library.environments.includes('node') ? 'node' : 'chrome')
+assert(library.environments.includes(engine), 'Unsupported check environment')
+let result
+if (engine === 'node') {
+  result = await runCheck({ ...config, referenceUrl: url(library.referencePath), portUrl: url(artifact),
+    normalisationUrl: library.normalisationPath && url(library.normalisationPath) })
+} else {
+  const { identity } = await currentBinding(library)
+  assert.deepEqual(identity.errors, [])
+  const runner = resolve(harnessRoot, 'tools/lib/check-runner.mjs')
+  const files = [...identity.modules, ...identity.normalisationModules].map(m => resolve(repositoryRoot, m.path))
+  const server = await startServer([...files, runner, artifact, resolve(harnessRoot, 'tools/lib/canonical.mjs')])
+  const link = path => server.url(path, '?load=1')
+  let session
+  try {
+    session = await openBrowser(registry.environments[engine].webdriver, { server })
+    if (session.error) throw Error(session.error)
+    const reply = await runWatched(session, server, 1, link(runner), 'runCheck', {
+      ...config, referenceUrl: link(library.referencePath), portUrl: link(artifact),
+      normalisationUrl: library.normalisationPath && link(library.normalisationPath),
+    }, { callTimeoutMs: 120000 })
+    result = reply.result
+    assert.deepEqual(result.cspViolations ?? [], [])
+  } finally {
+    await session?.driver?.quit()
+    await server.close()
+  }
+}
 assert.equal(result.status, 'ok', result.error?.message)
 assert.deepEqual(result.guard.violations, [])
 assert.deepEqual(result.guard.newGlobals, [])

@@ -6,11 +6,11 @@
     "experiments/library-matrix/tools/lib/composite.mjs": "70eeef486c1ea013dff81b7bb3cbd8f833864c47b25133a7f7a397f18c19b991"
   },
   "sources": {
-    "idb": "876da379699ae34d5cd5668ca25cf6cb35e04f9d0279d37b2d757857bcf996cb",
-    "minisearch": "436ef7bb2438772e575a1c7ffc66f9b9671d29ff7f35e8edd2fe36f6b83dbe16",
-    "marked": "1c5914947036d6240645fe1cfc901d1c673edd9b10225efd61476b5facdafc65",
-    "fflate": "684500eac5f46bddbee88eae2bf2da8e8365057ccec8da447f8f5a8538816e38",
-    "uplot": "66924f430033d622026fd2a57527f4f47e04ab17bbaa7f742e9b297f98e85e64"
+    "idb": "01529051d1d1227d0f4f35b3c1af24d89acd94e54b67ad41a175f2f8cf8335f6",
+    "minisearch": "2d8aa4eae8c5879bc29d8fa3761bef902e71e9e17db4851aa6baa391a385981f",
+    "marked": "e73bc35371a4c34e6cabf6c1122c0a57491b1b5c9dc17419723f81b1277aec97",
+    "fflate": "98cd045bc3ebdec9c28a01f95684b72b07d4c6ac75cc8ce7fd90fc02e227cee6",
+    "uplot": "a7e5d7de4842b148848cc7d35c89946e27e828c4e39f139fbfb25ac57ccd3b78"
   },
   "toolchain": {
     "melange": "Melange 7.0.1-53 (Using OCaml:5.3.0+Melange)",

@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "alien-signals",
+  "language": "jsoo",
+  "entry": "src/main.ml",
+  "boundary": "The input's int and bool fields are read once through a class type; the driver's OCaml int arrays become JS arrays with Js.array. Published with Js.export."
+}

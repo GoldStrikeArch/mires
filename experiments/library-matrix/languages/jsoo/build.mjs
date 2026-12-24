@@ -13,7 +13,7 @@
 // runtime is the emit minus a `--no-runtime` compile of the same bytecode.
 
 import {
-  existsSync, main, mkdirSync, openPort, packageVersion, readText, resolve, stageSources, stripSourceMapComment, terser,
+  existsSync, linkReact, main, mkdirSync, openPort, packageVersion, readText, resolve, stageSources, stripSourceMapComment, terser,
   commonTerserOptions, writeBuildInfo, writeDist, writeFileSync,
 } from '../common.mjs'
 import { opamExec, opamRoot, opamSwitch, opamVersion, requireSwitch } from '../opam.mjs'
@@ -69,12 +69,12 @@ await main(async () => {
     }
   }
 
-  const facade = `const __matrixModule = { exports: {} };
+  const facade = await linkReact(port, `const __matrixModule = { exports: {} };
 (function (module) {
 ${program}
 })(__matrixModule);
 export const run = __matrixModule.exports.run;
-`
+`, { global: true })
   const min = await terser(facade, commonTerserOptions())
   await writeDist(port, {
     min,

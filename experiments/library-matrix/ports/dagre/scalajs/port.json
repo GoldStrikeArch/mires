@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "library": "dagre",
+  "language": "scalajs",
+  "boundary": "The input is read in place through an @js.native facade (numbers, a string and a boolean); the result is a js.Array of rows."
+}

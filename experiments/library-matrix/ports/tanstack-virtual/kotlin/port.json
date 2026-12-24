@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "tanstack-virtual",
+  "language": "kotlin",
+  "react": true,
+  "boundary": "External declarations import React and react-dom and view the scroll element, its observers and timers; the output rows are Kotlin arrays, which are JS arrays."
+}

@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "library": "immutable",
+  "language": "rust",
+  "entry": "src/lib.rs",
+  "crateName": "matrix_immutable",
+  "boundary": "The input fields are read as numbers, a string and a boolean; keys are Rust Strings or i32s, and the result is a JS array of rows of numbers."
+}

@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "library": "react-flow",
+  "language": "rust",
+  "react": true,
+  "entry": "src/lib.rs",
+  "crateName": "matrix_react_flow",
+  "dependencies": { "mires-react": "workspace:ecosystem/mires-react", "mires-web": "workspace:ecosystem/mires-web" },
+  "boundary": "mires-react components and hooks render through the bundled React, with useSyncExternalStore and useCallback bound directly; mires-web drives the page, and the output rows return as JS arrays."
+}

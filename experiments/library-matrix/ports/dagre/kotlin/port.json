@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "library": "dagre",
+  "language": "kotlin",
+  "boundary": "The input is read in place through an external interface (numbers, a string and a boolean); the result is an Array<Array<Any>>, a JS array of rows."
+}

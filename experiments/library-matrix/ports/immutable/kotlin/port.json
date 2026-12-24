@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "library": "immutable",
+  "language": "kotlin",
+  "boundary": "The input is read in place through an external interface; keys are Kotlin strings (JS strings) or Ints, and the result is an Array<Array<Int>>, a JS array of arrays of numbers."
+}

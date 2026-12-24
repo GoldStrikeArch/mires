@@ -1,0 +1,297 @@
+{
+ "schema": 1,
+ "library": "react-flow",
+ "cases": [
+  {
+   "id": "one",
+   "note": "one node, no edges",
+   "input": {
+    "seed": 1,
+    "salt": 0,
+    "nodes": 1,
+    "extraEdges": 20,
+    "width": 1200,
+    "height": 800,
+    "visibleOnly": false,
+    "steps": 12,
+    "ticks": 3,
+    "script": [
+     "drag",
+     "select",
+     "drag",
+     "pan",
+     "edge",
+     "label",
+     "zoom",
+     "add",
+     "pan",
+     "select",
+     "drag",
+     "remove"
+    ],
+    "detail": true
+   }
+  },
+  {
+   "id": "small",
+   "note": "every action once",
+   "input": {
+    "seed": 1,
+    "salt": 0,
+    "nodes": 4,
+    "extraEdges": 20,
+    "width": 1200,
+    "height": 800,
+    "visibleOnly": false,
+    "steps": 12,
+    "ticks": 3,
+    "script": [
+     "drag",
+     "select",
+     "drag",
+     "pan",
+     "edge",
+     "label",
+     "zoom",
+     "add",
+     "pan",
+     "select",
+     "drag",
+     "remove"
+    ],
+    "detail": true
+   }
+  },
+  {
+   "id": "drag",
+   "note": "dragging one node and a selection",
+   "input": {
+    "seed": 2,
+    "salt": 0,
+    "nodes": 9,
+    "extraEdges": 20,
+    "width": 1200,
+    "height": 800,
+    "visibleOnly": false,
+    "steps": 9,
+    "ticks": 3,
+    "script": [
+     "drag",
+     "drag",
+     "select",
+     "drag"
+    ],
+    "detail": true
+   }
+  },
+  {
+   "id": "selection",
+   "note": "selection moves between nodes and edges",
+   "input": {
+    "seed": 3,
+    "salt": 0,
+    "nodes": 6,
+    "extraEdges": 20,
+    "width": 1200,
+    "height": 800,
+    "visibleOnly": false,
+    "steps": 10,
+    "ticks": 3,
+    "script": [
+     "select",
+     "edge",
+     "select",
+     "select",
+     "edge"
+    ],
+    "detail": true
+   }
+  },
+  {
+   "id": "growing",
+   "note": "nodes come and go",
+   "input": {
+    "seed": 4,
+    "salt": 0,
+    "nodes": 3,
+    "extraEdges": 20,
+    "width": 1200,
+    "height": 800,
+    "visibleOnly": false,
+    "steps": 12,
+    "ticks": 3,
+    "script": [
+     "add",
+     "remove",
+     "remove",
+     "label"
+    ],
+    "detail": true
+   }
+  },
+  {
+   "id": "culling",
+   "note": "only visible elements, panning",
+   "input": {
+    "seed": 5,
+    "salt": 0,
+    "nodes": 100,
+    "extraEdges": 20,
+    "width": 500,
+    "height": 300,
+    "visibleOnly": true,
+    "steps": 10,
+    "ticks": 3,
+    "script": [
+     "pan",
+     "zoom",
+     "select",
+     "drag",
+     "add"
+    ],
+    "detail": true
+   }
+  },
+  {
+   "id": "culling-far",
+   "note": "zooming to places with few nodes",
+   "input": {
+    "seed": 6,
+    "salt": 0,
+    "nodes": 30,
+    "extraEdges": 20,
+    "width": 300,
+    "height": 200,
+    "visibleOnly": true,
+    "steps": 12,
+    "ticks": 3,
+    "script": [
+     "zoom",
+     "pan",
+     "remove"
+    ],
+    "detail": true
+   }
+  },
+  {
+   "id": "salted",
+   "note": "other positions and sizes",
+   "input": {
+    "seed": 7,
+    "salt": 90,
+    "nodes": 12,
+    "extraEdges": 20,
+    "width": 1200,
+    "height": 800,
+    "visibleOnly": false,
+    "steps": 24,
+    "ticks": 3,
+    "script": [
+     "drag",
+     "select",
+     "drag",
+     "pan",
+     "edge",
+     "label",
+     "zoom",
+     "add",
+     "pan",
+     "select",
+     "drag",
+     "remove"
+    ],
+    "detail": true
+   }
+  },
+  {
+   "id": "bench-small",
+   "note": "100 nodes, all rendered",
+   "input": {
+    "seed": 61,
+    "salt": 0,
+    "nodes": 100,
+    "extraEdges": 20,
+    "width": 1200,
+    "height": 800,
+    "visibleOnly": false,
+    "steps": 24,
+    "ticks": 5,
+    "script": [
+     "drag",
+     "select",
+     "drag",
+     "pan",
+     "edge",
+     "label",
+     "zoom",
+     "add",
+     "pan",
+     "select",
+     "drag",
+     "remove"
+    ],
+    "detail": false
+   }
+  },
+  {
+   "id": "bench-medium",
+   "note": "500 nodes, all rendered",
+   "input": {
+    "seed": 62,
+    "salt": 0,
+    "nodes": 500,
+    "extraEdges": 20,
+    "width": 1200,
+    "height": 800,
+    "visibleOnly": false,
+    "steps": 24,
+    "ticks": 8,
+    "script": [
+     "drag",
+     "select",
+     "drag",
+     "pan",
+     "edge",
+     "label",
+     "zoom",
+     "add",
+     "pan",
+     "select",
+     "drag",
+     "remove"
+    ],
+    "detail": false
+   }
+  },
+  {
+   "id": "bench-large",
+   "note": "5,000 nodes, only visible ones rendered",
+   "input": {
+    "seed": 63,
+    "salt": 0,
+    "nodes": 5000,
+    "extraEdges": 20,
+    "width": 1200,
+    "height": 800,
+    "visibleOnly": true,
+    "steps": 36,
+    "ticks": 8,
+    "script": [
+     "drag",
+     "select",
+     "drag",
+     "pan",
+     "edge",
+     "label",
+     "zoom",
+     "add",
+     "pan",
+     "select",
+     "drag",
+     "remove"
+    ],
+    "detail": false
+   }
+  }
+ ]
+}

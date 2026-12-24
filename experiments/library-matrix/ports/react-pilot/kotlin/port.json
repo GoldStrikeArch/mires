@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "library": "react-pilot",
+  "language": "kotlin",
+  "react": true,
+  "boundary": "External declarations import React and react-dom and view the DOM; the output rows are Kotlin arrays, which are JS arrays."
+}

@@ -1,0 +1,424 @@
+{
+ "schema": 1,
+ "library": "rbush",
+ "cases": [
+  {
+   "id": "empty",
+   "note": "no items; searches on an empty tree",
+   "input": {
+    "seed": 1,
+    "salt": 0,
+    "maxEntries": 9,
+    "world": 1000,
+    "size": 20,
+    "loads": [],
+    "rounds": 1,
+    "inserts": 0,
+    "removes": 0,
+    "searches": 3,
+    "collides": 3,
+    "query": 100,
+    "detail": true
+   }
+  },
+  {
+   "id": "single",
+   "note": "one inserted item",
+   "input": {
+    "seed": 1,
+    "salt": 0,
+    "maxEntries": 9,
+    "world": 1000,
+    "size": 20,
+    "loads": [],
+    "rounds": 1,
+    "inserts": 1,
+    "removes": 0,
+    "searches": 5,
+    "collides": 5,
+    "query": 2000,
+    "detail": true
+   }
+  },
+  {
+   "id": "tiny-bulk",
+   "note": "load below the minimum fill falls back to insert",
+   "input": {
+    "seed": 1,
+    "salt": 0,
+    "maxEntries": 9,
+    "world": 1000,
+    "size": 20,
+    "loads": [
+     3
+    ],
+    "rounds": 1,
+    "inserts": 0,
+    "removes": 0,
+    "searches": 5,
+    "collides": 0,
+    "query": 100,
+    "detail": true
+   }
+  },
+  {
+   "id": "bulk-one-leaf",
+   "note": "a bulk load that fits in one node",
+   "input": {
+    "seed": 1,
+    "salt": 0,
+    "maxEntries": 9,
+    "world": 1000,
+    "size": 20,
+    "loads": [
+     9
+    ],
+    "rounds": 1,
+    "inserts": 0,
+    "removes": 0,
+    "searches": 5,
+    "collides": 0,
+    "query": 100,
+    "detail": true
+   }
+  },
+  {
+   "id": "bulk-10",
+   "note": "smallest two-level bulk load",
+   "input": {
+    "seed": 1,
+    "salt": 0,
+    "maxEntries": 9,
+    "world": 1000,
+    "size": 20,
+    "loads": [
+     10
+    ],
+    "rounds": 1,
+    "inserts": 0,
+    "removes": 0,
+    "searches": 5,
+    "collides": 0,
+    "query": 100,
+    "detail": true
+   }
+  },
+  {
+   "id": "bulk-300",
+   "note": "OMT packing with quickselect",
+   "input": {
+    "seed": 2,
+    "salt": 0,
+    "maxEntries": 9,
+    "world": 1000,
+    "size": 20,
+    "loads": [
+     300
+    ],
+    "rounds": 2,
+    "inserts": 0,
+    "removes": 0,
+    "searches": 10,
+    "collides": 10,
+    "query": 100,
+    "detail": true
+   }
+  },
+  {
+   "id": "bulk-larger",
+   "note": "quickselect beyond 600 items",
+   "input": {
+    "seed": 3,
+    "salt": 0,
+    "maxEntries": 9,
+    "world": 1000,
+    "size": 20,
+    "loads": [
+     3000
+    ],
+    "rounds": 1,
+    "inserts": 0,
+    "removes": 0,
+    "searches": 20,
+    "collides": 0,
+    "query": 100,
+    "detail": true
+   }
+  },
+  {
+   "id": "bulk-into-smaller",
+   "note": "second load is taller than the tree",
+   "input": {
+    "seed": 4,
+    "salt": 0,
+    "maxEntries": 9,
+    "world": 1000,
+    "size": 20,
+    "loads": [
+     20,
+     700
+    ],
+    "rounds": 1,
+    "inserts": 0,
+    "removes": 0,
+    "searches": 10,
+    "collides": 0,
+    "query": 100,
+    "detail": true
+   }
+  },
+  {
+   "id": "bulk-into-larger",
+   "note": "second load is grafted into a taller tree",
+   "input": {
+    "seed": 5,
+    "salt": 0,
+    "maxEntries": 9,
+    "world": 1000,
+    "size": 20,
+    "loads": [
+     900,
+     40
+    ],
+    "rounds": 1,
+    "inserts": 0,
+    "removes": 0,
+    "searches": 10,
+    "collides": 0,
+    "query": 100,
+    "detail": true
+   }
+  },
+  {
+   "id": "bulk-equal-height",
+   "note": "second load splits the root",
+   "input": {
+    "seed": 6,
+    "salt": 0,
+    "maxEntries": 9,
+    "world": 1000,
+    "size": 20,
+    "loads": [
+     80,
+     80,
+     80
+    ],
+    "rounds": 1,
+    "inserts": 0,
+    "removes": 0,
+    "searches": 10,
+    "collides": 0,
+    "query": 100,
+    "detail": true
+   }
+  },
+  {
+   "id": "insert-only",
+   "note": "R* splits from single inserts",
+   "input": {
+    "seed": 7,
+    "salt": 0,
+    "maxEntries": 9,
+    "world": 1000,
+    "size": 20,
+    "loads": [],
+    "rounds": 8,
+    "inserts": 60,
+    "removes": 0,
+    "searches": 5,
+    "collides": 5,
+    "query": 100,
+    "detail": true
+   }
+  },
+  {
+   "id": "remove-all",
+   "note": "removes until the tree is empty again",
+   "input": {
+    "seed": 8,
+    "salt": 0,
+    "maxEntries": 9,
+    "world": 1000,
+    "size": 20,
+    "loads": [
+     120
+    ],
+    "rounds": 5,
+    "inserts": 0,
+    "removes": 30,
+    "searches": 5,
+    "collides": 0,
+    "query": 100,
+    "detail": true
+   }
+  },
+  {
+   "id": "mixed-4",
+   "note": "smallest node size",
+   "input": {
+    "seed": 9,
+    "salt": 0,
+    "maxEntries": 4,
+    "world": 1000,
+    "size": 20,
+    "loads": [
+     200
+    ],
+    "rounds": 12,
+    "inserts": 20,
+    "removes": 15,
+    "searches": 6,
+    "collides": 6,
+    "query": 100,
+    "detail": true
+   }
+  },
+  {
+   "id": "mixed-16",
+   "note": "node size 16",
+   "input": {
+    "seed": 10,
+    "salt": 0,
+    "maxEntries": 16,
+    "world": 1000,
+    "size": 20,
+    "loads": [
+     500
+    ],
+    "rounds": 12,
+    "inserts": 25,
+    "removes": 30,
+    "searches": 6,
+    "collides": 6,
+    "query": 100,
+    "detail": true
+   }
+  },
+  {
+   "id": "points",
+   "note": "zero-size boxes",
+   "input": {
+    "seed": 11,
+    "salt": 0,
+    "maxEntries": 9,
+    "world": 1000,
+    "size": 0,
+    "loads": [
+     400
+    ],
+    "rounds": 6,
+    "inserts": 20,
+    "removes": 20,
+    "searches": 10,
+    "collides": 0,
+    "query": 100,
+    "detail": true
+   }
+  },
+  {
+   "id": "all-overlap",
+   "note": "boxes far larger than the world",
+   "input": {
+    "seed": 12,
+    "salt": 0,
+    "maxEntries": 9,
+    "world": 1,
+    "size": 1000,
+    "loads": [
+     100
+    ],
+    "rounds": 5,
+    "inserts": 20,
+    "removes": 10,
+    "searches": 4,
+    "collides": 0,
+    "query": 100,
+    "detail": true
+   }
+  },
+  {
+   "id": "salted",
+   "note": "shifted coordinates",
+   "input": {
+    "seed": 13,
+    "salt": 12345,
+    "maxEntries": 9,
+    "world": 1000,
+    "size": 20,
+    "loads": [
+     400
+    ],
+    "rounds": 5,
+    "inserts": 30,
+    "removes": 20,
+    "searches": 10,
+    "collides": 10,
+    "query": 100,
+    "detail": true
+   }
+  },
+  {
+   "id": "bench-small",
+   "note": "2,000 boxes",
+   "input": {
+    "seed": 21,
+    "salt": 0,
+    "maxEntries": 9,
+    "world": 2000,
+    "size": 20,
+    "loads": [
+     2000
+    ],
+    "rounds": 10,
+    "inserts": 40,
+    "removes": 40,
+    "searches": 50,
+    "collides": 20,
+    "query": 80,
+    "detail": false
+   }
+  },
+  {
+   "id": "bench-medium",
+   "note": "20,000 boxes",
+   "input": {
+    "seed": 22,
+    "salt": 0,
+    "maxEntries": 9,
+    "world": 10000,
+    "size": 20,
+    "loads": [
+     20000
+    ],
+    "rounds": 20,
+    "inserts": 200,
+    "removes": 200,
+    "searches": 100,
+    "collides": 50,
+    "query": 200,
+    "detail": false
+   }
+  },
+  {
+   "id": "bench-large",
+   "note": "200,000 boxes",
+   "input": {
+    "seed": 23,
+    "salt": 0,
+    "maxEntries": 9,
+    "world": 100000,
+    "size": 20,
+    "loads": [
+     200000
+    ],
+    "rounds": 20,
+    "inserts": 1000,
+    "removes": 1000,
+    "searches": 200,
+    "collides": 100,
+    "query": 1000,
+    "detail": false
+   }
+  }
+ ]
+}

@@ -1,6 +1,6 @@
 # Library × compiler matrix
 
-The matrix compares defined API subsets of 15 JavaScript libraries across nine compiled languages. It checks exact output against each pinned npm release and measures production bundle size and time against that reference. A sixteenth workload, Explorer, links each language's own IndexedDB, search, Markdown, compression and chart ports into an offline application. The `pilot` program exercises the harness and `floor` measures each language's runtime overhead.
+The matrix compares defined API subsets of 25 JavaScript libraries across nine compiled languages. It checks exact output against each pinned npm release and measures production bundle size and time against that reference. A further workload, Explorer, links each language's own IndexedDB, search, Markdown, compression and chart ports into an offline application. The `pilot` program exercises the harness, `react-pilot` checks React in Chrome and Firefox, and `floor` measures each language's runtime overhead.
 
 | Language id | Family | Production variant built here |
 | --- | --- | --- |
@@ -36,7 +36,7 @@ npm run perf
 npm run perf -- --full
 ```
 
-The smaller run covers the standard diff, MiniSearch, LZ-String and JMESPath cases plus a generated 40k-line diff. The full run covers all 25 Node cases, the 18 [large workloads](#large-workloads), the ASCII and Unicode FingerprintJS hash kernels and the Leptos and Dioxus kernels. The last two check native Rust checksums before measuring JS. Browser startup and DOM rendering are outside the gate. The full run uses `ZED_REPO` or a sibling `zed` checkout. If neither exists it fetches the pinned history from upstream into an ignored bare repository.
+The smaller run covers the standard diff, MiniSearch, LZ-String and JMESPath cases plus a generated 40k-line diff. The full gate uses its pinned set of 25 Node cases, the 18 [large workloads](#large-workloads), the ASCII and Unicode FingerprintJS hash kernels and the Leptos and Dioxus kernels. The last two check native Rust checksums before measuring JS. Browser startup and DOM rendering are outside the gate. The full run uses `ZED_REPO` or a sibling `zed` checkout. If neither exists it fetches the pinned history from upstream into an ignored bare repository.
 
 [GitHub Actions](../../.github/workflows/runtime-perf.yml) runs the full suite on pull requests and pushes to main. Manual runs can select either suite. Raw samples, checksums, build hashes, attempts and summaries are in `build/runtime-perf/runs/` and the CI artifact. Read the current/baseline ratio as elapsed time, so 1.20 means 20% slower. The JS ratios provide context. Framework kernels have no npm control.
 
@@ -253,7 +253,7 @@ tree and no toolchain writes into the port.
   with `standIn`; `reference` (the adapter); `contract`; `corpus`; `output` (`form`: `string`,
   `bytes` or `json`; `async`); `normalisation` (`null`, or `{ name, description, module }`);
   `environments` (where parity must hold); `bench` (`cases`, `baseIterations`, optional `variant`,
-  or `null`); `runtimeGuard` (optional; `{ "network": "allowed" }` lifts the network guard); `role:
+  fixed call counts by case in `iterations` and an optional `restricted` control, or `null`); `runtimeGuard` (optional; `{ "network": "allowed" }` lifts the network guard); `role:
   "floor"` for the floor library.
 - **`ports.<library>`**: language ids (the port lives in `ports/<library>/<language>/`), or
   `{ id, language, dir }` for a port elsewhere (used by the negative controls).
@@ -347,8 +347,14 @@ records every artifact's bytes and SHA-256, re-runs the module shape gate (no im
 exported), and keeps the previous receipt and log under `attempts/`. `built` requires a zero exit,
 `dist/index.min.js`, a passing shape gate, unchanged inputs and `meta.json`. When the previous
 receipt had the same inputs, `reproducibility.identical` says whether every artifact is
-byte-identical. The Rust builder's `build-info.json` (in the receipt as `buildInfo`) adds the
-compiler revision, the compiler-tree digest before and after, and the binary hashes.
+byte-identical. The Rust builder's `build-info.json` records the compiler binary
+hashes and invocation arguments.
+
+React builds also bind the matrix npm manifests, reference preparation script and generated
+React modules, plus the React bindings for ReScript where applicable. Rust builds bind the
+facade, proc macros and declared workspace crates. Before reusing a Rust receipt the harness
+checks the local backend, linker and CLI against the recorded digests. Rebuild the compiler
+before comparing revisions.
 
 **Reproducibility.** `identical` compares one rebuild with the previous receipt; it is evidence,
 not a guarantee, and MATRIX.md's "reproduced" means exactly that. Kotlin/JS needed a setting: with
@@ -499,95 +505,115 @@ whole-cell timeout.
 Environments are Node first, then the browsers the library lists. Browsers are driven as in
 `experiments/browser-workloads/tools/run.mjs` (selenium-webdriver, Chrome `--headless=new`, Firefox
 `-headless`, files served at repository-relative URLs from an explicit whitelist with
-`cache-control: no-store`, no import map). **Safari** needs "Allow Remote Automation", which is off
-on this machine: its cells are `unavailable` with the driver's error, never a pass.
+`cache-control: no-store`, no import map). SafariDriver needs “Allow Remote Automation”.
+The optional local Safari runner below uses a regular tab instead.
 `referenceStableAcrossEnvironments` in the summary says whether the reference itself produced the
 same digests everywhere.
 
 ## Timing
 
-`tools/bench.mjs` runs the multi-arm protocol in `tools/lib/protocol.mjs`.
-Every timing needs a current, successful Node runtime guard. A cell runs in a **fresh Node process**
-(`tools/bench-cell.mjs`) or a **fresh browser page load**, in the page realm as in the checker (the
-input reaches the page inside the cell's JSON request, in its key order), and:
+### Controlled comparison of the ten library workloads
 
-0. **parity gate** (in `bench.mjs`, before the cell starts): the port's check receipt for that
-   environment must be a pass for the current artifact, library binding and check code, from the
-   same major version of the environment; otherwise every cell of the port there is
-   `parity-not-passed` and nothing is timed;
-1. checks the input's canonical-JSON SHA-256 against the driver's;
-2. cold-imports each arm in seeded random order, timing each import alone;
-3. **gate**: one validation call per arm; every arm's canonical checksum must agree and equal the
-   reference digest that the port's current check receipt recorded **in this environment**
-   (`expectedChecksumSource` names it); otherwise the cell is `checksum-mismatch` and has no
-   timings. Reference outputs may legitimately differ per engine: MiniSearch's BM25 scores go
-   through `Math.log`, whose last bit is engine-specific. On 1,831 BM25 arguments, Node 26.8.1 and
-   Chrome 158 disagree on 8.2%, Node and Firefox 160 on 2.2%, and Chrome and Firefox on 8.8%
-   (Chrome 158 was correctly rounded on all of them). So parity and the gate are per environment,
-   never Node's digest elsewhere;
-4. calibrates each arm on cold code: `iterationsPerSample` = max(`baseIterations`, calls filling
-   `--min-sample-ms`);
-5. runs `--warmups` rounds, **re-calibrates every arm on warm code** (the samples use the warm
-   value; both calibrations are recorded), then runs `--samples` rounds; each round runs every arm
-   back to back, in orders from a **Williams design** (each block: the balanced Latin square with
-   shuffled rows and permuted labels, mulberry32 seeded per cell), so every arm holds every
-   position and directly follows every other arm equally often within a block (for two arms:
-   AB/BA, the original protocol). The default 24 samples cover six four-arm blocks on Node,
-   four three-arm blocks in browsers or twelve two-arm blocks in pairs mode.
-   `samplesBalanced` records whether the run completed whole blocks.
-6. calls every arm once more: its checksum must still match (`nondeterministic` otherwise).
+Build the compiler with `bash scripts/build.sh --locked` at the repository root and leave
+`CARGO_INCREMENTAL` unset. Follow the toolchain setup above. Run from this directory on an
+idle, plugged-in Mac with Chrome, Firefox and Safari installed.
 
-**Inputs and outputs of timed calls.** Every call receives its own input, made outside the timed
-region in batches bounded to 32 MB: a `structuredClone` of the case input, so no call sees an object
-another call or arm has mutated or cached by identity, or, when the library declares a **bench
-variant** (`bench.variant`), `variant(input, k)` from a k range disjoint per arm (k = 1 + ((armIndex + n) mod armCount)
-+ armCount × n), so no two timed calls share an input value, not even across the two instances of a
-port that share the realm, and a content-keyed cache cannot hit either. After every
-calibration, warmup and sample run, the outputs of two of its calls must have the expected
-checksum (the gate checksum, or with variants the reference's output on the same variant, computed
-untimed): one picked by a stream seeded from `crypto.getRandomValues` per cell (`pickSeed`, in the
-receipt; a port cannot predict it from the cell's identity) and the last one. Otherwise the cell is
-`output-mismatch` and has no ratio. Sampling can miss intermittent errors.
+```sh
+MIRES_SAFARI_PAGE=1 caffeinate -dis node tools/run-comparison.mjs
+```
 
-**A/A bound.** The default `--aa-range` is 0.85 to 1.18. Cells outside that interval get
-`aa-out-of-range` and no ratio. With `--design pairs`, both cells must pass in
-the same invocation. Inspect machine load, sample spread and possible shared
-state before repeating the whole workload.
+The runner starts with the ten libraries listed in [comparison-matrix.mjs](tools/comparison-matrix.mjs).
+It uses fresh existing builds where possible and rebuilds missing or changed ones. It puts receipts
+in `build/library-matrix/controlled` at the repository root. The two extra Rust builds change only
+HashMap imports in staged copies of Virtual and React Flow. [map-evidence.mjs](tools/map-evidence.mjs)
+checks the source difference and exercises the emitted representations in Chrome outside the
+timing run. An import change can leave the active storage identical. The report withholds
+map ratios if the probe cannot establish distinct representations. It also checks whether
+Dagre's standard ordered index already uses a native Map.
+For Immutable it tests whether the secondary collision index is reached on any scheduled
+input in Node, with a separate collision-heavy positive control. See `map-evidence.json`.
+[ELM.md](ELM.md) describes the persistent implementations, scheduler and JavaScript React hosts.
 
-**Watchdog.** Cells send heartbeats (at most every 250 ms, never inside a timed batch); a cell silent
-for `--call-timeout` seconds is stopped and recorded as `hang`, as in the checker.
+Each engine has its own report. Node runs the seven compute workloads. Chrome, Firefox and Safari
+also run the three React workloads. Open `RESULTS.md` in the controlled directory. To refresh the
+reports from existing receipts, run `node tools/comparison-report.mjs ../../build/library-matrix/controlled`.
+The report recomputes arm order balance, variant verification counts, challenge indices,
+power and CPU eligibility, medians and ratios from each accepted record.
+Restarting the runner resumes matching completed cells, including noise rejections. Use a new output
+directory as the first argument for a new series.
 
-Reported per arm: per-call p50/p95/min/max, per-sample statistics, cold import, first call,
-checksums, iterations; per cell: `port/js`, `A/A` and `port-b/js` ratios of p50, p95, min, and the
-paired ratio (median over rounds of the per-round ratio, the most robust while load drifts); per
-cell the 1/5/15 minute load average at start and end. With fewer than 20 samples the p95 is the
-maximum, and the receipt says so (`p95IsMax`).
+For a shorter run on a Mac with at least seven logical CPUs, use a separate output directory.
 
-**Cell design.** The default mode retains the CLI name `triplet`. It runs two instances
-of the port imported from distinct URLs and the pinned JS reference in one process or
-page. Node additionally runs the bundled and minified reference, checked against the
-installed package. The two port instances share a realm, so inspect shared globals.
-`--design pairs` measures port versus JS and A/A in separate processes or pages.
+```sh
+MIRES_SAFARI_PAGE=1 caffeinate -dis node tools/run-comparison.mjs ../../build/library-matrix/concurrent --parallel
+```
 
-**These numbers are not a performance claim.** Machine load is not controlled: receipts in this
-tree were recorded while other builds were running. The recorded pilot run (24 samples per cell, with the
-rotating bench variant enabled) saw 1-minute load averages of 4.5 to 6.0 on a 10-core machine and A/A
-ratios of 0.90 to 1.02; an earlier run at a
-load of 10 to 24 gave Firefox A/A ratios from 0.68 to 1.95 (identical code can swing ±40% above a load average of roughly 20), and an independent verification of
-this harness saw A/A from 0.74 to 1.84 across seeds and designs at loads of 5 to 22. One run's A/A
-range is not a property of the protocol. Read every ratio next to its A/A and load average. Limits, as in
-`browser-workloads`:
+The [parallel runner](tools/run-parallel.mjs) uses one Node worker, two Chrome sessions,
+three Firefox sessions and one visible Safari session. Each engine and workload has one
+owner. After two warmups it measures a full balanced block of four rounds, or six for
+Table and Virtual. The runner records this choice in `parallel-schedule.json` before starting.
+It keeps the same call counts per round, verification and duplicate bounds. It requires AC
+power and allows up to three logical cores of estimated outside activity. This excludes
+the worker group, WindowServer and Safari services. Workers can contend for CPU, memory and
+cooling. Use these results for broad comparisons, with less precision on close timings.
+To resume the timing stage alone, use `MIRES_SAFARI_PAGE=1 node tools/run-parallel.mjs <directory>`.
+Keep serial and parallel measurements in different directories.
 
-- A port/js ratio compares two implementations of the shared behaviour, not two compilations of the
-  same algorithm.
-- The port's time includes its boundary conversions (by design: the boundary is part of the port).
-- The A/A control is a noise control, not two independent runtimes: instances share the realm's
-  globals (GopherJS's `fs`, the Dart facade's global, mires's shim registry symbol).
-- Cold imports are single observations per process or page load; browser compilation caches are not
-  controlled. Iteration counts come from the warm calibration per arm, so runs can differ. All ratios are
-  per call.
-- The pilot is tiny (a 3.5 KB input, 0.06–1.3 ms per call), so its ratios mostly measure boundary
-  and runtime overheads.
+Safari uses WebDriver by default. `MIRES_SAFARI_PAGE=1` selects a local Safari tab on macOS,
+without changing browser preferences. Each cell runs in a fresh same-origin frame with the same
+bootstrap as WebDriver. Keep the Safari benchmark tab visible and let it finish. Measurements
+pause while the document is hidden. A cell hidden during measurement is rejected. Chrome and
+Firefox run headless.
+
+The serial run waits for AC power and at most 130% estimated outside CPU use (100% is one
+logical CPU). It samples during a cell and rejects loss of AC or a time-weighted average above the
+limit. Process accounting excludes descendants, WindowServer and, during headed Safari runs, Safari
+and its WebKit services. This is an estimate. Other WebKit clients and short-lived jobs can escape
+attribution. Receipts also retain system-wide busy time. A disturbed cell or failed duplicate control
+gets at most two full fresh attempts independent of performance ratios. Prior attempts stay in
+the receipt. The serial report requires 3 warmups and 12 measured rounds, shows paired quartiles and
+compares common accepted sizes within each engine. It weights each represented library equally.
+Noisy exclusions can change the mix of sizes.
+
+### Protocol
+
+[bench.mjs](tools/bench.mjs) uses [protocol.mjs](tools/lib/protocol.mjs) in Node and browsers.
+
+1. Require a fresh build, a current Node runtime guard and a passing check for the same environment,
+   artifact, harness, library binding and major engine version. Require the digest of the exact
+   benchmark input in that engine. Floating-point and DOM serialization can vary across engines.
+2. Prepare one verification plan per engine, library, case and arm count. A separate process or
+   browser document runs the reference. The ten workloads have preregistered batch lengths, chosen
+   to give shorter cases about 20 ms of baseline work per sample. Other workloads use an isolated
+   reference calibration with `--min-sample-ms` and `baseIterations`. The measured reference never
+   computes expected results.
+3. In a fresh process or document for each timing cell, check the canonical input digest, import
+   the arms in seeded random order and check each first output against the recorded reference.
+   First calls and imports are separate from samples.
+4. Every arm receives independent clones of identical inputs in identical call order. The variant
+   index starts at one and advances once per call across warmups and samples. Clone batches are
+   bounded to roughly 32 MB. A Williams design balances positions and adjacent pairs over full
+   blocks. The default triplet design times the two port instances, source JS adapter and its
+   Rollup/Terser bundle. Table and Virtual also include two instances of the restricted JS control.
+   The 12-round comparison covers three four-arm blocks or two six-arm blocks. `--design pairs`
+   runs the port/JS and duplicate port checks in separate realms.
+5. After each round, check a shared crypto-seeded random output and the last output per arm.
+   Deduplicate coincident picks. Verify the corresponding variant inputs against the plan. After
+   timing, give each arm a distinct unseen variant and recheck the base output for determinism.
+   These checks sample behavior. They cannot rule out a shared content cache, so retain the source
+   review, mutation checks and global-state guard.
+6. Reject incorrect output, stalled cells, and duplicate median ratios outside 0.85–1.18. The
+   port and restricted JS duplicates each have their own gate. Receipts include per-call timings,
+   median ratios, paired ratios, order, iteration counts, checks and machine load. With fewer than
+   20 samples p95 is the maximum. A/A measures repeatability inside a shared realm. It cannot
+   measure every source of bias.
+
+The source adapter includes its own boundaries and any dynamic library features reached by the
+workload. The additional JS controls in [Table](libraries/tanstack-table/restricted.mjs) and
+[Virtual](libraries/tanstack-virtual/restricted.mjs) use the same feature subset and representations
+as the typed ports. Run `node tools/check-restricted.mjs chrome` to compare the controls on the
+corpus and three additional variants per case. The command also accepts `node`, `firefox` and
+`safari`. Results describe the specific implementations and include language-boundary costs.
 
 ## Sizes
 
@@ -650,7 +676,7 @@ Reproduce with temporary copies of a port, a temporary registry naming them
 | Rust port that panics on one case | the case fails fast (`rust panic at src/pilot.rs` thrown), not a hang |
 | loads the reference package through `import()` in an indirect-eval string | Node `check.mjs`: fail (`runtime guard: module load …`); browsers cannot see it, but `bench.mjs` refuses the port everywhere (`runtime-guard`); `eval refs` counts it |
 | caches the scan of the text before its last word (exact) | under the pilot's rotating variant no hit is possible (port/js 0.68 Node / 0.66 Chrome, its own single-pass algorithm); under the earlier append-only variant it timed 0.09 |
-| keeps a content cache on `globalThis` (typed binding, no `%raw`) | `check.mjs`: fail (`new global __pilotCache`) everywhere; even with that global allow-listed, the disjoint per-arm variant ranges defeat it (port/js 1.14 / 1.17, A/A 0.99 / 0.74) |
+| keeps a content cache on `globalThis` (typed binding, no `%raw`) | `check.mjs`: fail (`new global __pilotCache`) everywhere. Matched inputs make this guard and source review particularly important |
 | fires image, prefetch-link and iframe-fetch requests that land late | `check.mjs`: fail in Chrome and Firefox (`request /verify-…-probe`); the innocent port checked next passes (requests are charged to their own load) |
 | imports a `data:` module through an indirect eval | `check.mjs`: fail in Node (`module load data:…`), Chrome and Firefox (`CSP refused script-src-elem data`) |
 | calls `process.binding('fs')` in every call | `check.mjs`: fail in Node (`process.binding(fs)`); `bench.mjs`: refused in every environment (`runtime-guard`) |
