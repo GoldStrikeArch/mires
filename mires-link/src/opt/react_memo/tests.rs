@@ -33378,7 +33378,7 @@ fn react_memo_prunes_dead_retain_rejects_fresh_host_obj_dep_and_keeps_o1_field_f
 fn freeze_box_payload_allows_newtypes_and_rawvec_and_float_handles_require_object_is() {
     use mires_object::jir::types::{
         FloatWidth, HeapAllocator, StructBoundaryKind, StructCandidate, StructMeta,
-        TransparentField,
+        TransparentField, WellKnownAdt,
     };
 
     let mut interns = base_interns();
@@ -33399,6 +33399,7 @@ fn freeze_box_payload_allows_newtypes_and_rawvec_and_float_handles_require_objec
     const RAW_VEC_CELL: TypeId = TypeId(81);
     const VEC_DEQUE_U32: TypeId = TypeId(82);
     const VEC_DEQUE_CELL: TypeId = TypeId(83);
+    const USER_RAW_VEC_U32: TypeId = TypeId(94);
     const HOST_ANY_TY: TypeId = TypeId(84);
     const HOST_BOX_F64: TypeId = TypeId(85);
     const HOST_BOX_U32: TypeId = TypeId(86);
@@ -33419,6 +33420,7 @@ fn freeze_box_payload_allows_newtypes_and_rawvec_and_float_handles_require_objec
     let s_raw_vec = interns.intern_str("RawVec");
     let s_raw_vec_full = interns.intern_str("alloc::raw_vec::RawVec");
     let s_inner = interns.intern_str("inner");
+    let s_ptr = interns.intern_str("ptr");
     let s_vec_deque = interns.intern_str("VecDeque");
     let s_js_value = interns.intern_str("JsValue");
     let s_host_box = interns.intern_str("HostBox");
@@ -33622,13 +33624,39 @@ fn freeze_box_payload_allows_newtypes_and_rawvec_and_float_handles_require_objec
                         ty: RAW_PTR_U8,
                         offset: 0,
                     }]),
-                    meta: StructMeta::default(),
+                    meta: StructMeta {
+                        well_known: Some(WellKnownAdt::RawVec),
+                        ..StructMeta::default()
+                    },
                 },
             },
             layout: LayoutFacts::sized(8, nz4),
             js: JsFacts::plain(tid),
         });
     }
+    // User-defined `struct RawVec<T> { ptr: Cell<u32> }` (`well_known: None`): must inspect its
+    // declared fields rather than trusting `args = [U32]`.
+    interns.intern_type(TypeDescriptor {
+        id: USER_RAW_VEC_U32,
+        name: Some(s_raw_vec),
+        kind: TypeKind::Adt {
+            def: synthetic_def(93009),
+            args: vec![U32],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_raw_vec,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Name(s_ptr),
+                    ty: CELL_U32,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts::plain(USER_RAW_VEC_U32),
+    });
     for (tid, rv, elem) in [
         (VEC_DEQUE_U32, RAW_VEC_U32, U32),
         (VEC_DEQUE_CELL, RAW_VEC_CELL, CELL_U32),
@@ -33791,10 +33819,12 @@ fn freeze_box_payload_allows_newtypes_and_rawvec_and_float_handles_require_objec
     assert!(!is_freeze_box_payload(&interns, CELL_U32, 24));
     assert!(!is_freeze_box_payload(&interns, RC_CELL_U32, 24));
     assert!(!is_freeze_box_payload(&interns, VEC_DEQUE_CELL, 24));
+    assert!(!is_freeze_box_payload(&interns, USER_RAW_VEC_U32, 24));
     assert!(!is_freeze_box_payload(&interns, HOST_BOX_U32, 24));
 
-    // Interior mutability detection: `Rc<Cell<u32>>` / `&[Rc<Cell<u32>>]` / `VecDeque<Cell<u32>>`
-    // are flagged, while `Rc<u32>`, `UserId`, `VecDeque<u32>`, and `State<f64>` are not.
+    // Interior mutability detection: `Rc<Cell<u32>>` / `&[Rc<Cell<u32>>]` / `VecDeque<Cell<u32>>` /
+    // user `RawVec<u32> { ptr: Cell<u32> }` are flagged, while `Rc<u32>`, `UserId`,
+    // `VecDeque<u32>`, and `State<f64>` are not.
     assert!(type_contains_interior_mutability(&interns, CELL_U32, 16));
     assert!(type_contains_interior_mutability(&interns, RC_CELL_U32, 16));
     assert!(type_contains_interior_mutability(
@@ -33805,6 +33835,26 @@ fn freeze_box_payload_allows_newtypes_and_rawvec_and_float_handles_require_objec
     assert!(type_contains_interior_mutability(
         &interns,
         VEC_DEQUE_CELL,
+        16
+    ));
+    assert!(type_contains_interior_mutability(
+        &interns,
+        USER_RAW_VEC_U32,
+        16
+    ));
+    assert!(contains_rust_interior_mutability(
+        &interns,
+        USER_RAW_VEC_U32,
+        16
+    ));
+    assert!(contains_rust_interior_mutability(
+        &interns,
+        VEC_DEQUE_CELL,
+        16
+    ));
+    assert!(!contains_rust_interior_mutability(
+        &interns,
+        VEC_DEQUE_U32,
         16
     ));
     assert!(!type_contains_interior_mutability(&interns, RC_U32, 16));
@@ -39354,4 +39404,1663 @@ fn local_aggregate_forwarding_trivial_once_skip_primitive_format_absorb_and_shar
             "mutated local Position aggregate (SetField) must fail closed and stay intact"
         );
     }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "PreAbi unit test covering inlined useRef->NodeRef, StandardOperation SliceSort/SliceSortCmp/RcStrongCount/RcWeakCount vs controls, and uninlined Read/Offset passthrough"
+)]
+fn mutable_box_inlined_node_ref_standard_ops_rc_counts_and_passthrough_read() {
+    use mires_object::jir::types::{
+        HeapAllocator, StructBoundaryKind, StructCandidate, StructMeta, TransparentField,
+    };
+
+    let mut env = HostMutTestEnv::new();
+    let e = FuncBuilder::ENTRY;
+    let nz4 = std::num::NonZeroU64::new(4).unwrap();
+    let s_boxval = env.interns.intern_str(HostIntrinsic::BoxVal.section_name());
+    let s_boxref = env.interns.intern_str(HostIntrinsic::BoxRef.section_name());
+    let s_boxmut = env.interns.intern_str(HostIntrinsic::BoxMut.section_name());
+    let s_read = env.interns.intern_str(HostIntrinsic::Read.section_name());
+    let s_erase = env.interns.intern_str(HostIntrinsic::Erase.section_name());
+    let s_propget = env
+        .interns
+        .intern_str(HostIntrinsic::PropGet.section_name());
+    let s_propset = env
+        .interns
+        .intern_str(HostIntrinsic::PropSet.section_name());
+    let s_opaque_from_js = env
+        .interns
+        .intern_str(HostIntrinsic::OpaqueFromJs.section_name());
+    let s_current = env.interns.intern_str("current");
+    let s_host_handle = env.interns.intern_str("HostHandle");
+    let s_js_value = env.interns.intern_str("JsValue");
+    let s_node_ref = env.interns.intern_str("NodeRef");
+    let s_ref = env.interns.intern_str("Ref");
+    let s_state = env.interns.intern_str("State");
+    let s_callback = env.interns.intern_str("Callback");
+    let s_js_fn = env.interns.intern_str("JsFn");
+    let s_host_box = env.interns.intern_str("HostBox");
+    let s_unsafe_cell = env.interns.intern_str("UnsafeCell");
+    let s_cell = env.interns.intern_str("Cell");
+    let s_rc = env.interns.intern_str("Rc");
+    let s_rc_inner = env.interns.intern_str("RcInner");
+    let s_global = env.interns.intern_str("Global");
+
+    const HOST_HANDLE: TypeId = TypeId(70);
+    const HOST_JS_VAL: TypeId = TypeId(71);
+    const NODE_REF: TypeId = TypeId(72);
+    const REF_U32_HANDLE: TypeId = TypeId(73);
+    const STATE_U32: TypeId = TypeId(74);
+    const CALLBACK_TY: TypeId = TypeId(75);
+    const JS_FN_TY: TypeId = TypeId(76);
+    const HOST_BOX_U32: TypeId = TypeId(77);
+    const PTR_MUT_REF: TypeId = TypeId(78);
+    const PTR_MUT_STATE: TypeId = TypeId(79);
+    const REF_NODE_REF: TypeId = TypeId(80);
+    const SLICE_NODE_REF: TypeId = TypeId(81);
+    const REF_SLICE_NODE_REF: TypeId = TypeId(82);
+    const UNSAFE_CELL_U32: TypeId = TypeId(83);
+    const CELL_U32: TypeId = TypeId(84);
+    const REF_CELL_U32: TypeId = TypeId(85);
+    const SLICE_CELL: TypeId = TypeId(86);
+    const MUT_SLICE_CELL: TypeId = TypeId(87);
+    const SLICE_STATE: TypeId = TypeId(88);
+    const MUT_SLICE_STATE: TypeId = TypeId(89);
+    const SLICE_U32: TypeId = TypeId(90);
+    const MUT_SLICE_U32: TypeId = TypeId(91);
+    const REF_TO_STATE: TypeId = TypeId(92);
+    const REF_TO_U32: TypeId = TypeId(93);
+    const GLOBAL_ALLOC: TypeId = TypeId(94);
+    const RC_INNER_U32: TypeId = TypeId(95);
+    const PTR_RC_INNER_U32: TypeId = TypeId(96);
+    const RC_U32: TypeId = TypeId(97);
+    const REF_RC_U32: TypeId = TypeId(98);
+    const STATE_RC_U32: TypeId = TypeId(99);
+    const CMP_REF_CLOS: TypeId = TypeId(100);
+    const MUT_CMP_REF_CLOS: TypeId = TypeId(101);
+    const CMP_CELL_CLOS: TypeId = TypeId(102);
+    const MUT_CMP_CELL_CLOS: TypeId = TypeId(103);
+    const CMP_STATE_CLOS: TypeId = TypeId(104);
+    const MUT_CMP_STATE_CLOS: TypeId = TypeId(105);
+    const RC_STRONG_CLOS: TypeId = TypeId(106);
+    const RC_WEAK_CLOS: TypeId = TypeId(107);
+    const RC_DEREF_CLOS: TypeId = TypeId(108);
+    const MUT_BOX_CLOS: TypeId = TypeId(109);
+    const MUT_REF_U32: TypeId = TypeId(110);
+
+    let def_node_ref = synthetic_def(98002);
+    let def_ref = synthetic_def(98003);
+    let def_state = synthetic_def(98004);
+    let def_callback = synthetic_def(98005);
+    let def_js_fn = synthetic_def(98006);
+    let def_host_box = synthetic_def(98007);
+    let def_js_val = synthetic_def(98001);
+
+    let mk_handle = |id: TypeId,
+                     name: StrId,
+                     def: DefinitionId,
+                     args: Vec<TypeId>,
+                     field_ty: TypeId,
+                     bk: StructBoundaryKind| TypeDescriptor {
+        id,
+        name: Some(name),
+        kind: TypeKind::Adt {
+            def,
+            args,
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: field_ty,
+                    offset: 0,
+                }]),
+                meta: StructMeta {
+                    boundary_kind: bk,
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts {
+            transparent: Some(TransparentField {
+                field: FieldIdx(0),
+                ty: field_ty,
+            }),
+            peeled: U32,
+            ..JsFacts::plain(U32)
+        },
+    };
+
+    env.interns.intern_type(mk_handle(
+        HOST_HANDLE,
+        s_host_handle,
+        synthetic_def(98000),
+        Vec::new(),
+        U32,
+        StructBoundaryKind::HostAny,
+    ));
+    env.interns.intern_type(mk_handle(
+        HOST_JS_VAL,
+        s_js_value,
+        def_js_val,
+        Vec::new(),
+        HOST_HANDLE,
+        StructBoundaryKind::HostAny,
+    ));
+    env.interns.intern_type(mk_handle(
+        NODE_REF,
+        s_node_ref,
+        def_node_ref,
+        Vec::new(),
+        HOST_HANDLE,
+        StructBoundaryKind::Opaque,
+    ));
+    env.interns.intern_type(mk_handle(
+        REF_U32_HANDLE,
+        s_ref,
+        def_ref,
+        vec![U32],
+        HOST_HANDLE,
+        StructBoundaryKind::None,
+    ));
+    env.interns.intern_type(mk_handle(
+        STATE_U32,
+        s_state,
+        def_state,
+        vec![U32],
+        HOST_HANDLE,
+        StructBoundaryKind::None,
+    ));
+    env.interns.intern_type(mk_handle(
+        CALLBACK_TY,
+        s_callback,
+        def_callback,
+        Vec::new(),
+        HOST_HANDLE,
+        StructBoundaryKind::None,
+    ));
+    env.interns.intern_type(mk_handle(
+        JS_FN_TY,
+        s_js_fn,
+        def_js_fn,
+        Vec::new(),
+        HOST_HANDLE,
+        StructBoundaryKind::JsFn,
+    ));
+    env.interns.intern_type(mk_handle(
+        HOST_BOX_U32,
+        s_host_box,
+        def_host_box,
+        vec![U32],
+        HOST_HANDLE,
+        StructBoundaryKind::HostBox,
+    ));
+    env.interns.intern_type(mk_handle(
+        STATE_RC_U32,
+        s_state,
+        def_state,
+        vec![RC_U32],
+        HOST_HANDLE,
+        StructBoundaryKind::None,
+    ));
+
+    let mk_ref = |id: TypeId, pointee: TypeId, mutable: bool| TypeDescriptor {
+        id,
+        name: None,
+        kind: TypeKind::Reference { pointee, mutable },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts::plain(id),
+    };
+    let mk_ptr = |id: TypeId, pointee: TypeId, mutable: bool| TypeDescriptor {
+        id,
+        name: None,
+        kind: TypeKind::RawPointer { pointee, mutable },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts::plain(id),
+    };
+    let mk_slice = |id: TypeId, elem: TypeId| TypeDescriptor {
+        id,
+        name: None,
+        kind: TypeKind::Slice(elem),
+        layout: LayoutFacts::unsized_layout(0, nz4),
+        js: JsFacts::plain(id),
+    };
+
+    env.interns
+        .intern_type(mk_ptr(PTR_MUT_REF, REF_U32_HANDLE, true));
+    env.interns
+        .intern_type(mk_ptr(PTR_MUT_STATE, STATE_U32, true));
+    env.interns
+        .intern_type(mk_ref(REF_NODE_REF, NODE_REF, false));
+    env.interns.intern_type(mk_slice(SLICE_NODE_REF, NODE_REF));
+    env.interns
+        .intern_type(mk_ref(REF_SLICE_NODE_REF, SLICE_NODE_REF, false));
+    env.interns.intern_type(TypeDescriptor {
+        id: UNSAFE_CELL_U32,
+        name: Some(s_unsafe_cell),
+        kind: TypeKind::Adt {
+            def: synthetic_def(98010),
+            args: vec![U32],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_unsafe_cell,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: U32,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts {
+            transparent: Some(TransparentField {
+                field: FieldIdx(0),
+                ty: U32,
+            }),
+            peeled: U32,
+            ..JsFacts::plain(U32)
+        },
+    });
+    env.interns.intern_type(TypeDescriptor {
+        id: CELL_U32,
+        name: Some(s_cell),
+        kind: TypeKind::Adt {
+            def: synthetic_def(98011),
+            args: vec![U32],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_cell,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: UNSAFE_CELL_U32,
+                    offset: 0,
+                }]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts {
+            transparent: Some(TransparentField {
+                field: FieldIdx(0),
+                ty: UNSAFE_CELL_U32,
+            }),
+            peeled: U32,
+            ..JsFacts::plain(U32)
+        },
+    });
+    env.interns
+        .intern_type(mk_ref(REF_CELL_U32, CELL_U32, false));
+    env.interns.intern_type(mk_slice(SLICE_CELL, CELL_U32));
+    env.interns
+        .intern_type(mk_ref(MUT_SLICE_CELL, SLICE_CELL, true));
+    env.interns.intern_type(mk_slice(SLICE_STATE, STATE_U32));
+    env.interns
+        .intern_type(mk_ref(MUT_SLICE_STATE, SLICE_STATE, true));
+    env.interns.intern_type(mk_slice(SLICE_U32, U32));
+    env.interns
+        .intern_type(mk_ref(MUT_SLICE_U32, SLICE_U32, true));
+    env.interns
+        .intern_type(mk_ref(REF_TO_STATE, STATE_U32, false));
+    env.interns.intern_type(mk_ref(REF_TO_U32, U32, false));
+    env.interns.intern_type(mk_ref(MUT_REF_U32, U32, true));
+    env.interns.intern_type(TypeDescriptor {
+        id: GLOBAL_ALLOC,
+        name: Some(s_global),
+        kind: TypeKind::Adt {
+            def: synthetic_def(98012),
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_global,
+                fields: IndexVec::new(),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::zst(),
+        js: JsFacts::plain(GLOBAL_ALLOC),
+    });
+    env.interns.intern_type(TypeDescriptor {
+        id: RC_INNER_U32,
+        name: Some(s_rc_inner),
+        kind: TypeKind::Adt {
+            def: synthetic_def(98013),
+            args: vec![U32],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_rc_inner,
+                fields: IndexVec::from(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: CELL_U32,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Index(1),
+                        ty: CELL_U32,
+                        offset: 4,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Index(2),
+                        ty: U32,
+                        offset: 8,
+                    },
+                ]),
+                meta: StructMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(12, nz4),
+        js: JsFacts::plain(RC_INNER_U32),
+    });
+    env.interns
+        .intern_type(mk_ptr(PTR_RC_INNER_U32, RC_INNER_U32, false));
+    env.interns.intern_type(TypeDescriptor {
+        id: RC_U32,
+        name: Some(s_rc),
+        kind: TypeKind::Adt {
+            def: synthetic_def(98014),
+            args: vec![U32, GLOBAL_ALLOC],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Struct {
+                name: s_rc,
+                fields: IndexVec::from(vec![FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: PTR_RC_INNER_U32,
+                    offset: 0,
+                }]),
+                meta: StructMeta {
+                    candidate: StructCandidate::Rc(HeapAllocator::Global),
+                    ..StructMeta::default()
+                },
+            },
+        },
+        layout: LayoutFacts::sized(4, nz4),
+        js: JsFacts::plain(RC_U32),
+    });
+    env.interns.intern_type(mk_ref(REF_RC_U32, RC_U32, false));
+
+    let mk_clos = |id: TypeId, def_h: u64, upvars: Vec<TypeId>| TypeDescriptor {
+        id,
+        name: None,
+        kind: TypeKind::Closure {
+            def: synthetic_def(def_h),
+            upvars: upvars.clone(),
+            fn_pointer_shim: None,
+        },
+        layout: if upvars.is_empty() {
+            LayoutFacts::zst()
+        } else {
+            LayoutFacts::sized(4 * upvars.len() as u64, nz4)
+        },
+        js: JsFacts::plain(id),
+    };
+    env.interns
+        .intern_type(mk_clos(CMP_REF_CLOS, 98020, vec![REF_U32_HANDLE]));
+    env.interns
+        .intern_type(mk_ref(MUT_CMP_REF_CLOS, CMP_REF_CLOS, true));
+    env.interns
+        .intern_type(mk_clos(CMP_CELL_CLOS, 98021, vec![REF_CELL_U32]));
+    env.interns
+        .intern_type(mk_ref(MUT_CMP_CELL_CLOS, CMP_CELL_CLOS, true));
+    env.interns
+        .intern_type(mk_clos(CMP_STATE_CLOS, 98022, Vec::new()));
+    env.interns
+        .intern_type(mk_ref(MUT_CMP_STATE_CLOS, CMP_STATE_CLOS, true));
+    env.interns
+        .intern_type(mk_clos(RC_STRONG_CLOS, 98023, Vec::new()));
+    env.interns
+        .intern_type(mk_clos(RC_WEAK_CLOS, 98024, Vec::new()));
+    env.interns
+        .intern_type(mk_clos(RC_DEREF_CLOS, 98025, Vec::new()));
+    env.interns
+        .intern_type(mk_clos(MUT_BOX_CLOS, 98026, Vec::new()));
+
+    let mk_entry = |name: &str, args: Vec<TypeId>, res: TypeId| ItemEntry {
+        name: name.to_owned(),
+        params: Some(args.len()),
+        result: Some(res),
+        arguments: args,
+        caller_location: false,
+        caller_location_def: None,
+        is_core: false,
+        is_zst_closure_receiver: false,
+        standard: None,
+    };
+
+    let s_js_read = env.interns.intern_str("js_value_read_box");
+    let s_ptr_add_ref = env.interns.intern_str("ptr_add_ref");
+    let s_ptr_add_state = env.interns.intern_str("ptr_add_state");
+    let s_deque_retain_ref = env.interns.intern_str("deque_retain_ref");
+    let s_deque_retain_state = env.interns.intern_str("deque_retain_state");
+    let s_mounted = env.interns.intern_str("mounted_node_refs");
+    let s_cmp_ref = env.interns.intern_str("cmp_ref_clos");
+    let s_cmp_state = env.interns.intern_str("cmp_state_clos");
+    let s_sort_cmp_ref = env.interns.intern_str("mires_sort_cmp_ref");
+    let s_sort_cell = env.interns.intern_str("sort_u32_with_cell_cmp");
+    let s_sort_cells_ord = env.interns.intern_str("sort_cells_ord");
+    let s_sort_state = env.interns.intern_str("sort_states_ctl");
+    let s_sort_cmp_state = env.interns.intern_str("mires_sort_cmp_state");
+    let s_rc_strong = env.interns.intern_str("rc_strong_count");
+    let s_rc_deref = env.interns.intern_str("rc_deref");
+    let s_rc_weak = env.interns.intern_str("rc_weak_count");
+    let s_state_get = env.interns.intern_str("state_get_u32");
+    let s_ref_set = env.interns.intern_str("ref_set_u32");
+
+    let mut table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+    let mut funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> = BTreeMap::new();
+    let mut live: BTreeSet<JsName> = BTreeSet::new();
+    let mut items = ItemIndex::default();
+
+    let mut add_fn = |name: &str, id: ItemId, f: Func, refs: &[&str]| {
+        let jn = JsName::from(name);
+        table.insert(jn.clone(), mk_item(name, id, &env.interns, refs));
+        let vf = f
+            .into_verified::<PreAbi>(&env.interns.types)
+            .unwrap_or_else(|err| panic!("{name} failed verify: {err:?}"));
+        funcs.insert(jn.clone(), Ok(vf));
+        live.insert(jn);
+    };
+    let mut reg_clos = |clos_ty: TypeId, def_h: u64, name: &str, args: Vec<TypeId>, res: TypeId| {
+        let cid = ItemId {
+            definition: synthetic_def(def_h),
+            instantiation: clos_ty.0,
+        };
+        items.insert(cid, mk_entry(name, args, res));
+        cid
+    };
+
+    // 0. `mut_box_clos` + `ref_set_u32(r: Ref<u32>)` so `Ref` is in `dedicated_mutable_adt_defs`
+    //    and `HostBox` is in `mutable_box_adt_defs ∩ host_box_adt_defs`.
+    let id_mut_box_clos = reg_clos(
+        MUT_BOX_CLOS,
+        98026,
+        "mut_box_clos",
+        vec![MUT_BOX_CLOS, MUT_REF_U32],
+        UNIT,
+    );
+    {
+        let mut b = FuncBuilder::new(
+            id_mut_box_clos,
+            HostMutTestEnv::sig(vec![MUT_BOX_CLOS, MUT_REF_U32], UNIT),
+        );
+        let _c = b.param(MUT_BOX_CLOS, O);
+        let _p = b.param(MUT_REF_U32, O);
+        b.terminate(e, RTerm::Return(None));
+        add_fn("mut_box_clos", id_mut_box_clos, b.finish(), &[]);
+    }
+    let id_ref_set = HostMutTestEnv::item_id(98100);
+    {
+        let mut b = FuncBuilder::new(id_ref_set, HostMutTestEnv::sig(vec![REF_U32_HANDLE], UNIT));
+        let r = b.param(REF_U32_HANDLE, O);
+        let h = b.op(
+            e,
+            OpKind::Field {
+                base: r,
+                variant: None,
+                field: 0,
+            },
+            HOST_HANDLE,
+            O,
+        );
+        let hb = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: HOST_BOX_U32,
+                variant: 0,
+                active_field: None,
+                fields: vec![h],
+            },
+            HOST_BOX_U32,
+            O,
+        );
+        let clos = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: MUT_BOX_CLOS,
+                variant: 0,
+                active_field: None,
+                fields: Vec::new(),
+            },
+            MUT_BOX_CLOS,
+            O,
+        );
+        let _ = HostMutTestEnv::marker(&mut b, 98101, s_boxmut, vec![hb, clos], UNIT);
+        b.terminate(e, RTerm::Return(None));
+        add_fn("ref_set_u32", id_ref_set, b.finish(), &["mut_box_clos"]);
+        let _ = s_ref_set;
+    }
+
+    // 1. Fix 2: Inlined `use_typed_dom_ref` (`react::useRef(null)` -> `NodeRef`) + inlined
+    //    `use_stable_js_fn` (`react::useRef(null)` -> `PropGet` / `PropSet(JsFn)`), plus `State`
+    //    and `Callback` params. No standalone `use_typed_dom_ref` function exists in `funcs`.
+    let id_mounted = HostMutTestEnv::item_id(98110);
+    {
+        let mut b = FuncBuilder::new(
+            id_mounted,
+            HostMutTestEnv::sig(vec![REF_SLICE_NODE_REF], U32),
+        );
+        let sl = b.param(REF_SLICE_NODE_REF, O);
+        let elem_ref = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(sl),
+                path: vec![
+                    Proj::Deref,
+                    Proj::ConstantIndex {
+                        offset: 0,
+                        min_length: 1,
+                        from_end: false,
+                    },
+                ],
+                mutable: false,
+            },
+            REF_NODE_REF,
+            O,
+        );
+        let nr = b.op(e, OpKind::Deref(elem_ref), NODE_REF, O);
+        let k_cur = env.const_str(&mut b, s_current);
+        let _cur = HostMutTestEnv::marker(&mut b, 98111, s_propget, vec![nr, k_cur], HOST_JS_VAL);
+        let c1 = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W32,
+            }),
+            U32,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(c1)));
+        add_fn("mounted_node_refs", id_mounted, b.finish(), &[]);
+    }
+    let id_comp_nodes = HostMutTestEnv::item_id(98120);
+    {
+        let mut b = FuncBuilder::new(
+            id_comp_nodes,
+            HostMutTestEnv::sig(vec![STATE_U32, CALLBACK_TY, JS_FN_TY], U32),
+        );
+        let _st = b.param(STATE_U32, O);
+        let _cb = b.param(CALLBACK_TY, O);
+        let jf = b.param(JS_FN_TY, O);
+        let null_v = HostMutTestEnv::marker(&mut b, 98121, env.s_null, Vec::new(), HOST_JS_VAL);
+        let raw_ref = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(98122),
+                    link_name: env.s_use_ref,
+                },
+                args: vec![null_v],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Extern(env.use_ref_bytes)),
+            },
+            HOST_JS_VAL,
+            O,
+        );
+        // Inlined `NodeRef::from_value_unchecked`: `Field(raw_ref, 0)` + `Aggregate(NodeRef)`.
+        let hh = b.op(
+            e,
+            OpKind::Field {
+                base: raw_ref,
+                variant: None,
+                field: 0,
+            },
+            HOST_HANDLE,
+            O,
+        );
+        let _nr = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: NODE_REF,
+                variant: 0,
+                active_field: None,
+                fields: vec![hh],
+            },
+            NODE_REF,
+            O,
+        );
+        // Inlined `use_stable_js_fn`: `PropGet` + `PropSet(JsFn)` must NOT taint `JsFn`!
+        let raw_fn_ref = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(98123),
+                    link_name: env.s_use_ref,
+                },
+                args: vec![null_v],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host(HostPayload::Extern(env.use_ref_bytes)),
+            },
+            HOST_JS_VAL,
+            O,
+        );
+        let k_cur = env.const_str(&mut b, s_current);
+        let cur_v = HostMutTestEnv::marker(
+            &mut b,
+            98124,
+            s_propget,
+            vec![raw_fn_ref, k_cur],
+            HOST_JS_VAL,
+        );
+        let _cur_fn =
+            HostMutTestEnv::marker(&mut b, 98125, s_opaque_from_js, vec![cur_v], JS_FN_TY);
+        let jf_erased = HostMutTestEnv::marker(&mut b, 98126, s_erase, vec![jf], HOST_JS_VAL);
+        let _ = HostMutTestEnv::marker(
+            &mut b,
+            98127,
+            s_propset,
+            vec![raw_fn_ref, k_cur, jf_erased],
+            UNIT,
+        );
+        let c0 = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W32,
+            }),
+            U32,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(c0)));
+        add_fn("comp_nodes_mounted", id_comp_nodes, b.finish(), &[]);
+        let _ = s_mounted;
+    }
+
+    // 2. Fix 4: Uninlined `js_value_read_box(JsValue) -> HostBox<u32>` (`HostIntrinsic::Read`)
+    //    + uninlined `ptr_add_ref(*mut Ref<u32>, u32) -> *mut Ref<u32>` (`BinaryOp::Offset`)
+    //    + `deque_retain_ref` vs positive control `deque_retain_state`.
+    let id_js_read = HostMutTestEnv::item_id(98130);
+    {
+        let mut b = FuncBuilder::new(
+            id_js_read,
+            HostMutTestEnv::sig(vec![HOST_JS_VAL], HOST_BOX_U32),
+        );
+        let v = b.param(HOST_JS_VAL, O);
+        let r = HostMutTestEnv::marker(&mut b, 98131, s_read, vec![v], HOST_BOX_U32);
+        b.terminate(e, RTerm::Return(Some(r)));
+        add_fn("js_value_read_box", id_js_read, b.finish(), &[]);
+    }
+    let id_ptr_add_ref = HostMutTestEnv::item_id(98132);
+    {
+        let mut b = FuncBuilder::new(
+            id_ptr_add_ref,
+            HostMutTestEnv::sig(vec![PTR_MUT_REF, U32], PTR_MUT_REF),
+        );
+        let p = b.param(PTR_MUT_REF, O);
+        let i = b.param(U32, O);
+        let out = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Offset,
+                l: p,
+                r: i,
+                ty: PTR_MUT_REF,
+            },
+            PTR_MUT_REF,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(out)));
+        add_fn("ptr_add_ref", id_ptr_add_ref, b.finish(), &[]);
+    }
+    let id_ptr_add_state = HostMutTestEnv::item_id(98133);
+    {
+        let mut b = FuncBuilder::new(
+            id_ptr_add_state,
+            HostMutTestEnv::sig(vec![PTR_MUT_STATE, U32], PTR_MUT_STATE),
+        );
+        let p = b.param(PTR_MUT_STATE, O);
+        let i = b.param(U32, O);
+        let out = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Offset,
+                l: p,
+                r: i,
+                ty: PTR_MUT_STATE,
+            },
+            PTR_MUT_STATE,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(out)));
+        add_fn("ptr_add_state", id_ptr_add_state, b.finish(), &[]);
+    }
+    let id_deque_retain_ref = HostMutTestEnv::item_id(98134);
+    {
+        let mut b = FuncBuilder::new(
+            id_deque_retain_ref,
+            HostMutTestEnv::sig(vec![PTR_MUT_REF, U32], U32),
+        );
+        let p = b.param(PTR_MUT_REF, O);
+        let i = b.param(U32, O);
+        let elem_p = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_ptr_add_ref,
+                    link_name: s_ptr_add_ref,
+                },
+                args: vec![p, i],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            PTR_MUT_REF,
+            O,
+        );
+        let r = b.op(e, OpKind::Deref(elem_p), REF_U32_HANDLE, O);
+        let raw = HostMutTestEnv::marker(&mut b, 98135, s_erase, vec![r], HOST_JS_VAL);
+        let hb = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_js_read,
+                    link_name: s_js_read,
+                },
+                args: vec![raw],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            HOST_BOX_U32,
+            O,
+        );
+        let val = HostMutTestEnv::marker(&mut b, 98136, s_boxval, vec![hb], U32);
+        b.terminate(e, RTerm::Return(Some(val)));
+        add_fn(
+            "deque_retain_ref",
+            id_deque_retain_ref,
+            b.finish(),
+            &["ptr_add_ref", "js_value_read_box"],
+        );
+    }
+    let id_caller_deque_retain_raw = HostMutTestEnv::item_id(98170);
+    {
+        let mut b = FuncBuilder::new(
+            id_caller_deque_retain_raw,
+            HostMutTestEnv::sig(vec![PTR_MUT_REF, U32], U32),
+        );
+        let p = b.param(PTR_MUT_REF, O);
+        let i = b.param(U32, O);
+        let res = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_deque_retain_ref,
+                    link_name: s_deque_retain_ref,
+                },
+                args: vec![p, i],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::RawParts,
+            },
+            U32,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(res)));
+        add_fn(
+            "caller_deque_retain_raw_parts",
+            id_caller_deque_retain_raw,
+            b.finish(),
+            &["deque_retain_ref"],
+        );
+    }
+    let id_deque_retain_state = HostMutTestEnv::item_id(98137);
+    {
+        let mut b = FuncBuilder::new(
+            id_deque_retain_state,
+            HostMutTestEnv::sig(vec![PTR_MUT_STATE, U32], U32),
+        );
+        let p = b.param(PTR_MUT_STATE, O);
+        let i = b.param(U32, O);
+        let elem_p = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_ptr_add_state,
+                    link_name: s_ptr_add_state,
+                },
+                args: vec![p, i],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            PTR_MUT_STATE,
+            O,
+        );
+        let st = b.op(e, OpKind::Deref(elem_p), STATE_U32, O);
+        let raw = HostMutTestEnv::marker(&mut b, 98138, s_erase, vec![st], HOST_JS_VAL);
+        let hb = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_js_read,
+                    link_name: s_js_read,
+                },
+                args: vec![raw],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            HOST_BOX_U32,
+            O,
+        );
+        let val = HostMutTestEnv::marker(&mut b, 98139, s_boxval, vec![hb], U32);
+        b.terminate(e, RTerm::Return(Some(val)));
+        add_fn(
+            "deque_retain_state",
+            id_deque_retain_state,
+            b.finish(),
+            &["ptr_add_state", "js_value_read_box"],
+        );
+        let _ = s_deque_retain_state;
+    }
+
+    // 3. Fix 3a: `CallSemantic::Standard(SliceSort / SliceSortCmp)` with comparator reading `Ref`
+    //    or capturing `Cell`, or sorting `&mut [Cell<u32>]`, vs positive control `SoStateCtl`.
+    let id_cmp_ref_clos = reg_clos(
+        CMP_REF_CLOS,
+        98020,
+        "cmp_ref_clos",
+        vec![MUT_CMP_REF_CLOS, REF_TO_U32, REF_TO_U32],
+        BOOL,
+    );
+    {
+        let mut b = FuncBuilder::new(
+            id_cmp_ref_clos,
+            HostMutTestEnv::sig(vec![MUT_CMP_REF_CLOS, REF_TO_U32, REF_TO_U32], BOOL),
+        );
+        let env_p = b.param(MUT_CMP_REF_CLOS, O);
+        let _a = b.param(REF_TO_U32, O);
+        let _b = b.param(REF_TO_U32, O);
+        let env_val = b.op(e, OpKind::Deref(env_p), CMP_REF_CLOS, O);
+        let r = b.op(
+            e,
+            OpKind::Field {
+                base: env_val,
+                variant: None,
+                field: 0,
+            },
+            REF_U32_HANDLE,
+            O,
+        );
+        let raw = HostMutTestEnv::marker(&mut b, 98140, s_erase, vec![r], HOST_JS_VAL);
+        let hb = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_js_read,
+                    link_name: s_js_read,
+                },
+                args: vec![raw],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            HOST_BOX_U32,
+            O,
+        );
+        let _v = HostMutTestEnv::marker(&mut b, 98141, s_boxval, vec![hb], U32);
+        let t = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W8,
+            }),
+            BOOL,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(t)));
+        add_fn(
+            "cmp_ref_clos",
+            id_cmp_ref_clos,
+            b.finish(),
+            &["js_value_read_box"],
+        );
+    }
+    let id_sort_cmp_ref = HostMutTestEnv::item_id(98142);
+    {
+        let mut b = FuncBuilder::new(
+            id_sort_cmp_ref,
+            HostMutTestEnv::sig(vec![MUT_CMP_REF_CLOS, REF_TO_U32, REF_TO_U32], BOOL),
+        );
+        let cmp = b.param(MUT_CMP_REF_CLOS, O);
+        let a = b.param(REF_TO_U32, O);
+        let b_arg = b.param(REF_TO_U32, O);
+        let res = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_cmp_ref_clos,
+                    link_name: s_cmp_ref,
+                },
+                args: vec![cmp, a, b_arg],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            BOOL,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(res)));
+        add_fn(
+            "mires_sort_cmp_ref",
+            id_sort_cmp_ref,
+            b.finish(),
+            &["cmp_ref_clos"],
+        );
+    }
+    let id_sort_ref = HostMutTestEnv::item_id(98143);
+    {
+        let mut b = FuncBuilder::new(
+            id_sort_ref,
+            HostMutTestEnv::sig(vec![MUT_SLICE_U32, MUT_CMP_REF_CLOS], UNIT),
+        );
+        let sl = b.param(MUT_SLICE_U32, O);
+        let cmp = b.param(MUT_CMP_REF_CLOS, O);
+        let a = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(sl),
+                path: vec![
+                    Proj::Deref,
+                    Proj::ConstantIndex {
+                        offset: 0,
+                        min_length: 1,
+                        from_end: false,
+                    },
+                ],
+                mutable: false,
+            },
+            REF_TO_U32,
+            O,
+        );
+        let _ = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_sort_cmp_ref,
+                    link_name: s_sort_cmp_ref,
+                },
+                args: vec![cmp, a, a],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::SliceSortCmp),
+            },
+            BOOL,
+            O,
+        );
+        b.terminate(e, RTerm::Return(None));
+        add_fn(
+            "sort_u32_with_ref_cmp",
+            id_sort_ref,
+            b.finish(),
+            &["mires_sort_cmp_ref"],
+        );
+    }
+
+    let id_cmp_cell_clos = reg_clos(
+        CMP_CELL_CLOS,
+        98021,
+        "cmp_cell_clos",
+        vec![MUT_CMP_CELL_CLOS, REF_TO_U32, REF_TO_U32],
+        BOOL,
+    );
+    {
+        let mut b = FuncBuilder::new(
+            id_cmp_cell_clos,
+            HostMutTestEnv::sig(vec![MUT_CMP_CELL_CLOS, REF_TO_U32, REF_TO_U32], BOOL),
+        );
+        let _env_p = b.param(MUT_CMP_CELL_CLOS, O);
+        let _a = b.param(REF_TO_U32, O);
+        let _b = b.param(REF_TO_U32, O);
+        let t = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 1,
+                width: IntWidth::W8,
+            }),
+            BOOL,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(t)));
+        add_fn("cmp_cell_clos", id_cmp_cell_clos, b.finish(), &[]);
+    }
+    let id_sort_cell_caller = HostMutTestEnv::item_id(98144);
+    {
+        let mut b = FuncBuilder::new(
+            id_sort_cell_caller,
+            HostMutTestEnv::sig(vec![MUT_SLICE_U32, MUT_CMP_CELL_CLOS], UNIT),
+        );
+        let sl = b.param(MUT_SLICE_U32, O);
+        let cmp = b.param(MUT_CMP_CELL_CLOS, O);
+        let _ = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(98145),
+                    link_name: s_sort_cell,
+                },
+                args: vec![sl, cmp],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::SliceSort),
+            },
+            UNIT,
+            O,
+        );
+        b.terminate(e, RTerm::Return(None));
+        add_fn("caller_sort_cell_cmp", id_sort_cell_caller, b.finish(), &[]);
+    }
+    let id_sort_cells_caller = HostMutTestEnv::item_id(98146);
+    {
+        let mut b = FuncBuilder::new(
+            id_sort_cells_caller,
+            HostMutTestEnv::sig(vec![MUT_SLICE_CELL], UNIT),
+        );
+        let sl = b.param(MUT_SLICE_CELL, O);
+        let _ = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(98147),
+                    link_name: s_sort_cells_ord,
+                },
+                args: vec![sl],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::SliceSort),
+            },
+            UNIT,
+            O,
+        );
+        b.terminate(e, RTerm::Return(None));
+        add_fn(
+            "caller_sort_cells_ord",
+            id_sort_cells_caller,
+            b.finish(),
+            &[],
+        );
+    }
+
+    // Positive control `SoStateCtl`: sorting `&mut [State<u32>]` by `state_get_u32(a)`.
+    let id_state_get = HostMutTestEnv::item_id(98148);
+    {
+        let mut b = FuncBuilder::new(id_state_get, HostMutTestEnv::sig(vec![REF_TO_STATE], U32));
+        let st_ref = b.param(REF_TO_STATE, O);
+        let st = b.op(e, OpKind::Deref(st_ref), STATE_U32, O);
+        let h = b.op(
+            e,
+            OpKind::Field {
+                base: st,
+                variant: None,
+                field: 0,
+            },
+            HOST_HANDLE,
+            O,
+        );
+        let hb = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: HOST_BOX_U32,
+                variant: 0,
+                active_field: None,
+                fields: vec![h],
+            },
+            HOST_BOX_U32,
+            O,
+        );
+        let v = HostMutTestEnv::marker(&mut b, 98149, s_boxval, vec![hb], U32);
+        b.terminate(e, RTerm::Return(Some(v)));
+        add_fn("state_get_u32", id_state_get, b.finish(), &[]);
+    }
+    let id_cmp_state_clos = reg_clos(
+        CMP_STATE_CLOS,
+        98022,
+        "cmp_state_clos",
+        vec![MUT_CMP_STATE_CLOS, REF_TO_STATE, REF_TO_STATE],
+        BOOL,
+    );
+    {
+        let mut b = FuncBuilder::new(
+            id_cmp_state_clos,
+            HostMutTestEnv::sig(vec![MUT_CMP_STATE_CLOS, REF_TO_STATE, REF_TO_STATE], BOOL),
+        );
+        let _env_p = b.param(MUT_CMP_STATE_CLOS, O);
+        let a = b.param(REF_TO_STATE, O);
+        let b_arg = b.param(REF_TO_STATE, O);
+        let va = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_state_get,
+                    link_name: s_state_get,
+                },
+                args: vec![a],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            U32,
+            O,
+        );
+        let vb = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_state_get,
+                    link_name: s_state_get,
+                },
+                args: vec![b_arg],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            U32,
+            O,
+        );
+        let lt = b.op(
+            e,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: va,
+                r: vb,
+                ty: U32,
+            },
+            BOOL,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(lt)));
+        add_fn(
+            "cmp_state_clos",
+            id_cmp_state_clos,
+            b.finish(),
+            &["state_get_u32"],
+        );
+    }
+    let id_sort_cmp_state = HostMutTestEnv::item_id(98150);
+    {
+        let mut b = FuncBuilder::new(
+            id_sort_cmp_state,
+            HostMutTestEnv::sig(vec![MUT_CMP_STATE_CLOS, REF_TO_STATE, REF_TO_STATE], BOOL),
+        );
+        let cmp = b.param(MUT_CMP_STATE_CLOS, O);
+        let a = b.param(REF_TO_STATE, O);
+        let b_arg = b.param(REF_TO_STATE, O);
+        let res = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_cmp_state_clos,
+                    link_name: s_cmp_state,
+                },
+                args: vec![cmp, a, b_arg],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            BOOL,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(res)));
+        add_fn(
+            "mires_sort_cmp_state",
+            id_sort_cmp_state,
+            b.finish(),
+            &["cmp_state_clos"],
+        );
+    }
+    let id_sort_state = HostMutTestEnv::item_id(98151);
+    {
+        let mut b = FuncBuilder::new(
+            id_sort_state,
+            HostMutTestEnv::sig(vec![MUT_SLICE_STATE, MUT_CMP_STATE_CLOS], UNIT),
+        );
+        let sl = b.param(MUT_SLICE_STATE, O);
+        let cmp = b.param(MUT_CMP_STATE_CLOS, O);
+        let a = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(sl),
+                path: vec![
+                    Proj::Deref,
+                    Proj::ConstantIndex {
+                        offset: 0,
+                        min_length: 1,
+                        from_end: false,
+                    },
+                ],
+                mutable: false,
+            },
+            REF_TO_STATE,
+            O,
+        );
+        let _ = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_sort_cmp_state,
+                    link_name: s_sort_cmp_state,
+                },
+                args: vec![cmp, a, a],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::SliceSortCmp),
+            },
+            BOOL,
+            O,
+        );
+        b.terminate(e, RTerm::Return(None));
+        add_fn(
+            "sort_states_ctl",
+            id_sort_state,
+            b.finish(),
+            &["mires_sort_cmp_state"],
+        );
+    }
+    let id_caller_sort_state = HostMutTestEnv::item_id(98152);
+    {
+        let mut b = FuncBuilder::new(
+            id_caller_sort_state,
+            HostMutTestEnv::sig(vec![MUT_SLICE_STATE], UNIT),
+        );
+        let sl = b.param(MUT_SLICE_STATE, O);
+        let clos = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: CMP_STATE_CLOS,
+                variant: 0,
+                active_field: None,
+                fields: Vec::new(),
+            },
+            CMP_STATE_CLOS,
+            O,
+        );
+        let clos_cell = b.cell(CMP_STATE_CLOS, false, O);
+        b.effect(e, OpKind::CellAlloc(clos_cell), O);
+        b.effect(
+            e,
+            OpKind::CellStore {
+                cell: clos_cell,
+                v: clos,
+            },
+            O,
+        );
+        let clos_ref = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Cell(clos_cell),
+                path: Vec::new(),
+                mutable: true,
+            },
+            MUT_CMP_STATE_CLOS,
+            O,
+        );
+        let _ = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_sort_state,
+                    link_name: s_sort_state,
+                },
+                args: vec![sl, clos_ref],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::SliceSort),
+            },
+            UNIT,
+            O,
+        );
+        b.terminate(e, RTerm::Return(None));
+        add_fn(
+            "caller_sort_state_ctl",
+            id_caller_sort_state,
+            b.finish(),
+            &["sort_states_ctl"],
+        );
+    }
+
+    // 4. Fix 3b: `RcStrongCount` and `Rc::weak_count` inside `State<Rc<u32>>` `BoxRef` closures vs
+    //    `RcDeref` positive control (`s.with(|r| **r)`).
+    let id_rc_strong_clos = reg_clos(
+        RC_STRONG_CLOS,
+        98023,
+        "rc_strong_clos",
+        vec![RC_STRONG_CLOS, REF_RC_U32],
+        U32,
+    );
+    {
+        let mut b = FuncBuilder::new(
+            id_rc_strong_clos,
+            HostMutTestEnv::sig(vec![RC_STRONG_CLOS, REF_RC_U32], U32),
+        );
+        let _c = b.param(RC_STRONG_CLOS, O);
+        let r = b.param(REF_RC_U32, O);
+        let n = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(98160),
+                    link_name: s_rc_strong,
+                },
+                args: vec![r],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::RcStrongCount),
+            },
+            U32,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(n)));
+        add_fn("rc_strong_clos", id_rc_strong_clos, b.finish(), &[]);
+    }
+    let id_rc_weak = HostMutTestEnv::item_id(98161);
+    {
+        let mut b = FuncBuilder::new(id_rc_weak, HostMutTestEnv::sig(vec![REF_RC_U32], U32));
+        let r = b.param(REF_RC_U32, O);
+        let rc_v = b.op(e, OpKind::Deref(r), RC_U32, O);
+        let ptr = b.op(
+            e,
+            OpKind::Field {
+                base: rc_v,
+                variant: None,
+                field: 0,
+            },
+            PTR_RC_INNER_U32,
+            O,
+        );
+        let weak_cell = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(ptr),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 1,
+                        ty: CELL_U32,
+                    },
+                ],
+                mutable: false,
+            },
+            REF_CELL_U32,
+            O,
+        );
+        let cell_v = b.op(e, OpKind::Deref(weak_cell), CELL_U32, O);
+        let ucell_v = b.op(
+            e,
+            OpKind::Field {
+                base: cell_v,
+                variant: None,
+                field: 0,
+            },
+            UNSAFE_CELL_U32,
+            O,
+        );
+        let n = b.op(
+            e,
+            OpKind::Field {
+                base: ucell_v,
+                variant: None,
+                field: 0,
+            },
+            U32,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(n)));
+        add_fn("rc_weak_count", id_rc_weak, b.finish(), &[]);
+    }
+    let id_rc_weak_clos = reg_clos(
+        RC_WEAK_CLOS,
+        98024,
+        "rc_weak_clos",
+        vec![RC_WEAK_CLOS, REF_RC_U32],
+        U32,
+    );
+    {
+        let mut b = FuncBuilder::new(
+            id_rc_weak_clos,
+            HostMutTestEnv::sig(vec![RC_WEAK_CLOS, REF_RC_U32], U32),
+        );
+        let _c = b.param(RC_WEAK_CLOS, O);
+        let r = b.param(REF_RC_U32, O);
+        let n = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: id_rc_weak,
+                    link_name: s_rc_weak,
+                },
+                args: vec![r],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            U32,
+            O,
+        );
+        b.terminate(e, RTerm::Return(Some(n)));
+        add_fn(
+            "rc_weak_clos",
+            id_rc_weak_clos,
+            b.finish(),
+            &["rc_weak_count"],
+        );
+    }
+    let id_rc_deref_clos = reg_clos(
+        RC_DEREF_CLOS,
+        98025,
+        "rc_deref_clos",
+        vec![RC_DEREF_CLOS, REF_RC_U32],
+        U32,
+    );
+    {
+        let mut b = FuncBuilder::new(
+            id_rc_deref_clos,
+            HostMutTestEnv::sig(vec![RC_DEREF_CLOS, REF_RC_U32], U32),
+        );
+        let _c = b.param(RC_DEREF_CLOS, O);
+        let r = b.param(REF_RC_U32, O);
+        let uref = b.op(
+            e,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: HostMutTestEnv::item_id(98162),
+                    link_name: s_rc_deref,
+                },
+                args: vec![r],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::RcDeref),
+            },
+            REF_TO_U32,
+            O,
+        );
+        let v = b.op(e, OpKind::Deref(uref), U32, O);
+        b.terminate(e, RTerm::Return(Some(v)));
+        add_fn("rc_deref_clos", id_rc_deref_clos, b.finish(), &[]);
+    }
+    let id_state_rc_reads = HostMutTestEnv::item_id(98163);
+    {
+        let mut b = FuncBuilder::new(
+            id_state_rc_reads,
+            HostMutTestEnv::sig(vec![STATE_RC_U32], U32),
+        );
+        let st = b.param(STATE_RC_U32, O);
+        let c_strong = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: RC_STRONG_CLOS,
+                variant: 0,
+                active_field: None,
+                fields: Vec::new(),
+            },
+            RC_STRONG_CLOS,
+            O,
+        );
+        let c_weak = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: RC_WEAK_CLOS,
+                variant: 0,
+                active_field: None,
+                fields: Vec::new(),
+            },
+            RC_WEAK_CLOS,
+            O,
+        );
+        let c_deref = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: RC_DEREF_CLOS,
+                variant: 0,
+                active_field: None,
+                fields: Vec::new(),
+            },
+            RC_DEREF_CLOS,
+            O,
+        );
+        let _r1 = HostMutTestEnv::marker(&mut b, 98164, s_boxref, vec![st, c_strong], U32);
+        let _r2 = HostMutTestEnv::marker(&mut b, 98165, s_boxref, vec![st, c_weak], U32);
+        let r3 = HostMutTestEnv::marker(&mut b, 98166, s_boxref, vec![st, c_deref], U32);
+        b.terminate(e, RTerm::Return(Some(r3)));
+        add_fn(
+            "state_rc_reads",
+            id_state_rc_reads,
+            b.finish(),
+            &["rc_strong_clos", "rc_weak_clos", "rc_deref_clos"],
+        );
+    }
+
+    let diag = super::analysis::analyze_program(&table, &funcs, &live, &items);
+    let mb = &diag.mutable_box;
+
+    // Assertions for Fix 2: inlined `useRef` -> `NodeRef` enters `dedicated_mutable_adt_defs`,
+    // while `State`, `JsValue`, `Callback`, and `JsFn` are NEVER added to `mutable_box_adt_defs`.
+    assert!(
+        mb.dedicated_mutable_adt_defs.contains(&def_node_ref),
+        "inlined useRef -> NodeRef must populate dedicated_mutable_adt_defs: {:?}",
+        mb.dedicated_mutable_adt_defs
+    );
+    for (label, forbidden) in [
+        ("JsValue", def_js_val),
+        ("State", def_state),
+        ("Callback", def_callback),
+        ("JsFn", def_js_fn),
+    ] {
+        assert!(
+            !mb.mutable_box_adt_defs.contains(&forbidden),
+            "{label} must NEVER enter mutable_box_adt_defs: {:?}",
+            mb.mutable_box_adt_defs
+        );
+    }
+    assert!(
+        mb.reads_mutable_box_anywhere
+            .contains(&JsName::from("mounted_node_refs")),
+        "mounted_node_refs reading &[NodeRef] must be in reads_mutable_box_anywhere"
+    );
+
+    // Assertions for Fix 4: uninlined passthrough `js_value_read_box` & `ptr_add_ref` forward
+    // param 0 to return, propagating both taint (`deque_retain_ref`) and param origins
+    // (`deque_retain_state` stays out of `reads_mutable_box_anywhere` while tracking param 0).
+    assert!(
+        mb.forwards_param_to_return
+            .get(&JsName::from("js_value_read_box"))
+            .is_some_and(|s| s.params.contains_key(&0)),
+        "js_value_read_box must record param 0 forwarding"
+    );
+    assert!(
+        mb.forwards_param_to_return
+            .get(&JsName::from("ptr_add_ref"))
+            .is_some_and(|s| s.params.contains_key(&0)),
+        "ptr_add_ref (BinaryOp::Offset) must record param 0 forwarding"
+    );
+    assert!(
+        mb.reads_mutable_box_anywhere
+            .contains(&JsName::from("deque_retain_ref")),
+        "deque_retain_ref passing *mut Ref<u32> through uninlined ptr_add + JsValue::read must be in reads_mutable_box_anywhere"
+    );
+    assert!(
+        mb.reads_mutable_box_anywhere
+            .contains(&JsName::from("caller_deque_retain_raw_parts")),
+        "caller invoking a Ref-reading callee with CallSemantic::RawParts (like alloc::collections::retain::retain_raw) must propagate reads_mutable_box_anywhere"
+    );
+    assert!(
+        !mb.reads_mutable_box_anywhere
+            .contains(&JsName::from("deque_retain_state")),
+        "deque_retain_state positive control must NOT be in reads_mutable_box_anywhere"
+    );
+    assert!(
+        mb.reads_host_box_params
+            .get(&JsName::from("deque_retain_state"))
+            .is_some_and(|rs| rs.box_reads.params.contains_key(&0)),
+        "deque_retain_state must preserve param 0 origin across uninlined ptr_add + JsValue::read"
+    );
+
+    // Assertions for Fix 3a: `CallSemantic::Standard(SliceSort / SliceSortCmp)` ref & cell reads
+    // are caught while `SoStateCtl` (`caller_sort_state_ctl`) stays clean.
+    assert!(
+        mb.reads_mutable_box_anywhere
+            .contains(&JsName::from("sort_u32_with_ref_cmp")),
+        "SliceSort calling SliceSortCmp reading Ref must be in reads_mutable_box_anywhere"
+    );
+    assert!(
+        mb.reads_mutable_box_anywhere
+            .contains(&JsName::from("caller_sort_cell_cmp")),
+        "SliceSort with closure capturing &Cell must be in reads_mutable_box_anywhere"
+    );
+    assert!(
+        mb.reads_mutable_box_anywhere
+            .contains(&JsName::from("caller_sort_cells_ord")),
+        "SliceSort over &mut [Cell<u32>] must be in reads_mutable_box_anywhere"
+    );
+    assert!(
+        !mb.reads_mutable_box_anywhere
+            .contains(&JsName::from("sort_states_ctl"))
+            && !mb
+                .reads_mutable_box_anywhere
+                .contains(&JsName::from("caller_sort_state_ctl")),
+        "SoStateCtl sorting &[State<u32>] must NOT be in reads_mutable_box_anywhere"
+    );
+
+    // Assertions for Fix 3b: `RcStrongCount` and `Rc::weak_count` are caught in `BoxRef` over
+    // `State<Rc<u32>>`, while `RcDeref` (`s.with(|r| **r)`) stays clean!
+    assert!(
+        mb.reads_mutable_box_anywhere
+            .contains(&JsName::from("rc_strong_clos")),
+        "RcStrongCount must seed reads_mutable_box_anywhere"
+    );
+    assert!(
+        mb.reads_mutable_box_anywhere
+            .contains(&JsName::from("rc_weak_count"))
+            && mb
+                .reads_mutable_box_anywhere
+                .contains(&JsName::from("rc_weak_clos")),
+        "Rc::weak_count reading RcInner::weak Cell must seed reads_mutable_box_anywhere"
+    );
+    assert!(
+        !mb.reads_mutable_box_anywhere
+            .contains(&JsName::from("rc_deref_clos")),
+        "RcDeref positive control must NOT enter reads_mutable_box_anywhere"
+    );
+
+    let state_rc_fn = funcs[&JsName::from("state_rc_reads")].as_ref().unwrap();
+    let state_rc_ins = table[&JsName::from("state_rc_reads")]
+        .jir
+        .interns()
+        .unwrap();
+    let state_rc_du = build_defs_and_uses(state_rc_fn);
+    let state_rc_mb = super::mutable_box::MutableBoxAnalysis::compute(
+        state_rc_fn,
+        state_rc_ins,
+        &items,
+        mb,
+        true,
+    );
+    let check_ctx = super::mutable_box::BoxReadCheckCtx {
+        func: state_rc_fn,
+        interns: state_rc_ins,
+        items: &items,
+        mb_facts: mb,
+        du: &state_rc_du,
+        stable_values: None,
+    };
+    let box_ref_results: Vec<bool> = state_rc_fn.blocks[RBlockId(0)]
+        .all_ops()
+        .filter(|op| call_host_intrinsic(op, state_rc_ins) == Some(HostIntrinsic::BoxRef))
+        .map(|op| state_rc_mb.op_reads_mutable_host_box(op, &check_ctx))
+        .collect();
+    assert_eq!(
+        box_ref_results,
+        vec![true, true, false],
+        "BoxRef(State<Rc<u32>>) must flag RcStrongCount and Rc::weak_count while keeping RcDeref memoizable"
+    );
 }

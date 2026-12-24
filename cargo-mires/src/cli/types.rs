@@ -618,11 +618,24 @@ impl Default for AddCliOptions {
     }
 }
 
+/// Ambient `mires-env.d.ts` shim destination override for `cargo mires types`
+/// (makes `--out` + `--js-dir` unrepresentable).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum TypesShimTarget {
+    /// Resolve from `[package.metadata.mires].js-dir` or upward JS/TS project discovery.
+    #[default]
+    Auto,
+    /// Explicit shim file path (`-o` / `--out <PATH>`).
+    Out(PathBuf),
+    /// Explicit JS/TS project directory (`--js-dir <DIR>`).
+    JsDir(PathBuf),
+}
+
 /// CLI options for `cargo mires types` (emit `.d.mts` and `mires-env.d.ts` without a bundler run).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TypesCliOptions {
     pub cargo: CargoSelection,
-    pub out: Option<PathBuf>,
+    pub shim_target: TypesShimTarget,
     pub no_shim: bool,
     pub virtual_id: String,
     pub out_dir: Option<PathBuf>,
@@ -637,7 +650,7 @@ impl Default for TypesCliOptions {
     fn default() -> Self {
         Self {
             cargo: CargoSelection::default(),
-            out: None,
+            shim_target: TypesShimTarget::Auto,
             no_shim: false,
             virtual_id: "virtual:mires".to_owned(),
             out_dir: None,

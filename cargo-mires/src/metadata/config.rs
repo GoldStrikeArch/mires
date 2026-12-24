@@ -1,7 +1,7 @@
 //! Validated `[package.metadata.mires]` schema and resolved build/check configuration types.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 use mires_config::SafeRelPath;
 use serde::{Deserialize, Serialize};
@@ -330,6 +330,8 @@ pub struct PackageContext {
     pub package: PackageInfo,
     pub target: SelectedTarget,
     pub config: ResolvedBuildConfig,
+    /// Optional JS/TS project root resolved from `[package.metadata.mires].js-dir`.
+    pub js_dir: Option<PathBuf>,
     /// Transitive local dependency files captured when metadata was loaded with full graph
     /// (`--message-format=json`), avoiding a duplicate `cargo metadata` invocation.
     pub dep_files: Vec<PathBuf>,
@@ -348,6 +350,7 @@ pub struct MiresMetadata {
     pub profile: Option<Profile>,
     pub ecma_target: Option<EcmaTarget>,
     pub out_dir: Option<String>,
+    pub js_dir: Option<String>,
     pub npm: Option<NpmMetadata>,
     pub shim_module: Option<String>,
     pub panic: Option<PanicMode>,
@@ -380,6 +383,8 @@ struct RawMiresMetadata {
     ecma_target: Option<String>,
     #[serde(alias = "out_dir")]
     out_dir: Option<String>,
+    #[serde(alias = "js_dir")]
+    js_dir: Option<String>,
     npm: Option<NpmMetadata>,
     #[serde(alias = "shim_module")]
     shim_module: Option<String>,
@@ -498,6 +503,14 @@ impl RawMiresMetadata {
             "auto`, `on`, or `off",
         )?;
 
+        if let Some(js_dir) = &self.js_dir {
+            if js_dir.trim().is_empty() {
+                return Err(MiresError::Config(
+                    "invalid `[package.metadata.mires].js-dir`: value must not be empty".to_owned(),
+                ));
+            }
+        }
+
         if let Some(NpmMetadata::Table(table)) = &self.npm {
             if let Some(name) = &table.name {
                 if name.trim().is_empty() {
@@ -568,6 +581,7 @@ impl RawMiresMetadata {
             profile,
             ecma_target,
             out_dir: self.out_dir,
+            js_dir: self.js_dir,
             npm: self.npm,
             shim_module: self.shim_module,
             panic,
@@ -579,6 +593,44 @@ impl RawMiresMetadata {
             reexport,
             bindgen: self.bindgen,
         })
+    }
+}
+
+/// Resolve a relative directory against `base` using native path joins and normalize `.` / `..`
+/// segments lexically without requiring the target directory to exist.
+#[must_use]
+pub(crate) fn resolve_relative_dir(base: &Path, raw: &Path) -> PathBuf {
+    let combined = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        base.join(raw)
+    };
+    normalize_lexical_path(&combined)
+}
+
+/// Normalize `.` and `..` segments lexically for both absolute and relative paths.
+#[must_use]
+pub(crate) fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                Some(Component::ParentDir | Component::CurDir) | None => {
+                    out.push(comp.as_os_str());
+                }
+            },
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
     }
 }
 

@@ -6,9 +6,9 @@ use mires_object::jir::types::{AllocatorIdentity, FieldDescriptor, TypeId, TypeK
 use mires_runtime::rt_helper::ShimHelper;
 
 use super::classify::{
-    field_key_str, has_export_schema, is_string_key_ty, is_tuple_fields, is_u8_ty, raw_vec_layout,
-    string_vec_field, BoxInfo, Dir, MapEntriesInfo, MarshalPlan, MiresJsHashMapInfo,
-    MiresJsHashSetInfo, OptionInfo, SetEntriesInfo,
+    classify, field_key_str, has_export_schema, is_string_key_ty, is_tuple_fields, is_u8_ty,
+    raw_vec_layout, string_vec_field, BoxInfo, Dir, MapEntriesInfo, MarshalPlan,
+    MiresJsHashMapInfo, MiresJsHashSetInfo, OptionInfo, SetEntriesInfo,
 };
 use super::helpers::{
     and_all, guard_array_len, guard_plain_object, guard_type_error, is_array_expr,
@@ -85,6 +85,7 @@ impl MarshalEmitter<'_, '_> {
                 }
             }
             MarshalPlan::CodecFloat { bits } => self.codec_float_js_to_rust(expr, *bits),
+            MarshalPlan::F32Narrow => jsast::fround(expr),
             MarshalPlan::CodecChar => self.codec_char_js_to_rust(expr),
             MarshalPlan::CodecHostCheck(kind) => self.codec_host_check_js_to_rust(expr, *kind),
             MarshalPlan::StrRef => self.str_ref_js_to_rust(expr),
@@ -583,7 +584,7 @@ impl MarshalEmitter<'_, '_> {
                 }
                 None => mapped,
             }
-        } else if info.elem_needs {
+        } else if info.elem_needs && !self.elem_handled_by_ta_ctor(info.elem_ty, ta_kind) {
             self.emit_mapped_vec_buf(stmts, a_id, n_id, info.elem_ty, ta_kind)
         } else {
             let b_name = self.fresh("b");
@@ -679,8 +680,22 @@ impl MarshalEmitter<'_, '_> {
         )
     }
 
+    /// Whether `new Float32Array(src)` alone performs the exact JS→Rust element conversion for
+    /// unchecked `f32` elements (narrowing every JS number to IEEE-754 binary32 without bypassing
+    /// any runtime validation or schema transform).
+    fn elem_handled_by_ta_ctor(&self, elem_ty: TypeId, ta_kind: Option<TypedArrayKind>) -> bool {
+        ta_kind == Some(TypedArrayKind::F32)
+            && matches!(
+                classify(self.cx, elem_ty, self.style.mode_for(Dir::JsToRust)).1,
+                MarshalPlan::F32Narrow
+            )
+    }
+
     fn native_vec_js_to_rust(&mut self, expr: Expr, info: NativeVecElem) -> Expr {
-        if !info.storage.is_zst() && info.elem_needs {
+        if !info.storage.is_zst()
+            && info.elem_needs
+            && !self.elem_handled_by_ta_ctor(info.elem_ty, info.storage.typed_array())
+        {
             return self.iife_block("a", expr, |this, a_id| {
                 let n_name = this.fresh("n");
                 let n_id = jsast::id(n_name.clone());
@@ -1287,7 +1302,22 @@ impl MarshalEmitter<'_, '_> {
                 stmts
             });
         }
+        let ta_f32_passthrough =
+            !self.input_policy().check_shape && self.elem_handled_by_ta_ctor(elem_ty, ta_kind);
         self.bind_once(expr, "a", |this, a| {
+            if ta_f32_passthrough {
+                let converted = this.array_convert(a.clone(), elem_ty, Dir::JsToRust);
+                let buf = jsast::cond(
+                    jsast::binary(
+                        BinOp::Instanceof,
+                        a.clone(),
+                        jsast::id(TypedArrayKind::F32.ctor_name()),
+                    ),
+                    a.clone(),
+                    converted,
+                );
+                return mires_jsast::ptr::fat_slice(buf, jsast::num(0), jsast::member(a, "length"));
+            }
             this.build_slice_from_array(a, elem_ty, is_zst, elem_needs)
         })
     }

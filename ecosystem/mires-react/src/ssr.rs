@@ -337,7 +337,8 @@ impl SsrCarrier for Element {
     }
 }
 
-/// Context handle supported by [`ssr_with_context`] (both [`Context<T>`] and [`JsContext<T>`]).
+/// Context handle supported by [`ssr_with_context`] (both [`Context<T>`] and [`JsContext<T>`],
+/// as well as references to them such as `&Context<T>` from `LocalKey::with`).
 pub trait SsrContext<T> {
     #[cfg(mires)]
     fn ssr_context_key(&self) -> JsValue;
@@ -374,10 +375,38 @@ impl<T> SsrContext<T> for JsContext<T> {
     }
 }
 
+impl<T, C: SsrContext<T> + ?Sized> SsrContext<T> for &C {
+    #[cfg(mires)]
+    #[inline(always)]
+    fn ssr_context_key(&self) -> JsValue {
+        (**self).ssr_context_key()
+    }
+
+    #[cfg(mires)]
+    #[inline(always)]
+    fn ssr_encode_value(&self, value: T) -> JsValue {
+        (**self).ssr_encode_value(value)
+    }
+}
+
+impl<T, C: SsrContext<T> + ?Sized> SsrContext<T> for &mut C {
+    #[cfg(mires)]
+    #[inline(always)]
+    fn ssr_context_key(&self) -> JsValue {
+        (**self).ssr_context_key()
+    }
+
+    #[cfg(mires)]
+    #[inline(always)]
+    fn ssr_encode_value(&self, value: T) -> JsValue {
+        (**self).ssr_encode_value(value)
+    }
+}
+
 /// Runs `body` with `ctx` bound to `value` on the active SSR context stack, restoring the previous
 /// binding even if `body` throws or bails out.
 #[must_use]
-pub fn ssr_with_context<T, C: SsrContext<T>, R: SsrCarrier>(
+pub fn ssr_with_context<T, C: SsrContext<T> + ?Sized, R: SsrCarrier>(
     ctx: &C,
     value: T,
     body: impl FnOnce() -> R,
@@ -415,6 +444,230 @@ pub fn ssr_with_context<T, C: SsrContext<T>, R: SsrCarrier>(
     {
         let _ = (ctx, value);
         body()
+    }
+}
+
+/// Extracts a `Copy` [`SsrContext`] handle from a `.provider(...)` receiver without retaining a
+/// borrow on the receiver expression.
+///
+/// Used by the 2-tier `Deref` probe [`SsrProviderProbe`] so `#[component]` SSR codegen pushes
+/// context values for [`Context<T>`], [`JsContext<T>`], and references to them while passing
+/// unrelated user `.provider(a, b)` methods through unchanged.
+#[doc(hidden)]
+pub trait SsrContextHandle {
+    /// Context payload type accepted as the first argument to `.provider(value, children)`.
+    type Value;
+    /// Owned `Copy` context handle passed to [`ssr_with_context`].
+    type Handle: SsrContext<Self::Value> + Copy;
+
+    /// Copies the underlying context handle out of `self`.
+    fn ssr_context_handle(&self) -> Self::Handle;
+}
+
+impl<T: 'static> SsrContextHandle for Context<T> {
+    type Value = T;
+    type Handle = Context<T>;
+
+    #[inline(always)]
+    fn ssr_context_handle(&self) -> Self::Handle {
+        *self
+    }
+}
+
+impl<T> SsrContextHandle for JsContext<T> {
+    type Value = T;
+    type Handle = JsContext<T>;
+
+    #[inline(always)]
+    fn ssr_context_handle(&self) -> Self::Handle {
+        *self
+    }
+}
+
+impl<C: SsrContextHandle + ?Sized> SsrContextHandle for &C {
+    type Value = C::Value;
+    type Handle = C::Handle;
+
+    #[inline(always)]
+    fn ssr_context_handle(&self) -> Self::Handle {
+        (**self).ssr_context_handle()
+    }
+}
+
+impl<C: SsrContextHandle + ?Sized> SsrContextHandle for &mut C {
+    type Value = C::Value;
+    type Handle = C::Handle;
+
+    #[inline(always)]
+    fn ssr_context_handle(&self) -> Self::Handle {
+        (**self).ssr_context_handle()
+    }
+}
+
+/// Fallback tier for [`SsrProviderProbe`]: selected whenever a `.provider(a, b)` receiver is not a
+/// React [`Context<T>`] or [`JsContext<T>`] handle.
+#[doc(hidden)]
+#[repr(transparent)]
+pub struct SsrProviderFallback<R: ?Sized>(core::marker::PhantomData<fn(&R)>);
+
+/// 2-tier `Deref`-chain probe for `#[component]` SSR `.provider(val, body)` dispatch.
+///
+/// Inherent [`SsrProviderProbe::capture`] matches [`Context<T>`], [`JsContext<T>`], and arbitrary
+/// `&` / `&mut` references to them, returning a borrow-free [`SsrContextCaptured`]. Any other type
+/// derefs to [`SsrProviderFallback::capture`], returning a zero-sized [`SsrNonContext`] so the
+/// subsequent `.eval(...)` + `.finish(...)` invokes the receiver's real `.provider(a, b)` method
+/// (preserving `&self`, `&mut self`, and by-value `self` receivers and two-phase borrows).
+#[doc(hidden)]
+pub struct SsrProviderProbe<'a, R: ?Sized>(&'a R, SsrProviderFallback<R>);
+
+impl<R: ?Sized> core::ops::Deref for SsrProviderProbe<'_, R> {
+    type Target = SsrProviderFallback<R>;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.1
+    }
+}
+
+/// Creates a 2-tier `Deref` probe over `recv` to dispatch `.provider(val, body)` during SSR.
+#[doc(hidden)]
+#[inline(always)]
+#[must_use]
+pub fn ssr_with_context_probe<R: ?Sized>(recv: &R) -> SsrProviderProbe<'_, R> {
+    SsrProviderProbe(recv, SsrProviderFallback(core::marker::PhantomData))
+}
+
+/// Captured `Copy` SSR context handle returned by [`SsrProviderProbe::capture`].
+#[doc(hidden)]
+#[repr(transparent)]
+pub struct SsrContextCaptured<H>(H);
+
+/// Zero-sized marker returned by [`SsrProviderFallback::capture`] for non-context receivers.
+#[doc(hidden)]
+pub struct SsrNonContext;
+
+/// Completed SSR context evaluation in expression position, awaiting a dead-code fallback closure
+/// whose signature preserves type inference on the original `.provider(...)` call.
+#[doc(hidden)]
+pub struct SsrContextDone<V, B>(Element, core::marker::PhantomData<fn(V, B)>);
+
+/// Completed argument evaluation for a non-context `.provider(val, body)` expression.
+#[doc(hidden)]
+pub struct SsrNonContextDone<V, B>(V, B);
+
+/// Completed direct-to-[`SsrHtml`] context evaluation in component tail position.
+#[doc(hidden)]
+pub struct SsrContextHtmlDone<V>(SsrHtml, core::marker::PhantomData<fn(V)>);
+
+/// Completed direct-to-[`SsrHtml`] argument evaluation for a non-context tail `.provider(...)`.
+#[doc(hidden)]
+pub struct SsrNonContextHtmlDone<V>(V, SsrHtml);
+
+impl<C: SsrContextHandle + ?Sized> SsrProviderProbe<'_, C> {
+    /// Captures the `Copy` context handle and ends the temporary shared borrow on the receiver.
+    #[inline(always)]
+    #[must_use]
+    pub fn capture(&self) -> SsrContextCaptured<C::Handle> {
+        SsrContextCaptured(self.0.ssr_context_handle())
+    }
+}
+
+impl<R: ?Sized> SsrProviderFallback<R> {
+    /// Ends the temporary shared borrow and routes `.provider(val, body)` to the real method.
+    #[inline(always)]
+    #[must_use]
+    pub const fn capture(&self) -> SsrNonContext {
+        SsrNonContext
+    }
+}
+
+impl<H: SsrContextHandle + SsrContext<H::Value>> SsrContextCaptured<H> {
+    /// Evaluates `body` with `val` pushed onto the active SSR context stack, restoring the stack
+    /// even if `body` throws or bails out.
+    #[inline(always)]
+    #[must_use]
+    pub fn eval<B: SsrChild>(
+        self,
+        val: H::Value,
+        body: impl FnOnce() -> B,
+    ) -> SsrContextDone<H::Value, B> {
+        #[cfg(mires)]
+        let el = ssr_with_context(&self.0, val, || ssr_child(body())).into_element();
+        #[cfg(not(mires))]
+        let el = ssr_with_context(&self.0, val, || {
+            let _ = body();
+            Element::from_value_unchecked(HostHandle::__host_stub(0).as_value())
+        });
+        SsrContextDone(el, core::marker::PhantomData)
+    }
+
+    /// Evaluates a direct-to-[`SsrHtml`] tail `body` with `val` pushed onto the active SSR context
+    /// stack, restoring the stack even if `body` throws or bails out.
+    #[inline(always)]
+    #[must_use]
+    pub fn eval_html(
+        self,
+        val: H::Value,
+        body: impl FnOnce() -> SsrHtml,
+    ) -> SsrContextHtmlDone<H::Value> {
+        SsrContextHtmlDone(
+            ssr_with_context(&self.0, val, body),
+            core::marker::PhantomData,
+        )
+    }
+}
+
+impl<V, B> SsrContextDone<V, B> {
+    /// Returns the SSR-rendered [`Element`] without invoking the VDOM fallback closure.
+    #[inline(always)]
+    #[must_use]
+    pub fn finish(self, _fallback: impl FnOnce(V, B) -> Element) -> Element {
+        self.0
+    }
+}
+
+impl<V> SsrContextHtmlDone<V> {
+    /// Returns the SSR-rendered [`SsrHtml`] without invoking the VDOM fallback closure.
+    #[inline(always)]
+    #[must_use]
+    pub fn finish_html(self, _fallback: impl FnOnce(V, SsrHtml) -> SsrHtml) -> SsrHtml {
+        self.0
+    }
+}
+
+impl SsrNonContext {
+    /// Evaluates `body` eagerly so any borrows held by `body` end before `finish` calls
+    /// `recv.provider(...)`.
+    #[inline(always)]
+    #[must_use]
+    pub fn eval<V, B>(self, val: V, body: impl FnOnce() -> B) -> SsrNonContextDone<V, B> {
+        SsrNonContextDone(val, body())
+    }
+
+    /// Evaluates a direct-to-[`SsrHtml`] `body` eagerly before `finish_html` invokes the user's
+    /// `.provider(val, Element)` method.
+    #[inline(always)]
+    #[must_use]
+    pub fn eval_html<V>(self, val: V, body: impl FnOnce() -> SsrHtml) -> SsrNonContextHtmlDone<V> {
+        SsrNonContextHtmlDone(val, body())
+    }
+}
+
+impl<V, B> SsrNonContextDone<V, B> {
+    /// Invokes the receiver's real `.provider(val, body)` method.
+    #[inline(always)]
+    pub fn finish<Out>(self, fallback: impl FnOnce(V, B) -> Out) -> Out {
+        fallback(self.0, self.1)
+    }
+}
+
+impl<V> SsrNonContextHtmlDone<V> {
+    /// Invokes the receiver's real `.provider(val, Element)` method and converts its result into
+    /// [`SsrHtml`].
+    #[inline(always)]
+    #[must_use]
+    pub fn finish_html(self, fallback: impl FnOnce(V, SsrHtml) -> SsrHtml) -> SsrHtml {
+        fallback(self.0, self.1)
     }
 }
 

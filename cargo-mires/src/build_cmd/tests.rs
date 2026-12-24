@@ -281,6 +281,7 @@ fn sample_context(out_dir: PathBuf) -> PackageContext {
             reexport: Vec::new(),
             message_format: MessageFormat::Human,
         },
+        js_dir: None,
         dep_files: Vec::new(),
     }
 }

@@ -11,10 +11,23 @@ use super::{ActionStatus, AddAction, PlannedWrite};
 const CHECK_CFG_LINE: &str = "unexpected_cfgs = { level = \"warn\", check-cfg = ['cfg(mires)'] }";
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(super) struct CargoPatchOptions {
+pub(super) enum CargoJsDirPatch<'a> {
+    /// Leave any existing `[package.metadata.mires].js-dir` untouched.
+    #[default]
+    Keep,
+    /// JS app is co-located with the Rust crate: omit `js-dir` when absent, or update a stale
+    /// existing `js-dir` entry to `"."`.
+    Colocated,
+    /// Persist `js-dir = "<rel_posix>"` in `[package.metadata.mires]`.
+    Set(&'a str),
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct CargoPatchOptions<'a> {
     pub(super) include_react: bool,
     pub(super) use_client: bool,
     pub(super) has_src_lib: bool,
+    pub(super) js_dir: CargoJsDirPatch<'a>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -26,7 +39,7 @@ pub(super) struct GitignoreRequirements {
 pub(super) fn patch_cargo_toml(
     raw: &str,
     deps: &DependencySpecs,
-    opts: CargoPatchOptions,
+    opts: CargoPatchOptions<'_>,
 ) -> (String, Vec<String>) {
     let mut content = raw.to_owned();
     let mut notes = Vec::new();
@@ -66,26 +79,72 @@ pub(super) fn patch_cargo_toml(
             content.push('\n');
         }
         content.push_str("\n[package.metadata.mires]\nformat = \"esm\"\ndts = true\n");
+        let mut extras = Vec::new();
         if opts.use_client {
             content.push_str("use-client = true\n");
-            notes.push("added `[package.metadata.mires]` (`use-client = true`)".to_owned());
-        } else {
-            notes.push("added `[package.metadata.mires]`".to_owned());
+            extras.push("`use-client = true`".to_owned());
         }
-    } else if opts.use_client
-        && !toml_table_has_any_key(
-            &content,
-            &["package", "metadata", "mires"],
-            &["use-client", "use_client"],
-        )
-    {
-        content = insert_into_toml_table(
-            &content,
-            &["package", "metadata", "mires"],
-            "[package.metadata.mires]",
-            &["use-client = true".to_owned()],
-        );
-        notes.push("added `use-client = true` to `[package.metadata.mires]`".to_owned());
+        if let CargoJsDirPatch::Set(js_dir) = opts.js_dir {
+            let quoted = format_toml_string_literal(js_dir);
+            content.push_str(&format!("js-dir = {quoted}\n"));
+            extras.push(format!("`js-dir = {quoted}`"));
+        }
+        if extras.is_empty() {
+            notes.push("added `[package.metadata.mires]`".to_owned());
+        } else {
+            notes.push(format!(
+                "added `[package.metadata.mires]` ({})",
+                extras.join(", ")
+            ));
+        }
+    } else {
+        if opts.use_client
+            && !toml_table_has_any_key(
+                &content,
+                &["package", "metadata", "mires"],
+                &["use-client", "use_client"],
+            )
+        {
+            content = insert_into_toml_table(
+                &content,
+                &["package", "metadata", "mires"],
+                "[package.metadata.mires]",
+                &["use-client = true".to_owned()],
+            );
+            notes.push("added `use-client = true` to `[package.metadata.mires]`".to_owned());
+        }
+
+        match opts.js_dir {
+            CargoJsDirPatch::Keep => {}
+            CargoJsDirPatch::Colocated => {
+                if let Some((updated, note)) = upsert_toml_table_string_key(
+                    &content,
+                    &["package", "metadata", "mires"],
+                    "[package.metadata.mires]",
+                    "js-dir",
+                    &["js-dir", "js_dir"],
+                    ".",
+                    false,
+                ) {
+                    content = updated;
+                    notes.push(note);
+                }
+            }
+            CargoJsDirPatch::Set(js_dir) => {
+                if let Some((updated, note)) = upsert_toml_table_string_key(
+                    &content,
+                    &["package", "metadata", "mires"],
+                    "[package.metadata.mires]",
+                    "js-dir",
+                    &["js-dir", "js_dir"],
+                    js_dir,
+                    true,
+                ) {
+                    content = updated;
+                    notes.push(note);
+                }
+            }
+        }
     }
 
     (content, notes)
@@ -171,6 +230,71 @@ fn toml_table_has_any_key(content: &str, table: &[&str], keys: &[&str]) -> bool 
         let stripped = strip_toml_comment(line).trim();
         split_toml_key_value(stripped).is_some_and(|(lhs, _)| keys.contains(&lhs))
     })
+}
+
+fn format_toml_string_literal(value: &str) -> String {
+    serde_json::to_string(value).expect("invariant: serializing Rust &str to TOML basic string")
+}
+
+fn upsert_toml_table_string_key(
+    content: &str,
+    table: &[&str],
+    header_literal: &str,
+    canonical_key: &str,
+    aliases: &[&str],
+    new_value: &str,
+    insert_if_missing: bool,
+) -> Option<(String, String)> {
+    let lines: Vec<&str> = content.lines().collect();
+    let (start, end) = find_toml_table_range(&lines, table)?;
+    let quoted = format_toml_string_literal(new_value);
+
+    for (idx, line) in lines.iter().enumerate().take(end).skip(start + 1) {
+        let code_part = strip_toml_comment(line);
+        let stripped = code_part.trim();
+        if let Some((lhs, rhs)) = split_toml_key_value(stripped) {
+            if aliases.contains(&lhs) {
+                if parse_toml_string_literal(rhs).as_deref() == Some(new_value) {
+                    return None;
+                }
+                let comment_part = &line[code_part.len()..];
+                let indent_len = code_part.len() - code_part.trim_start().len();
+                let indent = &code_part[..indent_len];
+                let updated_line = if comment_part.is_empty() {
+                    format!("{indent}{lhs} = {quoted}")
+                } else {
+                    let trailing_ws_len = code_part.len() - code_part.trim_end().len();
+                    let sep = if trailing_ws_len > 0 {
+                        &code_part[code_part.len() - trailing_ws_len..]
+                    } else {
+                        " "
+                    };
+                    format!("{indent}{lhs} = {quoted}{sep}{comment_part}")
+                };
+                let mut out_lines: Vec<String> = lines.iter().map(|l| (*l).to_owned()).collect();
+                out_lines[idx] = updated_line;
+                return Some((
+                    rejoin_lines(&out_lines, content.ends_with('\n')),
+                    format!("updated `{lhs} = {quoted}` in `{header_literal}`"),
+                ));
+            }
+        }
+    }
+
+    if !insert_if_missing {
+        return None;
+    }
+
+    let updated = insert_into_toml_table(
+        content,
+        table,
+        header_literal,
+        &[format!("{canonical_key} = {quoted}")],
+    );
+    Some((
+        updated,
+        format!("added `{canonical_key} = {quoted}` to `{header_literal}`"),
+    ))
 }
 
 fn parse_toml_string_literal(raw: &str) -> Option<String> {

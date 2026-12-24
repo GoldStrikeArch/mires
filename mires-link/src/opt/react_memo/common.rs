@@ -25,7 +25,7 @@ use crate::jir::types::{
     AdtKind, BoundaryKind, EnumRepr, FieldDescriptor, FieldIdx, FieldKey, IntFacts, IntWidth,
     JsFacts, JsShape, LayoutFacts, NominalAbi, PinnedBoundary, PointerForm,
     RepresentationCandidate, SpecializedEnumRepr, StructMeta, TransparentField, TypeDescriptor,
-    TypeKind, TypeTable, WireEnumRepr,
+    TypeKind, TypeTable, WellKnownAdt, WireEnumRepr,
 };
 use crate::lower::js::host::ItemIndex;
 use crate::opt::memo_slots::{call_host_intrinsic, is_memo_cache_alloc};
@@ -297,10 +297,11 @@ pub(super) fn type_may_contain_host_handle(table: &TypeTable, ty: TypeId, depth:
             {
                 return false;
             }
-            if matches!(
+            if (matches!(
                 desc.candidate(),
                 RepresentationCandidate::Vec | RepresentationCandidate::Box
-            ) && !args.is_empty()
+            ) || desc.well_known() == Some(WellKnownAdt::RawVec))
+                && !args.is_empty()
             {
                 return args
                     .iter()
@@ -943,10 +944,11 @@ pub(super) fn contains_rust_interior_mutability(interns: &Interns, ty: TypeId, d
             .iter()
             .any(|&u| contains_rust_interior_mutability(interns, u, depth - 1)),
         TypeKind::Adt { args, kind, .. } => {
-            if matches!(
+            if (matches!(
                 desc.candidate(),
                 RepresentationCandidate::Vec | RepresentationCandidate::Box
-            ) && !args.is_empty()
+            ) || desc.well_known() == Some(WellKnownAdt::RawVec))
+                && !args.is_empty()
             {
                 return args
                     .iter()
@@ -1083,34 +1085,7 @@ pub(super) fn is_enum_adt(table: &TypeTable, ty: TypeId) -> bool {
     )
 }
 
-/// Whether `desc` is standard-library `alloc::raw_vec::RawVec<T, A>` (an owned contiguous buffer
-/// backing `Vec<T>`, `VecDeque<T>`, etc. whose interior mutability depends solely on its `T` and
-/// allocator `A` type arguments, not on its internal `NonNull<u8>` raw pointer).
-fn is_alloc_raw_vec_descriptor(desc: &TypeDescriptor, interns: &Interns) -> bool {
-    let TypeKind::Adt { args, kind, .. } = &desc.kind else {
-        return false;
-    };
-    if args.is_empty() {
-        return false;
-    }
-    if desc
-        .name
-        .and_then(|s| interns.str(s))
-        .is_some_and(|n| n == "alloc::raw_vec::RawVec" || n.ends_with("::raw_vec::RawVec"))
-    {
-        return true;
-    }
-    let AdtKind::Struct { name, fields, .. } = kind else {
-        return false;
-    };
-    interns.str(*name) == Some("RawVec")
-        && fields.iter().any(|f| match f.key {
-            FieldKey::Name(s) => matches!(interns.str(s), Some("inner" | "ptr")),
-            FieldKey::Index(_) | FieldKey::Transparent => false,
-        })
-}
-
-fn is_arg_checked_container(desc: &TypeDescriptor, interns: &Interns) -> bool {
+fn is_arg_checked_container(desc: &TypeDescriptor) -> bool {
     matches!(
         desc.candidate(),
         RepresentationCandidate::Vec
@@ -1126,7 +1101,7 @@ fn is_arg_checked_container(desc: &TypeDescriptor, interns: &Interns) -> bool {
             | BoundaryKind::BTreeSet
             | BoundaryKind::StdHashMap
             | BoundaryKind::StdHashSet
-    ) || is_alloc_raw_vec_descriptor(desc, interns)
+    ) || desc.well_known() == Some(WellKnownAdt::RawVec)
 }
 
 /// Whether `ty` is deeply immutable (`Freeze`) when stored inside a `HostBox<T>` (`State<T>` /
@@ -1161,19 +1136,6 @@ pub(super) fn is_freeze_box_payload(interns: &Interns, ty: TypeId, depth: u8) ->
     {
         return false;
     }
-    if matches!(
-        desc.candidate(),
-        RepresentationCandidate::RefCell
-            | RepresentationCandidate::RefCellRef
-            | RepresentationCandidate::RefCellRefMut
-            | RepresentationCandidate::Mutex
-            | RepresentationCandidate::MutexGuard
-            | RepresentationCandidate::RwLock
-            | RepresentationCandidate::RwLockReadGuard
-            | RepresentationCandidate::RwLockWriteGuard
-    ) {
-        return false;
-    }
     if desc.layout.is_zst() {
         return true;
     }
@@ -1205,7 +1167,7 @@ pub(super) fn is_freeze_box_payload(interns: &Interns, ty: TypeId, depth: u8) ->
             if desc.candidate() == RepresentationCandidate::String {
                 return true;
             }
-            if is_arg_checked_container(desc, interns) {
+            if is_arg_checked_container(desc) {
                 if !args.is_empty() {
                     return args
                         .iter()
@@ -1295,7 +1257,7 @@ pub(super) fn type_contains_interior_mutability(interns: &Interns, ty: TypeId, d
             if desc.candidate() == RepresentationCandidate::String {
                 return false;
             }
-            if is_arg_checked_container(desc, interns) && !args.is_empty() {
+            if is_arg_checked_container(desc) && !args.is_empty() {
                 return args
                     .iter()
                     .any(|&a| type_contains_interior_mutability(interns, a, depth - 1));

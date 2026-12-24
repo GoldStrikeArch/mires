@@ -218,17 +218,24 @@ pub fn exact_f64_lit(expr: &Expr) -> Option<f64> {
 
 /// If `expr` is an exact IEEE-754 safe integer literal (`-(2^53 - 1)..=(2^53 - 1)`),
 /// optionally negated via unary `-`, returns its `i64` value.
+///
+/// Rejects negative zero (`-0.0` and `Unary(Neg, Num(0.0))`) so IEEE-754 signed-zero arithmetic
+/// (e.g. `-0.0 - 0.0 === -0.0`) is never folded to `+0.0`.
 pub fn exact_int_lit(expr: &Expr) -> Option<i64> {
     const MAX_SAFE_INT: f64 = 9_007_199_254_740_991.0;
     match expr {
         Expr::Num(n)
-            if n.is_finite() && n.fract() == 0.0 && (-MAX_SAFE_INT..=MAX_SAFE_INT).contains(n) =>
+            if n.is_finite()
+                && n.fract() == 0.0
+                && !(*n == 0.0 && n.is_sign_negative())
+                && (-MAX_SAFE_INT..=MAX_SAFE_INT).contains(n) =>
         {
             Some(*n as i64)
         }
         Expr::Unary(UnOp::Neg, inner) => match inner.as_ref() {
             Expr::Num(n)
-                if n.is_finite()
+                if *n != 0.0
+                    && n.is_finite()
                     && n.fract() == 0.0
                     && (-MAX_SAFE_INT..=MAX_SAFE_INT).contains(n) =>
             {
@@ -2250,10 +2257,24 @@ mod tests {
     fn predicates_literals_and_ident_helpers_preserve_edge_cases() {
         // Signed zero vs positive zero.
         let neg_zero = Expr::Num(-0.0);
+        let unary_neg_zero = Expr::Unary(UnOp::Neg, Box::new(Expr::Num(0.0)));
+        let unary_neg_neg_zero = Expr::Unary(UnOp::Neg, Box::new(Expr::Num(-0.0)));
         let pos_zero = Expr::Num(0.0);
         assert!(is_zero_num(&neg_zero));
         assert!(!is_pos_zero(&neg_zero));
         assert!(is_pos_zero(&pos_zero));
+        assert_eq!(exact_int_lit(&pos_zero), Some(0));
+        assert_eq!(exact_i32(&pos_zero), Some(0));
+        assert_eq!(exact_u32(&pos_zero), Some(0));
+        assert_eq!(to_i32_bits(&pos_zero), Some(0));
+        assert_eq!(exact_u8(&pos_zero), Some(0));
+        for z in [&neg_zero, &unary_neg_zero, &unary_neg_neg_zero] {
+            assert_eq!(exact_int_lit(z), None);
+            assert_eq!(exact_i32(z), None);
+            assert_eq!(exact_u32(z), None);
+            assert_eq!(to_i32_bits(z), None);
+            assert_eq!(exact_u8(z), None);
+        }
 
         // Pure atoms vs simple atoms.
         let neg_one = Expr::Unary(UnOp::Neg, Box::new(Expr::Num(1.0)));

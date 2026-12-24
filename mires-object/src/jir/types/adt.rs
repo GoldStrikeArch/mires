@@ -211,6 +211,7 @@ pub enum WellKnownAdt {
     /// Append-only: postcard serializes this enum by index.
     PanicInfo,
     TwoWaySearcher,
+    RawVec,
 }
 
 /// Representation candidate tags valid exclusively on [`AdtKind::Struct`].

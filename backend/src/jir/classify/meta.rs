@@ -171,27 +171,22 @@ fn well_known_adt(tcx: TyCtxt<'_>, did: DefId) -> Option<WellKnownAdt> {
     if tcx.lang_items().get(LangItem::PanicInfo) == Some(did) {
         return Some(WellKnownAdt::PanicInfo);
     }
-    if tcx.crate_name(did.krate).as_str() != "core" {
-        return None;
-    }
+    let krate = tcx.crate_name(did.krate);
     let item_sym = tcx.item_name(did);
-    match item_sym.as_str() {
-        "PanicInfo" => {
-            let is_direct_mod_item = tcx
-                .opt_parent(did)
-                .is_some_and(|parent| matches!(tcx.def_kind(parent), DefKind::Mod));
-            let in_panic_mod = is_direct_mod_item
-                && (enclosing_mods_eq(tcx, did, &["panic", "panic_info"])
-                    || enclosing_mods_eq(tcx, did, &["panic"]));
-            in_panic_mod.then_some(WellKnownAdt::PanicInfo)
-        }
-        "TwoWaySearcher" => {
-            let is_direct_mod_item = tcx
-                .opt_parent(did)
-                .is_some_and(|parent| matches!(tcx.def_kind(parent), DefKind::Mod));
-            (is_direct_mod_item && enclosing_mods_eq(tcx, did, &["str", "pattern"]))
-                .then_some(WellKnownAdt::TwoWaySearcher)
-        }
+    let is_direct_mod_item = || {
+        tcx.opt_parent(did)
+            .is_some_and(|parent| matches!(tcx.def_kind(parent), DefKind::Mod))
+    };
+    match (krate.as_str(), item_sym.as_str()) {
+        ("core", "PanicInfo") => (is_direct_mod_item()
+            && (enclosing_mods_eq(tcx, did, &["panic", "panic_info"])
+                || enclosing_mods_eq(tcx, did, &["panic"])))
+        .then_some(WellKnownAdt::PanicInfo),
+        ("core", "TwoWaySearcher") => (is_direct_mod_item()
+            && enclosing_mods_eq(tcx, did, &["str", "pattern"]))
+        .then_some(WellKnownAdt::TwoWaySearcher),
+        ("alloc", "RawVec") => (is_direct_mod_item() && enclosing_mods_eq(tcx, did, &["raw_vec"]))
+            .then_some(WellKnownAdt::RawVec),
         _ => None,
     }
 }

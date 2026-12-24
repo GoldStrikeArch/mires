@@ -328,6 +328,7 @@ workspace = true
             include_react: true,
             use_client: false,
             has_src_lib: true,
+            ..CargoPatchOptions::default()
         },
     );
     assert!(
@@ -1124,6 +1125,7 @@ fn add_nextjs_persists_use_client_in_cargo_metadata() {
             include_react: true,
             use_client: true,
             has_src_lib: false,
+            ..CargoPatchOptions::default()
         },
     );
     assert!(patched.contains("use-client = true"), "{patched}");
@@ -1141,6 +1143,7 @@ fn add_nextjs_persists_use_client_in_cargo_metadata() {
             include_react: false,
             use_client: true,
             has_src_lib: false,
+            ..CargoPatchOptions::default()
         },
     );
     assert!(kept.contains("use-client = false"), "{kept}");
@@ -1898,5 +1901,183 @@ fn explicit_js_dir_supports_sibling_app_bundlers_and_errors_cleanly() {
     assert!(esb_cfg.contains("crateDir: \"../crate\""), "{esb_cfg}");
     assert!(esb_cfg.contains("projectRoot: \".\""), "{esb_cfg}");
 
+    // Re-running with different `--js-dir` updates `[package.metadata.mires].js-dir` in place.
+    let final_cargo = fs::read_to_string(crate_dir.join("Cargo.toml")).unwrap();
+    assert!(
+        final_cargo.contains("js-dir = \"../esb-app\""),
+        "expected updated js-dir in Cargo.toml:\n{final_cargo}"
+    );
+    assert!(
+        !final_cargo.contains("js-dir = \"../frontend\""),
+        "old js-dir must be replaced, not duplicated:\n{final_cargo}"
+    );
+    assert_eq!(
+        final_cargo.matches("js-dir =").count(),
+        1,
+        "js-dir must appear exactly once:\n{final_cargo}"
+    );
+
     fs::remove_dir_all(&repo).unwrap();
+}
+
+#[test]
+fn add_persists_and_updates_js_dir_metadata_for_sibling_and_child_apps_with_spaces() {
+    // 1. Sibling JS app with spaces (`../shop ui`) persists `js-dir = "../shop ui"` in Cargo.toml,
+    //    is idempotent on re-run, updates cleanly when retargeted to `../admin ui`, and does not
+    //    put `mires-env.d.ts` in the crate `.gitignore`.
+    let repo = temp_dir("persist-js-dir-sibling");
+    let crate_dir = repo.join("crate");
+    let shop_ui = repo.join("shop ui");
+    let admin_ui = repo.join("admin ui");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(crate_dir.join("src")).unwrap();
+    fs::create_dir_all(&shop_ui).unwrap();
+    fs::create_dir_all(&admin_ui).unwrap();
+
+    fs::write(
+        crate_dir.join("Cargo.toml"),
+        "[package]\nname = \"shop-core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(crate_dir.join("src").join("lib.rs"), "").unwrap();
+    fs::write(
+        shop_ui.join("package.json"),
+        "{\"name\": \"shop-ui\", \"devDependencies\": {\"vite\": \"^6.0.0\"}}\n",
+    )
+    .unwrap();
+    fs::write(
+        admin_ui.join("package.json"),
+        "{\"name\": \"admin-ui\", \"devDependencies\": {\"vite\": \"^6.0.0\"}}\n",
+    )
+    .unwrap();
+
+    let shop_opts = AddCliOptions {
+        path: PathBuf::from("."),
+        js_dir: Some(PathBuf::from("..").join("shop ui")),
+        vite: true,
+        ..AddCliOptions::default()
+    };
+    add_to_project_with_cwd(&shop_opts, &crate_dir).unwrap();
+    let cargo_v1 = fs::read_to_string(crate_dir.join("Cargo.toml")).unwrap();
+    assert!(
+        cargo_v1.contains("js-dir = \"../shop ui\"\n"),
+        "expected quoted sibling js-dir in Cargo.toml:\n{cargo_v1}"
+    );
+    let crate_gi = fs::read_to_string(crate_dir.join(".gitignore")).unwrap();
+    assert!(crate_gi.contains("/target"), "{crate_gi}");
+    assert!(!crate_gi.contains("mires-env.d.ts"), "{crate_gi}");
+    let shop_gi = fs::read_to_string(shop_ui.join(".gitignore")).unwrap();
+    assert!(shop_gi.contains("mires-env.d.ts"), "{shop_gi}");
+
+    // Second run with same `--js-dir` is a no-op.
+    let rerun = add_to_project_with_cwd(&shop_opts, &crate_dir).unwrap();
+    assert!(rerun
+        .actions
+        .iter()
+        .all(|a| a.status == ActionStatus::Unchanged));
+
+    // Re-running with a different `--js-dir` updates `js-dir` in place.
+    let admin_opts = AddCliOptions {
+        path: PathBuf::from("."),
+        js_dir: Some(PathBuf::from("..").join("admin ui")),
+        vite: true,
+        ..AddCliOptions::default()
+    };
+    add_to_project_with_cwd(&admin_opts, &crate_dir).unwrap();
+    let cargo_v2 = fs::read_to_string(crate_dir.join("Cargo.toml")).unwrap();
+    assert!(
+        cargo_v2.contains("js-dir = \"../admin ui\"\n"),
+        "expected updated js-dir:\n{cargo_v2}"
+    );
+    assert!(!cargo_v2.contains("../shop ui"), "{cargo_v2}");
+    assert_eq!(cargo_v2.matches("js-dir =").count(), 1);
+
+    // Running `add` without bundler flags (e.g. `--react`) preserves existing `js-dir`.
+    add_to_project_with_cwd(
+        &AddCliOptions {
+            path: PathBuf::from("."),
+            react: true,
+            ..AddCliOptions::default()
+        },
+        &crate_dir,
+    )
+    .unwrap();
+    let cargo_v3 = fs::read_to_string(crate_dir.join("Cargo.toml")).unwrap();
+    assert!(
+        cargo_v3.contains("js-dir = \"../admin ui\"\n"),
+        "non-bundler add must preserve existing js-dir:\n{cargo_v3}"
+    );
+
+    fs::remove_dir_all(&repo).unwrap();
+
+    // 2. Auto-discovered single child JS app with spaces (`shop ui`) persists `js-dir = "shop ui"`.
+    let child_repo = temp_dir("persist-js-dir-child");
+    let child_ui = child_repo.join("shop ui");
+    fs::create_dir_all(child_repo.join(".git")).unwrap();
+    fs::create_dir_all(child_repo.join("src")).unwrap();
+    fs::create_dir_all(&child_ui).unwrap();
+    fs::write(
+        child_repo.join("Cargo.toml"),
+        "[package]\nname = \"root-crate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(child_repo.join("src").join("lib.rs"), "").unwrap();
+    fs::write(
+        child_ui.join("package.json"),
+        "{\"name\": \"shop-ui\", \"devDependencies\": {\"vite\": \"^6.0.0\"}}\n",
+    )
+    .unwrap();
+
+    let child_opts = AddCliOptions {
+        path: PathBuf::from("."),
+        vite: true,
+        ..AddCliOptions::default()
+    };
+    add_to_project_with_cwd(&child_opts, &child_repo).unwrap();
+    let child_cargo = fs::read_to_string(child_repo.join("Cargo.toml")).unwrap();
+    assert!(
+        child_cargo.contains("js-dir = \"shop ui\"\n"),
+        "expected child js-dir in Cargo.toml:\n{child_cargo}"
+    );
+    let child_rerun = add_to_project_with_cwd(&child_opts, &child_repo).unwrap();
+    assert!(child_rerun
+        .actions
+        .iter()
+        .all(|a| a.status == ActionStatus::Unchanged));
+
+    fs::remove_dir_all(&child_repo).unwrap();
+
+    // 3. Direct `patch_cargo_toml` preserves inline comments when updating `js_dir` and leaves
+    //    co-located manifests without `js-dir`.
+    let deps = DependencySpecs::resolve(None).unwrap();
+    let with_comment = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[package.metadata.mires]\nformat = \"esm\"\njs_dir = '../old' # keep note\n";
+    let (updated, notes) = patch_cargo_toml(
+        with_comment,
+        &deps,
+        CargoPatchOptions {
+            js_dir: CargoJsDirPatch::Set("../shop ui"),
+            ..CargoPatchOptions::default()
+        },
+    );
+    assert!(
+        updated.contains("js_dir = \"../shop ui\" # keep note\n"),
+        "expected inline comment preserved:\n{updated}"
+    );
+    assert!(
+        notes.iter().any(|n| n.contains("updated `js_dir")),
+        "{notes:?}"
+    );
+
+    let (coloc_fresh, _) = patch_cargo_toml(
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        &deps,
+        CargoPatchOptions {
+            js_dir: CargoJsDirPatch::Colocated,
+            ..CargoPatchOptions::default()
+        },
+    );
+    assert!(
+        !coloc_fresh.contains("js-dir"),
+        "co-located project must not emit js-dir:\n{coloc_fresh}"
+    );
 }

@@ -688,7 +688,8 @@ export function miresPlugin(options = {}) {
   }
 
   async function triggerDevRebuild() {
-    if (!devServer) {
+    const owner = devServer;
+    if (!owner) {
       return;
     }
     if (activeRebuild) {
@@ -702,6 +703,9 @@ export function miresPlugin(options = {}) {
         rebuildPending = false;
         try {
           const { prevEmitted, runtimeDiff } = await executeBuild();
+          if (devServer !== owner) {
+            return;
+          }
           const currentEmitted = session.getEmittedFiles();
           const idsToInvalidate = new Set([session.virtualId]);
           // Keep byte-identical runtime modules (`shared.runtime.mjs`, `runtime_file`,
@@ -729,8 +733,8 @@ export function miresPlugin(options = {}) {
             }
           }
           const timestamp = Date.now();
-          const invalidatedNodes = invalidateViteModules(devServer, idsToInvalidate, timestamp);
-          if (devServer.ws && typeof devServer.ws.send === "function") {
+          const invalidatedNodes = invalidateViteModules(owner, idsToInvalidate, timestamp);
+          if (devServer === owner && owner.ws && typeof owner.ws.send === "function") {
             let hmrUpdates = [];
             if (isReactRefreshActive() && !runtimeDiff.changed) {
               const boundaryNodes = new Set();
@@ -756,32 +760,40 @@ export function miresPlugin(options = {}) {
               }
             }
             if (hmrUpdates.length > 0) {
-              devServer.ws.send({
+              owner.ws.send({
                 type: "update",
                 updates: hmrUpdates,
               });
             } else {
-              devServer.ws.send({ type: "full-reload", path: "*" });
+              owner.ws.send({ type: "full-reload", path: "*" });
             }
           }
         } catch (err) {
+          if (devServer !== owner) {
+            return;
+          }
           const baseDir = options.crateDir ? path.resolve(options.crateDir) : process.cwd();
           const errPayload = buildViteErrorPayload(err, baseDir);
-          if (devServer.config?.logger?.error) {
-            devServer.config.logger.error(`[vite-plugin-mires] ${errPayload.message}`);
+          if (owner.config?.logger?.error) {
+            owner.config.logger.error(`[vite-plugin-mires] ${errPayload.message}`);
           } else {
             console.error(`[vite-plugin-mires] ${errPayload.message}`);
           }
-          if (devServer.ws && typeof devServer.ws.send === "function") {
-            devServer.ws.send({
+          if (devServer === owner && owner.ws && typeof owner.ws.send === "function") {
+            owner.ws.send({
               type: "error",
               err: errPayload,
             });
           }
         }
-      } while (rebuildPending && devServer);
+      } while (rebuildPending && devServer === owner);
     } finally {
       activeRebuild = false;
+      if (rebuildPending && devServer && devServer !== owner) {
+        queueMicrotask(() => {
+          void triggerDevRebuild();
+        });
+      }
     }
   }
 
@@ -913,15 +925,25 @@ export function miresPlugin(options = {}) {
     },
 
     async buildStart() {
+      const owner = devServer;
       try {
         const { report: built } = await executeBuild();
+        if (owner && devServer !== owner) {
+          return;
+        }
         if (typeof this?.addWatchFile === "function") {
           for (const dep of built.dep_files) {
             this.addWatchFile(dep);
           }
         }
       } catch (err) {
-        if (!isServe || !devServer) {
+        if (!isServe) {
+          throw err;
+        }
+        if (owner && devServer !== owner) {
+          return;
+        }
+        if (!devServer) {
           throw err;
         }
         // Seed fallback watchers on dev startup failure so fixing the `.rs` error triggers a rebuild
@@ -1009,6 +1031,7 @@ export function miresPlugin(options = {}) {
         isServe = true;
       }
       devServer = server;
+      rebuildPending = false;
       addedToWatcher = new Set();
       clientRefreshStatus = new Map();
       ssrLoadedPaths = new Set();
@@ -1026,7 +1049,10 @@ export function miresPlugin(options = {}) {
         server.httpServer.once("close", () => {
           clearDebounceTimer();
           session.stopDevDaemon();
-          devServer = null;
+          if (devServer === server) {
+            devServer = null;
+            rebuildPending = false;
+          }
         });
       }
     },
@@ -1034,6 +1060,8 @@ export function miresPlugin(options = {}) {
     closeWatcher() {
       clearDebounceTimer();
       session.stopDevDaemon();
+      devServer = null;
+      rebuildPending = false;
     },
 
     closeBundle() {

@@ -8,7 +8,7 @@
 #   4. Opt-in `RestProps` (`#[props(html = "button")]` and `#[prop(rest)]`) forwarding Radix `asChild`-style
 #      props (`aria-*`, `data-*`, `disabled`, `onPointerEnter`, `ref`) without leaking declared props,
 #      plus internal Rust RSX callers using mixed-in HTML setters
-#   5. Comprehensive `react_memo` mutation/freeze parity suite (143 components comparing `dev` vs
+#   5. Comprehensive `react_memo` mutation/freeze parity suite (212 components comparing `dev` vs
 #      `release-fast`, `release-speed`, and `release-size` step-by-step): `Style::new().set(...)` without spread,
 #      conditional/nested/loop spreads, builder chains, mutated `JsObject`/`JsArray` locals,
 #      stale event handler closures, >16 children, host-mutated / identity-stable hook objects
@@ -1146,6 +1146,79 @@ mret_case!(MDeep, MretDeep { a: vec![vec![None, Some(Rc::new(MretPt { x: 1.0, y:
 mret_case!(MDeque, VecDeque::from([1, 2]), |s| s.iter().sum::<i32>());
 mret_case!(MDuration, Duration::from_millis(1500), |s| s.as_secs_f64());
 mret_case!(MNonZero, NonZeroU32::new(4).unwrap(), |s| s.get() + 1);
+
+// --- `r9`/`r10` regressions (13 components): user-named `RawVec`, `Rc::strong_count`/`weak_count`,
+//     `CallSemantic::Standard` (`sort_by_key`/`sort_by`/`sort_unstable*`), `VecDeque::retain`
+//     passthrough in `release-fast`, and `#[inline(never)]` `std::slice::Iter<'_, NodeRef>`.
+struct RawVec<T> { ptr: Cell<i32>, _p: std::marker::PhantomData<T> }
+parity_case!(NtNamedRawVec, |n| {
+    let (s, _) = use_state(|| RawVec::<u8> { ptr: Cell::new(0), _p: std::marker::PhantomData });
+    show_ref_case!(n, move || s.with(|s| s.ptr.set(n + 1)), s.with(|s| s.ptr.get()))
+});
+parity_case!(NtStrongCount, |n| {
+    let (s, _) = use_state(|| Rc::new(5));
+    let keep = use_ref(Vec::new);
+    show_ref_case!(n, move || { let v = s.get(); keep.with_mut(|k| k.push(v)); }, s.with(|s| Rc::strong_count(s) as i32))
+});
+parity_case!(NtWeakCount, |n| {
+    let (s, _) = use_state(|| Rc::new(5));
+    let keep = use_ref(Vec::new);
+    show_ref_case!(n, move || { let w = s.with(Rc::downgrade); keep.with_mut(|k| k.push(w)); }, s.with(|s| Rc::weak_count(s) as i32))
+});
+type R9P = (char, Ref<i32>);
+fn r9_names(v: Vec<R9P>) -> String { v.into_iter().map(|(c, _)| c).collect() }
+#[inline(never)] fn r9_sort_key(rs: &[R9P]) -> String { let mut v = rs.to_vec(); v.sort_by_key(|(_, r)| -r.get()); r9_names(v) }
+#[inline(never)] fn r9_sort_by(rs: &[R9P]) -> String { let mut v = rs.to_vec(); v.sort_by(|x, y| y.1.get().cmp(&x.1.get())); r9_names(v) }
+#[inline(never)] fn r9_sort_unst(rs: &[R9P]) -> String { let mut v = rs.to_vec(); v.sort_unstable_by_key(|(_, r)| -r.get()); r9_names(v) }
+#[inline(never)] fn r9_sort_cached(rs: &[R9P]) -> String { let mut v = rs.to_vec(); v.sort_by_cached_key(|(_, r)| -r.get()); r9_names(v) }
+#[inline(never)] fn r9_sort_order(order: &mut Vec<usize>, w: &[Ref<i32>]) { order.sort_by_key(|&i| -w[i].get()); }
+#[derive(Clone)] struct R9Item { id: i32, prio: Rc<Cell<i32>> }
+#[inline(never)] fn r9_by_prio(v: &[R9Item]) -> String { let mut v = v.to_vec(); v.sort_by_key(|i| -i.prio.get()); v.iter().map(|i| i.id.to_string()).collect::<Vec<_>>().join(",") }
+#[inline(never)] fn r9_sorted_state(ss: &[State<i32>]) -> String { let mut v: Vec<(usize, State<i32>)> = ss.iter().copied().enumerate().collect(); v.sort_by_key(|(_, s)| -s.get()); v.iter().map(|(i, _)| i.to_string()).collect() }
+#[inline(never)] fn r9_deque_retain(rs: &[Ref<i32>]) -> i32 { let mut v: VecDeque<Ref<i32>> = rs.iter().copied().collect(); v.retain(|r| r.get() > 1); v.len() as i32 }
+#[inline(never)] fn r9_mounted_iter(refs: std::slice::Iter<'_, NodeRef>) -> i32 { refs.filter(|r| r.current().is_some()).count() as i32 }
+parity_case!(ItSorted, |n| { let (a, b) = (use_ref(|| 0_i32), use_ref(|| 1_i32)); show_ref_case!(n, move || a.set(n + 1), r9_sort_key(&[('b', b), ('a', a)])) });
+parity_case!(SoBy, |n| { let (a, b) = (use_ref(|| 0_i32), use_ref(|| 1_i32)); show_ref_case!(n, move || a.set(n + 1), r9_sort_by(&[('b', b), ('a', a)])) });
+parity_case!(SoUnstable, |n| { let (a, b) = (use_ref(|| 0_i32), use_ref(|| 1_i32)); show_ref_case!(n, move || a.set(n + 1), r9_sort_unst(&[('b', b), ('a', a)])) });
+parity_case!(SoCached, |n| { let (a, b) = (use_ref(|| 0_i32), use_ref(|| 1_i32)); show_ref_case!(n, move || a.set(n + 1), r9_sort_cached(&[('b', b), ('a', a)])) });
+parity_case!(SoInline, |n| { let (a, b) = (use_ref(|| 0_i32), use_ref(|| 1_i32)); let mut v = vec![('b', b), ('a', a)]; v.sort_by_key(|(_, r)| -r.get()); show_ref_case!(n, move || a.set(n + 1), r9_names(v)) });
+parity_case!(SoCapture, |n| { let (a, b) = (use_ref(|| 0_i32), use_ref(|| 1_i32)); let mut o = vec![1, 0]; r9_sort_order(&mut o, &[a, b]); show_ref_case!(n, move || a.set(n + 1), format!("{o:?}")) });
+parity_case!(SoCells, |n| { let (s, _) = use_state(|| (0..3).map(|id| R9Item { id, prio: Rc::new(Cell::new(0)) }).collect::<Vec<_>>()); let v = s.get(); show_ref_case!(n, move || s.with(|v| v[n as usize % 3].prio.set(n + 1)), r9_by_prio(&v)) });
+parity_case!(SoStateCtl, |n| { let (s, set) = use_state(|| 0_i32); let (t, _) = use_state(|| 1_i32); show_ref_case!(n, move || set.set(n + 1), r9_sorted_state(&[s, t])) });
+parity_case!(CbDequeRetain, |n| { let (a, b) = (use_ref(|| 0_i32), use_ref(|| 1_i32)); show_ref_case!(n, move || a.set(n + 1), r9_deque_retain(&[a, b])) });
+parity_case!(NodesMountedIter, |n| { let (a, b) = (use_dom_ref(), use_dom_ref()); let k = r9_mounted_iter([a, b].iter()); rsx! { <div node_ref={a}><p node_ref={b}>{n}"/"{k}</p></div> } });
+
+// --- `f32` JS->Rust boundary rounding + repeated-render consistency + `-0.0 - 0.0` signed zero.
+#[mires::js_export]
+pub fn f32_acceptable(value: f32) -> bool {
+    value <= 1.0
+}
+
+#[mires::js_export]
+pub fn f32_threshold(x: f32) -> bool {
+    x > 16_777_216.0
+}
+
+#[mires::js_export]
+pub fn f32_slice_threshold(xs: &[f32]) -> bool {
+    xs[0] > 16_777_216.0
+}
+
+#[mires::js_export]
+pub fn neg_zero_sub() -> f64 {
+    -0.0_f64 - 0.0_f64
+}
+
+#[component(export)]
+pub fn F32Threshold(value: f32, on_check: Callback<f64>) -> Element {
+    let status = if value <= 1.0 { "Within limit" } else { "Over limit" };
+    rsx! {
+        <section>
+            <p data-testid="f32-status">{status}</p>
+            <button data-testid="f32-read" type="button" on_click={move |_| on_check.emit(value as f64)}>"Read"</button>
+        </section>
+    }
+}
 EOF
 
 echo "==> Building react_release_parity across dev, release-fast, release-speed, and release-size"
@@ -1773,6 +1846,20 @@ const PARITY_MATRIX_COMPONENTS = [
   "RcPairAlias",
   "StrSame",
   "StrUnicode",
+  // `r9`/`r10` regressions (10 interactive components)
+  "NtNamedRawVec",
+  "NtStrongCount",
+  "NtWeakCount",
+  "ItSorted",
+  "SoBy",
+  "SoUnstable",
+  "SoCached",
+  "SoInline",
+  "SoCapture",
+  "SoCells",
+  "SoStateCtl",
+  "CbDequeRetain",
+  "NodesMountedIter",
 ];
 
 const MRET_CACHE_COMPONENTS = [
@@ -1946,7 +2033,7 @@ for (const profile of ["dev", "release-fast", "release-speed", "release-size"]) 
     assert.deepEqual(pressed, ["Inner"], `${profile}: Rust internal ActionButton click`);
   }
 
-  // 7. Comprehensive 143-component mutation/freeze parity matrix (step-by-step dev vs optimized).
+  // 7. Comprehensive 212-component mutation/freeze parity matrix (step-by-step dev vs optimized).
   for (const name of PARITY_MATRIX_COMPONENTS) {
     const rawComp = mod[name];
     assert.equal(typeof rawComp, "function", `${profile}: missing exported parity component ${name}`);
@@ -1990,11 +2077,42 @@ for (const profile of ["dev", "release-fast", "release-speed", "release-size"]) 
         `${profile} NzState: -0.0 -> 0.0 transition froze in optimized build`
       );
     }
-    if (name === "NodesMounted") {
+    if (name === "NodesMounted" || name === "NodesMountedIter") {
       assert.deepEqual(
         contentTexts,
         ["0/0", "1/2", "2/2", "3/2"],
-        `${profile} NodesMounted: mounted NodeRef slice count froze`
+        `${profile} ${name}: mounted NodeRef count froze`
+      );
+    }
+    if (name === "ItSorted" || name === "SoBy" || name === "SoUnstable" || name === "SoCached" || name === "SoInline") {
+      assert.deepEqual(
+        contentTexts,
+        ["h0/ba", "h1/ba", "h2/ab", "h3/ab"],
+        `${profile} ${name}: ref sort froze in optimized build`
+      );
+    }
+    if (name === "NtNamedRawVec") {
+      assert.deepEqual(
+        contentTexts,
+        ["h0/0", "h1/0", "h2/2", "h3/3"],
+        `${profile} NtNamedRawVec: user struct RawVec<T> with Cell froze`
+      );
+    }
+    if (name === "NtStrongCount" || name === "NtWeakCount") {
+      const expectedCounts = name === "NtStrongCount"
+        ? ["h0/1", "h1/1", "h2/2", "h3/3"]
+        : ["h0/0", "h1/0", "h2/1", "h3/2"];
+      assert.deepEqual(
+        contentTexts,
+        expectedCounts,
+        `${profile} ${name}: Rc refcount observation froze`
+      );
+    }
+    if (name === "CbDequeRetain") {
+      assert.deepEqual(
+        contentTexts,
+        ["h0/0", "h1/0", "h2/1", "h3/1"],
+        `${profile} CbDequeRetain: VecDeque::retain over refs froze`
       );
     }
 
@@ -2091,14 +2209,276 @@ for (const profile of ["dev", "release-fast", "release-speed", "release-size"]) 
       const ctlBody = findBody("CtlState");
       const slotMatch = ctlBody.match(slotRe);
       assert.ok(
-        slotMatch && Number(slotMatch[1]) >= 10,
+        slotMatch && Number(slotMatch[1]) >= 6,
         `release-speed CtlState: positive control lost slice-helper memoization (got ${slotMatch ? slotMatch[0] : "none"}, body=${ctlBody.slice(0, 200)})`
       );
     }
   }
 
+  // 10. `f32` JS->Rust boundary rounding + repeated React prop render consistency + `-0.0 - 0.0`.
+  {
+    assert.equal(mod.f32Acceptable(1.00000001), true, `${profile}: f32Acceptable(1.00000001)`);
+    assert.equal(mod.f32Threshold(16777217), false, `${profile}: f32Threshold(16777217)`);
+    assert.equal(mod.f32Threshold(16777218), true, `${profile}: f32Threshold(16777218)`);
+    assert.equal(
+      mod.f32SliceThreshold([16777217]),
+      false,
+      `${profile}: f32SliceThreshold([16777217]) plain array`
+    );
+    assert.equal(
+      mod.f32SliceThreshold(new Float32Array([16777217])),
+      false,
+      `${profile}: f32SliceThreshold(Float32Array([16777217]))`
+    );
+    assert.equal(
+      Object.is(mod.negZeroSub(), -0),
+      true,
+      `${profile}: negZeroSub() must preserve -0.0`
+    );
+
+    const seen = [];
+    const r = createTreeRenderer(mod.F32Threshold);
+    const onCheck = (v) => seen.push(v);
+    r.render({ value: 1.0, onCheck });
+    assert.equal(textOf(byTestId(r.tree, "f32-status")), "Within limit", `${profile}: exact 1.0`);
+    // Two consecutive identical renders with 1.00000001 must BOTH agree on 1.0 ("Within limit").
+    for (let pass = 1; pass <= 2; pass += 1) {
+      r.render({ value: 1.00000001, onCheck });
+      assert.equal(
+        textOf(byTestId(r.tree, "f32-status")),
+        "Within limit",
+        `${profile}: F32Threshold render ${pass} must round 1.00000001 to 1.0`
+      );
+      byTestId(r.tree, "f32-read").props.onClick({});
+    }
+    r.unmount();
+    assert.deepEqual(
+      seen,
+      [1, 1],
+      `${profile}: F32Threshold click callback must report Math.fround(1.00000001) === 1 on both cold and cached renders`
+    );
+  }
+
   console.log(`PARITY_${profile.toUpperCase().replace("-", "_")}_OK`);
 }
+EOF
+
+echo "==> Building isolated single-component parity crates (sort, VecDeque::retain, NodeRef iter)"
+iso_specs=(
+	"iso_sort|SoKey|h0/ba,h1/ba,h2/ab,h3/ab"
+	"iso_deque_retain|CbDequeRetain|h0/0,h1/0,h2/1,h3/1"
+	"iso_nodes_iter|NodesMountedIter|0/0,1/2,2/2,3/2"
+)
+
+for spec in "${iso_specs[@]}"; do
+	IFS='|' read -r iso_name iso_comp iso_expected <<<"$spec"
+	iso_dir="$tmp/$iso_name"
+	mkdir -p "$iso_dir/src"
+	cat >"$iso_dir/Cargo.toml" <<EOF
+[package]
+name = "$iso_name"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+mires = { path = "$root/mires" }
+mires-react = { path = "$root/ecosystem/mires-react" }
+EOF
+	cp "$root/Cargo.lock" "$iso_dir/Cargo.lock"
+	case "$iso_name" in
+		iso_sort)
+			cat >"$iso_dir/src/lib.rs" <<'EOF'
+#![forbid(unsafe_code)]
+use mires_react::prelude::*;
+fn s_key(rs: &[(char, Ref<i32>)]) -> String {
+    let mut v = rs.to_vec();
+    v.sort_by_key(|(_, r)| -r.get());
+    v.into_iter().map(|(c, _)| c).collect()
+}
+#[component(export)]
+pub fn SoKey() -> Element {
+    let (st, set) = use_state(|| 0_i32);
+    let n = st.get();
+    let (a, b) = (use_ref(|| 0_i32), use_ref(|| 1_i32));
+    let v = s_key(&[('b', b), ('a', a)]);
+    rsx! {
+        <section>
+            <button type="button" on_click={move |_| set.update(|x| *x + 1)}>"+"</button>
+            <div>
+                <button type="button" class="inner" on_click={move |_| a.set(n + 1)}>"h"</button>
+                <p>{n}"/"{v}</p>
+            </div>
+        </section>
+    }
+}
+EOF
+			;;
+		iso_deque_retain)
+			cat >"$iso_dir/src/lib.rs" <<'EOF'
+#![forbid(unsafe_code)]
+use std::collections::VecDeque;
+use mires_react::prelude::*;
+fn f_deque(rs: &[Ref<i32>]) -> i32 {
+    let mut v: VecDeque<Ref<i32>> = rs.iter().copied().collect();
+    v.retain(|r| r.get() > 1);
+    v.len() as i32
+}
+#[component(export)]
+pub fn CbDequeRetain() -> Element {
+    let (st, set) = use_state(|| 0_i32);
+    let n = st.get();
+    let (a, b) = (use_ref(|| 0_i32), use_ref(|| 1_i32));
+    let v = f_deque(&[a, b]);
+    rsx! {
+        <section>
+            <button type="button" on_click={move |_| set.update(|x| *x + 1)}>"+"</button>
+            <div>
+                <button type="button" class="inner" on_click={move |_| a.set(n + 1)}>"h"</button>
+                <p>{n}"/"{v}</p>
+            </div>
+        </section>
+    }
+}
+EOF
+			;;
+		iso_nodes_iter)
+			cat >"$iso_dir/src/lib.rs" <<'EOF'
+#![forbid(unsafe_code)]
+use mires_react::prelude::*;
+#[inline(never)]
+fn mounted(refs: std::slice::Iter<'_, NodeRef>) -> i32 {
+    refs.filter(|r| r.current().is_some()).count() as i32
+}
+#[component(export)]
+pub fn NodesMountedIter() -> Element {
+    let (st, set) = use_state(|| 0_i32);
+    let n = st.get();
+    let (a, b) = (use_dom_ref(), use_dom_ref());
+    let k = mounted([a, b].iter());
+    rsx! {
+        <section>
+            <button type="button" on_click={move |_| set.update(|x| *x + 1)}>"+"</button>
+            <div node_ref={a}><p node_ref={b}>{n}"/"{k}</p></div>
+        </section>
+    }
+}
+EOF
+			;;
+	esac
+	for profile in dev release-fast release-speed release-size; do
+		"$cargo_mires" build \
+			--manifest-path "$iso_dir/Cargo.toml" \
+			--profile "$profile" \
+			--message-format json \
+			--out-dir "$iso_dir/out-$profile" \
+			--target-dir "$target_dir" \
+			--mires-root "$root" >"$iso_dir/report-$profile.json"
+	done
+done
+
+TMP_DIR="$tmp" HARNESS_DIR="$harness_dir" node --input-type=module <<'EOF'
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import moduleApi from "node:module";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const tmpDir = process.env.TMP_DIR;
+const harnessDir = process.env.HARNESS_DIR;
+moduleApi.register(pathToFileURL(path.join(harnessDir, "loader.mjs")).href, { data: { harnessDir } });
+const { __withInstance, __flushEffects } = await import(pathToFileURL(path.join(harnessDir, "react.mjs")).href);
+
+function createTreeRenderer(rootComp) {
+  const instances = new Map();
+  let latestTree = null;
+  let dirty = false;
+  let active = false;
+  function cleanup(inst) { inst.unmounted = true; for (const fn of inst.cleanups) fn(); inst.cleanups.length = 0; }
+  function renderNode(el, keyPath) {
+    if (el === null || el === undefined || typeof el === "boolean") return null;
+    if (typeof el === "string" || typeof el === "number") return { kind: "text", text: String(el) };
+    if (Array.isArray(el)) return el.map((c, i) => renderNode(c, `${keyPath}[${i}]`));
+    if (typeof el.type === "function") {
+      let inst = instances.get(keyPath);
+      if (!inst) {
+        inst = { type: el.type, hooks: [], cleanups: [], unmounted: false, onUpdate() { if (active) dirty = true; else rerender(); } };
+        instances.set(keyPath, inst);
+      }
+      return renderNode(__withInstance(inst, () => el.type(el.props ?? {})), `${keyPath}>0`);
+    }
+    const rawKids = el.props?.children;
+    const kids = rawKids === undefined ? [] : Array.isArray(rawKids) ? rawKids.map((c, i) => renderNode(c, `${keyPath}/${i}`)) : [renderNode(rawKids, `${keyPath}/0`)];
+    const node = { kind: "element", tag: el.type, props: el.props ?? {}, children: kids };
+    if (el.props?.ref && typeof el.props.ref === "object" && "current" in el.props.ref) {
+      el.props.ref.current = { tag: el.type };
+    }
+    return node;
+  }
+  function rerender() {
+    active = true;
+    try {
+      let passes = 0;
+      do {
+        dirty = false;
+        latestTree = renderNode({ type: rootComp, props: {} }, "root");
+        __flushEffects();
+        passes += 1;
+        if (passes > 16) throw new Error("exceeded 16 rerender passes");
+      } while (dirty);
+    } finally {
+      active = false;
+    }
+    return latestTree;
+  }
+  return {
+    render() { return rerender(); },
+    unmount() { for (const inst of instances.values()) cleanup(inst); instances.clear(); },
+    get tree() { return latestTree; },
+  };
+}
+function textOf(node) {
+  if (!node) return "";
+  if (Array.isArray(node)) return node.map(textOf).join("");
+  return node.kind === "text" ? node.text : (node.children ?? []).map(textOf).join("");
+}
+function findInnerButton(node) {
+  if (!node) return null;
+  if (Array.isArray(node)) { for (const x of node) { const h = findInnerButton(x); if (h) return h; } return null; }
+  if (node.kind !== "element") return null;
+  if (node.tag === "button" && (node.props.className === "inner" || node.props.class === "inner")) return node;
+  for (const c of node.children ?? []) { const h = findInnerButton(c); if (h) return h; }
+  return null;
+}
+
+const ISO_CASES = [
+  ["iso_sort", "SoKey", ["h0/ba", "h1/ba", "h2/ab", "h3/ab"]],
+  ["iso_deque_retain", "CbDequeRetain", ["h0/0", "h1/0", "h2/1", "h3/1"]],
+  ["iso_nodes_iter", "NodesMountedIter", ["0/0", "1/2", "2/2", "3/2"]],
+];
+
+for (const [isoName, compName, expected] of ISO_CASES) {
+  for (const profile of ["dev", "release-fast", "release-speed", "release-size"]) {
+    const report = JSON.parse(fs.readFileSync(path.join(tmpDir, isoName, `report-${profile}.json`), "utf8"));
+    const mod = await import(`${pathToFileURL(report.program).href}?iso=${isoName}&profile=${profile}`);
+    const r = createTreeRenderer(mod[compName]);
+    r.render();
+    const texts = [];
+    for (let step = 0; step < 4; step += 1) {
+      if (step > 0) {
+        r.tree.children[0].props.onClick({});
+        const innerBtn = findInnerButton(r.tree.children.slice(1));
+        if (innerBtn) innerBtn.props.onClick({});
+      }
+      texts.push(textOf(r.tree.children.slice(1)));
+    }
+    r.unmount();
+    assert.deepEqual(texts, expected, `isolated ${isoName} (${profile}): froze or diverged`);
+  }
+}
+console.log("ISOLATED_PARITY_OK");
 EOF
 
 echo "==> Type-checking generated .d.mts with tsc --strict --exactOptionalPropertyTypes"

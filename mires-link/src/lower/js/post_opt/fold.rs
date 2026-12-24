@@ -6082,4 +6082,64 @@ for (const bad of [null, undefined]) {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+
+    #[test]
+    fn preserves_signed_negative_zero_in_add_sub_and_rem_folds() {
+        let neg_zero_lit = Expr::Num(-0.0);
+        let unary_neg_zero = Expr::Unary(UnOp::Neg, Box::new(Expr::Num(0.0)));
+        let pos_zero = Expr::Num(0.0);
+
+        // Nightly fuzz seed 1346 regression: `-0.0 - 0.0`, `(-0) - 0`, `-0.0 + -0.0`, and `-0.0 % 2`
+        // all evaluate to `-0.0` in IEEE-754 / JS and must NOT fold to `+0.0`.
+        let must_not_fold = [
+            jsast::binary(BinOp::Sub, neg_zero_lit.clone(), pos_zero.clone()),
+            jsast::binary(BinOp::Sub, unary_neg_zero.clone(), pos_zero.clone()),
+            jsast::binary(BinOp::Add, neg_zero_lit.clone(), neg_zero_lit.clone()),
+            jsast::binary(BinOp::Add, unary_neg_zero.clone(), unary_neg_zero.clone()),
+            jsast::binary(BinOp::Rem, neg_zero_lit, Expr::Num(2.0)),
+            jsast::binary(BinOp::Rem, unary_neg_zero, Expr::Num(2.0)),
+        ];
+        let mut checks = Vec::new();
+        for (idx, orig) in must_not_fold.iter().enumerate() {
+            let mut folded = orig.clone();
+            assert!(
+                !fold_expr(&mut folded),
+                "signed-zero case #{idx} ({}) must not fold (got {})",
+                jsast::expr_to_string(orig),
+                jsast::expr_to_string(&folded)
+            );
+            checks.push(format!(
+                "assert.ok(Object.is({}, -0), 'case #{idx} must evaluate to -0');",
+                jsast::expr_to_string(&folded)
+            ));
+        }
+
+        // Positive zero `0 - 0` and `0 + 0` still fold to `+0.0`.
+        for op in [BinOp::Sub, BinOp::Add] {
+            let mut expr = jsast::binary(op, pos_zero.clone(), pos_zero.clone());
+            assert!(fold_expr(&mut expr));
+            assert!(
+                matches!(expr, Expr::Num(n) if n == 0.0 && !n.is_sign_negative()),
+                "0 {op:?} 0 must fold to +0.0, got {expr:?}"
+            );
+            checks.push(format!(
+                "assert.ok(Object.is({}, 0), 'pos zero fold must evaluate to +0');",
+                jsast::expr_to_string(&expr)
+            ));
+        }
+
+        let script = format!(
+            "'use strict';\nconst assert = require('node:assert/strict');\n{}\n",
+            checks.join("\n")
+        );
+        let out = std::process::Command::new("node")
+            .args(["-e", &script])
+            .output()
+            .expect("node executes");
+        assert!(
+            out.status.success(),
+            "node signed-zero check failed:\n{script}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }

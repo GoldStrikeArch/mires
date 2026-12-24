@@ -26,7 +26,9 @@ pub use crate::memo_cache::{memo_sentinel, MemoCache};
 pub use crate::ssr::{
     escape_html_str, ssr_add, ssr_attr_bool, ssr_attr_data_aria, ssr_attr_normal, ssr_attr_style,
     ssr_child, ssr_html_element, ssr_html_from_str, ssr_html_node, ssr_join_child,
-    ssr_with_context, SsrAttrVal, SsrCarrier, SsrChild, SsrContext, SsrHtml,
+    ssr_with_context, ssr_with_context_probe, SsrAttrVal, SsrCarrier, SsrChild, SsrContext,
+    SsrContextCaptured, SsrContextDone, SsrContextHandle, SsrContextHtmlDone, SsrHtml,
+    SsrNonContext, SsrNonContextDone, SsrNonContextHtmlDone, SsrProviderFallback, SsrProviderProbe,
 };
 pub use crate::style::{IntoStyle, Style};
 

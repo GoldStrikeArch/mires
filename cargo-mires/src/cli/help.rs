@@ -64,6 +64,7 @@ Options:
       --lib                   Generate declarations for the library target
       --bin <NAME>            Generate declarations for the named binary target
   -o, --out <PATH>            Output path for the ambient shim (default: `src/mires-env.d.ts` or `mires-env.d.ts`)
+      --js-dir <DIR>          JavaScript/TypeScript project directory for `mires-env.d.ts` (overrides `[package.metadata.mires].js-dir`)
       --no-shim               Emit only `.d.mts` files in `--out-dir` without writing `mires-env.d.ts`
       --virtual-id <ID>       Virtual module specifier (default: `virtual:mires`)
       --out-dir <DIR>         Declaration directory (default: `<target_dir>/mires-types/<package>`)

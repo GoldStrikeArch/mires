@@ -6658,3 +6658,399 @@ fn json_wire_roundtrip_u64_and_data_carrying_enum_in_node() {
     );
     run_node_script(&script);
 }
+
+#[test]
+fn f32_scalar_slice_and_vec_boundaries_apply_fround_in_node() {
+    let mut tt = TestTypes::new();
+    let unit = tt.unit();
+    let usize_ty = tt.int(false, 32);
+    let f32_ty = tt.float_ty(32);
+    let f64_ty = tt.float_ty(64);
+    let slice_f32 = tt.slice_ref(f32_ty);
+    let vec_f32 = tt.vec(f32_ty, usize_ty, unit);
+
+    let heap_native = HeapPlan::test_unregistered();
+    let cx = BoundaryCx {
+        table: &tt.interns.types,
+        interns: &tt.interns,
+        heap: &heap_native,
+        str_repr: crate::lower::StrWireRepr::Bytes,
+    };
+    let heap_raw = HeapPlan::default();
+    let cx_raw = BoundaryCx {
+        table: &tt.interns.types,
+        interns: &tt.interns,
+        heap: &heap_raw,
+        str_repr: crate::lower::StrWireRepr::Bytes,
+    };
+    let mk_sig = |args: Vec<TypeId>, result: TypeId| Signature {
+        abi: AbiSignature {
+            parameters: args.len() as u16,
+            ..AbiSignature::default()
+        },
+        arguments: args,
+        result,
+    };
+
+    let f32_in_sig = mk_sig(vec![f32_ty], f32_ty);
+    let f64_in_sig = mk_sig(vec![f64_ty], f64_ty);
+    let f32_out_only_sig = mk_sig(Vec::new(), f32_ty);
+
+    // `f32` JS→Rust always requires narrowing (checked or unchecked); `f32` Rust→JS and unchecked
+    // `f64` remain zero-wrapper identity.
+    assert!(needs_js_to_rust(&cx, f32_ty));
+    assert!(!needs_rust_to_js(&cx, f32_ty));
+    assert!(!needs_js_to_rust(&cx, f64_ty));
+    assert!(!needs_rust_to_js(&cx, f64_ty));
+    assert!(needs_js_export_wrapper_with_checks(&cx, &f32_in_sig, true));
+    assert!(needs_js_export_wrapper_with_checks(&cx, &f32_in_sig, false));
+    assert!(needs_js_export_wrapper_with_checks(&cx, &f64_in_sig, true));
+    assert!(!needs_js_export_wrapper_with_checks(
+        &cx,
+        &f64_in_sig,
+        false
+    ));
+    assert!(!needs_js_export_wrapper_with_checks(
+        &cx,
+        &f32_out_only_sig,
+        true
+    ));
+    assert!(!needs_js_export_wrapper_with_checks(
+        &cx,
+        &f32_out_only_sig,
+        false
+    ));
+
+    let wrap = |boundary: &BoundaryCx<'_>, name: &str, inner: &str, sig: &Signature, checked| {
+        build_js_export_wrapper_with_checks(boundary, name, inner, sig, None, checked)
+            .unwrap_or_else(|| panic!("expected wrapper for {name}"))
+    };
+
+    let checked_f32_decl = wrap(&cx, "fn_f32_checked", "inner_id", &f32_in_sig, true);
+    let checked_f64_decl = wrap(&cx, "fn_f64_checked", "inner_id", &f64_in_sig, true);
+    let unchecked_f32_decl = wrap(&cx, "fn_f32_unchecked", "inner_id", &f32_in_sig, false);
+    let checked_f32_src = jsast::stmt_to_string(&checked_f32_decl);
+    let checked_f64_src = jsast::stmt_to_string(&checked_f64_decl);
+    let unchecked_f32_src = jsast::stmt_to_string(&unchecked_f32_decl);
+    assert!(checked_f32_src.contains("Math.fround"), "{checked_f32_src}");
+    assert!(
+        checked_f32_src.contains("expected number for f32"),
+        "{checked_f32_src}"
+    );
+    assert!(
+        !checked_f64_src.contains("Math.fround"),
+        "f64 boundary must never emit Math.fround:\n{checked_f64_src}"
+    );
+    assert!(
+        checked_f64_src.contains("expected number for f64"),
+        "{checked_f64_src}"
+    );
+    assert!(
+        unchecked_f32_src.contains("Math.fround") && !unchecked_f32_src.contains("TypeError"),
+        "unchecked f32 must narrow via Math.fround without TypeError:\n{unchecked_f32_src}"
+    );
+
+    let slice_sig = mk_sig(vec![slice_f32], unit);
+    let vec_sig = mk_sig(vec![vec_f32], unit);
+    let slice_f32_checked = wrap(
+        &cx,
+        "fn_slice_f32_checked",
+        "inner_capture",
+        &slice_sig,
+        true,
+    );
+    let slice_f32_unchecked = wrap(
+        &cx,
+        "fn_slice_f32_unchecked",
+        "inner_capture",
+        &slice_sig,
+        false,
+    );
+    let vec_f32_checked = wrap(&cx, "fn_vec_f32_checked", "inner_capture", &vec_sig, true);
+    let vec_f32_unchecked = wrap(
+        &cx,
+        "fn_vec_f32_unchecked",
+        "inner_capture",
+        &vec_sig,
+        false,
+    );
+    let vec_f32_unchecked_src = jsast::stmt_to_string(&vec_f32_unchecked);
+    assert!(
+        vec_f32_unchecked_src.contains("new Float32Array(")
+            && !vec_f32_unchecked_src.contains("Math.fround"),
+        "unchecked native Vec<f32> should use direct Float32Array constructor:\n{vec_f32_unchecked_src}"
+    );
+    let raw_vec_f32_checked = wrap(
+        &cx_raw,
+        "fn_raw_vec_f32_checked",
+        "inner_capture",
+        &vec_sig,
+        true,
+    );
+    let raw_vec_f32_unchecked = wrap(
+        &cx_raw,
+        "fn_raw_vec_f32_unchecked",
+        "inner_capture",
+        &vec_sig,
+        false,
+    );
+
+    let program_src = jsast::program_to_string(&[
+        checked_f32_decl,
+        checked_f64_decl,
+        unchecked_f32_decl,
+        slice_f32_checked,
+        slice_f32_unchecked,
+        vec_f32_checked,
+        vec_f32_unchecked,
+        raw_vec_f32_checked,
+        raw_vec_f32_unchecked,
+    ]);
+
+    let script = format!(
+        r#"
+        const __rt = {{
+          _blocks: new Map(),
+          _register(buf, size) {{
+            const meta = {{ buf, size, fresh: true }};
+            __rt._blocks.set(buf, meta);
+            return {{ $b: buf, $o: 0 }};
+          }},
+        }};
+        let lastSeen = null;
+        function inner_id(x) {{ return x; }}
+        function inner_capture(x) {{ lastSeen = x; }}
+        {program_src}
+
+        // 1. Checked & unchecked scalar f32 narrow to IEEE-754 binary32; f64 keeps full precision.
+        for (const fn of [fn_f32_checked, fn_f32_unchecked]) {{
+          assert.strictEqual(fn(1.00000001), 1);
+          assert.strictEqual(fn(16777217), 16777216);
+          assert.ok(Object.is(fn(-0), -0));
+          assert.ok(Object.is(fn(0), 0));
+          assert.ok(Number.isNaN(fn(NaN)));
+          assert.strictEqual(fn(Infinity), Infinity);
+          assert.strictEqual(fn(-Infinity), -Infinity);
+          assert.strictEqual(fn(1e40), Infinity);
+          assert.strictEqual(fn(-1e40), -Infinity);
+          assert.ok(Object.is(fn(1e-50), 0));
+          assert.ok(Object.is(fn(-1e-50), -0));
+        }}
+        assert.strictEqual(fn_f64_checked(1.00000001), 1.00000001);
+        assert.strictEqual(fn_f64_checked(16777217), 16777217);
+        assert.strictEqual(fn_f64_checked(1e40), 1e40);
+        assert.ok(Object.is(fn_f64_checked(-0), -0));
+        assert.throws(
+          () => fn_f32_checked("1.5"),
+          (err) => err instanceof TypeError && err.message.includes("expected number for f32")
+        );
+        assert.throws(
+          () => fn_f64_checked(null),
+          (err) => err instanceof TypeError && err.message.includes("expected number for f64")
+        );
+
+        // 2. &[f32]: plain number[] rounds elements; Float32Array stays zero-copy in both modes.
+        const f32Typed = new Float32Array([1.5, -2.25]);
+        for (const fn of [fn_slice_f32_checked, fn_slice_f32_unchecked]) {{
+          fn([1.00000001, 16777217, -0]);
+          assert.strictEqual(lastSeen.$l, 3);
+          assert.strictEqual(lastSeen.$b[0], 1);
+          assert.strictEqual(lastSeen.$b[1], 16777216);
+          assert.ok(Object.is(lastSeen.$b[2], -0));
+
+          fn(f32Typed);
+          assert.strictEqual(lastSeen.$b, f32Typed, "Float32Array fast path must be zero-copy");
+          assert.strictEqual(lastSeen.$o, 0);
+          assert.strictEqual(lastSeen.$l, 2);
+        }}
+        assert.throws(
+          () => fn_slice_f32_checked([1.0, "bad"]),
+          (err) => err instanceof TypeError && err.message.includes("expected number for f32")
+        );
+        assert.throws(
+          () => fn_slice_f32_checked({{}}),
+          (err) => err instanceof TypeError && err.message.includes("expected array or Float32Array")
+        );
+
+        // 3. Vec<f32> (native Float32Array and non-native RawVec plain JS Array).
+        for (const fn of [fn_vec_f32_checked, fn_vec_f32_unchecked]) {{
+          fn([1.00000001, 16777217, -0]);
+          assert.ok(lastSeen.buf instanceof Float32Array);
+          assert.strictEqual(lastSeen.len, 3);
+          assert.strictEqual(lastSeen.buf[0], 1);
+          assert.strictEqual(lastSeen.buf[1], 16777216);
+          assert.ok(Object.is(lastSeen.buf[2], -0));
+        }}
+        fn_vec_f32_unchecked(f32Typed);
+        assert.ok(lastSeen.buf instanceof Float32Array);
+        assert.notStrictEqual(lastSeen.buf, f32Typed);
+        assert.deepStrictEqual(Array.from(lastSeen.buf), [1.5, -2.25]);
+        assert.throws(
+          () => fn_vec_f32_checked([1.0, "bad"]),
+          (err) => err instanceof TypeError && err.message.includes("[1]: expected number for f32")
+        );
+        for (const fn of [fn_raw_vec_f32_checked, fn_raw_vec_f32_unchecked]) {{
+          fn([1.00000001, 16777217, -0]);
+          const buf = lastSeen.buf.inner.ptr.$b;
+          assert.ok(Array.isArray(buf), "RawVec debug buffer must be plain JS Array");
+          assert.strictEqual(buf[0], 1);
+          assert.strictEqual(buf[1], 16777216);
+          assert.ok(Object.is(buf[2], -0));
+        }}
+        "#
+    );
+    run_node_script(&script);
+}
+
+#[test]
+fn f32_aggregates_props_and_callbacks_apply_fround_in_node() {
+    let mut tt = TestTypes::new();
+    let unit = tt.unit();
+    let i32_ty = tt.int(true, 32);
+    let f32_ty = tt.float_ty(32);
+    let f64_ty = tt.float_ty(64);
+    let arr_f32 = tt.array_ty(f32_ty, 2);
+    let tup_f32_f64 = tt.tuple(vec![f32_ty, f64_ty]);
+    let opt_f32 = tt.option(
+        f32_ty,
+        EnumRepr::Wire(mires_object::jir::types::WireEnumRepr::Tag { fieldless: false }),
+    );
+    let res_f32_i32 = tt.result(f32_ty, i32_ty);
+    let sample_struct = tt.plain_struct("Sample", &[("ratio", f32_ty), ("exact", f64_ty)]);
+
+    let heap_native = HeapPlan::test_unregistered();
+    let cx = BoundaryCx {
+        table: &tt.interns.types,
+        interns: &tt.interns,
+        heap: &heap_native,
+        str_repr: crate::lower::StrWireRepr::Bytes,
+    };
+    let wrap_one = |name: &str, arg_ty: TypeId, checked: bool| {
+        let sig = Signature {
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+            arguments: vec![arg_ty],
+            result: unit,
+        };
+        build_js_export_wrapper_with_checks(&cx, name, "inner_capture", &sig, None, checked)
+            .unwrap_or_else(|| panic!("expected wrapper for {name}"))
+    };
+
+    // `BodySemantic::JsMarshalFromJs` backs React `export_decode_prop(_named)` and `JsCallback`
+    // return/argument marshaling in both checked and unchecked modes.
+    let fromjs_f32_checked = jsast::function(
+        "fromjs_f32_checked",
+        vec!["$p0".to_owned()],
+        lower_marshal_from_js_body_with_checks(&cx, "$p0", f32_ty, true),
+    );
+    let fromjs_f32_unchecked = jsast::function(
+        "fromjs_f32_unchecked",
+        vec!["$p0".to_owned()],
+        lower_marshal_from_js_body_with_checks(&cx, "$p0", f32_ty, false),
+    );
+    let fromjs_f64_checked = jsast::function(
+        "fromjs_f64_checked",
+        vec!["$p0".to_owned()],
+        lower_marshal_from_js_body_with_checks(&cx, "$p0", f64_ty, true),
+    );
+    let fromjs_f64_unchecked = jsast::function(
+        "fromjs_f64_unchecked",
+        vec!["$p0".to_owned()],
+        lower_marshal_from_js_body_with_checks(&cx, "$p0", f64_ty, false),
+    );
+    let fromjs_f32_unchecked_src = jsast::stmt_to_string(&fromjs_f32_unchecked);
+    let fromjs_f64_checked_src = jsast::stmt_to_string(&fromjs_f64_checked);
+    let fromjs_f64_unchecked_src = jsast::stmt_to_string(&fromjs_f64_unchecked);
+    assert!(
+        fromjs_f32_unchecked_src.contains("return Math.fround($p0);"),
+        "{fromjs_f32_unchecked_src}"
+    );
+    assert!(
+        !fromjs_f64_checked_src.contains("Math.fround"),
+        "{fromjs_f64_checked_src}"
+    );
+    assert!(
+        fromjs_f64_unchecked_src.contains("return $p0;")
+            && !fromjs_f64_unchecked_src.contains("Math.fround"),
+        "{fromjs_f64_unchecked_src}"
+    );
+
+    let program_src = jsast::program_to_string(&[
+        wrap_one("fn_arr_f32_checked", arr_f32, true),
+        wrap_one("fn_arr_f32_unchecked", arr_f32, false),
+        wrap_one("fn_struct_checked", sample_struct, true),
+        wrap_one("fn_struct_unchecked", sample_struct, false),
+        wrap_one("fn_tup_checked", tup_f32_f64, true),
+        wrap_one("fn_tup_unchecked", tup_f32_f64, false),
+        wrap_one("fn_opt_checked", opt_f32, true),
+        wrap_one("fn_opt_unchecked", opt_f32, false),
+        wrap_one("fn_res_checked", res_f32_i32, true),
+        wrap_one("fn_res_unchecked", res_f32_i32, false),
+        fromjs_f32_checked,
+        fromjs_f32_unchecked,
+        fromjs_f64_checked,
+        fromjs_f64_unchecked,
+    ]);
+
+    let script = format!(
+        r#"
+        let lastSeen = null;
+        function inner_capture(x) {{ lastSeen = x; }}
+        {program_src}
+
+        // 1. [f32; 2], struct, tuple, Option<f32>, Result<f32, i32> inputs (checked & unchecked).
+        for (const fn of [fn_arr_f32_checked, fn_arr_f32_unchecked]) {{
+          fn([1.00000001, 16777217]);
+          assert.deepStrictEqual(lastSeen, [1, 16777216]);
+        }}
+        for (const fn of [fn_struct_checked, fn_struct_unchecked]) {{
+          fn({{ ratio: 1.00000001, exact: 1.00000001 }});
+          assert.strictEqual(lastSeen.ratio, 1);
+          assert.strictEqual(lastSeen.exact, 1.00000001);
+        }}
+        assert.throws(
+          () => fn_struct_checked({{ ratio: "nope", exact: 1.0 }}),
+          (err) => err instanceof TypeError && err.message.includes("ratio: expected number for f32")
+        );
+        for (const fn of [fn_tup_checked, fn_tup_unchecked]) {{
+          fn([1.00000001, 1.00000001]);
+          assert.deepStrictEqual(lastSeen, [1, 1.00000001]);
+        }}
+        for (const fn of [fn_opt_checked, fn_opt_unchecked]) {{
+          fn(1.00000001);
+          assert.deepStrictEqual(lastSeen, {{ TAG: "Some", _0: 1 }});
+          fn(null);
+          assert.deepStrictEqual(lastSeen, {{ TAG: "None" }});
+          fn(undefined);
+          assert.deepStrictEqual(lastSeen, {{ TAG: "None" }});
+        }}
+        for (const fn of [fn_res_checked, fn_res_unchecked]) {{
+          fn({{ TAG: "Ok", _0: 1.00000001 }});
+          assert.deepStrictEqual(lastSeen, {{ TAG: "Ok", _0: 1 }});
+          fn({{ TAG: "Err", _0: 7 }});
+          assert.deepStrictEqual(lastSeen, {{ TAG: "Err", _0: 7 }});
+        }}
+
+        // 2. React export_decode_prop / JsCallback return decoding via marshal_from_js.
+        const jsCallback = () => 1.00000001;
+        for (const fn of [fromjs_f32_checked, fromjs_f32_unchecked]) {{
+          assert.strictEqual(fn(jsCallback()), 1);
+          assert.strictEqual(fn(16777217), 16777216);
+          assert.ok(Object.is(fn(-0), -0));
+          assert.ok(Number.isNaN(fn(NaN)));
+          assert.strictEqual(fn(1e40), Infinity);
+        }}
+        for (const fn of [fromjs_f64_checked, fromjs_f64_unchecked]) {{
+          assert.strictEqual(fn(jsCallback()), 1.00000001);
+          assert.strictEqual(fn(16777217), 16777217);
+        }}
+        assert.throws(
+          () => fromjs_f32_checked("bad"),
+          (err) => err instanceof TypeError && err.message.includes("expected number for f32")
+        );
+        "#
+    );
+    run_node_script(&script);
+}

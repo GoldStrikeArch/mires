@@ -20,7 +20,7 @@ use crate::scaffold::DependencySpecs;
 
 use cargo_toml::{
     has_toml_table, parse_package_name, patch_cargo_toml, plan_gitignore_update,
-    workspace_excludes_rel_path, CargoPatchOptions, GitignoreRequirements,
+    workspace_excludes_rel_path, CargoJsDirPatch, CargoPatchOptions, GitignoreRequirements,
 };
 use js_project::{
     find_existing_esbuild_config, find_existing_next_config, find_existing_vite_config,
@@ -248,7 +248,7 @@ pub fn add_to_project(opts: &AddCliOptions) -> Result<AddReport> {
     add_to_project_with_cwd(opts, &cwd)
 }
 
-pub(super) fn add_to_project_with_cwd(opts: &AddCliOptions, cwd: &Path) -> Result<AddReport> {
+pub(crate) fn add_to_project_with_cwd(opts: &AddCliOptions, cwd: &Path) -> Result<AddReport> {
     let display_root = if opts.path.as_os_str().is_empty() {
         PathBuf::from(".")
     } else {
@@ -304,6 +304,30 @@ pub(super) fn add_to_project_with_cwd(opts: &AddCliOptions, cwd: &Path) -> Resul
     let package_name = parse_package_name(&old_cargo);
     let workspace_membership = inspect_workspace_membership(&fs_root, &old_cargo, cwd);
 
+    // Resolve any JS project root before patching `Cargo.toml` so non-colocated JS apps persist
+    // `[package.metadata.mires].js-dir` atomically with bundler wiring.
+    let wants_js_bundler = opts.vite || opts.nextjs || opts.esbuild;
+    if !wants_js_bundler && opts.js_dir.is_some() {
+        return Err(MiresError::Cli(
+            "`--js-dir` requires a JS bundler flag (`--vite`, `--nextjs`, or `--esbuild`)"
+                .to_owned(),
+        ));
+    }
+    let js_location = if wants_js_bundler {
+        Some(locate_js_project_root(&fs_root, &display_root, opts, cwd)?)
+    } else {
+        None
+    };
+
+    let js_dir_rel = js_location
+        .as_ref()
+        .and_then(|loc| compute_js_dir_posix(&fs_root, &loc.js_root));
+    let js_dir_patch = match (&js_location, js_dir_rel.as_deref()) {
+        (None, _) => CargoJsDirPatch::Keep,
+        (Some(_), None) => CargoJsDirPatch::Colocated,
+        (Some(_), Some(rel)) => CargoJsDirPatch::Set(rel),
+    };
+
     let has_src_lib = fs_root.join("src").join("lib.rs").is_file();
     let (new_cargo, cargo_notes) = patch_cargo_toml(
         &old_cargo,
@@ -312,6 +336,7 @@ pub(super) fn add_to_project_with_cwd(opts: &AddCliOptions, cwd: &Path) -> Resul
             include_react: opts.react,
             use_client: opts.nextjs,
             has_src_lib,
+            js_dir: js_dir_patch,
         },
     );
     if new_cargo != old_cargo {
@@ -335,19 +360,6 @@ pub(super) fn add_to_project_with_cwd(opts: &AddCliOptions, cwd: &Path) -> Resul
     // 2. Plan JS bundler integration (using explicit `--js-dir`, walking up parent directories
     // when the Rust crate lives in a subfolder of an existing JS app, or discovering a unique
     // child JS app directory).
-    let wants_js_bundler = opts.vite || opts.nextjs || opts.esbuild;
-    if !wants_js_bundler && opts.js_dir.is_some() {
-        return Err(MiresError::Cli(
-            "`--js-dir` requires a JS bundler flag (`--vite`, `--nextjs`, or `--esbuild`)"
-                .to_owned(),
-        ));
-    }
-    let js_location = if wants_js_bundler {
-        Some(locate_js_project_root(&fs_root, &display_root, opts, cwd)?)
-    } else {
-        None
-    };
-
     if let Some(js_loc) = &js_location {
         let vite_react =
             plan_package_json_update(js_loc, &deps, opts, &mut actions, &mut planned_writes)?;
@@ -672,6 +684,32 @@ fn compute_crate_dir_posix(js_root: &Path, abs_crate: &Path) -> String {
     let raw = normalize_lexical(abs_crate).to_string_lossy().into_owned();
     let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
     stripped.replace('\\', "/")
+}
+
+fn format_relative_posix(rel: &Path) -> String {
+    let mut segs = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::ParentDir => segs.push("..".to_owned()),
+            Component::Normal(s) => segs.push(s.to_string_lossy().into_owned()),
+            Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+        }
+    }
+    if segs.is_empty() {
+        ".".to_owned()
+    } else {
+        segs.join("/")
+    }
+}
+
+fn compute_js_dir_posix(abs_crate: &Path, js_root: &Path) -> Option<String> {
+    if let Some(rel) = best_relative_path(abs_crate, js_root) {
+        let formatted = format_relative_posix(&rel);
+        return (formatted != ".").then_some(formatted);
+    }
+    let raw = normalize_lexical(js_root).to_string_lossy().into_owned();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    Some(stripped.replace('\\', "/"))
 }
 
 fn child_display_path(display_root: &Path, child_name: &str) -> PathBuf {

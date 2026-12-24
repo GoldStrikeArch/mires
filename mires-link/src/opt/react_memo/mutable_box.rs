@@ -21,6 +21,7 @@ use mires_marker_abi::host::HostIntrinsic;
 use mires_object::index_vec::IndexVec;
 
 use crate::analysis::callgraph::Callgraph;
+use crate::analysis::heap::is_unsafe_cell_descriptor;
 use crate::item::JsName;
 use crate::jir::decline::Decline;
 use crate::jir::interns::Interns;
@@ -28,8 +29,8 @@ use crate::jir::repr::{
     CellId, Dominators, Func, Op, OpKind, PreAbi, Proj, RBlockId, RCallee, RTerm, Root, ValueId,
     VerifiedFunc,
 };
-use crate::jir::semantic::{BinaryOp, CallSemantic, DefinitionId, TypeId};
-use crate::jir::types::{AdtKind, RepresentationCandidate, TypeKind, TypeTable};
+use crate::jir::semantic::{BinaryOp, CallSemantic, DefinitionId, StandardOperation, TypeId};
+use crate::jir::types::{AdtKind, RepresentationCandidate, TypeKind, TypeTable, WellKnownAdt};
 use crate::lower::js::host::ItemIndex;
 use crate::opt::memo_slots::{call_host_intrinsic, is_memo_cache_alloc};
 
@@ -139,7 +140,7 @@ impl MutableBoxReturnSummary {
 /// Whole-program mutable-`HostBox` / `useRef` facts computed once over `live` functions.
 #[derive(Default)]
 pub(super) struct MutableBoxProgramFacts {
-    pub(super) forwards_param_to_return: BTreeMap<JsName, BTreeSet<usize>>,
+    pub(super) forwards_param_to_return: BTreeMap<JsName, ParamAccessSummary>,
     pub(super) mutates_host_box_params: BTreeMap<JsName, ParamAccessSummary>,
     pub(super) reads_host_box_params: BTreeMap<JsName, HostReadParamSummary>,
     pub(super) returns_mutable_host_box: BTreeMap<JsName, MutableBoxReturnSummary>,
@@ -149,14 +150,18 @@ pub(super) struct MutableBoxProgramFacts {
     /// `Memo<T>` local `HostBox<T>` conversions are not falsely tainted when `HostBox<T>` is
     /// mutated elsewhere.
     pub(super) host_box_adt_defs: BTreeSet<DefinitionId>,
+    /// Dedicated mutable wrapper ADTs (`mutable_box_adt_defs \ host_box_adt_defs`, e.g. `Ref<T>`,
+    /// `NodeRef<T>`).
+    pub(super) dedicated_mutable_adt_defs: BTreeSet<DefinitionId>,
     /// `BoxRef` closure bodies whose payload parameter `&T` is not deeply `Freeze`.
     pub(super) non_freeze_boxref_closures: BTreeSet<JsName>,
     /// Functions that transitively execute a `BoxAlive` read or a `BoxRef`/`BoxVal` read on a
     /// non-`Freeze` payload type (e.g. `Cell`, `RefCell`, `Mutex`, `Atomic*`, `HostBox`).
     pub(super) reads_non_freeze_box: BTreeSet<JsName>,
     /// Functions that transitively read a dedicated mutable ref wrapper (`Ref<T>`, `NodeRef`), a
-    /// `useRef` / mutated handle, or an untracked `HostBox` (e.g. loaded through slice/iterator/
-    /// map/TLS indirection where `reads_host_box_params` cannot map the read back to a parameter).
+    /// `useRef` / mutated handle, an untracked `HostBox` (e.g. loaded through slice/iterator/
+    /// map/TLS indirection where `reads_host_box_params` cannot map the read back to a parameter),
+    /// or mutable `Rc`/`Arc` refcounts.
     pub(super) reads_mutable_box_anywhere: BTreeSet<JsName>,
 }
 
@@ -215,9 +220,14 @@ pub(super) fn analyze_mutable_boxes_program(
         funcs,
         interns_map,
         live,
+        &forwards_param_to_return,
         &returns_mutable_host_box,
         &mutates_host_box_params,
     );
+    let dedicated_mutable_adt_defs: BTreeSet<DefinitionId> = mutable_box_adt_defs
+        .difference(&host_box_adt_defs)
+        .copied()
+        .collect();
     let (non_freeze_boxref_closures, reads_non_freeze_box) =
         compute_non_freeze_box_reads(graph, funcs, interns_map, live, items);
     let mut facts = MutableBoxProgramFacts {
@@ -227,6 +237,7 @@ pub(super) fn analyze_mutable_boxes_program(
         returns_mutable_host_box,
         mutable_box_adt_defs,
         host_box_adt_defs,
+        dedicated_mutable_adt_defs,
         non_freeze_boxref_closures,
         reads_non_freeze_box,
         reads_mutable_box_anywhere: BTreeSet::new(),
@@ -240,6 +251,13 @@ pub(super) fn analyze_mutable_boxes_program(
         &facts,
     );
     facts
+}
+
+/// Whether `semantic` is a non-host Rust function call whose MIR body (`RCallee::Direct`) can be
+/// analyzed and propagated through mutable-box summaries (covering `Ordinary`, `Standard`,
+/// `RawParts` such as `alloc::collections::retain::retain_raw`, and `GlobalAllocator`).
+fn is_direct_rust_call_semantic(semantic: &CallSemantic) -> bool {
+    !semantic.is_host()
 }
 
 fn is_handle_passthrough_intrinsic(intr: HostIntrinsic) -> bool {
@@ -257,8 +275,221 @@ fn is_handle_passthrough_intrinsic(intr: HostIntrinsic) -> bool {
 fn is_copy_like_rust_intrinsic(interns: &Interns, name: crate::jir::interns::StrId) -> bool {
     matches!(
         interns.str(name),
-        Some("read_via_copy" | "transmute" | "transmute_unchecked")
+        Some(
+            "read_via_copy"
+                | "transmute"
+                | "transmute_unchecked"
+                | "offset"
+                | "arith_offset"
+                | "slice_get_unchecked"
+                | "aggregate_raw_ptr"
+        )
     )
+}
+
+fn is_atomic_load_intrinsic(interns: &Interns, name: crate::jir::interns::StrId) -> bool {
+    interns
+        .str(name)
+        .is_some_and(|n| n.starts_with("atomic_load"))
+}
+
+/// Returns `true` iff `op` observes mutable `Rc`/`Arc` reference counts.
+fn std_op_observes_refcount(op: StandardOperation) -> bool {
+    matches!(
+        op,
+        StandardOperation::RcStrongCount
+            | StandardOperation::RcGetMut
+            | StandardOperation::RcMakeMut
+            | StandardOperation::RcTryUnwrap
+    )
+}
+
+/// Standard `Rc`/`Arc` bookkeeping operations whose internal MIR touches `RcInner::strong` /
+/// `ArcInner::strong` without exposing refcounts or reading a `HostBox`.
+fn std_op_is_rc_bookkeeping(op: StandardOperation) -> bool {
+    matches!(
+        op,
+        StandardOperation::RcNew
+            | StandardOperation::RcClone
+            | StandardOperation::RcDeref
+            | StandardOperation::RcDrop
+            | StandardOperation::RcFromVec
+            | StandardOperation::RcFromSliceCopy
+            | StandardOperation::RcFromBox
+            | StandardOperation::RcFromStr
+            | StandardOperation::RcFromString
+            | StandardOperation::RcSameAlloc
+            | StandardOperation::RcPtrEq
+            | StandardOperation::RcAllocSlice
+            | StandardOperation::ArcAllocSlice
+    )
+}
+
+/// Standard container/smart-pointer operations whose return value forwards `args[0]` even when the
+/// callee's MIR body is absent or intercepted.
+fn std_op_forwards_arg0(op: StandardOperation) -> bool {
+    matches!(
+        op,
+        StandardOperation::VecAsSlice
+            | StandardOperation::VecAsMutSlice
+            | StandardOperation::VecPop
+            | StandardOperation::VecRemove
+            | StandardOperation::VecSwapRemove
+            | StandardOperation::VecIndex
+            | StandardOperation::VecIndexMut
+            | StandardOperation::VecRangeIndex
+            | StandardOperation::VecRangeIndexMut
+            | StandardOperation::VecClone
+            | StandardOperation::SliceToVec
+            | StandardOperation::VecFromElem
+            | StandardOperation::VecIter
+            | StandardOperation::VecIterMut
+            | StandardOperation::NativeVecAsPtr
+            | StandardOperation::NativeVecAsMutPtr
+            | StandardOperation::NativeVecAsSlice
+            | StandardOperation::NativeVecAsMutSlice
+            | StandardOperation::NativeVecPop
+            | StandardOperation::NativeVecIntoBoxedSlice
+            | StandardOperation::NativeVecFromArray
+            | StandardOperation::RcNew
+            | StandardOperation::RcDeref
+            | StandardOperation::RcClone
+            | StandardOperation::RcFromVec
+            | StandardOperation::RcFromSliceCopy
+            | StandardOperation::RcFromBox
+            | StandardOperation::BTreeMapGet
+            | StandardOperation::BTreeMapGetMut
+            | StandardOperation::BTreeMapRemove
+            | StandardOperation::BTreeMapClone
+            | StandardOperation::BTreeMapIter
+            | StandardOperation::BTreeMapKeys
+            | StandardOperation::BTreeMapValues
+            | StandardOperation::BTreeMapIntoIter
+            | StandardOperation::BTreeMapIterNext
+            | StandardOperation::BTreeMapIterNextBack
+            | StandardOperation::BTreeMapKeysNext
+            | StandardOperation::BTreeMapKeysNextBack
+            | StandardOperation::BTreeMapValuesNext
+            | StandardOperation::BTreeMapValuesNextBack
+            | StandardOperation::BTreeMapIntoIterNext
+            | StandardOperation::BTreeMapIntoIterNextBack
+    )
+}
+
+/// Returns `true` iff `ty` peels (through references) to a value-carrying `TypeKind::Closure`
+/// whose body takes the captured environment as parameter 0 (excluding `FnDef`).
+fn is_closure_env_ty(types: &TypeTable, ty: TypeId) -> bool {
+    let mut cur = types.peeled(ty);
+    for _ in 0..4 {
+        let Some(desc) = types.get(cur) else {
+            return false;
+        };
+        match &desc.kind {
+            TypeKind::Reference { pointee, .. } => cur = types.peeled(*pointee),
+            TypeKind::Closure { .. } => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Returns `true` iff `ty` (after peeling references/raw pointers) directly wraps an `UnsafeCell`
+/// (`UnsafeCell`, `Cell`, `Atomic*`), excluding multi-field containers such as `RcInner`/`ArcInner`
+/// and `Rc`/`Arc` handles themselves.
+fn is_direct_unsafe_cell_wrapper(interns: &Interns, mut ty: TypeId) -> bool {
+    let types = &interns.types;
+    for _ in 0..4 {
+        let Some(desc) = types.get(ty) else {
+            return false;
+        };
+        match &desc.kind {
+            TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
+                ty = *pointee;
+            }
+            _ => break,
+        }
+    }
+    for _ in 0..4 {
+        let Some(desc) = types.get(ty) else {
+            return false;
+        };
+        if matches!(
+            desc.candidate(),
+            RepresentationCandidate::Rc | RepresentationCandidate::Arc
+        ) {
+            return false;
+        }
+        if is_unsafe_cell_descriptor(desc, interns) {
+            return true;
+        }
+        let next = desc
+            .js
+            .transparent
+            .map(|tf| tf.ty)
+            .or_else(|| single_non_zst_field(types, ty).map(|(_, fty)| fty));
+        let Some(next) = next else {
+            return false;
+        };
+        if next == ty {
+            return false;
+        }
+        ty = next;
+    }
+    false
+}
+
+fn is_freeze_rc_or_arc_param(interns: &Interns, mut ty: TypeId) -> bool {
+    let types = &interns.types;
+    for _ in 0..4 {
+        let Some(desc) = types.get(ty) else {
+            return false;
+        };
+        match &desc.kind {
+            TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. } => {
+                ty = *pointee;
+            }
+            _ => break,
+        }
+    }
+    let Some(desc) = types.get(ty) else {
+        return false;
+    };
+    matches!(
+        desc.candidate(),
+        RepresentationCandidate::Rc | RepresentationCandidate::Arc
+    ) && !type_contains_interior_mutability(interns, ty, 16)
+}
+
+fn type_may_carry_handle_or_ptr(table: &TypeTable, ty: TypeId, depth: u8) -> bool {
+    if type_may_contain_host_handle(table, ty, depth) {
+        return true;
+    }
+    matches!(
+        table.get(table.peeled(ty)).map(|d| &d.kind),
+        Some(TypeKind::RawPointer { .. } | TypeKind::Reference { .. })
+    )
+}
+
+fn slice_arg_reaches_mutable_or_interior_mut(
+    interns: &Interns,
+    ty: TypeId,
+    dedicated_defs: &BTreeSet<DefinitionId>,
+) -> bool {
+    type_contains_interior_mutability(interns, ty, 16)
+        || (!dedicated_defs.is_empty()
+            && type_contains_adt_def(&interns.types, ty, dedicated_defs, 16))
+}
+
+fn intrinsic_mem_write_src_dst(
+    interns: &Interns,
+    name: crate::jir::interns::StrId,
+    args: &[ValueId],
+) -> Option<(ValueId, ValueId)> {
+    match interns.str(name)? {
+        "write_via_move" if args.len() >= 2 => Some((args[1], args[0])),
+        "copy" | "copy_nonoverlapping" if args.len() >= 2 => Some((args[0], args[1])),
+        _ => None,
+    }
 }
 
 fn collect_ptr_to_cell(func: &Func, doms: &Dominators) -> BTreeMap<ValueId, CellId> {
@@ -352,21 +583,16 @@ fn first_multi_field_proj(types: &TypeTable, mut cur_ty: TypeId, path: &[Proj]) 
     None
 }
 
-fn merge_param_set(dst: &mut BTreeSet<usize>, src: &BTreeSet<usize>) -> bool {
-    let before = dst.len();
-    dst.extend(src.iter().copied());
-    dst.len() != before
-}
-
-/// Bottom-up SCC computation of which entry parameters can flow directly to the return value
-/// through pure data movement, projections, `Option::take`/`expect`, or handle clone/conversion
-/// wrappers (never across `BoxRef`, `BoxVal`, `BoxNew`, or extern JS calls).
+/// Bottom-up SCC computation of which entry parameters (and product fields) can flow directly to
+/// the return value through pure data movement, projections, pointer offsets, `Option::take`/
+/// `expect`, or handle clone/conversion wrappers (never across `BoxRef`, `BoxVal`, `BoxNew`,
+/// `PropGet`, `SlotGet`, or extern JS calls).
 fn compute_forwards_param_to_return(
     graph: &Callgraph,
     funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     interns_map: &BTreeMap<JsName, &Interns>,
-) -> BTreeMap<JsName, BTreeSet<usize>> {
-    let mut forwards: BTreeMap<JsName, BTreeSet<usize>> = BTreeMap::new();
+) -> BTreeMap<JsName, ParamAccessSummary> {
+    let mut forwards: BTreeMap<JsName, ParamAccessSummary> = BTreeMap::new();
     for _ in 0..8 {
         let mut progress = false;
         for scc in &graph.sccs {
@@ -375,7 +601,7 @@ fn compute_forwards_param_to_return(
                 else {
                     continue;
                 };
-                if !type_may_contain_host_handle(&interns.types, func.sig.result, 6) {
+                if !type_may_carry_handle_or_ptr(&interns.types, func.sig.result, 6) {
                     continue;
                 }
                 let next = analyze_fn_param_forwarding(func, interns, &forwards);
@@ -392,24 +618,95 @@ fn compute_forwards_param_to_return(
     forwards
 }
 
+struct ParamOriginEvalCtx<'a> {
+    func: &'a Func,
+    interns: &'a Interns,
+    du: &'a DefsAndUses,
+    forwards: &'a BTreeMap<JsName, ParamAccessSummary>,
+    allow_prop_slot_get: bool,
+}
+
+fn lookup_forwarded_call_origins(
+    ctx: &ParamOriginEvalCtx<'_>,
+    op: &Op,
+    callee: &RCallee,
+    args: &[ValueId],
+    semantic: &CallSemantic,
+    val_origins: &IndexVec<ValueId, ParamOrigins>,
+) -> ParamOrigins {
+    if let Some(intr) = call_host_intrinsic(op, ctx.interns) {
+        if (is_handle_passthrough_intrinsic(intr) && args.len() == 1)
+            || (ctx.allow_prop_slot_get
+                && matches!(intr, HostIntrinsic::PropGet | HostIntrinsic::SlotGet)
+                && args.len() == 2)
+        {
+            return val_origins[args[0]].clone();
+        }
+        return ParamOrigins::new();
+    }
+    if matches!(semantic, CallSemantic::RawParts) {
+        return args
+            .first()
+            .map(|&a0| val_origins[a0].clone())
+            .unwrap_or_default();
+    }
+    if let (CallSemantic::Ordinary | CallSemantic::Standard(_), RCallee::Direct { link_name, .. }) =
+        (semantic, callee)
+    {
+        if let Some(summary) = ctx
+            .interns
+            .str(*link_name)
+            .and_then(|s| ctx.forwards.get(s))
+        {
+            let mut u = ParamOrigins::new();
+            for (&pi, acc) in &summary.params {
+                if let Some(&a) = args.get(pi) {
+                    if let ParamFieldAccess::Fields(fs) = acc {
+                        if let Some(agg_fields) = peel_to_local_aggregate(ctx.func, ctx.du, a) {
+                            for &fi in fs {
+                                if let Some(&fv) = agg_fields.get(fi as usize) {
+                                    merge_param_origins(&mut u, &val_origins[fv]);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    merge_param_origins(&mut u, &val_origins[a]);
+                }
+            }
+            return u;
+        }
+        if let CallSemantic::Standard(std_op) = semantic {
+            if std_op_forwards_arg0(*std_op) {
+                return args
+                    .first()
+                    .map(|&a0| val_origins[a0].clone())
+                    .unwrap_or_default();
+            }
+        }
+    }
+    ParamOrigins::new()
+}
+
 fn analyze_fn_param_forwarding(
     func: &Func,
     interns: &Interns,
-    known: &BTreeMap<JsName, BTreeSet<usize>>,
-) -> BTreeSet<usize> {
+    known: &BTreeMap<JsName, ParamAccessSummary>,
+) -> ParamAccessSummary {
     let types = &interns.types;
     let doms = Dominators::of(func);
+    let du = build_defs_and_uses(func);
     let ptr_to_cell = collect_ptr_to_cell(func, &doms);
     let incoming = collect_reachable_incoming(func, &doms);
 
-    let mut val_orig: IndexVec<ValueId, BTreeSet<usize>> =
-        IndexVec::from_elem(BTreeSet::new(), func.values.len());
-    let mut cell_orig: IndexVec<CellId, BTreeSet<usize>> =
-        IndexVec::from_elem(BTreeSet::new(), func.cells.len());
+    let mut val_orig: IndexVec<ValueId, ParamOrigins> =
+        IndexVec::from_elem(ParamOrigins::new(), func.values.len());
+    let mut cell_orig: IndexVec<CellId, ParamOrigins> =
+        IndexVec::from_elem(ParamOrigins::new(), func.cells.len());
 
     for (pi, &p) in func.params().iter().enumerate() {
-        if type_may_contain_host_handle(types, func.values[p].ty, 6) {
-            val_orig[p].insert(pi);
+        if type_may_carry_handle_or_ptr(types, func.values[p].ty, 6) {
+            val_orig[p].insert(pi, ParamFieldAccess::Whole);
         }
     }
 
@@ -423,7 +720,7 @@ fn analyze_fn_param_forwarding(
                 for &p in &block.params {
                     for &arg in &incoming[p] {
                         let src = val_orig[arg].clone();
-                        if merge_param_set(&mut val_orig[p], &src) {
+                        if merge_param_origins(&mut val_orig[p], &src) {
                             changed = true;
                         }
                     }
@@ -433,102 +730,48 @@ fn analyze_fn_param_forwarding(
                 match &op.kind {
                     OpKind::CellStore { cell, v } => {
                         let src = val_orig[*v].clone();
-                        if merge_param_set(&mut cell_orig[*cell], &src) {
+                        if merge_param_origins(&mut cell_orig[*cell], &src) {
                             changed = true;
                         }
                     }
                     OpKind::StoreThrough { ptr, v } => {
                         if let Some(&c) = ptr_to_cell.get(ptr) {
                             let src = val_orig[*v].clone();
-                            if merge_param_set(&mut cell_orig[c], &src) {
+                            if merge_param_origins(&mut cell_orig[c], &src) {
                                 changed = true;
+                            }
+                        }
+                    }
+                    OpKind::SetField { base, v, .. } => {
+                        let src = val_orig[*v].clone();
+                        if merge_param_origins(&mut val_orig[*base], &src) {
+                            changed = true;
+                        }
+                    }
+                    OpKind::Intrinsic { name, args, .. } => {
+                        if let Some((src_v, dst_ptr)) =
+                            intrinsic_mem_write_src_dst(interns, *name, args)
+                        {
+                            if let Some(&c) = ptr_to_cell.get(&dst_ptr) {
+                                let src = val_orig[src_v].clone();
+                                if merge_param_origins(&mut cell_orig[c], &src) {
+                                    changed = true;
+                                }
                             }
                         }
                     }
                     _ => {}
                 }
                 let Some(res) = op.result else { continue };
-                let src = match &op.kind {
-                    OpKind::Copy(s)
-                    | OpKind::Move(s)
-                    | OpKind::Cast { v: s, .. }
-                    | OpKind::Deref(s)
-                    | OpKind::Field { base: s, .. }
-                    | OpKind::BorrowView {
-                        root: Root::Value(s),
-                        ..
-                    }
-                    | OpKind::RawView {
-                        root: Root::Value(s),
-                        ..
-                    } => val_orig[*s].clone(),
-                    OpKind::CellLoad(c)
-                    | OpKind::BorrowView {
-                        root: Root::Cell(c),
-                        ..
-                    }
-                    | OpKind::RawView {
-                        root: Root::Cell(c),
-                        ..
-                    } => cell_orig[*c].clone(),
-                    OpKind::Aggregate { fields, .. } => {
-                        if let Some((fi, _)) = single_non_zst_field(types, func.values[res].ty) {
-                            fields
-                                .get(fi as usize)
-                                .map(|&fv| val_orig[fv].clone())
-                                .unwrap_or_default()
-                        } else {
-                            let mut u = BTreeSet::new();
-                            for &fv in fields {
-                                if !types.is_zst(func.values[fv].ty) {
-                                    u.extend(val_orig[fv].iter().copied());
-                                }
-                            }
-                            u
-                        }
-                    }
-                    OpKind::Intrinsic { name, args, .. }
-                        if is_copy_like_rust_intrinsic(interns, *name) =>
-                    {
-                        args.first()
-                            .map(|&a| val_orig[a].clone())
-                            .unwrap_or_default()
-                    }
-                    OpKind::Call {
-                        callee,
-                        args,
-                        semantic,
-                        ..
-                    } => {
-                        if let Some(intr) = call_host_intrinsic(op, interns) {
-                            if is_handle_passthrough_intrinsic(intr) && args.len() == 1 {
-                                val_orig[args[0]].clone()
-                            } else {
-                                BTreeSet::new()
-                            }
-                        } else if let (CallSemantic::Ordinary, RCallee::Direct { link_name, .. }) =
-                            (semantic, callee)
-                        {
-                            interns
-                                .str(*link_name)
-                                .and_then(|s| known.get(s))
-                                .map(|pset| {
-                                    let mut u = BTreeSet::new();
-                                    for &pi in pset {
-                                        if let Some(&a) = args.get(pi) {
-                                            u.extend(val_orig[a].iter().copied());
-                                        }
-                                    }
-                                    u
-                                })
-                                .unwrap_or_default()
-                        } else {
-                            BTreeSet::new()
-                        }
-                    }
-                    _ => BTreeSet::new(),
+                let eval_ctx = ParamOriginEvalCtx {
+                    func,
+                    interns,
+                    du: &du,
+                    forwards: known,
+                    allow_prop_slot_get: false,
                 };
-                if !src.is_empty() && merge_param_set(&mut val_orig[res], &src) {
+                let src = eval_op_param_origins(&eval_ctx, op, res, &val_orig, &cell_orig);
+                if !src.is_empty() && merge_param_origins(&mut val_orig[res], &src) {
                     changed = true;
                 }
             }
@@ -538,13 +781,13 @@ fn analyze_fn_param_forwarding(
         }
     }
 
-    let mut out = BTreeSet::new();
+    let mut out = ParamAccessSummary::default();
     for (bi, block) in func.blocks.iter_enumerated() {
         if !doms.is_reachable(bi) {
             continue;
         }
         if let RTerm::Return(Some(rv)) = block.term {
-            out.extend(val_orig[rv].iter().copied());
+            out.record_origins(&val_orig[rv]);
         }
     }
     out
@@ -591,7 +834,7 @@ struct FnParamOriginTable {
 fn compute_fn_param_origins(
     func: &Func,
     interns: &Interns,
-    forwards: &BTreeMap<JsName, BTreeSet<usize>>,
+    forwards: &BTreeMap<JsName, ParamAccessSummary>,
 ) -> FnParamOriginTable {
     let doms = Dominators::of(func);
     let du = build_defs_and_uses(func);
@@ -645,18 +888,29 @@ fn compute_fn_param_origins(
                             changed = true;
                         }
                     }
+                    OpKind::Intrinsic { name, args, .. } => {
+                        if let Some((src_v, dst_ptr)) =
+                            intrinsic_mem_write_src_dst(interns, *name, args)
+                        {
+                            if let Some(&c) = ptr_to_cell.get(&dst_ptr) {
+                                let src = val_origins[src_v].clone();
+                                if merge_param_origins(&mut cell_origins[c], &src) {
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
                     _ => {}
                 }
                 let Some(res) = op.result else { continue };
-                let src = eval_op_param_origins(
-                    op,
-                    res,
+                let eval_ctx = ParamOriginEvalCtx {
                     func,
                     interns,
+                    du: &du,
                     forwards,
-                    &val_origins,
-                    &cell_origins,
-                );
+                    allow_prop_slot_get: true,
+                };
+                let src = eval_op_param_origins(&eval_ctx, op, res, &val_origins, &cell_origins);
                 if !src.is_empty() && merge_param_origins(&mut val_origins[res], &src) {
                     changed = true;
                 }
@@ -675,19 +929,27 @@ fn compute_fn_param_origins(
 }
 
 fn eval_op_param_origins(
+    ctx: &ParamOriginEvalCtx<'_>,
     op: &Op,
     res: ValueId,
-    func: &Func,
-    interns: &Interns,
-    forwards: &BTreeMap<JsName, BTreeSet<usize>>,
     val_origins: &IndexVec<ValueId, ParamOrigins>,
     cell_origins: &IndexVec<CellId, ParamOrigins>,
 ) -> ParamOrigins {
+    let func = ctx.func;
+    let interns = ctx.interns;
     let types = &interns.types;
     match &op.kind {
-        OpKind::Copy(s) | OpKind::Move(s) | OpKind::Cast { v: s, .. } | OpKind::Deref(s) => {
-            val_origins[*s].clone()
-        }
+        OpKind::Copy(s)
+        | OpKind::Move(s)
+        | OpKind::Cast { v: s, .. }
+        | OpKind::Deref(s)
+        | OpKind::Repeat { v: s, .. }
+        | OpKind::SliceView { ptr: s, .. }
+        | OpKind::Binary {
+            op: BinaryOp::Offset,
+            l: s,
+            ..
+        } => val_origins[*s].clone(),
         OpKind::BorrowView {
             root: Root::Value(s),
             path,
@@ -754,30 +1016,7 @@ fn eval_op_param_origins(
             args,
             semantic,
             ..
-        } => {
-            if let Some(intr) = call_host_intrinsic(op, interns) {
-                if (is_handle_passthrough_intrinsic(intr) && args.len() == 1)
-                    || (matches!(intr, HostIntrinsic::PropGet | HostIntrinsic::SlotGet)
-                        && args.len() == 2)
-                {
-                    return val_origins[args[0]].clone();
-                }
-                return ParamOrigins::new();
-            }
-            if let (CallSemantic::Ordinary, RCallee::Direct { link_name, .. }) = (semantic, callee)
-            {
-                if let Some(pset) = interns.str(*link_name).and_then(|s| forwards.get(s)) {
-                    let mut u = ParamOrigins::new();
-                    for &pi in pset {
-                        if let Some(&a) = args.get(pi) {
-                            merge_param_origins(&mut u, &val_origins[a]);
-                        }
-                    }
-                    return u;
-                }
-            }
-            ParamOrigins::new()
-        }
+        } => lookup_forwarded_call_origins(ctx, op, callee, args, semantic, val_origins),
         _ => ParamOrigins::new(),
     }
 }
@@ -834,7 +1073,7 @@ fn compute_param_box_accesses(
     funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     interns_map: &BTreeMap<JsName, &Interns>,
     items: &ItemIndex,
-    forwards: &BTreeMap<JsName, BTreeSet<usize>>,
+    forwards: &BTreeMap<JsName, ParamAccessSummary>,
 ) -> (
     BTreeMap<JsName, ParamAccessSummary>,
     BTreeMap<JsName, HostReadParamSummary>,
@@ -1076,26 +1315,49 @@ fn scan_call_box_accesses(
         return;
     }
 
-    if let (CallSemantic::Ordinary, RCallee::Direct { link_name, .. }) = (semantic, callee) {
-        let Some(cname) = interns.str(*link_name) else {
-            return;
-        };
-        if let Some(ms) = mutates.get(cname) {
-            for (&pi, acc) in &ms.params {
-                if let Some(&a) = args.get(pi) {
-                    record_arg_param_access(a, acc, func, orig, fn_mut);
+    if is_direct_rust_call_semantic(semantic) {
+        if let RCallee::Direct { link_name, .. } = callee {
+            if let Some(cname) = interns.str(*link_name) {
+                if let Some(ms) = mutates.get(cname) {
+                    for (&pi, acc) in &ms.params {
+                        if let Some(&a) = args.get(pi) {
+                            record_arg_param_access(a, acc, func, orig, fn_mut);
+                        }
+                    }
+                }
+                if let Some(rs) = reads.get(cname) {
+                    for (&pi, acc) in &rs.box_reads.params {
+                        if let Some(&a) = args.get(pi) {
+                            record_arg_param_access(a, acc, func, orig, &mut fn_read.box_reads);
+                        }
+                    }
+                    for (&pi, acc) in &rs.prop_reads.params {
+                        if let Some(&a) = args.get(pi) {
+                            record_arg_param_access(a, acc, func, orig, &mut fn_read.prop_reads);
+                        }
+                    }
                 }
             }
         }
-        if let Some(rs) = reads.get(cname) {
-            for (&pi, acc) in &rs.box_reads.params {
-                if let Some(&a) = args.get(pi) {
-                    record_arg_param_access(a, acc, func, orig, &mut fn_read.box_reads);
-                }
+    }
+
+    if matches!(semantic, CallSemantic::Standard(_)) {
+        for &arg in args {
+            if !is_closure_env_ty(&interns.types, func.values[arg].ty) {
+                continue;
             }
-            for (&pi, acc) in &rs.prop_reads.params {
-                if let Some(&a) = args.get(pi) {
-                    record_arg_param_access(a, acc, func, orig, &mut fn_read.prop_reads);
+            let Some(cfn) = resolve_closure_fn_name(func.values[arg].ty, interns, items) else {
+                continue;
+            };
+            if let Some(acc) = mutates.get(&cfn).and_then(|ms| ms.params.get(&0)) {
+                record_arg_param_access(arg, acc, func, orig, fn_mut);
+            }
+            if let Some(rs) = reads.get(&cfn) {
+                if let Some(acc) = rs.box_reads.params.get(&0) {
+                    record_arg_param_access(arg, acc, func, orig, &mut fn_read.box_reads);
+                }
+                if let Some(acc) = rs.prop_reads.params.get(&0) {
+                    record_arg_param_access(arg, acc, func, orig, &mut fn_read.prop_reads);
                 }
             }
         }
@@ -1107,7 +1369,7 @@ fn compute_returns_mutable_host_box(
     funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     interns_map: &BTreeMap<JsName, &Interns>,
     items: &ItemIndex,
-    forwards_param_to_return: &BTreeMap<JsName, BTreeSet<usize>>,
+    forwards_param_to_return: &BTreeMap<JsName, ParamAccessSummary>,
     mutates_host_box_params: &BTreeMap<JsName, ParamAccessSummary>,
 ) -> BTreeMap<JsName, MutableBoxReturnSummary> {
     let mut returns_mutable: BTreeMap<JsName, MutableBoxReturnSummary> = BTreeMap::new();
@@ -1236,6 +1498,7 @@ fn collect_mutable_box_adt_defs(
     funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
     interns_map: &BTreeMap<JsName, &Interns>,
     live: &BTreeSet<JsName>,
+    forwards: &BTreeMap<JsName, ParamAccessSummary>,
     returns_mutable: &BTreeMap<JsName, MutableBoxReturnSummary>,
     mutates_params: &BTreeMap<JsName, ParamAccessSummary>,
 ) -> (BTreeSet<DefinitionId>, BTreeSet<DefinitionId>) {
@@ -1304,6 +1567,18 @@ fn collect_mutable_box_adt_defs(
             }
         }
     }
+
+    // 2b. Inlined `react::useRef` wrapper construction (e.g. `#[inline(always)] use_typed_dom_ref`
+    //     wrapping `react::useRef(null)` directly into `NodeRef<T>` without an uninlined function
+    //     entry in `returns_mutable`).
+    collect_inlined_use_ref_adt_defs(
+        funcs,
+        interns_map,
+        live,
+        forwards,
+        &untyped_js_defs,
+        &mut mutable_defs,
+    );
 
     // 3. Nominal ADT wrappers used directly with `Box*` intrinsics (`HostBox<T>`) and those
     //    mutated via `BoxMut` / `BoxTake` / `BoxDrop` / 2-arg `BoxNew` or `mutates_host_box_params`.
@@ -1375,6 +1650,193 @@ fn collect_mutable_box_adt_defs(
     }
 
     (mutable_defs, host_box_defs)
+}
+
+/// Scans every live function for direct `react::useRef` results and propagates them through
+/// direct single-handle wrapper construction (never `PropGet`/`SlotGet`, so inner values like
+/// `JsFn` stored in `ref.current` by `use_stable_js_fn` are never tainted).
+fn collect_inlined_use_ref_adt_defs(
+    funcs: &BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    interns_map: &BTreeMap<JsName, &Interns>,
+    live: &BTreeSet<JsName>,
+    forwards: &BTreeMap<JsName, ParamAccessSummary>,
+    untyped_js_defs: &BTreeSet<DefinitionId>,
+    mutable_defs: &mut BTreeSet<DefinitionId>,
+) {
+    for name in live {
+        let (Some(Ok(func)), Some(&interns)) = (funcs.get(name), interns_map.get(name)) else {
+            continue;
+        };
+        let has_use_ref = func.blocks.iter().any(|blk| {
+            blk.all_ops()
+                .any(|op| op.result.is_some() && is_direct_use_ref_call(op, interns))
+        });
+        if !has_use_ref {
+            continue;
+        }
+        let types = &interns.types;
+        let doms = Dominators::of(func);
+        let ptr_to_cell = collect_ptr_to_cell(func, &doms);
+        let incoming = collect_reachable_incoming(func, &doms);
+        let mut is_ref: IndexVec<ValueId, bool> = IndexVec::from_elem(false, func.values.len());
+        let mut cell_ref: IndexVec<CellId, bool> = IndexVec::from_elem(false, func.cells.len());
+        let mut any_seed = false;
+        for (bi, block) in func.blocks.iter_enumerated() {
+            if !doms.is_reachable(bi) {
+                continue;
+            }
+            for op in block.all_ops() {
+                if let Some(res) = op.result {
+                    if is_direct_use_ref_call(op, interns) {
+                        is_ref[res] = true;
+                        any_seed = true;
+                    }
+                }
+            }
+        }
+        if !any_seed {
+            continue;
+        }
+        for _ in 0..8 {
+            let mut changed = false;
+            for (bi, block) in func.blocks.iter_enumerated() {
+                if !doms.is_reachable(bi) {
+                    continue;
+                }
+                if bi != RBlockId(0) {
+                    for &p in &block.params {
+                        if !is_ref[p] && incoming[p].iter().any(|&a| is_ref[a]) {
+                            is_ref[p] = true;
+                            changed = true;
+                        }
+                    }
+                }
+                for op in block.all_ops() {
+                    match &op.kind {
+                        OpKind::CellStore { cell, v }
+                            if is_ref[*v]
+                                && !cell_ref[*cell]
+                                && is_host_handle_like(types, func.cells[*cell].ty) =>
+                        {
+                            cell_ref[*cell] = true;
+                            changed = true;
+                        }
+                        OpKind::StoreThrough { ptr, v } if is_ref[*v] => {
+                            if let Some(&c) = ptr_to_cell.get(ptr) {
+                                if !cell_ref[c] && is_host_handle_like(types, func.cells[c].ty) {
+                                    cell_ref[c] = true;
+                                    changed = true;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    let Some(res) = op.result else { continue };
+                    if is_ref[res] {
+                        continue;
+                    }
+                    let next = match &op.kind {
+                        OpKind::Copy(s)
+                        | OpKind::Move(s)
+                        | OpKind::Cast { v: s, .. }
+                        | OpKind::Deref(s) => is_ref[*s],
+                        OpKind::BorrowView {
+                            root: Root::Value(s),
+                            path,
+                            ..
+                        }
+                        | OpKind::RawView {
+                            root: Root::Value(s),
+                            path,
+                            ..
+                        } => {
+                            first_multi_field_proj(types, func.values[*s].ty, path).is_none()
+                                && is_ref[*s]
+                        }
+                        OpKind::CellLoad(c) => cell_ref[*c],
+                        OpKind::BorrowView {
+                            root: Root::Cell(c),
+                            path,
+                            ..
+                        }
+                        | OpKind::RawView {
+                            root: Root::Cell(c),
+                            path,
+                            ..
+                        } => {
+                            first_multi_field_proj(types, func.cells[*c].ty, path).is_none()
+                                && cell_ref[*c]
+                        }
+                        OpKind::Aggregate { fields, .. } => {
+                            single_non_zst_field(types, func.values[res].ty)
+                                .and_then(|(fi, _)| fields.get(fi as usize))
+                                .is_some_and(|&fv| is_ref[fv])
+                        }
+                        OpKind::Field {
+                            base,
+                            variant: None,
+                            field,
+                        } => {
+                            single_non_zst_field(types, func.values[*base].ty).map(|(f, _)| f)
+                                == Some(*field)
+                                && is_ref[*base]
+                        }
+                        OpKind::Intrinsic { name, args, .. }
+                            if is_copy_like_rust_intrinsic(interns, *name) =>
+                        {
+                            args.first().is_some_and(|&a0| is_ref[a0])
+                        }
+                        OpKind::Call {
+                            callee,
+                            args,
+                            semantic,
+                            ..
+                        } => {
+                            if let Some(intr) = call_host_intrinsic(op, interns) {
+                                args.len() == 1
+                                    && is_handle_passthrough_intrinsic(intr)
+                                    && is_ref[args[0]]
+                            } else if is_direct_rust_call_semantic(semantic) {
+                                if let RCallee::Direct { link_name, .. } = callee {
+                                    is_host_handle_like(types, func.values[res].ty)
+                                        && interns
+                                            .str(*link_name)
+                                            .and_then(|s| forwards.get(s))
+                                            .is_some_and(|summary| {
+                                                summary.params.iter().any(|(&pi, acc)| {
+                                                    *acc == ParamFieldAccess::Whole
+                                                        && args.get(pi).is_some_and(|&a| is_ref[a])
+                                                })
+                                            })
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        }
+                        _ => false,
+                    };
+                    if next {
+                        is_ref[res] = true;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for (v, &reached) in is_ref.iter_enumerated() {
+            if reached {
+                if let Some(def) =
+                    typed_host_handle_adt_def(types, func.values[v].ty, untyped_js_defs)
+                {
+                    mutable_defs.insert(def);
+                }
+            }
+        }
+    }
 }
 
 fn peel_ref_first_adt_arg(types: &TypeTable, mut ty: TypeId) -> Option<TypeId> {
@@ -1598,15 +2060,29 @@ fn compute_non_freeze_box_reads(
                                 hits = true;
                                 break 'scan;
                             }
-                        } else if let (CallSemantic::Ordinary, RCallee::Direct { link_name, .. }) =
-                            (semantic, callee)
-                        {
-                            if interns
-                                .str(*link_name)
-                                .is_some_and(|s| reads_non_freeze.contains(s))
-                            {
-                                hits = true;
-                                break 'scan;
+                        } else if is_direct_rust_call_semantic(semantic) {
+                            if let RCallee::Direct { link_name, .. } = callee {
+                                let skip_direct = matches!(
+                                    semantic,
+                                    CallSemantic::Standard(std_op) if std_op_is_rc_bookkeeping(*std_op)
+                                );
+                                if !skip_direct
+                                    && interns
+                                        .str(*link_name)
+                                        .is_some_and(|s| reads_non_freeze.contains(s))
+                                {
+                                    hits = true;
+                                    break 'scan;
+                                }
+                                if matches!(semantic, CallSemantic::Standard(_))
+                                    && args.iter().any(|&a| {
+                                        resolve_closure_fn_name(func.values[a].ty, interns, items)
+                                            .is_some_and(|cfn| reads_non_freeze.contains(&cfn))
+                                    })
+                                {
+                                    hits = true;
+                                    break 'scan;
+                                }
                             }
                         }
                     }
@@ -1660,14 +2136,15 @@ fn type_contains_adt_def(
             if defs.contains(def) {
                 return true;
             }
-            if matches!(
+            if (matches!(
                 desc.candidate(),
                 RepresentationCandidate::Vec
                     | RepresentationCandidate::Box
                     | RepresentationCandidate::Rc
                     | RepresentationCandidate::Arc
                     | RepresentationCandidate::BTreeMap
-            ) && !args.is_empty()
+            ) || desc.well_known() == Some(WellKnownAdt::RawVec))
+                && !args.is_empty()
             {
                 return args
                     .iter()
@@ -1751,7 +2228,7 @@ fn seed_value_for_adt_defs(
 fn is_opaque_host_box_producer(
     op: &Op,
     interns: &Interns,
-    forwards: &BTreeMap<JsName, BTreeSet<usize>>,
+    forwards: &BTreeMap<JsName, ParamAccessSummary>,
 ) -> bool {
     match &op.kind {
         OpKind::Const(_) => true,
@@ -1764,9 +2241,18 @@ fn is_opaque_host_box_producer(
             if let Some(intr) = call_host_intrinsic(op, interns) {
                 !(intr == HostIntrinsic::BoxNew && args.len() == 1)
                     && !(is_handle_passthrough_intrinsic(intr) && args.len() == 1)
-            } else if let (CallSemantic::Ordinary, RCallee::Direct { link_name, .. }) =
-                (semantic, callee)
+            } else if matches!(semantic, CallSemantic::RawParts) {
+                false
+            } else if let (
+                CallSemantic::Ordinary | CallSemantic::Standard(_),
+                RCallee::Direct { link_name, .. },
+            ) = (semantic, callee)
             {
+                if let CallSemantic::Standard(std_op) = semantic {
+                    if std_op_forwards_arg0(*std_op) {
+                        return false;
+                    }
+                }
                 !interns
                     .str(*link_name)
                     .is_some_and(|s| forwards.contains_key(s))
@@ -1837,12 +2323,13 @@ fn collect_use_ref_aliases(
                     &op.kind,
                     OpKind::Call {
                         callee: RCallee::Direct { link_name, .. },
-                        semantic: CallSemantic::Ordinary,
+                        semantic,
                         ..
-                    } if interns
-                        .str(*link_name)
-                        .and_then(|s| returns_mutable.get(s))
-                        == Some(&MutableBoxReturnSummary::Whole)
+                    } if is_direct_rust_call_semantic(semantic)
+                        && interns
+                            .str(*link_name)
+                            .and_then(|s| returns_mutable.get(s))
+                            == Some(&MutableBoxReturnSummary::Whole)
                 );
             if is_seed {
                 is_ref[res] = true;
@@ -1940,6 +2427,7 @@ fn collect_entry_param_unpacked(
     interns: &Interns,
     doms: &Dominators,
     incoming: &IndexVec<ValueId, Vec<ValueId>>,
+    forwards: &BTreeMap<JsName, ParamAccessSummary>,
 ) -> IndexVec<ValueId, bool> {
     let mut derived: IndexVec<ValueId, bool> = IndexVec::from_elem(false, func.values.len());
     let mut cell_derived: IndexVec<CellId, bool> = IndexVec::from_elem(false, func.cells.len());
@@ -2001,18 +2489,53 @@ fn collect_entry_param_unpacked(
                         root: Root::Cell(c),
                         ..
                     } => cell_derived[*c],
-                    OpKind::Call { args, .. } => match call_host_intrinsic(op, interns) {
-                        Some(
-                            HostIntrinsic::OpaqueFromJs
-                            | HostIntrinsic::RawFromJs
-                            | HostIntrinsic::Read,
-                        ) if args.len() == 1 => derived[args[0]],
+                    OpKind::Intrinsic { name, args, .. }
+                        if is_copy_like_rust_intrinsic(interns, *name) =>
+                    {
+                        args.first().is_some_and(|&a0| derived[a0])
+                    }
+                    OpKind::Call {
+                        callee,
+                        args,
+                        semantic,
+                        ..
+                    } => match call_host_intrinsic(op, interns) {
+                        Some(intr) if is_handle_passthrough_intrinsic(intr) && args.len() == 1 => {
+                            derived[args[0]]
+                        }
                         Some(HostIntrinsic::PropGet | HostIntrinsic::SlotGet)
                             if args.len() == 2 =>
                         {
                             derived[args[0]]
                         }
-                        _ => false,
+                        Some(_) => false,
+                        None if matches!(semantic, CallSemantic::RawParts) => {
+                            args.first().is_some_and(|&a0| derived[a0])
+                        }
+                        None => match (semantic, callee) {
+                            (
+                                CallSemantic::Ordinary | CallSemantic::Standard(_),
+                                RCallee::Direct { link_name, .. },
+                            ) => interns
+                                .str(*link_name)
+                                .and_then(|s| forwards.get(s))
+                                .map_or_else(
+                                    || {
+                                        matches!(
+                                            semantic,
+                                            CallSemantic::Standard(std_op)
+                                                if std_op_forwards_arg0(*std_op)
+                                        ) && args.first().is_some_and(|&a0| derived[a0])
+                                    },
+                                    |summary| {
+                                        summary
+                                            .params
+                                            .keys()
+                                            .any(|&pi| args.get(pi).is_some_and(|&a| derived[a]))
+                                    },
+                                ),
+                            _ => false,
+                        },
                     },
                     _ => false,
                 };
@@ -2064,9 +2587,192 @@ enum AdtDefSeedMode {
     Full,
 }
 
+/// Returns `true` iff `func` reads an `UnsafeCell`/`Cell`/`Atomic` field reached directly by
+/// dereferencing a Freeze `Rc<T>`/`Arc<T>` entry parameter (such as `Rc::weak_count` /
+/// `Arc::weak_count`), without flagging `Rc::deref` (which only projects `.value: T`) or locally
+/// constructed `Cell`s.
+fn func_reads_rc_inner_cell(
+    func: &Func,
+    interns: &Interns,
+    doms: &Dominators,
+    forwards: &BTreeMap<JsName, ParamAccessSummary>,
+) -> bool {
+    let mut from_rc: IndexVec<ValueId, bool> = IndexVec::from_elem(false, func.values.len());
+    let mut any_rc_param = false;
+    for &p in func.params() {
+        if is_freeze_rc_or_arc_param(interns, func.values[p].ty) {
+            from_rc[p] = true;
+            any_rc_param = true;
+        }
+    }
+    if !any_rc_param {
+        return false;
+    }
+    let ptr_to_cell = collect_ptr_to_cell(func, doms);
+    let incoming = collect_reachable_incoming(func, doms);
+    let mut cell_rc: IndexVec<CellId, bool> = IndexVec::from_elem(false, func.cells.len());
+
+    for _ in 0..8 {
+        let mut changed = false;
+        for (bi, block) in func.blocks.iter_enumerated() {
+            if !doms.is_reachable(bi) {
+                continue;
+            }
+            if bi != RBlockId(0) {
+                for &p in &block.params {
+                    if !from_rc[p] && incoming[p].iter().any(|&a| from_rc[a]) {
+                        from_rc[p] = true;
+                        changed = true;
+                    }
+                }
+            }
+            for op in block.all_ops() {
+                match &op.kind {
+                    OpKind::CellStore { cell, v } if from_rc[*v] && !cell_rc[*cell] => {
+                        cell_rc[*cell] = true;
+                        changed = true;
+                    }
+                    OpKind::StoreThrough { ptr, v } if from_rc[*v] => {
+                        if let Some(&c) = ptr_to_cell.get(ptr) {
+                            if !cell_rc[c] {
+                                cell_rc[c] = true;
+                                changed = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                let Some(res) = op.result else { continue };
+                if from_rc[res] {
+                    continue;
+                }
+                let next = match &op.kind {
+                    OpKind::Copy(s)
+                    | OpKind::Move(s)
+                    | OpKind::Cast { v: s, .. }
+                    | OpKind::Deref(s)
+                    | OpKind::Field { base: s, .. }
+                    | OpKind::BorrowView {
+                        root: Root::Value(s),
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Value(s),
+                        ..
+                    } => from_rc[*s],
+                    OpKind::CellLoad(c)
+                    | OpKind::BorrowView {
+                        root: Root::Cell(c),
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Cell(c),
+                        ..
+                    } => cell_rc[*c],
+                    OpKind::Intrinsic { name, args, .. }
+                        if is_copy_like_rust_intrinsic(interns, *name) =>
+                    {
+                        args.first().is_some_and(|&a0| from_rc[a0])
+                    }
+                    OpKind::Call {
+                        callee,
+                        args,
+                        semantic,
+                        ..
+                    } => match callee {
+                        RCallee::Direct { link_name, .. }
+                            if is_direct_rust_call_semantic(semantic)
+                                && !matches!(
+                                    semantic,
+                                    CallSemantic::Standard(std_op) if std_op_is_rc_bookkeeping(*std_op)
+                                ) =>
+                        {
+                            interns
+                                .str(*link_name)
+                                .and_then(|s| forwards.get(s))
+                                .is_some_and(|summary| {
+                                    summary
+                                        .params
+                                        .keys()
+                                        .any(|&pi| args.get(pi).is_some_and(|&a| from_rc[a]))
+                                })
+                        }
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                if next {
+                    from_rc[res] = true;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    for (bi, block) in func.blocks.iter_enumerated() {
+        if !doms.is_reachable(bi) {
+            continue;
+        }
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::Field { base, .. }
+                    if from_rc[*base]
+                        && op.result.is_some_and(|r| {
+                            is_direct_unsafe_cell_wrapper(interns, func.values[r].ty)
+                        }) =>
+                {
+                    return true;
+                }
+                OpKind::BorrowView {
+                    root: Root::Value(s),
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Value(s),
+                    ..
+                } if from_rc[*s]
+                    && op.result.is_some_and(|r| {
+                        is_direct_unsafe_cell_wrapper(interns, func.values[r].ty)
+                    }) =>
+                {
+                    return true;
+                }
+                OpKind::BorrowView {
+                    root: Root::Cell(c),
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Cell(c),
+                    ..
+                } if cell_rc[*c]
+                    && op.result.is_some_and(|r| {
+                        is_direct_unsafe_cell_wrapper(interns, func.values[r].ty)
+                    }) =>
+                {
+                    return true;
+                }
+                OpKind::Call { semantic, args, .. }
+                    if !matches!(semantic, CallSemantic::Host(_) | CallSemantic::Standard(_))
+                        && args.iter().any(|&a| {
+                            from_rc[a] && is_direct_unsafe_cell_wrapper(interns, func.values[a].ty)
+                        }) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
 fn fn_has_potential_box_read(
     func: &Func,
     interns: &Interns,
+    items: &ItemIndex,
     doms: &Dominators,
     reads_host_box_params: &BTreeMap<JsName, HostReadParamSummary>,
 ) -> bool {
@@ -2075,33 +2781,62 @@ fn fn_has_potential_box_read(
             continue;
         }
         for op in block.all_ops() {
-            let OpKind::Call {
-                callee, semantic, ..
-            } = &op.kind
-            else {
-                continue;
-            };
-            if let Some(intr) = call_host_intrinsic(op, interns) {
-                if matches!(
-                    intr,
-                    HostIntrinsic::BoxRef
-                        | HostIntrinsic::BoxVal
-                        | HostIntrinsic::BoxAlive
-                        | HostIntrinsic::PropGet
-                        | HostIntrinsic::SlotGet
-                        | HostIntrinsic::Try
-                ) {
+            match &op.kind {
+                OpKind::Intrinsic { name, .. } if is_atomic_load_intrinsic(interns, *name) => {
                     return true;
                 }
-            } else if let (CallSemantic::Ordinary, RCallee::Direct { link_name, .. }) =
-                (semantic, callee)
-            {
-                if interns
-                    .str(*link_name)
-                    .is_some_and(|s| reads_host_box_params.contains_key(s))
-                {
-                    return true;
+                OpKind::Call {
+                    callee,
+                    args,
+                    semantic,
+                    ..
+                } => {
+                    if let Some(intr) = call_host_intrinsic(op, interns) {
+                        if matches!(
+                            intr,
+                            HostIntrinsic::BoxRef
+                                | HostIntrinsic::BoxVal
+                                | HostIntrinsic::BoxAlive
+                                | HostIntrinsic::PropGet
+                                | HostIntrinsic::SlotGet
+                                | HostIntrinsic::Try
+                        ) {
+                            return true;
+                        }
+                    } else if let CallSemantic::Standard(std_op) = semantic {
+                        if std_op_observes_refcount(*std_op)
+                            || matches!(
+                                std_op,
+                                StandardOperation::SliceSort | StandardOperation::SliceSortCmp
+                            )
+                            || args.iter().any(|&a| {
+                                resolve_closure_fn_name(func.values[a].ty, interns, items).is_some()
+                            })
+                        {
+                            return true;
+                        }
+                        if !std_op_is_rc_bookkeeping(*std_op) {
+                            if let RCallee::Direct { link_name, .. } = callee {
+                                if interns
+                                    .str(*link_name)
+                                    .is_some_and(|s| reads_host_box_params.contains_key(s))
+                                {
+                                    return true;
+                                }
+                            }
+                        }
+                    } else if is_direct_rust_call_semantic(semantic) {
+                        if let RCallee::Direct { link_name, .. } = callee {
+                            if interns
+                                .str(*link_name)
+                                .is_some_and(|s| reads_host_box_params.contains_key(s))
+                            {
+                                return true;
+                            }
+                        }
+                    }
                 }
+                _ => {}
             }
         }
     }
@@ -2175,9 +2910,13 @@ struct SeedAnywhereCtx<'a> {
     mb_dedicated: &'a MutableBoxAnalysis,
     mb_full: &'a MutableBoxAnalysis,
     reads_host_box_params: &'a BTreeMap<JsName, HostReadParamSummary>,
+    dedicated_defs: &'a BTreeSet<DefinitionId>,
 }
 
 fn op_seeds_mutable_box_anywhere(op: &Op, ctx: &SeedAnywhereCtx<'_>) -> bool {
+    if let OpKind::Intrinsic { name, .. } = &op.kind {
+        return is_atomic_load_intrinsic(ctx.interns, *name);
+    }
     let OpKind::Call {
         callee,
         args,
@@ -2237,20 +2976,66 @@ fn op_seeds_mutable_box_anywhere(op: &Op, ctx: &SeedAnywhereCtx<'_>) -> bool {
             _ => false,
         };
     }
-    if let (CallSemantic::Ordinary, RCallee::Direct { link_name, .. }) = (semantic, callee) {
-        if let Some(rs) = ctx
-            .interns
-            .str(*link_name)
-            .and_then(|s| ctx.reads_host_box_params.get(s))
+    if let CallSemantic::Standard(std_op) = semantic {
+        if std_op_observes_refcount(*std_op) {
+            return true;
+        }
+        if *std_op == StandardOperation::SliceSort
+            && args.first().is_some_and(|&a0| {
+                slice_arg_reaches_mutable_or_interior_mut(
+                    ctx.interns,
+                    ctx.func.values[a0].ty,
+                    ctx.dedicated_defs,
+                )
+            })
         {
-            for (&pi, acc) in &rs.box_reads.params {
-                if args.get(pi).is_some_and(|&a| check_summary_on_arg(a, acc)) {
-                    return true;
-                }
+            return true;
+        }
+        for &arg in args {
+            let Some(cfn) =
+                resolve_closure_fn_name(ctx.func.values[arg].ty, ctx.interns, ctx.items)
+            else {
+                continue;
+            };
+            if type_contains_interior_mutability(ctx.interns, ctx.func.values[arg].ty, 16) {
+                return true;
             }
-            for (&pi, acc) in &rs.prop_reads.params {
-                if args.get(pi).is_some_and(|&a| check_summary_on_arg(a, acc)) {
-                    return true;
+            if is_closure_env_ty(&ctx.interns.types, ctx.func.values[arg].ty)
+                && ctx.reads_host_box_params.get(&cfn).is_some_and(|rs| {
+                    rs.box_reads
+                        .params
+                        .get(&0)
+                        .is_some_and(|acc| check_summary_on_arg(arg, acc))
+                        || rs
+                            .prop_reads
+                            .params
+                            .get(&0)
+                            .is_some_and(|acc| check_summary_on_arg(arg, acc))
+                })
+            {
+                return true;
+            }
+        }
+        if std_op_is_rc_bookkeeping(*std_op) {
+            return false;
+        }
+    }
+    if is_direct_rust_call_semantic(semantic) {
+        if let RCallee::Direct { link_name, .. } = callee {
+            if let Some(rs) = ctx
+                .interns
+                .str(*link_name)
+                .and_then(|s| ctx.reads_host_box_params.get(s))
+            {
+                for (&pi, acc) in &rs.box_reads.params {
+                    if args.get(pi).is_some_and(|&a| check_summary_on_arg(a, acc)) {
+                        return true;
+                    }
+                }
+                for (&pi, acc) in &rs.prop_reads.params {
+                    if args.get(pi).is_some_and(|&a| check_summary_on_arg(a, acc)) {
+                        return true;
+                    }
                 }
             }
         }
@@ -2259,8 +3044,8 @@ fn op_seeds_mutable_box_anywhere(op: &Op, ctx: &SeedAnywhereCtx<'_>) -> bool {
 }
 
 /// Computes whole-program functions that transitively read a dedicated mutable ref wrapper
-/// (`Ref<T>`, `NodeRef`), a `useRef`/mutated box, or an untracked `HostBox` (whose parameter
-/// origin was lost through slice/iterator/map/TLS indirection).
+/// (`Ref<T>`, `NodeRef`), a `useRef`/mutated box, an untracked `HostBox` (whose parameter
+/// origin was lost through slice/iterator/map/TLS indirection), or mutable `Rc`/`Arc` refcounts.
 ///
 /// Param-sensitive helpers over generic `HostBox<T>` (e.g. `HostBox::with_ref`, `State::get`,
 /// `tot_state(&[State<i32>])`) are NOT flagged here and remain tracked precisely via
@@ -2284,7 +3069,18 @@ fn compute_reads_mutable_box_anywhere(
             ) else {
                 continue;
             };
-            if !fn_has_potential_box_read(func, interns, &orig.doms, &facts.reads_host_box_params) {
+            if func_reads_rc_inner_cell(func, interns, &orig.doms, &facts.forwards_param_to_return)
+            {
+                reads_anywhere.insert(name.clone());
+                continue;
+            }
+            if !fn_has_potential_box_read(
+                func,
+                interns,
+                items,
+                &orig.doms,
+                &facts.reads_host_box_params,
+            ) {
                 continue;
             }
             let mb_dedicated = MutableBoxAnalysis::compute_with_mode(
@@ -2309,6 +3105,7 @@ fn compute_reads_mutable_box_anywhere(
                 mb_dedicated: &mb_dedicated,
                 mb_full: &mb_full,
                 reads_host_box_params: &facts.reads_host_box_params,
+                dedicated_defs: &facts.dedicated_mutable_adt_defs,
             };
             'scan: for (bi, block) in func.blocks.iter_enumerated() {
                 if !orig.doms.is_reachable(bi) {
@@ -2366,15 +3163,29 @@ fn compute_reads_mutable_box_anywhere(
                                 hits = true;
                                 break 'prop;
                             }
-                        } else if let (CallSemantic::Ordinary, RCallee::Direct { link_name, .. }) =
-                            (semantic, callee)
-                        {
-                            if interns
-                                .str(*link_name)
-                                .is_some_and(|s| reads_anywhere.contains(s))
-                            {
-                                hits = true;
-                                break 'prop;
+                        } else if is_direct_rust_call_semantic(semantic) {
+                            if let RCallee::Direct { link_name, .. } = callee {
+                                let skip_direct = matches!(
+                                    semantic,
+                                    CallSemantic::Standard(std_op) if std_op_is_rc_bookkeeping(*std_op)
+                                );
+                                if !skip_direct
+                                    && interns
+                                        .str(*link_name)
+                                        .is_some_and(|s| reads_anywhere.contains(s))
+                                {
+                                    hits = true;
+                                    break 'prop;
+                                }
+                                if matches!(semantic, CallSemantic::Standard(_))
+                                    && args.iter().any(|&a| {
+                                        resolve_closure_fn_name(func.values[a].ty, interns, items)
+                                            .is_some_and(|cfn| reads_anywhere.contains(&cfn))
+                                    })
+                                {
+                                    hits = true;
+                                    break 'prop;
+                                }
                             }
                         }
                     }
@@ -2463,6 +3274,7 @@ impl MutableBoxAnalysis {
             func,
             interns,
             doms: &doms,
+            du: &du,
             ptr_to_cell: &ptr_to_cell,
             incoming: &incoming,
             forwards: &mb_facts.forwards_param_to_return,
@@ -2484,18 +3296,20 @@ impl MutableBoxAnalysis {
                 let Some(res) = op.result else { continue };
                 if let OpKind::Call {
                     callee: RCallee::Direct { link_name, .. },
-                    semantic: CallSemantic::Ordinary,
+                    semantic,
                     ..
                 } = &op.kind
                 {
-                    if let Some(summary) = interns
-                        .str(*link_name)
-                        .and_then(|s| mb_facts.returns_mutable_host_box.get(s))
-                    {
-                        match summary {
-                            MutableBoxReturnSummary::Whole => prop.vals[res] = true,
-                            MutableBoxReturnSummary::Fields(fs) => {
-                                merge_field_set(prop.fields, res, fs);
+                    if is_direct_rust_call_semantic(semantic) {
+                        if let Some(summary) = interns
+                            .str(*link_name)
+                            .and_then(|s| mb_facts.returns_mutable_host_box.get(s))
+                        {
+                            match summary {
+                                MutableBoxReturnSummary::Whole => prop.vals[res] = true,
+                                MutableBoxReturnSummary::Fields(fs) => {
+                                    merge_field_set(prop.fields, res, fs);
+                                }
                             }
                         }
                     }
@@ -2503,11 +3317,7 @@ impl MutableBoxAnalysis {
             }
         }
         if seed_mode != AdtDefSeedMode::None && !mb_facts.mutable_box_adt_defs.is_empty() {
-            let dedicated_defs: BTreeSet<DefinitionId> = mb_facts
-                .mutable_box_adt_defs
-                .difference(&mb_facts.host_box_adt_defs)
-                .copied()
-                .collect();
+            let dedicated_defs = &mb_facts.dedicated_mutable_adt_defs;
             let mutated_host_box_defs: BTreeSet<DefinitionId> = mb_facts
                 .mutable_box_adt_defs
                 .intersection(&mb_facts.host_box_adt_defs)
@@ -2516,13 +3326,7 @@ impl MutableBoxAnalysis {
 
             if !dedicated_defs.is_empty() {
                 for &p in func.params() {
-                    seed_value_for_adt_defs(
-                        types,
-                        func.values[p].ty,
-                        p,
-                        &dedicated_defs,
-                        &mut prop,
-                    );
+                    seed_value_for_adt_defs(types, func.values[p].ty, p, dedicated_defs, &mut prop);
                 }
                 for (bi, block) in func.blocks.iter_enumerated() {
                     if !doms.is_reachable(bi) {
@@ -2533,7 +3337,7 @@ impl MutableBoxAnalysis {
                             types,
                             func.values[p].ty,
                             p,
-                            &dedicated_defs,
+                            dedicated_defs,
                             &mut prop,
                         );
                     }
@@ -2543,7 +3347,7 @@ impl MutableBoxAnalysis {
                                 types,
                                 func.values[res].ty,
                                 res,
-                                &dedicated_defs,
+                                dedicated_defs,
                                 &mut prop,
                             );
                         }
@@ -2553,7 +3357,13 @@ impl MutableBoxAnalysis {
 
             if !mutated_host_box_defs.is_empty() {
                 if seed_mode == AdtDefSeedMode::Full {
-                    let unpacked = collect_entry_param_unpacked(func, interns, &doms, &incoming);
+                    let unpacked = collect_entry_param_unpacked(
+                        func,
+                        interns,
+                        &doms,
+                        &incoming,
+                        &mb_facts.forwards_param_to_return,
+                    );
                     for (v, &is_unpacked) in unpacked.iter_enumerated() {
                         if is_unpacked {
                             seed_value_for_adt_defs(
@@ -2600,6 +3410,9 @@ impl MutableBoxAnalysis {
     /// `Atomic*`/`HostBox`), probes box liveness (`BoxAlive`), or reads a `HostBox` whose handle
     /// is `stable_values[h] == true` and NOT a proven-immutable local `BoxNew`.
     pub(super) fn op_reads_mutable_host_box(&self, op: &Op, ctx: &BoxReadCheckCtx<'_>) -> bool {
+        if let OpKind::Intrinsic { name, .. } = &op.kind {
+            return is_atomic_load_intrinsic(ctx.interns, *name);
+        }
         let OpKind::Call {
             callee,
             args,
@@ -2669,35 +3482,78 @@ impl MutableBoxAnalysis {
             };
         }
 
-        if let (CallSemantic::Ordinary, RCallee::Direct { link_name, .. }) = (semantic, callee) {
-            if args
-                .iter()
-                .any(|&a| type_contains_interior_mutability(ctx.interns, ctx.func.values[a].ty, 16))
+        if let CallSemantic::Standard(std_op) = semantic {
+            if std_op_observes_refcount(*std_op) {
+                return true;
+            }
+            if *std_op == StandardOperation::SliceSort
+                && args.first().is_some_and(|&a0| {
+                    self.vals[a0]
+                        || self.fields.contains_key(&a0)
+                        || slice_arg_reaches_mutable_or_interior_mut(
+                            ctx.interns,
+                            ctx.func.values[a0].ty,
+                            &ctx.mb_facts.dedicated_mutable_adt_defs,
+                        )
+                })
             {
                 return true;
             }
-            let Some(cname) = ctx.interns.str(*link_name) else {
-                return false;
-            };
-            if ctx.mb_facts.reads_non_freeze_box.contains(cname)
-                || ctx.mb_facts.reads_mutable_box_anywhere.contains(cname)
-            {
-                return true;
-            }
-            let Some(rs) = ctx.mb_facts.reads_host_box_params.get(cname) else {
-                return false;
-            };
-            for (&pi, acc) in &rs.box_reads.params {
-                if let Some(&arg) = args.get(pi) {
-                    if self.arg_matches_read(arg, acc, true, ctx) {
-                        return true;
-                    }
+            for &arg in args {
+                let Some(cfn) =
+                    resolve_closure_fn_name(ctx.func.values[arg].ty, ctx.interns, ctx.items)
+                else {
+                    continue;
+                };
+                if type_contains_interior_mutability(ctx.interns, ctx.func.values[arg].ty, 16)
+                    || ctx.mb_facts.reads_non_freeze_box.contains(&cfn)
+                    || ctx.mb_facts.reads_mutable_box_anywhere.contains(&cfn)
+                    || (is_closure_env_ty(&ctx.interns.types, ctx.func.values[arg].ty)
+                        && ctx
+                            .mb_facts
+                            .reads_host_box_params
+                            .get(&cfn)
+                            .is_some_and(|rs| self.closure_arg_reads_mutable(arg, rs, ctx)))
+                {
+                    return true;
                 }
             }
-            for (&pi, acc) in &rs.prop_reads.params {
-                if let Some(&arg) = args.get(pi) {
-                    if self.arg_matches_read(arg, acc, false, ctx) {
-                        return true;
+            if std_op_is_rc_bookkeeping(*std_op) {
+                return false;
+            }
+        } else if is_direct_rust_call_semantic(semantic)
+            && args
+                .iter()
+                .any(|&a| type_contains_interior_mutability(ctx.interns, ctx.func.values[a].ty, 16))
+        {
+            return true;
+        }
+
+        if is_direct_rust_call_semantic(semantic) {
+            if let RCallee::Direct { link_name, .. } = callee {
+                let Some(cname) = ctx.interns.str(*link_name) else {
+                    return false;
+                };
+                if ctx.mb_facts.reads_non_freeze_box.contains(cname)
+                    || ctx.mb_facts.reads_mutable_box_anywhere.contains(cname)
+                {
+                    return true;
+                }
+                let Some(rs) = ctx.mb_facts.reads_host_box_params.get(cname) else {
+                    return false;
+                };
+                for (&pi, acc) in &rs.box_reads.params {
+                    if let Some(&arg) = args.get(pi) {
+                        if self.arg_matches_read(arg, acc, true, ctx) {
+                            return true;
+                        }
+                    }
+                }
+                for (&pi, acc) in &rs.prop_reads.params {
+                    if let Some(&arg) = args.get(pi) {
+                        if self.arg_matches_read(arg, acc, false, ctx) {
+                            return true;
+                        }
                     }
                 }
             }
@@ -2950,16 +3806,38 @@ fn seed_mutated_handles(
                                 }
                             }
                         }
-                    } else if let (CallSemantic::Ordinary, RCallee::Direct { link_name, .. }) =
-                        (semantic, callee)
-                    {
-                        if let Some(ms) = interns
-                            .str(*link_name)
-                            .and_then(|s| mb_facts.mutates_host_box_params.get(s))
-                        {
-                            for (&pi, acc) in &ms.params {
-                                if let Some(&a) = args.get(pi) {
-                                    mark_arg_mutable(a, acc, func, interns, du, vals, fields);
+                    } else {
+                        if is_direct_rust_call_semantic(semantic) {
+                            if let RCallee::Direct { link_name, .. } = callee {
+                                if let Some(ms) = interns
+                                    .str(*link_name)
+                                    .and_then(|s| mb_facts.mutates_host_box_params.get(s))
+                                {
+                                    for (&pi, acc) in &ms.params {
+                                        if let Some(&a) = args.get(pi) {
+                                            mark_arg_mutable(
+                                                a, acc, func, interns, du, vals, fields,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if matches!(semantic, CallSemantic::Standard(_)) {
+                            for &arg in args {
+                                if !is_closure_env_ty(&interns.types, func.values[arg].ty) {
+                                    continue;
+                                }
+                                if let Some(cfn) =
+                                    resolve_closure_fn_name(func.values[arg].ty, interns, items)
+                                {
+                                    if let Some(acc) = mb_facts
+                                        .mutates_host_box_params
+                                        .get(&cfn)
+                                        .and_then(|ms| ms.params.get(&0))
+                                    {
+                                        mark_arg_mutable(arg, acc, func, interns, du, vals, fields);
+                                    }
                                 }
                             }
                         }
@@ -2975,9 +3853,10 @@ struct MutPropCtx<'a> {
     func: &'a Func,
     interns: &'a Interns,
     doms: &'a Dominators,
+    du: &'a DefsAndUses,
     ptr_to_cell: &'a BTreeMap<ValueId, CellId>,
     incoming: &'a IndexVec<ValueId, Vec<ValueId>>,
-    forwards: &'a BTreeMap<JsName, BTreeSet<usize>>,
+    forwards: &'a BTreeMap<JsName, ParamAccessSummary>,
 }
 
 struct MutPropState<'a> {
@@ -3200,20 +4079,29 @@ fn step_backward_whole_val(
                     st.vals[args[0]] = true;
                     changed = true;
                 }
-            } else if let (CallSemantic::Ordinary, RCallee::Direct { link_name, .. }) =
-                (semantic, callee)
-            {
-                if is_host_handle_like(types, func.values[res].ty) {
-                    if let Some(pset) = ctx
-                        .interns
-                        .str(*link_name)
-                        .and_then(|s| ctx.forwards.get(s))
-                    {
-                        for &pi in pset {
-                            if let Some(&a) = args.get(pi) {
-                                if !st.vals[a] {
-                                    st.vals[a] = true;
-                                    changed = true;
+            } else if is_direct_rust_call_semantic(semantic) {
+                if let RCallee::Direct { link_name, .. } = callee {
+                    if is_host_handle_like(types, func.values[res].ty) {
+                        if let Some(summary) = ctx
+                            .interns
+                            .str(*link_name)
+                            .and_then(|s| ctx.forwards.get(s))
+                        {
+                            for (&pi, acc) in &summary.params {
+                                if let Some(&a) = args.get(pi) {
+                                    match acc {
+                                        ParamFieldAccess::Whole => {
+                                            if !st.vals[a] {
+                                                st.vals[a] = true;
+                                                changed = true;
+                                            }
+                                        }
+                                        ParamFieldAccess::Fields(fs) => {
+                                            if merge_field_set(st.fields, a, fs) {
+                                                changed = true;
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -3375,6 +4263,21 @@ fn step_forward_side_effects(ctx: &MutPropCtx<'_>, st: &mut MutPropState<'_>, op
                 }
             }
         }
+        OpKind::Intrinsic { name, args, .. } => {
+            if let Some((src_v, dst_ptr)) = intrinsic_mem_write_src_dst(ctx.interns, *name, args) {
+                if let Some(&c) = ctx.ptr_to_cell.get(&dst_ptr) {
+                    if st.vals[src_v] && !st.cell_mut[c] {
+                        st.cell_mut[c] = true;
+                        changed = true;
+                    }
+                    if let Some(vfs) = st.fields.get(&src_v).cloned() {
+                        if merge_cell_field_set(st.cell_fields, c, &vfs) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
         OpKind::Call { args, .. }
             if args.len() >= 3
                 && matches!(
@@ -3388,6 +4291,59 @@ fn step_forward_side_effects(ctx: &MutPropCtx<'_>, st: &mut MutPropState<'_>, op
             changed = true;
         }
         _ => {}
+    }
+    changed
+}
+
+fn forward_arg_taint(
+    arg: ValueId,
+    acc: &ParamFieldAccess,
+    res: ValueId,
+    ctx: &MutPropCtx<'_>,
+    st: &mut MutPropState<'_>,
+) -> bool {
+    let mut changed = false;
+    let types = &ctx.interns.types;
+    let func = ctx.func;
+    match acc {
+        ParamFieldAccess::Whole => {
+            if st.vals[arg] {
+                if !st.vals[res] {
+                    st.vals[res] = true;
+                    changed = true;
+                }
+            } else if let Some(afs) = st.fields.get(&arg).cloned() {
+                if single_non_zst_field(types, func.values[res].ty).is_none()
+                    && func.values[res].ty == func.values[arg].ty
+                {
+                    if merge_field_set(st.fields, res, &afs) {
+                        changed = true;
+                    }
+                } else if !st.vals[res] {
+                    st.vals[res] = true;
+                    changed = true;
+                }
+            }
+        }
+        ParamFieldAccess::Fields(fs) => {
+            let matched = if let Some(agg_fields) = peel_to_local_aggregate(func, ctx.du, arg) {
+                fs.iter().any(|&fi| {
+                    agg_fields
+                        .get(fi as usize)
+                        .is_some_and(|&fv| st.vals[fv] || st.fields.contains_key(&fv))
+                })
+            } else {
+                st.vals[arg]
+                    || st
+                        .fields
+                        .get(&arg)
+                        .is_some_and(|afs| fs.iter().any(|f| afs.contains(f)))
+            };
+            if matched && !st.vals[res] {
+                st.vals[res] = true;
+                changed = true;
+            }
+        }
     }
     changed
 }
@@ -3558,31 +4514,51 @@ fn step_forward_op(ctx: &MutPropCtx<'_>, st: &mut MutPropState<'_>, op: &Op) -> 
             semantic,
             ..
         } => {
-            let next_mut = if let Some(intr) = call_host_intrinsic(op, ctx.interns) {
-                if (is_handle_passthrough_intrinsic(intr) && args.len() == 1)
+            if let Some(intr) = call_host_intrinsic(op, ctx.interns) {
+                let next_mut = if (is_handle_passthrough_intrinsic(intr) && args.len() == 1)
                     || (matches!(intr, HostIntrinsic::PropGet | HostIntrinsic::SlotGet)
                         && args.len() == 2)
                 {
                     st.vals[args[0]]
                 } else {
                     false
+                };
+                if next_mut && !st.vals[res] {
+                    st.vals[res] = true;
+                    changed = true;
                 }
-            } else if let (CallSemantic::Ordinary, RCallee::Direct { link_name, .. }) =
-                (semantic, callee)
+            } else if matches!(semantic, CallSemantic::RawParts) {
+                if let Some(&a0) = args.first() {
+                    if forward_arg_taint(a0, &ParamFieldAccess::Whole, res, ctx, st) {
+                        changed = true;
+                    }
+                }
+            } else if let (
+                CallSemantic::Ordinary | CallSemantic::Standard(_),
+                RCallee::Direct { link_name, .. },
+            ) = (semantic, callee)
             {
-                ctx.interns
+                if let Some(summary) = ctx
+                    .interns
                     .str(*link_name)
                     .and_then(|s| ctx.forwards.get(s))
-                    .is_some_and(|pset| {
-                        pset.iter()
-                            .any(|&pi| args.get(pi).is_some_and(|&a| st.vals[a]))
-                    })
-            } else {
-                false
-            };
-            if next_mut && !st.vals[res] {
-                st.vals[res] = true;
-                changed = true;
+                {
+                    for (&pi, acc) in &summary.params {
+                        if let Some(&a) = args.get(pi) {
+                            if forward_arg_taint(a, acc, res, ctx, st) {
+                                changed = true;
+                            }
+                        }
+                    }
+                } else if let CallSemantic::Standard(std_op) = semantic {
+                    if std_op_forwards_arg0(*std_op) {
+                        if let Some(&a0) = args.first() {
+                            if forward_arg_taint(a0, &ParamFieldAccess::Whole, res, ctx, st) {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
             }
         }
         _ => {}

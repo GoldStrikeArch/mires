@@ -11,7 +11,7 @@ use mires_jsast::jsast::{self, Expr};
 use mires_object::jir::interns::{Interns, StrId};
 use mires_object::jir::types::{
     AdtKind, AllocatorIdentity, BoundaryKind, EnumRepr, ExportFieldPolicy, FieldDescriptor,
-    FieldKey, PinnedBoundary, PointerForm, TypeDescriptor, TypeId, TypeKind, TypeTable,
+    FieldKey, FloatWidth, PinnedBoundary, PointerForm, TypeDescriptor, TypeId, TypeKind, TypeTable,
     VariantDescriptor,
 };
 
@@ -337,8 +337,11 @@ pub(super) enum MarshalPlan<'a> {
     },
     /// 64/128-bit integer in `WireStyle::JsonCodec` (`Number(v)` out; `bigint | number` in).
     CodecBigInt { signed: bool, bits: u32 },
-    /// `f32`/`f64` strict number check in `WireStyle::JsonCodec` (`JsToRust`).
+    /// `f32`/`f64` strict number check on checked JS→Rust inputs (`ExportChecked` / `JsonCodec`);
+    /// also narrows `f32` via `Math.fround`.
     CodecFloat { bits: u32 },
+    /// Unchecked `f32` JS→Rust narrowing via `Math.fround` (`InputStyle::Export`).
+    F32Narrow,
     /// `char` in `WireStyle::JsonCodec` (`String.fromCodePoint` out; single-scalar string in).
     CodecChar,
     /// `JsString`/`JsObject`/`JsArray`/`JsUint8Array`/`JsFn` runtime validation on checked inputs.
@@ -356,9 +359,12 @@ impl MarshalPlan<'_> {
     /// code size rather than wrapping an already tiny inline expression.
     pub(super) fn is_worth_hoisting(&self, cx: &BoundaryCx<'_>, dir: Dir) -> bool {
         match self {
-            Self::Identity | Self::StrRef | Self::Option(_) | Self::CodecUnit | Self::CodecBool => {
-                false
-            }
+            Self::Identity
+            | Self::StrRef
+            | Self::Option(_)
+            | Self::CodecUnit
+            | Self::CodecBool
+            | Self::F32Narrow => false,
             Self::CodecBigInt { .. }
             | Self::CodecChar
             | Self::CodecInt { .. }
@@ -403,6 +409,7 @@ impl MarshalPlan<'_> {
             | Self::CodecInt { .. }
             | Self::CodecBigInt { .. }
             | Self::CodecFloat { .. }
+            | Self::F32Narrow
             | Self::CodecChar
             | Self::CodecHostCheck(_) => Vec::new(),
             Self::HostHashSet(info) => {
@@ -783,6 +790,7 @@ fn needs_conversion_inner(
         | MarshalPlan::CodecInt { .. }
         | MarshalPlan::CodecBigInt { .. }
         | MarshalPlan::CodecFloat { .. }
+        | MarshalPlan::F32Narrow
         | MarshalPlan::CodecChar
         | MarshalPlan::CodecHostCheck(_) => true,
         MarshalPlan::Tuple(elems) => elems
@@ -974,6 +982,7 @@ fn classify_node<'a>(cx: &'a BoundaryCx<'a>, key_ty: TypeId, mode: ConvertMode) 
         TypeKind::Float(width) if mode.checks_js_inputs() => {
             MarshalPlan::CodecFloat { bits: width.bits() }
         }
+        TypeKind::Float(FloatWidth::F32) if mode.dir() == Dir::JsToRust => MarshalPlan::F32Narrow,
         TypeKind::Reference {
             pointee,
             mutable: false,

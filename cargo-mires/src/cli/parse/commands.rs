@@ -10,7 +10,7 @@ use super::super::types::{
     normalize_reexport_crate, AddCliOptions, BindgenCliOptions, BindgenTarget, CleanScope,
     DoctorCliOptions, ProfileSelection, ScaffoldCliOptions, ScaffoldMode, ScaffoldTemplate,
     SetupCliOptions, SetupSource, TargetSelection, ToolchainCleanOptions, ToolchainCliCommand,
-    ToolchainPackageOptions, ToolchainPathOptions, TypesCliOptions,
+    ToolchainPackageOptions, ToolchainPathOptions, TypesCliOptions, TypesShimTarget,
 };
 use super::{reject_value, split_flag, ArgParser, ParsedSubcommand};
 
@@ -505,6 +505,8 @@ pub(super) fn parse_add(args: &[String]) -> Result<ParsedSubcommand<AddCliOption
 
 pub(super) fn parse_types(args: &[String]) -> Result<ParsedSubcommand<TypesCliOptions>> {
     let mut opts = TypesCliOptions::default();
+    let mut out: Option<PathBuf> = None;
+    let mut js_dir: Option<PathBuf> = None;
     let mut parser = ArgParser::new(args);
 
     while let Some(arg) = parser.next_arg() {
@@ -538,7 +540,11 @@ pub(super) fn parse_types(args: &[String]) -> Result<ParsedSubcommand<TypesCliOp
                 opts.cargo.target_selection = TargetSelection::Bin(name);
             }
             "-o" | "--out" => {
-                opts.out = Some(parser.take_path(flag, inline_value)?);
+                out = Some(parser.take_path(flag, inline_value)?);
+            }
+            "--js-dir" => {
+                let raw = parser.take_non_empty(flag, inline_value, "directory path")?;
+                js_dir = Some(PathBuf::from(raw));
             }
             "--no-shim" => {
                 reject_value(flag, inline_value)?;
@@ -608,6 +614,17 @@ pub(super) fn parse_types(args: &[String]) -> Result<ParsedSubcommand<TypesCliOp
             }
         }
     }
+
+    opts.shim_target = match (out, js_dir) {
+        (Some(_), Some(_)) => {
+            return Err(MiresError::Cli(
+                "cannot pass both `--out` and `--js-dir` to `types`".to_owned(),
+            ));
+        }
+        (Some(path), None) => TypesShimTarget::Out(path),
+        (None, Some(dir)) => TypesShimTarget::JsDir(dir),
+        (None, None) => TypesShimTarget::Auto,
+    };
 
     Ok(ParsedSubcommand::Opts(opts))
 }

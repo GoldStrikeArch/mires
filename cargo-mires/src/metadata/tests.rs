@@ -68,6 +68,7 @@ fn metadata_overrides_defaults_and_cli_overrides_metadata() {
         profile: Some(Profile::ReleaseSize),
         ecma_target: Some(EcmaTarget::Es2020),
         out_dir: Some("dist".to_owned()),
+        js_dir: None,
         npm: Some(NpmMetadata::Enabled(true)),
         shim_module: Some("./runtime/rt.mjs".to_owned()),
         panic: Some(PanicMode::Unwind),
@@ -1178,4 +1179,71 @@ fn boundary_checks_defaults_true_in_release_and_npm_keeps_source_map_default_tru
         "mires": { "bindgen": { "src/a.rs": { "package": "" } } }
     }))
     .is_err());
+}
+
+#[test]
+fn parses_and_resolves_js_dir_metadata_kebab_and_snake_case() {
+    let kebab = parse_mires_metadata(&serde_json::json!({
+        "mires": { "js-dir": "../shop ui" }
+    }))
+    .unwrap();
+    assert_eq!(kebab.js_dir.as_deref(), Some("../shop ui"));
+
+    let snake = parse_mires_metadata(&serde_json::json!({
+        "mires": { "js_dir": "apps/shop ui" }
+    }))
+    .unwrap();
+    assert_eq!(snake.js_dir.as_deref(), Some("apps/shop ui"));
+
+    for bad in [
+        serde_json::json!({ "mires": { "js-dir": "" } }),
+        serde_json::json!({ "mires": { "js-dir": "   " } }),
+        serde_json::json!({ "mires": { "js_dir": "\t\n" } }),
+    ] {
+        let err = parse_mires_metadata(&bad).unwrap_err();
+        assert!(
+            err.to_string().contains("[package.metadata.mires].js-dir"),
+            "unexpected error for {bad}: {err}"
+        );
+    }
+
+    let manifest_path = PathBuf::from("/ws")
+        .join("crates")
+        .join("core")
+        .join("Cargo.toml");
+    let json = serde_json::json!({
+        "packages": [
+            {
+                "id": "core 0.1.0 (path+file:///ws/crates/core)",
+                "name": "core",
+                "version": "0.1.0",
+                "edition": "2021",
+                "manifest_path": manifest_path,
+                "targets": [
+                    {
+                        "name": "core",
+                        "kind": ["cdylib", "rlib"],
+                        "crate_types": ["cdylib", "rlib"]
+                    }
+                ],
+                "metadata": {
+                    "mires": {
+                        "js-dir": "../../shop ui"
+                    }
+                }
+            }
+        ],
+        "workspace_default_members": ["core 0.1.0 (path+file:///ws/crates/core)"],
+        "target_directory": PathBuf::from("/ws").join("target"),
+        "workspace_root": PathBuf::from("/ws")
+    });
+
+    let ctx = parse_metadata_json(
+        json.to_string().as_bytes(),
+        &BuildCliOptions::default(),
+        Some(Path::new("/ws")),
+        false,
+    )
+    .unwrap();
+    assert_eq!(ctx.js_dir, Some(PathBuf::from("/ws").join("shop ui")));
 }

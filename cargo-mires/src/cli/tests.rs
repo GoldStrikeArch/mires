@@ -1262,4 +1262,48 @@ fn parses_boundary_checks_types_target_test_extras_bindgen_sync_and_add_bundlers
 
     let add_help = help_text(Some("add"));
     assert!(add_help.contains("--js-dir <DIR>"), "{add_help}");
+
+    let Command::Types(types_default) = parse_args(["cargo-mires", "types"]).unwrap() else {
+        panic!("expected Types");
+    };
+    assert_eq!(types_default.shim_target, TypesShimTarget::Auto);
+
+    let Command::Types(types_out) =
+        parse_args(["cargo-mires", "types", "-o", "custom/mires-env.d.ts"]).unwrap()
+    else {
+        panic!("expected Types with -o");
+    };
+    assert_eq!(
+        types_out.shim_target,
+        TypesShimTarget::Out(PathBuf::from("custom").join("mires-env.d.ts"))
+    );
+
+    let Command::Types(types_js_dir) =
+        parse_args(["cargo-mires", "types", "--js-dir", "../shop ui"]).unwrap()
+    else {
+        panic!("expected Types with --js-dir");
+    };
+    assert_eq!(
+        types_js_dir.shim_target,
+        TypesShimTarget::JsDir(PathBuf::from("..").join("shop ui"))
+    );
+
+    let Command::Types(types_js_dir_eq) =
+        parse_args(["cargo-mires", "types", "--js-dir=web"]).unwrap()
+    else {
+        panic!("expected Types with --js-dir=");
+    };
+    assert_eq!(
+        types_js_dir_eq.shim_target,
+        TypesShimTarget::JsDir(PathBuf::from("web"))
+    );
+
+    assert!(parse_args(["cargo-mires", "types", "--out", "a.d.ts", "--js-dir", "web"]).is_err());
+    assert!(parse_args(["cargo-mires", "types", "--js-dir", "web", "-o", "a.d.ts"]).is_err());
+    assert!(parse_args(["cargo-mires", "types", "--js-dir"]).is_err());
+    assert!(parse_args(["cargo-mires", "types", "--js-dir="]).is_err());
+    assert!(parse_args(["cargo-mires", "types", "--js-dir", ""]).is_err());
+
+    let types_help = help_text(Some("types"));
+    assert!(types_help.contains("--js-dir <DIR>"), "{types_help}");
 }

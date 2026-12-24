@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import { createRequire } from "node:module";
@@ -28,6 +29,7 @@ import {
   withMires,
 } from "./next.mjs";
 import { miresRollupPlugin } from "./rollup.mjs";
+import { miresPlugin as miresVitePlugin } from "./vite.mjs";
 import { MiresWebpackPlugin, miresWebpackPlugin, WEBPACK_LOADER_PATH } from "./webpack.mjs";
 
 const require = createRequire(import.meta.url);
@@ -3603,6 +3605,239 @@ test("indexEmittedFiles excludes shared chunks and shared/runtime manifest artif
     assert.equal(emitted.get(extraSharedPath).refreshEligible, false);
     assert.equal(emitted.get(extraEntryPath).refreshEligible, true);
   } finally {
+    tmp.cleanup();
+  }
+});
+
+function createDeferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function createMockViteServer(fx) {
+  const watcher = new EventEmitter();
+  watcher.add = () => {};
+  const httpServer = new EventEmitter();
+  const modules = new Map([
+    [fx.programPath, { id: fx.programPath, file: fx.programPath }],
+    [fx.counterPath, { id: fx.counterPath, file: fx.counterPath }],
+    ["virtual:mires", { id: "virtual:mires" }],
+  ]);
+  const invalidatedIds = [];
+  const wsPayloads = [];
+  const loggedErrors = [];
+
+  const server = {
+    watcher,
+    httpServer,
+    moduleGraph: {
+      getModuleById(id) {
+        return modules.get(id);
+      },
+      getModulesByFile(file) {
+        const mod = modules.get(file);
+        return mod ? new Set([mod]) : undefined;
+      },
+      invalidateModule(mod) {
+        invalidatedIds.push(mod.id);
+      },
+    },
+    ws: {
+      send(payload) {
+        wsPayloads.push(payload);
+      },
+    },
+    config: {
+      logger: {
+        error(msg) {
+          loggedErrors.push(msg);
+        },
+        warn() {},
+      },
+    },
+  };
+
+  return { server, watcher, httpServer, invalidatedIds, wsPayloads, loggedErrors };
+}
+
+test("vite plugin ignores in-flight rebuild completion (success and error) after dev server closes", async () => {
+  const tmp = makeTempWorkspace("vite-shutdown-race-");
+  const unhandled = [];
+  const onUnhandled = (reason) => {
+    unhandled.push(reason);
+  };
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const fx = writeFixtureArtifacts(tmp.dir);
+    const libRs = path.join(tmp.dir, "src", "lib.rs");
+
+    // 1. Success completion path after httpServer closes mid-rebuild.
+    {
+      let buildCalls = 0;
+      const rebuildStarted = createDeferred();
+      const rebuildResult = createDeferred();
+
+      const plugin = miresVitePlugin({
+        crateDir: tmp.dir,
+        debounceMs: 0,
+        execBuild: async () => {
+          buildCalls += 1;
+          if (buildCalls === 1) {
+            return fx.report;
+          }
+          rebuildStarted.resolve();
+          return rebuildResult.promise;
+        },
+      });
+
+      const mock = createMockViteServer(fx);
+      plugin.configResolved({ command: "serve", root: tmp.dir });
+      plugin.configureServer(mock.server);
+      await plugin.buildStart.call({});
+      assert.equal(buildCalls, 1);
+
+      // Trigger a rebuild and wait deterministically until executeBuild() is in flight.
+      mock.watcher.emit("change", libRs);
+      await rebuildStarted.promise;
+
+      // Queue a pending rebuild before close to also verify the retry loop stops on shutdown.
+      mock.watcher.emit("change", libRs);
+      await new Promise((r) => setTimeout(r, 10));
+
+      // Close the Vite server while the rebuild is still awaiting executeBuild().
+      mock.httpServer.emit("close");
+
+      // Complete the in-flight rebuild with success; must not crash or touch closed server.
+      rebuildResult.resolve(fx.report);
+      await new Promise((r) => setImmediate(r));
+      await new Promise((r) => setImmediate(r));
+
+      assert.equal(buildCalls, 2);
+      assert.deepEqual(unhandled, []);
+      assert.deepEqual(mock.invalidatedIds, []);
+      assert.deepEqual(mock.wsPayloads, []);
+      assert.deepEqual(mock.loggedErrors, []);
+    }
+
+    // 2. Error completion path after httpServer closes mid-rebuild.
+    {
+      let buildCalls = 0;
+      const rebuildStarted = createDeferred();
+      const rebuildResult = createDeferred();
+
+      const plugin = miresVitePlugin({
+        crateDir: tmp.dir,
+        debounceMs: 0,
+        execBuild: async () => {
+          buildCalls += 1;
+          if (buildCalls === 1) {
+            return fx.report;
+          }
+          rebuildStarted.resolve();
+          return rebuildResult.promise;
+        },
+      });
+
+      const mock = createMockViteServer(fx);
+      plugin.configResolved({ command: "serve", root: tmp.dir });
+      plugin.configureServer(mock.server);
+      await plugin.buildStart.call({});
+      assert.equal(buildCalls, 1);
+
+      mock.watcher.emit("change", libRs);
+      await rebuildStarted.promise;
+
+      // Close the Vite server while the rebuild is in flight, then reject the build.
+      mock.httpServer.emit("close");
+      rebuildResult.reject(new Error("error: aborted build during shutdown at src/lib.rs:1:1"));
+      await new Promise((r) => setImmediate(r));
+      await new Promise((r) => setImmediate(r));
+
+      assert.equal(buildCalls, 2);
+      assert.deepEqual(unhandled, []);
+      assert.deepEqual(mock.invalidatedIds, []);
+      assert.deepEqual(mock.wsPayloads, []);
+      assert.deepEqual(mock.loggedErrors, []);
+    }
+
+    // 3. Initial buildStart error path when dev server closes mid-buildStart.
+    {
+      const startStarted = createDeferred();
+      const startResult = createDeferred();
+
+      const plugin = miresVitePlugin({
+        crateDir: tmp.dir,
+        debounceMs: 0,
+        execBuild: async () => {
+          startStarted.resolve();
+          return startResult.promise;
+        },
+      });
+
+      const mock = createMockViteServer(fx);
+      plugin.configResolved({ command: "serve", root: tmp.dir });
+      plugin.configureServer(mock.server);
+      const startPromise = plugin.buildStart.call({});
+      await startStarted.promise;
+
+      mock.httpServer.emit("close");
+      startResult.reject(new Error("error: initial build aborted on shutdown"));
+      await startPromise;
+
+      assert.deepEqual(unhandled, []);
+      assert.deepEqual(mock.wsPayloads, []);
+      assert.deepEqual(mock.loggedErrors, []);
+    }
+
+    // 4. Server replacement mid-rebuild must not send stale notifications to either server.
+    {
+      let buildCalls = 0;
+      const rebuildStarted = createDeferred();
+      const rebuildResult = createDeferred();
+
+      const plugin = miresVitePlugin({
+        crateDir: tmp.dir,
+        debounceMs: 0,
+        execBuild: async () => {
+          buildCalls += 1;
+          if (buildCalls === 1) {
+            return fx.report;
+          }
+          rebuildStarted.resolve();
+          return rebuildResult.promise;
+        },
+      });
+
+      const mock1 = createMockViteServer(fx);
+      const mock2 = createMockViteServer(fx);
+      plugin.configResolved({ command: "serve", root: tmp.dir });
+      plugin.configureServer(mock1.server);
+      await plugin.buildStart.call({});
+
+      mock1.watcher.emit("change", libRs);
+      await rebuildStarted.promise;
+
+      // Replace devServer before build 2 finishes, then emit stale close on mock1.
+      plugin.configureServer(mock2.server);
+      mock1.httpServer.emit("close");
+      rebuildResult.resolve(fx.report);
+      await new Promise((r) => setImmediate(r));
+      await new Promise((r) => setImmediate(r));
+
+      assert.deepEqual(unhandled, []);
+      assert.deepEqual(mock1.invalidatedIds, []);
+      assert.deepEqual(mock1.wsPayloads, []);
+      assert.deepEqual(mock2.invalidatedIds, []);
+      assert.deepEqual(mock2.wsPayloads, []);
+      mock2.httpServer.emit("close");
+    }
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
     tmp.cleanup();
   }
 });

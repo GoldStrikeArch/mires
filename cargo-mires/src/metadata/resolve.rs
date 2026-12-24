@@ -14,9 +14,9 @@ use crate::cli::{
 use crate::error::{command_failed, io_err, MiresError, Result};
 
 use super::config::{
-    parse_mires_metadata, BindgenEntryMetadata, BuildMode, CheckContext, ChunkPlan, MiresMetadata,
-    NpmMetadata, PackageContext, PackageInfo, ResolvedBuildConfig, ResolvedCheckConfig,
-    ResolvedNpmConfig, SelectedTarget,
+    parse_mires_metadata, resolve_relative_dir, BindgenEntryMetadata, BuildMode, CheckContext,
+    ChunkPlan, MiresMetadata, NpmMetadata, PackageContext, PackageInfo, ResolvedBuildConfig,
+    ResolvedCheckConfig, ResolvedNpmConfig, SelectedTarget,
 };
 use super::deps::{
     collect_dep_files_from_metadata_json, collect_local_package_paths, collect_workspace_root_files,
@@ -345,12 +345,19 @@ pub(super) fn parse_metadata_json(
         Vec::new()
     };
 
+    let js_dir = selected
+        .mires_meta
+        .js_dir
+        .as_deref()
+        .map(|raw| resolve_relative_dir(&selected.package.manifest_dir, Path::new(raw)));
+
     Ok(PackageContext {
         workspace_root: selected.workspace_root,
         target_directory: selected.target_directory,
         package: selected.package,
         target: selected.target,
         config,
+        js_dir,
         dep_files,
     })
 }

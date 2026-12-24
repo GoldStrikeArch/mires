@@ -167,7 +167,7 @@ impl MarshalEmitter<'_, '_> {
         } else {
             "expected number for f64"
         };
-        let fround = bits == 32 && self.is_json_codec();
+        let fround = bits == 32;
         self.guarded_iife(
             "f",
             expr,

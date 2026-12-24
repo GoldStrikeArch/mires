@@ -1377,3 +1377,114 @@ fn rest_props_rejects_invalid_attribute_combinations() {
     )
     .contains("duplicate HTML/SVG mixin"));
 }
+
+#[test]
+fn ssr_provider_dispatch_preserves_fast_path_and_handles_refs_turbofish_and_control_flow() {
+    // Direct tail `ctx.provider(val, rsx! { ... })` keeps the direct `SsrHtml` fast path.
+    let direct_tail = expand_ok(
+        "",
+        r#"fn DirectTail(ctx: Context<i32>, val: i32) -> Element {
+            ctx.provider(val, rsx! { <div /> })
+        }"#,
+    );
+    if cfg!(feature = "ssr") {
+        assert!(
+            direct_tail.contains("ssr_with_context_probe (& ctx)"),
+            "{direct_tail}"
+        );
+        assert!(direct_tail.contains("eval_html"), "{direct_tail}");
+        assert!(direct_tail.contains("finish_html"), "{direct_tail}");
+        assert!(
+            !direct_tail.contains("let mut __mires_ssr_recv"),
+            "pure place receiver should not bind __mires_ssr_recv:\n{direct_tail}"
+        );
+        assert!(
+            !direct_tail.contains("__mires_ssr_el"),
+            "direct tail provider should not fall back to Element block wrapper:\n{direct_tail}"
+        );
+    } else {
+        assert!(
+            !direct_tail.contains("ssr_with_context_probe"),
+            "{direct_tail}"
+        );
+        assert!(!direct_tail.contains("__mires_ssr_"), "{direct_tail}");
+    }
+
+    // `LocalKey::with(|c| c.provider(...))` probes `&c` without re-evaluating or moving.
+    let thread_local_out = expand_ok(
+        "",
+        r#"fn ThemeWrap(val: String) -> Element {
+            THEME.with(|c| c.provider(val, rsx! { <Child /> }))
+        }"#,
+    );
+    if cfg!(feature = "ssr") {
+        assert!(
+            thread_local_out.contains("ssr_with_context_probe (& c)"),
+            "{thread_local_out}"
+        );
+        assert!(thread_local_out.contains(". eval ("), "{thread_local_out}");
+        assert!(
+            thread_local_out.contains(". finish ("),
+            "{thread_local_out}"
+        );
+    } else {
+        assert!(
+            !thread_local_out.contains("ssr_with_context_probe"),
+            "{thread_local_out}"
+        );
+    }
+
+    // Rvalue receiver `get_ctx().provider(...)` binds `__mires_ssr_recv` once.
+    let rvalue_out = expand_ok(
+        "",
+        r#"fn RvalueCtx(val: i32) -> Element {
+            get_ctx().provider(val, rsx! { <div /> })
+        }"#,
+    );
+    if cfg!(feature = "ssr") {
+        assert!(
+            rvalue_out.contains("let mut __mires_ssr_recv = get_ctx () ;"),
+            "{rvalue_out}"
+        );
+        assert!(
+            rvalue_out.contains("ssr_with_context_probe (& __mires_ssr_recv)"),
+            "{rvalue_out}"
+        );
+    }
+
+    // Turbofish and unescaped control flow skip the closure-based SSR probe rewrite.
+    let skipped = expand_ok(
+        "",
+        r#"fn UserSpecial(items: Vec<i32>) -> Element {
+            let mut sum = 0;
+            let _t = svc.provider::<i32>(1, 2);
+            for x in items {
+                sum += svc.provider(x, if x < 0 { continue } else { x });
+            }
+            rsx! { <span>{sum}</span> }
+        }"#,
+    );
+    assert!(
+        !skipped.contains("ssr_with_context_probe"),
+        "turbofish and control-flow `.provider` calls must skip probe rewrite:\n{skipped}"
+    );
+
+    // Nested `.provider(..., inner.provider(..., rsx! { ... }))` avoids assuming `inner` returns `Element`.
+    let nested = expand_ok(
+        "",
+        r#"fn NestedProvider() -> Element {
+            outer.provider(1, inner.provider(2, rsx! { <p>"ok"</p> }))
+        }"#,
+    );
+    if cfg!(feature = "ssr") {
+        assert!(
+            !nested.contains("eval_html"),
+            "nested provider must not assume inner returns Element:\n{nested}"
+        );
+        assert!(
+            nested.contains("ssr_with_context_probe (& outer)")
+                && nested.contains("ssr_with_context_probe (& inner)"),
+            "{nested}"
+        );
+    }
+}

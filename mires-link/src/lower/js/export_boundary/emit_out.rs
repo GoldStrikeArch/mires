@@ -28,6 +28,7 @@ impl MarshalEmitter<'_, '_> {
             | MarshalPlan::CodecBool
             | MarshalPlan::CodecInt { .. }
             | MarshalPlan::CodecFloat { .. }
+            | MarshalPlan::F32Narrow
             | MarshalPlan::CodecHostCheck(_) => expr,
             MarshalPlan::CodecUnit => jsast::null(),
             MarshalPlan::CodecBigInt { .. } => jsast::to_number(expr),

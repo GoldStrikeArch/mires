@@ -1293,4 +1293,514 @@ mod tests {
         let _keep_rest_only: fn(Option<RestProps>) -> Element = __mires_export_RestOnlyButton;
         let _keep_untyped: fn(UntypedRestBoxProps) -> Element = __mires_export_UntypedRestBox;
     }
+
+    #[cfg(feature = "ssr")]
+    #[test]
+    fn ssr_context_refs_and_provider_probe_dispatch_work_at_runtime() {
+        use crate::__private::{ssr_with_context, ssr_with_context_probe, SsrHtml};
+
+        // Explicitly non-Clone, non-Copy payload to prove no cloning is required.
+        struct NonCloneVal {
+            _id: i32,
+        }
+
+        let stub = HostHandle::__host_stub(0).as_value();
+        let ctx: Context<NonCloneVal> = Context::from_value_unchecked(stub);
+        let ctx_ref: &Context<NonCloneVal> = &ctx;
+        let mut ctx_mut = ctx;
+        let ctx_mut_ref: &mut Context<NonCloneVal> = &mut ctx_mut;
+
+        let js_ctx: JsContext<NonCloneVal> = JsContext::from_raw(stub);
+        let js_ctx_ref: &JsContext<NonCloneVal> = &js_ctx;
+        let mut js_ctx_mut = js_ctx;
+        let js_ctx_mut_ref: &mut JsContext<NonCloneVal> = &mut js_ctx_mut;
+
+        let stub_el = Element::from_value_unchecked(stub);
+        let stub_html = <SsrHtml as crate::__private::SsrCarrier>::from_ssr_js(stub);
+
+        // `SsrContext<T>` works for Context, &Context, &mut Context, JsContext, &JsContext, &mut JsContext.
+        let ran = Cell::new(0_i32);
+        let _ = ssr_with_context(&ctx, NonCloneVal { _id: 1 }, || {
+            ran.set(ran.get() + 1);
+            stub_el
+        });
+        let _ = ssr_with_context(&ctx_ref, NonCloneVal { _id: 2 }, || {
+            ran.set(ran.get() + 1);
+            stub_html
+        });
+        let _ = ssr_with_context(&ctx_mut_ref, NonCloneVal { _id: 3 }, || {
+            ran.set(ran.get() + 1);
+            stub_el
+        });
+        let _ = ssr_with_context(&js_ctx, NonCloneVal { _id: 4 }, || {
+            ran.set(ran.get() + 1);
+            stub_el
+        });
+        let _ = ssr_with_context(&js_ctx_ref, NonCloneVal { _id: 5 }, || {
+            ran.set(ran.get() + 1);
+            stub_html
+        });
+        let _ = ssr_with_context(&js_ctx_mut_ref, NonCloneVal { _id: 6 }, || {
+            ran.set(ran.get() + 1);
+            stub_el
+        });
+        assert_eq!(ran.get(), 6);
+
+        // Probe selects SsrContextCaptured for Context/JsContext and refs, running `body` and
+        // skipping `fallback`.
+        let body_calls = Cell::new(0_i32);
+        let fallback_calls = Cell::new(0_i32);
+        let _ = ssr_with_context_probe(&ctx_ref)
+            .capture()
+            .eval(NonCloneVal { _id: 10 }, || {
+                body_calls.set(body_calls.get() + 1);
+                stub_el
+            })
+            .finish(|v, b| {
+                fallback_calls.set(fallback_calls.get() + 1);
+                ctx_ref.provider(v, b)
+            });
+        let _ = ssr_with_context_probe(&ctx_mut_ref)
+            .capture()
+            .eval_html(NonCloneVal { _id: 11 }, || {
+                body_calls.set(body_calls.get() + 1);
+                stub_html
+            })
+            .finish_html(|_v, b| {
+                fallback_calls.set(fallback_calls.get() + 1);
+                b
+            });
+        let _ = ssr_with_context_probe(&js_ctx_ref)
+            .capture()
+            .eval(NonCloneVal { _id: 12 }, || {
+                body_calls.set(body_calls.get() + 1);
+                stub_el
+            })
+            .finish(|v, b| {
+                fallback_calls.set(fallback_calls.get() + 1);
+                js_ctx_ref.provider(v, b)
+            });
+        let _ = ssr_with_context_probe(&js_ctx_mut_ref)
+            .capture()
+            .eval_html(NonCloneVal { _id: 13 }, || {
+                body_calls.set(body_calls.get() + 1);
+                stub_html
+            })
+            .finish_html(|_v, b| {
+                fallback_calls.set(fallback_calls.get() + 1);
+                b
+            });
+        assert_eq!(body_calls.get(), 4);
+        assert_eq!(fallback_calls.get(), 0);
+
+        // Probe selects SsrNonContext for user types (&self, &mut self, self, Layout) and calls
+        // the real `.provider(...)` method with single receiver evaluation and two-phase borrows.
+        struct Svc {
+            base: i32,
+        }
+        impl Svc {
+            fn provider(&self, a: i32, b: i32) -> i32 {
+                self.base + a + b
+            }
+        }
+        struct Mut {
+            acc: i32,
+        }
+        impl Mut {
+            fn peek(&self) -> i32 {
+                self.acc
+            }
+            fn provider(&mut self, a: i32, b: i32) -> i32 {
+                self.acc += a + b;
+                self.acc
+            }
+        }
+        struct Owned {
+            base: i32,
+        }
+        impl Owned {
+            fn provider(self, a: i32, b: i32) -> i32 {
+                self.base + a + b
+            }
+        }
+        struct Layout;
+        impl Layout {
+            fn provider(&self, label: &str, body: Element) -> Element {
+                assert_eq!(label, "hi");
+                body
+            }
+        }
+
+        let svc = Svc { base: 10 };
+        let r1 = {
+            let c = ssr_with_context_probe(&svc).capture();
+            let res = c.eval(1, || 2);
+            res.finish(|v, b| svc.provider(v, b))
+        };
+        let r2 = {
+            let c = ssr_with_context_probe(&svc).capture();
+            let res = c.eval(3, || 4);
+            res.finish(|v, b| svc.provider(v, b))
+        };
+        assert_eq!((r1, r2), (13, 17));
+
+        let mut m = Mut { acc: 5 };
+        let m1 = {
+            let c = ssr_with_context_probe(&m).capture();
+            let res = c.eval(m.peek(), || m.peek() + 1);
+            res.finish(|v, b| m.provider(v, b))
+        };
+        let m2 = {
+            let c = ssr_with_context_probe(&m).capture();
+            let res = c.eval(2, || 3);
+            res.finish(|v, b| m.provider(v, b))
+        };
+        assert_eq!((m1, m2), (16, 21));
+
+        let owned = Owned { base: 100 };
+        let o1 = {
+            let c = ssr_with_context_probe(&owned).capture();
+            let res = c.eval(4, || 6);
+            res.finish(|v, b| owned.provider(v, b))
+        };
+        assert_eq!(o1, 110);
+
+        let layout = Layout;
+        let layout_called = Cell::new(false);
+        let _ = {
+            let c = ssr_with_context_probe(&layout).capture();
+            let res = c.eval_html("hi", || stub_html);
+            res.finish_html(|v, b| {
+                layout_called.set(true);
+                let _ = layout.provider(v, crate::__private::ssr_html_element(b));
+                b
+            })
+        };
+        assert!(layout_called.get());
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers Context/JsContext refs and all user .provider(a, b) receiver modes inside #[component]"
+    )]
+    fn provider_method_in_components_supports_context_refs_and_user_types() {
+        // Explicitly non-Clone, non-Copy context payload.
+        struct NonCloneTheme(String);
+
+        std::thread_local! {
+            static THEME: Context<NonCloneTheme> = create_context(NonCloneTheme(String::from("light")));
+            static JS_THEME: JsContext<String> = create_js_context(String::from("light"));
+        }
+
+        #[component]
+        fn ThemeChild() -> Element {
+            let theme_len = THEME.with(|c| use_context(c).with(|t| t.0.len()));
+            let js_theme = JS_THEME.with(use_js_context);
+            rsx! { <span>"{theme_len}:{js_theme}"</span> }
+        }
+
+        #[component]
+        fn ThemeThreadLocalProvider(label: String) -> Element {
+            let val = NonCloneTheme(label);
+            THEME.with(|c| c.provider(val, rsx! { <ThemeChild /> }))
+        }
+
+        #[component]
+        fn JsThemeThreadLocalProvider(label: String) -> Element {
+            JS_THEME.with(|c| c.provider(label, rsx! { <ThemeChild /> }))
+        }
+
+        fn render_child_el() -> Element {
+            rsx! { <ThemeChild /> }
+        }
+
+        fn ref_of<T>(x: &T) -> &T {
+            x
+        }
+
+        fn mut_ref_of<T>(x: &mut T) -> &mut T {
+            x
+        }
+
+        #[component]
+        fn ContextVariantsProvider(
+            ctx: Context<NonCloneTheme>,
+            js_ctx: JsContext<String>,
+            label: String,
+            extra: ReactNode,
+        ) -> Element {
+            let ctx_ref: &Context<NonCloneTheme> = &ctx;
+            let _el_ref = ctx_ref.provider(NonCloneTheme(label.clone()), rsx! { <ThemeChild /> });
+            let mut ctx_mut = ctx;
+            let ctx_mut_ref: &mut Context<NonCloneTheme> = &mut ctx_mut;
+            let _el_mut =
+                ctx_mut_ref.provider(NonCloneTheme(label.clone()), rsx! { <ThemeChild /> });
+            let _el_rval_ref =
+                ref_of(&ctx).provider(NonCloneTheme(label.clone()), rsx! { <ThemeChild /> });
+            let _el_rval_mut = mut_ref_of(&mut ctx_mut)
+                .provider(NonCloneTheme(label.clone()), rsx! { <ThemeChild /> });
+            let js_ctx_ref: &JsContext<String> = &js_ctx;
+            let _el_call = js_ctx_ref.provider(label.clone(), render_child_el());
+            let _el_node = ctx.provider(NonCloneTheme(label.clone()), extra);
+            ctx.provider(NonCloneTheme(label), rsx! { <ThemeChild /> })
+        }
+
+        #[component]
+        fn NestedContextProviders(ctx_a: Context<i32>, ctx_b: JsContext<String>) -> Element {
+            ctx_a.provider(
+                1,
+                ctx_b.provider(String::from("dark"), rsx! { <ThemeChild /> }),
+            )
+        }
+
+        // User types with 2-arg `.provider(...)` covering &self, &mut self, self, borrows,
+        // deref coercion, indexing, turbofish, control flow, trait methods, and Element Layout.
+        struct Svc {
+            base: i32,
+        }
+        impl Svc {
+            fn provider(&self, a: i32, b: i32) -> i32 {
+                self.base + a + b
+            }
+        }
+
+        struct BorrowSvc {
+            tag: String,
+        }
+        impl BorrowSvc {
+            fn provider(&self, _a: i32, _b: i32) -> &str {
+                self.tag.as_str()
+            }
+        }
+
+        struct Mut {
+            acc: i32,
+        }
+        impl Mut {
+            fn peek(&self) -> i32 {
+                self.acc
+            }
+            fn provider(&mut self, a: i32, b: i32) -> i32 {
+                self.acc += a + b;
+                self.acc
+            }
+        }
+
+        struct Owned {
+            base: i32,
+        }
+        impl Owned {
+            fn provider(self, a: i32, b: i32) -> i32 {
+                self.base + a + b
+            }
+        }
+
+        struct Holder {
+            svc: Svc,
+            mut_svc: Mut,
+        }
+
+        struct Layout;
+        impl Layout {
+            fn provider(&self, title: &str, body: Element) -> Element {
+                let _ = title;
+                body
+            }
+        }
+
+        struct CustomIntermediate(Element);
+        struct InnerCustom;
+        impl InnerCustom {
+            fn provider(&self, _x: i32, body: Element) -> CustomIntermediate {
+                CustomIntermediate(body)
+            }
+        }
+        struct OuterCustom;
+        impl OuterCustom {
+            fn provider(&self, _x: i32, body: CustomIntermediate) -> Element {
+                body.0
+            }
+        }
+
+        struct GenericMethodSvc;
+        impl GenericMethodSvc {
+            fn provider<T>(&self, a: T, b: T) -> (T, T) {
+                (a, b)
+            }
+        }
+
+        trait TraitProvider {
+            fn provider(&self, a: i32, b: i32) -> i32;
+        }
+        impl TraitProvider for i32 {
+            fn provider(&self, a: i32, b: i32) -> i32 {
+                *self + a + b
+            }
+        }
+
+        #[component]
+        fn UserProvidersInStatements(title: String, items: Vec<i32>) -> Element {
+            let svc = Svc { base: 10 };
+            let a = svc.provider(1, 2);
+            let b = svc.provider(3, 4);
+
+            let borrow_svc = BorrowSvc {
+                tag: String::from("ok"),
+            };
+            let borrowed_tag: &str = borrow_svc.provider(1, 2);
+
+            let mut m = Mut { acc: 0 };
+            let c = m.provider(5, 6);
+            let d = m.provider(m.peek(), m.peek() + 1);
+
+            let owned = Owned { base: 100 };
+            let e = owned.provider(2, 3);
+
+            let mut holder = Holder {
+                svc: Svc { base: 20 },
+                mut_svc: Mut { acc: 1 },
+            };
+            let holder_ref = &holder;
+            let f = holder_ref.svc.provider(1, 2);
+            let holder_mut = &mut holder;
+            let g = holder_mut.mut_svc.provider(3, 4);
+
+            let make_svc = || Svc { base: 30 };
+            let make_mut = || Mut { acc: 2 };
+            let make_owned = || Owned { base: 40 };
+            let h =
+                make_svc().provider(1, 2) + make_mut().provider(3, 4) + make_owned().provider(5, 6);
+
+            let svcs = [Svc { base: 1 }, Svc { base: 2 }];
+            let idx = 1_usize;
+            let i = svcs[0].provider(1, 2) + svcs[idx].provider(3, 4);
+
+            let (t0, t1) = GenericMethodSvc.provider::<i32>(7, 8);
+            let trait_sum = 10_i32.provider(1, 2);
+
+            let mut loop_sum = 0;
+            for x in items {
+                loop_sum += svc.provider(x, if x < 0 { continue } else { x });
+            }
+
+            let layout = Layout;
+            let inner_el = layout.provider("hi", rsx! { <p>"ok"</p> });
+            let coerced_el = layout.provider(&title, rsx! { <p>"coerced"</p> });
+            let total = a + b + c + d + e + f + g + h + i + t0 + t1 + trait_sum + loop_sum;
+            rsx! {
+                <section data-tag={borrowed_tag}>
+                    <span>{total}</span>
+                    {inner_el}
+                    {coerced_el}
+                </section>
+            }
+        }
+
+        #[component]
+        fn UserLayoutTailProvider(title: String) -> Element {
+            let layout = Layout;
+            layout.provider(&title, rsx! { <p>"ok"</p> })
+        }
+
+        #[component]
+        fn UserLayoutBlockTailProvider() -> Element {
+            let layout = Layout;
+            layout.provider("hi", {
+                let msg = "ok";
+                rsx! { <p>{msg}</p> }
+            })
+        }
+
+        #[component]
+        fn NestedCustomTailProvider() -> Element {
+            OuterCustom.provider(1, InnerCustom.provider(2, rsx! { <p>"ok"</p> }))
+        }
+
+        #[component]
+        fn GenericUserProvider<P: TraitProvider + Clone + 'static>(p: P) -> Element {
+            let total = p.provider(1, 2);
+            rsx! { <span>{total}</span> }
+        }
+
+        #[component]
+        fn GenericCtxProvider<T: Clone + 'static>(ctx: Context<T>, val: T) -> Element {
+            ctx.provider(val, rsx! { <span /> })
+        }
+
+        type Counter = Rc<Cell<i32>>;
+
+        // Runnable component exercising all 4 user `.provider(...)` patterns at runtime.
+        #[component]
+        fn UserProviderRunnable(el: Element, out: Counter, calls: Counter) -> Element {
+            let svc = Svc { base: 10 };
+            let a = svc.provider(1, 2);
+            let b = svc.provider(3, 4);
+
+            let mut m = Mut { acc: 0 };
+            let c = m.provider(5, 6);
+            let d = m.provider(m.peek(), 1);
+
+            let o = Owned { base: 100 };
+            let e = o.provider(2, 3);
+
+            let make_svc = || {
+                calls.set(calls.get() + 1);
+                Svc { base: 20 }
+            };
+            let f = make_svc().provider(4, 5);
+            out.set(a + b + c + d + e + f);
+
+            let layout = Layout;
+            layout.provider("hi", el)
+        }
+
+        let stub_el = Element::from_value_unchecked(HostHandle::__host_stub(0).as_value());
+        let out = Rc::new(Cell::new(0_i32));
+        let calls = Rc::new(Cell::new(0_i32));
+        let _ = UserProviderRunnable(stub_el, Rc::clone(&out), Rc::clone(&calls));
+        assert_eq!(out.get(), 13 + 17 + 11 + 23 + 105 + 29);
+        assert_eq!(calls.get(), 1);
+
+        let _keep_tl: fn(String) -> Element = ThemeThreadLocalProvider;
+        let _keep_js_tl: fn(String) -> Element = JsThemeThreadLocalProvider;
+        let _keep_ctx_vars: fn(
+            Context<NonCloneTheme>,
+            JsContext<String>,
+            String,
+            ReactNode,
+        ) -> Element = ContextVariantsProvider;
+        let _keep_nested_ctx: fn(Context<i32>, JsContext<String>) -> Element =
+            NestedContextProviders;
+        let _keep_stmts: fn(String, Vec<i32>) -> Element = UserProvidersInStatements;
+        let _keep_tail: fn(String) -> Element = UserLayoutTailProvider;
+        let _keep_block_tail: fn() -> Element = UserLayoutBlockTailProvider;
+        let _keep_nested_custom: fn() -> Element = NestedCustomTailProvider;
+        let _keep_gen_user: fn(i32) -> Element = GenericUserProvider::<i32>;
+        let _keep_gen_ctx: fn(Context<i32>, i32) -> Element = GenericCtxProvider::<i32>;
+
+        #[cfg(feature = "ssr")]
+        {
+            use crate::__private::SsrHtml;
+            let _ssr_tl: fn(String) -> SsrHtml = __mires_ssr_ThemeThreadLocalProvider;
+            let _ssr_js_tl: fn(String) -> SsrHtml = __mires_ssr_JsThemeThreadLocalProvider;
+            let _ssr_ctx_vars: fn(
+                Context<NonCloneTheme>,
+                JsContext<String>,
+                String,
+                ReactNode,
+            ) -> SsrHtml = __mires_ssr_ContextVariantsProvider;
+            let _ssr_nested_ctx: fn(Context<i32>, JsContext<String>) -> SsrHtml =
+                __mires_ssr_NestedContextProviders;
+            let _ssr_stmts: fn(String, Vec<i32>) -> SsrHtml = __mires_ssr_UserProvidersInStatements;
+            let _ssr_tail: fn(String) -> SsrHtml = __mires_ssr_UserLayoutTailProvider;
+            let _ssr_block_tail: fn() -> SsrHtml = __mires_ssr_UserLayoutBlockTailProvider;
+            let _ssr_nested_custom: fn() -> SsrHtml = __mires_ssr_NestedCustomTailProvider;
+            let _ssr_gen_user: fn(i32) -> SsrHtml = __mires_ssr_GenericUserProvider::<i32>;
+            let _ssr_gen_ctx: fn(Context<i32>, i32) -> SsrHtml =
+                __mires_ssr_GenericCtxProvider::<i32>;
+            let _ssr_runnable: fn(Element, Counter, Counter) -> SsrHtml =
+                __mires_ssr_UserProviderRunnable;
+        }
+    }
 }

@@ -28,6 +28,7 @@ use super::publish::{same_existing_file, ArtifactPublisher, EmittedFile, Publish
 /// Minimal artifact summary returned to `cargo mires types`.
 pub(crate) struct TypesBuildArtifacts {
     pub manifest_dir: PathBuf,
+    pub js_dir: Option<PathBuf>,
     pub dts: Option<PathBuf>,
     pub chunks: Vec<JsonChunkInfo>,
 }
@@ -350,6 +351,7 @@ pub(crate) fn build_artifacts_for_types(opts: &BuildCliOptions) -> Result<TypesB
 
     Ok(TypesBuildArtifacts {
         manifest_dir: ctx.package.manifest_dir,
+        js_dir: ctx.js_dir,
         dts,
         chunks,
     })

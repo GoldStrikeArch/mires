@@ -956,6 +956,19 @@ fn js_shape_and_struct_meta_invariants_are_enforced() {
     table.insert(bad_dup);
     assert!(table.verify().is_err());
 
+    // `WellKnownAdt` is append-only in postcard wire order (`PanicInfo = 0`, `TwoWaySearcher = 1`,
+    // `RawVec = 2`).
+    for (idx, expected) in [
+        (0u8, WellKnownAdt::PanicInfo),
+        (1u8, WellKnownAdt::TwoWaySearcher),
+        (2u8, WellKnownAdt::RawVec),
+    ] {
+        let bytes = postcard::to_allocvec(&expected).expect("serialize WellKnownAdt");
+        assert_eq!(bytes, vec![idx]);
+        let decoded: WellKnownAdt = postcard::from_bytes(&bytes).expect("deserialize WellKnownAdt");
+        assert_eq!(decoded, expected);
+    }
+
     // Non-coroutine with JsShape::Coroutine must fail verify.
     let mut bad_coro_shape = TypeTable::new();
     bad_coro_shape.insert(descriptor(1, TypeKind::Bool, 1));
