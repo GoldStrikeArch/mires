@@ -17478,7 +17478,10 @@ fn vec_clear_std_container_only_and_into_iter_preserve_packed_and_smi_vecs_and_f
                     ty: usize_ty,
                     offset: 0,
                 }]),
-                meta: StructMeta::default(),
+                meta: StructMeta {
+                    well_known: Some(mires_object::jir::types::WellKnownAdt::RawVec),
+                    ..StructMeta::default()
+                },
             },
         },
         8,
@@ -17643,7 +17646,7 @@ fn vec_clear_std_container_only_and_into_iter_preserve_packed_and_smi_vecs_and_f
                 },
                 args: vec![ValueId(10)],
                 track_caller: CallerLocation::None,
-                semantic: CallSemantic::Ordinary,
+                semantic: CallSemantic::Standard(StandardOperation::DropInPlace),
             },
         },
         // Vec<i32>::clone + Vec<i32>::into_iter + dealloc-only IntoIter<i32>.cap read
@@ -18255,7 +18258,7 @@ fn packed_arr_vec_accepts_vec_drop_move_reborrow_and_std_container_insert() {
                         },
                         args: vec![ValueId(1), ValueId(2)],
                         track_caller: CallerLocation::None,
-                        semantic: CallSemantic::Ordinary,
+                        semantic: CallSemantic::Standard(StandardOperation::DropInPlace),
                     },
                 },
                 call_std(

@@ -2117,28 +2117,18 @@ fn vec_into_iter_field_indices(
         .then_some((buf_idx, cap_idx))
 }
 
-fn is_drop_glue_link_name(interns: &Interns, sym: mires_object::jir::StrId) -> bool {
-    interns.str(sym).is_some_and(|s| {
-        s.starts_with("core$ptr$drop_in_place$") || s.starts_with("core$ptr$drop_glue$")
-    })
-}
-
-fn is_alloc_raw_vec_ty(
-    table: &TypeTable,
-    interns: &Interns,
-    ty: TypeId,
-    alloc_crate_id: u64,
-) -> bool {
+fn is_alloc_raw_vec_ty(table: &TypeTable, ty: TypeId) -> bool {
     let peeled = table.peeled(ty);
-    matches!(
-        table.get(peeled).map(|d| &d.kind),
-        Some(TypeKind::Adt {
-            def,
-            kind: AdtKind::Struct { name, .. },
-            ..
-        }) if def.crate_id == alloc_crate_id
-            && matches!(interns.str(*name), Some("RawVec" | "RawVecInner" | "Cap"))
-    )
+    table
+        .get(peeled)
+        .and_then(mires_object::jir::types::TypeDescriptor::well_known)
+        .is_some_and(|wk| {
+            matches!(
+                wk,
+                mires_object::jir::types::WellKnownAdt::RawVec
+                    | mires_object::jir::types::WellKnownAdt::RawVecInner
+            )
+        })
 }
 
 fn func_escaping_cells(func: &Func) -> BTreeSet<mires_jir_ssa::repr::CellId> {
@@ -2841,7 +2831,7 @@ fn is_into_iter_or_dealloc_only_cap(
                                 return false;
                             }
                             has_safe_terminal = true;
-                        } else if is_alloc_raw_vec_ty(table, interns, *ty, alloc_crate_id)
+                        } else if is_alloc_raw_vec_ty(table, *ty)
                             || (table.get(*ty).is_some_and(|d| d.js.transparent.is_some())
                                 && fields.iter().filter(|&&f| f == v).count() == 1)
                         {
@@ -2861,9 +2851,7 @@ fn is_into_iter_or_dealloc_only_cap(
                         ..
                     } if *r == v
                         && (matches!(glue, DropGlue::None)
-                            || func.ty(*r).is_some_and(|ty| {
-                                is_alloc_raw_vec_ty(table, interns, ty, alloc_crate_id)
-                            })) =>
+                            || func.ty(*r).is_some_and(|ty| is_alloc_raw_vec_ty(table, ty))) =>
                     {
                         if !matches!(glue, DropGlue::None) {
                             has_safe_terminal = true;
@@ -2919,19 +2907,16 @@ fn is_into_iter_or_dealloc_only_cap(
                         has_safe_terminal = true;
                     }
                     OpKind::Call {
-                        callee: RCallee::Direct { link_name, .. },
+                        semantic: CallSemantic::Standard(SO::DropInPlace),
                         ..
-                    } if is_drop_glue_link_name(interns, *link_name)
-                        && func.ty(v).is_some_and(|ty| {
-                            is_alloc_raw_vec_ty(table, interns, ty, alloc_crate_id)
-                        }) =>
-                    {
+                    } if func.ty(v).is_some_and(|ty| is_alloc_raw_vec_ty(table, ty)) => {
                         has_safe_terminal = true;
                     }
                     OpKind::Call { .. }
-                        if op.result.and_then(|r| func.ty(r)).is_some_and(|rty| {
-                            is_alloc_raw_vec_ty(table, interns, rty, alloc_crate_id)
-                        }) =>
+                        if op
+                            .result
+                            .and_then(|r| func.ty(r))
+                            .is_some_and(|rty| is_alloc_raw_vec_ty(table, rty)) =>
                     {
                         let Some(res) = op.result else {
                             return false;
@@ -2956,16 +2941,18 @@ enum MutPtrUseMode {
     DropElem,
 }
 
-fn is_safe_elem_drop_call(callee: &RCallee, semantic: &CallSemantic, interns: &Interns) -> bool {
+fn is_safe_elem_drop_call(_callee: &RCallee, semantic: &CallSemantic, _interns: &Interns) -> bool {
     use mires_object::jir::semantic::StandardOperation as SO;
     matches!(
         semantic,
         CallSemantic::Standard(
-            SO::RcDrop | SO::BoxDrop | SO::VecDrop | SO::StringDrop | SO::BTreeMapDrop
+            SO::RcDrop
+                | SO::BoxDrop
+                | SO::VecDrop
+                | SO::StringDrop
+                | SO::BTreeMapDrop
+                | SO::DropInPlace
         )
-    ) || matches!(
-        callee,
-        RCallee::Direct { link_name, .. } if is_drop_glue_link_name(interns, *link_name)
     )
 }
 
@@ -3693,9 +3680,7 @@ fn is_same_block_read_only_deref_raw_view(
 fn is_dealloc_only_into_iter_cap_read(
     func: &Func,
     table: &TypeTable,
-    interns: &Interns,
     cap_val: Option<ValueId>,
-    alloc_crate_id: u64,
 ) -> bool {
     use mires_object::jir::semantic::{BinaryOp, StandardOperation as SO};
 
@@ -3748,7 +3733,7 @@ fn is_dealloc_only_into_iter_cap_read(
                         }
                     }
                     OpKind::Aggregate { ty, .. }
-                        if is_alloc_raw_vec_ty(table, interns, *ty, alloc_crate_id)
+                        if is_alloc_raw_vec_ty(table, *ty)
                             || table.get(*ty).is_some_and(|d| d.js.transparent.is_some()) =>
                     {
                         let Some(res) = op.result else {
@@ -3786,13 +3771,14 @@ fn is_dealloc_only_into_iter_cap_read(
                         ..
                     } => {}
                     OpKind::Call {
-                        callee: RCallee::Direct { link_name, .. },
+                        semantic: CallSemantic::Standard(SO::DropInPlace),
                         ..
-                    } if is_drop_glue_link_name(interns, *link_name) => {}
+                    } => {}
                     OpKind::Call { .. }
-                        if op.result.and_then(|r| func.ty(r)).is_some_and(|rty| {
-                            is_alloc_raw_vec_ty(table, interns, rty, alloc_crate_id)
-                        }) =>
+                        if op
+                            .result
+                            .and_then(|r| func.ty(r))
+                            .is_some_and(|rty| is_alloc_raw_vec_ty(table, rty)) =>
                     {
                         let Some(res) = op.result else {
                             return false;
@@ -3958,9 +3944,7 @@ pub(super) fn scan_func_for_packed_arr_vecs_cached<'a>(
                             vec_into_iter_info(table, interns, target_ty)
                         {
                             if *field == cap_idx
-                                && !is_dealloc_only_into_iter_cap_read(
-                                    func, table, interns, op.result, cid,
-                                )
+                                && !is_dealloc_only_into_iter_cap_read(func, table, op.result)
                             {
                                 disqualify_arr_vecs_for_into_iter_elem(
                                     table,
@@ -5391,9 +5375,7 @@ pub(super) fn scan_func_for_smi_arr_vecs_cached<'a>(
                             vec_into_iter_info(table, interns, target_ty)
                         {
                             if *field == cap_idx
-                                && !is_dealloc_only_into_iter_cap_read(
-                                    func, table, interns, op.result, cid,
-                                )
+                                && !is_dealloc_only_into_iter_cap_read(func, table, op.result)
                             {
                                 disqualify_smi_vecs_for_into_iter_elem(
                                     table,

@@ -712,9 +712,14 @@ impl JsCx<'_> {
             }
             return Ok(Some(Lowered::Done(setup)));
         }
-        if self.plans.byte_views.raw_byte_derefs()
-            || self.ptr_world_of_val(Some(*a_v)).is_world2_linear()
-            || self.ptr_world_of_val(Some(*b_v)).is_world2_linear()
+        let a_summary = self.ptr_summary_of_val(Some(*a_v));
+        let b_summary = self.ptr_summary_of_val(Some(*b_v));
+        if a_summary.byte_view.raw_byte_derefs()
+            || b_summary.byte_view.raw_byte_derefs()
+            || a_summary.world.is_world2_linear()
+            || b_summary.world.is_world2_linear()
+            || a_summary.world.needs_w2_guard()
+            || b_summary.world.needs_w2_guard()
             || !value::is_slot_pointee(table, peeled)
             || table.crosses_transparent_union(*cell_a)
             || table.crosses_transparent_union(*cell_b)
@@ -933,7 +938,9 @@ impl JsCx<'_> {
                 if let (Some(b), Some(o)) = (find(ptr::BUF), find(ptr::OFF)) {
                     if entries.len() == 2 {
                         (b, o)
-                    } else if let Some(l) = find(ptr::LEN) {
+                    } else if let Some(l) =
+                        find(ptr::LEN).or_else(|| find(ptr::PtrProp::ByteOff.as_str()))
+                    {
                         extra_len = Some(l);
                         (b, o)
                     } else {

@@ -34,6 +34,30 @@ use crate::opt::memo_slots::{call_host_intrinsic, is_memo_cache_alloc};
 // Shared React descriptor & type classifiers
 // =================================================================================================
 
+pub(super) const NO_MEMO_MARKER_TOKEN: &str = "__mires_react_no_memo_v1";
+
+/// Returns `true` if `op` is the compile-time `#[component(no_memo)]` opt-out marker emitted by
+/// `mires_react::__private::mark_no_memo()`.
+pub(super) fn is_no_memo_marker_op(op: &Op, interns: &Interns) -> bool {
+    let payload = match &op.kind {
+        OpKind::Call { semantic, .. } => semantic.host_payload(),
+        OpKind::Host { payload, .. } => Some(payload),
+        _ => None,
+    };
+    let Some(HostPayload::Block(bytes_id)) = payload else {
+        return false;
+    };
+    let Some(raw) = interns.bytes(*bytes_id) else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(raw) else {
+        return false;
+    };
+    mires_marker_abi::block::Block::decode(text)
+        .ok()
+        .is_some_and(|b| b.text.contains(NO_MEMO_MARKER_TOKEN))
+}
+
 pub(super) fn decode_extern_desc(op: &Op, interns: &Interns) -> Option<Descriptor> {
     let OpKind::Call { semantic, .. } = &op.kind else {
         return None;

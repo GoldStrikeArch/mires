@@ -148,6 +148,7 @@ pub(super) enum BoxRefReadSummary {
 pub(super) struct ProgramReactFacts {
     pub(super) graph: Callgraph,
     pub(super) c0_anchors: BTreeMap<JsName, C0Anchor>,
+    pub(super) no_memo_fns: BTreeSet<JsName>,
     #[cfg_attr(
         not(test),
         expect(
@@ -905,6 +906,7 @@ pub(super) fn direct_react_hook_return_summary(
 
 struct DirectProgramFacts {
     c0_anchors: BTreeMap<JsName, C0Anchor>,
+    no_memo_fns: BTreeSet<JsName>,
     has_nonzero_cache: BTreeSet<JsName>,
     direct_hook: BTreeSet<JsName>,
     direct_jsx: BTreeSet<JsName>,
@@ -923,6 +925,7 @@ fn collect_direct_program_facts(
     live: &BTreeSet<JsName>,
 ) -> DirectProgramFacts {
     let mut c0_anchors: BTreeMap<JsName, C0Anchor> = BTreeMap::new();
+    let mut no_memo_fns: BTreeSet<JsName> = BTreeSet::new();
     let mut has_nonzero_cache: BTreeSet<JsName> = BTreeSet::new();
     let mut direct_hook: BTreeSet<JsName> = BTreeSet::new();
     let mut direct_jsx: BTreeSet<JsName> = BTreeSet::new();
@@ -935,18 +938,15 @@ fn collect_direct_program_facts(
         let du = build_defs_and_uses(func);
         let doms = Dominators::of(func);
         let in_loop = blocks_in_loops(func);
-        let (c0, nonzero) = inspect_memo_cache_anchors(func, interns, &du, &doms, &in_loop);
-        if let Some(anchor) = c0 {
-            c0_anchors.insert(name.clone(), anchor);
-        }
-        if nonzero {
-            has_nonzero_cache.insert(name.clone());
-        }
+        let mut is_no_memo = false;
         let mut calls_h = false;
         let mut makes_jsx = false;
         let mut reads_cap = false;
         for block in &func.blocks {
             for op in block.all_ops() {
+                if !is_no_memo && super::common::is_no_memo_marker_op(op, interns) {
+                    is_no_memo = true;
+                }
                 if !calls_h && super::common::is_direct_react_hook_call(op, interns) {
                     calls_h = true;
                 }
@@ -961,6 +961,18 @@ fn collect_direct_program_facts(
                 }
             }
         }
+        if is_no_memo {
+            no_memo_fns.insert(name.clone());
+        }
+        let (c0, nonzero) = inspect_memo_cache_anchors(func, interns, &du, &doms, &in_loop);
+        if !is_no_memo {
+            if let Some(anchor) = c0 {
+                c0_anchors.insert(name.clone(), anchor);
+            }
+        }
+        if nonzero {
+            has_nonzero_cache.insert(name.clone());
+        }
         if calls_h {
             direct_hook.insert(name.clone());
         }
@@ -974,6 +986,7 @@ fn collect_direct_program_facts(
 
     DirectProgramFacts {
         c0_anchors,
+        no_memo_fns,
         has_nonzero_cache,
         direct_hook,
         direct_jsx,
@@ -1274,6 +1287,7 @@ pub(super) fn analyze_program_with_rcfree(
     //    and direct capacity observers.
     let DirectProgramFacts {
         c0_anchors,
+        no_memo_fns,
         has_nonzero_cache,
         direct_hook,
         direct_jsx,
@@ -1529,6 +1543,7 @@ pub(super) fn analyze_program_with_rcfree(
     ProgramReactFacts {
         graph,
         c0_anchors,
+        no_memo_fns,
         has_nonzero_cache,
         calls_react_hook,
         unconditional_custom_hooks,

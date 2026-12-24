@@ -187,6 +187,9 @@ fn well_known_adt(tcx: TyCtxt<'_>, did: DefId) -> Option<WellKnownAdt> {
         .then_some(WellKnownAdt::TwoWaySearcher),
         ("alloc", "RawVec") => (is_direct_mod_item() && enclosing_mods_eq(tcx, did, &["raw_vec"]))
             .then_some(WellKnownAdt::RawVec),
+        ("alloc", "RawVecInner" | "Cap") => (is_direct_mod_item()
+            && enclosing_mods_eq(tcx, did, &["raw_vec"]))
+        .then_some(WellKnownAdt::RawVecInner),
         _ => None,
     }
 }
@@ -357,18 +360,25 @@ fn is_host_boundary_ty<'tcx>(tcx: TyCtxt<'tcx>, mut ty: Ty<'tcx>) -> bool {
     false
 }
 
+pub(crate) fn ty_matches_global_allocator<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+    let Some(global) = tcx.lang_items().global_alloc_ty() else {
+        return false;
+    };
+    matches!(
+        ty.kind(),
+        ty::Adt(definition, arguments)
+            if definition.did() == global && arguments.is_empty()
+    )
+}
+
 pub(crate) fn allocator_matches_global<'tcx>(
     tcx: TyCtxt<'tcx>,
     arguments: ty::GenericArgs<'tcx>,
     arg_index: usize,
 ) -> Option<bool> {
     let allocator = arguments.types().nth(arg_index)?;
-    let global = tcx.lang_items().global_alloc_ty()?;
-    Some(matches!(
-        allocator.kind(),
-        ty::Adt(definition, arguments)
-            if definition.did() == global && arguments.is_empty()
-    ))
+    let _ = tcx.lang_items().global_alloc_ty()?;
+    Some(ty_matches_global_allocator(tcx, allocator))
 }
 
 fn iterator_identity(tcx: TyCtxt<'_>, ty: Ty<'_>) -> IteratorIdentity {

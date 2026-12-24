@@ -522,7 +522,12 @@ fn classify_utf16_std_op(op: StandardOperation) -> Utf16StdOpClass {
         S::VecFromElem | S::VecRangeIndex | S::VecFromBoxArray | S::VecIter => C::Other,
         S::VecReplace | S::VecMemSwap | S::CellSwap | S::BoxNew | S::BoxDrop => C::Other,
         S::RcStrongCount | S::RcGetMut | S::RcMakeMut | S::RcTryUnwrap => C::Other,
-        S::TypedDealloc | S::TypedDeallocRaw | S::TypeIdEq => C::Other,
+        S::TypedDealloc
+        | S::TypedDeallocRaw
+        | S::ManagedDealloc
+        | S::DropInPlace
+        | S::NoAllocShimMarker
+        | S::TypeIdEq => C::Other,
         S::TypeIdPartialEq | S::TypeIdPartialNe => C::Other,
         S::StringNew | S::StringWithCapacity | S::StringLen | S::StringCapacity => C::Other,
         S::StringPush | S::StringPushStr | S::StringClear | S::StringAsStr => C::Other,

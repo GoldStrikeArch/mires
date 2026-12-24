@@ -1525,12 +1525,7 @@ fn step_raw_dyn_dealloc_op(
                 DirectSlotOpStep::Escapes
             }
         }
-        OpKind::Call {
-            callee,
-            semantic,
-            args,
-            ..
-        } => {
+        OpKind::Call { semantic, args, .. } => {
             if matches!(
                 semantic,
                 CallSemantic::Standard(
@@ -1541,22 +1536,16 @@ fn step_raw_dyn_dealloc_op(
             {
                 return DirectSlotOpStep::Access;
             }
-            if let RCallee::Direct { link_name, .. } = callee {
-                let is_managed_dealloc = interns.str(*link_name).is_some_and(|s| {
-                    (s.starts_with("alloc$alloc$")
-                        || s.starts_with("std$alloc$")
-                        || s.starts_with("mires_std$alloc$"))
-                        && (s.contains("deallocate_managed") || s.contains("mires_typed_dealloc"))
-                });
-                if is_managed_dealloc
-                    && args.len() >= 2
-                    && args[1] == v
-                    && args[0] != v
-                    && !args[2..].contains(&v)
-                    && is_global_allocator_ref(func, table, interns, val_defs, args[0])
-                {
-                    return DirectSlotOpStep::Access;
-                }
+            if matches!(
+                semantic,
+                CallSemantic::Standard(StandardOperation::ManagedDealloc)
+            ) && args.len() >= 2
+                && args[1] == v
+                && args[0] != v
+                && !args[2..].contains(&v)
+                && is_global_allocator_ref(func, table, interns, val_defs, args[0])
+            {
+                return DirectSlotOpStep::Access;
             }
             DirectSlotOpStep::Escapes
         }

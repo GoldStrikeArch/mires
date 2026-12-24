@@ -25,7 +25,7 @@ pub(crate) use self::known::{
 };
 pub(crate) use self::meta::{
     allocator_matches_global, enum_meta, enum_tag_key, nominal_abi, pinned_boundary, struct_meta,
-    union_is_opaque,
+    ty_matches_global_allocator, union_is_opaque,
 };
 pub(crate) use self::str_fmt::str_op;
 
@@ -42,6 +42,9 @@ pub(crate) fn standard_operation<'tcx>(
     definition: DefId,
     arguments: ty::GenericArgs<'tcx>,
 ) -> Option<StandardOperation> {
+    if tcx.lang_items().get(LangItem::DropGlue) == Some(definition) {
+        return Some(StandardOperation::DropInPlace);
+    }
     let diag = tcx.get_diagnostic_name(definition);
     if let Some(op) = diag.and_then(|name| diagnostic_item_op(name.as_str())) {
         return Some(op);
@@ -70,6 +73,7 @@ fn diagnostic_item_op(name: &str) -> Option<StandardOperation> {
         "string_new" => StandardOperation::StringNew,
         "string_as_str" => StandardOperation::StringAsStr,
         "string_push_str" => StandardOperation::StringPushStr,
+        "ptr_drop_in_place" => StandardOperation::DropInPlace,
         _ => return None,
     })
 }
@@ -432,6 +436,25 @@ fn associated_item_op<'tcx>(
         .or_else(|| mutex_rwlock_op(&call, name))
         .or_else(|| zip_new_op(&call, name))
         .or_else(|| partial_ord_lt_op(&call, name))
+        .or_else(|| managed_dealloc_op(&call, name))
+}
+
+fn managed_dealloc_op<'tcx>(call: &AssocCall<'tcx>, name: &str) -> Option<StandardOperation> {
+    if name != "deallocate_managed" {
+        return None;
+    }
+    let AssocContainerKind::Trait { trait_id, .. } = call.container else {
+        return None;
+    };
+    let tcx = call.tcx;
+    if tcx.crate_name(trait_id.krate).as_str() != "alloc"
+        || tcx.item_name(trait_id).as_str() != "ManagedDealloc"
+        || !enclosing_mods_eq(tcx, trait_id, &["alloc"])
+    {
+        return None;
+    }
+    let self_ty = call.receiver_ty?;
+    ty_matches_global_allocator(tcx, self_ty).then_some(StandardOperation::ManagedDealloc)
 }
 
 /// Standard-library free/nested functions identified directly from crate, module hierarchy, item

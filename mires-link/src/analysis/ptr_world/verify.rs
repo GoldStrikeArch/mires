@@ -957,6 +957,21 @@ impl<'a, I: PtrItemLookup> PtrWorldVerifier<'a, I> {
                 if !rs.has_int_to_ptr {
                     return Err(self.err("PointerWithExposedProvenance missing has_int_to_ptr"));
                 }
+                if (self.plan.any_world2_linear || self.plan.config.world2_mode.is_all_raw())
+                    && !rs.world.is_world2_linear()
+                    && !rs.world.needs_w2_guard()
+                {
+                    return Err(self.err(
+                        "PointerWithExposedProvenance missing needs_w2_guard while World-2 is active",
+                    ));
+                }
+                if !rs.world.is_world2_linear()
+                    && (rs.byte_view as u8) < (self.plan.config.global_byte_view as u8)
+                {
+                    return Err(self.err(
+                        "PointerWithExposedProvenance byte_view narrower than global_byte_view",
+                    ));
+                }
             }
             CastKind::PtrToPtr
             | CastKind::PointerCoercion

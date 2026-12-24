@@ -519,6 +519,9 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
         }
         if tcx.is_foreign_item(definition) {
             let symbol = tcx.symbol_name(Instance::mono(tcx, definition));
+            if symbol.name == rustc_ast::expand::allocator::NO_ALLOC_SHIM_IS_UNSTABLE {
+                return CallSemantic::Standard(StandardOperation::NoAllocShimMarker);
+            }
             if matches!(
                 symbol.name,
                 "__rust_alloc"

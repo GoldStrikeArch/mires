@@ -4601,11 +4601,18 @@ mod tests {
              console.log('OK');\n",
             shim = crate::runtime_shim::SHIM,
         );
-        let output = std::process::Command::new("node")
-            .arg("-e")
-            .arg(script)
-            .output()
-            .expect("node runs");
+        let mut child = std::process::Command::new("node")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("node spawns");
+        std::io::Write::write_all(
+            child.stdin.as_mut().expect("piped stdin"),
+            script.as_bytes(),
+        )
+        .expect("write node script");
+        let output = child.wait_with_output().expect("node runs");
         assert!(
             output.status.success(),
             "Node execution failed: {}",
@@ -5016,11 +5023,18 @@ mod tests {
              console.log('OK');\n",
             shim = crate::runtime_shim::SHIM,
         );
-        let output = std::process::Command::new("node")
-            .arg("-e")
-            .arg(script)
-            .output()
-            .expect("node runs");
+        let mut child = std::process::Command::new("node")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("node spawns");
+        std::io::Write::write_all(
+            child.stdin.as_mut().expect("piped stdin"),
+            script.as_bytes(),
+        )
+        .expect("write node script");
+        let output = child.wait_with_output().expect("node runs");
         assert!(
             output.status.success(),
             "Node execution failed: {}\nJS:\n{js}",

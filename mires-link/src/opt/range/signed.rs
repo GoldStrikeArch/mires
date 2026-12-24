@@ -658,6 +658,9 @@ impl SignedAnalysis {
             }
             return top;
         }
+        if self.width(bin.l).is_none() || self.width(bin.r).is_none() {
+            return top;
+        }
         let l_iv = self.interval_in(unsigned, bin.l, block)?;
         let r_iv = self.interval_in(unsigned, bin.r, block)?;
         if matches!(bin.op, BinaryOp::Sub | BinaryOp::SubUnchecked) {

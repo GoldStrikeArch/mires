@@ -1894,17 +1894,27 @@ impl Analysis {
             }
             return top;
         }
-        // Unsigned right shift by a constant (even when the shift-amount operand is a
-        // signed `i32` or narrower integer type that `widths` does not track).
+        // Unsigned right shift: Rust masks dynamic shift amounts mod `bits`, so `0 <= (l >> r) <= l.hi()`
+        // always holds even when `r` has a signed or narrower type untracked by `self.widths`.
+        // Falling through to `self.interval_in(r, block)?` for an untracked `r` would yield `None`
+        // (bottom), poisoning downstream phi merges.
         if matches!(op, BinaryOp::Shr | BinaryOp::ShrUnchecked) {
             if let Some(shift) = const_shift_amount(func, self, r, bits) {
                 let l_iv = self.interval_in(l, block).unwrap_or_else(|| Iv::full(max));
                 return Some(l_iv.shr(shift));
             }
-            if self.mode.is_smi() && self.widths[r].is_none() {
-                let l_iv = self.interval_in(l, block)?;
-                return Some(Iv::full(l_iv.hi()));
+            let l_iv = self.interval_in(l, block)?;
+            if self.widths[r].is_some() {
+                if let Some(r_iv) = self.interval_in(r, block) {
+                    if r_iv.lo() == r_iv.hi() && r_iv.lo() < u128::from(bits) {
+                        return Some(l_iv.shr(r_iv.lo() as u32));
+                    }
+                }
             }
+            return Some(Iv::full(l_iv.hi()));
+        }
+        if self.widths[l].is_none() || self.widths[r].is_none() {
+            return top;
         }
         let (l_iv, r_iv) = (self.interval_in(l, block)?, self.interval_in(r, block)?);
         let mut out = binary_transfer(op, l_iv, r_iv, max);

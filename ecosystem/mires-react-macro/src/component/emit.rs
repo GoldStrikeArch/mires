@@ -33,6 +33,7 @@ pub(super) struct ComponentEmitCtx<'a> {
     #[cfg(feature = "ssr")]
     pub(super) ssr: Option<&'a SsrPlan>,
     pub(super) standalone_fiber_anchor: bool,
+    pub(super) no_memo: bool,
     pub(super) force_react: bool,
     pub(super) export_props_ident: Option<Ident>,
 }
@@ -43,6 +44,16 @@ pub(super) fn emit_ssa_memo_anchor_tokens() -> TokenStream {
         {
             #[cfg(mires)]
             let _ = ::mires_react::__private::MemoCache::new(0_u32);
+        }
+    }
+}
+
+pub(super) fn emit_no_memo_marker_tokens() -> TokenStream {
+    quote! {
+        #[allow(unexpected_cfgs, reason = "mires target cfg")]
+        {
+            #[cfg(mires)]
+            ::mires_react::__private::mark_no_memo();
         }
     }
 }
@@ -235,9 +246,12 @@ pub(super) fn emit_zero_param_support(ctx: &ComponentEmitCtx<'_>) -> TokenStream
     let ssr_render_method = quote! {};
 
     let (render_unkeyed_body, render_keyed_body) = emit_zero_param_render_bodies(ctx);
-    let fiber_anchor = ctx
-        .standalone_fiber_anchor
-        .then(emit_ssa_memo_anchor_tokens);
+    let fiber_anchor = if ctx.no_memo {
+        Some(emit_no_memo_marker_tokens())
+    } else {
+        ctx.standalone_fiber_anchor
+            .then(emit_ssa_memo_anchor_tokens)
+    };
     let many_methods =
         emit_component_many_render_methods(is_generic.then_some(&props_ident), generics, true);
 
@@ -526,9 +540,13 @@ fn emit_props_marker_impl(bctx: &PropsBuilderCtx<'_>) -> TokenStream {
     let ssr_render_method = quote! {};
 
     let (render_unkeyed_body, render_keyed_body) = emit_props_render_bodies(bctx);
-    let fiber_anchor = ctx
-        .standalone_fiber_anchor
-        .then(emit_ssa_memo_anchor_tokens);
+    let fiber_anchor = if ctx.no_memo {
+        Some(emit_no_memo_marker_tokens())
+    } else {
+        ctx.standalone_fiber_anchor
+            .then(emit_ssa_memo_anchor_tokens)
+    };
+    let inner_no_memo = ctx.no_memo.then(emit_no_memo_marker_tokens);
     let many_methods = emit_component_many_render_methods(Some(props_ident), generics, false);
 
     let (
@@ -610,6 +628,7 @@ fn emit_props_marker_impl(bctx: &PropsBuilderCtx<'_>) -> TokenStream {
                             #comp_unpack_ty,
                             ::mires_react::__private::Element,
                         >(__mires_raw, |__mires_p: &#comp_unpack_ty| {
+                            #inner_no_memo
                             #comp_owned_bind
                             #fn_ident #turbofish(#(__mires_owned.#param_idents),*)
                         })

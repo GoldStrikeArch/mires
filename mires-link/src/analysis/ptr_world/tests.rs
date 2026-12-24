@@ -7872,3 +7872,139 @@ fn w2_hashbrown_pattern_byte_slice_borrow_size_of_val_byte_array_swap_and_scalar
     verify_ptr_world_plan(&thin_plan, &items, &funcs, &reach, &heap)
         .expect("hashbrown World2Linear + fail-closed plan must pass witness verification");
 }
+
+#[test]
+fn int_to_ptr_component_and_local_class_require_w2_guard_when_world2_active() {
+    let mut tt = build_test_types();
+    let alloc_sym = tt.interns.intern_str("__rust_alloc");
+    let interns = Arc::new(tt.interns);
+    let vd = |ty| ValueDef {
+        ty,
+        carrier: Carrier::Baseline,
+        origin: OriginId(0),
+    };
+
+    // Function 1: pure W2 linear raw allocation that exposes its address (`PointerExposeProvenance`).
+    let w2_id = mk_item_id(910);
+    let sz = ValueId::new(0);
+    let align = ValueId::new(1);
+    let raw = ValueId::new(2);
+    let exposed = ValueId::new(3);
+    let f_w2 = mk_func(
+        w2_id,
+        vec![tt.usize_ty, tt.usize_ty],
+        tt.usize_ty,
+        vec![
+            vd(tt.usize_ty),
+            vd(tt.usize_ty),
+            vd(tt.ptr_u8),
+            vd(tt.usize_ty),
+        ],
+        Vec::new(),
+        vec![RBlock {
+            params: Vec::new(),
+            plain_ops: vec![
+                mk_op(
+                    OpKind::Call {
+                        callee: RCallee::Foreign {
+                            definition: DefinitionId {
+                                crate_id: 0,
+                                local_hash: 99,
+                            },
+                            symbol: alloc_sym,
+                        },
+                        args: vec![sz, align],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::GlobalAllocator,
+                    },
+                    Some(raw),
+                ),
+                mk_op(
+                    OpKind::Cast {
+                        kind: CastKind::PointerExposeProvenance,
+                        v: raw,
+                        from: tt.ptr_u8,
+                        to: tt.usize_ty,
+                    },
+                    Some(exposed),
+                ),
+            ],
+            term: RTerm::Return(Some(exposed)),
+        }],
+    );
+
+    // Function 2: recovers a `*mut u8` purely locally from a `usize` (`PointerWithExposedProvenance`)
+    // and dereferences it — mirrors MIR-inlined `tag_ptr`/`untag_ptr` with zero whole-program
+    // `PtrNode`s attached to `rec`.
+    let rec_id = mk_item_id(911);
+    let addr_in = ValueId::new(0);
+    let rec_ptr = ValueId::new(1);
+    let read_b = ValueId::new(2);
+    let f_rec = mk_func(
+        rec_id,
+        vec![tt.usize_ty],
+        tt.u8_ty,
+        vec![vd(tt.usize_ty), vd(tt.ptr_u8), vd(tt.u8_ty)],
+        Vec::new(),
+        vec![RBlock {
+            params: Vec::new(),
+            plain_ops: vec![
+                mk_op(
+                    OpKind::Cast {
+                        kind: CastKind::PointerWithExposedProvenance,
+                        v: addr_in,
+                        from: tt.usize_ty,
+                        to: tt.ptr_u8,
+                    },
+                    Some(rec_ptr),
+                ),
+                mk_op(OpKind::Deref(rec_ptr), Some(read_b)),
+            ],
+            term: RTerm::Return(Some(read_b)),
+        }],
+    );
+
+    let mut items = BTreeMap::new();
+    items.insert(
+        JsName::from("alloc_expose"),
+        make_item("alloc_expose", &f_w2, &interns),
+    );
+    items.insert(
+        JsName::from("recover_local"),
+        make_item("recover_local", &f_rec, &interns),
+    );
+    let mut funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
+    funcs.insert(JsName::from("alloc_expose"), Ok(f_w2));
+    funcs.insert(JsName::from("recover_local"), Ok(f_rec.clone()));
+
+    let reach: BTreeSet<JsName> = items.keys().cloned().collect();
+    let skip = PtrSkipContext::baseline();
+    let config = PtrWorldSolveConfig::from_modes(
+        true,
+        true,
+        World2Mode::Active { all_raw: false },
+        ByteViewMode::RawByteDerefs,
+        true,
+        true,
+    );
+    let plan = analyze_ptr_world(&items, &funcs, &reach, &BTreeSet::new(), &skip, config);
+    assert!(
+        plan.any_world2_linear,
+        "alloc_expose must promote to World2Linear"
+    );
+
+    let heap = HeapPlan::default();
+    let fn_world = plan.resolve_func(rec_id, &f_rec, &interns, &items, &heap);
+    let rec_s = fn_world.summary_of(rec_ptr);
+    assert!(
+        rec_s.world.needs_w2_guard(),
+        "function-local PointerWithExposedProvenance must require W2 guard when World-2 is active: {rec_s:?}"
+    );
+    assert_eq!(
+        rec_s.byte_view,
+        ComponentByteView::RawByteDerefs,
+        "PointerWithExposedProvenance must inherit global RawByteDerefs byte_view: {rec_s:?}"
+    );
+    verify_ptr_world_plan(&plan, &items, &funcs, &reach, &heap)
+        .expect("World2Linear + guarded PointerWithExposedProvenance plan must verify");
+}

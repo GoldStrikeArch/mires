@@ -1012,18 +1012,23 @@ pub(super) fn lower_one_item(
             eprintln!("lane-retry: `{}` declined: {decline:?}", name.as_str());
         }
     }
+    let pre_abi_name = plan.clones().get(name).unwrap_or(name);
+    let post_o_audited = lcx.flat_fields.is_item_audited(pre_abi_name)
+        && lcx.flat_i64_array.is_item_audited(pre_abi_name)
+        && (skip_soa || lcx.soa.is_item_audited(name));
     let soa_touched = !skip_soa && !lcx.soa.is_empty() && lcx.soa.item_may_touch_soa(item);
     let pod_flat_touched = !lcx.pod_flat.is_empty();
     let flat_i64_touched = !lcx.flat_i64_array.is_empty();
     let flat_fields_touched = !lcx.flat_fields.is_empty();
     let str_plan_touched =
         lcx.str_region.is_speculative_region() || input.plans.utf16_str_enabled();
-    let item_retry = (touched
-        || soa_touched
-        || pod_flat_touched
-        || flat_i64_touched
-        || flat_fields_touched
-        || str_plan_touched)
+    let item_retry = post_o_audited
+        && (touched
+            || soa_touched
+            || pod_flat_touched
+            || flat_i64_touched
+            || flat_fields_touched
+            || str_plan_touched)
         && match &result {
             Err(_) => true,
             Ok(lowering) => refusal(

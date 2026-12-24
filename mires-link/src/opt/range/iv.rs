@@ -362,7 +362,8 @@ pub(super) fn binary_transfer(op: BinaryOp, l: Iv, r: Iv, max: u128) -> Iv {
             })
         }
         BinaryOp::Shr | BinaryOp::ShrUnchecked => {
-            if r.lo() == r.hi() && r.lo() < 128 {
+            let bits = max.count_ones();
+            if r.lo() == r.hi() && r.lo() < u128::from(bits) {
                 l.shr(r.lo() as u32)
             } else {
                 Iv::full(l.hi())

@@ -1759,11 +1759,16 @@ impl<'a> LowerEnv<'a> {
     #[inline]
     fn fallback_ptr_summary(&self) -> crate::analysis::ptr_world::ComponentSummary {
         use crate::analysis::ptr_world::{ComponentByteView, ComponentSummary};
+        let world2_active = self.heap().world2_mode().is_all_raw()
+            || self
+                .plans
+                .ptr_world()
+                .is_some_and(|pw| pw.any_world2_linear);
         ComponentSummary::conservative(
             ComponentByteView::from_mode(self.plans.byte_views.mode()),
             self.heap().raw_alloc_reachable(),
             self.has_int_to_ptr(),
-            self.heap().world2_mode().is_all_raw(),
+            world2_active,
         )
     }
 

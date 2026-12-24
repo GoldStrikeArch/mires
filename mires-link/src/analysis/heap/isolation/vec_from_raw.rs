@@ -475,6 +475,9 @@ fn is_tier_a_ptr_producer(op: StandardOperation, policy: InterceptedOpPolicy) ->
         | S::VecAppend
         | S::CellSwap
         | S::SliceCopyFromSlice
+        | S::ManagedDealloc
+        | S::DropInPlace
+        | S::NoAllocShimMarker
         | S::RcStrongCount
         | S::RcGetMut
         | S::RcMakeMut

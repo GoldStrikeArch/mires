@@ -434,7 +434,12 @@ pub(super) fn memoize_custom_hooks_with_stats(
         return (BTreeSet::new(), 0);
     }
 
-    let custom_hooks: Vec<JsName> = facts.unconditional_custom_hooks.iter().cloned().collect();
+    let custom_hooks: Vec<JsName> = facts
+        .unconditional_custom_hooks
+        .iter()
+        .filter(|name| !facts.no_memo_fns.contains(*name))
+        .cloned()
+        .collect();
     if custom_hooks.is_empty() {
         return (BTreeSet::new(), 0);
     }

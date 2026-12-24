@@ -1235,6 +1235,9 @@ fn btree_map_op_of(op: StandardOperation) -> Option<MapOp> {
         | S::VecAppend
         | S::CellSwap
         | S::SliceCopyFromSlice
+        | S::ManagedDealloc
+        | S::DropInPlace
+        | S::NoAllocShimMarker
         | S::RcStrongCount
         | S::RcGetMut
         | S::RcMakeMut

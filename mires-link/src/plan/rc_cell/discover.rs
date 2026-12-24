@@ -1246,6 +1246,9 @@ fn classify_rc_cell_std_op(op: StandardOperation) -> Option<RcCellStdOp> {
         | S::VecAppend
         | S::CellSwap
         | S::SliceCopyFromSlice
+        | S::ManagedDealloc
+        | S::DropInPlace
+        | S::NoAllocShimMarker
         | S::VecIndex
         | S::VecIndexMut
         | S::VecDrop

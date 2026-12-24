@@ -443,12 +443,12 @@ impl ComponentSummary {
         global_byte_view: ComponentByteView,
         raw_alloc: bool,
         int_to_ptr: bool,
-        world2_all_raw: bool,
+        world2_active: bool,
     ) -> Self {
-        let world = if raw_alloc {
+        let world = if raw_alloc || (world2_active && int_to_ptr) {
             PtrWorldKind::MixedStraddling {
-                needs_w2_guard: world2_all_raw,
-                needs_blk_check: true,
+                needs_w2_guard: world2_active,
+                needs_blk_check: raw_alloc,
             }
         } else {
             PtrWorldKind::World1Managed

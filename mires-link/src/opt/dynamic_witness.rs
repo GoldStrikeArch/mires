@@ -2435,11 +2435,18 @@ mod tests {
         let core_shim = include_str!("../../../runtime/shim/00_core.js");
         let interop_shim = include_str!("../../../runtime/shim/11_std_interop.js");
         let script = format!("{core_shim}\n{interop_shim}\n{fn_js}\n{harness_js}\n");
-        let out = std::process::Command::new("node")
-            .arg("-e")
-            .arg(&script)
-            .output()
-            .expect("node must execute");
+        let mut child = std::process::Command::new("node")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("node must spawn");
+        std::io::Write::write_all(
+            child.stdin.as_mut().expect("piped stdin"),
+            script.as_bytes(),
+        )
+        .expect("write node script");
+        let out = child.wait_with_output().expect("node must execute");
         assert!(
             out.status.success(),
             "node execution failed:\nstdout:\n{}\nstderr:\n{}\nJS:\n{fn_js}",

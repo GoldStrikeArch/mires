@@ -230,12 +230,17 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
         ) {
             return Ok(BodySemantic::PanicImpl);
         }
-        if let Some(op) = crate::jir::classify::standard_operation(
-            self.tcx(),
-            self.instance.def_id(),
-            self.instance.args,
+        if !matches!(
+            self.instance.def,
+            ty::InstanceKind::Shim(ty::ShimKind::DropGlue(..))
         ) {
-            return Ok(BodySemantic::Standard(op));
+            if let Some(op) = crate::jir::classify::standard_operation(
+                self.tcx(),
+                self.instance.def_id(),
+                self.instance.args,
+            ) {
+                return Ok(BodySemantic::Standard(op));
+            }
         }
         if crate::jir::classify::is_std_container_drop(self.tcx(), self.instance) {
             return Ok(BodySemantic::StdContainerDrop);

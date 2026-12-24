@@ -957,11 +957,12 @@ fn js_shape_and_struct_meta_invariants_are_enforced() {
     assert!(table.verify().is_err());
 
     // `WellKnownAdt` is append-only in postcard wire order (`PanicInfo = 0`, `TwoWaySearcher = 1`,
-    // `RawVec = 2`).
+    // `RawVec = 2`, `RawVecInner = 3`).
     for (idx, expected) in [
         (0u8, WellKnownAdt::PanicInfo),
         (1u8, WellKnownAdt::TwoWaySearcher),
         (2u8, WellKnownAdt::RawVec),
+        (3u8, WellKnownAdt::RawVecInner),
     ] {
         let bytes = postcard::to_allocvec(&expected).expect("serialize WellKnownAdt");
         assert_eq!(bytes, vec![idx]);

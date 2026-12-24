@@ -1487,11 +1487,14 @@ const fn is_non_forging_cha_standard_op(op: StandardOperation) -> bool {
         | S::CharsSizeHint
         | S::PtrSwapNonOverlapping
         | S::PartialOrdLt
-        | S::ZipNew => true,
-        // Fail closed: raw byte reinterpretation, raw-parts vector synthesis, or global panic hook
-        // (`Box<dyn Fn(...)>`).
+        | S::ZipNew
+        | S::ManagedDealloc
+        | S::NoAllocShimMarker => true,
+        // Fail closed: raw byte reinterpretation, raw-parts vector synthesis, arbitrary drop glue,
+        // or global panic hook (`Box<dyn Fn(...)>`).
         S::SliceAlignTo
         | S::NativeVecFromRawParts
+        | S::DropInPlace
         | S::PanicHasCustomHook
         | S::PanicHookInstall => false,
     }

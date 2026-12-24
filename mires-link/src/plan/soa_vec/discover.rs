@@ -3806,6 +3806,9 @@ fn call_vec_ty_source(operation: StandardOperation) -> VecTySource {
         | S::VecAppend
         | S::CellSwap
         | S::SliceCopyFromSlice
+        | S::ManagedDealloc
+        | S::DropInPlace
+        | S::NoAllocShimMarker
         | S::RcStrongCount
         | S::RcGetMut
         | S::RcMakeMut

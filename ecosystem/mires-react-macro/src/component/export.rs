@@ -656,6 +656,7 @@ fn emit_export_mires_wrapper(
     } else {
         let forward = emit_uncached_export_forward(fn_ident, plans);
         quote! {
+            ::mires_react::__private::mark_no_memo();
             #(#raw_extracts)*
             #forward
         }

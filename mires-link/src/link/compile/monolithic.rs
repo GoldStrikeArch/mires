@@ -39,8 +39,8 @@ use super::report::{LaneDisposition, LaneOutcome, LaneRun, OGroup, Passes};
 
 use super::abi_screen::LocalAbiScreener;
 use super::commit::{
-    commit_prepared_items, prepare_commits_sparse, refs_of, CommitItemMeta, CommitSink,
-    DeclineSource, PrepareCommitsCx, PreparedApply,
+    prepare_commits_sparse, refs_of, CommitItemMeta, CommitSink, DeclineSource, PrepareCommitsCx,
+    PreparedApply,
 };
 use super::indexes::item_and_vtable_index_full;
 use super::phase_c::{
@@ -882,6 +882,7 @@ struct PhaseInstalled<'a> {
     stage_b2: StageB2,
     result: LoweringResult,
     added_items: bool,
+    unaudited_post_o_declined: BTreeSet<JsName>,
 }
 
 impl<'a> LaneSession<'a> {
@@ -2906,6 +2907,37 @@ impl<'a> PhaseCLowered<'a> {
             }
         }
 
+        let eff_flat_fields = self
+            .result
+            .pruned_flat_fields
+            .as_ref()
+            .unwrap_or(&self.core.flat_fields);
+        let unaudited_post_o_declined: BTreeSet<JsName> = self
+            .result
+            .rows
+            .iter()
+            .filter_map(|row| match row {
+                PhaseCRow::Declined { name, .. } => {
+                    let pre_abi_name = self.stage_b2.plan.clones().get(name).unwrap_or(name);
+                    let skip_soa = self.core.heap.skips_hook(self.core.world.table().get(name));
+                    let audited = eff_flat_fields.is_item_audited(pre_abi_name)
+                        && self.core.flat_i64_array.is_item_audited(pre_abi_name)
+                        && (skip_soa || self.result.final_soa_plan.is_item_audited(name));
+                    (!audited).then(|| name.clone())
+                }
+                PhaseCRow::Retained(entry) if entry.result.is_err() => {
+                    let name = &entry.name;
+                    let pre_abi_name = self.stage_b2.plan.clones().get(name).unwrap_or(name);
+                    let skip_soa = self.core.heap.skips_hook(self.core.world.table().get(name));
+                    let audited = eff_flat_fields.is_item_audited(pre_abi_name)
+                        && self.core.flat_i64_array.is_item_audited(pre_abi_name)
+                        && (skip_soa || self.result.final_soa_plan.is_item_audited(name));
+                    (!audited).then(|| name.clone())
+                }
+                _ => None,
+            })
+            .collect();
+
         // `pod_flat`, `flat_i64_array`, and `reachable` are no longer needed after enum-clone
         // helper synthesis: drop them by value before hoisting and Stage 7 allocate peak buffers.
         let mut final_core = self.core.into_final();
@@ -3055,6 +3087,7 @@ impl<'a> PhaseCLowered<'a> {
             stage_b2: self.stage_b2,
             result: self.result,
             added_items: added_items || added_bigints,
+            unaudited_post_o_declined,
         }
     }
 }
@@ -3178,11 +3211,14 @@ impl PhaseInstalled<'_> {
             ),
             outcomes: BTreeMap::new(),
         };
-        commit_prepared_items(
+        let unaudited_post_o = &self.unaudited_post_o_declined;
+        super::commit::commit_prepared_items_with_post_o_filter(
             self.core.dcx,
             self.core.world.table_mut(),
             prepared_commits.into_iter().map(|c| (c, ())),
             &mut sink,
+            Some(self.core.opts),
+            |name| unaudited_post_o.contains(name),
         );
 
         let mut helper_candidates: BTreeSet<JsName> = crate::lower::js::i64_pair::HELPER_NAMES

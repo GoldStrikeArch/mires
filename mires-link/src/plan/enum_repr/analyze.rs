@@ -513,8 +513,8 @@ fn classify_pass_a_enums<U: TypeUniverse>(
         else {
             continue;
         };
-        if !fieldless
-            && variants
+        if fieldless
+            || variants
                 .iter()
                 .all(|v| v.fields.iter().all(|f| u.is_zst(f.ty)))
         {

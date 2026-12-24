@@ -632,10 +632,6 @@ impl JsCx<'_> {
             NativeVecStorage::JsArray { packed: false, .. } => {
                 let mode = js_mode.as_ref().expect("JsArray resize mode classified");
                 let needs_drop_val = matches!(mode, JsArrayResizeMode::FastCloneElem(_));
-                let const_immut_or_rc = matches!(
-                    mode,
-                    JsArrayResizeMode::ConstImmutVal | JsArrayResizeMode::FastCloneElem(_)
-                );
                 let mut grow_body = vec![jsast::if_(
                     jsast::binary(
                         jsast::BinOp::Gt,
@@ -717,23 +713,6 @@ impl JsCx<'_> {
                             non_grow_body,
                         ));
                         return Ok(Some(Lowered::Done(setup)));
-                    }
-                    VecElemDrop::Noop if const_immut_or_rc => {
-                        // Clear vacated slots on shrink so GC never retains dead indirect elements
-                        // while preserving `v.buf.length === capacity()`.
-                        let shrink_body = vec![jsast::expr_stmt(jsast::method_call(
-                            jsast::member(v.clone(), "buf"),
-                            "fill",
-                            vec![jsast::undefined(), nl.clone(), ol.clone()],
-                        ))];
-                        setup.push(jsast::if_else(
-                            jsast::binary(jsast::BinOp::Gt, nl.clone(), ol.clone()),
-                            grow_body,
-                            vec![jsast::if_(
-                                jsast::binary(jsast::BinOp::Lt, nl.clone(), ol),
-                                shrink_body,
-                            )],
-                        ));
                     }
                     VecElemDrop::Noop => {
                         setup.push(jsast::if_(
@@ -1577,14 +1556,10 @@ impl JsCx<'_> {
 
         if !self.plans.track_panic_unwind || !elem_may_unwind {
             let mut loop_body = emit_drop_elem(self, i.clone());
-            if let Some(b) = &buf_opt {
-                if !packed_arr {
-                    loop_body.push(jsast::assign_stmt(
-                        jsast::AssignTarget::index(b.clone(), i.clone()),
-                        jsast::undefined(),
-                    ));
-                }
-            }
+            // Do NOT overwrite vacated slots with `undefined` when `!packed_arr`: non-packed
+            // Vecs may have spare capacity observed via `as_ptr`/`as_mut_ptr`/`set_len` (e.g.
+            // `zeroize` clearing after zeroing elements and then restoring `len`), and Rust's
+            // `Vec::clear`/`truncate` only drop elements in place without clobbering spare slots.
             loop_body.push(jsast::expr_stmt(jsast::compound_assign(
                 jsast::CompoundOp::Add,
                 jsast::AssignTarget::ident(i_name),
@@ -1613,8 +1588,8 @@ impl JsCx<'_> {
             let (bk, k) = self.temp(i.clone());
             let catch_name = self.alloc_temp();
             let catch_id = jsast::id(catch_name.clone());
-            let drop_stmts = emit_drop_elem(self, k.clone());
-            let mut loop_body = vec![
+            let drop_stmts = emit_drop_elem(self, k);
+            let loop_body = vec![
                 bk,
                 jsast::expr_stmt(jsast::compound_assign(
                     jsast::CompoundOp::Add,
@@ -1642,14 +1617,6 @@ impl JsCx<'_> {
                     ],
                 },
             ];
-            if let Some(b) = &buf_opt {
-                if !packed_arr {
-                    loop_body.push(jsast::assign_stmt(
-                        jsast::AssignTarget::index(b.clone(), k),
-                        jsast::undefined(),
-                    ));
-                }
-            }
             body.push(jsast::while_(
                 jsast::binary(jsast::BinOp::Lt, i, loop_end),
                 loop_body,
@@ -1849,36 +1816,11 @@ impl JsCx<'_> {
                         ));
                     }
                     NativeVecStorage::JsArray { packed: false, .. } => {
-                        // Preserve `v.buf.length === capacity()`, clearing live references for GC.
-                        let (bl, l) = self.temp(jsast::member(v.clone(), "len"));
-                        let (bb, b) = self.temp(jsast::member(v.clone(), "buf"));
-                        let (bi, i_name) = self.temp_var(jsast::num(0));
-                        let i = jsast::id(i_name.clone());
-                        setup.push(bl);
-                        setup.push(jsast::if_(
-                            jsast::binary(jsast::BinOp::Gt, l.clone(), jsast::num(0)),
-                            vec![
-                                bb,
-                                bi,
-                                jsast::while_(
-                                    jsast::binary(jsast::BinOp::Lt, i.clone(), l),
-                                    vec![
-                                        jsast::assign_stmt(
-                                            jsast::AssignTarget::index(b, i),
-                                            jsast::undefined(),
-                                        ),
-                                        jsast::expr_stmt(jsast::compound_assign(
-                                            jsast::CompoundOp::Add,
-                                            jsast::AssignTarget::ident(i_name),
-                                            jsast::num(1),
-                                        )),
-                                    ],
-                                ),
-                                jsast::assign_stmt(
-                                    jsast::AssignTarget::member(v, "len"),
-                                    jsast::num(0),
-                                ),
-                            ],
+                        // Preserve `v.buf.length === capacity()` and spare-capacity slot values
+                        // (`as_ptr`/`set_len` may observe them); O(1) matches Rust `Vec::clear`.
+                        setup.push(jsast::assign_stmt(
+                            jsast::AssignTarget::member(v, "len"),
+                            jsast::num(0),
                         ));
                     }
                     NativeVecStorage::Utf16Str => unreachable!("filtered above"),
@@ -2009,28 +1951,12 @@ impl JsCx<'_> {
                         jsast::assign_stmt(jsast::AssignTarget::member(v, "len"), n.clone()),
                     ],
                     NativeVecStorage::JsArray { packed: false, .. } => {
-                        let (bb, b) = self.temp(jsast::member(v.clone(), "buf"));
-                        let (bi, i_name) = self.temp_var(n.clone());
-                        let i = jsast::id(i_name.clone());
-                        vec![
-                            bb,
-                            bi,
-                            jsast::while_(
-                                jsast::binary(jsast::BinOp::Lt, i.clone(), l.clone()),
-                                vec![
-                                    jsast::assign_stmt(
-                                        jsast::AssignTarget::index(b, i),
-                                        jsast::undefined(),
-                                    ),
-                                    jsast::expr_stmt(jsast::compound_assign(
-                                        jsast::CompoundOp::Add,
-                                        jsast::AssignTarget::ident(i_name),
-                                        jsast::num(1),
-                                    )),
-                                ],
-                            ),
-                            jsast::assign_stmt(jsast::AssignTarget::member(v, "len"), n.clone()),
-                        ]
+                        // Preserve `v.buf.length === capacity()` and spare-capacity slot values;
+                        // O(1) matches Rust `Vec::truncate` on drop-free elements.
+                        vec![jsast::assign_stmt(
+                            jsast::AssignTarget::member(v, "len"),
+                            n.clone(),
+                        )]
                     }
                     NativeVecStorage::Utf16Str => unreachable!("filtered above"),
                 };
@@ -7365,8 +7291,10 @@ mod v6_2d_tests {
         )
         .expect("cap VecClear");
         assert!(
-            !clear_cap.contains(".buf.length = 0") && clear_cap.contains("= undefined"),
-            "cap VecClear must preserve capacity and clear refs:\n{clear_cap}"
+            !clear_cap.contains(".buf.length = 0")
+                && clear_cap.contains("a0.len = 0")
+                && !clear_cap.contains("= undefined"),
+            "cap VecClear must preserve capacity and spare-capacity slots in O(1):\n{clear_cap}"
         );
         let clear_ta = run_vec_method_test(
             VecMethodFixtureKind::TypedArrayF64,
@@ -8332,7 +8260,7 @@ assert.strictEqual(v3.len, 1);
 assert.strictEqual(v3.buf.length, 1);
 assert.strictEqual(v3.buf[0].id, 0);
 
-// E. Unpacked CapArr VecTruncate (unwind mode): preserves capacity while clearing vacated slots!
+// E. Unpacked CapArr VecTruncate (unwind mode): preserves capacity and spare-capacity slots!
 log = []; unwindDepth = 0;
 const v4 = {{ buf: [{{ id: 0 }}, {{ id: 1 }}, {{ id: 2 }}, undefined, undefined], len: 3 }};
 dgBehavior = (x) => {{ if (x.id === 1) throw makePanic("boom_cap"); }};
@@ -8342,8 +8270,8 @@ assert(caught && caught.message === "panic: boom_cap");
 assert.deepStrictEqual(log, [{{ id: 1, depth: 0 }}, {{ id: 2, depth: 1 }}]);
 assert.strictEqual(v4.len, 1);
 assert.strictEqual(v4.buf.length, 5);
-assert.strictEqual(v4.buf[1], undefined);
-assert.strictEqual(v4.buf[2], undefined);
+assert.strictEqual(v4.buf[1].id, 1);
+assert.strictEqual(v4.buf[2].id, 2);
 
 // F. Double panic during drop aborts with "panic in a destructor during cleanup"!
 log = []; unwindDepth = 0; abortedMsg = null;
@@ -10995,9 +10923,9 @@ assert.strictEqual(v7.buf.length, 1);
         );
         assert!(
             js_rs_nodrop.contains(".fill(null")
-                && js_rs_nodrop.contains(".fill(undefined")
+                && !js_rs_nodrop.contains(".fill(undefined")
                 && !js_rs_nodrop.contains("resize_fallback"),
-            "const None resize without drop must emit grow-fill + GC clear:\n{js_rs_nodrop}"
+            "const None resize without drop must emit grow-fill and preserve spare capacity:\n{js_rs_nodrop}"
         );
 
         // Negatives (MUST fail closed):
@@ -11081,11 +11009,11 @@ assert.strictEqual(v7.buf.length, 1);
              rs_none_drop(v1, 1);\n\
              assert.strictEqual(v1.len, 1);\n\
              assert.deepStrictEqual(dropped, [null, {{ id: 2 }}, null, null]);\n\
-             assert.strictEqual(v1.buf[2], undefined);\n\
+             assert.deepStrictEqual(v1.buf[2], {{ id: 2 }});\n\
              const v2 = {{ buf: [{{ id: 7 }}, {{ id: 8 }}], len: 2 }};\n\
              rs_none_nodrop(v2, 1);\n\
              assert.strictEqual(v2.len, 1);\n\
-             assert.strictEqual(v2.buf[1], undefined);\n"
+             assert.deepStrictEqual(v2.buf[1], {{ id: 8 }});\n"
         );
         let out = std::process::Command::new("node")
             .arg("-e")

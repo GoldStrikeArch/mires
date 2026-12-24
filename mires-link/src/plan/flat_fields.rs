@@ -225,16 +225,41 @@ pub enum FlatFieldsEntry {
 }
 
 /// Whole-program plan of scalarized small fixed arrays and flattened embedded struct fields.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct FlatFieldsPlan {
     entries: BTreeMap<TypeId, FlatFieldsEntry>,
+    /// Post-Phase-O live item set audited when producing `entries` (`None` when `entries` is empty
+    /// or constructed directly by unit tests).
+    audited_live: Option<BTreeSet<JsName>>,
 }
+
+impl PartialEq for FlatFieldsPlan {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries
+    }
+}
+
+impl Eq for FlatFieldsPlan {}
 
 impl FlatFieldsPlan {
     /// Constructs a plan directly from committed entries (used by unit tests).
     #[cfg(test)]
     pub(crate) fn from_entries(entries: BTreeMap<TypeId, FlatFieldsEntry>) -> Self {
-        Self { entries }
+        Self {
+            entries,
+            audited_live: None,
+        }
+    }
+
+    /// Whether `name` was included in the post-Phase-O audited live set for this plan (always
+    /// `true` when the plan is empty or has no restricted post-O audited set).
+    #[inline]
+    pub fn is_item_audited(&self, name: &JsName) -> bool {
+        self.entries.is_empty()
+            || self
+                .audited_live
+                .as_ref()
+                .is_none_or(|live| live.contains(name))
     }
 
     /// Joins a flattened sub-aggregate prefix with a child field key (`"<prefix>$<suffix>"`).
@@ -391,7 +416,13 @@ impl FlatFieldsPlan {
                 break;
             }
         }
-        Cow::Owned(Self { entries })
+        let audited_live = (!entries.is_empty())
+            .then(|| self.audited_live.clone())
+            .flatten();
+        Cow::Owned(Self {
+            entries,
+            audited_live,
+        })
     }
 
     /// Whether `ty` (after peeling transparent wrappers, rejecting transparent unions) has a
@@ -911,7 +942,11 @@ impl FlatFieldsPlan {
             entries.insert(ty, FlatFieldsEntry::FlattenedStruct(layout));
         }
 
-        Self { entries }
+        let audited_live = (!entries.is_empty()).then(|| live.clone());
+        Self {
+            entries,
+            audited_live,
+        }
     }
 }
 
@@ -2936,21 +2971,19 @@ fn is_local_flat_fields_sub_borrow_inner(
 
 /// Returns `true` iff `res` — a **shared** (`mutable: false`) `BorrowView` ending on a
 /// `FlatFieldsSub` (`&Sub`) — can be soundly materialized as a standalone snapshot JS object
-/// (`read_flat_fields_sub`) at its `BorrowView` site without conflicting with `walk.rs` prefix
-/// aliasing or Phase-C `abi_flat` partial call-site flattening.
+/// (`read_flat_fields_sub`) at its `BorrowView` site.
 ///
 /// Invariants enforced across all transitive `Copy`/`Move`/`Subtype` aliases of `res`:
 /// 1. Defining op is `OpKind::BorrowView { mutable: false, .. }` with `Carrier::Baseline` and
 ///    `PointerForm::Thin`.
-/// 2. Zero local derefs (`Deref`, `StoreThrough { ptr }`, `BorrowView`/`RawView`/`Drop` with
-///    `Root::Value(cur)` + `[Proj::Deref, ...]`), so `walk.rs::resolve_flat_fields_sub_ref`
-///    never misreads a materialized snapshot as a prefixed parent object.
+/// 2. Local read-only `Deref`s and read-only projected `BorrowView`s (whose derived borrows stay
+///    strictly read-only local and never observe addresses or escape) are permitted because
+///    `walk.rs::resolve_flat_fields_sub_ref` only resolves `is_local_flat_fields_sub_borrow`
+///    values as prefixed parent aliases — so materialized snapshots are dereferenced directly as
+///    canonical standalone `Sub` objects. This keeps `FlatFields` sound across Phase-C `gvn`
+///    `ThinBorrow` CSE and partial Phase-C `abi_flat` call-site flattening.
 /// 3. Zero address-observing ops (raw views, non-`Subtype` casts, slice views, pointer binary ops,
-///    or intrinsics).
-/// 4. Phase-C `abi_flat` immunity: either zero direct `Call`/`Invoke` uses, or exactly one direct
-///    `Call`/`Invoke` use and zero other terminal uses — guaranteeing `abi_flat` either converts
-///    the sole use to local `Deref` (handled by `is_local_flat_fields_sub_borrow`) or leaves all
-///    uses untouched (handled here).
+///    or intrinsics) and zero mutations (`StoreThrough { ptr }`, mutable `BorrowView`).
 ///
 /// Shared between [`FlatFieldsPlan`] analysis and `place::borrow::borrow_view_for`.
 pub(crate) fn is_materializable_shared_flat_fields_sub_borrow(
@@ -2973,8 +3006,7 @@ pub(crate) fn is_materializable_shared_flat_fields_sub_borrow(
 
     let mut queue = vec![res];
     let mut seen = BTreeSet::new();
-    let mut direct_call_uses: usize = 0;
-    let mut other_terminal_uses: usize = 0;
+    let mut escaping_uses: usize = 0;
 
     while let Some(cur) = queue.pop() {
         if !seen.insert(cur) {
@@ -2993,14 +3025,14 @@ pub(crate) fn is_materializable_shared_flat_fields_sub_borrow(
                 RTerm::Switch { scrut, .. } if *scrut == cur => return false,
                 RTerm::Throw(Some(v)) if *v == cur => return false,
                 RTerm::Return(Some(v)) if *v == cur => {
-                    other_terminal_uses += 1;
+                    escaping_uses += 1;
                 }
                 _ => {}
             }
             block.term.for_each_target(|target| {
                 for &arg in &target.args {
                     if arg == cur {
-                        other_terminal_uses += 1;
+                        escaping_uses += 1;
                     }
                 }
             });
@@ -3036,6 +3068,29 @@ pub(crate) fn is_materializable_shared_flat_fields_sub_borrow(
                         path,
                         glue: DropGlue::None,
                     } if *r == cur && path.is_empty() => {}
+                    OpKind::Deref(p) if *p == cur => {}
+                    OpKind::BorrowView {
+                        root: Root::Value(r),
+                        path,
+                        mutable: false,
+                    } if *r == cur
+                        && matches!(path.first(), Some(Proj::Deref))
+                        && !path
+                            .iter()
+                            .any(|p| matches!(p, Proj::Index(iv) if *iv == cur)) =>
+                    {
+                        let Some(r_id) = op.result else {
+                            return false;
+                        };
+                        // If no second `Proj::Deref` leaves the materialized snapshot, prove the
+                        // projected field borrow stays strictly read-only local so it can never
+                        // leak or observe a synthetic snapshot field address.
+                        if !path[1..].iter().any(|p| matches!(p, Proj::Deref))
+                            && !is_read_only_local_borrow_of_materialized(func, r_id)
+                        {
+                            return false;
+                        }
+                    }
                     OpKind::Call { callee, args, .. } => {
                         let callee_uses_cur = matches!(
                             callee,
@@ -3048,26 +3103,22 @@ pub(crate) fn is_materializable_shared_flat_fields_sub_borrow(
                         if arg_hits == 0 {
                             return false;
                         }
-                        if matches!(callee, RCallee::Direct { .. }) {
-                            direct_call_uses += arg_hits;
-                        } else {
-                            other_terminal_uses += arg_hits;
-                        }
+                        escaping_uses += arg_hits;
                     }
                     OpKind::Aggregate { fields, .. } if fields.contains(&cur) => {
-                        other_terminal_uses += fields.iter().filter(|&&f| f == cur).count();
+                        escaping_uses += fields.iter().filter(|&&f| f == cur).count();
                     }
                     OpKind::Repeat { v, .. } if *v == cur => {
-                        other_terminal_uses += 1;
+                        escaping_uses += 1;
                     }
                     OpKind::CellStore { v, .. } if *v == cur => {
-                        other_terminal_uses += 1;
+                        escaping_uses += 1;
                     }
                     OpKind::StoreThrough { ptr, v } if *v == cur && *ptr != cur => {
-                        other_terminal_uses += 1;
+                        escaping_uses += 1;
                     }
                     OpKind::SetField { base, v, .. } if *v == cur && *base != cur => {
-                        other_terminal_uses += 1;
+                        escaping_uses += 1;
                     }
                     _ => return false,
                 }
@@ -3075,9 +3126,85 @@ pub(crate) fn is_materializable_shared_flat_fields_sub_borrow(
         }
     }
 
-    // Must have at least one terminal use and be immune to partial Phase-C `abi_flat` flattening.
-    (direct_call_uses == 0 && other_terminal_uses > 0)
-        || (direct_call_uses == 1 && other_terminal_uses == 0)
+    escaping_uses > 0
+}
+
+/// Proves a shared `BorrowView` projected out of a materialized snapshot (`&(*snap).field`) is
+/// only consumed by local read-only dereferences (never escaping, mutating, or observing an
+/// address).
+fn is_read_only_local_borrow_of_materialized(func: &Func, root_res: ValueId) -> bool {
+    let mut queue = vec![root_res];
+    let mut seen = BTreeSet::new();
+    while let Some(cur) = queue.pop() {
+        if !seen.insert(cur) {
+            continue;
+        }
+        for block in &func.blocks {
+            let mut used_in_term = false;
+            block.term.for_each_use(|u| {
+                if u == cur {
+                    used_in_term = true;
+                }
+            });
+            if used_in_term {
+                return false;
+            }
+            for op in block.all_ops() {
+                let mut used = false;
+                op.kind.for_each_use(|u| {
+                    if u == cur {
+                        used = true;
+                    }
+                });
+                if !used {
+                    continue;
+                }
+                match &op.kind {
+                    OpKind::Copy(s) | OpKind::Move(s) if *s == cur => {
+                        let Some(r) = op.result else {
+                            return false;
+                        };
+                        queue.push(r);
+                    }
+                    OpKind::Cast {
+                        kind: CastKind::Subtype,
+                        v: s,
+                        ..
+                    } if *s == cur => {
+                        let Some(r) = op.result else {
+                            return false;
+                        };
+                        queue.push(r);
+                    }
+                    OpKind::Deref(p) if *p == cur => {}
+                    OpKind::BorrowView {
+                        root: Root::Value(r),
+                        path,
+                        mutable: false,
+                    } if *r == cur
+                        && matches!(path.first(), Some(Proj::Deref))
+                        && !path
+                            .iter()
+                            .any(|p| matches!(p, Proj::Index(iv) if *iv == cur)) =>
+                    {
+                        let Some(r_id) = op.result else {
+                            return false;
+                        };
+                        if !path[1..].iter().any(|p| matches!(p, Proj::Deref)) {
+                            queue.push(r_id);
+                        }
+                    }
+                    OpKind::Drop {
+                        root: Root::Value(r),
+                        path,
+                        glue: DropGlue::None,
+                    } if *r == cur && path.is_empty() => {}
+                    _ => return false,
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Layer-1 intra-procedural + inter-procedural (`HeapPlan::addr_free_ref_params`) proof that a
@@ -3086,19 +3213,19 @@ pub(crate) fn is_materializable_shared_flat_fields_sub_borrow(
 /// Succeeds when every use of `res` (transitively across `Copy`/`Move`/`Subtype` and local
 /// `Goto`/`Switch` block-param merges) reaches only:
 /// - direct `Call`/`Invoke` parameters proven `NoAddrNoRet` by `HeapPlan::addr_free_ref_params`, or
-/// - on merged block parameters (never `res` itself): pure read-only `Deref`s and read-only
-///   projected `BorrowView`s whose own uses are read-only `Deref`s / `NoAddrNoRet` calls.
+/// - pure read-only `Deref`s and read-only projected `BorrowView`s whose own uses are read-only
+///   `Deref`s / `NoAddrNoRet` calls.
 fn is_locally_proven_addr_free_materialized_borrow(
     func: &Func,
     interns: &Interns,
     heap: Option<&HeapPlan>,
     res: ValueId,
 ) -> bool {
-    let mut queue: Vec<(ValueId, bool)> = vec![(res, false)];
-    let mut seen: BTreeSet<(ValueId, bool)> = BTreeSet::new();
+    let mut queue: Vec<ValueId> = vec![res];
+    let mut seen: BTreeSet<ValueId> = BTreeSet::new();
 
-    while let Some((cur, is_block_param_or_proj)) = queue.pop() {
-        if !seen.insert((cur, is_block_param_or_proj)) {
+    while let Some(cur) = queue.pop() {
+        if !seen.insert(cur) {
             continue;
         }
         for block in &func.blocks {
@@ -3120,7 +3247,7 @@ fn is_locally_proven_addr_free_materialized_borrow(
                             target_ok = false;
                             return;
                         };
-                        queue.push((dst_param, true));
+                        queue.push(dst_param);
                     }
                 }
             });
@@ -3142,7 +3269,7 @@ fn is_locally_proven_addr_free_materialized_borrow(
                         let Some(r) = op.result else {
                             return false;
                         };
-                        queue.push((r, is_block_param_or_proj));
+                        queue.push(r);
                     }
                     OpKind::Cast {
                         kind: CastKind::Subtype,
@@ -3152,20 +3279,19 @@ fn is_locally_proven_addr_free_materialized_borrow(
                         let Some(r) = op.result else {
                             return false;
                         };
-                        queue.push((r, is_block_param_or_proj));
+                        queue.push(r);
                     }
                     OpKind::Drop {
                         root: Root::Value(r),
                         path,
                         glue: DropGlue::None,
                     } if *r == cur && path.is_empty() => {}
-                    OpKind::Deref(p) if *p == cur && is_block_param_or_proj => {}
+                    OpKind::Deref(p) if *p == cur => {}
                     OpKind::BorrowView {
                         root: Root::Value(r),
                         path,
                         mutable: false,
                     } if *r == cur
-                        && is_block_param_or_proj
                         && matches!(path.first(), Some(Proj::Deref))
                         && !path
                             .iter()
@@ -3178,7 +3304,7 @@ fn is_locally_proven_addr_free_materialized_borrow(
                         // through an inner pointer/ref leaf), its address is unrelated to the
                         // materialized snapshot object.
                         if !path[1..].iter().any(|p| matches!(p, Proj::Deref)) {
-                            queue.push((r_id, true));
+                            queue.push(r_id);
                         }
                     }
                     OpKind::Call {
@@ -8294,12 +8420,12 @@ mod tests {
             "escaping shared borrow must fail closed when &BBox.min_x field address is observed"
         );
         assert!(
-            plan.struct_layout(&interns.types, parent_mixed).is_none(),
-            "mixed local Deref + escaping Call on same shared borrow must fail closed"
+            plan.struct_layout(&interns.types, parent_mixed).is_some(),
+            "mixed local Deref + escaping Call on same shared borrow is soundly materialized"
         );
         assert!(
-            plan.struct_layout(&interns.types, parent_multi).is_none(),
-            "multi direct-call uses of same shared borrow must fail closed (abi_flat immunity)"
+            plan.struct_layout(&interns.types, parent_multi).is_some(),
+            "multi direct-call uses of same shared borrow is soundly materialized across Phase-C abi_flat/gvn"
         );
         assert!(
             plan.struct_layout(&interns.types, parent_mut).is_none(),

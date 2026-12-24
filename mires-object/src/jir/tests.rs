@@ -1535,7 +1535,10 @@ fn standard_operation_iter_all_decodes_beyond_single_byte_varint() {
     assert!(all_ops.contains(&StandardOperation::VecSplitOff));
     assert!(all_ops.contains(&StandardOperation::CellSwap));
     assert!(all_ops.contains(&StandardOperation::VecAppend));
-    assert_eq!(all_ops.last(), Some(&StandardOperation::SliceCopyFromSlice));
+    assert!(all_ops.contains(&StandardOperation::SliceCopyFromSlice));
+    assert!(all_ops.contains(&StandardOperation::ManagedDealloc));
+    assert!(all_ops.contains(&StandardOperation::DropInPlace));
+    assert_eq!(all_ops.last(), Some(&StandardOperation::NoAllocShimMarker));
 }
 
 impl Interns {

@@ -1848,22 +1848,51 @@ fn collect_non_fresh_numeric_write_bases(
         opaque: bool,
     }
     impl Collector<'_> {
+        fn record_alias(&self, dst: &str, rhs: &Expr, aliases: &mut HashMap<String, String>) {
+            aliases.remove(dst);
+            if let Expr::Ident(src) = rhs {
+                if !self.assigned_in_loop.contains(src) {
+                    aliases.insert(dst.to_owned(), src.clone());
+                } else if let Some(mapped) = aliases.get(src).cloned() {
+                    aliases.insert(dst.to_owned(), mapped);
+                }
+            }
+        }
+        fn invalidate_written(&self, stmts: &[Stmt], aliases: &mut HashMap<String, String>) {
+            let mut w = HashSet::new();
+            collect_written_idents_stmts_with(stmts, &mut w, WriteScanMode::ALL);
+            for id in w {
+                aliases.remove(&id);
+            }
+        }
         fn scan_stmts(&mut self, stmts: &[Stmt], aliases: &mut HashMap<String, String>) {
             for stmt in stmts {
                 if self.opaque {
                     return;
                 }
                 match stmt {
-                    Stmt::FunctionDecl { .. } => {}
+                    Stmt::FunctionDecl { .. }
+                    | Stmt::Import { .. }
+                    | Stmt::Comment(_)
+                    | Stmt::Loc(_)
+                    | Stmt::Return(None)
+                    | Stmt::Continue(_)
+                    | Stmt::Break(_) => {}
                     Stmt::ExprStmt(e) => self.scan_expr(e, aliases),
                     Stmt::Const(dst, rhs) | Stmt::Let(dst, Some(rhs)) => {
                         self.scan_expr(rhs, aliases);
+                        self.record_alias(dst, rhs, aliases);
+                    }
+                    Stmt::Let(dst, None) => {
                         aliases.remove(dst);
-                        if let Expr::Ident(src) = rhs {
-                            if !self.assigned_in_loop.contains(src) {
-                                aliases.insert(dst.clone(), src.clone());
-                            } else if let Some(mapped) = aliases.get(src).cloned() {
-                                aliases.insert(dst.clone(), mapped);
+                    }
+                    Stmt::Lets(decls) => {
+                        for (dst, init) in decls {
+                            if let Some(rhs) = init {
+                                self.scan_expr(rhs, aliases);
+                                self.record_alias(dst, rhs, aliases);
+                            } else {
+                                aliases.remove(dst);
                             }
                         }
                     }
@@ -1875,40 +1904,77 @@ fn collect_non_fresh_numeric_write_bases(
                             let mut b_al = aliases.clone();
                             self.scan_stmts(eb, &mut b_al);
                         }
-                        let mut w = HashSet::new();
-                        collect_written_idents_stmts_with(a, &mut w, WriteScanMode::NON_DIVERGING);
+                        self.invalidate_written(a, aliases);
                         if let Some(eb) = b {
-                            collect_written_idents_stmts_with(
-                                eb,
-                                &mut w,
-                                WriteScanMode::NON_DIVERGING,
-                            );
-                        }
-                        for id in w {
-                            aliases.remove(&id);
+                            self.invalidate_written(eb, aliases);
                         }
                     }
                     Stmt::Block(b) => self.scan_stmts(b, aliases),
-                    Stmt::Throw(e) | Stmt::Return(Some(e)) => self.scan_expr(e, aliases),
-                    other => {
-                        let mut w = HashSet::new();
-                        collect_written_idents_stmts_with(
-                            std::slice::from_ref(other),
-                            &mut w,
-                            WriteScanMode::ALL,
-                        );
-                        for id in w {
-                            aliases.remove(&id);
+                    Stmt::Labeled(_, inner) => {
+                        self.scan_stmts(std::slice::from_ref(inner.as_ref()), aliases);
+                    }
+                    Stmt::Switch(disc, cases) => {
+                        self.scan_expr(disc, aliases);
+                        // Invalidate idents written anywhere in the switch BEFORE scanning each
+                        // case so fallthrough between cases cannot inherit stale pre-switch aliases.
+                        for case in cases {
+                            self.invalidate_written(case.body(), aliases);
+                        }
+                        for case in cases {
+                            for ce in case.tests() {
+                                let mut c_al = aliases.clone();
+                                self.scan_expr(ce, &mut c_al);
+                            }
+                            let mut b_al = aliases.clone();
+                            self.scan_stmts(case.body(), &mut b_al);
                         }
                     }
+                    Stmt::While(cond, body) => {
+                        // Loop back-edges may overwrite loop-modified locals before subsequent
+                        // iterations, so drop their aliases before scanning condition and body.
+                        self.invalidate_written(std::slice::from_ref(stmt), aliases);
+                        let mut loop_al = aliases.clone();
+                        self.scan_expr(cond, &mut loop_al);
+                        self.scan_stmts(body, &mut loop_al);
+                    }
+                    Stmt::LoopForever(body) => {
+                        self.invalidate_written(std::slice::from_ref(stmt), aliases);
+                        let mut loop_al = aliases.clone();
+                        self.scan_stmts(body, &mut loop_al);
+                    }
+                    Stmt::TryCatch {
+                        body,
+                        binding,
+                        handler,
+                    } => {
+                        let mut body_al = aliases.clone();
+                        self.scan_stmts(body, &mut body_al);
+                        self.invalidate_written(body, aliases);
+                        aliases.remove(binding);
+                        let mut handler_al = aliases.clone();
+                        self.scan_stmts(handler, &mut handler_al);
+                        self.invalidate_written(handler, aliases);
+                    }
+                    Stmt::Throw(e) | Stmt::Return(Some(e)) => self.scan_expr(e, aliases),
                 }
             }
         }
         fn scan_expr(&mut self, expr: &Expr, aliases: &mut HashMap<String, String>) {
-            if self.opaque || matches!(expr, Expr::Arrow(..)) {
+            if self.opaque {
                 return;
             }
             match expr {
+                Expr::Num(_)
+                | Expr::BigInt(_)
+                | Expr::Str(_)
+                | Expr::Bool(_)
+                | Expr::Undefined
+                | Expr::Null
+                | Expr::Ident(_)
+                | Expr::Arrow(..) => {}
+                Expr::Raw(_) => {
+                    self.opaque = true;
+                }
                 Expr::Seq(items) => {
                     for it in items {
                         self.scan_expr(it, aliases);
@@ -1919,22 +1985,21 @@ fn collect_non_fresh_numeric_write_bases(
                     self.scan_expr(rhs, aliases);
                     match lhs {
                         AssignTarget::Ident(dst) => {
-                            aliases.remove(dst);
                             if is_plain {
-                                if let Expr::Ident(src) = rhs.as_ref() {
-                                    if !self.assigned_in_loop.contains(src) {
-                                        aliases.insert(dst.clone(), src.clone());
-                                    } else if let Some(mapped) = aliases.get(src).cloned() {
-                                        aliases.insert(dst.clone(), mapped);
-                                    }
-                                }
+                                self.record_alias(dst, rhs, aliases);
+                            } else {
+                                aliases.remove(dst);
                             }
                         }
                         AssignTarget::Member { object, .. } => self.scan_expr(object, aliases),
                         AssignTarget::Index(obj, key) => {
                             self.scan_expr(obj, aliases);
                             self.scan_expr(key, aliases);
-                            if !matches!(key.as_ref(), Expr::Str(_)) {
+                            let is_non_index_str = matches!(
+                                key.as_ref(),
+                                Expr::Str(s) if s.parse::<u32>().is_err()
+                            );
+                            if !is_non_index_str {
                                 if let Some((Expr::Ident(v), "buf")) = static_prop_access(obj) {
                                     if self.loop_fresh_bufs.contains(v) {
                                         return;
@@ -1981,7 +2046,6 @@ fn collect_non_fresh_numeric_write_bases(
                         self.scan_expr(v, aliases);
                     }
                 }
-                _ => {}
             }
         }
     }

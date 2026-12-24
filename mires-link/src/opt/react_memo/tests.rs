@@ -41064,3 +41064,127 @@ fn mutable_box_inlined_node_ref_standard_ops_rc_counts_and_passthrough_read() {
         "BoxRef(State<Rc<u32>>) must flag RcStrongCount and Rc::weak_count while keeping RcDeref memoizable"
     );
 }
+
+#[test]
+fn no_memo_marker_excludes_hook_component_and_strips_marker() {
+    let mut env = HostMutTestEnv::new();
+    let e = FuncBuilder::ENTRY;
+    let marker_encoded = mires_marker_abi::block::Block {
+        slots: 0,
+        text: r#"(void "__mires_react_no_memo_v1")"#.to_owned(),
+    }
+    .encode();
+    let marker_bytes = env.interns.intern_bytes(
+        marker_encoded
+            .strip_prefix(mires_marker_abi::block::PREFIX)
+            .unwrap()
+            .as_bytes(),
+    );
+    let s_marker = env.interns.intern_str("__mires_no_memo_marker");
+
+    let build_hook_comp = |env: &HostMutTestEnv, salt: u64, with_no_memo: bool| {
+        let mut b = FuncBuilder::new(
+            HostMutTestEnv::item_id(salt),
+            HostMutTestEnv::sig(vec![JS_VAL], JS_VAL),
+        );
+        let prop = b.param(JS_VAL, O);
+        if with_no_memo {
+            b.effect(
+                e,
+                OpKind::Call {
+                    callee: RCallee::Direct {
+                        item: HostMutTestEnv::item_id(salt + 1),
+                        link_name: s_marker,
+                    },
+                    args: Vec::new(),
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Host(HostPayload::Block(marker_bytes)),
+                },
+                O,
+            );
+        }
+        let st = HostMutTestEnv::ext(
+            &mut b,
+            salt + 2,
+            env.s_use_state,
+            env.use_state_bytes,
+            vec![prop],
+        );
+        let k_ch = env.const_str(&mut b, env.s_children);
+        let props = HostMutTestEnv::marker(&mut b, salt + 3, env.s_objlit, vec![k_ch, st], JS_VAL);
+        let tag = env.const_str(&mut b, env.s_div);
+        let el = HostMutTestEnv::ext(&mut b, salt + 4, env.s_jsx, env.jsx_bytes, vec![tag, props]);
+        b.terminate(e, RTerm::Return(Some(el)));
+        b.finish()
+    };
+
+    let f_no_memo = build_hook_comp(&env, 96100, true);
+    let f_memo = build_hook_comp(&env, 96200, false);
+
+    let mut table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+    let mut funcs: BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>> = BTreeMap::new();
+    let mut live: BTreeSet<JsName> = BTreeSet::new();
+    let mut items = ItemIndex::new();
+    for (name, id, f) in [
+        ("comp_no_memo", HostMutTestEnv::item_id(96100), f_no_memo),
+        ("comp_memo", HostMutTestEnv::item_id(96200), f_memo),
+    ] {
+        let jn = JsName::from(name);
+        let sig_args = f.sig.arguments.clone();
+        let sig_res = f.sig.result;
+        let vf = f
+            .into_verified::<PreAbi>(&env.interns.types)
+            .unwrap_or_else(|err| panic!("{name} pre-verify: {err:?}"));
+        table.insert(jn.clone(), mk_item(name, id, &env.interns, &[]));
+        funcs.insert(jn.clone(), Ok(vf));
+        live.insert(jn);
+        items.insert(
+            id,
+            crate::lower::js::host::ItemEntry {
+                name: name.to_owned(),
+                params: Some(sig_args.len()),
+                result: Some(sig_res),
+                arguments: sig_args,
+                caller_location: false,
+                caller_location_def: None,
+                is_core: false,
+                is_zst_closure_receiver: false,
+                standard: None,
+            },
+        );
+    }
+    live.insert(JsName::new(mires_jsast::host::extern_import_name(
+        "react/compiler-runtime",
+        "c",
+    )));
+
+    let heap = native_heap_plan();
+    let _out = super::run(&mut table, &mut funcs, &live, &items, &heap);
+
+    let has_c_alloc = |name: &str| {
+        let func = funcs[&JsName::from(name)].as_ref().unwrap();
+        let ins = table[&JsName::from(name)].jir.interns().unwrap();
+        HostMutTestEnv::cache_size_in(func, ins).is_some()
+    };
+    let has_marker = |name: &str| {
+        let func = funcs[&JsName::from(name)].as_ref().unwrap();
+        let ins = table[&JsName::from(name)].jir.interns().unwrap();
+        func.blocks
+            .iter()
+            .flat_map(|blk| blk.all_ops())
+            .any(|op| super::common::is_no_memo_marker_op(op, ins))
+    };
+
+    assert!(
+        !has_c_alloc("comp_no_memo"),
+        "#[component(no_memo)] component MUST NOT receive synthetic c(N) memoization"
+    );
+    assert!(
+        !has_marker("comp_no_memo"),
+        "#[component(no_memo)] marker op MUST be stripped to zero JS bytes"
+    );
+    assert!(
+        has_c_alloc("comp_memo"),
+        "control hook component without no_memo MUST still receive synthetic c(N) memoization"
+    );
+}

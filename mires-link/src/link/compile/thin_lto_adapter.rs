@@ -34,9 +34,9 @@ use super::report::{LaneDisposition, LaneOutcome, LaneRun, OGroup, Passes};
 
 use super::abi_screen::LocalAbiScreener;
 use super::commit::{
-    commit_prepared_items, has_coalesce_uninit_threshold, prepare_apply,
-    sort_lowered_by_work_weight, ApplyCtx, ApplyFlags, CommitAction, CommitItemMeta, CommitSink,
-    DeclineSource, PreparedApply, PreparedCommit,
+    has_coalesce_uninit_threshold, prepare_apply, sort_lowered_by_work_weight, ApplyCtx,
+    ApplyFlags, CommitAction, CommitItemMeta, CommitSink, DeclineSource, PreparedApply,
+    PreparedCommit,
 };
 use super::indexes::build_thin_lto_indexes;
 use super::monolithic::record_applied_passes;
@@ -1127,6 +1127,21 @@ struct ThinLtoBatchCx<'a> {
 }
 
 impl<'a> ThinLtoBatchCx<'a> {
+    fn is_post_o_audited(&self, name: &JsName) -> bool {
+        let group_idx = self.item_to_group.get(name).copied();
+        let pre_abi_name = group_idx
+            .and_then(|g| self.miss_groups[g].abi.plan())
+            .and_then(|plan| plan.clones().get(name))
+            .unwrap_or(name);
+        let heap = group_idx
+            .and_then(|g| self.group_heaps[g].as_ref())
+            .unwrap_or(self.env.heap);
+        let skip_soa = heap.skips_hook(self.table.get(name));
+        self.env.flat_fields.is_item_audited(pre_abi_name)
+            && self.env.flat_i64_array.is_item_audited(pre_abi_name)
+            && (skip_soa || self.soa.is_item_audited(name))
+    }
+
     fn new(
         input: crate::link::thin_lto::stage2::ThinLtoLowerBatchInput<'a>,
     ) -> (
@@ -1489,7 +1504,8 @@ impl<'a> ThinLtoBatchCx<'a> {
             for (idx, row, item_retry) in results {
                 if let Some(&g_idx) = self.item_to_group.get(&row.name) {
                     if self.miss_groups[g_idx].abi.is_speculative()
-                        && (row.result.is_err() || item_retry)
+                        && (item_retry
+                            || (row.result.is_err() && self.is_post_o_audited(&row.name)))
                     {
                         failed_groups.insert(g_idx);
                     }
@@ -2443,13 +2459,24 @@ impl InstallableBatch {
                 declined_items: BTreeSet::new(),
                 item_witnesses: BTreeMap::new(),
             };
-            commit_prepared_items(
+            let unaudited_post_o: BTreeSet<JsName> = ordered_commits
+                .iter()
+                .filter_map(|c| {
+                    matches!(c.commit.action, CommitAction::Declined(_))
+                        .then_some(&c.commit.name)
+                        .filter(|name| !cx.is_post_o_audited(name))
+                        .cloned()
+                })
+                .collect();
+            super::commit::commit_prepared_items_with_post_o_filter(
                 cx.dcx,
                 cx.table,
                 ordered_commits
                     .into_iter()
                     .map(|c| (c.commit, c.cached_item)),
                 &mut sink,
+                Some(cx.env.opts),
+                |name| unaudited_post_o.contains(name),
             );
 
             if !cx.soa.is_empty() {

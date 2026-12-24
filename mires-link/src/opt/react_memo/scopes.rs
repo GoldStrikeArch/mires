@@ -210,6 +210,72 @@ pub(super) fn strip_unused_c0_anchors(
     touched
 }
 
+/// Strips compile-time `#[component(no_memo)]` opt-out markers from `facts.no_memo_fns` so zero
+/// marker JS bytes remain in optimized output.
+pub(super) fn strip_no_memo_markers(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &mut BTreeMap<JsName, Result<VerifiedFunc<PreAbi>, Decline>>,
+    facts: &ProgramReactFacts,
+) -> BTreeSet<JsName> {
+    let mut touched = BTreeSet::new();
+    for fn_name in &facts.no_memo_fns {
+        let Some(interns) = table.get(fn_name).and_then(|it| it.jir.interns()) else {
+            continue;
+        };
+        let Some(Ok(func_mut)) = funcs.get_mut(fn_name) else {
+            continue;
+        };
+        let outcome = try_run_plan_with_interns(
+            func_mut,
+            interns,
+            |func| {
+                let mut sites: Vec<(RBlockId, usize)> = Vec::new();
+                for (bi, blk) in func.blocks.iter_enumerated() {
+                    for (oi, op) in blk.plain_ops.iter().enumerate() {
+                        if super::common::is_no_memo_marker_op(op, interns) {
+                            sites.push((bi, oi));
+                        }
+                    }
+                }
+                if sites.is_empty() {
+                    Decision::Skip(())
+                } else {
+                    Decision::Rewrite(sites)
+                }
+            },
+            |candidate, sites| {
+                // Remove in reverse op index order per block so removals never shift earlier indices.
+                for (bi, oi) in sites.into_iter().rev() {
+                    let op = &mut candidate.blocks[bi].plain_ops[oi];
+                    if let Some(res) = op.result {
+                        let width = interns
+                            .types
+                            .get(candidate.values[res].ty)
+                            .and_then(|d| d.layout.size())
+                            .and_then(|s| u8::try_from(s).ok())
+                            .and_then(mires_object::jir::types::IntWidth::from_bytes)
+                            .unwrap_or(mires_object::jir::types::IntWidth::W32);
+                        op.kind = OpKind::Const(ConstTree::Scalar { bits: 0, width });
+                    } else {
+                        candidate.blocks[bi].plain_ops.remove(oi);
+                    }
+                }
+                (
+                    (),
+                    Evidence::StructuralOnly(
+                        "strip React #[component(no_memo)] opt-out marker; structural SSA transformation",
+                    ),
+                )
+            },
+        );
+        if let TxOutcome::Committed { func: updated, .. } = outcome {
+            *func_mut = updated;
+            touched.insert(fn_name.clone());
+        }
+    }
+    touched
+}
+
 /// Anchor for reactive scope planning: either an explicit `c(0)` placeholder emitted by
 /// `#[component]`, a synthetic entry-block anchor for a non-recursive function that
 /// unconditionally calls React hooks and produces JSX, or a synthetic entry-block anchor for a
@@ -260,12 +326,16 @@ fn memoize_c0_components_impl(
     let mut targets: Vec<(JsName, ScopeAnchor)> = facts
         .c0_anchors
         .iter()
+        .filter(|(n, _)| !facts.no_memo_fns.contains(*n))
         .map(|(n, &a)| (n.clone(), ScopeAnchor::C0(a)))
         .collect();
     if live.contains(&c_import) {
         let mut target_set: BTreeSet<JsName> = targets.iter().map(|(n, _)| n.clone()).collect();
         for fn_name in &facts.unconditional_custom_hooks {
-            if target_set.contains(fn_name) || !facts.produces_jsx.contains(fn_name) {
+            if target_set.contains(fn_name)
+                || facts.no_memo_fns.contains(fn_name)
+                || !facts.produces_jsx.contains(fn_name)
+            {
                 continue;
             }
             let (Some(Ok(func)), Some(interns)) = (
@@ -2068,7 +2138,8 @@ fn collect_registered_hookless_component_targets(
         let Some(target) = chain.last() else {
             continue;
         };
-        if picked.contains(target)
+        if chain.iter().any(|m| facts.no_memo_fns.contains(m))
+            || picked.contains(target)
             || already_targeted.contains(target)
             || facts.c0_anchors.contains_key(target)
             || facts.unconditional_custom_hooks.contains(target)

@@ -1837,6 +1837,9 @@ fn classify_audit_std_op(std_op: StandardOperation) -> SoaStdOpAudit {
         | S::VecAppend
         | S::CellSwap
         | S::SliceCopyFromSlice
+        | S::ManagedDealloc
+        | S::DropInPlace
+        | S::NoAllocShimMarker
         | S::RcStrongCount
         | S::RcGetMut
         | S::RcMakeMut

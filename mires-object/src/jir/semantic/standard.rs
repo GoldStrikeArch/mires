@@ -517,6 +517,12 @@ pub enum StandardOperation {
     VecAppend,
     /// `core::slice::<impl [T]>::copy_from_slice`.
     SliceCopyFromSlice,
+    /// `<Global | &Global as alloc::alloc::ManagedDealloc>::deallocate_managed`.
+    ManagedDealloc,
+    /// `core::ptr::drop_in_place` (`LangItem::DropInPlace`) call site.
+    DropInPlace,
+    /// rustc empty allocator-shim stability marker (`NO_ALLOC_SHIM_IS_UNSTABLE`).
+    NoAllocShimMarker,
 }
 
 /// Intrinsics lowered natively by `mires-link` in every profile without ever calling their

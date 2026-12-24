@@ -15,7 +15,7 @@ pub mod verify;
 mod tests;
 
 /// Wire schema version for the serialized JIR types.
-pub const JIR_SCHEMA: u16 = 42;
+pub const JIR_SCHEMA: u16 = 43;
 
 use serde::{Deserialize, Serialize};
 

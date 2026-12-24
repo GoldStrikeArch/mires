@@ -212,6 +212,8 @@ pub enum WellKnownAdt {
     PanicInfo,
     TwoWaySearcher,
     RawVec,
+    /// `alloc::raw_vec::{RawVecInner, Cap}` internal backing-buffer metadata structs.
+    RawVecInner,
 }
 
 /// Representation candidate tags valid exclusively on [`AdtKind::Struct`].

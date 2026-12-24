@@ -396,7 +396,10 @@ impl InterceptedOpPolicy {
             | S::CellSwap
             | S::SliceCopyFromSlice
             | S::PartialOrdLt
-            | S::ZipNew => OpInterception::Ordinary,
+            | S::ZipNew
+            | S::ManagedDealloc
+            | S::DropInPlace
+            | S::NoAllocShimMarker => OpInterception::Ordinary,
 
             S::RcNew
             | S::RcClone

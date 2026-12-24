@@ -510,7 +510,7 @@ impl SoaLayout {
 }
 
 /// Whole-program SoA transformation plan.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct SoaPlan {
     pub(super) layouts: BTreeMap<TypeId, SoaLayout>,
     /// Peeled `TypeId`s of every nested flat struct/tuple flattened inside any selected layout.
@@ -518,7 +518,20 @@ pub struct SoaPlan {
     /// Internal `Box<[T], Global>` drop-glue and pure dealloc-only `Drop::drop` functions for
     /// committed SoA element types, lowered to empty no-op functions.
     pub(super) noop_drop_fns: BTreeSet<JsName>,
+    /// Post-Phase-O live item set audited when producing `layouts` (`None` when `layouts` is empty
+    /// or constructed directly by unit tests).
+    pub(super) audited_live: Option<BTreeSet<JsName>>,
 }
+
+impl PartialEq for SoaPlan {
+    fn eq(&self, other: &Self) -> bool {
+        self.layouts == other.layouts
+            && self.sub_agg_types == other.sub_agg_types
+            && self.noop_drop_fns == other.noop_drop_fns
+    }
+}
+
+impl Eq for SoaPlan {}
 
 impl SoaPlan {
     #[cfg(test)]
@@ -538,7 +551,19 @@ impl SoaPlan {
             layouts,
             sub_agg_types,
             noop_drop_fns,
+            audited_live: None,
         }
+    }
+
+    /// Whether `name` was included in the post-Phase-O audited live set for this plan (always
+    /// `true` when the plan is empty or has no restricted post-O audited set).
+    #[inline]
+    pub fn is_item_audited(&self, name: &JsName) -> bool {
+        self.layouts.is_empty()
+            || self
+                .audited_live
+                .as_ref()
+                .is_none_or(|live| live.contains(name))
     }
 
     pub fn is_noop_drop_fn(&self, name: &JsName) -> bool {
@@ -786,5 +811,9 @@ pub fn plan_with_pod_flat<F: std::borrow::Borrow<Func>, V: ReprBodyAudit>(
         return SoaPlan::default();
     }
 
-    assign_soa_layouts(table, state.candidates, state.noop_drop_fns)
+    let mut plan = assign_soa_layouts(table, state.candidates, state.noop_drop_fns);
+    if !plan.layouts.is_empty() {
+        plan.audited_live = Some(effective_live);
+    }
+    plan
 }

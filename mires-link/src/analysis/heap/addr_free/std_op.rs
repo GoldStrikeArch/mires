@@ -142,8 +142,11 @@ pub(crate) const fn std_op_addr_free_arg_mode(
             }
         }
 
-        // Swaps two `Vec` headers (or appends/swaps cells) in place without observing header addresses.
-        S::VecMemSwap | S::VecAppend | S::CellSwap => {
+        // Appends one `Vec` into another without observing the `Vec` header addresses.
+        // (`Cell::swap` and `mem::swap(&mut Vec, &mut Vec)` fall back to stdlib `ptr::swap` /
+        // `ub_checks::maybe_is_nonoverlapping` whenever not intercepted—including in `dev` mode—
+        // which compares the byte addresses of both arguments, so they must remain `MayObserveOrEscape`.)
+        S::VecAppend => {
             if arg_idx <= 1 {
                 M::NoAddrNoRet
             } else {
@@ -432,7 +435,12 @@ pub(crate) const fn std_op_addr_free_arg_mode(
         | S::SliceCmp
         | S::PtrSwapNonOverlapping
         | S::PartialOrdLt
-        | S::ZipNew => M::MayObserveOrEscape,
+        | S::ZipNew
+        | S::CellSwap
+        | S::VecMemSwap
+        | S::ManagedDealloc
+        | S::DropInPlace
+        | S::NoAllocShimMarker => M::MayObserveOrEscape,
         S::BoxDrop | S::RefCellReplace => {
             if arg_idx == 0 {
                 M::NoAddrNoRet

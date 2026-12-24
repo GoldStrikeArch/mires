@@ -208,6 +208,37 @@ pub(super) fn commit_prepared_items<S: CommitSink>(
     items: impl IntoIterator<Item = (PreparedCommit, S::Extra)>,
     sink: &mut S,
 ) {
+    commit_prepared_items_with_post_o_filter(dcx, table, items, sink, None, |_| false);
+}
+
+/// Like [`commit_prepared_items`], but when a declined item was excluded from post-Phase-O
+/// whole-program layout analysis (`is_unaudited_post_o(name)` — e.g. a function inlined away in
+/// Phase O or an intercepted hook fallback body), verifies post-lowering JS reachability from
+/// `opts.roots()` over the installed `table`:
+/// - if the item is provably unreachable in the final lowered JS call graph, suppresses the hard
+///   link error (it will never be emitted);
+/// - if the item IS reachable (or no root seeds exist), fails closed and emits the hard link error.
+pub(super) fn commit_prepared_items_with_post_o_filter<S: CommitSink>(
+    dcx: &Sink,
+    table: &mut BTreeMap<JsName, LinkItem>,
+    items: impl IntoIterator<Item = (PreparedCommit, S::Extra)>,
+    sink: &mut S,
+    opts: Option<&Opts>,
+    is_unaudited_post_o: impl Fn(&JsName) -> bool,
+) {
+    struct TableRefPolicy<'a>(&'a BTreeMap<JsName, LinkItem>);
+    impl crate::analysis::reach::ReachPolicy<JsName> for TableRefPolicy<'_> {
+        fn expand(&mut self, node: &JsName, enqueue: &mut dyn FnMut(JsName)) {
+            if let Some(item) = self.0.get(node) {
+                for r in &item.refs {
+                    if self.0.contains_key(r) {
+                        enqueue(r.clone());
+                    }
+                }
+            }
+        }
+    }
+
     let mut declined_diags: BTreeMap<JsName, Decline> = BTreeMap::new();
     for (prepared, extra) in items {
         sink.observe_stats(&prepared.stats);
@@ -239,8 +270,29 @@ pub(super) fn commit_prepared_items<S: CommitSink>(
             }
         }
     }
-    // JIR is the only lowering lane: any offered item that fails to lower is a hard link error.
+    if declined_diags.is_empty() {
+        return;
+    }
+    let final_live: Option<BTreeSet<JsName>> = opts.and_then(|o| {
+        if !declined_diags.keys().any(&is_unaudited_post_o) {
+            return None;
+        }
+        let seeds = crate::analysis::reach::root_seeds(table, o.roots(), true);
+        if seeds.is_empty() {
+            return None;
+        }
+        Some(crate::analysis::reach::walk_reachable(
+            seeds,
+            &mut TableRefPolicy(table),
+        ))
+    });
+    // JIR is the only lowering lane: any reachable (or audited) item that fails to lower is a
+    // hard link error. Only proven-unreachable post-Phase-O dead items may be skipped.
     for (name, decline) in &declined_diags {
+        if is_unaudited_post_o(name) && final_live.as_ref().is_some_and(|live| !live.contains(name))
+        {
+            continue;
+        }
         emit_lowering_declined_diag(dcx, name, Some(decline), table.get(name), Some(&*table));
     }
 }

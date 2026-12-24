@@ -1913,3 +1913,39 @@ fn does_not_hoist_vec_buf_across_nv_reserve_or_mutating_call_on_fresh_vec() {
         "e.buf MUST NOT hoist across nv_grow_u32 inside try block:\n{t_js}"
     );
 }
+
+#[test]
+fn hoist_does_not_hoist_indexed_read_across_write_inside_labeled_stmt() {
+    let mut body = vec![
+        Stmt::LoopForever(vec![
+            jsast::assign_stmt(
+                AssignTarget::ident("x"),
+                jsast::index(jsast::id("k"), jsast::num(0.0)),
+            ),
+            jsast::if_(
+                jsast::binary(BinOp::StrictEq, jsast::id("x"), jsast::num(0.0)),
+                vec![Stmt::Break(None)],
+            ),
+            Stmt::Labeled(
+                "a".to_owned(),
+                Box::new(Stmt::Block(vec![
+                    jsast::assign_stmt(
+                        AssignTarget::index(jsast::id("k"), jsast::num(0.0)),
+                        jsast::binary(BinOp::Sub, jsast::id("x"), jsast::num(1.0)),
+                    ),
+                    Stmt::Break(Some("a".to_owned())),
+                ])),
+            ),
+        ]),
+        Stmt::Return(Some(jsast::id("x"))),
+    ];
+    let mut locals: HashSet<String> = ["k", "x"].into_iter().map(str::to_owned).collect();
+    let mut extra = Vec::new();
+    hoist_loop_invariant_props(&mut body, &mut locals, &mut extra, &HashSet::new(), None);
+    let js = jsast::stmt_to_string(&jsast::function("slab_rev", vec!["k".into()], body));
+    let loop_pos = js.find("for (;;)").expect("loop");
+    assert!(
+        !js[..loop_pos].contains("k[0]"),
+        "k[0] MUST NOT hoist when mutated inside a Stmt::Labeled block:\n{js}"
+    );
+}

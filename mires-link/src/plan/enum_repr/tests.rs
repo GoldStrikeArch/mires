@@ -9965,3 +9965,190 @@ fn tagged_int_allows_offered_typed_alloc_and_vec_drop_but_fails_closed_on_user_c
         "SMI u32 fields must stay fail-closed on TypedAlloc fallback PodUnbyteView"
     );
 }
+
+#[test]
+fn fieldless_enum_classified_as_int_tag_in_pass_a_prevents_mismatched_typeof_union() {
+    use mires_object::jir::semantic::{Local, LocalRole};
+
+    let mut interns = Interns::default();
+    let s_done = interns.intern_str("Done");
+    let s_has_more = interns.intern_str("HasMoreOutput");
+    let s_failed = interns.intern_str("Failed");
+    let s_ok = interns.intern_str("Ok");
+    let s_err = interns.intern_str("Err");
+    let s_f0 = interns.intern_str("_0");
+
+    let t_unit = TypeId(1);
+    let t_u32 = TypeId(2);
+    let t_status = TypeId(3);
+    let t_res = TypeId(4);
+
+    let mut status_js = base_facts(t_status);
+    status_js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: true });
+    let status_d = TypeDescriptor {
+        id: t_status,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 901,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Enum {
+                variants: IndexVec::from(vec![
+                    VariantDescriptor {
+                        name: s_done,
+                        fields: IndexVec::new(),
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: s_has_more,
+                        fields: IndexVec::new(),
+                        logical_discr: 1,
+                    },
+                    VariantDescriptor {
+                        name: s_failed,
+                        fields: IndexVec::new(),
+                        logical_discr: 2,
+                    },
+                ]),
+                tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                result_ok_variant: None,
+                tag_key: None,
+                meta: EnumMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(1, std::num::NonZeroU64::new(1).unwrap()),
+        js: status_js,
+    };
+
+    let mut res_js = base_facts(t_res);
+    res_js.is_indirect = true;
+    res_js.needs_clone = true;
+    res_js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+    let res_d = TypeDescriptor {
+        id: t_res,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 902,
+            },
+            args: vec![t_status, t_u32],
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Enum {
+                variants: IndexVec::from(vec![
+                    VariantDescriptor {
+                        name: s_ok,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: t_status,
+                            offset: 4,
+                        }]),
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: s_err,
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Name(s_f0),
+                            ty: t_u32,
+                            offset: 4,
+                        }]),
+                        logical_discr: 1,
+                    },
+                ]),
+                tag_layout: EnumTagLayout::Direct(IntWidth::W8),
+                result_ok_variant: Some(VariantIdx(0)),
+                tag_key: None,
+                meta: EnumMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: res_js,
+    };
+
+    for d in [unit_desc(t_unit), u32_desc(t_u32), status_d, res_d] {
+        interns.intern_type(d);
+    }
+    let shared = Arc::new(interns);
+    let f_name = JsName::new("driver_fieldless_typeof".to_owned());
+    let f_id = ItemId {
+        definition: DefinitionId {
+            crate_id: 1,
+            local_hash: 903,
+        },
+        instantiation: 0,
+    };
+    let f_body = Body::Function(FnBody {
+        item: f_id,
+        locals: IndexVec::from(vec![
+            Local {
+                role: LocalRole::Return,
+                ty: t_unit,
+            },
+            Local {
+                role: LocalRole::Argument,
+                ty: t_res,
+            },
+        ]),
+        blocks: IndexVec::from(vec![BasicBlock {
+            cleanup: false,
+            statements: Vec::new(),
+            terminator: Terminator::Return,
+        }]),
+        semantic: BodySemantic::Ordinary,
+        signature: Signature {
+            arguments: vec![t_res],
+            result: t_unit,
+            abi: AbiSignature::default(),
+        },
+    });
+    let f_item = LinkItem {
+        name: f_name.clone(),
+        kind: ItemKind::Fn,
+        js: String::new(),
+        refs: BTreeSet::new(),
+        zombies: Vec::new(),
+        linkage: Linkage::internal(),
+        debug_path: "driver_fieldless_typeof".to_owned(),
+        crate_name: "test".to_owned(),
+        synthesized: None,
+        map: ItemMap::default(),
+        dts: None,
+        optimization: Default::default(),
+        allocator_provider: Default::default(),
+        jir: LinkJir::from_decoded(
+            mires_object::jir::summary::ItemSummary::synthetic_available(
+                f_name.clone(),
+                Some(f_id),
+            ),
+            f_body,
+            mires_object::jir::origin::OriginTable::empty(StrId(0)),
+            shared,
+        ),
+    };
+    let mut table = BTreeMap::new();
+    table.insert(f_name.clone(), f_item);
+    let reachable = vec![f_name];
+    let opts = Opts::default()
+        .with_optimized()
+        .with_profile(Some(Profile::ReleaseSpeed));
+
+    let plan = specialize_table(&mut table, &reachable, &reachable, &BTreeSet::new(), &opts);
+    assert_eq!(
+        plan.decisions.get(&t_status),
+        Some(&SpecializedEnumRepr::IntTag { fieldless: true }),
+        "fieldless enum must be classified as IntTag in Pass A"
+    );
+    assert!(
+        !matches!(
+            plan.decisions.get(&t_res),
+            Some(SpecializedEnumRepr::TypeofUnion(_))
+        ),
+        "Result<FieldlessEnum, u32> must NEVER select mismatched TypeofUnion([String, Number]): got {:?}",
+        plan.decisions.get(&t_res)
+    );
+}

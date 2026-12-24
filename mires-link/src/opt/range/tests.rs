@@ -9523,3 +9523,149 @@ fn check_dirty_inlined_dominated_sub1_bounds_elides_across_element_write_intrins
         assert_eq!(asserts(&func), 2);
     }
 }
+
+#[test]
+fn unsigned_shr_with_untracked_signed_shift_amount_does_not_collapse_phi_to_bottom() {
+    let mut tbl = table();
+    let u64_ty = TypeId(50);
+    let i32_ty = TypeId(51);
+    let bool_ty = TypeId(52);
+    let sized = LayoutFacts::unknown(true);
+    let mk_int = |id: TypeId, signed: bool, width: IntWidth| {
+        let mut js = JsFacts::plain(id);
+        js.shape = JsShape::Int(IntFacts { signed, width });
+        TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Integer { signed, width },
+            layout: sized,
+            js,
+        }
+    };
+    tbl.insert(mk_int(u64_ty, false, IntWidth::W64));
+    tbl.insert(mk_int(i32_ty, true, IntWidth::W32));
+    tbl.insert(TypeDescriptor {
+        id: bool_ty,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: sized,
+        js: JsFacts::plain(bool_ty),
+    });
+
+    let mut b = builder();
+    let entry = FuncBuilder::ENTRY;
+    let bb_zero = b.block();
+    let bb_shift = b.block();
+    let bb_merge = b.block();
+
+    let mant = b.param(u64_ty, NO_ORIGIN);
+    let shift = b.param(i32_ty, NO_ORIGIN);
+    let flag = b.param(bool_ty, NO_ORIGIN);
+    b.terminate(
+        entry,
+        RTerm::Switch {
+            scrut: flag,
+            scrut_ty: bool_ty,
+            cases: vec![SwitchCase {
+                value: 0,
+                target: BlockTarget::new(bb_zero, Vec::new()),
+            }],
+            default: BlockTarget::new(bb_shift, Vec::new()),
+        },
+    );
+
+    let zero64 = b.op(
+        bb_zero,
+        OpKind::Const(ConstTree::Scalar {
+            bits: 0,
+            width: IntWidth::W64,
+        }),
+        u64_ty,
+        NO_ORIGIN,
+    );
+    b.terminate(
+        bb_zero,
+        RTerm::Goto(BlockTarget::new(bb_merge, vec![zero64])),
+    );
+
+    // `u64 >> i32` (untracked signed RHS in unsigned interval domain).
+    let shifted = b.op(
+        bb_shift,
+        OpKind::Binary {
+            op: BinaryOp::Shr,
+            l: mant,
+            r: shift,
+            ty: u64_ty,
+        },
+        u64_ty,
+        NO_ORIGIN,
+    );
+    b.terminate(
+        bb_shift,
+        RTerm::Goto(BlockTarget::new(bb_merge, vec![shifted])),
+    );
+
+    let merged = b.block_param(bb_merge, u64_ty, NO_ORIGIN);
+    let one64 = b.op(
+        bb_merge,
+        OpKind::Const(ConstTree::Scalar {
+            bits: 1,
+            width: IntWidth::W64,
+        }),
+        u64_ty,
+        NO_ORIGIN,
+    );
+    let zero64_m = b.op(
+        bb_merge,
+        OpKind::Const(ConstTree::Scalar {
+            bits: 0,
+            width: IntWidth::W64,
+        }),
+        u64_ty,
+        NO_ORIGIN,
+    );
+    let lsb = b.op(
+        bb_merge,
+        OpKind::Binary {
+            op: BinaryOp::BitAnd,
+            l: merged,
+            r: one64,
+            ty: u64_ty,
+        },
+        u64_ty,
+        NO_ORIGIN,
+    );
+    let is_odd = b.op(
+        bb_merge,
+        OpKind::Binary {
+            op: BinaryOp::Ne,
+            l: lsb,
+            r: zero64_m,
+            ty: u64_ty,
+        },
+        bool_ty,
+        NO_ORIGIN,
+    );
+    let ret_u32 = b.op(
+        bb_merge,
+        OpKind::Cast {
+            kind: CastKind::IntToInt,
+            v: is_odd,
+            from: bool_ty,
+            to: U32,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    b.terminate(bb_merge, RTerm::Return(Some(ret_u32)));
+
+    let mut func = finished(b);
+    func.verify(&tbl).expect("pre-range verifies");
+    let mut witnesses = WitnessBatch::new();
+    let stats = run(&mut func, &tbl, &mut witnesses);
+    func.verify(&tbl).expect("post-range verifies");
+    assert_eq!(
+        stats.comparisons_folded, 0,
+        "u64 >> i32 must yield top (not bottom) so downstream `(phi & 1) != 0` is NEVER folded to false"
+    );
+}

@@ -21,7 +21,7 @@ pub use crate::events::{
     SyntheticEvent,
 };
 pub use crate::hooks::{make_state_init_thunk, use_state_with_thunk, StateInitThunk};
-pub use crate::memo_cache::{memo_sentinel, MemoCache};
+pub use crate::memo_cache::{mark_no_memo, memo_sentinel, MemoCache};
 #[cfg(feature = "ssr")]
 pub use crate::ssr::{
     escape_html_str, ssr_add, ssr_attr_bool, ssr_attr_data_aria, ssr_attr_normal, ssr_attr_style,

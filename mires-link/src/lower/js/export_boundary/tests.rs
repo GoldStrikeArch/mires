@@ -1235,11 +1235,17 @@ fn run_node_script(script: &str) {
          {script}\n",
         serde_json::to_string(&shim_path().display().to_string()).expect("path json"),
     );
-    let out = Command::new("node")
-        .arg("-e")
-        .arg(&full)
-        .output()
+    let mut child = Command::new("node")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .expect("node executable must be available");
+    std::io::Write::write_all(child.stdin.as_mut().expect("piped stdin"), full.as_bytes())
+        .expect("write node script");
+    let out = child
+        .wait_with_output()
+        .expect("node executable must finish");
     assert!(
         out.status.success(),
         "node failed:\n--- script ---\n{script}\n--- stdout ---\n{}\n--- stderr ---\n{}",

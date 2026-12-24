@@ -23,7 +23,8 @@ use self::analyze::{
 #[cfg(feature = "ssr")]
 use self::emit::SsrPlan;
 use self::emit::{
-    emit_props_support, emit_ssa_memo_anchor_tokens, emit_zero_param_support, ComponentEmitCtx,
+    emit_no_memo_marker_tokens, emit_props_support, emit_ssa_memo_anchor_tokens,
+    emit_zero_param_support, ComponentEmitCtx,
 };
 use self::export::{
     build_js_export_attr, emit_export_props_wrapper, emit_zero_param_export_body, ExportWrapperCtx,
@@ -149,6 +150,7 @@ pub(crate) fn expand_component(attr: TokenStream, item: TokenStream) -> syn::Res
             #[cfg(feature = "ssr")]
             ssr: ssr_plan.as_ref(),
             standalone_fiber_anchor: !parsed_attr.no_memo && is_flattened,
+            no_memo: parsed_attr.no_memo,
             force_react: parsed_attr.explicit_react(),
             export_props_ident: (parsed_attr.is_exported() && has_declared_params)
                 .then(|| format_ident!("{display_name}Props")),
@@ -165,7 +167,11 @@ pub(crate) fn expand_component(attr: TokenStream, item: TokenStream) -> syn::Res
         };
     }
 
-    if parsed_attr.is_exported() && params.is_empty() && !parsed_attr.no_memo {
+    if parsed_attr.no_memo {
+        let marker_tokens = emit_no_memo_marker_tokens();
+        let marker_stmt: syn::Stmt = syn::parse_quote! { #marker_tokens };
+        item_fn.block.stmts.insert(0, marker_stmt);
+    } else if parsed_attr.is_exported() && params.is_empty() {
         if parsed_attr.uses_island_dispatch() {
             let export_stmt = emit_zero_param_export_body(
                 &item_fn.sig.ident,
@@ -179,7 +185,7 @@ pub(crate) fn expand_component(attr: TokenStream, item: TokenStream) -> syn::Res
             let anchor_stmt: syn::Stmt = syn::parse_quote! { #anchor_tokens };
             item_fn.block.stmts.insert(0, anchor_stmt);
         }
-    } else if !parsed_attr.no_memo && !is_flattened {
+    } else if !is_flattened {
         let anchor_tokens = emit_ssa_memo_anchor_tokens();
         let anchor_stmt: syn::Stmt = syn::parse_quote! { #anchor_tokens };
         item_fn.block.stmts.insert(0, anchor_stmt);

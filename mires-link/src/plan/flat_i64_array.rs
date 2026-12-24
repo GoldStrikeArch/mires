@@ -65,15 +65,40 @@ pub struct FlatI64ArrayInfo {
 }
 
 /// Whole-program plan of `[u64; N]` / `[i64; N]` types lowered as interleaved `Int32Array(2 * N)`.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct FlatI64ArrayPlan {
     infos: BTreeMap<TypeId, FlatI64ArrayInfo>,
+    /// Post-Phase-O live item set audited when producing `infos` (`None` when `infos` is empty
+    /// or constructed directly by unit tests).
+    audited_live: Option<BTreeSet<JsName>>,
 }
+
+impl PartialEq for FlatI64ArrayPlan {
+    fn eq(&self, other: &Self) -> bool {
+        self.infos == other.infos
+    }
+}
+
+impl Eq for FlatI64ArrayPlan {}
 
 impl FlatI64ArrayPlan {
     #[cfg(test)]
     pub(crate) fn from_infos(infos: BTreeMap<TypeId, FlatI64ArrayInfo>) -> Self {
-        Self { infos }
+        Self {
+            infos,
+            audited_live: None,
+        }
+    }
+
+    /// Whether `name` was included in the post-Phase-O audited live set for this plan (always
+    /// `true` when the plan is empty or has no restricted post-O audited set).
+    #[inline]
+    pub fn is_item_audited(&self, name: &JsName) -> bool {
+        self.infos.is_empty()
+            || self
+                .audited_live
+                .as_ref()
+                .is_none_or(|live| live.contains(name))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -243,7 +268,11 @@ impl FlatI64ArrayPlan {
                 );
             }
         }
-        Self { infos: candidates }
+        let audited_live = (!candidates.is_empty()).then(|| live.clone());
+        Self {
+            infos: candidates,
+            audited_live,
+        }
     }
 }
 

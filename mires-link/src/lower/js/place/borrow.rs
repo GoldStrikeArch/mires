@@ -3243,6 +3243,173 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
+
+        // Regression (`hashbrown` Phase-C GVN CSE): a single shared `&item.bbox` borrow used by
+        // BOTH a local `Deref` (reading `.min_x`) AND an escaping `Call` (`bbox_intersects`) MUST
+        // materialize cleanly once without `walk.rs` misreading the snapshot as a prefixed parent.
+        let mixed_id = ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash: 14,
+            },
+            instantiation: 0,
+        };
+        let mixed_sig = Signature {
+            arguments: vec![ref_item, ref_bbox],
+            result: f64_ty,
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+        };
+        let mut bx = FuncBuilder::new(mixed_id, mixed_sig.clone());
+        let mx_item = bx.param(ref_item, OriginId(0));
+        let mx_other = bx.param(ref_bbox, OriginId(0));
+        let mx_sub = bx.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Value(mx_item),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: bbox_ty,
+                    },
+                ],
+                mutable: false,
+            },
+            ref_bbox,
+            OriginId(0),
+        );
+        let mx_deref = bx.op(
+            FuncBuilder::ENTRY,
+            OpKind::Deref(mx_sub),
+            bbox_ty,
+            OriginId(0),
+        );
+        let mx_min_x = bx.op(
+            FuncBuilder::ENTRY,
+            OpKind::Field {
+                base: mx_deref,
+                variant: None,
+                field: 0,
+            },
+            f64_ty,
+            OriginId(0),
+        );
+        let mx_hit = bx.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: RCallee::Direct {
+                    item: intersects_id,
+                    link_name: s_intersects,
+                },
+                args: vec![mx_sub, mx_other],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+            },
+            bool_ty,
+            OriginId(0),
+        );
+        let mx_bb_t = bx.block();
+        let mx_bb_f = bx.block();
+        let mx_ten = bx.op(
+            mx_bb_t,
+            OpKind::Const(mires_object::jir::semantic::ConstTree::Scalar {
+                bits: u128::from(10.0_f64.to_bits()),
+                width: mires_object::jir::types::IntWidth::W64,
+            }),
+            f64_ty,
+            OriginId(0),
+        );
+        let mx_sum = bx.op(
+            mx_bb_t,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: mx_min_x,
+                r: mx_ten,
+                ty: f64_ty,
+            },
+            f64_ty,
+            OriginId(0),
+        );
+        bx.terminate(mx_bb_t, RTerm::Return(Some(mx_sum)));
+        bx.terminate(mx_bb_f, RTerm::Return(Some(mx_min_x)));
+        bx.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Switch {
+                scrut: mx_hit,
+                scrut_ty: bool_ty,
+                cases: vec![SwitchCase {
+                    value: 1,
+                    target: BlockTarget {
+                        block: mx_bb_t,
+                        args: Vec::new(),
+                    },
+                }],
+                default: BlockTarget {
+                    block: mx_bb_f,
+                    args: Vec::new(),
+                },
+            },
+        );
+        let fn_mixed = bx.finish();
+        let mixed_name = JsName::new("eval_mixed_cse".to_owned());
+        let mixed_summary = ItemSummary::synthetic_available(mixed_name.clone(), Some(mixed_id))
+            .with_kind(ItemKind::Fn)
+            .with_linkage(crate::item::Linkage::internal());
+        let mixed_body = Body::Function(FnBody {
+            item: mixed_id,
+            signature: mixed_sig,
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
+            semantic: BodySemantic::Ordinary,
+        });
+        let mixed_verified = fn_mixed
+            .into_verified::<mires_jir_ssa::repr::PreAbi>(&interns_arc.types)
+            .expect("verified mixed func")
+            .into_abi_rewritten_unchanged();
+        let mixed_input = LowerInput {
+            name: &mixed_name,
+            summary: &mixed_summary,
+            body: crate::item::BodyRef::Decoded(&mixed_body),
+            origins: Some(&origins),
+            origin_object: None,
+            interns: &interns_arc,
+            table: &interns_arc.types,
+            opts: &opts,
+            plans: &plans,
+            call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+            str_repr: crate::lower::StrWireRepr::Bytes,
+            ascii: None,
+        };
+        let mixed_lowered = lower_func_final_verified(
+            &mixed_input,
+            &mixed_verified,
+            FinalPhase {
+                abi: None,
+                bigints: None,
+            },
+        )
+        .expect("mixed local Deref + escaping Call on shared FlatFieldsSub must lower cleanly");
+        crate::lower::js::verify_ast::verify_decl(
+            &mixed_lowered.item.decl,
+            &crate::lower::js::verify_ast::VerifyConfig::default(),
+        )
+        .expect("mixed lowered JS AST verifies");
+        let mixed_js = jsast::stmt_to_string(&mixed_lowered.item.decl);
+        let mixed_script = format!(
+            "{all_js}\n{mixed_js}\n\
+             const item = {{ bbox$min_x: 3.5, bbox$min_y: 4.25, id: 7 }};\n\
+             if (eval_mixed_cse(item, {{ min_x: 10.0, min_y: 20.0 }}) !== 13.5) throw new Error('hit');\n\
+             if (eval_mixed_cse(item, {{ min_x: 1.0, min_y: 2.0 }}) !== 3.5) throw new Error('miss');\n"
+        );
+        let mixed_out = test_node::run(test_node::Node::Stdin(&mixed_script)).expect("spawn node");
+        assert!(
+            mixed_out.status.success(),
+            "Node verification of mixed local Deref + escaping Call failed:\njs:\n{mixed_js}\nstderr:\n{}",
+            String::from_utf8_lossy(&mixed_out.stderr),
+        );
     }
 
     #[test]

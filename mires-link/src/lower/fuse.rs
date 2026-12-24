@@ -1440,18 +1440,38 @@ impl<'a> Inliner<'a> {
                 let OpKind::Cast {
                     kind: CastKind::PtrToPtr,
                     v,
-                    ..
+                    from,
+                    to,
                 } = &op.kind
                 else {
                     continue;
                 };
                 let Some(result) = op.result else { continue };
                 if !cand_bits[v.0 as usize]
-                    || self
-                        .table
-                        .pointer_form(func.ty(result).unwrap_or(TypeId(0)))
-                        != Some(PointerForm::Slot)
+                    || self.table.pointer_form(*to) != Some(PointerForm::Slot)
                 {
+                    continue;
+                }
+                // Only admit plain 2-lane slice-to-element casts (`*const/mut [E] -> *const/mut E`).
+                // Fixed-size array casts (`*mut [u8] -> *mut [u8; 4]`) require a 3-lane window slot
+                // carrying `$w`, and cross-type casts (`*const [u8] -> *const u32`) require scaling
+                // metadata (`$s`/`$es`), both of which 2-lane `physical_slots` cannot carry.
+                let same_elem_slot = self
+                    .table
+                    .pointee(*from)
+                    .and_then(|pt| self.table.get(self.table.peeled(pt)))
+                    .zip(self.table.pointee(*to))
+                    .is_some_and(|(from_pt, to_pt)| {
+                        let TypeKind::Slice(from_elem) = from_pt.kind else {
+                            return false;
+                        };
+                        let to_peeled = self.table.peeled(to_pt);
+                        !matches!(
+                            self.table.get(to_peeled).map(|d| &d.kind),
+                            Some(TypeKind::Array { .. })
+                        ) && self.table.peeled(from_elem) == to_peeled
+                    });
+                if !same_elem_slot {
                     continue;
                 }
                 let legal_uses = self.scan.uses[result.0 as usize].iter().all(|use_| {
@@ -4535,6 +4555,139 @@ mod tests {
         assert!(
             !p.physical_slices.contains(&slice_entry_param),
             "entry parameter slice must never become a physical slice"
+        );
+    }
+
+    #[test]
+    fn window_slot_array_ptr_to_ptr_cast_excluded_from_physical_slots() {
+        use mires_jir_ssa::repr::FuncBuilder;
+        use mires_object::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature};
+        use mires_object::jir::types::{
+            IntFacts, IntWidth, JsFacts, JsShape, LayoutFacts, TypeDescriptor,
+        };
+
+        let mut table = TypeTable::new();
+        let u8_ty = TypeId(1);
+        let arr4_ty = TypeId(2);
+        let slice_u8_ty = TypeId(3);
+        let ptr_slice_u8_ty = TypeId(4);
+        let ptr_arr4_ty = TypeId(5);
+        let make_js = |shape: JsShape, peeled: TypeId| {
+            let mut f = JsFacts::plain(peeled);
+            f.shape = shape;
+            f
+        };
+        table.insert(TypeDescriptor {
+            id: u8_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W8,
+            },
+            layout: LayoutFacts::sized(1, std::num::NonZeroU64::new(1).unwrap()),
+            js: make_js(
+                JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W8,
+                }),
+                u8_ty,
+            ),
+        });
+        let mut arr_js = JsFacts::plain(arr4_ty);
+        arr_js.is_indirect = true;
+        table.insert(TypeDescriptor {
+            id: arr4_ty,
+            name: None,
+            kind: TypeKind::Array {
+                element: u8_ty,
+                length: 4,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(1).unwrap()),
+            js: arr_js,
+        });
+        table.insert(TypeDescriptor {
+            id: slice_u8_ty,
+            name: None,
+            kind: TypeKind::Slice(u8_ty),
+            layout: LayoutFacts::unsized_layout(0, std::num::NonZeroU64::new(1).unwrap()),
+            js: JsFacts::plain(slice_u8_ty),
+        });
+        table.insert(TypeDescriptor {
+            id: ptr_slice_u8_ty,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: slice_u8_ty,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+            js: make_js(JsShape::Pointer(PointerForm::FatSlice), ptr_slice_u8_ty),
+        });
+        table.insert(TypeDescriptor {
+            id: ptr_arr4_ty,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: arr4_ty,
+                mutable: true,
+            },
+            layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+            js: make_js(JsShape::Pointer(PointerForm::Slot), ptr_arr4_ty),
+        });
+
+        let interns = Interns::new();
+        let sig = Signature {
+            arguments: vec![ptr_slice_u8_ty, arr4_ty],
+            result: u8_ty,
+            abi: AbiSignature::default(),
+        };
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 100,
+                },
+                instantiation: 0,
+            },
+            sig,
+        );
+        let o = OriginId(0);
+        let entry = FuncBuilder::ENTRY;
+        let p_slice = b.param(ptr_slice_u8_ty, o);
+        let arr_val = b.param(arr4_ty, o);
+        let p_arr = b.op(
+            entry,
+            OpKind::Cast {
+                kind: mires_object::jir::semantic::CastKind::PtrToPtr,
+                v: p_slice,
+                from: ptr_slice_u8_ty,
+                to: ptr_arr4_ty,
+            },
+            ptr_arr4_ty,
+            o,
+        );
+        b.effect(
+            entry,
+            OpKind::StoreThrough {
+                ptr: p_arr,
+                v: arr_val,
+            },
+            o,
+        );
+        let zero = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar {
+                bits: 0,
+                width: IntWidth::W8,
+            }),
+            u8_ty,
+            o,
+        );
+        b.terminate(entry, RTerm::Return(Some(zero)));
+
+        let func = b.finish();
+        let p = plan_raw(&func, None, &table, &interns, &Opts::default());
+        assert!(
+            !p.physical_slots.contains(&p_arr),
+            "*mut [u8] -> *mut [u8; 4] window-slot cast must NOT enter physical_slots (drops $w)"
         );
     }
 }

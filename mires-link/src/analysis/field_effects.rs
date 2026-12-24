@@ -191,6 +191,9 @@ pub struct FieldEffects {
     /// (e.g. `Vec<T, A>`, `RawVec<T, A>`, `RawVecInner<T, A>`, `Cap`, `Unique<T>`, `NonNull<T>`)
     /// to the joined [`VecResizeEffect`] of all `Vec` types containing it.
     vec_header_owners: BTreeMap<TypeId, VecResizeEffect>,
+    /// Link names of benign synthesized allocator shims (`AllocShimBody::Empty`, plus default
+    /// `AllocShimBody::Runtime` hooks excluding `alloc_error` when `!has_custom_allocator`).
+    benign_alloc_syms: BTreeSet<JsName>,
     /// `true` iff every live function body was inspected (closed world for `immutable_fields`).
     pub closed_world: bool,
     /// `true` iff a custom global allocator was detected (fail closed on allocating std ops).
@@ -207,6 +210,7 @@ impl Default for FieldEffects {
             incomplete_virtual_slots: BTreeSet::new(),
             dynamic_drop_summary: FnEffectSummary::default(),
             vec_header_owners: BTreeMap::new(),
+            benign_alloc_syms: BTreeSet::new(),
             closed_world: false,
             has_custom_allocator: true,
         }
@@ -329,9 +333,10 @@ impl FieldEffects {
                         if let Some(cs) = interns.and_then(|i| self.callee_summary(i, *link_name)) {
                             summary.join_with(cs);
                             summary
-                        } else if interns.and_then(|i| i.str(*link_name)).is_some_and(|s| {
-                            is_benign_alloc_foreign_symbol(s, self.has_custom_allocator)
-                        }) {
+                        } else if interns
+                            .and_then(|i| i.str(*link_name))
+                            .is_some_and(|s| self.benign_alloc_syms.contains(s))
+                        {
                             summary
                         } else {
                             FnEffectSummary::default()
@@ -381,9 +386,10 @@ impl FieldEffects {
                         summary
                     }
                     RCallee::Foreign { symbol, .. } => {
-                        if interns.and_then(|i| i.str(*symbol)).is_some_and(|s| {
-                            is_benign_alloc_foreign_symbol(s, self.has_custom_allocator)
-                        }) {
+                        if interns
+                            .and_then(|i| i.str(*symbol))
+                            .is_some_and(|s| self.benign_alloc_syms.contains(s))
+                        {
                             summary
                         } else {
                             FnEffectSummary::default()
@@ -669,6 +675,24 @@ pub(crate) fn analyze<F: Borrow<Func>>(
         }
     }
 
+    let benign_alloc_syms: BTreeSet<JsName> = table
+        .iter()
+        .filter_map(|(name, item)| {
+            let Some(mires_object::item::SynthesizedItem::AllocShim { body, .. }) =
+                item.synthesized.as_ref()
+            else {
+                return None;
+            };
+            let benign = match body {
+                mires_object::item::AllocShimBody::Empty => true,
+                mires_object::item::AllocShimBody::Runtime { member, .. } => {
+                    !has_custom_allocator && member != "alloc_error"
+                }
+                mires_object::item::AllocShimBody::Forward { .. } => false,
+            };
+            benign.then(|| name.clone())
+        })
+        .collect();
     let vec_header_owners = compute_vec_header_owners(&live_funcs);
     let vtable_index = VtableIndex::build(&vtables, &name_to_idx, repr_bodies);
     let mut fn_effects = compute_fn_effects(
@@ -677,6 +701,7 @@ pub(crate) fn analyze<F: Borrow<Func>>(
         repr_bodies,
         &vtable_index,
         &vec_header_owners,
+        &benign_alloc_syms,
         has_custom_allocator,
     );
     // Record inert stubs (empty or constant-throw `NativeBody`s) so `op_effect_summary` treats
@@ -753,6 +778,7 @@ pub(crate) fn analyze<F: Borrow<Func>>(
         incomplete_virtual_slots: vtable_index.incomplete_slots,
         dynamic_drop_summary,
         vec_header_owners,
+        benign_alloc_syms,
         closed_world: immut.closed_world,
         has_custom_allocator,
     }
@@ -1116,6 +1142,7 @@ fn compute_fn_effects(
     repr_bodies: &BTreeMap<JsName, NativeBody>,
     vtables: &VtableIndex,
     vec_header_owners: &BTreeMap<TypeId, VecResizeEffect>,
+    benign_alloc_syms: &BTreeSet<JsName>,
     has_custom_allocator: bool,
 ) -> BTreeMap<JsName, FnEffectSummary> {
     let n = live_funcs.len();
@@ -1130,6 +1157,7 @@ fn compute_fn_effects(
             repr_bodies,
             vtables,
             vec_header_owners,
+            benign_alloc_syms,
             has_custom_allocator,
         );
         local_summaries.push(summary);
@@ -1231,6 +1259,10 @@ fn tarjan_sccs_iterative(n: usize, edges: &[Vec<usize>]) -> Vec<Vec<usize>> {
     sccs
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal per-function local effect scanner threading borrowed whole-program tables"
+)]
 fn scan_func_local_effects(
     lf: &LiveFunc<'_>,
     live_funcs: &[LiveFunc<'_>],
@@ -1238,6 +1270,7 @@ fn scan_func_local_effects(
     repr_bodies: &BTreeMap<JsName, NativeBody>,
     vtables: &VtableIndex,
     vec_header_owners: &BTreeMap<TypeId, VecResizeEffect>,
+    benign_alloc_syms: &BTreeSet<JsName>,
     has_custom_allocator: bool,
 ) -> (FnEffectSummary, Vec<usize>) {
     let func = lf.func;
@@ -1264,6 +1297,7 @@ fn scan_func_local_effects(
                 repr_bodies,
                 vtables,
                 vec_header_owners,
+                benign_alloc_syms,
                 has_custom_allocator,
                 &mut summary,
                 &mut callees,
@@ -1296,6 +1330,7 @@ fn scan_op_for_fn_effects(
     repr_bodies: &BTreeMap<JsName, NativeBody>,
     vtables: &VtableIndex,
     vec_header_owners: &BTreeMap<TypeId, VecResizeEffect>,
+    benign_alloc_syms: &BTreeSet<JsName>,
     has_custom_allocator: bool,
     summary: &mut FnEffectSummary,
     callees: &mut BTreeSet<usize>,
@@ -1335,6 +1370,7 @@ fn scan_op_for_fn_effects(
                 repr_bodies,
                 vtables,
                 vec_header_owners,
+                benign_alloc_syms,
                 has_custom_allocator,
                 summary,
                 callees,
@@ -1525,6 +1561,7 @@ fn scan_call_for_fn_effects(
     repr_bodies: &BTreeMap<JsName, NativeBody>,
     vtables: &VtableIndex,
     vec_header_owners: &BTreeMap<TypeId, VecResizeEffect>,
+    benign_alloc_syms: &BTreeSet<JsName>,
     has_custom_allocator: bool,
     summary: &mut FnEffectSummary,
     callees: &mut BTreeSet<usize>,
@@ -1585,7 +1622,7 @@ fn scan_call_for_fn_effects(
             if let Some(&idx) = name_to_idx.get(name) {
                 callees.insert(idx);
             } else if repr_bodies.get(name).is_some_and(NativeBody::is_inert_stub)
-                || is_benign_alloc_foreign_symbol(name, has_custom_allocator)
+                || benign_alloc_syms.contains(name)
             {
                 // Inert stub, rustc no-op alloc marker, or default global allocator shim has no
                 // Vec-resize or external JS effects.
@@ -1630,7 +1667,7 @@ fn scan_call_for_fn_effects(
         RCallee::Foreign { symbol, .. } => {
             if !interns
                 .str(*symbol)
-                .is_some_and(|s| is_benign_alloc_foreign_symbol(s, has_custom_allocator))
+                .is_some_and(|s| benign_alloc_syms.contains(s))
             {
                 *summary = FnEffectSummary::default();
             }
@@ -1845,7 +1882,8 @@ fn classify_std_op_for_fn_effects(
         | SO::BTreeMapIntoIterNextBack
         | SO::BTreeMapIntoIterSizeHint
         | SO::BTreeMapIntoIterLen
-        | SO::BTreeMapIntoIterDefault => true,
+        | SO::BTreeMapIntoIterDefault
+        | SO::NoAllocShimMarker => true,
 
         // Non-Vec heap-allocating std ops (only dangerous if a custom GlobalAlloc is installed).
         SO::VecWithCapacity
@@ -1890,6 +1928,7 @@ fn classify_std_op_for_fn_effects(
         | SO::TypedRealloc
         | SO::TypedDealloc
         | SO::TypedDeallocRaw
+        | SO::ManagedDealloc
         | SO::BoxNew
         | SO::RcAllocSlice
         | SO::ArcAllocSlice
@@ -2045,7 +2084,8 @@ fn classify_std_op_for_fn_effects(
         | SO::PartialOrdLt
         | SO::FormatArgsToString
         | SO::StringFmtWriteFmt
-        | SO::PanicHookInstall => false,
+        | SO::PanicHookInstall
+        | SO::DropInPlace => false,
     }
 }
 
@@ -2977,14 +3017,6 @@ fn collect_by_value_vec_tys(table: &TypeTable, root_ty: TypeId, out: &mut VecRes
             },
         }
     }
-}
-
-/// Whether a foreign/direct allocator symbol is either the rustc no-op stability marker
-/// (`__rust_no_alloc_shim_is_unstable*`) or a raw global allocator hook when the default
-/// allocator is active (`!has_custom_allocator`).
-fn is_benign_alloc_foreign_symbol(name: &str, has_custom_allocator: bool) -> bool {
-    name.contains("__rust_no_alloc_shim_is_unstable")
-        || (!has_custom_allocator && crate::plan::flat_common::is_raw_alloc_symbol(name))
 }
 
 fn is_pure_runtime_helper(member: &str) -> bool {
@@ -5312,7 +5344,7 @@ mod tests {
                 },
                 args: Vec::new(),
                 track_caller: CallerLocation::None,
-                semantic: CallSemantic::Ordinary,
+                semantic: CallSemantic::Standard(StandardOperation::NoAllocShimMarker),
             },
             NO_ORIGIN,
         );
@@ -5325,7 +5357,7 @@ mod tests {
                 },
                 args: Vec::new(),
                 track_caller: CallerLocation::None,
-                semantic: CallSemantic::Ordinary,
+                semantic: CallSemantic::GlobalAllocator,
             },
             NO_ORIGIN,
         );

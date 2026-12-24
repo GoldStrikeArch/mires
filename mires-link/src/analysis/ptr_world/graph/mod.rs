@@ -20,7 +20,7 @@ use crate::item::{JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::lower::js::value;
 
-use super::solve::{classify_flags, propagate_non_world2};
+use super::solve::{apply_int_to_ptr_w2_guard, classify_flags, propagate_non_world2};
 use super::{
     ComponentByteView, ComponentFlags, ComponentSummary, FnPtrWorld, IndirectSlot, PtrNode,
     PtrWorldKind, PtrWorldPartitionSummary, PtrWorldPlan,
@@ -291,6 +291,9 @@ fn classify_vec_std_op(op: StandardOperation) -> Option<VecOpSource> {
         | S::SliceSwap
         | S::CellSwap
         | S::SliceCopyFromSlice
+        | S::ManagedDealloc
+        | S::DropInPlace
+        | S::NoAllocShimMarker
         | S::StringFmtWriteStr
         | S::StringFmtWriteChar
         | S::StringFmtWriteFmt
@@ -940,13 +943,14 @@ pub(super) fn resolve_func_ptr_world<I: PtrItemLookup>(
         IndexVec::with_capacity(class_roots.len());
 
     for root in class_roots {
-        let final_s = resolve_local_class_summary(
+        let mut final_s = resolve_local_class_summary(
             plan,
             &uf,
             root,
             unaligned_param_roots.contains(&root),
             fallback_param_summary,
         );
+        apply_int_to_ptr_w2_guard(&mut final_s, plan.any_world2_linear, plan.config);
         let cid = class_summaries.push(final_s);
         let rcid = class_to_root.push(root);
         debug_assert_eq!(cid, rcid);
@@ -978,6 +982,7 @@ pub(super) fn resolve_func_ptr_world<I: PtrItemLookup>(
                     .iter()
                     .any(|n| matches!(n, PtrNode::OpaqueExternal));
                 *s = classify_flags(downgraded_flags, touched_opaque, plan.config, false);
+                apply_int_to_ptr_w2_guard(s, plan.any_world2_linear, plan.config);
             }
         }
     }

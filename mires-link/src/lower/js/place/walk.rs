@@ -1279,7 +1279,17 @@ impl<'a> JsCx<'a> {
                     v = *src;
                 }
                 OpKind::BorrowView { root, path, .. } => {
-                    return self.walk_flat_fields_sub_prefix(root, path, ff, depth + 1);
+                    // Only treat `v` as a zero-allocation prefixed parent alias when
+                    // `borrow_view_for` lowered `v` to `base` (local-only sub-borrow), NOT when
+                    // `v` was materialized as a standalone snapshot (`read_flat_fields_sub`).
+                    if !self.plan.physical_slots.contains(&v)
+                        && crate::plan::flat_fields::is_local_flat_fields_sub_borrow(
+                            self.func, self.table, v,
+                        )
+                    {
+                        return self.walk_flat_fields_sub_prefix(root, path, ff, depth + 1);
+                    }
+                    return None;
                 }
                 _ => return None,
             }
@@ -1310,9 +1320,16 @@ impl<'a> JsCx<'a> {
                     ..
                 } => v = *src,
                 OpKind::BorrowView { root, path, .. } => {
-                    return self
-                        .walk_flat_fields_sub_prefix(root, path, ff, 0)
-                        .map(|_| (root, path.as_slice()));
+                    if !self.plan.physical_slots.contains(&v)
+                        && crate::plan::flat_fields::is_local_flat_fields_sub_borrow(
+                            self.func, self.table, v,
+                        )
+                    {
+                        return self
+                            .walk_flat_fields_sub_prefix(root, path, ff, 0)
+                            .map(|_| (root, path.as_slice()));
+                    }
+                    return None;
                 }
                 _ => return None,
             }

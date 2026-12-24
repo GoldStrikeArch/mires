@@ -262,6 +262,44 @@ fn collect_canonical_nodes(
     (id_to_node, node_to_id)
 }
 
+/// Applies fail-closed provenance recovery guards to any non-World-2 component/class that
+/// contains `PointerWithExposedProvenance` (`IntToPtr` / `__rt.resolve_addr`).
+///
+/// Must be called both in whole-program `solve_ptr_world` AND in Phase-C `resolve_func_ptr_world`
+/// (where MIR/Phase-O inlining can create purely function-local `PointerWithExposedProvenance`
+/// classes with no whole-program `PtrNode`s).
+pub(super) fn apply_int_to_ptr_w2_guard(
+    cs: &mut ComponentSummary,
+    any_world2_linear: bool,
+    config: PtrWorldSolveConfig,
+) {
+    if !cs.has_int_to_ptr || cs.world.is_world2_linear() {
+        return;
+    }
+    cs.byte_view = cs
+        .byte_view
+        .join(config.global_byte_view)
+        .clamp_max(config.global_byte_view);
+    if config.global_raw_alloc_reachable() {
+        cs.may_be_raw_alloc = true;
+    }
+    let needs_w2_guard = any_world2_linear || config.world2_mode.is_all_raw();
+    let needs_blk_check = cs.may_be_raw_alloc
+        || matches!(
+            cs.world,
+            PtrWorldKind::MixedStraddling {
+                needs_blk_check: true,
+                ..
+            }
+        );
+    if needs_w2_guard || needs_blk_check {
+        cs.world = PtrWorldKind::MixedStraddling {
+            needs_w2_guard,
+            needs_blk_check,
+        };
+    }
+}
+
 /// Solves a merged [`PtrWorldPartitionSummary`] into a deterministic [`PtrWorldPlan`].
 ///
 /// Uses an iterative path-halving union-find indexed in canonical `BTreeSet<PtrNode>` order so
@@ -370,12 +408,15 @@ pub fn solve_ptr_world(
         }
     }
 
+    let any_world2_linear = components.iter().any(|cs| cs.world.is_world2_linear());
+
+    // 4c. Fail-closed provenance recovery guard for `PointerWithExposedProvenance` (`resolve_addr`).
+    for cs in &mut components {
+        apply_int_to_ptr_w2_guard(cs, any_world2_linear, config);
+    }
+
     let mut u16_pure_world1 = true;
-    let mut any_world2_linear = false;
     for (cid, &cs) in components.iter_enumerated() {
-        if cs.world.is_world2_linear() {
-            any_world2_linear = true;
-        }
         if comp_flags[cid].has(ComponentFlags::TOUCHES_U16_PTR)
             && (!cs.world.is_world1_managed()
                 || !cs.byte_view.elide_scale_scalar()

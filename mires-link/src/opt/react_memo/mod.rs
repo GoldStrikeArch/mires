@@ -68,12 +68,14 @@ impl ReactMemoPresence {
     const MEMO_CACHE_ALLOC: u8 = 1 << 3;
     const REACT_HOOK: u8 = 1 << 4;
     const ISLAND_DISPATCH_MARKER: u8 = 1 << 5;
+    const NO_MEMO_MARKER: u8 = 1 << 6;
     const ALL: u8 = Self::BOX_NEW
         | Self::ANY_HOST_BOX
         | Self::SLOT_SET
         | Self::MEMO_CACHE_ALLOC
         | Self::REACT_HOOK
-        | Self::ISLAND_DISPATCH_MARKER;
+        | Self::ISLAND_DISPATCH_MARKER
+        | Self::NO_MEMO_MARKER;
 
     #[inline]
     const fn has(self, flag: u8) -> bool {
@@ -152,7 +154,18 @@ fn scan_presence(
                             {
                                 p.set(ReactMemoPresence::ISLAND_DISPATCH_MARKER);
                             }
+                            if !p.has(ReactMemoPresence::NO_MEMO_MARKER)
+                                && common::is_no_memo_marker_op(op, interns)
+                            {
+                                p.set(ReactMemoPresence::NO_MEMO_MARKER);
+                            }
                         }
+                    }
+                    OpKind::Host { .. }
+                        if !p.has(ReactMemoPresence::NO_MEMO_MARKER)
+                            && common::is_no_memo_marker_op(op, interns) =>
+                    {
+                        p.set(ReactMemoPresence::NO_MEMO_MARKER);
                     }
                     OpKind::Const(ConstTree::Str(sid)) if check_dispatch => {
                         if interns.str(*sid) == Some(island::DISPATCH_MARKER_PROP) {
@@ -265,7 +278,8 @@ pub(crate) fn run_with_rcfree(
     if presence.has(
         ReactMemoPresence::MEMO_CACHE_ALLOC
             | ReactMemoPresence::REACT_HOOK
-            | ReactMemoPresence::ISLAND_DISPATCH_MARKER,
+            | ReactMemoPresence::ISLAND_DISPATCH_MARKER
+            | ReactMemoPresence::NO_MEMO_MARKER,
     ) {
         let facts = analysis::analyze_program_with_rcfree(
             table,
@@ -309,6 +323,9 @@ pub(crate) fn run_with_rcfree(
             stats.keyed_lists_by_fn = kl_counts;
             touched.extend(kl_touched);
             touched.extend(scopes::strip_unused_c0_anchors(table, funcs, &facts));
+        }
+        if presence.has(ReactMemoPresence::NO_MEMO_MARKER) {
+            touched.extend(scopes::strip_no_memo_markers(table, funcs, &facts));
         }
         eq_synth::wrap_module_cached_sentinels(table, funcs, &touched);
         if presence.has(ReactMemoPresence::ISLAND_DISPATCH_MARKER) {
