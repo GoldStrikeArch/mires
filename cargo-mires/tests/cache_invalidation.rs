@@ -197,6 +197,9 @@ mod unix_e2e {
             let output = Command::new(&cargo_mires)
                 .args([
                     "build",
+                    // Match the test target and the artifact directory inspected by find_dep_rlib.
+                    "--panic",
+                    "unwind",
                     "--manifest-path",
                     &ws.join("Cargo.toml").to_string_lossy(),
                     "-p",
