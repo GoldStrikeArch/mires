@@ -1,6 +1,6 @@
 [package]
 name = "test-node"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 publish = false
 description = "Test only: runs the JavaScript the unit tests check in a few reused node workers"

@@ -17,7 +17,7 @@ use fullstack::build_fullstack_files;
 use templates::{build_esbuild_files, build_lib_files, build_nextjs_files, build_vite_react_files};
 
 const DEFAULT_MIRES_CRATE_VERSION: &str = "0.2";
-const DEFAULT_UNPLUGIN_MIRES_VERSION: &str = "^0.2.1";
+const DEFAULT_UNPLUGIN_MIRES_VERSION: &str = "^0.2.2";
 
 const RUST_KEYWORDS: &[&str] = &[
     "abstract", "as", "async", "await", "become", "box", "break", "const", "continue", "crate",
