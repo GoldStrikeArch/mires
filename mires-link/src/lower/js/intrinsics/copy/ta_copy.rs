@@ -5,7 +5,7 @@ use mires_jsast::ptr;
 use mires_object::jir::types::{IntWidth, TypeId, TypeKind};
 use mires_runtime::rt_helper::ShimHelper;
 
-use super::super::super::{shim_call, value, JsCx, Res};
+use super::super::super::{ast_util::TA_COPY_LOOP_MAX, shim_call, value, JsCx, Res};
 use super::super::{Intrinsic, Outcome};
 use super::fresh_array::{
     build_direct_array_stores, capture_nondroppable_elems, extract_fresh_array_literal,
@@ -431,10 +431,10 @@ fn emit_guarded_ta_copy(
 
     let fast_branch = match plan.const_count {
         Some(c) if c <= 4 => bufs.build_unrolled(cx, c),
-        Some(c) if c <= 32 => bufs.build_loop(cx),
+        Some(c) if c <= TA_COPY_LOOP_MAX => bufs.build_loop(cx),
         Some(_) => vec![bufs.build_ta_bulk_set()],
         None => vec![jsast::if_else(
-            jsast::binary(BinOp::Le, bufs.n.clone(), jsast::num(32)),
+            jsast::binary(BinOp::Le, bufs.n.clone(), jsast::num(TA_COPY_LOOP_MAX)),
             bufs.build_loop(cx),
             vec![bufs.build_ta_bulk_set()],
         )],
@@ -674,14 +674,14 @@ fn build_ta_copy_fast_cond(
         is_array(sb.clone())
     };
     let src_ok = match const_count {
-        Some(c) if c <= 32 => jsast::binary(BinOp::Or, same_ta_src, arr_src),
+        Some(c) if c <= TA_COPY_LOOP_MAX => jsast::binary(BinOp::Or, same_ta_src, arr_src),
         Some(_) => same_ta_src,
         None => jsast::binary(
             BinOp::Or,
             same_ta_src,
             jsast::binary(
                 BinOp::And,
-                jsast::binary(BinOp::Le, n.clone(), jsast::num(32)),
+                jsast::binary(BinOp::Le, n.clone(), jsast::num(TA_COPY_LOOP_MAX)),
                 arr_src,
             ),
         ),
@@ -936,7 +936,7 @@ fn emit_elided_ta_copy(
     };
     match const_count {
         Some(c) if c <= 4 => body.extend(bufs.build_unrolled(cx, c)),
-        Some(c) if c <= 32 => body.extend(bufs.build_loop(cx)),
+        Some(c) if c <= TA_COPY_LOOP_MAX => body.extend(bufs.build_loop(cx)),
         Some(_) if is_size => body.extend(bufs.build_loop(cx)),
         Some(_) => body.push(jsast::if_else(
             same_ta_cond(),
@@ -947,7 +947,7 @@ fn emit_elided_ta_copy(
         None => body.push(jsast::if_else(
             jsast::binary(
                 BinOp::And,
-                jsast::binary(BinOp::Gt, bufs.n.clone(), jsast::num(32)),
+                jsast::binary(BinOp::Gt, bufs.n.clone(), jsast::num(TA_COPY_LOOP_MAX)),
                 same_ta_cond(),
             ),
             vec![bufs.build_ta_bulk_set()],

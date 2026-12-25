@@ -416,6 +416,99 @@ fn fresh_container_for_initializes_monomorphic_structs_and_int_tag_enums() {
 }
 
 #[test]
+fn int_tag_dispatch_counts_distinct_stored_key_sequences() {
+    let mut interns = Interns::new();
+    let word = TypeId(1);
+    let marker = TypeId(2);
+    let other = TypeId(3);
+    interns.intern_type(mk_u32(word));
+    interns.intern_type(mk_zst(marker));
+    interns.intern_type(mk_arr(other, word, 2));
+
+    // Four layouts, even with extra tags, a different payload type and a ZST.
+    let variants: &[(&str, &[(&str, TypeId)])] = &[
+        ("Empty", &[]),
+        ("Pair", &[("x", word), ("y", word)]),
+        ("Span", &[("start", word), ("end", word)]),
+        ("Index", &[("index", word)]),
+        ("Array", &[("index", other)]),
+        ("Marked", &[("x", word), ("marker", marker), ("y", word)]),
+        ("Range", &[("start", word), ("end", word)]),
+        ("Point", &[("x", word), ("y", word)]),
+        ("EmptyAgain", &[]),
+        ("Reversed", &[("y", word), ("x", word)]),
+    ];
+    let compact = TypeId(4);
+    let uniform = TypeId(5);
+    let desc = mk_int_tag_enum(&mut interns, compact, 4, &variants[..variants.len() - 1]);
+    interns.intern_type(desc);
+    let desc = mk_int_tag_enum(&mut interns, uniform, 5, variants);
+    interns.intern_type(desc);
+    assert!(matches!(
+        int_tag_shape(&interns.types, &interns, compact),
+        Some(IntTagShape::CompactPerVariant { .. })
+    ));
+
+    // Field order distinguishes the fifth layout. Every variant should now
+    // create properties in the same order, including the empty variant.
+    let keys = uniform_int_tag_keys(&interns.types, &interns, uniform).unwrap();
+    assert_eq!(keys, ["x", "y", "start", "end", "index"]);
+    for (tag, (_, fields)) in variants.iter().enumerate() {
+        let mut entries = vec![(TAG, jsast::num(tag as f64))];
+        entries.extend(fields.iter().map(|(k, _)| (*k, jsast::num(1))));
+        let Expr::Object(obj) =
+            pad_uniform_int_tag_expr(&interns.types, &interns, uniform, jsast::object_of(entries))
+        else {
+            panic!("expected an object literal");
+        };
+        assert!(obj
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .eq(std::iter::once(TAG).chain(keys.iter().map(String::as_str))));
+    }
+}
+
+#[test]
+fn int_tag_dispatch_keeps_sparse_and_wide_payloads_compact() {
+    let mut interns = Interns::new();
+    let word = TypeId(1);
+    interns.intern_type(mk_u32(word));
+    let names: Vec<_> = (0..=UNIFORM_INT_TAG_MAX_KEYS)
+        .map(|i| format!("field{i}"))
+        .collect();
+    let fields: Vec<_> = names.iter().map(|name| [(name.as_str(), word)]).collect();
+    let variants: Vec<_> = names
+        .iter()
+        .zip(&fields)
+        .map(|(name, field)| (name.as_str(), field.as_slice()))
+        .collect();
+    let aliases: Vec<_> = names.iter().map(|name| format!("alias_{name}")).collect();
+    for (width, hash) in [(UNIFORM_INT_TAG_MAX_KEYS, 2u64), (names.len(), 3)] {
+        let id = TypeId(hash.into());
+        let mut cases = variants[..width].to_vec();
+        cases.extend([("Empty", &[][..]), ("OtherEmpty", &[][..])]);
+        // One short of averaging two variants per layout. The extra unit
+        // variant must not tip the decision in favor of padding.
+        cases.extend((1..width).map(|i| (aliases[i].as_str(), fields[i].as_slice())));
+        let desc = mk_int_tag_enum(&mut interns, id, hash, &cases);
+        interns.intern_type(desc);
+        assert!(matches!(
+            int_tag_shape(&interns.types, &interns, id),
+            Some(IntTagShape::CompactPerVariant { .. })
+        ));
+        cases.push((aliases[0].as_str(), fields[0].as_slice()));
+        let shared = TypeId(id.0 + 2);
+        let desc = mk_int_tag_enum(&mut interns, shared, hash + 2, &cases);
+        interns.intern_type(desc);
+        let shape = int_tag_shape(&interns.types, &interns, shared).unwrap();
+        assert_eq!(
+            matches!(shape, IntTagShape::Uniform(_)),
+            width <= UNIFORM_INT_TAG_MAX_KEYS
+        );
+    }
+}
+
+#[test]
 fn clone_int_tag_enum_avoids_object_assign_and_preserves_uniform_shape() {
     let mut interns = Interns::new();
     let u32_ty = TypeId(1);

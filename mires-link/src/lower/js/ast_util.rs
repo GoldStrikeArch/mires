@@ -14,6 +14,10 @@ use mires_runtime::rt_helper::ShimHelper;
 
 pub(crate) use mires_jir_ssa::repr::TypedArrayKind;
 
+/// Element count up to which an indexed copy avoids the overhead of a temporary
+/// TypedArray view and a bulk operation. Applies only where scalar copies are valid.
+pub(super) const TA_COPY_LOOP_MAX: u32 = 32;
+
 /// Linker-local JS AST and runtime-helper extensions on [`TypedArrayKind`].
 pub(crate) trait TypedArrayKindExt: Sized {
     /// Resolves the canonical TypedArray backing kind for a `Vec<T, Global>` element type.

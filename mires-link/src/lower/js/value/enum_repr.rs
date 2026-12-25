@@ -1011,8 +1011,7 @@ pub fn enum_value(
 /// `EnumRepr::IntTag { fieldless: false }` hidden class (`TAG` + up to 12 payload keys).
 pub const UNIFORM_INT_TAG_MAX_KEYS: usize = 12;
 
-/// Distinct union-of-payload-keys threshold above which a `>= 3`-variant internal
-/// `IntTag { fieldless: false }` enum switches to compact per-variant object shapes.
+/// Only consider compact shapes when the union contains more than this many payload keys.
 pub const COMPACT_ENUM_MIN_UNION_KEYS: usize = 4;
 
 /// Maximum number of variants for which [`IntTagShape::CompactPerVariant`] emits inline
@@ -1026,6 +1025,35 @@ pub struct CompactVariantLayout {
     pub keys: Vec<(String, TypeId)>,
 }
 
+/// A common tag read can become megamorphic when it exceeds V8's polymorphic
+/// inline cache. Padding also costs space on every allocation. Reserve it for
+/// enums averaging at least two payload-bearing variants per stored layout.
+fn prefer_uniform_dispatch(variants: &[CompactVariantLayout]) -> bool {
+    const POLYMORPHIC_LIMIT: usize = 4;
+    // Even with a tag-only layout we need two variants per remaining layout.
+    if variants.len() <= 2 * POLYMORPHIC_LIMIT {
+        return false;
+    }
+    let mut layouts = HashSet::new();
+    let mut payloads = 0;
+    for variant in variants {
+        if !variant.keys.is_empty() {
+            payloads += 1;
+            // Compact objects create properties in declaration order.
+            layouts.insert(
+                variant
+                    .keys
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>(),
+            );
+        }
+    }
+    // Unit variants contribute one tag-only layout and no payload reuse.
+    let tag_only = usize::from(payloads < variants.len());
+    layouts.len() + tag_only > POLYMORPHIC_LIMIT && layouts.len() <= payloads / 2
+}
+
 /// Object-shape layout strategy for an internal `EnumRepr::Specialized(IntTag { fieldless: false })`
 /// multi-variant enum (`variants.len() >= 2`, `tag_key.is_none()`, valid plain named non-ZST keys,
 /// none `"__proto__"` or `"TAG"`).
@@ -1033,11 +1061,10 @@ pub struct CompactVariantLayout {
 pub enum IntTagShape {
     /// Single monomorphic V8 Hidden Class `{ TAG, k0, k1, ... }` shared by all variants.
     /// Used for 2-variant enums (e.g. `Result`/`Option`), small `<= 4` union-key enums, and
-    /// `>= 3`-variant enums where variants share most union keys.
+    /// enums with shared payloads that would fan out into many shapes at dispatch.
     Uniform(Vec<String>),
     /// Compact per-variant V8 Hidden Classes `{ TAG, ...variant_k_keys }` (no placeholder fields
-    /// from other variants). Every `switch (x.TAG)` arm accesses only variant `k`'s fields on a
-    /// single monomorphic hidden class while avoiding wasted placeholder slots and GC pressure.
+    /// from other variants). Avoids allocating unused slots in sparse payloads.
     CompactPerVariant {
         variants: Vec<CompactVariantLayout>,
         union_keys: Vec<String>,
@@ -1116,7 +1143,9 @@ pub fn int_tag_shape(
     }
     let use_compact = variants.len() >= 3
         && union_keys.len() > COMPACT_ENUM_MIN_UNION_KEYS
-        && max_variant_fields < union_keys.len();
+        && max_variant_fields < union_keys.len()
+        && (union_keys.len() > UNIFORM_INT_TAG_MAX_KEYS
+            || !prefer_uniform_dispatch(&compact_variants));
     if use_compact {
         return Some(IntTagShape::CompactPerVariant {
             variants: compact_variants,

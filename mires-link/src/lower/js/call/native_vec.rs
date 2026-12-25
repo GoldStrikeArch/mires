@@ -12,7 +12,7 @@ use mires_object::jir::types::{
 };
 use mires_runtime::rt_helper::ShimHelper;
 
-use super::super::ast_util::{call_rt, TypedArrayKind, TypedArrayKindExt};
+use super::super::ast_util::{call_rt, TypedArrayKind, TypedArrayKindExt, TA_COPY_LOOP_MAX};
 use super::super::{value, JsCx, Res};
 use super::Lowered;
 
@@ -3052,6 +3052,52 @@ impl JsCx<'_> {
         }
     }
 
+    // Reading a floating-point element through a JS number can change NaN bits. Keep
+    // same-kind float copies on TypedArray's bit-preserving slice/set paths.
+    fn use_short_vec_copy(&self, kind: TypedArrayKind) -> bool {
+        self.opts.profile() == Some(mires_object::opts::Profile::ReleaseSpeed)
+            && match kind {
+                TypedArrayKind::U8
+                | TypedArrayKind::I8
+                | TypedArrayKind::U16
+                | TypedArrayKind::I16
+                | TypedArrayKind::U32
+                | TypedArrayKind::I32 => true,
+                TypedArrayKind::F32 | TypedArrayKind::F64 => false,
+            }
+    }
+
+    // The destination is a fresh allocation or the uninitialized tail of the vector.
+    // A valid Rust source slice cannot overlap the written range.
+    fn typed_vec_copy_loop(
+        &mut self,
+        dst: Expr,
+        offset: Option<Expr>,
+        len: &Expr,
+        read: impl FnOnce(Expr) -> Expr,
+    ) -> Vec<Stmt> {
+        let (bind, i_name) = self.temp_var(jsast::num(0));
+        let i = jsast::id(i_name.clone());
+        let pos = match offset {
+            Some(start) => jsast::binary(jsast::BinOp::Add, start, i.clone()),
+            None => i.clone(),
+        };
+        vec![
+            bind,
+            jsast::while_(
+                jsast::binary(jsast::BinOp::Lt, i.clone(), len.clone()),
+                vec![
+                    jsast::assign_stmt(jsast::AssignTarget::index(dst, pos), read(i)),
+                    jsast::expr_stmt(jsast::compound_assign(
+                        jsast::CompoundOp::Add,
+                        jsast::AssignTarget::ident(i_name),
+                        jsast::num(1),
+                    )),
+                ],
+            ),
+        ]
+    }
+
     fn lower_native_vec_extend_from_slice(
         &mut self,
         info: &NativeVecInfo,
@@ -3204,28 +3250,9 @@ impl JsCx<'_> {
             }
             NativeVecStorage::TypedArray(kind) => {
                 let (bb, b) = self.temp(jsast::member(v.clone(), "buf"));
-                let (bi, i_name) = self.temp_var(jsast::num(0));
-                let i = jsast::id(i_name.clone());
-                let slow_loop = vec![
-                    bi,
-                    jsast::while_(
-                        jsast::binary(jsast::BinOp::Lt, i.clone(), sl.clone()),
-                        vec![
-                            jsast::assign_stmt(
-                                jsast::AssignTarget::index(
-                                    b.clone(),
-                                    jsast::binary(jsast::BinOp::Add, ol.clone(), i.clone()),
-                                ),
-                                Self::read_vec_slice_elem(sb.clone(), so.clone(), i, is_bstr_view),
-                            ),
-                            jsast::expr_stmt(jsast::compound_assign(
-                                jsast::CompoundOp::Add,
-                                jsast::AssignTarget::ident(i_name),
-                                jsast::num(1),
-                            )),
-                        ],
-                    ),
-                ];
+                let scalar_copy = self.typed_vec_copy_loop(b.clone(), Some(ol.clone()), &sl, |i| {
+                    Self::read_vec_slice_elem(sb.clone(), so.clone(), i, is_bstr_view)
+                });
                 let mut stmts = vec![
                     bol,
                     jsast::if_(
@@ -3249,7 +3276,7 @@ impl JsCx<'_> {
                     bb,
                 ];
                 if is_bstr_view {
-                    stmts.extend(slow_loop);
+                    stmts.extend(scalar_copy);
                 } else {
                     let is_same_ta_view = jsast::binary(
                         jsast::BinOp::And,
@@ -3273,7 +3300,20 @@ impl JsCx<'_> {
                             ol,
                         ],
                     ))];
-                    stmts.push(jsast::if_else(is_same_ta_view, fast_set, slow_loop));
+                    let use_bulk = if self.use_short_vec_copy(kind) {
+                        jsast::binary(
+                            jsast::BinOp::And,
+                            jsast::binary(
+                                jsast::BinOp::Gt,
+                                sl.clone(),
+                                jsast::num(TA_COPY_LOOP_MAX),
+                            ),
+                            is_same_ta_view,
+                        )
+                    } else {
+                        is_same_ta_view
+                    };
+                    stmts.push(jsast::if_else(use_bulk, fast_set, scalar_copy));
                 }
                 stmts.push(bnl);
                 stmts.push(jsast::assign_stmt(
@@ -3575,6 +3615,32 @@ impl JsCx<'_> {
         match &elem_kind {
             FastVecCloneElem::SliceOnly => {
                 let cloned_buf = match info.storage {
+                    NativeVecStorage::TypedArray(kind) if self.use_short_vec_copy(kind) => {
+                        let src = info.buf_expr(v);
+                        let name = self.alloc_temp();
+                        let dst = jsast::id(name.clone());
+                        let mut short = vec![jsast::assign_stmt(
+                            jsast::AssignTarget::ident(name.clone()),
+                            kind.new_expr(l.clone()),
+                        )];
+                        short.extend(self.typed_vec_copy_loop(dst.clone(), None, &l, |i| {
+                            jsast::index(src.clone(), i)
+                        }));
+                        let bulk = jsast::method_call(src, "slice", vec![jsast::num(0), l.clone()]);
+                        setup.push(jsast::if_else(
+                            jsast::binary(
+                                jsast::BinOp::Gt,
+                                l.clone(),
+                                jsast::num(TA_COPY_LOOP_MAX),
+                            ),
+                            vec![jsast::assign_stmt(jsast::AssignTarget::ident(name), bulk)],
+                            vec![jsast::if_(
+                                jsast::binary(jsast::BinOp::Gt, l.clone(), jsast::num(0)),
+                                short,
+                            )],
+                        ));
+                        dst
+                    }
                     NativeVecStorage::Zst | NativeVecStorage::Utf16Str => return Ok(None),
                     NativeVecStorage::JsArray { packed: true, .. } => {
                         // Packed `buf.length === len`: 0-arg `.slice()` is V8's fastest
@@ -4067,25 +4133,9 @@ impl JsCx<'_> {
             }
             NativeVecStorage::TypedArray(kind) => {
                 let (bnb, nb) = self.temp(kind.new_expr(sl.clone()));
-                let (bi, i_name) = self.temp_var(jsast::num(0));
-                let i = jsast::id(i_name.clone());
-                let slow_loop = vec![
-                    bi,
-                    jsast::while_(
-                        jsast::binary(jsast::BinOp::Lt, i.clone(), sl.clone()),
-                        vec![
-                            jsast::assign_stmt(
-                                jsast::AssignTarget::index(nb.clone(), i.clone()),
-                                Self::read_vec_slice_elem(sb.clone(), so.clone(), i, is_bstr_view),
-                            ),
-                            jsast::expr_stmt(jsast::compound_assign(
-                                jsast::CompoundOp::Add,
-                                jsast::AssignTarget::ident(i_name),
-                                jsast::num(1),
-                            )),
-                        ],
-                    ),
-                ];
+                let slow_loop = self.typed_vec_copy_loop(nb.clone(), None, &sl, |i| {
+                    Self::read_vec_slice_elem(sb.clone(), so.clone(), i, is_bstr_view)
+                });
                 let mut stmts = vec![bnb];
                 if is_bstr_view {
                     stmts.extend(slow_loop);
@@ -6539,7 +6589,7 @@ enum DirectRcCommitStatus {
 /// `[T]::to_vec` / `Vec::resize` lowering.
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum FastVecCloneElem {
-    /// Shallow `.slice()` / `.slice(0, l)` with no element loop (primitives, direct `rcfree`
+    /// Shallow copy without per-element ownership changes (primitives, direct `rcfree`
     /// `Rc`/`Arc`, or `NullNiche` `Option<direct rcfree Rc/Arc>`).
     SliceOnly,
     /// Direct `rc_counted` `Rc`/`Arc` (`{ $rc, v }` or intrusive): `.slice()` + `$rc = ($rc + 1) | 0`.
@@ -6927,6 +6977,7 @@ mod v6_2d_tests {
     enum VecMethodFixtureKind {
         PackedArr,
         CapArr,
+        TypedArrayI32,
         TypedArrayF64,
         SmiArrI32,
         TrackedPackedArr,
@@ -6934,15 +6985,26 @@ mod v6_2d_tests {
         DropElem,
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "test fixture covers all 7 NativeVec storage modes and all 9 Vec ops"
-    )]
     fn run_vec_method_test(
         kind: VecMethodFixtureKind,
         op_kind: StandardOperation,
         track_panic_unwind: bool,
     ) -> Option<String> {
+        let (_, body) =
+            lower_vec_method_fixture(kind, op_kind, track_panic_unwind, &Opts::default())?;
+        Some(jsast::program_to_string(&body))
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "test fixture covers the NativeVec storage modes and method signatures"
+    )]
+    fn lower_vec_method_fixture(
+        kind: VecMethodFixtureKind,
+        op_kind: StandardOperation,
+        track_panic_unwind: bool,
+        opts: &Opts,
+    ) -> Option<(Vec<String>, Vec<Stmt>)> {
         let mut interns = Interns::new();
         let unit_ty = TypeId(1);
         let elem_ty = TypeId(2);
@@ -7000,7 +7062,7 @@ mod v6_2d_tests {
                 },
                 false,
             ),
-            VecMethodFixtureKind::SmiArrI32 => {
+            VecMethodFixtureKind::SmiArrI32 | VecMethodFixtureKind::TypedArrayI32 => {
                 let mut js = base_js(elem_ty);
                 js.shape =
                     mires_object::jir::types::JsShape::Int(mires_object::jir::types::IntFacts {
@@ -7227,7 +7289,6 @@ mod v6_2d_tests {
         for (i, &vid) in arg_ids.iter().enumerate() {
             plan.names.insert(vid, names[i].to_owned());
         }
-        let opts = Opts::default();
         let summary = ItemSummary::synthetic_available(JsName::from("vec_method_test"), None);
         let mut heap = HeapPlan::default().with_native_vec(true);
         match kind {
@@ -7256,7 +7317,7 @@ mod v6_2d_tests {
             &plan,
             &interns.types,
             &interns,
-            &opts,
+            opts,
             &summary,
             crate::lower::js::TestLowerConfig {
                 plans: &whole_plans,
@@ -7282,7 +7343,79 @@ mod v6_2d_tests {
                 panic!("unexpected Virtual/Pair lowered variant for native Vec method")
             }
         };
-        Some(jsast::program_to_string(&stmts))
+        Some((cx.temps(), stmts))
+    }
+
+    #[test]
+    fn typed_vec_short_copy_paths_preserve_offsets_and_bulk_float_copies() {
+        use mires_object::opts::Profile::{ReleaseSize, ReleaseSpeed};
+        use VecMethodFixtureKind::{TypedArrayF64, TypedArrayI32};
+
+        let mut script = String::from(
+            r#"'use strict';
+const assert = require('node:assert/strict');
+function check(T, clone, extend, cutoff) {
+  const bits = a => Array.from(new Uint8Array(a.buffer, a.byteOffset, a.byteLength));
+  for (const n of [0, 1, 32, 33]) {
+    const buf = T.from({length: n + 3}, (_, i) => -i - 1).subarray(1);
+    if (T === Float64Array) {
+      // A signaling NaN with a payload, in both the cloned and extended ranges.
+      new BigUint64Array(buf.buffer, buf.byteOffset, 2).fill(0x7ff0000000001234n);
+    }
+    const expectedClone = bits(buf.subarray(0, n));
+    const expectedExtend = [...bits(T.of(77)), ...bits(buf.subarray(1, n + 1))];
+    let slices = 0, views = 0;
+    buf.slice = (...args) => { ++slices; return T.prototype.slice.call(buf, ...args); };
+    buf.subarray = (...args) => { ++views; return T.prototype.subarray.call(buf, ...args); };
+    const copy = clone({buf, len: n});
+    const dst = {buf: new T(n + 1), len: 1};
+    dst.buf[0] = 77;
+    extend(dst, {$b: buf, $o: 1, $l: n});
+    buf.fill(0);
+    assert.equal(copy.len, n);
+    assert.deepEqual(bits(copy.buf), expectedClone);
+    assert.equal(dst.len, n + 1);
+    assert.deepEqual(bits(dst.buf), expectedExtend);
+    assert.equal(slices, Number(n > cutoff));
+    assert.equal(views, Number(n > cutoff));
+  }
+}
+"#,
+        );
+        for (kind, profile, ctor, cutoff) in [
+            (TypedArrayI32, ReleaseSpeed, "Int32Array", 32),
+            (TypedArrayI32, ReleaseSize, "Int32Array", 0),
+            (TypedArrayF64, ReleaseSpeed, "Float64Array", 0),
+        ] {
+            let opts = Opts::for_profile(profile);
+            let emit = |op| {
+                let (temps, stmts) = lower_vec_method_fixture(kind, op, false, &opts).unwrap();
+                let body: Vec<_> = temps
+                    .into_iter()
+                    .map(jsast::let_uninit)
+                    .chain(stmts)
+                    .collect();
+                jsast::program_to_string(&body)
+            };
+            let clone = emit(StandardOperation::VecClone);
+            let extend = emit(StandardOperation::VecExtendFromSlice);
+            script.push_str(&format!(
+                "{{
+                  const __rt = {{ _nv_et: () => new {ctor}(0) }};
+                  check({ctor}, (a0) => {{ {clone} }}, (a0,a1) => {{ {extend} }}, {cutoff});
+                }}\n"
+            ));
+        }
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node must execute typed vector copies");
+        assert!(
+            out.status.success(),
+            "{}\n{script}",
+            String::from_utf8_lossy(&out.stderr),
+        );
     }
 
     #[test]
