@@ -743,13 +743,16 @@ impl<'a, 'm> InlineCx<'a, 'm> {
         share_interns: bool,
         eligible_callers: Option<BTreeSet<JsName>>,
     ) -> Self {
-        // Run aggressive speed-first inlining only in the post-representation O pass for non-size
-        // optimized profiles (`ReleaseSpeed`), keeping `ReleaseSize` on the compact size-first
-        // `CostModel` (tight shared-callee cap, net <= 0 growth rule, small program budget) and
-        // keeping pre-repr carrier analysis (`NativeVec`/`NativeMap`/`HostString`) clean.
+        // Run aggressive speed-first inlining only in the post-representation O pass for non-size,
+        // non-`ReleaseFast` optimized profiles (`ReleaseSpeed`), keeping `ReleaseSize` and
+        // `ReleaseFast` on the compact size-first `CostModel` (tight shared-callee cap, net <= 0
+        // growth rule, small program budget, batched trivial-leaf cleanup) and keeping pre-repr
+        // carrier analysis (`NativeVec`/`NativeMap`/`HostString`) clean.
         let policy = if config.allow_std_post_repr
-            && config.profile != Some(crate::opts::Profile::ReleaseSize)
-        {
+            && !matches!(
+                config.profile,
+                Some(crate::opts::Profile::ReleaseSize | crate::opts::Profile::ReleaseFast)
+            ) {
             CostPolicy::SpeedFirst
         } else {
             CostPolicy::SizeFirst

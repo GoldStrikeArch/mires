@@ -339,38 +339,80 @@ fn contains_owned_container(table: &TypeTable, ty: TypeId, depth: u8) -> bool {
     }
 }
 
-/// Elides cross-block single-use `OpKind::Copy(src)` -> `OpKind::Move(src)` for uniquely-owned
-/// values (including canonical global `Vec`/`String` returns and disjoint fields of freshly owned
-/// structs/options such as `NativeMap::Remove` payloads), when `src` has a single use and the copy
-/// block is not in any CFG cycle excluding `src`'s root definition block.
-fn elide_cross_block_fresh_copies(
-    func: &mut FuncMut<'_>,
-    table: &TypeTable,
-    cfg: &mut CfgCache,
-    fresh_types: &mut FreshOwnedTypeCache,
-) -> bool {
-    let has_clone_copy = func.blocks.iter().any(|b| {
-        b.plain_ops.iter().any(|op| {
-            let Some(res) = op.result else { return false };
-            matches!(op.kind, OpKind::Copy(src) if func.values[res].carrier == Carrier::Baseline
-                && func.values[src].carrier == Carrier::Baseline
-                && func.values[res].ty == func.values[src].ty
-                && table.needs_clone(func.values[res].ty))
-        })
-    });
-    if !has_clone_copy {
-        return false;
+struct CrossBlockCopyUses {
+    total_uses: IndexVec<ValueId, usize>,
+    bad_field_base: BitSet<ValueId>,
+}
+
+fn collect_cross_block_copy_uses(func: &Func, table: &TypeTable) -> Option<CrossBlockCopyUses> {
+    // Fast O(ops) pre-check before counting uses or building `Cfg`: a rewrite can only fire on a
+    // cloning `Copy` when the function either produces a `NativeMap` value or copies a type
+    // containing an owned container (`Vec`/`String`).
+    let mut has_native_map_producer = false;
+    let mut any_clone_copy = false;
+    let mut any_container_clone_copy = false;
+    for b in &func.blocks {
+        for op in &b.plain_ops {
+            let Some(res) = op.result else { continue };
+            let res_def = func.values[res];
+            if res_def.carrier != Carrier::Baseline {
+                continue;
+            }
+            match &op.kind {
+                OpKind::NativeMap(m)
+                    if matches!(
+                        m.action,
+                        NativeMapAction::New
+                            | NativeMapAction::WithCapacity { .. }
+                            | NativeMapAction::Insert { .. }
+                            | NativeMapAction::Remove { .. }
+                    ) =>
+                {
+                    has_native_map_producer = true;
+                }
+                OpKind::Copy(src) => {
+                    let src_def = func.values[*src];
+                    if src_def.carrier == Carrier::Baseline
+                        && src_def.ty == res_def.ty
+                        && table.needs_clone(res_def.ty)
+                    {
+                        any_clone_copy = true;
+                        if !any_container_clone_copy
+                            && contains_owned_container(table, res_def.ty, 8)
+                        {
+                            any_container_clone_copy = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if !any_clone_copy || (!has_native_map_producer && !any_container_clone_copy) {
+        return None;
     }
 
-    let cfg_ref = cfg.get(func);
     let n_values = func.values.len();
-    let n_blocks = func.blocks.len();
     let mut total_uses: IndexVec<ValueId, usize> = IndexVec::from_elem(0, n_values);
     let mut bad_field_base: BitSet<ValueId> = BitSet::with_capacity(n_values);
-    let mut seen_fields: BTreeMap<ValueId, BTreeSet<(Option<u32>, u32)>> = BTreeMap::new();
+    let mut first_field: IndexVec<ValueId, Option<(Option<u32>, u32)>> =
+        IndexVec::from_elem(None, n_values);
+    let mut extra_fields: BTreeMap<ValueId, BTreeSet<(Option<u32>, u32)>> = BTreeMap::new();
+    let mut copy_srcs: Vec<(ValueId, TypeId)> = Vec::new();
 
     for block in &func.blocks {
         for op in &block.plain_ops {
+            if let (Some(res), OpKind::Copy(src)) = (op.result, &op.kind) {
+                let res_def = func.values[res];
+                let src_def = func.values[*src];
+                if res_def.carrier == Carrier::Baseline
+                    && src_def.carrier == Carrier::Baseline
+                    && src_def.ty == res_def.ty
+                    && table.needs_clone(res_def.ty)
+                {
+                    copy_srcs.push((*src, res_def.ty));
+                }
+            }
             match &op.kind {
                 OpKind::Discriminant(v) => {
                     total_uses[*v] += 1;
@@ -395,9 +437,17 @@ fn elide_cross_block_fresh_copies(
                 } => {
                     total_uses[*base] += 1;
                     if !bad_field_base.contains(*base) {
-                        let set = seen_fields.entry(*base).or_default();
-                        if !set.insert((*variant, *field)) {
-                            bad_field_base.insert(*base);
+                        let key = (*variant, *field);
+                        match first_field[*base] {
+                            None => first_field[*base] = Some(key),
+                            Some(prev) if prev == key => {
+                                bad_field_base.insert(*base);
+                            }
+                            Some(_) => {
+                                if !extra_fields.entry(*base).or_default().insert(key) {
+                                    bad_field_base.insert(*base);
+                                }
+                            }
                         }
                     }
                 }
@@ -421,166 +471,201 @@ fn elide_cross_block_fresh_copies(
         });
     }
 
-    let mut incoming_edges: IndexVec<RBlockId, Vec<(RBlockId, Vec<ValueId>)>> =
-        IndexVec::from_elem(Vec::new(), n_blocks);
-    for &bb in &cfg_ref.doms.rpo {
-        for (target, args) in func.blocks[bb].term.edges() {
-            if !args.is_empty() {
-                incoming_edges[target].push((bb, args.to_vec()));
+    let has_single_use_candidate = copy_srcs.iter().any(|&(src, ty)| {
+        total_uses[src] == 1 && (has_native_map_producer || contains_owned_container(table, ty, 8))
+    });
+    has_single_use_candidate.then_some(CrossBlockCopyUses {
+        total_uses,
+        bad_field_base,
+    })
+}
+
+/// Elides cross-block single-use `OpKind::Copy(src)` -> `OpKind::Move(src)` for uniquely-owned
+/// values (including canonical global `Vec`/`String` returns and disjoint fields of freshly owned
+/// structs/options such as `NativeMap::Remove` payloads), when `src` has a single use and the copy
+/// block is not in any CFG cycle excluding `src`'s root definition block.
+fn elide_cross_block_fresh_copies(
+    func: &mut FuncMut<'_>,
+    table: &TypeTable,
+    cfg: &mut CfgCache,
+    fresh_types: &mut FreshOwnedTypeCache,
+) -> bool {
+    let Some(CrossBlockCopyUses {
+        total_uses,
+        bad_field_base,
+    }) = collect_cross_block_copy_uses(func.as_func(), table)
+    else {
+        return false;
+    };
+    let n_values = func.values.len();
+    let n_blocks = func.blocks.len();
+
+    let rewrites = {
+        let f = func.as_func();
+        let cfg_ref = cfg.get(f);
+        let mut incoming_edges: IndexVec<RBlockId, Vec<(RBlockId, &[ValueId])>> =
+            IndexVec::from_elem(Vec::new(), n_blocks);
+        for &bb in &cfg_ref.doms.rpo {
+            for (target, args) in f.blocks[bb].term.edges() {
+                if !args.is_empty() {
+                    incoming_edges[target].push((bb, args));
+                }
             }
         }
-    }
 
-    let mut fresh: BitSet<ValueId> = BitSet::with_capacity(n_values);
-    let mut from_native_map: BitSet<ValueId> = BitSet::with_capacity(n_values);
-    // Root block where the uniquely-owned JS value was created (tracked through `Move`/`Field`).
-    let mut root_block: IndexVec<ValueId, Option<RBlockId>> = IndexVec::from_elem(None, n_values);
+        let mut fresh: BitSet<ValueId> = BitSet::with_capacity(n_values);
+        let mut from_native_map: BitSet<ValueId> = BitSet::with_capacity(n_values);
+        // Root block where the uniquely-owned JS value was created (tracked through `Move`/`Field`).
+        let mut root_block: IndexVec<ValueId, Option<RBlockId>> =
+            IndexVec::from_elem(None, n_values);
 
-    // Seed private-continuation `Invoke` call results (matching `opt/copy_elide.rs`).
-    for (b_id, block) in func.blocks.iter_enumerated() {
-        if let RTerm::Invoke { op, normal, unwind } = &block.term {
-            let n_blk = normal.block;
-            let u_blk = unwind.block;
-            if n_blk.0 != 0
-                && n_blk != b_id
-                && n_blk != u_blk
-                && cfg_ref.doms.preds.get(n_blk).map(Vec::as_slice) == Some(&[b_id])
-            {
-                if let Some(res) = op.result {
-                    let res_def = func.values[res];
-                    if res_def.carrier == Carrier::Baseline
-                        && matches!(
-                            &op.kind,
-                            OpKind::Call { callee, semantic, .. }
-                                if is_fresh_owned_call(callee, semantic)
-                        )
-                        && is_fresh_owned_value_ty(table, fresh_types, res_def.ty, 8)
-                    {
-                        fresh.insert(res);
-                        root_block[res] = Some(n_blk);
+        // Seed private-continuation `Invoke` call results (matching `opt/copy_elide.rs`).
+        for (b_id, block) in f.blocks.iter_enumerated() {
+            if let RTerm::Invoke { op, normal, unwind } = &block.term {
+                let n_blk = normal.block;
+                let u_blk = unwind.block;
+                if n_blk.0 != 0
+                    && n_blk != b_id
+                    && n_blk != u_blk
+                    && cfg_ref.doms.preds.get(n_blk).map(Vec::as_slice) == Some(&[b_id])
+                {
+                    if let Some(res) = op.result {
+                        let res_def = f.values[res];
+                        if res_def.carrier == Carrier::Baseline
+                            && matches!(
+                                &op.kind,
+                                OpKind::Call { callee, semantic, .. }
+                                    if is_fresh_owned_call(callee, semantic)
+                            )
+                            && is_fresh_owned_value_ty(table, fresh_types, res_def.ty, 8)
+                        {
+                            fresh.insert(res);
+                            root_block[res] = Some(n_blk);
+                        }
                     }
                 }
             }
         }
-    }
 
-    let mut rewrites: Vec<(RBlockId, usize, ValueId)> = Vec::new();
-    for &bb in &cfg_ref.doms.rpo {
-        if bb.0 > 0 && !incoming_edges[bb].is_empty() {
-            for (pos, &param) in func.blocks[bb].params.iter().enumerate() {
-                if func.values[param].carrier != Carrier::Baseline {
+        let mut rewrites: Vec<(RBlockId, usize, ValueId)> = Vec::new();
+        for &bb in &cfg_ref.doms.rpo {
+            if bb.0 > 0 && !incoming_edges[bb].is_empty() {
+                for (pos, &param) in f.blocks[bb].params.iter().enumerate() {
+                    if f.values[param].carrier != Carrier::Baseline {
+                        continue;
+                    }
+                    let all_fresh = incoming_edges[bb].iter().all(|&(pred_bb, args)| {
+                        let Some(&arg) = args.get(pos) else {
+                            return false;
+                        };
+                        arg != param
+                            && fresh.contains(arg)
+                            && total_uses[arg] == 1
+                            && root_block[arg].is_some_and(|orig| {
+                                cfg_ref.doms.dominates(orig, pred_bb)
+                                    && single_exec_per_origin(cfg_ref, orig, pred_bb)
+                            })
+                    });
+                    if all_fresh {
+                        fresh.insert(param);
+                        if incoming_edges[bb].iter().all(|&(_, args)| {
+                            args.get(pos)
+                                .is_some_and(|&arg| from_native_map.contains(arg))
+                        }) {
+                            from_native_map.insert(param);
+                        }
+                        root_block[param] = Some(bb);
+                    }
+                }
+            }
+
+            for (oi, op) in f.blocks[bb].plain_ops.iter().enumerate() {
+                let Some(res) = op.result else {
+                    continue;
+                };
+                let res_def = f.values[res];
+                if res_def.carrier != Carrier::Baseline {
                     continue;
                 }
-                let all_fresh = incoming_edges[bb].iter().all(|(pred_bb, args)| {
-                    let Some(&arg) = args.get(pos) else {
-                        return false;
-                    };
-                    arg != param
-                        && fresh.contains(arg)
-                        && total_uses[arg] == 1
-                        && root_block[arg].is_some_and(|orig| {
-                            cfg_ref.doms.dominates(orig, *pred_bb)
-                                && single_exec_per_origin(cfg_ref, orig, *pred_bb)
-                        })
-                });
-                if all_fresh {
-                    fresh.insert(param);
-                    if incoming_edges[bb].iter().all(|(_, args)| {
-                        args.get(pos)
-                            .is_some_and(|&arg| from_native_map.contains(arg))
-                    }) {
-                        from_native_map.insert(param);
+                match &op.kind {
+                    OpKind::Aggregate {
+                        active_field: None, ..
                     }
-                    root_block[param] = Some(bb);
-                }
-            }
-        }
-
-        for (oi, op) in func.blocks[bb].plain_ops.iter().enumerate() {
-            let Some(res) = op.result else {
-                continue;
-            };
-            let res_def = func.values[res];
-            if res_def.carrier != Carrier::Baseline {
-                continue;
-            }
-            match &op.kind {
-                OpKind::Aggregate {
-                    active_field: None, ..
-                }
-                | OpKind::Repeat { .. } => {
-                    fresh.insert(res);
-                    root_block[res] = Some(bb);
-                }
-                OpKind::Call {
-                    callee, semantic, ..
-                } if is_fresh_owned_call(callee, semantic)
-                    && is_fresh_owned_value_ty(table, fresh_types, res_def.ty, 8) =>
-                {
-                    fresh.insert(res);
-                    root_block[res] = Some(bb);
-                }
-                OpKind::NativeMap(m)
-                    if matches!(
-                        m.action,
-                        NativeMapAction::New
-                            | NativeMapAction::WithCapacity { .. }
-                            | NativeMapAction::Insert { .. }
-                            | NativeMapAction::Remove { .. }
-                    ) && is_fresh_owned_value_ty(table, fresh_types, res_def.ty, 8) =>
-                {
-                    fresh.insert(res);
-                    from_native_map.insert(res);
-                    root_block[res] = Some(bb);
-                }
-                OpKind::Move(src) => {
-                    if fresh.contains(*src) && total_uses[*src] == 1 {
-                        fresh.insert(res);
-                        if from_native_map.contains(*src) {
-                            from_native_map.insert(res);
-                        }
-                        root_block[res] = root_block[*src];
-                    }
-                }
-                OpKind::Field { base, .. } => {
-                    if fresh.contains(*base) && !bad_field_base.contains(*base) {
-                        fresh.insert(res);
-                        if from_native_map.contains(*base) {
-                            from_native_map.insert(res);
-                        }
-                        root_block[res] = root_block[*base];
-                    }
-                }
-                OpKind::Copy(src) => {
-                    let src_def = func.values[*src];
-                    if src_def.carrier == Carrier::Baseline
-                        && src_def.ty == res_def.ty
-                        && table.needs_clone(res_def.ty)
-                        && fresh.contains(*src)
-                        && total_uses[*src] == 1
-                        && (from_native_map.contains(*src)
-                            || contains_owned_container(table, res_def.ty, 8))
-                        && root_block[*src].is_some_and(|orig| {
-                            cfg_ref.doms.dominates(orig, bb)
-                                && single_exec_per_origin(cfg_ref, orig, bb)
-                        })
-                    {
-                        rewrites.push((bb, oi, *src));
-                        fresh.insert(res);
-                        if from_native_map.contains(*src) {
-                            from_native_map.insert(res);
-                        }
-                        root_block[res] = root_block[*src];
-                    } else if table.needs_clone(res_def.ty) {
-                        // A non-elided cloning `Copy` still yields a fresh owned value.
+                    | OpKind::Repeat { .. } => {
                         fresh.insert(res);
                         root_block[res] = Some(bb);
                     }
+                    OpKind::Call {
+                        callee, semantic, ..
+                    } if is_fresh_owned_call(callee, semantic)
+                        && is_fresh_owned_value_ty(table, fresh_types, res_def.ty, 8) =>
+                    {
+                        fresh.insert(res);
+                        root_block[res] = Some(bb);
+                    }
+                    OpKind::NativeMap(m)
+                        if matches!(
+                            m.action,
+                            NativeMapAction::New
+                                | NativeMapAction::WithCapacity { .. }
+                                | NativeMapAction::Insert { .. }
+                                | NativeMapAction::Remove { .. }
+                        ) && is_fresh_owned_value_ty(table, fresh_types, res_def.ty, 8) =>
+                    {
+                        fresh.insert(res);
+                        from_native_map.insert(res);
+                        root_block[res] = Some(bb);
+                    }
+                    OpKind::Move(src) => {
+                        if fresh.contains(*src) && total_uses[*src] == 1 {
+                            fresh.insert(res);
+                            if from_native_map.contains(*src) {
+                                from_native_map.insert(res);
+                            }
+                            root_block[res] = root_block[*src];
+                        }
+                    }
+                    OpKind::Field { base, .. } => {
+                        if fresh.contains(*base) && !bad_field_base.contains(*base) {
+                            fresh.insert(res);
+                            if from_native_map.contains(*base) {
+                                from_native_map.insert(res);
+                            }
+                            root_block[res] = root_block[*base];
+                        }
+                    }
+                    OpKind::Copy(src) => {
+                        let src_def = f.values[*src];
+                        if src_def.carrier == Carrier::Baseline
+                            && src_def.ty == res_def.ty
+                            && table.needs_clone(res_def.ty)
+                            && fresh.contains(*src)
+                            && total_uses[*src] == 1
+                            && (from_native_map.contains(*src)
+                                || contains_owned_container(table, res_def.ty, 8))
+                            && root_block[*src].is_some_and(|orig| {
+                                cfg_ref.doms.dominates(orig, bb)
+                                    && single_exec_per_origin(cfg_ref, orig, bb)
+                            })
+                        {
+                            rewrites.push((bb, oi, *src));
+                            fresh.insert(res);
+                            if from_native_map.contains(*src) {
+                                from_native_map.insert(res);
+                            }
+                            root_block[res] = root_block[*src];
+                        } else if table.needs_clone(res_def.ty) {
+                            // A non-elided cloning `Copy` still yields a fresh owned value.
+                            fresh.insert(res);
+                            root_block[res] = Some(bb);
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
-    }
+        rewrites
+    };
 
     if rewrites.is_empty() {
         return false;
@@ -596,18 +681,52 @@ fn path_uses_val(path: &[Proj], val: ValueId) -> bool {
         .any(|p| matches!(p, Proj::Index(v) if *v == val))
 }
 
-fn struct_or_tuple_field_tys(table: &TypeTable, ty: TypeId) -> Option<Vec<TypeId>> {
+fn is_narrowable_struct_or_tuple(table: &TypeTable, ty: TypeId) -> bool {
     if !table.needs_clone(ty) || table.crosses_transparent_union(ty) {
-        return None;
+        return false;
     }
-    let desc = table.get(ty)?;
+    let Some(desc) = table.get(ty) else {
+        return false;
+    };
     if desc.js.transparent.is_some()
         || !desc.layout.is_sized()
         || desc.boundary() != PinnedBoundary::None
         || desc.candidate().is_special_repr()
     {
+        return false;
+    }
+    match &desc.kind {
+        TypeKind::Adt {
+            kind: AdtKind::Struct { fields, .. },
+            ..
+        } => !fields.is_empty() && fields.iter().all(|f| table.get(f.ty).is_some()),
+        TypeKind::Tuple(elems) => {
+            !elems.is_empty() && elems.iter().all(|&ft| table.get(ft).is_some())
+        }
+        _ => false,
+    }
+}
+
+fn narrowable_field_ty(table: &TypeTable, ty: TypeId, field: u32) -> Option<TypeId> {
+    if !is_narrowable_struct_or_tuple(table, ty) {
         return None;
     }
+    let desc = table.get(ty)?;
+    match &desc.kind {
+        TypeKind::Adt {
+            kind: AdtKind::Struct { fields, .. },
+            ..
+        } => fields.get(FieldIdx(field)).map(|f| f.ty),
+        TypeKind::Tuple(elems) => elems.get(field as usize).copied(),
+        _ => None,
+    }
+}
+
+fn struct_or_tuple_field_tys(table: &TypeTable, ty: TypeId) -> Option<Vec<TypeId>> {
+    if !is_narrowable_struct_or_tuple(table, ty) {
+        return None;
+    }
+    let desc = table.get(ty)?;
     let field_tys: Vec<TypeId> = match &desc.kind {
         TypeKind::Adt {
             kind: AdtKind::Struct { fields, .. },
@@ -616,9 +735,6 @@ fn struct_or_tuple_field_tys(table: &TypeTable, ty: TypeId) -> Option<Vec<TypeId
         TypeKind::Tuple(elems) => elems.clone(),
         _ => return None,
     };
-    if field_tys.is_empty() || field_tys.iter().any(|&ft| table.get(ft).is_none()) {
-        return None;
-    }
     Some(field_tys)
 }
 
@@ -698,7 +814,7 @@ fn narrow_field_only_struct_copies(
                 if res_def.carrier == Carrier::Baseline
                     && src_def.carrier == Carrier::Baseline
                     && res_def.ty == src_def.ty
-                    && struct_or_tuple_field_tys(table, res_def.ty).is_some()
+                    && is_narrowable_struct_or_tuple(table, res_def.ty)
                 {
                     copy_defs.push((res, *src, bb, op_idx, op.origin));
                     is_cand_copy.insert(res);
@@ -729,6 +845,9 @@ fn narrow_field_only_struct_copies(
                     variant: None,
                     field,
                 } if is_cand_copy.contains(*base) => {
+                    if bad_cand.contains(*base) {
+                        continue;
+                    }
                     let Some(res) = op.result else {
                         bad_cand.insert(*base);
                         continue;
@@ -748,30 +867,29 @@ fn narrow_field_only_struct_copies(
                     path,
                     mutable: false,
                 } if is_cand_copy.contains(*v) => {
-                    if op.result.is_none() || path_uses_val(path, *v) {
-                        bad_cand.insert(*v);
-                    } else if let Some(Proj::Field { field, ty: proj_ty }) = path.first() {
-                        let base_ty = func.values[*v].ty;
-                        let matches_field =
-                            struct_or_tuple_field_tys(table, base_ty).is_some_and(|fts| {
-                                fts.get(*field as usize).copied() == Some(*proj_ty)
-                                    && table.is_indirect(*proj_ty)
-                            });
-                        if matches_field {
-                            borrow_uses
-                                .entry((*v, *field))
-                                .or_default()
-                                .push(NarrowBorrowUse {
-                                    bb,
-                                    op_idx,
-                                    rest_path: path[1..].to_vec(),
-                                });
-                            used_field_indices.entry(*v).or_default().insert(*field);
+                    if !bad_cand.contains(*v) {
+                        if op.result.is_none() || path_uses_val(path, *v) {
+                            bad_cand.insert(*v);
+                        } else if let Some(Proj::Field { field, ty: proj_ty }) = path.first() {
+                            let base_ty = func.values[*v].ty;
+                            let matches_field = narrowable_field_ty(table, base_ty, *field)
+                                == Some(*proj_ty)
+                                && table.is_indirect(*proj_ty);
+                            if matches_field {
+                                borrow_uses.entry((*v, *field)).or_default().push(
+                                    NarrowBorrowUse {
+                                        bb,
+                                        op_idx,
+                                        rest_path: path[1..].to_vec(),
+                                    },
+                                );
+                                used_field_indices.entry(*v).or_default().insert(*field);
+                            } else {
+                                bad_cand.insert(*v);
+                            }
                         } else {
                             bad_cand.insert(*v);
                         }
-                    } else {
-                        bad_cand.insert(*v);
                     }
                     for step in path {
                         if let Proj::Index(idx_v) = step {
@@ -1784,16 +1902,14 @@ pub(super) fn forward_same_block_cell_field_loads(
     let mut candidate_blocks: Vec<RBlockId> = Vec::new();
     for (block_id, block) in func.blocks.iter_enumerated() {
         let mut has_store = false;
-        let mut has_read = false;
         for op in &block.plain_ops {
             match op.kind {
                 OpKind::CellStore { .. } => has_store = true,
-                OpKind::CellLoad(_) | OpKind::Deref(_) => has_read = true,
+                OpKind::CellLoad(_) | OpKind::Deref(_) if has_store => {
+                    candidate_blocks.push(block_id);
+                    break;
+                }
                 _ => {}
-            }
-            if has_store && has_read {
-                candidate_blocks.push(block_id);
-                break;
             }
         }
     }

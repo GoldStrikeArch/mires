@@ -10,9 +10,11 @@ mod tests;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mires_config::{PanicTarget, RustOptLevel, Sha256Hex, SysrootKeyInput};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::cli::{PanicFmt, PanicMode};
 use crate::error::{command_failed, io_err, MiresError, Result};
@@ -22,7 +24,7 @@ use crate::util::{collect_cargo_artifact_dirs, target_rustflags_env_name, TempDi
 
 use lock::KeyLock;
 use sources::{
-    apply_all_patches, locate_rust_src_library, query_rustc_identity, sync_library_sources,
+    apply_all_patches, locate_rust_src_library, query_rustc_identity_cached, sync_library_sources,
 };
 
 #[derive(Clone, Debug)]
@@ -48,19 +50,300 @@ pub fn normalize_sysroot_emit_args(raw: &str, _panic: PanicMode) -> String {
     mires_config::normalized_emit_args_str(raw)
 }
 
+const SYSROOT_KEY_CACHE_SCHEMA: u32 = 1;
+const SYSROOT_KEY_CACHE_RACY_WINDOW: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SysrootKeyCacheEntry {
+    schema: u32,
+    lookup_key: String,
+    source_stat_digest: String,
+    sysroot_key: String,
+}
+
 #[cfg(test)]
 pub fn compute_sysroot_key(input: &SysrootKeyInput<'_>) -> Result<Sha256Hex> {
-    let rustc_identity = query_rustc_identity(input.channel)?;
+    let rustc_identity = query_rustc_identity_cached(input.channel, None)?;
     mires_config::compute_sysroot_key(input, &rustc_identity).map_err(MiresError::Toolchain)
 }
 
 pub fn compute_sysroot_key_with_dylib_sha(
     input: &SysrootKeyInput<'_>,
     dylib_sha256: &Sha256Hex,
+    cache_root: Option<&Path>,
 ) -> Result<Sha256Hex> {
-    let rustc_identity = query_rustc_identity(input.channel)?;
-    mires_config::compute_sysroot_key_with_dylib_sha(input, dylib_sha256, &rustc_identity)
-        .map_err(MiresError::Toolchain)
+    let rustc_identity = query_rustc_identity_cached(input.channel, cache_root)?;
+    compute_sysroot_key_with_identity_cached_at(
+        input,
+        dylib_sha256,
+        &rustc_identity,
+        cache_root,
+        SystemTime::now(),
+        || {
+            mires_config::compute_sysroot_key_with_dylib_sha(input, dylib_sha256, &rustc_identity)
+                .map_err(MiresError::Toolchain)
+        },
+    )
+}
+
+fn compute_sysroot_key_with_identity_cached_at<F>(
+    input: &SysrootKeyInput<'_>,
+    dylib_sha256: &Sha256Hex,
+    rustc_identity: &str,
+    cache_root: Option<&Path>,
+    now: SystemTime,
+    recompute_fn: F,
+) -> Result<Sha256Hex>
+where
+    F: FnOnce() -> Result<Sha256Hex>,
+{
+    let Some(cache_root) = cache_root else {
+        return recompute_fn();
+    };
+
+    let stat_digest = compute_sysroot_sources_stat_digest(input, now);
+    let lookup_key = compute_sysroot_key_lookup_id(input, dylib_sha256, rustc_identity);
+    let cache_file = cache_root
+        .join("sha256-cache")
+        .join(format!("sysroot-key-{}.json", &lookup_key.as_str()[..24]));
+
+    if let Some(ref digest) = stat_digest {
+        if let Ok(raw) = fs::read_to_string(&cache_file) {
+            if let Ok(entry) = serde_json::from_str::<SysrootKeyCacheEntry>(&raw) {
+                if entry.schema == SYSROOT_KEY_CACHE_SCHEMA
+                    && entry.lookup_key == lookup_key.as_str()
+                    && entry.source_stat_digest == digest.as_str()
+                {
+                    if let Ok(cached_key) = Sha256Hex::parse(&entry.sysroot_key) {
+                        return Ok(cached_key);
+                    }
+                }
+            }
+        }
+    }
+
+    let computed = recompute_fn()?;
+    if let Some(digest) = stat_digest {
+        let entry = SysrootKeyCacheEntry {
+            schema: SYSROOT_KEY_CACHE_SCHEMA,
+            lookup_key: lookup_key.as_str().to_owned(),
+            source_stat_digest: digest.as_str().to_owned(),
+            sysroot_key: computed.as_str().to_owned(),
+        };
+        if let Ok(serialized) = serde_json::to_vec(&entry) {
+            if crate::util::write_file_atomic(&cache_file, &serialized).is_err() {
+                // Read-only cache directory: proceed without persisting cache entry.
+            }
+        }
+    }
+    Ok(computed)
+}
+
+fn compute_sysroot_key_lookup_id(
+    input: &SysrootKeyInput<'_>,
+    dylib_sha256: &Sha256Hex,
+    rustc_identity: &str,
+) -> Sha256Hex {
+    let sources_canon = crate::util::canonicalize_clean(input.sources_root);
+    let spec_canon = match input.panic_target {
+        PanicTarget::Unwind {
+            target_spec: Some(spec),
+        } => crate::util::canonicalize_clean(spec)
+            .to_string_lossy()
+            .into_owned(),
+        PanicTarget::Unwind { target_spec: None } | PanicTarget::Abort => String::new(),
+    };
+    let normalized_args = mires_config::normalized_emit_args_str(input.emit_args_raw);
+    let rust_opt = input.rust_opt_level.map_or("default", RustOptLevel::as_str);
+
+    let mut hasher = Sha256::new();
+    for part in [
+        "sysroot-key-cache-v1",
+        &sources_canon.to_string_lossy(),
+        input.channel,
+        rustc_identity,
+        dylib_sha256.as_str(),
+        input.panic_target.target_name(),
+        &spec_canon,
+        input.panic_fmt.as_str(),
+        &normalized_args,
+        rust_opt,
+    ] {
+        hasher.update(part.as_bytes());
+        hasher.update([0u8]);
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    Sha256Hex::from_digest_bytes(&digest)
+}
+
+/// Compute a lightweight stat-only digest over `patches/`, `mires-std/`, `mires-test/`, `targets/`
+/// (and any explicit unwind target spec) without reading file contents.
+///
+/// Returns `None` (failing closed to full SHA-256 recomputation) if any watched file cannot be
+/// stat'd or was modified within the racy filesystem timestamp window.
+fn compute_sysroot_sources_stat_digest(
+    input: &SysrootKeyInput<'_>,
+    now: SystemTime,
+) -> Option<Sha256Hex> {
+    let mut entries: Vec<(String, u64, u64, u32)> = Vec::new();
+    let root = input.sources_root;
+
+    // 1. `patches/*.patch` and `patches/unwind/*.patch`
+    collect_patch_stat_entries("patches", &root.join("patches"), now, &mut entries)?;
+    collect_patch_stat_entries(
+        "patches/unwind",
+        &root.join("patches").join("unwind"),
+        now,
+        &mut entries,
+    )?;
+
+    // 2. `mires-std/` and `mires-test/` (`Cargo.toml` + `src/**/*.rs`)
+    collect_crate_stat_entries(root, "mires-std", now, &mut entries)?;
+    collect_crate_stat_entries(root, "mires-test", now, &mut entries)?;
+
+    // 3. `targets/` (all regular files)
+    let targets_dir = root.join("targets");
+    if targets_dir.is_dir() {
+        collect_tree_stat_entries("targets", &targets_dir, false, now, &mut entries)?;
+    }
+
+    // 4. Explicit unwind target spec (if supplied, possibly outside `targets/`)
+    if let PanicTarget::Unwind {
+        target_spec: Some(spec),
+    } = input.panic_target
+    {
+        let (len, secs, nanos) = stat_settled_file(spec, now)?;
+        let canon = crate::util::canonicalize_clean(spec);
+        entries.push((
+            format!("explicit-spec:{}", canon.to_string_lossy()),
+            len,
+            secs,
+            nanos,
+        ));
+    }
+
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"sysroot-stat-v1\0");
+    for (rel, len, secs, nanos) in entries {
+        hasher.update(rel.as_bytes());
+        hasher.update([0u8]);
+        hasher.update(len.to_le_bytes());
+        hasher.update(secs.to_le_bytes());
+        hasher.update(nanos.to_le_bytes());
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    Some(Sha256Hex::from_digest_bytes(&digest))
+}
+
+fn stat_settled_file(path: &Path, now: SystemTime) -> Option<(u64, u64, u32)> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let modified = meta.modified().ok()?;
+    let age = now.duration_since(modified).ok()?;
+    if age < SYSROOT_KEY_CACHE_RACY_WINDOW {
+        return None;
+    }
+    let since_epoch = modified.duration_since(UNIX_EPOCH).ok()?;
+    Some((
+        meta.len(),
+        since_epoch.as_secs(),
+        since_epoch.subsec_nanos(),
+    ))
+}
+
+fn collect_patch_stat_entries(
+    prefix: &str,
+    dir: &Path,
+    now: SystemTime,
+    out: &mut Vec<(String, u64, u64, u32)>,
+) -> Option<()> {
+    if !dir.is_dir() {
+        return Some(());
+    }
+    let read_dir = fs::read_dir(dir).ok()?;
+    for entry in read_dir {
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        let name_str = name.to_str()?;
+        if name_str.starts_with('.') || !name_str.ends_with(".patch") {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_file() {
+            let (len, secs, nanos) = stat_settled_file(&path, now)?;
+            out.push((format!("{prefix}/{name_str}"), len, secs, nanos));
+        }
+    }
+    Some(())
+}
+
+fn collect_crate_stat_entries(
+    sources_root: &Path,
+    crate_dir_name: &str,
+    now: SystemTime,
+    out: &mut Vec<(String, u64, u64, u32)>,
+) -> Option<()> {
+    let dir = sources_root.join(crate_dir_name);
+    let manifest = dir.join("Cargo.toml");
+    if manifest.is_file() {
+        let (len, secs, nanos) = stat_settled_file(&manifest, now)?;
+        out.push((format!("{crate_dir_name}/Cargo.toml"), len, secs, nanos));
+    }
+    let src_dir = dir.join("src");
+    if src_dir.is_dir() {
+        collect_tree_stat_entries(&format!("{crate_dir_name}/src"), &src_dir, true, now, out)?;
+    }
+    Some(())
+}
+
+fn collect_tree_stat_entries(
+    root_prefix: &str,
+    root_dir: &Path,
+    rs_only: bool,
+    now: SystemTime,
+    out: &mut Vec<(String, u64, u64, u32)>,
+) -> Option<()> {
+    let mut stack: Vec<(String, PathBuf)> = vec![(root_prefix.to_owned(), root_dir.to_path_buf())];
+    while let Some((prefix, dir)) = stack.pop() {
+        let read_dir = fs::read_dir(&dir).ok()?;
+        for entry in read_dir {
+            let entry = entry.ok()?;
+            let ft = entry.file_type().ok()?;
+            let name = entry.file_name();
+            let name_str = name.to_str()?;
+            let rel = format!("{prefix}/{name_str}");
+            let path = entry.path();
+            if ft.is_dir() {
+                if !name_str.starts_with('.') && name_str != "target" {
+                    stack.push((rel, path));
+                }
+            } else if ft.is_file() {
+                if rs_only && !name_str.ends_with(".rs") {
+                    continue;
+                }
+                let (len, secs, nanos) = stat_settled_file(&path, now)?;
+                out.push((rel, len, secs, nanos));
+            } else if ft.is_symlink() {
+                let meta = fs::metadata(&path).ok()?;
+                if meta.is_dir() {
+                    if !name_str.starts_with('.') && name_str != "target" {
+                        stack.push((rel, path));
+                    }
+                } else if meta.is_file() {
+                    if rs_only && !name_str.ends_with(".rs") {
+                        continue;
+                    }
+                    let (len, secs, nanos) = stat_settled_file(&path, now)?;
+                    out.push((rel, len, secs, nanos));
+                }
+            }
+        }
+    }
+    Some(())
 }
 
 pub fn sysroot_has_core_libs(sysroot: &Path, target_name: &str) -> bool {
@@ -143,9 +426,11 @@ pub fn keyed_sysroot_is_ready(
     true
 }
 
+/// Build or reuse a keyed Mires sysroot.
+///
+/// Callers ensure the pinned rustup channel is installed beforehand; when a sysroot build is
+/// actually triggered on a cache miss, this function also ensures the `rust-src` component.
 pub fn build_sysroot_native(req: &SysrootBuildRequest<'_>) -> Result<PathBuf> {
-    toolchain::ensure_rustup_channel(req.channel, false, req.verbose)?;
-
     let panic = req.panic_target.panic_mode();
     let target_name = panic.target_name();
     let normalized_args = normalize_sysroot_emit_args(req.emit_args_raw, panic);
@@ -161,6 +446,7 @@ pub fn build_sysroot_native(req: &SysrootBuildRequest<'_>) -> Result<PathBuf> {
             rust_opt_level: req.rust_opt_level,
         },
         req.dylib_sha256,
+        Some(req.cache_root),
     )?;
 
     let sysroot_dir = req.sysroots_dir.join(key.as_str());

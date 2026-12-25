@@ -8,8 +8,8 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::ops::Deref;
-use std::sync::{OnceLock, RwLock};
+use std::ops::{Deref, Range};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -26,7 +26,7 @@ use crate::jir::summary::{self, ItemClass, ItemSummary, SemanticKey, SummaryPayl
 use crate::jir::JIR_SCHEMA;
 
 /// The object format. Every object in a program has to carry this one.
-pub const FORMAT_VERSION: u16 = 38;
+pub const FORMAT_VERSION: u16 = 39;
 
 /// The marker that opens an object file.
 pub const MAGIC: [u8; 6] = *b"MIRES\0";
@@ -625,6 +625,126 @@ impl Writer {
 // Reading
 // -------------------------------------------------------------------------------------------
 
+#[derive(Clone)]
+struct SharedSlice {
+    backing: Arc<[u8]>,
+    range: Range<usize>,
+}
+
+impl SharedSlice {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        &self.backing[self.range.clone()]
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.range.len()
+    }
+}
+
+/// One retained object section backed by a zero-copy [`SharedSlice`] and guarded by an
+/// at-most-once checksum verification gate.
+struct LazySection {
+    id: SectionId,
+    checksum: Hash128,
+    data: RwLock<Option<SharedSlice>>,
+    verified: OnceLock<Result<(), ObjectError>>,
+}
+
+impl LazySection {
+    fn new(id: SectionId, checksum: Hash128, slice: SharedSlice, eager_verified: bool) -> Self {
+        let verified = if eager_verified {
+            OnceLock::from(Ok(()))
+        } else {
+            OnceLock::new()
+        };
+        Self {
+            id,
+            checksum,
+            data: RwLock::new(Some(slice)),
+            verified,
+        }
+    }
+
+    fn verify(&self) -> Result<(), ObjectError> {
+        if let Some(res) = self.verified.get() {
+            return res.clone();
+        }
+        self.with_verified(|_| Ok(()))
+    }
+
+    fn with_verified<T>(
+        &self,
+        f: impl FnOnce(&[u8]) -> Result<T, ObjectError>,
+    ) -> Result<T, ObjectError> {
+        let guard = self.data.read().expect("Object section RwLock poisoned");
+        let slice = guard.as_ref().ok_or_else(|| {
+            ObjectError::Corrupt(format!("{} section has been released", self.id.name()))
+        })?;
+        let bytes = slice.as_slice();
+        let verified = self.verified.get_or_init(|| {
+            if Hash128::of(bytes) == self.checksum {
+                Ok(())
+            } else {
+                Err(ObjectError::Corrupt(format!(
+                    "{} (id {}) fails its checksum",
+                    self.id.name(),
+                    self.id as u16
+                )))
+            }
+        });
+        if let Err(err) = verified {
+            return Err(err.clone());
+        }
+        f(bytes)
+    }
+
+    fn release(&self) {
+        let taken = {
+            let mut guard = self.data.write().expect("Object section RwLock poisoned");
+            guard.take()
+        };
+        drop(taken);
+    }
+
+    fn len(&self) -> usize {
+        self.data
+            .read()
+            .expect("Object section RwLock poisoned")
+            .as_ref()
+            .map_or(0, SharedSlice::len)
+    }
+
+    #[cfg(test)]
+    fn is_released(&self) -> bool {
+        self.data
+            .read()
+            .expect("Object section RwLock poisoned")
+            .is_none()
+    }
+}
+
+impl Clone for LazySection {
+    fn clone(&self) -> Self {
+        let verified = match self.verified.get() {
+            Some(res) => OnceLock::from(res.clone()),
+            None => OnceLock::new(),
+        };
+        Self {
+            id: self.id,
+            checksum: self.checksum,
+            data: RwLock::new(
+                self.data
+                    .read()
+                    .expect("Object section RwLock poisoned")
+                    .clone(),
+            ),
+            verified,
+        }
+    }
+}
+
 /// The shared, immutable object backing retained inside `Arc<Object>` for lazy interns, body,
 /// origin, and source decoding.
 ///
@@ -632,15 +752,15 @@ impl Writer {
 /// sharing an `Arc<Object>` across items can never retain hollowed buffers.
 pub struct Object {
     pub header: Header,
-    interns_section: RwLock<Vec<u8>>,
+    interns_section: LazySection,
     interns_cache: OnceLock<Result<Interns, ObjectError>>,
     /// The S3 blob table.
     pub blobs: Vec<BlobEntry>,
     /// The section table, for size reports.
     pub sections: Vec<SectionEntry>,
-    bodies: RwLock<Vec<u8>>,
-    origins: RwLock<Vec<u8>>,
-    sources: RwLock<Vec<u8>>,
+    bodies: LazySection,
+    origins: LazySection,
+    sources: LazySection,
 }
 
 impl Clone for Object {
@@ -651,28 +771,13 @@ impl Clone for Object {
         };
         Self {
             header: self.header.clone(),
-            interns_section: RwLock::new(
-                self.interns_section
-                    .read()
-                    .expect("interns_section RwLock poisoned")
-                    .clone(),
-            ),
+            interns_section: self.interns_section.clone(),
             interns_cache,
             blobs: self.blobs.clone(),
             sections: self.sections.clone(),
-            bodies: RwLock::new(self.bodies.read().expect("bodies RwLock poisoned").clone()),
-            origins: RwLock::new(
-                self.origins
-                    .read()
-                    .expect("origins RwLock poisoned")
-                    .clone(),
-            ),
-            sources: RwLock::new(
-                self.sources
-                    .read()
-                    .expect("sources RwLock poisoned")
-                    .clone(),
-            ),
+            bodies: self.bodies.clone(),
+            origins: self.origins.clone(),
+            sources: self.sources.clone(),
         }
     }
 }
@@ -682,28 +787,12 @@ impl fmt::Debug for Object {
         f.debug_struct("Object")
             .field("header", &self.header)
             .field("interns_decoded", &self.interns_cache.get().is_some())
-            .field(
-                "interns_section_len",
-                &self
-                    .interns_section
-                    .read()
-                    .expect("interns_section RwLock poisoned")
-                    .len(),
-            )
+            .field("interns_section_len", &self.interns_section.len())
             .field("blobs", &self.blobs)
             .field("sections", &self.sections)
-            .field(
-                "bodies_len",
-                &self.bodies.read().expect("bodies RwLock poisoned").len(),
-            )
-            .field(
-                "origins_len",
-                &self.origins.read().expect("origins RwLock poisoned").len(),
-            )
-            .field(
-                "sources_len",
-                &self.sources.read().expect("sources RwLock poisoned").len(),
-            )
+            .field("bodies_len", &self.bodies.len())
+            .field("origins_len", &self.origins.len())
+            .field("sources_len", &self.sources.len())
             .finish()
     }
 }
@@ -751,10 +840,50 @@ pub fn is_object(bytes: &[u8]) -> bool {
     bytes.len() >= MAGIC.len() + 2 && bytes.starts_with(&MAGIC)
 }
 
-/// Reads an object. `Ok(None)` for bytes that do not start with `MAGIC`: something another
-/// producer wrote (e.g. rustc metadata), or a finished JavaScript program. An object in another
-/// format is an error.
+/// Reads an object with eager verification of all section checksums.
+///
+/// `Ok(None)` for bytes that do not start with `MAGIC`: something another producer wrote (e.g.
+/// rustc metadata), or a finished JavaScript program. An object in another format is an error.
 pub fn read(bytes: &[u8]) -> Result<Option<RawObject>, ObjectError> {
+    if !is_object(bytes) {
+        return Ok(None);
+    }
+    let backing: Arc<[u8]> = Arc::from(bytes);
+    let len = backing.len();
+    read_shared_impl(backing, 0..len, false)
+}
+
+/// Zero-copy counterpart of [`read`]: parses an object at `backing[range]` without copying any
+/// section buffers, verifying all section checksums eagerly.
+pub fn read_shared(
+    backing: Arc<[u8]>,
+    range: Range<usize>,
+) -> Result<Option<RawObject>, ObjectError> {
+    read_shared_impl(backing, range, false)
+}
+
+/// Zero-copy object reader with lazy section checksum verification: validates header, section
+/// table bounds, and section S2 (`Summaries`) checksum eagerly, while deferring S1 (`Interns`),
+/// S3 (`Bodies`), S4 (`Origins`), and S5 (`Sources`) checksum verification to first access of
+/// each section (cached via `OnceLock`, fail-closed on any corrupted read section).
+pub fn read_shared_lazy(
+    backing: Arc<[u8]>,
+    range: Range<usize>,
+) -> Result<Option<RawObject>, ObjectError> {
+    read_shared_impl(backing, range, true)
+}
+
+fn read_shared_impl(
+    backing: Arc<[u8]>,
+    range: Range<usize>,
+    lazy: bool,
+) -> Result<Option<RawObject>, ObjectError> {
+    if range.start > range.end || range.end > backing.len() {
+        return Err(ObjectError::Corrupt(
+            "object slice range lies outside backing buffer".to_owned(),
+        ));
+    }
+    let bytes = &backing[range.clone()];
     if !is_object(bytes) {
         return Ok(None);
     }
@@ -778,86 +907,113 @@ pub fn read(bytes: &[u8]) -> Result<Option<RawObject>, ObjectError> {
     let table_len = cursor.u32()? as usize;
     let sections: Vec<SectionEntry> = codec::decode(cursor.take(table_len)?, "section table")?;
 
-    let mut found: BTreeMap<u16, &[u8]> = BTreeMap::new();
+    let mut found: BTreeMap<u16, (Range<usize>, Hash128)> = BTreeMap::new();
     for entry in &sections {
-        let start = entry.offset as usize;
+        let start = usize::try_from(entry.offset).map_err(|_| {
+            ObjectError::Corrupt(format!("section {} offset overflows usize", entry.id))
+        })?;
+        let len = usize::try_from(entry.len).map_err(|_| {
+            ObjectError::Corrupt(format!("section {} length overflows usize", entry.id))
+        })?;
         let end = start
-            .checked_add(entry.len as usize)
+            .checked_add(len)
             .filter(|end| *end <= bytes.len())
             .ok_or_else(|| {
                 ObjectError::Corrupt(format!("section {} lies outside the object", entry.id))
             })?;
-        let payload = &bytes[start..end];
-        if Hash128::of(payload) != entry.checksum {
+        let verify_now = !lazy
+            || entry.id == SectionId::Summaries as u16
+            || SectionId::from_id(entry.id).is_none();
+        if verify_now && Hash128::of(&bytes[start..end]) != entry.checksum {
             let name = SectionId::from_id(entry.id).map_or("unknown section", SectionId::name);
             return Err(ObjectError::Corrupt(format!(
                 "{name} (id {}) fails its checksum",
                 entry.id
             )));
         }
-        found.insert(entry.id, payload);
+        let abs_start = range.start + start;
+        let abs_end = range.start + end;
+        found.insert(entry.id, (abs_start..abs_end, entry.checksum));
     }
-    let section = |id: SectionId| -> Result<&[u8], ObjectError> {
+    let section = |id: SectionId| -> Result<(Range<usize>, Hash128), ObjectError> {
         found
             .get(&(id as u16))
-            .copied()
+            .cloned()
             .ok_or_else(|| ObjectError::Corrupt(format!("{} is missing", id.name())))
     };
 
-    let interns_section = section(SectionId::Interns)?.to_vec();
+    let (s1_range, s1_checksum) = section(SectionId::Interns)?;
+    let (s2_range, _) = section(SectionId::Summaries)?;
+    let (s3_range, s3_checksum) = section(SectionId::Bodies)?;
+    let (s4_range, s4_checksum) = section(SectionId::Origins)?;
+    let (s5_range, s5_checksum) = section(SectionId::Sources)?;
 
-    let records: Vec<ItemRecord> = codec::decode(section(SectionId::Summaries)?, "summary index")?;
+    let records: Vec<ItemRecord> = codec::decode(&backing[s2_range], "summary index")?;
 
-    let s3 = section(SectionId::Bodies)?;
+    let s3 = &backing[s3_range.clone()];
     let mut s3_cursor = Cursor { bytes: s3, at: 0 };
     let blob_table_len = s3_cursor.u32()? as usize;
     let blobs: Vec<BlobEntry> = codec::decode(s3_cursor.take(blob_table_len)?, "blob table")?;
 
+    let make_section = |id: SectionId, sec_range: Range<usize>, checksum: Hash128| {
+        LazySection::new(
+            id,
+            checksum,
+            SharedSlice {
+                backing: Arc::clone(&backing),
+                range: sec_range,
+            },
+            !lazy,
+        )
+    };
+
     Ok(Some(RawObject {
         object: Object {
             header,
-            interns_section: RwLock::new(interns_section),
+            interns_section: make_section(SectionId::Interns, s1_range, s1_checksum),
             interns_cache: OnceLock::new(),
             blobs,
             sections,
-            bodies: RwLock::new(s3.to_vec()),
-            origins: RwLock::new(section(SectionId::Origins)?.to_vec()),
-            sources: RwLock::new(section(SectionId::Sources)?.to_vec()),
+            bodies: make_section(SectionId::Bodies, s3_range, s3_checksum),
+            origins: make_section(SectionId::Origins, s4_range, s4_checksum),
+            sources: make_section(SectionId::Sources, s5_range, s5_checksum),
         },
         records,
     }))
 }
 
-fn release_section_buf(lock: &RwLock<Vec<u8>>) {
-    let taken = {
-        let mut guard = lock.write().expect("Object section RwLock poisoned");
-        std::mem::take(&mut *guard)
-    };
-    drop(taken);
-}
-
 impl Object {
+    /// Verifies the checksums of all retained sections (`S1`, `S3`, `S4`, `S5`) eagerly.
+    ///
+    /// For objects opened with [`read`] or [`read_shared`], every section is already verified and
+    /// this is an O(1) no-op. For objects opened with [`read_shared_lazy`], this checks every
+    /// section whose checksum has not yet been computed.
+    pub fn verify_all_sections(&self) -> Result<(), ObjectError> {
+        self.interns_section.verify()?;
+        self.bodies.verify()?;
+        self.origins.verify()?;
+        self.sources.verify()?;
+        Ok(())
+    }
+
     /// Lazily decompresses and decodes section S1 (`Interns`) on first access.
     pub fn interns(&self) -> Result<&Interns, ObjectError> {
         self.interns_cache
             .get_or_init(|| {
-                let interns_plain = {
-                    let section = self
-                        .interns_section
-                        .read()
-                        .expect("interns_section RwLock poisoned");
-                    let packed: Packed = codec::decode(&section, "interns section")?;
-                    self.header
+                let interns_plain = self.interns_section.with_verified(|section| {
+                    let packed: Packed = codec::decode(section, "interns section")?;
+                    Ok(self
+                        .header
                         .codec
-                        .decompress(&packed.data, packed.ulen as usize)?
-                };
+                        .decompress(&packed.data, packed.ulen as usize)?)
+                })?;
                 Ok(codec::decode(&interns_plain, "interns")?)
             })
             .as_ref()
             .map_err(Clone::clone)
     }
 
-    /// Releases decoded section byte buffers to reclaim RSS once their contents are no longer
+    /// Releases decoded section slice references to reclaim RSS once their contents are no longer
     /// needed.
     ///
     /// Only releases `interns_section` once `interns_cache` is populated so subsequent
@@ -866,26 +1022,26 @@ impl Object {
     /// similarly retains `S4` compressed origins.
     pub fn release_decoded_sections(&self, keep_bodies: bool, keep_origins: bool) {
         if self.interns_cache.get().is_some() {
-            release_section_buf(&self.interns_section);
+            self.interns_section.release();
         }
-        release_section_buf(&self.sources);
+        self.sources.release();
         if !keep_bodies {
-            release_section_buf(&self.bodies);
+            self.bodies.release();
         }
         if !keep_origins {
-            release_section_buf(&self.origins);
+            self.origins.release();
         }
     }
 
     /// Source text captured when this object was compiled, decoded only for map emission.
     pub fn sources(&self) -> Result<BTreeMap<String, String>, ObjectError> {
-        let bytes = {
-            let section = self.sources.read().expect("sources RwLock poisoned");
-            let packed: Packed = codec::decode(&section, "source text section")?;
-            self.header
+        let bytes = self.sources.with_verified(|section| {
+            let packed: Packed = codec::decode(section, "source text section")?;
+            Ok(self
+                .header
                 .codec
-                .decompress(&packed.data, packed.ulen as usize)?
-        };
+                .decompress(&packed.data, packed.ulen as usize)?)
+        })?;
         Ok(codec::decode(&bytes, "source texts")?)
     }
 
@@ -900,13 +1056,12 @@ impl Object {
         else {
             return Ok(None);
         };
-        let bytes = {
-            let section = self.bodies.read().expect("bodies RwLock poisoned");
-            self.inflate(&section, blob)
-        }
-        .map_err(|err| ObjectError::Item {
-            name: item.key.link_name.clone(),
-            message: format!("body blob: {err}"),
+        let bytes = self.bodies.with_verified(|section| {
+            self.inflate(section, blob)
+                .map_err(|err| ObjectError::Item {
+                    name: item.key.link_name.clone(),
+                    message: format!("body blob: {err}"),
+                })
         })?;
         let actual = Hash128::of(&bytes);
         if actual != *expected {
@@ -928,13 +1083,12 @@ impl Object {
         let Some(blob) = item.origin_blob() else {
             return Ok(None);
         };
-        let bytes = {
-            let section = self.origins.read().expect("origins RwLock poisoned");
-            self.inflate(&section, &blob)
-        }
-        .map_err(|err| ObjectError::Item {
-            name: item.key.link_name.clone(),
-            message: format!("origin blob: {err}"),
+        let bytes = self.origins.with_verified(|section| {
+            self.inflate(section, &blob)
+                .map_err(|err| ObjectError::Item {
+                    name: item.key.link_name.clone(),
+                    message: format!("origin blob: {err}"),
+                })
         })?;
         codec::decode_origins(&bytes)
             .map(Some)
@@ -1556,26 +1710,30 @@ mod tests {
     #[test]
     fn object_release_decoded_sections_reclaims_memory_and_keeps_requested_sections() {
         let (bytes, bodies) = sample();
-        let raw = read(&bytes).unwrap().unwrap();
+        let backing: Arc<[u8]> = Arc::from(bytes);
+        let len = backing.len();
+        let raw = read_shared(Arc::clone(&backing), 0..len).unwrap().unwrap();
         let (obj, tables) = raw.into_parts();
+        // 1 caller ref + 4 retained sections (S1, S3, S4, S5).
+        assert_eq!(Arc::strong_count(&backing), 5);
 
         // Calling before `interns()` is cached preserves `interns_section` so `interns()` still works.
         obj.release_decoded_sections(true, true);
         assert!(
-            !obj.interns_section.read().unwrap().is_empty(),
+            !obj.interns_section.is_released(),
             "uncached interns_section must not be dropped"
         );
-        assert!(obj.sources.read().unwrap().is_empty());
-        assert_eq!(obj.sources.read().unwrap().capacity(), 0);
+        assert!(obj.sources.is_released());
+        assert_eq!(Arc::strong_count(&backing), 4);
         assert!(obj.sources().is_err());
 
         // Populate `interns_cache`, then release while keeping bodies & origins.
         assert!(obj.interns().unwrap().types.get(I32).is_some());
         obj.release_decoded_sections(true, true);
-        assert!(obj.interns_section.read().unwrap().is_empty());
-        assert_eq!(obj.interns_section.read().unwrap().capacity(), 0);
-        assert!(!obj.bodies.read().unwrap().is_empty());
-        assert!(!obj.origins.read().unwrap().is_empty());
+        assert!(obj.interns_section.is_released());
+        assert!(!obj.bodies.is_released());
+        assert!(!obj.origins.is_released());
+        assert_eq!(Arc::strong_count(&backing), 3);
 
         // Cached interns, bodies, and origins all remain readable.
         assert!(obj.interns().unwrap().types.get(I32).is_some());
@@ -1589,14 +1747,126 @@ mod tests {
             decoded_body.function_locals().len()
         );
 
-        // Releasing all 4 sections frees bodies & origins heap buffers and fails closed on decode.
+        // Releasing all 4 sections drops every `Arc<[u8]>` slice reference and fails closed on decode.
         obj.release_decoded_sections(false, false);
-        assert!(obj.bodies.read().unwrap().is_empty());
-        assert_eq!(obj.bodies.read().unwrap().capacity(), 0);
-        assert!(obj.origins.read().unwrap().is_empty());
-        assert_eq!(obj.origins.read().unwrap().capacity(), 0);
+        assert!(obj.bodies.is_released());
+        assert!(obj.origins.is_released());
+        assert_eq!(Arc::strong_count(&backing), 1);
         assert!(obj.interns().unwrap().types.get(I32).is_some());
         assert!(obj.body(&tables.records[0].summary).is_err());
         assert!(obj.origins(&tables.records[0].summary).is_err());
+    }
+
+    #[test]
+    fn read_shared_slices_subrange_and_rejects_out_of_bounds() {
+        let (bytes, bodies) = sample();
+        let mut padded = vec![0xAAu8; 13];
+        let start = padded.len();
+        padded.extend_from_slice(&bytes);
+        let end = padded.len();
+        padded.extend_from_slice(&[0xBBu8; 7]);
+        let backing: Arc<[u8]> = Arc::from(padded);
+
+        let raw = read_shared(Arc::clone(&backing), start..end)
+            .unwrap()
+            .unwrap();
+        let (decoded_body, _) = raw
+            .decode_verified(&raw.records[0].summary)
+            .unwrap()
+            .unwrap();
+        assert_eq!(decoded_body, bodies[0]);
+
+        assert!(matches!(
+            read_shared(Arc::clone(&backing), start..backing.len() + 1),
+            Err(ObjectError::Corrupt(_))
+        ));
+        assert!(matches!(
+            read_shared(backing, end..start),
+            Err(ObjectError::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn read_shared_lazy_verifies_s2_eagerly_and_other_sections_lazily() {
+        let (bytes, bodies) = sample();
+        let baseline = read(&bytes).unwrap().unwrap();
+        let section_entry = |id: SectionId| {
+            baseline
+                .sections
+                .iter()
+                .find(|entry| entry.id == id as u16)
+                .unwrap()
+                .clone()
+        };
+
+        // 1. Corrupting S2 fails eagerly in `read_shared_lazy`.
+        {
+            let s2 = section_entry(SectionId::Summaries);
+            let mut corrupt = bytes.clone();
+            corrupt[s2.offset as usize] ^= 0xFF;
+            let len = corrupt.len();
+            let err = read_shared_lazy(Arc::from(corrupt), 0..len).unwrap_err();
+            assert!(
+                matches!(&err, ObjectError::Corrupt(msg) if msg.contains("S2 summaries")),
+                "{err}"
+            );
+        }
+
+        // 2. Corrupting S3 succeeds on `read_shared_lazy`, lets S1/S4/S5 decode, and fails closed
+        //    on first access to S3 (`body()` or `verify_all_sections()`).
+        {
+            let s3 = section_entry(SectionId::Bodies);
+            let mut corrupt = bytes.clone();
+            corrupt[s3.offset as usize + s3.len as usize - 1] ^= 0x55;
+            let len = corrupt.len();
+            let raw = read_shared_lazy(Arc::from(corrupt), 0..len)
+                .unwrap()
+                .unwrap();
+            assert!(raw.interns().is_ok());
+            assert!(raw.sources().is_ok());
+            assert!(raw.origins(&raw.records[0].summary).is_ok());
+            let err = raw.body(&raw.records[0].summary).unwrap_err();
+            assert!(
+                matches!(&err, ObjectError::Corrupt(msg) if msg.contains("S3 bodies")),
+                "{err}"
+            );
+            let err2 = raw.verify_all_sections().unwrap_err();
+            assert_eq!(err, err2);
+        }
+
+        // 3. Corrupting S1, S4, or S5 succeeds on `read_shared_lazy` and fails closed on access.
+        for (id, expected_label) in [
+            (SectionId::Interns, "S1 interns"),
+            (SectionId::Origins, "S4 origins"),
+            (SectionId::Sources, "S5 sources"),
+        ] {
+            let entry = section_entry(id);
+            let mut corrupt = bytes.clone();
+            corrupt[entry.offset as usize] ^= 0x55;
+            let len = corrupt.len();
+            let raw = read_shared_lazy(Arc::from(corrupt), 0..len)
+                .unwrap()
+                .unwrap();
+            let err = match id {
+                SectionId::Interns => raw.interns().unwrap_err(),
+                SectionId::Origins => raw.origins(&raw.records[0].summary).unwrap_err(),
+                SectionId::Sources => raw.sources().unwrap_err(),
+                _ => unreachable!(),
+            };
+            assert!(
+                matches!(&err, ObjectError::Corrupt(msg) if msg.contains(expected_label)),
+                "section {expected_label}: {err}"
+            );
+        }
+
+        // 4. Clean object passes `verify_all_sections` and decodes identically.
+        let len = bytes.len();
+        let raw = read_shared_lazy(Arc::from(bytes), 0..len).unwrap().unwrap();
+        assert!(raw.verify_all_sections().is_ok());
+        let (decoded, _) = raw
+            .decode_verified(&raw.records[0].summary)
+            .unwrap()
+            .unwrap();
+        assert_eq!(decoded, bodies[0]);
     }
 }

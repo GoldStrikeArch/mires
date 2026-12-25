@@ -4180,7 +4180,12 @@ fn transparent_wrapper_const_ref_projection_and_discriminant_stay_sound() {
     );
     assert!(
         FuncMut::track(&mut func, |fm| {
-            const_fold::fold_constant_discriminants(fm, &types, &mut RoundCache::new())
+            const_fold::fold_constant_discriminants(
+                fm,
+                &types,
+                &mut RoundCache::new(),
+                &mut DceScratch::default(),
+            )
         })
         .0
     );
@@ -9028,4 +9033,682 @@ fn unused_pure_standard_ops_are_swept_while_mutating_or_panicking_stay() {
         assert!(!run(&mut func, &tbl), "{std_op:?} must not be deleted");
         assert_eq!(func.blocks[RBlockId(0)].plain_ops.len(), 2);
     }
+}
+
+#[test]
+fn fold_dominating_switch_values_folds_finite_domain_default_and_skips_cfg_on_distinct_scruts() {
+    let tbl = table();
+    let mk_sig = |args: Vec<TypeId>| Signature {
+        arguments: args.clone(),
+        result: I32,
+        abi: AbiSignature {
+            parameters: args.len() as u16,
+            spread: None,
+            caller_location: false,
+            inline: InlineHint::None,
+        },
+    };
+    let mk_item = |hash: u64| ItemId {
+        definition: DefinitionId {
+            crate_id: 0,
+            local_hash: hash,
+        },
+        instantiation: 0,
+    };
+
+    // 1. Multi-switch with block-parameter finite domain `{0, 1, 2}`:
+    //    `outer` switches on `tag` for `1 | 2`; its `default` arm implies `tag == 0` and loops
+    //    into `inner` which re-switches on `Copy(tag)`. `inner` must fold to `Goto(b_zero)`.
+    let mut b = FuncBuilder::new(mk_item(12_001), mk_sig(vec![I32]));
+    let entry = FuncBuilder::ENTRY;
+    let cond = b.param(I32, NO_ORIGIN);
+    let b_s0 = b.block();
+    let b_s1 = b.block();
+    let b_s2 = b.block();
+    let b_merge = b.block();
+    let tag_param = b.block_param(b_merge, I32, NO_ORIGIN);
+    let b_arm1 = b.block();
+    let b_arm2 = b.block();
+    let b_def = b.block();
+    let b_zero = b.block();
+    let b_dead = b.block();
+
+    b.terminate(
+        entry,
+        RTerm::Switch {
+            scrut: cond,
+            scrut_ty: I32,
+            cases: vec![SwitchCase::bare(1, b_s1), SwitchCase::bare(2, b_s2)],
+            default: BlockTarget::bare(b_s0),
+        },
+    );
+    let c0 = b.op(b_s0, constant(0), I32, NO_ORIGIN);
+    b.terminate(b_s0, RTerm::Goto(BlockTarget::new(b_merge, vec![c0])));
+    let c1 = b.op(b_s1, constant(1), I32, NO_ORIGIN);
+    b.terminate(b_s1, RTerm::Goto(BlockTarget::new(b_merge, vec![c1])));
+    let c2 = b.op(b_s2, constant(2), I32, NO_ORIGIN);
+    b.terminate(b_s2, RTerm::Goto(BlockTarget::new(b_merge, vec![c2])));
+
+    // Outer switch on `tag_param` with `1 => b_arm1, 2 => b_arm2, default => b_def`.
+    b.terminate(
+        b_merge,
+        RTerm::Switch {
+            scrut: tag_param,
+            scrut_ty: I32,
+            cases: vec![SwitchCase::bare(1, b_arm1), SwitchCase::bare(2, b_arm2)],
+            default: BlockTarget::bare(b_def),
+        },
+    );
+    let r1 = b.op(b_arm1, constant(10), I32, NO_ORIGIN);
+    b.terminate(b_arm1, RTerm::Return(Some(r1)));
+    let r2 = b.op(b_arm2, constant(20), I32, NO_ORIGIN);
+    b.terminate(b_arm2, RTerm::Return(Some(r2)));
+
+    // Inner switch inside `default` arm on `Copy(tag_param)`: domain `{0, 1, 2} \ {1, 2} = {0}`.
+    let tag_copy = b.op(b_def, OpKind::Copy(tag_param), I32, NO_ORIGIN);
+    b.terminate(
+        b_def,
+        RTerm::Switch {
+            scrut: tag_copy,
+            scrut_ty: I32,
+            cases: vec![SwitchCase::bare(0, b_zero), SwitchCase::bare(1, b_dead)],
+            default: BlockTarget::bare(b_dead),
+        },
+    );
+    let r0 = b.op(b_zero, constant(30), I32, NO_ORIGIN);
+    b.terminate(b_zero, RTerm::Return(Some(r0)));
+    let r99 = b.op(b_dead, constant(99), I32, NO_ORIGIN);
+    b.terminate(b_dead, RTerm::Return(Some(r99)));
+
+    let mut f_dom = b.finish();
+    f_dom.verify(&tbl).expect("pre-fold verifies");
+    let mut cfg = CfgCache::new();
+    let mut scratch = DceScratch::default();
+    let (changed, _) = FuncMut::track(&mut f_dom, |fm| {
+        const_fold::fold_dominating_switch_values(fm, &tbl, &mut cfg, &mut scratch)
+    });
+    assert!(changed, "finite-domain default arm switch must fold");
+    f_dom.verify(&tbl).expect("post-fold verifies");
+    assert!(
+        matches!(&f_dom.blocks[b_def].term, RTerm::Goto(t) if t.block == b_zero),
+        "inner switch on default arm must fold to Goto(b_zero), got {:?}",
+        f_dom.blocks[b_def].term
+    );
+
+    // 2. Single-switch function must return false WITHOUT constructing `Cfg`.
+    let mut b_single = FuncBuilder::new(mk_item(12_002), mk_sig(vec![I32]));
+    let s_entry = FuncBuilder::ENTRY;
+    let sx = b_single.param(I32, NO_ORIGIN);
+    let s_a = b_single.block();
+    let s_b = b_single.block();
+    b_single.terminate(
+        s_entry,
+        RTerm::Switch {
+            scrut: sx,
+            scrut_ty: I32,
+            cases: vec![SwitchCase::bare(0, s_a)],
+            default: BlockTarget::bare(s_b),
+        },
+    );
+    let sa = b_single.op(s_a, constant(1), I32, NO_ORIGIN);
+    b_single.terminate(s_a, RTerm::Return(Some(sa)));
+    let sb = b_single.op(s_b, constant(2), I32, NO_ORIGIN);
+    b_single.terminate(s_b, RTerm::Return(Some(sb)));
+    let mut f_single = b_single.finish();
+    let mut cfg_single = CfgCache::new();
+    let (ch_single, _) = FuncMut::track(&mut f_single, |fm| {
+        const_fold::fold_dominating_switch_values(fm, &tbl, &mut cfg_single, &mut scratch)
+    });
+    assert!(!ch_single);
+    assert!(
+        cfg_single.get_cached().is_none(),
+        "single-switch function must not build Cfg"
+    );
+
+    // 3. Multi-switch function with distinct scrutinees must return false WITHOUT constructing `Cfg`.
+    let mut b_dist = FuncBuilder::new(mk_item(12_003), mk_sig(vec![I32, I32]));
+    let d_entry = FuncBuilder::ENTRY;
+    let dx = b_dist.param(I32, NO_ORIGIN);
+    let dy = b_dist.param(I32, NO_ORIGIN);
+    let d_mid = b_dist.block();
+    let d_r1 = b_dist.block();
+    let d_r2 = b_dist.block();
+    let d_r3 = b_dist.block();
+    b_dist.terminate(
+        d_entry,
+        RTerm::Switch {
+            scrut: dx,
+            scrut_ty: I32,
+            cases: vec![SwitchCase::bare(0, d_mid)],
+            default: BlockTarget::bare(d_r1),
+        },
+    );
+    b_dist.terminate(
+        d_mid,
+        RTerm::Switch {
+            scrut: dy,
+            scrut_ty: I32,
+            cases: vec![SwitchCase::bare(0, d_r2)],
+            default: BlockTarget::bare(d_r3),
+        },
+    );
+    let dv1 = b_dist.op(d_r1, constant(1), I32, NO_ORIGIN);
+    b_dist.terminate(d_r1, RTerm::Return(Some(dv1)));
+    let dv2 = b_dist.op(d_r2, constant(2), I32, NO_ORIGIN);
+    b_dist.terminate(d_r2, RTerm::Return(Some(dv2)));
+    let dv3 = b_dist.op(d_r3, constant(3), I32, NO_ORIGIN);
+    b_dist.terminate(d_r3, RTerm::Return(Some(dv3)));
+    let mut f_dist = b_dist.finish();
+    let mut cfg_dist = CfgCache::new();
+    let (ch_dist, _) = FuncMut::track(&mut f_dist, |fm| {
+        const_fold::fold_dominating_switch_values(fm, &tbl, &mut cfg_dist, &mut scratch)
+    });
+    assert!(!ch_dist);
+    assert!(
+        cfg_dist.get_cached().is_none(),
+        "distinct-scrutinee multi-switch function must not build Cfg"
+    );
+}
+
+#[test]
+fn fold_dominating_discriminants_hoists_alias_across_multi_arms_and_skips_cfg_when_ineligible() {
+    use crate::jir::types::{
+        EnumMeta, EnumTagLayout, FieldDescriptor, FieldKey, PointerForm, VariantDescriptor,
+        WireEnumRepr,
+    };
+
+    const U32_T: TypeId = TypeId(100);
+    const DISCR_I32: TypeId = TypeId(101);
+    const ENUM3: TypeId = TypeId(102);
+    const REF_U32: TypeId = TypeId(103);
+
+    let mut tbl = TypeTable::new();
+    let mut u32_js = JsFacts::plain(U32_T);
+    u32_js.shape = JsShape::Int(IntFacts {
+        signed: false,
+        width: IntWidth::W32,
+    });
+    tbl.insert(TypeDescriptor {
+        id: U32_T,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: u32_js,
+    });
+    let mut discr_js = JsFacts::plain(DISCR_I32);
+    discr_js.shape = JsShape::Int(IntFacts {
+        signed: true,
+        width: IntWidth::W32,
+    });
+    tbl.insert(TypeDescriptor {
+        id: DISCR_I32,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: true,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: discr_js,
+    });
+    let mut enum_js = JsFacts::plain(ENUM3);
+    enum_js.is_indirect = true;
+    enum_js.needs_clone = true;
+    enum_js.shape = JsShape::Enum(WireEnumRepr::Tag { fieldless: false });
+    tbl.insert(TypeDescriptor {
+        id: ENUM3,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 0,
+                local_hash: 12_100,
+            },
+            args: Vec::new(),
+            abi: NominalAbi::Rust,
+            boundary: PinnedBoundary::None,
+            kind: AdtKind::Enum {
+                variants: IndexVec::from(vec![
+                    VariantDescriptor {
+                        name: StrId(0),
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: U32_T,
+                            offset: 4,
+                        }]),
+                        logical_discr: 0,
+                    },
+                    VariantDescriptor {
+                        name: StrId(1),
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: U32_T,
+                            offset: 4,
+                        }]),
+                        logical_discr: 1,
+                    },
+                    VariantDescriptor {
+                        name: StrId(2),
+                        fields: IndexVec::from(vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: U32_T,
+                            offset: 4,
+                        }]),
+                        logical_discr: 2,
+                    },
+                ]),
+                tag_layout: EnumTagLayout::Direct(IntWidth::W32),
+                result_ok_variant: None,
+                tag_key: None,
+                meta: EnumMeta::default(),
+            },
+        },
+        layout: LayoutFacts::sized(8, std::num::NonZeroU64::new(4).unwrap()),
+        js: enum_js,
+    });
+    let mut ref_u32_js = JsFacts::plain(REF_U32);
+    ref_u32_js.shape = JsShape::Pointer(PointerForm::Slot);
+    tbl.insert(TypeDescriptor {
+        id: REF_U32,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: U32_T,
+            mutable: true,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: ref_u32_js,
+    });
+
+    // 1. 3-variant enum switch with inner loop-invariant discriminant reloads across ALL 3 arms
+    //    (explicit arms 0, 1 and unique-remaining default arm 2), each mutating only its own
+    //    variant payload. Hoisted alias/clobber analysis must fold all 3 inner discriminants!
+    let mut b = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: 12_101,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            arguments: vec![ENUM3],
+            result: DISCR_I32,
+            abi: AbiSignature {
+                parameters: 1,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+        },
+    );
+    let entry = FuncBuilder::ENTRY;
+    let e_val = b.param(ENUM3, NO_ORIGIN);
+    let d0 = b.op(entry, OpKind::Discriminant(e_val), DISCR_I32, NO_ORIGIN);
+    let mut arm_blocks = Vec::new();
+    let mut inner_discrs = Vec::new();
+    for variant in 0u32..3 {
+        let arm = b.block();
+        let loop_hdr = b.block();
+        let exit = b.block();
+        b.terminate(arm, RTerm::Goto(BlockTarget::bare(loop_hdr)));
+        let sub = b.op(
+            loop_hdr,
+            OpKind::BorrowView {
+                root: Root::Value(e_val),
+                path: vec![
+                    Proj::Downcast { variant },
+                    Proj::Field {
+                        field: 0,
+                        ty: U32_T,
+                    },
+                ],
+                mutable: true,
+            },
+            REF_U32,
+            NO_ORIGIN,
+        );
+        let cv = b.op(
+            loop_hdr,
+            OpKind::Const(ConstTree::Scalar {
+                bits: u128::from(variant + 10),
+                width: IntWidth::W32,
+            }),
+            U32_T,
+            NO_ORIGIN,
+        );
+        b.effect(
+            loop_hdr,
+            OpKind::StoreThrough { ptr: sub, v: cv },
+            NO_ORIGIN,
+        );
+        let d_inner = b.op(loop_hdr, OpKind::Discriminant(e_val), DISCR_I32, NO_ORIGIN);
+        b.terminate(
+            loop_hdr,
+            RTerm::Switch {
+                scrut: d_inner,
+                scrut_ty: DISCR_I32,
+                cases: vec![SwitchCase::bare(u128::from(variant), exit)],
+                default: BlockTarget::bare(loop_hdr),
+            },
+        );
+        b.terminate(exit, RTerm::Return(Some(d_inner)));
+        arm_blocks.push((arm, loop_hdr));
+        inner_discrs.push(d_inner);
+    }
+    b.terminate(
+        entry,
+        RTerm::Switch {
+            scrut: d0,
+            scrut_ty: DISCR_I32,
+            cases: vec![
+                SwitchCase::bare(0, arm_blocks[0].0),
+                SwitchCase::bare(1, arm_blocks[1].0),
+            ],
+            default: BlockTarget::bare(arm_blocks[2].0),
+        },
+    );
+
+    let mut func = b.finish();
+    func.verify(&tbl).expect("pre-fold verifies");
+    let mut cfg = CfgCache::new();
+    let mut scratch = DceScratch::default();
+    let (changed, _) = FuncMut::track(&mut func, |fm| {
+        const_fold::fold_dominating_discriminants(fm, &tbl, None, &mut cfg, &mut scratch)
+    });
+    assert!(changed, "all 3 arm loop discriminants must fold");
+    func.verify(&tbl).expect("post-fold verifies");
+    for (variant, &(_, loop_hdr)) in arm_blocks.iter().enumerate() {
+        let d_inner = inner_discrs[variant];
+        let op = func.blocks[loop_hdr]
+            .plain_ops
+            .iter()
+            .find(|op| op.result == Some(d_inner))
+            .expect("folded discriminant op");
+        assert!(
+            matches!(
+                op.kind,
+                OpKind::Const(ConstTree::Scalar {
+                    bits,
+                    width: IntWidth::W32
+                }) if bits == variant as u128
+            ),
+            "arm {variant} inner discriminant must fold to {variant}, got {:?}",
+            op.kind
+        );
+    }
+
+    // 2. Single-discriminant function must return false WITHOUT building `Cfg`.
+    let mut b_one = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: 12_102,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            arguments: vec![ENUM3],
+            result: DISCR_I32,
+            abi: AbiSignature {
+                parameters: 1,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+        },
+    );
+    let e_one = b_one.param(ENUM3, NO_ORIGIN);
+    let d_one = b_one.op(
+        FuncBuilder::ENTRY,
+        OpKind::Discriminant(e_one),
+        DISCR_I32,
+        NO_ORIGIN,
+    );
+    let b_t = b_one.block();
+    let b_f = b_one.block();
+    b_one.terminate(
+        FuncBuilder::ENTRY,
+        RTerm::Switch {
+            scrut: d_one,
+            scrut_ty: DISCR_I32,
+            cases: vec![SwitchCase::bare(0, b_t)],
+            default: BlockTarget::bare(b_f),
+        },
+    );
+    b_one.terminate(b_t, RTerm::Return(Some(d_one)));
+    b_one.terminate(b_f, RTerm::Return(Some(d_one)));
+    let mut f_one = b_one.finish();
+    let mut cfg_one = CfgCache::new();
+    let (ch_one, _) = FuncMut::track(&mut f_one, |fm| {
+        const_fold::fold_dominating_discriminants(fm, &tbl, None, &mut cfg_one, &mut scratch)
+    });
+    assert!(!ch_one);
+    assert!(
+        cfg_one.get_cached().is_none(),
+        "single-discriminant function must not build Cfg"
+    );
+}
+
+#[test]
+fn collapse_identical_switches_folds_forwarders_and_arms_and_skips_cfg_on_plain_if_else() {
+    let tbl = table();
+    let mk_sig = Signature {
+        arguments: vec![I32],
+        result: I32,
+        abi: AbiSignature {
+            parameters: 1,
+            spread: None,
+            caller_location: false,
+            inline: InlineHint::None,
+        },
+    };
+    let mk_item = |hash: u64| ItemId {
+        definition: DefinitionId {
+            crate_id: 0,
+            local_hash: hash,
+        },
+        instantiation: 0,
+    };
+
+    // 1. Multi-arm switch with empty-Goto forwarders leading into alpha-equivalent bodies:
+    //    `bypass_switch_empty_forwarders` + `merge_identical_switch_arms` + `prune_redundant`
+    //    must collapse the entire switch to `Goto`!
+    let mut b = FuncBuilder::new(mk_item(12_201), mk_sig.clone());
+    let entry = FuncBuilder::ENTRY;
+    let x = b.param(I32, NO_ORIGIN);
+    let fwd0 = b.block();
+    let fwd1 = b.block();
+    let body0 = b.block();
+    let body1 = b.block();
+    let body_def = b.block();
+    b.terminate(fwd0, RTerm::Goto(BlockTarget::bare(body0)));
+    b.terminate(fwd1, RTerm::Goto(BlockTarget::bare(body1)));
+    for body in [body0, body1, body_def] {
+        let k = b.op(body, constant(42), I32, NO_ORIGIN);
+        let sum = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: x,
+                r: k,
+                ty: I32,
+            },
+            I32,
+            NO_ORIGIN,
+        );
+        b.terminate(body, RTerm::Return(Some(sum)));
+    }
+    b.terminate(
+        entry,
+        RTerm::Switch {
+            scrut: x,
+            scrut_ty: I32,
+            cases: vec![SwitchCase::bare(0, fwd0), SwitchCase::bare(1, fwd1)],
+            default: BlockTarget::bare(body_def),
+        },
+    );
+    let mut f_multi = b.finish();
+    f_multi.verify(&tbl).expect("pre-collapse verifies");
+    let mut cfg = CfgCache::new();
+    let mut scratch = DceScratch::default();
+    let (mut_res, _) = FuncMut::track(&mut f_multi, |fm| {
+        switch_collapse::collapse_identical_switches(fm, &tbl, None, false, &mut cfg, &mut scratch)
+    });
+    assert_eq!(mut_res, CfgMutation::CfgChanged);
+    f_multi.verify(&tbl).expect("post-collapse verifies");
+    assert!(
+        matches!(f_multi.blocks[entry].term, RTerm::Goto(_)),
+        "multi-arm switch with forwarded identical arms must collapse to Goto, got {:?}",
+        f_multi.blocks[entry].term
+    );
+
+    // 2. Plain 1-case non-atomic `if/else` switch with empty forwarders and identical bodies:
+    //    `collapse_identical_switches` (with `interns = None`) must skip `Cfg` construction.
+    let mut b_if = FuncBuilder::new(mk_item(12_202), mk_sig);
+    let if_entry = FuncBuilder::ENTRY;
+    let ix = b_if.param(I32, NO_ORIGIN);
+    let if_fwd = b_if.block();
+    let if_t = b_if.block();
+    let if_f = b_if.block();
+    b_if.terminate(if_fwd, RTerm::Goto(BlockTarget::bare(if_t)));
+    let kt = b_if.op(if_t, constant(7), I32, NO_ORIGIN);
+    b_if.terminate(if_t, RTerm::Return(Some(kt)));
+    let kf = b_if.op(if_f, constant(7), I32, NO_ORIGIN);
+    b_if.terminate(if_f, RTerm::Return(Some(kf)));
+    b_if.terminate(
+        if_entry,
+        RTerm::Switch {
+            scrut: ix,
+            scrut_ty: I32,
+            cases: vec![SwitchCase::bare(1, if_fwd)],
+            default: BlockTarget::bare(if_f),
+        },
+    );
+    let mut f_if = b_if.finish();
+    f_if.verify(&tbl).expect("pre-if verifies");
+    let mut cfg_if = CfgCache::new();
+    let (mut_if, _) = FuncMut::track(&mut f_if, |fm| {
+        switch_collapse::collapse_identical_switches(
+            fm,
+            &tbl,
+            None,
+            false,
+            &mut cfg_if,
+            &mut scratch,
+        )
+    });
+    assert_eq!(mut_if, CfgMutation::Unchanged);
+    assert!(
+        cfg_if.get_cached().is_none(),
+        "plain 1-case non-atomic switch must not build Cfg"
+    );
+
+    // 3. 2-arm (`cases.len() == 1`) atomic switch with an empty forwarder and equivalent
+    //    `atomic_load_relaxed` / `atomic_load_acquire` arms: with `interns = Some`, must bypass
+    //    the forwarder, merge the identical atomic arms, and collapse to `Goto`!
+    let mut interns = Interns::default();
+    let ptr_i32 = TypeId(10);
+    let mut i32_js = JsFacts::plain(I32);
+    i32_js.shape = JsShape::Int(IntFacts {
+        signed: true,
+        width: IntWidth::W32,
+    });
+    interns.types.insert(TypeDescriptor {
+        id: I32,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: true,
+            width: IntWidth::W32,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: i32_js,
+    });
+    interns.types.insert(TypeDescriptor {
+        id: ptr_i32,
+        name: None,
+        kind: TypeKind::RawPointer {
+            pointee: I32,
+            mutable: false,
+        },
+        layout: LayoutFacts::sized(4, std::num::NonZeroU64::new(4).unwrap()),
+        js: JsFacts::plain(ptr_i32),
+    });
+    let s_relaxed = interns.intern_str("atomic_load_relaxed");
+    let s_acquire = interns.intern_str("atomic_load_acquire");
+    let mut b_at = FuncBuilder::new(
+        mk_item(12_203),
+        Signature {
+            arguments: vec![I32, ptr_i32],
+            result: I32,
+            abi: AbiSignature {
+                parameters: 2,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+        },
+    );
+    let at_entry = FuncBuilder::ENTRY;
+    let at_flag = b_at.param(I32, NO_ORIGIN);
+    let at_ptr = b_at.param(ptr_i32, NO_ORIGIN);
+    let at_fwd = b_at.block();
+    let at_rel = b_at.block();
+    let at_acq = b_at.block();
+    b_at.terminate(at_fwd, RTerm::Goto(BlockTarget::bare(at_rel)));
+    let v_rel = b_at.op(
+        at_rel,
+        OpKind::Intrinsic {
+            name: s_relaxed,
+            types: vec![I32],
+            args: vec![at_ptr],
+            fallback: None,
+            track_caller: CallerLocation::None,
+        },
+        I32,
+        NO_ORIGIN,
+    );
+    b_at.terminate(at_rel, RTerm::Return(Some(v_rel)));
+    let v_acq = b_at.op(
+        at_acq,
+        OpKind::Intrinsic {
+            name: s_acquire,
+            types: vec![I32],
+            args: vec![at_ptr],
+            fallback: None,
+            track_caller: CallerLocation::None,
+        },
+        I32,
+        NO_ORIGIN,
+    );
+    b_at.terminate(at_acq, RTerm::Return(Some(v_acq)));
+    b_at.terminate(
+        at_entry,
+        RTerm::Switch {
+            scrut: at_flag,
+            scrut_ty: I32,
+            cases: vec![SwitchCase::bare(1, at_fwd)],
+            default: BlockTarget::bare(at_acq),
+        },
+    );
+    let mut f_at = b_at.finish();
+    f_at.verify(&interns.types).expect("pre-atomic verifies");
+    let mut cfg_at = CfgCache::new();
+    let (mut_at, _) = FuncMut::track(&mut f_at, |fm| {
+        switch_collapse::collapse_identical_switches(
+            fm,
+            &interns.types,
+            Some(&interns),
+            false,
+            &mut cfg_at,
+            &mut scratch,
+        )
+    });
+    assert_eq!(mut_at, CfgMutation::CfgChanged);
+    f_at.verify(&interns.types).expect("post-atomic verifies");
+    assert!(
+        matches!(f_at.blocks[at_entry].term, RTerm::Goto(_)),
+        "2-arm atomic switch with forwarded identical arms must collapse to Goto, got {:?}",
+        f_at.blocks[at_entry].term
+    );
 }

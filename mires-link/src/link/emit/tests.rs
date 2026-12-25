@@ -177,6 +177,7 @@ fn default_export_class_emits_clean_class_esm_and_manifest_exports() {
         fn_abi_params: None,
         has_jir_summary: false,
         cgu_bucket: None,
+        lex_facts: None,
     };
     let cls_drop = make_exported_fn(
         drop_sym.clone(),
@@ -861,6 +862,7 @@ fn release_speed_esm_rewrites_static_let_to_var_without_affecting_const_or_scrip
         fn_abi_params: None,
         has_jir_summary: false,
         cgu_bucket: None,
+        lex_facts: None,
     };
     let s_let = make_static("$r1", "let $r1;\n");
     let s_let_init = make_static("$__mires_i64_hi", "// hi\nlet $__mires_i64_hi = 0;\n");

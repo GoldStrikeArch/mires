@@ -375,3 +375,234 @@ fn key_lock_stale_remove_failure_backs_off_and_times_out_boundedly() {
     assert_eq!(transient_attempts, 2);
     drop(recovered);
 }
+
+#[test]
+fn rustc_identity_cache_reuses_matching_stamp_and_invalidates_on_change() {
+    let base = TempDirGuard::create_unique(&std::env::temp_dir(), "cargo-mires-rustc-id").unwrap();
+    let rustc_bin = base.path().join("bin").join("rustc");
+    let cache_root = base.path().join("cache");
+    fs::create_dir_all(rustc_bin.parent().unwrap()).unwrap();
+    fs::write(&rustc_bin, b"rustc-binary-v1").unwrap();
+
+    let mut calls = 0usize;
+    let id1 = sources::query_rustc_identity_cached_with(
+        "nightly-2026-12-14",
+        Some(&rustc_bin),
+        Some(&cache_root),
+        || {
+            calls += 1;
+            Ok("rustc 1.102.0-nightly\nhost: aarch64-apple-darwin".to_owned())
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 1);
+    assert_eq!(id1, "rustc 1.102.0-nightly\nhost: aarch64-apple-darwin");
+
+    // Second call hits cache without invoking `query_fn`.
+    let id2 = sources::query_rustc_identity_cached_with(
+        "nightly-2026-12-14",
+        Some(&rustc_bin),
+        Some(&cache_root),
+        || {
+            calls += 1;
+            Ok("should-not-run".to_owned())
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 1);
+    assert_eq!(id2, id1);
+
+    // Updating the binary invalidates the cache immediately.
+    thread::sleep(Duration::from_millis(25));
+    fs::write(&rustc_bin, b"rustc-binary-v2-upgraded").unwrap();
+    let id3 = sources::query_rustc_identity_cached_with(
+        "nightly-2026-12-14",
+        Some(&rustc_bin),
+        Some(&cache_root),
+        || {
+            calls += 1;
+            Ok("rustc 1.103.0-nightly\nhost: aarch64-apple-darwin".to_owned())
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 2);
+    assert_eq!(id3, "rustc 1.103.0-nightly\nhost: aarch64-apple-darwin");
+
+    // Corrupt cache file fails closed and recomputes cleanly.
+    let cache_dir = cache_root.join("sha256-cache");
+    for entry in fs::read_dir(&cache_dir).unwrap().flatten() {
+        fs::write(entry.path(), b"{broken-json").unwrap();
+    }
+    let id4 = sources::query_rustc_identity_cached_with(
+        "nightly-2026-12-14",
+        Some(&rustc_bin),
+        Some(&cache_root),
+        || {
+            calls += 1;
+            Ok("rustc 1.103.0-nightly\nhost: aarch64-apple-darwin".to_owned())
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 3);
+    assert_eq!(id4, id3);
+}
+
+#[test]
+fn sysroot_key_stat_cache_hits_when_settled_and_invalidates_on_any_change() {
+    let base = TempDirGuard::create_unique(&std::env::temp_dir(), "cargo-mires-sysroot-key-cache")
+        .unwrap();
+    let root = base.path().join("src-root");
+    let cache = base.path().join("cache");
+    fs::create_dir_all(root.join("patches").join("unwind")).unwrap();
+    fs::create_dir_all(root.join("mires-std").join("src")).unwrap();
+    fs::create_dir_all(root.join("mires-test").join("src")).unwrap();
+    fs::create_dir_all(root.join("targets")).unwrap();
+
+    fs::write(root.join("patches").join("001.patch"), b"diff a\n").unwrap();
+    fs::write(
+        root.join("patches").join("unwind").join("002.patch"),
+        b"diff b\n",
+    )
+    .unwrap();
+    fs::write(root.join("mires-std").join("Cargo.toml"), b"[package]\n").unwrap();
+    fs::write(
+        root.join("mires-std").join("src").join("lib.rs"),
+        b"pub fn a() {}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("mires-test").join("src").join("lib.rs"),
+        b"pub fn t() {}\n",
+    )
+    .unwrap();
+    let spec = root.join("targets").join("mires32-unwind.json");
+    fs::write(&spec, b"{}\n").unwrap();
+    let dylib = base.path().join("fake.dylib");
+    fs::write(&dylib, b"dylib").unwrap();
+    let dylib_sha = mires_config::sha256_bytes(b"dylib");
+
+    let input = SysrootKeyInput {
+        sources_root: &root,
+        dylib_path: &dylib,
+        channel: "nightly-2026-12-14",
+        panic_target: PanicTarget::Unwind {
+            target_spec: Some(&spec),
+        },
+        panic_fmt: PanicFmt::Full,
+        emit_args_raw: "js-profile=dev",
+        rust_opt_level: None,
+    };
+    let rustc_id = "rustc 1.102.0-nightly";
+
+    // Within racy window, cache is bypassed (never trusts unsettled files).
+    let now_unsettled = SystemTime::now();
+    let mut recomputes = 0usize;
+    let key_unsettled = compute_sysroot_key_with_identity_cached_at(
+        &input,
+        &dylib_sha,
+        rustc_id,
+        Some(&cache),
+        now_unsettled,
+        || {
+            recomputes += 1;
+            mires_config::compute_sysroot_key_with_dylib_sha(&input, &dylib_sha, rustc_id)
+                .map_err(MiresError::Toolchain)
+        },
+    )
+    .unwrap();
+    assert_eq!(recomputes, 1);
+
+    // Once settled, first call populates cache, second call hits cache without recomputing!
+    let settled_now = now_unsettled + Duration::from_secs(10);
+    let key_populate = compute_sysroot_key_with_identity_cached_at(
+        &input,
+        &dylib_sha,
+        rustc_id,
+        Some(&cache),
+        settled_now,
+        || {
+            recomputes += 1;
+            mires_config::compute_sysroot_key_with_dylib_sha(&input, &dylib_sha, rustc_id)
+                .map_err(MiresError::Toolchain)
+        },
+    )
+    .unwrap();
+    assert_eq!(key_populate, key_unsettled);
+    assert_eq!(recomputes, 2);
+
+    let key_hit = compute_sysroot_key_with_identity_cached_at(
+        &input,
+        &dylib_sha,
+        rustc_id,
+        Some(&cache),
+        settled_now,
+        || {
+            recomputes += 1;
+            Err(MiresError::Toolchain("should have hit cache".to_owned()))
+        },
+    )
+    .unwrap();
+    assert_eq!(key_hit, key_populate);
+    assert_eq!(recomputes, 2);
+
+    // Modifying a file in `mires-std/src/` invalidates the stat digest and recomputes.
+    thread::sleep(Duration::from_millis(25));
+    fs::write(
+        root.join("mires-std").join("src").join("lib.rs"),
+        b"pub fn a() -> i32 { 42 }\n",
+    )
+    .unwrap();
+    let settled_after_edit = SystemTime::now() + Duration::from_secs(10);
+    let key_after_edit = compute_sysroot_key_with_identity_cached_at(
+        &input,
+        &dylib_sha,
+        rustc_id,
+        Some(&cache),
+        settled_after_edit,
+        || {
+            recomputes += 1;
+            mires_config::compute_sysroot_key_with_dylib_sha(&input, &dylib_sha, rustc_id)
+                .map_err(MiresError::Toolchain)
+        },
+    )
+    .unwrap();
+    assert_eq!(recomputes, 3);
+    assert_ne!(key_after_edit, key_populate);
+
+    // Changing `dylib_sha` or `panic_fmt` misses and computes a distinct key.
+    let other_dylib_sha = mires_config::sha256_bytes(b"dylib-v2");
+    let key_other_dylib = compute_sysroot_key_with_identity_cached_at(
+        &input,
+        &other_dylib_sha,
+        rustc_id,
+        Some(&cache),
+        settled_after_edit,
+        || {
+            recomputes += 1;
+            mires_config::compute_sysroot_key_with_dylib_sha(&input, &other_dylib_sha, rustc_id)
+                .map_err(MiresError::Toolchain)
+        },
+    )
+    .unwrap();
+    assert_eq!(recomputes, 4);
+    assert_ne!(key_other_dylib, key_after_edit);
+
+    // Adding a new patch file invalidates the stat digest.
+    fs::write(root.join("patches").join("003-new.patch"), b"diff c\n").unwrap();
+    let settled_after_patch = SystemTime::now() + Duration::from_secs(10);
+    let key_after_patch = compute_sysroot_key_with_identity_cached_at(
+        &input,
+        &dylib_sha,
+        rustc_id,
+        Some(&cache),
+        settled_after_patch,
+        || {
+            recomputes += 1;
+            mires_config::compute_sysroot_key_with_dylib_sha(&input, &dylib_sha, rustc_id)
+                .map_err(MiresError::Toolchain)
+        },
+    )
+    .unwrap();
+    assert_eq!(recomputes, 5);
+    assert_ne!(key_after_patch, key_after_edit);
+}

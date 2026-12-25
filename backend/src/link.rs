@@ -194,10 +194,14 @@ fn manifest(
 }
 
 /// The local sources from this compilation, with rustc's diagnostic path remapping.
+///
+/// Imported `SourceFile`s from upstream crates live in those crates' own `.rlib` `.mires-sources`
+/// members and are skipped so downstream archives never re-embed dependency source texts.
 fn source_texts(sess: &Session) -> BTreeMap<String, String> {
     sess.source_map()
         .files()
         .iter()
+        .filter(|file| !file.is_imported())
         .filter_map(|file| {
             file.src.as_ref().map(|text| {
                 (

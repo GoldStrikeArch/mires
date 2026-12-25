@@ -129,6 +129,7 @@ struct ModuleWriteCtx<'a> {
     sources: &'a BTreeMap<String, String>,
     source_hashes: &'a HashMap<&'a str, Hash128>,
     existing: Option<&'a HashMap<String, bool>>,
+    dev_esm_written: Option<&'a crate::daemon::DevEsmWrittenCache>,
     source_map: bool,
 }
 
@@ -178,6 +179,7 @@ pub(super) struct DevEsmEmitInput<'a> {
     pub(super) layout: &'a [FinalizedStep],
     pub(super) out_path: &'a Path,
     pub(super) test_main: Option<&'a str>,
+    pub(super) caches: Option<&'a crate::daemon::LinkCaches>,
 }
 
 pub(super) fn emit_dev_esm(input: DevEsmEmitInput<'_>) -> DevEsmOutput {
@@ -191,7 +193,9 @@ pub(super) fn emit_dev_esm(input: DevEsmEmitInput<'_>) -> DevEsmOutput {
         layout,
         out_path,
         test_main,
+        caches,
     } = input;
+    let dev_esm_written = caches.map(|c| &c.dev_esm_written);
     let out_dir = out_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -269,7 +273,14 @@ pub(super) fn emit_dev_esm(input: DevEsmEmitInput<'_>) -> DevEsmOutput {
     let any_uses_rt = runtime_enabled
         && (graph.globals_uses_rt || entry.uses_rt || graph.part_uses_rt.iter().any(|&u| u));
     if any_uses_rt {
-        write_runtime_module(dcx, opts, &parts_dir, fallback_shim_spec, existing);
+        write_runtime_module(
+            dcx,
+            opts,
+            &parts_dir,
+            fallback_shim_spec,
+            existing,
+            dev_esm_written,
+        );
     }
 
     let (written_partitions, unchanged_partitions) = {
@@ -289,6 +300,7 @@ pub(super) fn emit_dev_esm(input: DevEsmEmitInput<'_>) -> DevEsmOutput {
             sources,
             source_hashes: &source_hashes,
             existing,
+            dev_esm_written,
             source_map,
         };
         let outcomes: Vec<ModuleWriteOutcome> =
@@ -322,6 +334,7 @@ pub(super) fn emit_dev_esm(input: DevEsmEmitInput<'_>) -> DevEsmOutput {
         any_uses_rt,
         has_globals,
         &partition_list,
+        dev_esm_written,
     );
     write_dts_if_enabled(dcx, opts, out_path, stem, &source_items);
 
@@ -343,9 +356,11 @@ fn scan_source_items<'a>(source_items: &[SourceItem<'a>]) -> Vec<ItemScan<'a>> {
     for src in source_items {
         let name = src.item.name.as_str();
         all_defined.insert(name);
-        let in_partition = !src.force_globals
-            && src.item.kind == ItemKind::Fn
-            && is_hoisted_function_decl(&src.item.js);
+        let is_hoisted = src.item.lex_facts.as_ref().map_or_else(
+            || is_hoisted_function_decl(&src.item.js),
+            |f| f.is_hoisted_fn_decl(),
+        );
+        let in_partition = !src.force_globals && src.item.kind == ItemKind::Fn && is_hoisted;
         initial_is_partition.push(in_partition);
         if !in_partition && src.item.kind != ItemKind::Import {
             globals_bindings.insert(name);
@@ -746,7 +761,7 @@ fn is_const_decl_prefix(js: &str) -> bool {
     head.starts_with("const ") || head.starts_with("export const ")
 }
 
-fn is_hoisted_function_decl(js: &str) -> bool {
+pub(crate) fn is_hoisted_function_decl(js: &str) -> bool {
     let head = skip_leading_ws_and_line_comments(js);
     if head.starts_with("function ") || head.starts_with("function(") {
         return true;
@@ -780,7 +795,7 @@ fn is_hoisted_function_decl(js: &str) -> bool {
     false
 }
 
-fn check_already_exports_self(js: &str, item_name: &str) -> bool {
+pub(crate) fn check_already_exports_self(js: &str, item_name: &str) -> bool {
     let head = skip_leading_ws_and_line_comments(js);
     if !head.starts_with("export") {
         return false;
@@ -843,7 +858,7 @@ fn all_rt_members_known_fast(js: &str, known_rt_helpers: &HashSet<&str>) -> bool
 /// Fast zero-false-negative pre-check for relative dynamic imports (`import("./...")`,
 /// `import("../...")`, `import(".")`, `import("..")`, single- or double-quoted) so identifiers
 /// like `parse_import` do not force verified JIR items through full `jslex` tokenization.
-fn has_rel_dyn_import_candidate(text: &str) -> bool {
+pub(crate) fn has_rel_dyn_import_candidate(text: &str) -> bool {
     let bytes = text.as_bytes();
     let mut search = 0usize;
     while let Some(rel) = text[search..].find("import") {
@@ -882,7 +897,7 @@ fn has_rel_dyn_import_candidate(text: &str) -> bool {
     false
 }
 
-fn is_mutation_punct(punct: &str) -> bool {
+pub(crate) fn is_mutation_punct(punct: &str) -> bool {
     matches!(
         punct,
         "=" | "+="
@@ -934,6 +949,33 @@ fn scan_item<'a>(
             unknown_rt_members: BTreeSet::new(),
             rel_dyn_imports: Vec::new(),
         };
+    }
+
+    // Reuse precomputed lexical facts carried from lowering / `PartitionCache` so unchanged
+    // JIR-lowered functions skip all JS re-lexing and substring scans while preserving exact
+    // global-mutation, `__rt`, and export detection.
+    if item.kind == ItemKind::Fn && item.has_jir_summary {
+        if let Some(facts) = item.lex_facts.as_ref() {
+            if !facts.has_rel_dyn_imports() {
+                let mutates_global_binding = check_global_mutations
+                    && facts
+                        .mutated_refs
+                        .iter()
+                        .any(|sym| globals_bindings.contains(sym.as_str()));
+                let uses_rt = uses_rt || facts.uses_rt();
+                let unknown_rt_members: BTreeSet<String> =
+                    facts.unknown_rt_members.iter().cloned().collect();
+                return ItemScan {
+                    uses_rt,
+                    referenced_items,
+                    partition_bucket: (check_global_mutations && !mutates_global_binding)
+                        .then(|| item.partition_bucket()),
+                    already_exports_self: facts.already_exports_self(),
+                    unknown_rt_members,
+                    rel_dyn_imports: Vec::new(),
+                };
+            }
+        }
     }
 
     let js = item.js.as_str();
@@ -1604,18 +1646,19 @@ fn file_matches_hash(path: &Path, expected_header: &[u8]) -> bool {
     buf[..want] == expected_header[..want]
 }
 
-fn cached_full_dev_runtime() -> &'static (String, String) {
-    static FULL_DEV_RUNTIME: OnceLock<(String, String)> = OnceLock::new();
+fn cached_full_dev_runtime() -> &'static (Hash128, String, String) {
+    static FULL_DEV_RUNTIME: OnceLock<(Hash128, String, String)> = OnceLock::new();
     FULL_DEV_RUNTIME.get_or_init(|| {
         let body = crate::runtime_emit::emit_full_shim(true);
         let mut hasher = Hasher128::new();
         hasher.write(b"mires.dev_esm.runtime.v1\0");
         hasher.write(body.as_bytes());
-        let header = format_hash_header(hasher.finish());
+        let digest = hasher.finish();
+        let header = format_hash_header(digest);
         let mut full = String::with_capacity(header.len() + body.len());
         full.push_str(&header);
         full.push_str(&body);
-        (header, full)
+        (digest, header, full)
     })
 }
 
@@ -1625,61 +1668,89 @@ fn write_runtime_module(
     parts_dir: &Path,
     fallback_shim_spec: Option<&str>,
     existing: Option<&HashMap<String, bool>>,
+    dev_esm_written: Option<&crate::daemon::DevEsmWrittenCache>,
 ) {
     let runtime_path = parts_dir.join("runtime.mjs");
-    let (header, full_text): (Cow<'_, str>, Cow<'_, str>) = match opts.runtime_mode() {
-        RuntimeMode::Inline => {
-            if opts.minify() == MinifyMode::Off {
-                let (header, full) = cached_full_dev_runtime();
-                (Cow::Borrowed(header.as_str()), Cow::Borrowed(full.as_str()))
-            } else {
-                let body = crate::runtime_emit::emit_full_shim_with_options(
-                    true,
-                    RuntimeBundleOptions {
-                        minify: true,
-                        box_sym_mode: BoxSymMode::NonEnumerable,
-                        ..Default::default()
-                    },
-                );
+    let (digest, header, full_text): (Hash128, Cow<'_, str>, Cow<'_, str>) =
+        match opts.runtime_mode() {
+            RuntimeMode::Inline => {
+                if opts.minify() == MinifyMode::Off {
+                    let (digest, header, full) = cached_full_dev_runtime();
+                    (
+                        *digest,
+                        Cow::Borrowed(header.as_str()),
+                        Cow::Borrowed(full.as_str()),
+                    )
+                } else {
+                    let body = crate::runtime_emit::emit_full_shim_with_options(
+                        true,
+                        RuntimeBundleOptions {
+                            minify: true,
+                            box_sym_mode: BoxSymMode::NonEnumerable,
+                            ..Default::default()
+                        },
+                    );
+                    let mut hasher = Hasher128::new();
+                    hasher.write(b"mires.dev_esm.runtime.v1\0");
+                    hasher.write(body.as_bytes());
+                    let digest = hasher.finish();
+                    let header = format_hash_header(digest);
+                    let mut full = String::with_capacity(header.len() + body.len());
+                    full.push_str(&header);
+                    full.push_str(&body);
+                    (digest, Cow::Owned(header), Cow::Owned(full))
+                }
+            }
+            RuntimeMode::External => {
+                let raw_spec = opts
+                    .esm_shim_module()
+                    .or(fallback_shim_spec)
+                    .unwrap_or("./shim.js");
+                let rebased =
+                    rebase_relative_specifier(raw_spec).unwrap_or_else(|| raw_spec.to_owned());
+                let mut body = String::from("export * from ");
+                write_js_string(&mut body, &rebased);
+                body.push_str(";\n");
                 let mut hasher = Hasher128::new();
                 hasher.write(b"mires.dev_esm.runtime.v1\0");
                 hasher.write(body.as_bytes());
-                let header = format_hash_header(hasher.finish());
+                let digest = hasher.finish();
+                let header = format_hash_header(digest);
                 let mut full = String::with_capacity(header.len() + body.len());
                 full.push_str(&header);
                 full.push_str(&body);
-                (Cow::Owned(header), Cow::Owned(full))
+                (digest, Cow::Owned(header), Cow::Owned(full))
             }
-        }
-        RuntimeMode::External => {
-            let raw_spec = opts
-                .esm_shim_module()
-                .or(fallback_shim_spec)
-                .unwrap_or("./shim.js");
-            let rebased =
-                rebase_relative_specifier(raw_spec).unwrap_or_else(|| raw_spec.to_owned());
-            let mut body = String::from("export * from ");
-            write_js_string(&mut body, &rebased);
-            body.push_str(";\n");
-            let mut hasher = Hasher128::new();
-            hasher.write(b"mires.dev_esm.runtime.v1\0");
-            hasher.write(body.as_bytes());
-            let header = format_hash_header(hasher.finish());
-            let mut full = String::with_capacity(header.len() + body.len());
-            full.push_str(&header);
-            full.push_str(&body);
-            (Cow::Owned(header), Cow::Owned(full))
-        }
-        RuntimeMode::None => return,
-    };
+            RuntimeMode::None => return,
+        };
 
     let runtime_exists =
         existing.is_none_or(|map| map.get("runtime.mjs").copied().unwrap_or(false));
-    if runtime_exists && file_matches_hash(&runtime_path, header.as_bytes()) {
-        return;
+    if runtime_exists {
+        let stat_stamp =
+            dev_esm_written.and_then(|_| crate::daemon::FileStamp::from_path(&runtime_path).ok());
+        if let (Some(cache), Some(stamp)) = (dev_esm_written, stat_stamp) {
+            if cache.matches_disk_stamp(&runtime_path, stamp, digest) {
+                return;
+            }
+        }
+        if file_matches_hash(&runtime_path, header.as_bytes()) {
+            if let (Some(cache), Some(stamp)) = (dev_esm_written, stat_stamp) {
+                cache.record(&runtime_path, stamp, digest);
+            }
+            return;
+        }
     }
     if let Err(err) = fs::write(&runtime_path, full_text.as_bytes()) {
+        if let Some(cache) = dev_esm_written {
+            cache.remove(&runtime_path);
+        }
         dcx.err(format!("error writing `{}`: {err}", runtime_path.display()));
+    } else if let Some(cache) = dev_esm_written {
+        match crate::daemon::FileStamp::from_path(&runtime_path) {
+            Ok(stamp) => cache.record(&runtime_path, stamp, digest),
+            Err(_) => cache.remove(&runtime_path),
+        }
     }
 }
 
@@ -1881,8 +1952,21 @@ fn write_module_job(job: &ModuleWriteJob<'_>, ctx: &ModuleWriteCtx<'_>) -> Modul
             .join(format!("{}.map", job.file_name))
             .is_file()
     };
-    if file_exists && map_up_to_date && file_matches_hash(&file_path, header.as_bytes()) {
-        return ModuleWriteOutcome::Unchanged;
+    if file_exists && map_up_to_date {
+        let stat_stamp = ctx
+            .dev_esm_written
+            .and_then(|_| crate::daemon::FileStamp::from_path(&file_path).ok());
+        if let (Some(cache), Some(stamp)) = (ctx.dev_esm_written, stat_stamp) {
+            if cache.matches_disk_stamp(&file_path, stamp, digest) {
+                return ModuleWriteOutcome::Unchanged;
+            }
+        }
+        if file_matches_hash(&file_path, header.as_bytes()) {
+            if let (Some(cache), Some(stamp)) = (ctx.dev_esm_written, stat_stamp) {
+                cache.record(&file_path, stamp, digest);
+            }
+            return ModuleWriteOutcome::Unchanged;
+        }
     }
 
     let item_refs: Vec<&EmittedItem> = if needs_rewrite {
@@ -1949,14 +2033,27 @@ fn write_module_job(job: &ModuleWriteJob<'_>, ctx: &ModuleWriteCtx<'_>) -> Modul
     }
 
     if let Err(err) = fs::write(&file_path, text.as_bytes()) {
+        if let Some(cache) = ctx.dev_esm_written {
+            cache.remove(&file_path);
+        }
         return ModuleWriteOutcome::Failed(format!(
             "error writing `{}`: {err}",
             file_path.display()
         ));
     }
+    if let Some(cache) = ctx.dev_esm_written {
+        match crate::daemon::FileStamp::from_path(&file_path) {
+            Ok(stamp) => cache.record(&file_path, stamp, digest),
+            Err(_) => cache.remove(&file_path),
+        }
+    }
     ModuleWriteOutcome::Written
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal dev_esm stale-file cleanup helper receiving snapshot and optional daemon cache"
+)]
 fn cleanup_stale_part_files(
     dcx: &Sink,
     parts_dir: &Path,
@@ -1965,6 +2062,7 @@ fn cleanup_stale_part_files(
     any_uses_rt: bool,
     has_globals: bool,
     partition_list: &[(String, Vec<usize>)],
+    dev_esm_written: Option<&crate::daemon::DevEsmWrittenCache>,
 ) {
     let source_map = opts.source_map();
     let snap = match snapshot {
@@ -2004,6 +2102,9 @@ fn cleanup_stale_part_files(
     }
     stale.sort();
     for path in stale {
+        if let Some(cache) = dev_esm_written {
+            cache.remove(&path);
+        }
         if let Err(err) = fs::remove_file(&path) {
             if err.kind() != std::io::ErrorKind::NotFound {
                 dcx.err(format!(
@@ -2095,6 +2196,7 @@ mod tests {
             fn_abi_params: None,
             has_jir_summary: false,
             cgu_bucket: None,
+            lex_facts: None,
         }
     }
 
@@ -2192,6 +2294,7 @@ mod tests {
             layout: &layout,
             out_path: &out_path,
             test_main: None,
+            caches: None,
         });
         assert_eq!(dcx.errors(), 0);
         assert_eq!(out.stats.total_partitions, 3);
@@ -2254,6 +2357,7 @@ mod tests {
             layout: &layout,
             out_path: &out_path,
             test_main: None,
+            caches: None,
         });
         assert_eq!(dcx.errors(), 0);
         assert_eq!(out.stats.total_partitions, 2);
@@ -2400,6 +2504,7 @@ mod tests {
             layout: &layout,
             out_path: &out_path,
             test_main: None,
+            caches: None,
         });
         assert_eq!(dcx.errors(), 0);
         assert_eq!(out.stats.total_partitions, 2);
@@ -2493,6 +2598,7 @@ mod tests {
             layout: &layout1,
             out_path: &out_path,
             test_main: None,
+            caches: None,
         });
         assert_eq!(dcx1.errors(), 0);
         assert_eq!(out1.stats.total_partitions, 3);
@@ -2529,6 +2635,7 @@ mod tests {
             layout: &layout2,
             out_path: &out_path,
             test_main: None,
+            caches: None,
         });
         assert_eq!(dcx2.errors(), 0);
         assert_eq!(out2.stats.total_partitions, 3);
@@ -2673,6 +2780,7 @@ mod tests {
             layout: &layout1,
             out_path: &out_path,
             test_main: None,
+            caches: None,
         });
         assert_eq!(dcx1.errors(), 0);
         assert_eq!(out1.stats.written_partitions, 2);
@@ -2731,6 +2839,7 @@ mod tests {
             layout: &layout2,
             out_path: &out_path,
             test_main: None,
+            caches: None,
         });
         assert_eq!(dcx2.errors(), 0);
         assert_eq!(out2.stats.written_partitions, 1);
@@ -2760,6 +2869,7 @@ mod tests {
             layout: &layout2,
             out_path: &out_path,
             test_main: None,
+            caches: None,
         });
         assert_eq!(dcx3.errors(), 0);
         assert_eq!(out3.stats.written_partitions, 2);
@@ -2909,6 +3019,7 @@ mod tests {
             layout: &layout,
             out_path: &out_path,
             test_main: Some("my_test_main$h0000000000000005"),
+            caches: None,
         });
         assert_eq!(dcx.errors(), 0);
         // Stale file must be removed cleanly.
@@ -2980,6 +3091,7 @@ mod tests {
             layout: &layout,
             out_path: &out_path,
             test_main: None,
+            caches: None,
         });
         assert_eq!(dcx.errors(), 0);
         // Synthetic `__rt` import must not force a `globals.mjs` file.
@@ -3056,6 +3168,7 @@ mod tests {
             layout: &layout_a,
             out_path: &bin_a,
             test_main: None,
+            caches: None,
         });
         assert_eq!(dcx_a.errors(), 0);
         // `arrow_helper` is non-hoisted so only `def_fn` lands in a partition.
@@ -3086,6 +3199,7 @@ mod tests {
             layout: &layout_b,
             out_path: &bin_b,
             test_main: None,
+            caches: None,
         });
         assert_eq!(dcx_b.errors(), 0);
         assert!(dir.join("bin_a.parts").is_dir());
@@ -3174,8 +3288,187 @@ mod tests {
             layout: &layout,
             out_path: &out_path,
             test_main: None,
+            caches: None,
         });
         assert!(dcx.errors() >= 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn precomputed_lex_facts_match_live_scan_and_written_cache_fails_closed() {
+        use crate::link::partition::cache::ItemLexFacts;
+
+        let dir = temp_dir("lex-facts-and-written-cache");
+        let out_live = dir.join("live.mjs");
+        let out_cached = dir.join("cached.mjs");
+
+        let make_prog = |with_facts: bool| {
+            let mut_reg = make_item(
+                "$__reg",
+                ItemKind::Static,
+                "generated",
+                "reg",
+                Linkage::internal(),
+                &[],
+                "let $__reg = 0;\n",
+            );
+            let mut writer = make_item(
+                "write_reg",
+                ItemKind::Fn,
+                "crate_w",
+                "crate_w::write_reg",
+                Linkage::internal(),
+                &["$__reg"],
+                "function write_reg(v) {\n  $__reg = v;\n}\n",
+            );
+            writer.has_jir_summary = true;
+            let mut reader = make_item(
+                "read_reg",
+                ItemKind::Fn,
+                "crate_r",
+                "crate_r::read_reg",
+                Linkage::exported(JsName::new("read_reg".to_owned())),
+                &["write_reg", "$__reg", "__rt"],
+                "export function read_reg(v) {\n  write_reg(v);\n  return __rt.box($__reg);\n}\n",
+            );
+            reader.has_jir_summary = true;
+            let mut items = vec![mut_reg, writer, reader];
+            if with_facts {
+                for item in &mut items {
+                    item.lex_facts = Some(ItemLexFacts::compute(
+                        item.name.as_str(),
+                        &item.js,
+                        &item.refs,
+                    ));
+                }
+            }
+            let (table, reachable) = build_table(items);
+            let layout = vec![
+                FinalizedStep::Item(JsName::new("$__reg".to_owned())),
+                FinalizedStep::Item(JsName::new("write_reg".to_owned())),
+                FinalizedStep::Item(JsName::new("read_reg".to_owned())),
+            ];
+            (table, reachable, layout)
+        };
+
+        let opts = dev_esm_opts(RuntimeDelivery::Inline, true);
+        let caches = crate::daemon::LinkCaches::new();
+
+        // 1. Compare live scan (`lex_facts: None`) vs precomputed (`lex_facts: Some`).
+        let (table_live, reach_live, layout_live) = make_prog(false);
+        let dcx_live = Sink::new();
+        let res_live = emit_dev_esm(DevEsmEmitInput {
+            dcx: &dcx_live,
+            opts: &opts,
+            sources: &BTreeMap::new(),
+            table: &table_live,
+            reachable: &reach_live,
+            stubs: &[],
+            layout: &layout_live,
+            out_path: &out_live,
+            test_main: None,
+            caches: None,
+        });
+        assert_eq!(dcx_live.errors(), 0);
+
+        let (table_cached, reach_cached, layout_cached) = make_prog(true);
+        let dcx_cached = Sink::new();
+        let res_cached = emit_dev_esm(DevEsmEmitInput {
+            dcx: &dcx_cached,
+            opts: &opts,
+            sources: &BTreeMap::new(),
+            table: &table_cached,
+            reachable: &reach_cached,
+            stubs: &[],
+            layout: &layout_cached,
+            out_path: &out_cached,
+            test_main: None,
+            caches: Some(&caches),
+        });
+        assert_eq!(dcx_cached.errors(), 0);
+        assert_eq!(res_cached.stats, res_live.stats);
+        assert_eq!(
+            res_cached
+                .entry_js
+                .replace("cached.parts", "live.parts")
+                .replace("cached", "live"),
+            res_live.entry_js
+        );
+        // `write_reg` directly reassigns `$__reg`, so both runs place it in `globals.mjs`
+        // (leaving only `read_reg` in a partition).
+        assert_eq!(res_cached.stats.total_partitions, 1);
+
+        // 2. Second identical run with `caches`: hits `dev_esm_written` in RAM without reopening.
+        let parts_dir = dir.join("cached.parts");
+        let part_file =
+            parts_dir.join(partition_filename(&table_cached["read_reg"].partition_id()));
+        let map_file = parts_dir.join(format!(
+            "{}.map",
+            partition_filename(&table_cached["read_reg"].partition_id())
+        ));
+        let stats_before = caches.dev_esm_written.stats();
+        assert_eq!(stats_before.hits, 0);
+        let dcx_warm = Sink::new();
+        let res_warm = emit_dev_esm(DevEsmEmitInput {
+            dcx: &dcx_warm,
+            opts: &opts,
+            sources: &BTreeMap::new(),
+            table: &table_cached,
+            reachable: &reach_cached,
+            stubs: &[],
+            layout: &layout_cached,
+            out_path: &out_cached,
+            test_main: None,
+            caches: Some(&caches),
+        });
+        assert_eq!(dcx_warm.errors(), 0);
+        assert_eq!(res_warm.stats.written_partitions, 0);
+        assert_eq!(res_warm.stats.unchanged_partitions, 1);
+        assert!(
+            caches.dev_esm_written.stats().hits >= 3,
+            "expected hits for runtime.mjs, globals.mjs, and partition file"
+        );
+
+        // 3. External edit to partition file changes its FileStamp -> cache fails closed and rewrites.
+        fs::write(&part_file, "// externally corrupted\n").expect("corrupt part file");
+        let dcx_corrupt = Sink::new();
+        let res_corrupt = emit_dev_esm(DevEsmEmitInput {
+            dcx: &dcx_corrupt,
+            opts: &opts,
+            sources: &BTreeMap::new(),
+            table: &table_cached,
+            reachable: &reach_cached,
+            stubs: &[],
+            layout: &layout_cached,
+            out_path: &out_cached,
+            test_main: None,
+            caches: Some(&caches),
+        });
+        assert_eq!(dcx_corrupt.errors(), 0);
+        assert_eq!(res_corrupt.stats.written_partitions, 1);
+        assert!(fs::read_to_string(&part_file)
+            .expect("read restored part")
+            .contains("export function read_reg"));
+
+        // 4. Deleting the `.mjs.map` sidecar forces rewrite even though `.mjs` stamp is unchanged.
+        fs::remove_file(&map_file).expect("remove map file");
+        let dcx_nomap = Sink::new();
+        let res_nomap = emit_dev_esm(DevEsmEmitInput {
+            dcx: &dcx_nomap,
+            opts: &opts,
+            sources: &BTreeMap::new(),
+            table: &table_cached,
+            reachable: &reach_cached,
+            stubs: &[],
+            layout: &layout_cached,
+            out_path: &out_cached,
+            test_main: None,
+            caches: Some(&caches),
+        });
+        assert_eq!(dcx_nomap.errors(), 0);
+        assert_eq!(res_nomap.stats.written_partitions, 1);
+        assert!(map_file.is_file());
 
         let _ = fs::remove_dir_all(&dir);
     }

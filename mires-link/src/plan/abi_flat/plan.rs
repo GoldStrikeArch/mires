@@ -2166,22 +2166,24 @@ impl AbiPlan {
         });
 
         // Specialize before finalizing names so clones inherit direct-call retargets.
-        crate::profile::time("abi_flat.bstr_abi", || {
-            bstr_abi::augment_plan(
-                BstrAugmentCx {
-                    table,
-                    funcs,
-                    opts,
-                    excluded: &effective_excluded,
-                    ineligible: &call_scan.ineligible,
-                    pinned_by_tracked_caller: &call_scan.pinned_by_tracked_caller,
-                    fat_str: op_policy.fat_str(),
-                    host_str,
-                },
-                &mut pool,
-                &mut plan,
-            );
-        });
+        if crate::opt::pass_config::PassConfig::from_opts(opts).bstr_abi() {
+            crate::profile::time("abi_flat.bstr_abi", || {
+                bstr_abi::augment_plan(
+                    BstrAugmentCx {
+                        table,
+                        funcs,
+                        opts,
+                        excluded: &effective_excluded,
+                        ineligible: &call_scan.ineligible,
+                        pinned_by_tracked_caller: &call_scan.pinned_by_tracked_caller,
+                        fat_str: op_policy.fat_str(),
+                        host_str,
+                    },
+                    &mut pool,
+                    &mut plan,
+                );
+            });
+        }
 
         // Phase 3C: Whole-program zero-offset slice specialization (`off === 0`) when optimized.
         if optimized {

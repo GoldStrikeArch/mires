@@ -128,6 +128,31 @@ pub(in super::super) fn print_units_with_opts(
     )
 }
 
+fn runtime_members_for_items(items: &[&EmittedItem]) -> BTreeSet<String> {
+    let mut borrowed_known: HashSet<&str> = HashSet::new();
+    let mut fallback_slices: Vec<&str> = Vec::new();
+    for &item in items {
+        if let Some(facts) = item.lex_facts.as_ref() {
+            for member in &facts.rt_members {
+                borrowed_known.insert(member.as_str());
+            }
+        } else {
+            fallback_slices.push(item.js.as_str());
+        }
+    }
+    let mut members: BTreeSet<String> = if fallback_slices.is_empty() {
+        BTreeSet::new()
+    } else {
+        crate::plan::cost::runtime_members_parallel(&fallback_slices)
+    };
+    for member in borrowed_known {
+        if !members.contains(member) {
+            members.insert(member.to_owned());
+        }
+    }
+    members
+}
+
 /// Prints each unit, sharing one item rename across all of them.
 ///
 /// The rename is shared because a name that crosses a file boundary is spelled in two places: the
@@ -174,8 +199,7 @@ pub(in super::super) fn print_units(
         let mut prepared = prepare_unit_items(&unit.items, opts, &renames, &noinline_callees);
         let item_members = {
             let refs = prepared.as_refs();
-            let js_slices: Vec<&str> = refs.iter().map(|item| item.js.as_str()).collect();
-            crate::plan::cost::runtime_members_parallel(&js_slices)
+            runtime_members_for_items(&refs)
         };
         let item_closure = if !item_members.is_empty() {
             Some(crate::plan::cost::helper_closure(&item_members))
@@ -517,6 +541,7 @@ fn rewrite_esm_static_let_to_var(item: &mut EmittedItem, opts: &Opts) {
         return;
     }
     item.js.replace_range(tok.start..tok.end, "var");
+    item.lex_facts = None;
 }
 
 fn test_main_export(unit: &Unit<'_>) -> Option<String> {

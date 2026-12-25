@@ -19,8 +19,8 @@ use crate::lower::bigint::BigIntNames;
 use crate::opts::Opts;
 
 use super::cache::{
-    CachedItem, CachedPartition, CachedSynthesizedItem, ContentKey, FullKey, PartitionCache,
-    PartitionMeta, ProgramStrProvHint, StrProvProgramKey, StrProvWitnessKey,
+    CachedItem, CachedPartition, CachedSynthesizedItem, ContentKey, FullKey, ItemLexFacts,
+    PartitionCache, PartitionMeta, ProgramStrProvHint, StrProvProgramKey, StrProvWitnessKey,
     PARTITION_CACHE_SCHEMA,
 };
 use super::decode::{
@@ -127,6 +127,7 @@ pub(super) struct Stage2Executed<'a> {
     bigint_names: Option<BigIntNames>,
     all_bigints: BTreeSet<String>,
     outcomes: BTreeMap<JsName, BaselineItemOutcome>,
+    lex_facts: BTreeMap<JsName, ItemLexFacts>,
     added_items: bool,
     had_misses: bool,
 }
@@ -1346,6 +1347,7 @@ impl<'a> Stage1Planned<'a> {
                 bigint_names: self.bigint_names,
                 all_bigints: spliced.all_bigints,
                 outcomes: spliced.outcomes,
+                lex_facts: spliced.lex_facts,
                 added_items: spliced.added_items,
                 had_misses: false,
             };
@@ -1405,6 +1407,11 @@ impl<'a> Stage1Planned<'a> {
         );
 
         spliced.added_items |= miss_out.added_items;
+        for (name, cached) in &miss_out.cached_items {
+            spliced
+                .lex_facts
+                .insert(name.clone(), cached.lex_facts.clone());
+        }
         spliced.outcomes.extend(miss_out.outcomes);
 
         Stage2Executed {
@@ -1416,6 +1423,7 @@ impl<'a> Stage1Planned<'a> {
             bigint_names: self.bigint_names,
             all_bigints: spliced.all_bigints,
             outcomes: spliced.outcomes,
+            lex_facts: spliced.lex_facts,
             added_items: spliced.added_items,
             had_misses: true,
         }
@@ -1514,6 +1522,8 @@ fn persist_clean_miss_partitions(
                     synth_seeds.push_back(r.clone());
                 }
             }
+            let lex_facts =
+                ItemLexFacts::compute(synth_name.as_str(), &synth_item.js, &synth_item.refs);
             part_synth.insert(
                 synth_name.clone(),
                 CachedSynthesizedItem {
@@ -1523,6 +1533,7 @@ fn persist_clean_miss_partitions(
                     refs: synth_item.refs.iter().cloned().collect(),
                     map: synth_item.map.clone(),
                     debug_path: synth_item.debug_path.clone(),
+                    lex_facts,
                 },
             );
         }
@@ -1588,6 +1599,7 @@ impl Stage2Executed<'_> {
 
         BaselineRunResult {
             outcomes: self.outcomes,
+            lex_facts: self.lex_facts,
             added_items: self.added_items,
             fat_str: self.plan.fat_str,
         }

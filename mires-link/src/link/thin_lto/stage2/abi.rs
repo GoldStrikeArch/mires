@@ -21,7 +21,7 @@ use crate::plan::abi_flat::AbiPlan;
 use crate::plan::pod_flat::PodFlatPlan;
 
 use super::super::stage1::ThinLtoPlan;
-use super::phase_o::PartitionPreAbi;
+use super::phase_o::{run_partition_tasks, PartitionLoad, PartitionPreAbi};
 use super::{
     AbiRewrittenFuncMap, ArrayParamMaps, GroupAbi, MissGroupKind, MissMode, PartitionWork,
     PreAbiFuncMap, SpeculativeGroupAbi, ThinLtoLowerEnv, ThinLtoLowerer, ThinLtoMissGroup,
@@ -142,39 +142,19 @@ pub(super) fn plan_and_screen_miss_partitions(
         }
     };
 
-    if part_pre_abi.len() == 1 || crate::par::num_threads() <= 1 {
-        return part_pre_abi
-            .iter()
-            .enumerate()
-            .map(|(pos, entry)| run_one(pos, entry))
-            .collect();
-    }
-
-    let mut ordered: Vec<(usize, usize)> = part_pre_abi
+    let loads: Vec<PartitionLoad> = part_pre_abi
         .iter()
-        .enumerate()
-        .map(|(pos, entry)| {
-            let weight: usize = entry
-                .funcs
-                .values()
-                .map(|res| res.as_ref().map_or(1, |f| f.blocks.len()))
-                .sum();
-            (pos, weight)
+        .map(|entry| {
+            let mut weight = 0usize;
+            let mut fn_count = 0usize;
+            for func in entry.funcs.values().flatten() {
+                weight += func.blocks.len();
+                fn_count += 1;
+            }
+            PartitionLoad { weight, fn_count }
         })
         .collect();
-    ordered.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-    let planned: Vec<(usize, AbiPlan)> = crate::par::map(&ordered, |&(pos, _)| {
-        (pos, run_one(pos, &part_pre_abi[pos]))
-    });
-    let mut slots: Vec<Option<AbiPlan>> = (0..part_pre_abi.len()).map(|_| None).collect();
-    for (pos, abi) in planned {
-        slots[pos] = Some(abi);
-    }
-    slots
-        .into_iter()
-        .map(|slot| slot.expect("invariant: every miss partition ABI slot populated"))
-        .collect()
+    run_partition_tasks(&loads, |pos| run_one(pos, &part_pre_abi[pos]))
 }
 
 pub(super) struct PostAbiWindowedCfg<'a> {

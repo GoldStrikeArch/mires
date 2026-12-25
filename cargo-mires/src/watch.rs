@@ -12,6 +12,9 @@ use sha2::{Digest, Sha256};
 
 use crate::build_cmd;
 use crate::cli::BuildCliOptions;
+use crate::daemon_client::{is_daemon_disabled, ENV_DAEMON_SOCK, MAX_UNIX_SOCK_PATH_LEN};
+#[cfg(unix)]
+use crate::daemon_client::{probe_daemon_ping, send_daemon_shutdown};
 use crate::error::Result;
 use crate::link;
 use crate::metadata;
@@ -20,36 +23,12 @@ const POLL_INTERVAL: Duration = Duration::from_millis(300);
 
 const SKIP_DIRS: [&str; 6] = ["target", "build", ".git", "node_modules", ".hg", ".svn"];
 
-/// Environment variable consumed by `mires-link` clients to forward links to a running daemon.
-pub const ENV_DAEMON_SOCK: &str = "MIRES_DAEMON_SOCK";
-
-/// Environment variable disabling automatic daemon startup in `cargo mires watch`.
-pub const ENV_DAEMON_DISABLE: &str = "MIRES_DAEMON_DISABLE";
-
-/// Safe upper bound below macOS's 104-byte `sockaddr_un.sun_path` limit.
-const MAX_UNIX_SOCK_PATH_LEN: usize = 96;
-
-/// Framed `DaemonRequest::Ping` (`len=2`, protocol v2, `WireDaemonRequest::Ping`).
-#[cfg(unix)]
-const PING_FRAME: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x02, 0x00];
-
-/// Framed `DaemonRequest::Shutdown` (`len=2`, protocol v2, `WireDaemonRequest::Shutdown`).
-#[cfg(unix)]
-const SHUTDOWN_FRAME: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x02, 0x01];
-
-#[cfg(unix)]
-const DAEMON_PROTOCOL_VERSION: u8 = 2;
-#[cfg(unix)]
-const DAEMON_RESP_PONG_TAG: u8 = 0;
-
 #[cfg(unix)]
 const DAEMON_READY_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(unix)]
 const DAEMON_POLL_STEP: Duration = Duration::from_millis(10);
 #[cfg(unix)]
 const DAEMON_SHUTDOWN_WAIT: Duration = Duration::from_millis(500);
-#[cfg(unix)]
-const DAEMON_CONTROL_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Lightweight metadata stamp used to detect source edits without hashing file bodies.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -204,19 +183,8 @@ pub fn daemon_socket_path(target_directory: &Path, pid: u32) -> PathBuf {
     }
 }
 
-fn daemon_disabled_in_env() -> bool {
-    env::var(ENV_DAEMON_DISABLE).ok().is_some_and(|raw| {
-        let trimmed = raw.trim();
-        !(trimmed.is_empty()
-            || trimmed == "0"
-            || trimmed.eq_ignore_ascii_case("false")
-            || trimmed.eq_ignore_ascii_case("off")
-            || trimmed.eq_ignore_ascii_case("no"))
-    })
-}
-
 fn start_watch_daemon(opts: &BuildCliOptions, target_directory: &Path) -> Option<DaemonGuard> {
-    if daemon_disabled_in_env() {
+    if is_daemon_disabled() {
         return None;
     }
     if env::var_os(ENV_DAEMON_SOCK).is_some_and(|v| !v.is_empty()) {
@@ -425,68 +393,6 @@ fn spawn_and_wait_daemon(
         // Best-effort cleanup of unready socket file.
     }
     None
-}
-
-#[cfg(unix)]
-fn probe_daemon_ping(socket_path: &Path) -> bool {
-    use std::io::{Read, Write};
-    use std::os::unix::net::UnixStream;
-
-    let Ok(mut stream) = UnixStream::connect(socket_path) else {
-        return false;
-    };
-    if stream
-        .set_read_timeout(Some(DAEMON_CONTROL_TIMEOUT))
-        .is_err()
-        || stream
-            .set_write_timeout(Some(DAEMON_CONTROL_TIMEOUT))
-            .is_err()
-    {
-        return false;
-    }
-    if stream.write_all(&PING_FRAME).is_err() || stream.flush().is_err() {
-        return false;
-    }
-    let mut len_buf = [0u8; 4];
-    if stream.read_exact(&mut len_buf).is_err() {
-        return false;
-    }
-    let len = u32::from_le_bytes(len_buf) as usize;
-    if !(3..=4096).contains(&len) {
-        return false;
-    }
-    let mut payload = vec![0u8; len];
-    if stream.read_exact(&mut payload).is_err() {
-        return false;
-    }
-    payload[0] == DAEMON_PROTOCOL_VERSION && payload[1] == DAEMON_RESP_PONG_TAG
-}
-
-#[cfg(unix)]
-fn send_daemon_shutdown(socket_path: &Path) -> bool {
-    use std::io::{Read, Write};
-    use std::os::unix::net::UnixStream;
-
-    let Ok(mut stream) = UnixStream::connect(socket_path) else {
-        return false;
-    };
-    if stream
-        .set_read_timeout(Some(DAEMON_CONTROL_TIMEOUT))
-        .is_err()
-        || stream
-            .set_write_timeout(Some(DAEMON_CONTROL_TIMEOUT))
-            .is_err()
-    {
-        return false;
-    }
-    if stream.write_all(&SHUTDOWN_FRAME).is_err() || stream.flush().is_err() {
-        return false;
-    }
-    let mut len_buf = [0u8; 4];
-    if stream.read_exact(&mut len_buf).is_err() {
-        // Daemon may close immediately while shutting down.
-    }
-    true
 }
 
 fn run_once(opts: &BuildCliOptions) {
@@ -733,6 +639,10 @@ mod tests {
         use std::os::unix::net::UnixListener;
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
+
+        use crate::daemon_client::{
+            DAEMON_PROTOCOL_VERSION, DAEMON_RESP_PONG_TAG, PING_FRAME, SHUTDOWN_FRAME,
+        };
 
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)

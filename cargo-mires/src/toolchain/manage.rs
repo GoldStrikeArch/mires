@@ -598,23 +598,24 @@ pub(super) fn check_checkout_binaries_freshness(
     let dylib_mtime = fs::metadata(dylib_path).ok()?.modified().ok()?;
     let linker_mtime = fs::metadata(mires_link_path).ok()?.modified().ok()?;
 
-    let backend_newer = has_newer_source_in(
-        &[
-            checkout_root.join("backend").join("src"),
-            checkout_root.join("backend").join("Cargo.toml"),
-            checkout_root.join("mires-object").join("src"),
-            checkout_root.join("mires-object").join("Cargo.toml"),
-        ],
-        dylib_mtime,
-    );
-    let linker_newer = has_newer_source_in(
-        &[
-            checkout_root.join("mires-link").join("src"),
-            checkout_root.join("mires-link").join("Cargo.toml"),
-            checkout_root.join("runtime").join("shim"),
-        ],
-        linker_mtime,
-    );
+    let backend_roots = [
+        checkout_root.join("backend").join("src"),
+        checkout_root.join("backend").join("Cargo.toml"),
+        checkout_root.join("mires-object").join("src"),
+        checkout_root.join("mires-object").join("Cargo.toml"),
+    ];
+    let linker_roots = [
+        checkout_root.join("mires-link").join("src"),
+        checkout_root.join("mires-link").join("Cargo.toml"),
+        checkout_root.join("runtime").join("shim"),
+    ];
+
+    let (backend_newer, linker_newer) = std::thread::scope(|scope| {
+        let linker_handle = scope.spawn(|| has_newer_source_in(&linker_roots, linker_mtime));
+        let backend_newer = has_newer_source_in(&backend_roots, dylib_mtime);
+        let linker_newer = linker_handle.join().unwrap_or(false);
+        (backend_newer, linker_newer)
+    });
 
     match (backend_newer, linker_newer) {
         (true, true) => Some(
@@ -636,10 +637,17 @@ pub(super) fn check_checkout_binaries_freshness(
     }
 }
 
+fn is_skipped_source_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|n| n.starts_with('.') || n == "target")
+}
+
 fn has_newer_source_in(roots: &[PathBuf], bin_mtime: std::time::SystemTime) -> bool {
-    let mut stack: Vec<PathBuf> = roots.iter().filter(|p| p.exists()).cloned().collect();
-    while let Some(path) = stack.pop() {
-        let Ok(meta) = fs::metadata(&path) else {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut subdirs: Vec<PathBuf> = Vec::new();
+    for root in roots {
+        let Ok(meta) = fs::metadata(root) else {
             continue;
         };
         if meta.is_file() {
@@ -647,22 +655,125 @@ fn has_newer_source_in(roots: &[PathBuf], bin_mtime: std::time::SystemTime) -> b
                 return true;
             }
         } else if meta.is_dir() {
-            let Ok(entries) = fs::read_dir(&path) else {
+            // Expand one level so large trees (e.g. `mires-link/src`) can be fanned out.
+            let Ok(entries) = fs::read_dir(root) else {
                 continue;
             };
             for entry in entries.flatten() {
-                let name = entry.file_name();
-                if name
-                    .to_str()
-                    .is_some_and(|n| n.starts_with('.') || n == "target")
-                {
+                if is_skipped_source_name(&entry.file_name()) {
                     continue;
                 }
-                stack.push(entry.path());
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_dir() {
+                    subdirs.push(entry.path());
+                } else if ft.is_file() {
+                    if entry
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .is_ok_and(|m| m > bin_mtime)
+                    {
+                        return true;
+                    }
+                } else if ft.is_symlink() {
+                    let path = entry.path();
+                    if let Ok(target_meta) = fs::metadata(&path) {
+                        if target_meta.is_file() {
+                            if target_meta.modified().is_ok_and(|m| m > bin_mtime) {
+                                return true;
+                            }
+                        } else if target_meta.is_dir() {
+                            subdirs.push(path);
+                        }
+                    }
+                }
             }
         }
     }
-    false
+
+    if subdirs.is_empty() {
+        return false;
+    }
+
+    let found = AtomicBool::new(false);
+    let workers = if subdirs.len() >= 4 {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .clamp(1, 4)
+            .min(subdirs.len())
+    } else {
+        1
+    };
+
+    if workers <= 1 {
+        return scan_dirs_for_newer(&subdirs, bin_mtime, &found);
+    }
+
+    let chunk_size = subdirs.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        for chunk in subdirs.chunks(chunk_size) {
+            let found_ref = &found;
+            scope.spawn(move || {
+                scan_dirs_for_newer(chunk, bin_mtime, found_ref);
+            });
+        }
+    });
+    found.load(Ordering::Relaxed)
+}
+
+fn scan_dirs_for_newer(
+    initial_dirs: &[PathBuf],
+    bin_mtime: std::time::SystemTime,
+    found: &std::sync::atomic::AtomicBool,
+) -> bool {
+    use std::sync::atomic::Ordering;
+
+    let mut stack: Vec<PathBuf> = initial_dirs.to_vec();
+    while let Some(dir) = stack.pop() {
+        if found.load(Ordering::Relaxed) {
+            return true;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if found.load(Ordering::Relaxed) {
+                return true;
+            }
+            if is_skipped_source_name(&entry.file_name()) {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                stack.push(entry.path());
+            } else if ft.is_file() {
+                if entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|m| m > bin_mtime)
+                {
+                    found.store(true, Ordering::Relaxed);
+                    return true;
+                }
+            } else if ft.is_symlink() {
+                let path = entry.path();
+                if let Ok(target_meta) = fs::metadata(&path) {
+                    if target_meta.is_file() {
+                        if target_meta.modified().is_ok_and(|m| m > bin_mtime) {
+                            found.store(true, Ordering::Relaxed);
+                            return true;
+                        }
+                    } else if target_meta.is_dir() {
+                        stack.push(path);
+                    }
+                }
+            }
+        }
+    }
+    found.load(Ordering::Relaxed)
 }
 
 fn fixup_macos_dylib_id(staged_dylib: &Path) -> Result<()> {

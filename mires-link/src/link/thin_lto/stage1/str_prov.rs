@@ -76,9 +76,16 @@ pub(super) fn compute_program_b1_key(
     opts: &Opts,
 ) -> Hash128 {
     let mut hasher = Hasher128::new();
-    hasher.write(b"mires.thin_lto.b1_prog.v1\0");
+    hasher.write(b"mires.thin_lto.b1_prog.v2\0");
     hasher.write(&exe_fingerprint().to_bytes());
     hasher.write(&thin_lto_opts_hash(opts).to_bytes());
+    let mut roots: Vec<&str> = opts.roots().iter().map(String::as_str).collect();
+    roots.sort_unstable();
+    roots.dedup();
+    hasher.write(&(roots.len() as u64).to_le_bytes());
+    for root in roots {
+        hash_str(&mut hasher, root);
+    }
     hasher.write(&(part_ids.len() as u64).to_le_bytes());
     for (pid, key) in part_ids.iter().zip(part_keys) {
         hash_str(&mut hasher, &pid.crate_name);

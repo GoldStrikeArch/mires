@@ -17,3 +17,8 @@ pub use mires_marker_abi::jslex;
 pub mod manifest;
 pub mod object;
 pub mod opts;
+pub mod rlib;
+
+pub use rlib::{
+    extract_rlib_mires_members, read_rlib_members, RawRlibMember, RlibMember, RlibReadError,
+};

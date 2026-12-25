@@ -27,16 +27,17 @@ use mires_object::jir::types::TypeId;
 use crate::analysis::byte_views::ByteViewPlan;
 use crate::analysis::heap::HeapPlan;
 use crate::diag::Sink;
-use crate::item::{JsName, LinkItem};
+use crate::item::{JsName, LinkItem, Linkage};
 use crate::jir::decline::Decline;
 use crate::link::compile::{InstalledStrRegion, LaneStrategy};
-use crate::link::partition::cache::{CachedItem, FullKey, PartitionCache};
-#[cfg(test)]
-use crate::link::partition::lane::is_partition_hoist_name;
+use crate::link::partition::cache::{
+    CachedItem, FullKey, ItemLexFacts, PartitionCache, ProgramB1Key, ProgramB1Meta,
+};
 use crate::link::partition::lane::{
-    collect_extra_hit_misses, install_global_bigints_on_all_hit, install_needed_i64_pair_helpers,
-    lookup_cached_partitions, splice_hit_partitions, HitLiveTracker, HitSpliceState, PartitionLane,
-    PreparedCachedPartition,
+    collect_extra_hit_misses, hit_batch_has_extra_offered_miss, install_global_bigints_on_all_hit,
+    install_needed_i64_pair_helpers, is_partition_hoist_name, lookup_cached_partitions,
+    lookup_cached_partitions_with_str_region_digest, splice_hit_partitions, HitLiveTracker,
+    HitSpliceState, PartitionLane, PreparedCachedPartition,
 };
 use crate::link::partition::{
     self, ensure_core_and_location_decoded, is_offered_item, GroupIdx, PartIdx,
@@ -91,6 +92,7 @@ pub(crate) enum ThinLtoItemOutcome {
 #[derive(Clone, Debug)]
 pub(crate) struct ThinLtoRunResult {
     pub(crate) outcomes: BTreeMap<JsName, ThinLtoItemOutcome>,
+    pub(crate) lex_facts: BTreeMap<JsName, ItemLexFacts>,
     pub(crate) inline_stats: InlineStats,
     pub(crate) devirt_stats: DevirtStats,
     pub(crate) dce_items: BTreeSet<JsName>,
@@ -328,6 +330,7 @@ pub(crate) struct ThinLtoLowerBatchInput<'a> {
 /// partition.
 pub(crate) struct ThinLtoLowerBatchOutput {
     pub(crate) cached_items: BTreeMap<JsName, CachedItem>,
+    pub(crate) lex_facts: BTreeMap<JsName, ItemLexFacts>,
     pub(crate) outcomes: BTreeMap<JsName, ThinLtoItemOutcome>,
     pub(crate) declined_items: BTreeSet<JsName>,
     pub(crate) synthesized_names: BTreeSet<JsName>,
@@ -506,24 +509,47 @@ pub(crate) fn run_thin_lto_with_cgu(
     });
 
     // Step 2: Parallel disk cache probe + hit splicing.
-    let mut part_lookups: IndexVec<PartIdx, Option<PreparedCachedPartition>> = match &cache {
+    // Bounded whole-program B1 passes (`native_types`, `FatStrRegion`, `HostStrRegion`, `SoaPlan`)
+    // are gated atomically by `ProgramB1Meta` (`b1/<b1_key>.b1`) and require 100% cache hits keyed
+    // on `(full_key, str_region_digest)`; any miss falls back cleanly to 100% decoded misses.
+    let mut applied_b1_meta: Option<ProgramB1Meta> = None;
+    let part_lookups: IndexVec<PartIdx, Option<PreparedCachedPartition>> = match &cache {
+        Some(cache) if plan.b1_plan.is_whole_program() => {
+            let b1_key = plan
+                .b1_plan
+                .program_key()
+                .expect("invariant: ThinLtoB1Plan::WholeProgram carries program key");
+            if let Some(meta) = cache.read_b1_meta(ProgramB1Key::from_hash(b1_key)) {
+                let mut lookups = lookup_cached_partitions_with_str_region_digest::<
+                    ThinLtoPartitionLane,
+                >(cache, &partitions, meta.str_region_digest);
+                let any_offered_miss = partitions
+                    .iter()
+                    .zip(lookups.iter())
+                    .any(|(work, hit)| !work.offered_items.is_empty() && hit.is_none());
+                if any_offered_miss
+                    || hit_batch_has_extra_offered_miss(
+                        table,
+                        &initial_live,
+                        &lookups,
+                        &meta.extra_items,
+                        opts,
+                    )
+                {
+                    for slot in lookups.iter_mut() {
+                        *slot = None;
+                    }
+                } else {
+                    applied_b1_meta = Some(meta);
+                }
+                lookups
+            } else {
+                IndexVec::from_fn(partitions.len(), |_| None)
+            }
+        }
         Some(cache) => lookup_cached_partitions::<ThinLtoPartitionLane>(cache, &partitions),
         None => IndexVec::from_fn(partitions.len(), |_| None),
     };
-    // Bounded whole-program B1 passes (`native_types`, `FatStrRegion`, `SoaPlan`) require either
-    // 100% cache hits or 100% decoded misses; enforce all-or-nothing splicing even after partial
-    // cache writes.
-    if plan.b1_plan.is_whole_program() {
-        let any_offered_miss = partitions
-            .iter()
-            .zip(part_lookups.iter())
-            .any(|(work, hit)| !work.offered_items.is_empty() && hit.is_none());
-        if any_offered_miss {
-            for slot in part_lookups.iter_mut() {
-                *slot = None;
-            }
-        }
-    }
     let mut spliced = crate::profile::time("thin_lto.hit_splice", || {
         splice_hit_partitions::<ThinLtoPartitionLane>(
             table,
@@ -537,23 +563,36 @@ pub(crate) fn run_thin_lto_with_cgu(
         spliced.any_needs_box_sym_non_enum = true;
     }
     let mut extra_reachable: Vec<JsName> = Vec::new();
-    let extra_miss_offered = crate::profile::time("thin_lto.hit_extra", || {
+    let mut restored_react_report: Option<mires_jsast::artifact::ReactArtifactReport> = None;
+    let b1_meta_applied = applied_b1_meta.is_some();
+    let extra_miss_offered = {
         let mut tracker = HitLiveTracker {
             initial_live: &initial_live,
             extra_live: &mut extra_live,
             extra_reachable: &mut extra_reachable,
         };
-        collect_extra_hit_misses(
-            table,
-            &mut tracker,
-            &spliced.outcomes,
-            std::mem::take(&mut spliced.hit_extra_refs),
-            opts,
-        )
-    });
+        if let Some(meta) = applied_b1_meta {
+            restored_react_report =
+                apply_b1_meta_hit(table, &mut plan, &mut tracker, &mut spliced, meta);
+        }
+        crate::profile::time("thin_lto.hit_extra", || {
+            collect_extra_hit_misses(
+                table,
+                &mut tracker,
+                &spliced.outcomes,
+                std::mem::take(&mut spliced.hit_extra_refs),
+                opts,
+            )
+        })
+    };
+    debug_assert!(
+        !b1_meta_applied || extra_miss_offered.is_empty(),
+        "invariant: hit_batch_has_extra_offered_miss guarantees zero extra misses on B1 hit"
+    );
 
     let mut stats = ThinLtoAccumulatedStats {
         witnesses_recorded: spliced.witnesses_recorded,
+        react_report: restored_react_report,
         ..ThinLtoAccumulatedStats::default()
     };
 
@@ -662,6 +701,7 @@ pub(crate) fn run_thin_lto_with_cgu(
         drop(plan);
         ThinLtoRunResult {
             outcomes: spliced.outcomes,
+            lex_facts: spliced.lex_facts,
             inline_stats: stats.inline_stats,
             devirt_stats: stats.devirt_stats,
             dce_items: stats.dce_items,
@@ -786,4 +826,91 @@ fn splice_stage3(
     if !input.had_misses {
         ensure_core_and_location_decoded(input.dcx, table, input.reachable, input.opts);
     }
+}
+
+fn apply_b1_meta_hit(
+    table: &mut BTreeMap<JsName, LinkItem>,
+    plan: &mut ThinLtoPlan,
+    live_tracker: &mut HitLiveTracker<'_>,
+    spliced: &mut ThinLtoHitSpliceState,
+    meta: ProgramB1Meta,
+) -> Option<mires_jsast::artifact::ReactArtifactReport> {
+    plan.host_str_mode = meta.host_str_mode.into_lane_mode();
+    plan.byte_views = meta.byte_views;
+    plan.heap.apply_b1_facade_snapshot(meta.heap_facade);
+    let react_report = meta.react_report;
+    spliced.witnesses_recorded = spliced
+        .witnesses_recorded
+        .saturating_add(u64::from(meta.extra_witnesses_recorded));
+    spliced.any_needs_box_sym_non_enum |= meta.extra_needs_box_sym_non_enum;
+    spliced.all_bigints.extend(meta.extra_bigints);
+
+    let mut seen_extra_refs: HashSet<JsName> = HashSet::new();
+    for synth in meta.extra_items {
+        if spliced.hit_synth_names.contains(&synth.name) {
+            continue;
+        }
+        spliced.hit_synth_names.insert(synth.name.clone());
+        if is_partition_hoist_name(synth.name.as_str()) {
+            spliced.hit_hoist_synth_names.insert(synth.name.clone());
+        }
+        let added_to_live = !live_tracker.initial_live.contains(synth.name.as_str())
+            && live_tracker.extra_live.insert(synth.name.clone());
+        if added_to_live {
+            live_tracker.extra_reachable.push(synth.name.clone());
+        }
+        let synth_refs: BTreeSet<JsName> = synth.refs.into_iter().collect();
+        for dep in &synth_refs {
+            if !live_tracker.initial_live.contains(dep.as_str())
+                && !live_tracker.extra_live.contains(dep)
+                && seen_extra_refs.insert(dep.clone())
+            {
+                spliced.hit_extra_refs.push(dep.clone());
+            }
+        }
+        spliced
+            .lex_facts
+            .insert(synth.name.clone(), synth.lex_facts);
+        if let Some(existing) = table.get_mut(&synth.name) {
+            let class = existing
+                .jir
+                .summary()
+                .map(|s| s.class())
+                .unwrap_or_default();
+            let bytes_jir = synth.js.len();
+            let refs_changed = existing.refs != synth_refs;
+            existing.js = synth.js;
+            existing.refs = synth_refs;
+            existing.zombies.clear();
+            existing.map = synth.map;
+            spliced.outcomes.entry(synth.name).or_insert_with(|| {
+                ThinLtoPartitionLane::make_applied_outcome(class, bytes_jir, refs_changed)
+            });
+            if added_to_live {
+                spliced.added_items = true;
+            }
+        } else {
+            table.insert(
+                synth.name.clone(),
+                LinkItem {
+                    name: synth.name,
+                    kind: synth.kind,
+                    js: synth.js,
+                    refs: synth_refs,
+                    zombies: Vec::new(),
+                    linkage: Linkage::internal(),
+                    debug_path: synth.debug_path,
+                    crate_name: "generated".to_owned(),
+                    synthesized: None,
+                    map: synth.map,
+                    dts: None,
+                    optimization: Default::default(),
+                    allocator_provider: Default::default(),
+                    jir: Default::default(),
+                },
+            );
+            spliced.added_items = true;
+        }
+    }
+    react_report
 }

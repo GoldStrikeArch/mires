@@ -1229,8 +1229,9 @@ pub(super) fn lower_all(
         effects: lcx.effects,
     };
     let mut prepared_meta: BTreeMap<JsName, (OptStats, Option<String>)> = BTreeMap::new();
-    let ascii = (lcx.ctx.opts.is_optimized() && lcx.str_region.has_non_fat_items())
-        .then(|| prepare_bstr_ascii(lcx, &mut funcs, &opt_cx, &mut prepared_meta));
+    let ascii = (PassConfig::from_opts(lcx.ctx.opts).ascii_analysis()
+        && lcx.str_region.has_non_fat_items())
+    .then(|| prepare_bstr_ascii(lcx, &mut funcs, &opt_cx, &mut prepared_meta));
     let post_dce_out = lcx.ctx.opts.is_optimized().then(|| {
         crate::profile::time("lane.C.post_dce", || {
             let can_use_native_string = |name: &JsName| {
@@ -1375,8 +1376,9 @@ pub(super) fn lower_all_streaming(
         effects: lcx.effects,
     };
     let mut prepared_meta: BTreeMap<JsName, (OptStats, Option<String>)> = BTreeMap::new();
-    let ascii = (opts.is_optimized() && lcx.str_region.has_non_fat_items())
-        .then(|| prepare_bstr_ascii(lcx, &mut funcs, &opt_cx, &mut prepared_meta));
+    let ascii = (PassConfig::from_opts(opts).ascii_analysis()
+        && lcx.str_region.has_non_fat_items())
+    .then(|| prepare_bstr_ascii(lcx, &mut funcs, &opt_cx, &mut prepared_meta));
     let post_dce_out = opts.is_optimized().then(|| {
         crate::profile::time("lane.C.post_dce", || {
             let can_use_native_string = |name: &JsName| {

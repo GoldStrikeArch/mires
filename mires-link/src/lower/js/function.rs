@@ -1306,21 +1306,23 @@ pub(super) fn finish(
         }
         let is_size_profile =
             input.opts.profile() == Some(mires_object::opts::Profile::ReleaseSize);
+        let post_opt_mode = if passes.release_fast {
+            super::post_opt::PostOptMode::Fast
+        } else if is_size_profile {
+            super::post_opt::PostOptMode::SizeFirst
+        } else {
+            super::post_opt::PostOptMode::SpeedFirst
+        };
         let mut post_opt_changed = false;
         if passes.post_opt() {
-            let mode = if is_size_profile {
-                super::post_opt::PostOptMode::SizeFirst
-            } else {
-                super::post_opt::PostOptMode::SpeedFirst
-            };
             post_opt_changed = super::post_opt::run_speed_post_opts_with_slice_facts(
                 &mut decl,
-                mode,
+                post_opt_mode,
                 slice_facts,
                 readonly_callees.map(std::sync::Arc::as_ref),
             );
         }
-        if post_opt_changed && passes.sroa_ast() {
+        if post_opt_changed && passes.sroa_ast() && passes.multi_round_post_opt() {
             let speed_priority =
                 input.opts.profile() == Some(mires_object::opts::Profile::ReleaseSpeed);
             let (resplit_decl, resplit_changed) = crate::profile::time("finish.sroa_post", || {
@@ -1337,14 +1339,9 @@ pub(super) fn finish(
                     mires_jsast::optimizer::optimize_tracked(decl, input.opts.optimizer_mode()).0
                 });
                 if passes.post_opt() {
-                    let mode = if is_size_profile {
-                        super::post_opt::PostOptMode::SizeFirst
-                    } else {
-                        super::post_opt::PostOptMode::SpeedFirst
-                    };
                     post_opt_changed |= super::post_opt::run_speed_post_opts_with_slice_facts(
                         &mut decl,
-                        mode,
+                        post_opt_mode,
                         slice_facts,
                         readonly_callees.map(std::sync::Arc::as_ref),
                     );
@@ -1356,7 +1353,12 @@ pub(super) fn finish(
                 fn_opt::run_post_speed_cleanup_if_changed(params, body, post_opt_changed);
             }
         }
-        if passes.post_opt() && phase.is_final() && input.opts.is_optimized() && !is_size_profile {
+        if passes.post_opt()
+            && phase.is_final()
+            && input.opts.is_optimized()
+            && !is_size_profile
+            && !passes.release_fast
+        {
             crate::profile::time("post_opt.outline_switch", || {
                 super::post_opt::outline_large_switch_arms_with_spills(
                     &mut decl,

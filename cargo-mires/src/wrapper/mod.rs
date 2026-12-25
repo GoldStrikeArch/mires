@@ -29,6 +29,7 @@ pub const ENV_WRAPPER_CONFIG: &str = "MIRES_WRAPPER_CONFIG";
 pub const ENV_LINK_WRAPPER: &str = "MIRES_LINK_WRAPPER";
 pub const ENV_REAL_JSC_LINK: &str = "MIRES_REAL_JSC_LINK";
 pub const ENV_TEST_CRATE_NAME: &str = "MIRES_TEST_CRATE_NAME";
+pub const ENV_RUSTC_THREADS: &str = "MIRES_RUSTC_THREADS";
 
 const fn default_codegen_units() -> u32 {
     1

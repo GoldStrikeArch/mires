@@ -588,6 +588,13 @@ impl HeapPlanFlags {
     pub(in crate::analysis::heap) const RC_RETYPE_REACHABLE: u8 = 1 << 4;
     /// Whole-program `&str` provenance analysis promoted `&str` to `{ $b, $o, $l }` fat slices.
     pub(in crate::analysis::heap) const FAT_STR: u8 = 1 << 5;
+    /// Bitmask of every defined flag bit (used to fail closed on corrupt cache payloads).
+    pub(crate) const KNOWN_MASK: u8 = Self::NATIVE_STRING
+        | Self::STRING_CAPACITY_OBSERVED
+        | Self::NATIVE_VEC
+        | Self::UTF16_STR
+        | Self::RC_RETYPE_REACHABLE
+        | Self::FAT_STR;
 
     #[inline]
     pub(in crate::analysis::heap) const fn empty() -> Self {
@@ -597,6 +604,20 @@ impl HeapPlanFlags {
     #[inline]
     pub(in crate::analysis::heap) const fn from_bits(bits: u8) -> Self {
         Self(bits)
+    }
+
+    #[inline]
+    pub(crate) const fn bits(self) -> u8 {
+        self.0
+    }
+
+    #[inline]
+    pub(crate) const fn from_checked_bits(bits: u8) -> Option<Self> {
+        if (bits & !Self::KNOWN_MASK) == 0 {
+            Some(Self(bits))
+        } else {
+            None
+        }
     }
 
     #[inline]
@@ -694,6 +715,125 @@ pub struct HeapPlan {
     pub(in crate::analysis::heap) ext: Option<Arc<HeapPlanExt>>,
 }
 
+/// Post-ThinLTO facade-observable projection of [`HeapPlan`] persisted in `ProgramB1Meta` and
+/// restored on 100%-hit `WholeProgramB1` links so link-time boundary facades and reports match
+/// cold builds exactly even when post-O whole-program B1 passes upgrade `HeapPlan` relative to
+/// Stage 1.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct HeapB1FacadeSnapshot {
+    pub(crate) typed_heap_mode: TypedHeapMode,
+    pub(crate) world2_mode: World2Mode,
+    pub(crate) flags: u8,
+    pub(crate) boxed_defs: TrackedSet<DefinitionId>,
+    pub(crate) boxed_non_adt_keys: TrackedSet<NonAdtBoxKey>,
+}
+
+impl HeapB1FacadeSnapshot {
+    pub(crate) fn hash_into(&self, h: &mut Hasher128) {
+        let typed_tag = match self.typed_heap_mode {
+            TypedHeapMode::Off => 0u8,
+            TypedHeapMode::BlkRegistered => 1u8,
+            TypedHeapMode::Unregistered => 2u8,
+        };
+        h.write(&[typed_tag, self.world2_mode.tag(), self.flags]);
+        match &self.boxed_defs {
+            TrackedSet::All => h.write(&[1]),
+            TrackedSet::Exact(set) => {
+                h.write(&[0]);
+                h.write(&(set.len() as u64).to_le_bytes());
+                for def in set {
+                    h.write(&def.crate_id.to_le_bytes());
+                    h.write(&def.local_hash.to_le_bytes());
+                }
+            }
+        }
+        match &self.boxed_non_adt_keys {
+            TrackedSet::All => h.write(&[1]),
+            TrackedSet::Exact(set) => {
+                h.write(&[0]);
+                h.write(&(set.len() as u64).to_le_bytes());
+                for key in set {
+                    hash_non_adt_box_key(key, h);
+                }
+            }
+        }
+    }
+}
+
+fn hash_non_adt_elem_key(elem: NonAdtElemKey, h: &mut Hasher128) {
+    match elem {
+        NonAdtElemKey::Adt(def) => {
+            h.write(&[0]);
+            h.write(&def.crate_id.to_le_bytes());
+            h.write(&def.local_hash.to_le_bytes());
+        }
+        NonAdtElemKey::Int(signed, width) => {
+            h.write(&[1, u8::from(signed), width.bytes()]);
+        }
+        NonAdtElemKey::Float(width) => {
+            h.write(&[2, width.bytes()]);
+        }
+        NonAdtElemKey::Bool => h.write(&[3]),
+        NonAdtElemKey::Char => h.write(&[4]),
+        NonAdtElemKey::Str => h.write(&[5]),
+        NonAdtElemKey::Ref => h.write(&[6]),
+        NonAdtElemKey::Raw => h.write(&[7]),
+        NonAdtElemKey::Array(len) => {
+            h.write(&[8]);
+            h.write(&len.to_le_bytes());
+        }
+        NonAdtElemKey::Slice => h.write(&[9]),
+        NonAdtElemKey::Tuple(arity) => {
+            h.write(&[10]);
+            h.write(&(arity as u64).to_le_bytes());
+        }
+        NonAdtElemKey::Closure(def) => {
+            h.write(&[11]);
+            h.write(&def.crate_id.to_le_bytes());
+            h.write(&def.local_hash.to_le_bytes());
+        }
+        NonAdtElemKey::Coroutine(def) => {
+            h.write(&[12]);
+            h.write(&def.crate_id.to_le_bytes());
+            h.write(&def.local_hash.to_le_bytes());
+        }
+        NonAdtElemKey::CoroutineClosure(def) => {
+            h.write(&[13]);
+            h.write(&def.crate_id.to_le_bytes());
+            h.write(&def.local_hash.to_le_bytes());
+        }
+        NonAdtElemKey::Other => h.write(&[14]),
+    }
+}
+
+fn hash_non_adt_box_key(key: &NonAdtBoxKey, h: &mut Hasher128) {
+    match key {
+        NonAdtBoxKey::Tuple(elems) => {
+            h.write(&[0]);
+            h.write(&(elems.len() as u64).to_le_bytes());
+            for &elem in elems {
+                hash_non_adt_elem_key(elem, h);
+            }
+        }
+        NonAdtBoxKey::Closure(def) => {
+            h.write(&[1]);
+            h.write(&def.crate_id.to_le_bytes());
+            h.write(&def.local_hash.to_le_bytes());
+        }
+        NonAdtBoxKey::Coroutine(def) => {
+            h.write(&[2]);
+            h.write(&def.crate_id.to_le_bytes());
+            h.write(&def.local_hash.to_le_bytes());
+        }
+        NonAdtBoxKey::CoroutineClosure(def) => {
+            h.write(&[3]);
+            h.write(&def.crate_id.to_le_bytes());
+            h.write(&def.local_hash.to_le_bytes());
+        }
+        NonAdtBoxKey::Other => h.write(&[4]),
+    }
+}
+
 /// Summary-only Stage 1 inputs for constructing a conservative [`HeapPlan`] without body decoding.
 #[derive(Clone, Copy, Debug)]
 #[expect(
@@ -739,15 +879,6 @@ pub struct HeapFacadeKey<'a> {
 }
 
 impl HeapFacadeKey<'_> {
-    /// Returns a copy ignoring [`HeapPlanExt`] (`ptr_world`, per-type `Vec`/`Rc`/array sets),
-    /// used under all-or-nothing `whole_program_b1_active` caching (`program_b1_key`) where
-    /// Stage 2 recomputes whole-program `ptr_world` over post-O functions and `repr.bodies`.
-    #[inline]
-    pub const fn without_ext(mut self) -> Self {
-        self.ext = None;
-        self
-    }
-
     /// Hashes the global scalar/mode facade fields into `h` for Stage 1 partition cache keys.
     ///
     /// Narrow per-partition slices of the collection fields (`boxed_defs`, `packed_arr_vec_types`,
@@ -1024,6 +1155,27 @@ impl HeapPlan {
             ext,
             ..Self::default()
         }
+    }
+
+    /// Captures the post-ThinLTO facade-observable fields of this [`HeapPlan`] for atomic
+    /// `WholeProgramB1` cache persistence in `ProgramB1Meta`.
+    pub(crate) fn b1_facade_snapshot(&self) -> HeapB1FacadeSnapshot {
+        HeapB1FacadeSnapshot {
+            typed_heap_mode: self.typed_heap_mode,
+            world2_mode: self.world2_mode,
+            flags: self.flags.bits(),
+            boxed_defs: self.boxed_defs.clone(),
+            boxed_non_adt_keys: self.boxed_non_adt_keys.clone(),
+        }
+    }
+
+    /// Restores post-ThinLTO facade-observable fields from a verified `ProgramB1Meta` hit.
+    pub(crate) fn apply_b1_facade_snapshot(&mut self, snap: HeapB1FacadeSnapshot) {
+        self.typed_heap_mode = snap.typed_heap_mode;
+        self.world2_mode = snap.world2_mode;
+        self.flags = HeapPlanFlags::from_bits(snap.flags);
+        self.boxed_defs = snap.boxed_defs;
+        self.boxed_non_adt_keys = snap.boxed_non_adt_keys;
     }
 
     /// Single-source-of-truth cache-observable facade projection of this [`HeapPlan`].

@@ -12,24 +12,30 @@
 //! wire struct tagged with [`DAEMON_PROTOCOL_VERSION`]. Non-Unix targets compile cleanly with
 //! fail-safe fallback stubs so `mires-link` executes locally without errors.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use mires_config::{EnvKnob, EnvScope};
+use mires_object::jir::hash::Hash128;
 use mires_object::manifest::{Manifest, MANIFEST_VERSION};
 
-use crate::item::{read_object, Header, LinkItem, ReadObject};
-use crate::link::partition::cache::{
-    CachedPartition, ContentKey, FullKey, PartitionMeta, ProgramStrProvHint, StrProvProgramKey,
+use crate::item::{
+    extract_rlib_mires_members, read_object_shared_lazy, Header, JsName, LinkItem, RawRlibMember,
+    ReadObject, RlibReadError,
 };
+use crate::link::partition::cache::{
+    CachedPartition, ContentKey, FullKey, PartitionMeta, ProgramB1Key, ProgramB1Meta,
+    ProgramStrProvHint, StrProvProgramKey,
+};
+use crate::link::partition::CguPartitionMap;
 use crate::plan_api::ManifestCliArgs;
 
 /// Environment variable pointing client `mires-link` invocations at a running daemon socket.
@@ -45,16 +51,25 @@ pub const DAEMON_PROTOCOL_VERSION: u32 = 2;
 const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
 /// Default maximum number of cached `.o` / `.rlib` files held in [`ObjectFileCache`].
-pub(crate) const DEFAULT_MAX_OBJECT_FILES: usize = 512;
+pub(crate) const DEFAULT_MAX_OBJECT_FILES: usize = 1024;
 
-/// Default total memory budget (256 MiB) for lowered partitions held in [`PartitionMemCache`].
-pub(crate) const DEFAULT_MAX_PARTITION_MEM_BYTES: usize = 256 * 1024 * 1024;
+/// Default total memory budget (512 MiB) for lowered partitions held in [`PartitionMemCache`].
+pub(crate) const DEFAULT_MAX_PARTITION_MEM_BYTES: usize = 512 * 1024 * 1024;
+
+/// Maximum number of pre-deduped `.rlib` base snapshots held in [`RlibBaseCache`].
+const MAX_RLIB_BASE_ENTRIES: usize = 2;
 
 /// Maximum number of compact [`PartitionMeta`] sidecars retained in [`PartitionMemCache`].
 const MAX_PARTITION_META_ENTRIES: usize = 4096;
 
 /// Maximum number of whole-program [`ProgramStrProvHint`] entries retained in [`PartitionMemCache`].
 const MAX_STRPROV_HINT_ENTRIES: usize = 1024;
+
+/// Maximum number of whole-program [`ProgramB1Meta`] sidecars retained in [`PartitionMemCache`].
+const MAX_B1_META_ENTRIES: usize = 256;
+
+/// Maximum number of written `dev_esm` `.parts/*.mjs` file stamps retained in [`DevEsmWrittenCache`].
+const MAX_DEV_ESM_WRITTEN_ENTRIES: usize = 8192;
 
 /// Per-link env knobs derived from [`EnvKnob::ALL`] (never frozen in process-wide `OnceLock`s,
 /// or overridden per link via [`crate::StrictZeroFailuresGuard`]). The daemon swaps these under an
@@ -369,7 +384,7 @@ pub fn read_frame<R: Read>(reader: &mut R) -> io::Result<Vec<u8>> {
 // -------------------------------------------------------------------------------------------
 
 /// Fast `stat`-derived change detector (`~20 µs`) validating cached `.o` / `.rlib` files.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct FileStamp {
     pub(crate) len: u64,
     pub(crate) modified_nanos: u128,
@@ -730,7 +745,9 @@ impl ObjectFileCache {
 
         let bytes =
             fs::read(path).map_err(|err| format!("error reading `{}`: {err}", path.display()))?;
-        let parsed = match read_object(&bytes) {
+        let backing: Arc<[u8]> = Arc::from(bytes);
+        let len = backing.len();
+        let parsed = match read_object_shared_lazy(backing, 0..len) {
             Ok(Some(read)) => {
                 let obj = Arc::new(CachedObject::new(Arc::new(read)));
                 if collect_sources {
@@ -827,34 +844,16 @@ fn normalize_cache_key(path: &Path) -> PathBuf {
 }
 
 fn load_rlib_from_disk(path: &Path, collect_sources: bool) -> Result<CachedRlib, String> {
-    let bytes =
-        fs::read(path).map_err(|err| format!("error reading `{}`: {err}", path.display()))?;
-    let archive = object::read::archive::ArchiveFile::parse(bytes.as_slice())
-        .map_err(|err| format!("`{}` is not a readable archive: {err}", path.display()))?;
-
-    struct RawMember<'a> {
-        member_name: String,
-        label: String,
-        err_prefix: String,
-        data: &'a [u8],
-    }
-
-    let mut raw_members: Vec<RawMember<'_>> = Vec::new();
-    for member in archive.members() {
-        let Ok(member) = member else { continue };
-        let Ok(data) = member.data(bytes.as_slice()) else {
-            continue;
-        };
-        let member_name = String::from_utf8_lossy(member.name()).into_owned();
-        let label = format!("{}({member_name})", path.display());
-        let err_prefix = format!("`{}`, member `{member_name}`", path.display());
-        raw_members.push(RawMember {
-            member_name,
-            label,
-            err_prefix,
-            data,
-        });
-    }
+    let raw_members: Vec<RawRlibMember> =
+        extract_rlib_mires_members(path).map_err(|err| match err {
+            RlibReadError::Io(io_err) => format!("error reading `{}`: {io_err}", path.display()),
+            RlibReadError::Archive(msg) => {
+                format!("`{}` is not a readable archive: {msg}", path.display())
+            }
+            RlibReadError::Object { member, error } => {
+                format!("`{}`, member `{member}`: {error}", path.display())
+            }
+        })?;
 
     enum DecodedSlot {
         Skipped,
@@ -862,20 +861,27 @@ fn load_rlib_from_disk(path: &Path, collect_sources: bool) -> Result<CachedRlib,
         Error(String),
     }
 
-    let decode_one = |raw: &RawMember<'_>| match read_object(raw.data) {
-        Ok(Some(read)) => {
-            let object = CachedObject::new(Arc::new(read));
-            if collect_sources {
-                let _preloaded = object.sources();
+    let decode_one = |raw: &RawRlibMember| {
+        let len = raw.bytes.len();
+        match read_object_shared_lazy(Arc::clone(&raw.bytes), 0..len) {
+            Ok(Some(read)) => {
+                let object = CachedObject::new(Arc::new(read));
+                if collect_sources {
+                    let _preloaded = object.sources();
+                }
+                DecodedSlot::Member(CachedRlibMember {
+                    member_name: raw.name.clone(),
+                    label: format!("{}({})", path.display(), raw.name),
+                    object,
+                })
             }
-            DecodedSlot::Member(CachedRlibMember {
-                member_name: raw.member_name.clone(),
-                label: raw.label.clone(),
-                object,
-            })
+            Ok(None) => DecodedSlot::Skipped,
+            Err(err) => DecodedSlot::Error(format!(
+                "`{}`, member `{}`: {err}",
+                path.display(),
+                raw.name
+            )),
         }
-        Ok(None) => DecodedSlot::Skipped,
-        Err(err) => DecodedSlot::Error(format!("{}: {err}", raw.err_prefix)),
     };
 
     let decoded_in_order: Vec<DecodedSlot> = if crate::par::num_threads() > 1
@@ -884,9 +890,9 @@ fn load_rlib_from_disk(path: &Path, collect_sources: bool) -> Result<CachedRlib,
         let mut order: Vec<usize> = (0..raw_members.len()).collect();
         order.sort_by(|&a, &b| {
             raw_members[b]
-                .data
+                .bytes
                 .len()
-                .cmp(&raw_members[a].data.len())
+                .cmp(&raw_members[a].bytes.len())
                 .then_with(|| a.cmp(&b))
         });
         let unordered = crate::par::map(&order, |&idx| (idx, decode_one(&raw_members[idx])));
@@ -922,6 +928,7 @@ struct PartitionMemInner {
     parts: BoundedLru<FullKey, Arc<CachedPartition>>,
     metas: BoundedLru<ContentKey, PartitionMeta>,
     strprov_hints: BoundedLru<StrProvProgramKey, ProgramStrProvHint>,
+    b1_metas: BoundedLru<ProgramB1Key, ProgramB1Meta>,
 }
 
 impl PartitionMemInner {
@@ -930,6 +937,7 @@ impl PartitionMemInner {
             parts: BoundedLru::new(max_bytes),
             metas: BoundedLru::new(MAX_PARTITION_META_ENTRIES),
             strprov_hints: BoundedLru::new(MAX_STRPROV_HINT_ENTRIES),
+            b1_metas: BoundedLru::new(MAX_B1_META_ENTRIES),
         }
     }
 
@@ -968,6 +976,15 @@ fn estimate_partition_bytes(part: &CachedPartition) -> usize {
         for bi in &item.bigints {
             total = total.saturating_add(bi.len() + std::mem::size_of_val(bi));
         }
+        for member in &item.lex_facts.rt_members {
+            total = total.saturating_add(member.len() + std::mem::size_of_val(member));
+        }
+        for member in &item.lex_facts.unknown_rt_members {
+            total = total.saturating_add(member.len() + std::mem::size_of_val(member));
+        }
+        for mutated in &item.lex_facts.mutated_refs {
+            total = total.saturating_add(mutated.as_str().len() + std::mem::size_of_val(mutated));
+        }
     }
     for synth in &part.hoisted_consts {
         total = total
@@ -977,6 +994,15 @@ fn estimate_partition_bytes(part: &CachedPartition) -> usize {
             .saturating_add(synth.debug_path.len());
         for dep in &synth.refs {
             total = total.saturating_add(dep.as_str().len() + std::mem::size_of_val(dep));
+        }
+        for member in &synth.lex_facts.rt_members {
+            total = total.saturating_add(member.len() + std::mem::size_of_val(member));
+        }
+        for member in &synth.lex_facts.unknown_rt_members {
+            total = total.saturating_add(member.len() + std::mem::size_of_val(member));
+        }
+        for mutated in &synth.lex_facts.mutated_refs {
+            total = total.saturating_add(mutated.as_str().len() + std::mem::size_of_val(mutated));
         }
     }
     total.max(1)
@@ -1057,6 +1083,23 @@ impl PartitionMemCache {
             .insert_unit(hint.key, hint);
     }
 
+    pub(crate) fn get_b1_meta(&self, key: ProgramB1Key) -> Option<ProgramB1Meta> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .b1_metas
+            .get(&key)
+            .cloned()
+    }
+
+    pub(crate) fn insert_b1_meta(&self, meta: ProgramB1Meta) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .b1_metas
+            .insert_unit(meta.key, meta);
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.inner
             .lock()
@@ -1101,6 +1144,183 @@ impl PartitionMemCache {
         guard.parts.clear();
         guard.metas.clear();
         guard.strprov_hints.clear();
+        guard.b1_metas.clear();
+    }
+}
+
+/// Stamp-validated in-RAM cache mapping written `dev_esm` `.parts/*.mjs` paths to their last
+/// verified `(FileStamp, Hash128)` so warm daemon rebuilds skip opening and reading unchanged
+/// partition files while failing closed on any `stat` mismatch or external edit.
+#[derive(Debug)]
+pub(crate) struct DevEsmWrittenCache {
+    inner: Mutex<BoundedLru<PathBuf, (FileStamp, Hash128)>>,
+}
+
+impl Default for DevEsmWrittenCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DevEsmWrittenCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: Mutex::new(BoundedLru::new(MAX_DEV_ESM_WRITTEN_ENTRIES)),
+        }
+    }
+
+    pub(crate) fn matches_disk_stamp(
+        &self,
+        path: &Path,
+        stamp: FileStamp,
+        digest: Hash128,
+    ) -> bool {
+        let key = normalize_cache_key(path);
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .get_if(&key, |&(cached_stamp, cached_digest)| {
+                cached_stamp == stamp && cached_digest == digest
+            })
+            .is_some()
+    }
+
+    pub(crate) fn record(&self, path: &Path, stamp: FileStamp, digest: Hash128) {
+        let key = normalize_cache_key(path);
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert_unit(key, (stamp, digest));
+    }
+
+    pub(crate) fn remove(&self, path: &Path) {
+        let key = normalize_cache_key(path);
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = guard.remove(&key);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> CacheStats {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        CacheStats {
+            entries: guard.len(),
+            hits: guard.hits(),
+            misses: guard.misses(),
+        }
+    }
+}
+
+/// Deterministic lookup key for a pre-deduped `.rlib` base snapshot in [`RlibBaseCache`].
+///
+/// Captures the exact ordered `(normalized_path, FileStamp)` list of all `.rlib` inputs plus every
+/// option affecting `.rlib` linkage demotion or S7 source loading.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct RlibBaseKey {
+    pub(crate) rlibs: Vec<(PathBuf, FileStamp)>,
+    pub(crate) reexport_crates: Vec<String>,
+    pub(crate) roots: Vec<String>,
+    pub(crate) test_main: Option<String>,
+    pub(crate) collect_sources: bool,
+}
+
+impl RlibBaseKey {
+    pub(crate) fn from_inputs(
+        rlibs: &[PathBuf],
+        reexport_crates: &[String],
+        roots: &[String],
+        test_main: Option<&str>,
+        collect_sources: bool,
+    ) -> Option<Self> {
+        if rlibs.is_empty() {
+            return None;
+        }
+        let mut stamped = Vec::with_capacity(rlibs.len());
+        for path in rlibs {
+            let stamp = FileStamp::from_path(path).ok()?;
+            stamped.push((normalize_cache_key(path), stamp));
+        }
+        Some(Self {
+            rlibs: stamped,
+            reexport_crates: reexport_crates.to_vec(),
+            roots: roots.to_vec(),
+            test_main: test_main.map(str::to_owned),
+            collect_sources,
+        })
+    }
+}
+
+/// Pre-deduped, linkage-processed `.rlib` snapshot reused across incremental daemon links when all
+/// `.rlib` archive stamps and linkage options are unchanged.
+#[derive(Debug)]
+pub(crate) struct CachedRlibBase {
+    /// Sorted ascending by `JsName`, carrying each winner's source stability rank (`>= 1`).
+    pub(crate) items: Vec<(JsName, LinkItem, u32)>,
+    /// First `.rlib` member header (all members were verified compatible via `merge_headers`).
+    pub(crate) first_header: Option<(String, Header)>,
+    /// CGU partition buckets registered from all `.rlib` members.
+    pub(crate) cgu_map: CguPartitionMap,
+    /// Merged S7 source texts across all `.rlib` members (empty when `!collect_sources`).
+    pub(crate) sources: BTreeMap<String, String>,
+    /// Dependency crates whose `#[js_export]` items were demoted.
+    pub(crate) demoted_js_export_crates: BTreeSet<String>,
+    /// Whether any `.rlib` item retained `Linkage::is_exported()`.
+    pub(crate) has_any_export: bool,
+}
+
+/// Bounded in-RAM LRU cache holding the most recent pre-deduped `.rlib` base snapshots.
+#[derive(Debug)]
+pub(crate) struct RlibBaseCache {
+    inner: Mutex<BoundedLru<RlibBaseKey, Arc<CachedRlibBase>>>,
+}
+
+impl Default for RlibBaseCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RlibBaseCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: Mutex::new(BoundedLru::new(MAX_RLIB_BASE_ENTRIES)),
+        }
+    }
+
+    pub(crate) fn get(&self, key: &RlibBaseKey) -> Option<Arc<CachedRlibBase>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(key)
+            .map(Arc::clone)
+    }
+
+    pub(crate) fn insert(&self, key: RlibBaseKey, base: Arc<CachedRlibBase>) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert_unit(key, base);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> CacheStats {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        CacheStats {
+            entries: guard.len(),
+            hits: guard.hits(),
+            misses: guard.misses(),
+        }
     }
 }
 
@@ -1109,6 +1329,8 @@ impl PartitionMemCache {
 pub(crate) struct LinkCaches {
     pub(crate) objects: ObjectFileCache,
     pub(crate) partitions: Arc<PartitionMemCache>,
+    pub(crate) dev_esm_written: DevEsmWrittenCache,
+    pub(crate) rlib_bases: RlibBaseCache,
 }
 
 impl Default for LinkCaches {
@@ -1122,6 +1344,8 @@ impl LinkCaches {
         Self {
             objects: ObjectFileCache::new(),
             partitions: Arc::new(PartitionMemCache::new()),
+            dev_esm_written: DevEsmWrittenCache::new(),
+            rlib_bases: RlibBaseCache::new(),
         }
     }
 
@@ -1149,12 +1373,28 @@ pub fn socket_path_from_env() -> Option<PathBuf> {
 pub struct DaemonCliConfig {
     pub socket_path: PathBuf,
     pub watch_parent_stdin: bool,
+    pub idle_timeout_secs: Option<u64>,
 }
 
-/// Parses CLI arguments following `--daemon` (`--socket <path>`, optional `--watch-parent-stdin`).
+fn parse_idle_timeout_value(raw: &str) -> Result<u64, String> {
+    if raw.is_empty() {
+        return Err("`--idle-timeout` requires a positive integer number of seconds".to_owned());
+    }
+    let secs = raw.parse::<u64>().map_err(|_| {
+        format!("invalid `--idle-timeout` value `{raw}`: expected positive integer seconds")
+    })?;
+    if secs == 0 {
+        return Err("`--idle-timeout` must be greater than 0".to_owned());
+    }
+    Ok(secs)
+}
+
+/// Parses CLI arguments following `--daemon` (`--socket <path>`, optional `--watch-parent-stdin`,
+/// optional `--idle-timeout <secs>`).
 pub fn parse_daemon_config(args: &[String]) -> Result<DaemonCliConfig, String> {
     let mut socket: Option<PathBuf> = None;
     let mut watch_parent_stdin = false;
+    let mut idle_timeout_secs: Option<u64> = None;
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -1178,6 +1418,20 @@ pub fn parse_daemon_config(args: &[String]) -> Result<DaemonCliConfig, String> {
                 return Err("`--socket` requires a non-empty path".to_owned());
             }
             socket = Some(PathBuf::from(value));
+        } else if let Some(inline) = arg.strip_prefix("--idle-timeout=") {
+            if idle_timeout_secs.is_some() {
+                return Err("`--idle-timeout` was given more than once".to_owned());
+            }
+            idle_timeout_secs = Some(parse_idle_timeout_value(inline)?);
+        } else if arg == "--idle-timeout" {
+            if idle_timeout_secs.is_some() {
+                return Err("`--idle-timeout` was given more than once".to_owned());
+            }
+            i += 1;
+            let Some(value) = args.get(i) else {
+                return Err("`--idle-timeout` requires a value in seconds".to_owned());
+            };
+            idle_timeout_secs = Some(parse_idle_timeout_value(value)?);
         } else if arg == "--watch-parent-stdin" {
             watch_parent_stdin = true;
         } else {
@@ -1189,6 +1443,7 @@ pub fn parse_daemon_config(args: &[String]) -> Result<DaemonCliConfig, String> {
     Ok(DaemonCliConfig {
         socket_path,
         watch_parent_stdin,
+        idle_timeout_secs,
     })
 }
 
@@ -1246,6 +1501,8 @@ impl Drop for ScopedEnvGuard {
                 None => std::env::remove_var(key),
             }
         }
+        // Keep `profile::ENABLED_STATE` in sync with the restored daemon environment.
+        crate::profile::refresh_from_env();
     }
 }
 
@@ -1376,6 +1633,20 @@ impl DaemonProcessor {
             }
         }
 
+        for &knob in EnvKnob::ALL {
+            if knob.writes_unbuffered_stderr() {
+                let key = knob.name();
+                if env
+                    .get(key)
+                    .is_some_and(|raw| crate::env::is_truthy_or_selector(raw))
+                {
+                    return DaemonResponse::FallbackRequired {
+                        reason: format!("stderr-tracing env `{key}` executes locally"),
+                    };
+                }
+            }
+        }
+
         if let Some(dir) = cwd.as_deref() {
             resolve_path(dir, &mut manifest_path);
         }
@@ -1446,12 +1717,12 @@ impl DaemonProcessor {
 
         let _env_guard = ScopedEnvGuard::apply(env);
         let _strict_guard = crate::StrictZeroFailuresGuard::scoped(effective_strict);
-        let errors =
-            crate::link::run_with_caches(&manifest, test_main_sym.as_deref(), Some(&self.caches));
+        let (errors, captured_stderr) =
+            crate::link::run_for_daemon(&manifest, test_main_sym.as_deref(), &self.caches);
 
         DaemonResponse::LinkResult {
             exit_code: u8::from(errors > 0),
-            stderr: String::new(),
+            stderr: captured_stderr,
             stdout: String::new(),
         }
     }
@@ -1465,7 +1736,7 @@ impl DaemonProcessor {
 mod transport {
     use std::fs;
     use std::io;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -1478,12 +1749,25 @@ mod transport {
 
     const CONTROL_IO_TIMEOUT: Duration = Duration::from_secs(2);
 
+    fn socket_dev_ino(path: &Path) -> Option<(u64, u64)> {
+        let meta = fs::symlink_metadata(path).ok()?;
+        Some((meta.dev(), meta.ino()))
+    }
+
     struct SocketFileGuard {
         path: PathBuf,
+        dev_ino: Option<(u64, u64)>,
     }
 
     impl Drop for SocketFileGuard {
         fn drop(&mut self) {
+            // Only remove the socket path if it still refers to the exact inode we bound so an
+            // exiting daemon can never unlink a newer daemon's live socket.
+            if let Some(expected) = self.dev_ino {
+                if socket_dev_ino(&self.path) != Some(expected) {
+                    return;
+                }
+            }
             if fs::remove_file(&self.path).is_err() {
                 // Best-effort removal on shutdown or unwind.
             }
@@ -1503,47 +1787,103 @@ mod transport {
                 fs::create_dir_all(parent)?;
             }
             if socket_path.exists() {
-                if send_request_with_timeout(
+                match send_request_with_timeout(
                     socket_path,
                     &DaemonRequest::Ping,
                     Some(Duration::from_millis(250)),
-                )
-                .is_ok()
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::AddrInUse,
-                        format!(
-                            "daemon socket `{}` is already in use by a live process",
-                            socket_path.display()
-                        ),
-                    ));
+                ) {
+                    Ok(_) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::AddrInUse,
+                            format!(
+                                "daemon socket `{}` is already in use by a live process",
+                                socket_path.display()
+                            ),
+                        ));
+                    }
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::AddrInUse,
+                            format!(
+                                "daemon socket `{}` is busy serving another link",
+                                socket_path.display()
+                            ),
+                        ));
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(_) => {
+                        if let Err(rm_err) = fs::remove_file(socket_path) {
+                            if rm_err.kind() != io::ErrorKind::NotFound {
+                                return Err(rm_err);
+                            }
+                        }
+                    }
                 }
-                fs::remove_file(socket_path)?;
             }
 
             let listener = UnixListener::bind(socket_path)?;
             if fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600)).is_err() {
                 // Best-effort owner-only permissions on Unix sockets.
             }
+            let dev_ino = socket_dev_ino(socket_path);
             Ok(Self {
                 listener,
                 processor: DaemonProcessor::new(caches),
                 _socket_guard: SocketFileGuard {
                     path: socket_path.to_path_buf(),
+                    dev_ino,
                 },
             })
         }
 
+        #[cfg(test)]
         pub(crate) fn serve(self) -> io::Result<()> {
-            for incoming in self.listener.incoming() {
-                let mut stream = match incoming {
-                    Ok(stream) => stream,
+            self.serve_with_idle_timeout(None)
+        }
+
+        pub(crate) fn serve_with_idle_timeout(
+            self,
+            idle_timeout: Option<Duration>,
+        ) -> io::Result<()> {
+            if idle_timeout.is_some() {
+                self.listener.set_nonblocking(true)?;
+            }
+            let mut last_activity = std::time::Instant::now();
+            loop {
+                let mut stream = match self.listener.accept() {
+                    Ok((stream, _)) => {
+                        // On macOS/BSD, accepted streams inherit `O_NONBLOCK` from a non-blocking
+                        // listener; switch the client stream back to blocking I/O immediately.
+                        if idle_timeout.is_some() {
+                            stream.set_nonblocking(false)?;
+                        }
+                        stream
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        if let Some(limit) = idle_timeout {
+                            let elapsed = last_activity.elapsed();
+                            if elapsed >= limit {
+                                break;
+                            }
+                            let remaining = limit.saturating_sub(elapsed);
+                            std::thread::sleep(Duration::from_millis(50).min(remaining));
+                        }
+                        continue;
+                    }
                     Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                     Err(err) => return Err(err),
                 };
                 let frame = match read_frame(&mut stream) {
                     Ok(frame) => frame,
-                    Err(_) => continue,
+                    Err(_) => {
+                        last_activity = std::time::Instant::now();
+                        continue;
+                    }
                 };
                 let request = match decode_request(&frame) {
                     Ok(req) => req,
@@ -1558,6 +1898,7 @@ mod transport {
                                 // Client disconnected before reading error response.
                             }
                         }
+                        last_activity = std::time::Instant::now();
                         continue;
                     }
                 };
@@ -1567,6 +1908,7 @@ mod transport {
                         // Client disconnected before reading response.
                     }
                 }
+                last_activity = std::time::Instant::now();
                 if shutdown {
                     break;
                 }
@@ -1604,9 +1946,12 @@ mod transport {
         send_request_with_timeout(socket_path, request, None)
     }
 
-    pub(super) fn serve_daemon(socket_path: &Path) -> io::Result<()> {
+    pub(super) fn serve_daemon(
+        socket_path: &Path,
+        idle_timeout: Option<Duration>,
+    ) -> io::Result<()> {
         let server = BoundDaemonServer::bind(socket_path, Arc::new(LinkCaches::new()))?;
-        server.serve()
+        server.serve_with_idle_timeout(idle_timeout)
     }
 }
 
@@ -1614,6 +1959,7 @@ mod transport {
 mod transport {
     use std::io;
     use std::path::Path;
+    use std::time::Duration;
 
     use super::{DaemonRequest, DaemonResponse};
 
@@ -1638,7 +1984,10 @@ mod transport {
         Err(unsupported())
     }
 
-    pub(super) fn serve_daemon(_socket_path: &Path) -> io::Result<()> {
+    pub(super) fn serve_daemon(
+        _socket_path: &Path,
+        _idle_timeout: Option<Duration>,
+    ) -> io::Result<()> {
         Err(unsupported())
     }
 }
@@ -1648,12 +1997,12 @@ pub fn run_daemon_server(socket_path: &Path) -> ExitCode {
     run_daemon_server_with_config(&DaemonCliConfig {
         socket_path: socket_path.to_path_buf(),
         watch_parent_stdin: false,
+        idle_timeout_secs: None,
     })
 }
 
-/// Runs `mires-link --daemon` with optional parent-stdin EOF shutdown monitoring so Ctrl-C,
-/// `SIGTERM`, or `SIGKILL` of the parent `cargo-mires watch` / bundler process never orphans the
-/// daemon or its socket file.
+/// Runs `mires-link --daemon` with optional parent-stdin EOF shutdown monitoring and idle timeout
+/// so Ctrl-C, `SIGTERM`, `SIGKILL`, or idle periods never leave orphaned daemons or sockets.
 pub fn run_daemon_server_with_config(config: &DaemonCliConfig) -> ExitCode {
     if config.watch_parent_stdin {
         let sock = config.socket_path.clone();
@@ -1674,7 +2023,10 @@ pub fn run_daemon_server_with_config(config: &DaemonCliConfig) -> ExitCode {
                 }
             });
     }
-    match transport::serve_daemon(&config.socket_path) {
+    match transport::serve_daemon(
+        &config.socket_path,
+        config.idle_timeout_secs.map(Duration::from_secs),
+    ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("error: mires-link daemon failed: {err}");
@@ -1844,6 +2196,7 @@ mod tests {
                 bigints: Vec::new(),
                 refs_changed: false,
                 needs_box_sym_non_enum: false,
+                lex_facts: crate::link::partition::cache::ItemLexFacts::default(),
             }],
             uses_js_panic_error: false,
             has_non_std_str_prov_sink: false,
@@ -1855,6 +2208,7 @@ mod tests {
                 refs: Vec::new(),
                 map: ItemMap::default(),
                 debug_path: "const".to_owned(),
+                lex_facts: crate::link::partition::cache::ItemLexFacts::default(),
             }],
             declined_any: false,
             witnesses_recorded: 1,
@@ -1963,6 +2317,42 @@ mod tests {
         assert!(parse_daemon_args(&s(&["--socket="])).is_err());
         assert!(parse_daemon_args(&s(&["--socket", "a", "--socket", "b"])).is_err());
         assert!(parse_daemon_args(&s(&["--unknown", "x"])).is_err());
+
+        assert_eq!(
+            parse_daemon_config(&s(&[
+                "--socket",
+                "/tmp/a.sock",
+                "--watch-parent-stdin",
+                "--idle-timeout",
+                "30"
+            ])),
+            Ok(DaemonCliConfig {
+                socket_path: PathBuf::from("/tmp/a.sock"),
+                watch_parent_stdin: true,
+                idle_timeout_secs: Some(30),
+            })
+        );
+        assert_eq!(
+            parse_daemon_config(&s(&["--socket=/tmp/b.sock", "--idle-timeout=120"])),
+            Ok(DaemonCliConfig {
+                socket_path: PathBuf::from("/tmp/b.sock"),
+                watch_parent_stdin: false,
+                idle_timeout_secs: Some(120),
+            })
+        );
+        assert!(parse_daemon_config(&s(&["--socket", "a", "--idle-timeout", "0"])).is_err());
+        assert!(parse_daemon_config(&s(&["--socket", "a", "--idle-timeout=0"])).is_err());
+        assert!(parse_daemon_config(&s(&["--socket", "a", "--idle-timeout=abc"])).is_err());
+        assert!(parse_daemon_config(&s(&["--socket", "a", "--idle-timeout"])).is_err());
+        assert!(parse_daemon_config(&s(&["--socket", "a", "--idle-timeout="])).is_err());
+        assert!(parse_daemon_config(&s(&[
+            "--socket",
+            "a",
+            "--idle-timeout",
+            "10",
+            "--idle-timeout=20"
+        ]))
+        .is_err());
     }
 
     #[test]
@@ -2248,11 +2638,29 @@ mod tests {
         cache.insert_strprov_hint(hint);
         assert_eq!(cache.get_strprov_hint(sp2), Some(hint));
 
+        let b1_key = ProgramB1Key::from_hash(Hash128::of(b"b1-mem-1"));
+        let b1_meta = ProgramB1Meta {
+            schema: PARTITION_CACHE_SCHEMA,
+            key: b1_key,
+            str_region_digest: Hash128::of(b"region-1"),
+            host_str_mode: crate::link::partition::cache::CachedHostStrMode::WholeProgram,
+            byte_views: crate::analysis::byte_views::ByteViewPlan::DirectInline,
+            heap_facade: crate::analysis::heap::HeapB1FacadeSnapshot::default(),
+            react_report: None,
+            extra_needs_box_sym_non_enum: false,
+            extra_items: Vec::new(),
+            extra_bigints: Vec::new(),
+            extra_witnesses_recorded: 2,
+        };
+        cache.insert_b1_meta(b1_meta.clone());
+        assert_eq!(cache.get_b1_meta(b1_key), Some(b1_meta));
+
         cache.clear();
         assert!(cache.is_empty());
         assert_eq!(cache.total_bytes(), 0);
         assert!(cache.get_meta(c1).is_none());
         assert!(cache.get_strprov_hint(sp2).is_none());
+        assert!(cache.get_b1_meta(b1_key).is_none());
     }
 
     #[cfg(unix)]
@@ -2443,6 +2851,7 @@ mod tests {
             "every EnvKnob must belong to either PerLink or ProcessSticky"
         );
         for knob in [
+            EnvKnob::CostProfile,
             EnvKnob::ODebugFunc,
             EnvKnob::StrProvDebug,
             EnvKnob::ExplainRepr,
@@ -2484,6 +2893,324 @@ mod tests {
                 matches!(resp, DaemonResponse::FallbackRequired { .. }),
                 "sticky mismatch on {knob} must return FallbackRequired, got {resp:?}"
             );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_daemon_exits_cleanly_after_idle_timeout() {
+        let _lock = SERVER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let sock = short_socket_path("idle");
+        if sock.exists() {
+            fs::remove_file(&sock).expect("remove stale test socket");
+        }
+
+        let server = transport::BoundDaemonServer::bind(&sock, Arc::new(LinkCaches::new()))
+            .expect("bind idle-timeout daemon socket");
+        let started = std::time::Instant::now();
+        let handle = std::thread::spawn(move || {
+            server.serve_with_idle_timeout(Some(Duration::from_secs(1)))
+        });
+
+        // A ping works on the non-blocking listener and resets the idle timer.
+        assert!(matches!(
+            ping(&sock).expect("ping idle daemon"),
+            DaemonResponse::Pong { .. }
+        ));
+
+        handle
+            .join()
+            .expect("idle daemon thread panicked")
+            .expect("idle daemon exited with error");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(900),
+            "daemon exited prematurely after {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "daemon took too long to exit after idle timeout: {elapsed:?}"
+        );
+        assert!(
+            !sock.exists(),
+            "socket file `{}` should be removed after idle exit",
+            sock.display()
+        );
+    }
+
+    #[test]
+    fn daemon_per_link_cost_profile_and_rlib_base_cache_match_uncached_link() {
+        let _lock = SERVER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = temp_dir("rlib_base_and_profile");
+        let obj_leaf = dir.join("leaf.o");
+        let rlib_a = dir.join("libdep_a.rlib");
+        let rlib_b = dir.join("libdep_b.rlib");
+        let out_daemon = dir.join("daemon_out.mjs");
+        let out_uncached = dir.join("uncached_out.mjs");
+        let manifest_path = dir.join("app.manifest");
+
+        let leaf_bytes = build_object_bytes(
+            "leaf_app",
+            &[
+                fn_item(
+                    "shared_helper$h1",
+                    100,
+                    Linkage::internal(),
+                    "dep_a::shared_helper",
+                ),
+                fn_item(
+                    "entry",
+                    7,
+                    Linkage::exported(JsName::new("entry".to_owned())),
+                    "leaf_app::entry",
+                ),
+            ],
+            &BTreeMap::new(),
+        );
+        let dep_a_v1_obj = build_object_bytes(
+            "dep_a",
+            &[fn_item(
+                "shared_helper$h1",
+                100,
+                Linkage::internal(),
+                "dep_a::shared_helper",
+            )],
+            &BTreeMap::new(),
+        );
+        let dep_b_obj = build_object_bytes(
+            "dep_b",
+            &[fn_item(
+                "dep_b_fn$h2",
+                55,
+                Linkage::exported(JsName::new("dep_b_fn$h2".to_owned())),
+                "dep_b::dep_b_fn",
+            )],
+            &BTreeMap::new(),
+        );
+
+        fs::write(&obj_leaf, &leaf_bytes).expect("write leaf.o");
+        fs::write(&rlib_a, build_ar_archive(&[("cgu0.rcgu.o", &dep_a_v1_obj)])).expect("write a");
+        fs::write(&rlib_b, build_ar_archive(&[("cgu0.rcgu.o", &dep_b_obj)])).expect("write b");
+
+        let daemon_manifest = Manifest {
+            version: MANIFEST_VERSION,
+            opts: Opts::default().with_runtime(RuntimeDelivery::Inline),
+            crate_name: "leaf_app".to_owned(),
+            crate_type: "cdylib".to_owned(),
+            output: Some(out_daemon.clone()),
+            rlibs: vec![rlib_a.clone(), rlib_b],
+            objects: vec![obj_leaf],
+            sources: Vec::new(),
+        };
+        let uncached_manifest = Manifest {
+            output: Some(out_uncached.clone()),
+            ..daemon_manifest.clone()
+        };
+        fs::write(
+            &manifest_path,
+            postcard::to_allocvec(&daemon_manifest).expect("encode manifest"),
+        )
+        .expect("write manifest");
+
+        let caches = Arc::new(LinkCaches::new());
+        let processor = DaemonProcessor::new(Arc::clone(&caches));
+
+        // 1. Unprofiled cold link: populates rlib_bases cache, returns empty stderr, bit-identical
+        //    to uncached `crate::link::run`.
+        let mut env_off = processor.startup_sticky_env.clone();
+        env_off.remove(EnvKnob::CostProfile.name());
+        let (resp1, _) = processor.handle(DaemonRequest::RunManifest {
+            manifest_path: manifest_path.clone(),
+            cwd: None,
+            test_main: None,
+            assert_zero_witness_failures: None,
+            env: env_off.clone(),
+        });
+        assert_eq!(
+            resp1,
+            DaemonResponse::LinkResult {
+                exit_code: 0,
+                stderr: String::new(),
+                stdout: String::new(),
+            }
+        );
+        assert_eq!(
+            caches.rlib_bases.stats(),
+            CacheStats {
+                entries: 1,
+                hits: 0,
+                misses: 1
+            }
+        );
+        assert_eq!(crate::link::run(&uncached_manifest), 0);
+        assert_eq!(
+            fs::read_to_string(&out_daemon).expect("daemon out"),
+            fs::read_to_string(&out_uncached).expect("uncached out")
+        );
+
+        // 2. Profiled warm link (`MIRES_COST_PROFILE=1`): hits `rlib_bases` cache AND returns
+        //    per-link cost profile lines in `stderr` without failing closed to fallback.
+        let mut env_on = env_off.clone();
+        env_on.insert(EnvKnob::CostProfile.name().to_owned(), "1".to_owned());
+        let (resp2, _) = processor.handle(DaemonRequest::RunManifest {
+            manifest_path: manifest_path.clone(),
+            cwd: None,
+            test_main: None,
+            assert_zero_witness_failures: None,
+            env: env_on,
+        });
+        match resp2 {
+            DaemonResponse::LinkResult {
+                exit_code, stderr, ..
+            } => {
+                assert_eq!(exit_code, 0);
+                assert!(
+                    stderr.contains("mires-cost-profile: phase.link.total.ms="),
+                    "expected cost profile in daemon stderr, got:\n{stderr}"
+                );
+                assert!(
+                    stderr.contains("mires-cost-profile: phase.link.total.calls=1"),
+                    "expected per-link delta call count == 1, got:\n{stderr}"
+                );
+            }
+            other => panic!("expected profiled LinkResult, got {other:?}"),
+        }
+        assert_eq!(
+            caches.rlib_bases.stats(),
+            CacheStats {
+                entries: 1,
+                hits: 1,
+                misses: 1
+            }
+        );
+
+        // 3. Subsequent unprofiled link restores CostProfile=off and still hits `rlib_bases`.
+        let (resp3, _) = processor.handle(DaemonRequest::RunManifest {
+            manifest_path: manifest_path.clone(),
+            cwd: None,
+            test_main: None,
+            assert_zero_witness_failures: None,
+            env: env_off.clone(),
+        });
+        assert_eq!(
+            resp3,
+            DaemonResponse::LinkResult {
+                exit_code: 0,
+                stderr: String::new(),
+                stdout: String::new(),
+            }
+        );
+        assert_eq!(
+            caches.rlib_bases.stats(),
+            CacheStats {
+                entries: 1,
+                hits: 2,
+                misses: 1
+            }
+        );
+
+        // 4. Modifying an `.rlib` invalidates `rlib_bases` via `FileStamp` cleanly.
+        let dep_a_v2_obj = build_object_bytes(
+            "dep_a",
+            &[
+                fn_item(
+                    "shared_helper$h1",
+                    100,
+                    Linkage::internal(),
+                    "dep_a::shared_helper",
+                ),
+                fn_item("extra_dep_fn$h9", 99, Linkage::internal(), "dep_a::extra"),
+            ],
+            &BTreeMap::new(),
+        );
+        fs::write(&rlib_a, build_ar_archive(&[("cgu0.rcgu.o", &dep_a_v2_obj)]))
+            .expect("rewrite rlib_a");
+        let (resp4, _) = processor.handle(DaemonRequest::RunManifest {
+            manifest_path,
+            cwd: None,
+            test_main: None,
+            assert_zero_witness_failures: None,
+            env: env_off,
+        });
+        assert!(matches!(
+            resp4,
+            DaemonResponse::LinkResult { exit_code: 0, .. }
+        ));
+        assert_eq!(caches.rlib_bases.stats().misses, 2);
+        assert_eq!(caches.rlib_bases.stats().entries, 2);
+
+        if fs::remove_dir_all(&dir).is_err() {
+            // Best-effort temp cleanup in test.
+        }
+    }
+
+    #[test]
+    fn daemon_captures_sink_diagnostics_and_falls_back_on_stderr_tracing_knobs() {
+        let dir = temp_dir("daemon_stderr_capture");
+        let bad_obj = dir.join("missing.o");
+        let out_js = dir.join("out.js");
+        let manifest_path = dir.join("bad.manifest");
+        let manifest = Manifest {
+            version: MANIFEST_VERSION,
+            crate_name: "bad_app".to_owned(),
+            objects: vec![bad_obj],
+            sources: Vec::new(),
+            crate_type: "cdylib".to_owned(),
+            output: Some(out_js),
+            rlibs: Vec::new(),
+            opts: Opts::default(),
+        };
+        fs::write(
+            &manifest_path,
+            postcard::to_allocvec(&manifest).expect("encode manifest"),
+        )
+        .expect("write manifest");
+
+        let caches = Arc::new(LinkCaches::new());
+        let processor = DaemonProcessor::new(caches);
+
+        // 1. Linker diagnostics emitted through `Sink` must be returned in `LinkResult.stderr`.
+        let (resp, _) = processor.handle(DaemonRequest::RunManifest {
+            manifest_path: manifest_path.clone(),
+            cwd: None,
+            test_main: None,
+            assert_zero_witness_failures: None,
+            env: snapshot_sticky_env(),
+        });
+        match resp {
+            DaemonResponse::LinkResult {
+                exit_code, stderr, ..
+            } => {
+                assert_eq!(exit_code, 1);
+                assert!(
+                    stderr.contains("error:") && stderr.contains("missing.o"),
+                    "expected captured Sink diagnostic in daemon stderr, got:\n{stderr}"
+                );
+            }
+            other => panic!("expected failing LinkResult with stderr, got {other:?}"),
+        }
+
+        // 2. Stderr-tracing env knobs (e.g. `MIRES_STR_PROV_DEBUG=1`) must trigger `FallbackRequired`.
+        let mut trace_env = snapshot_sticky_env();
+        trace_env.insert(EnvKnob::StrProvDebug.name().to_owned(), "1".to_owned());
+        let (resp2, _) = processor.handle(DaemonRequest::RunManifest {
+            manifest_path,
+            cwd: None,
+            test_main: None,
+            assert_zero_witness_failures: None,
+            env: trace_env,
+        });
+        assert!(
+            matches!(resp2, DaemonResponse::FallbackRequired { ref reason } if reason.contains("MIRES_STR_PROV_DEBUG")),
+            "expected FallbackRequired for MIRES_STR_PROV_DEBUG=1, got {resp2:?}"
+        );
+
+        if fs::remove_dir_all(&dir).is_err() {
+            // Best-effort temp cleanup in test.
         }
     }
 }

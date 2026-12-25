@@ -3,7 +3,10 @@ use std::path::PathBuf;
 use crate::cli::{CfgSpec, PanicMode, Sha256Hex};
 use crate::sysroot::TargetSpec;
 
-use super::rewrite::{has_cfg, rewrite_args, TEST_MAIN_ROOT_SENTINEL};
+use super::rewrite::{
+    has_cfg, resolve_rustc_threads, rewrite_args, rewrite_args_with_threads,
+    TEST_MAIN_ROOT_SENTINEL,
+};
 use super::*;
 
 fn sample_codegen() -> CodegenConfig {
@@ -654,4 +657,154 @@ fn codegen_config_json_defaults_missing_codegen_units_to_one() {
         .remove("codegen_units");
     let parsed = WrapperConfig::from_env_json(&value.to_string()).unwrap();
     assert_eq!(parsed.mode.codegen().unwrap().codegen_units, 1);
+}
+
+#[test]
+fn adaptive_z_threads_selects_primary_and_dep_counts_and_respects_overrides() {
+    let primary_args = strs(&[
+        "--crate-name",
+        "my_app",
+        "--crate-type",
+        "cdylib",
+        "--target",
+        "/mires/targets/mires32-unwind.json",
+        "src/lib.rs",
+    ]);
+    let dep_split_args = strs(&[
+        "--crate-name",
+        "serde",
+        "--crate-type",
+        "lib",
+        "--cap-lints",
+        "allow",
+        "--target",
+        "/mires/targets/mires32-unwind.json",
+        "src/lib.rs",
+    ]);
+    let dep_inline_args = strs(&[
+        "--crate-name",
+        "serde",
+        "--crate-type",
+        "lib",
+        "--cap-lints=allow",
+        "--target",
+        "/mires/targets/mires32-unwind.json",
+        "src/lib.rs",
+    ]);
+
+    // Single-core hosts omit `-Zthreads`.
+    assert_eq!(resolve_rustc_threads(&primary_args, None, 1), None);
+    assert_eq!(resolve_rustc_threads(&dep_split_args, None, 1), None);
+
+    // Primary / local workspace crates scale up to `cpus.min(8)`.
+    assert_eq!(resolve_rustc_threads(&primary_args, None, 2), Some(2));
+    assert_eq!(resolve_rustc_threads(&primary_args, None, 6), Some(6));
+    assert_eq!(resolve_rustc_threads(&primary_args, None, 12), Some(8));
+
+    // Dependency crates (`--cap-lints=allow` or `--cap-lints allow`) clamp to `(cpus / 2).clamp(2, 4)`.
+    assert_eq!(resolve_rustc_threads(&dep_split_args, None, 2), Some(2));
+    assert_eq!(resolve_rustc_threads(&dep_split_args, None, 4), Some(2));
+    assert_eq!(resolve_rustc_threads(&dep_split_args, None, 6), Some(3));
+    assert_eq!(resolve_rustc_threads(&dep_split_args, None, 12), Some(4));
+    assert_eq!(resolve_rustc_threads(&dep_inline_args, None, 12), Some(4));
+
+    // `MIRES_RUSTC_THREADS` overrides: `0`, `1`, and falsy disable; `>= 2` forces exact count.
+    for disabled in ["0", "1", "false", "off", "no", " 0 ", "FALSE"] {
+        assert_eq!(
+            resolve_rustc_threads(&primary_args, Some(disabled), 12),
+            None,
+            "override={disabled:?}"
+        );
+        assert_eq!(
+            resolve_rustc_threads(&dep_split_args, Some(disabled), 12),
+            None,
+            "override={disabled:?}"
+        );
+    }
+    assert_eq!(resolve_rustc_threads(&primary_args, Some("4"), 12), Some(4));
+    assert_eq!(
+        resolve_rustc_threads(&dep_split_args, Some("4"), 12),
+        Some(4)
+    );
+
+    // Target build and check invocations inject `-Zthreads=<N>`.
+    let build_cfg = sample_build_config();
+    let build_primary = rewrite_args_with_threads(&primary_args, &build_cfg, None, 12);
+    assert!(build_primary.args().contains(&"-Zthreads=8".to_owned()));
+
+    let build_dep = rewrite_args_with_threads(&dep_split_args, &build_cfg, None, 12);
+    assert!(build_dep.args().contains(&"-Zthreads=4".to_owned()));
+
+    let build_disabled = rewrite_args_with_threads(&primary_args, &build_cfg, Some("0"), 12);
+    assert!(!build_disabled
+        .args()
+        .iter()
+        .any(|a| a.starts_with("-Zthreads")));
+
+    let build_override = rewrite_args_with_threads(&primary_args, &build_cfg, Some("4"), 12);
+    assert!(build_override.args().contains(&"-Zthreads=4".to_owned()));
+
+    let check_cfg = sample_config(WrapperMode::Check);
+    let check_primary = rewrite_args_with_threads(&primary_args, &check_cfg, None, 12);
+    assert!(check_primary.args().contains(&"-Zthreads=8".to_owned()));
+
+    // Explicit user `-Zthreads=...` or `-Z threads=...` is preserved without duplicating.
+    let explicit_inline = strs(&[
+        "--crate-name",
+        "my_app",
+        "--crate-type",
+        "cdylib",
+        "--target",
+        "/mires/targets/mires32-unwind.json",
+        "-Zthreads=3",
+        "src/lib.rs",
+    ]);
+    let res_inline = rewrite_args_with_threads(&explicit_inline, &build_cfg, None, 12);
+    assert_eq!(
+        res_inline
+            .args()
+            .iter()
+            .filter(|a| a.starts_with("-Zthreads"))
+            .count(),
+        1
+    );
+    assert!(res_inline.args().contains(&"-Zthreads=3".to_owned()));
+
+    let explicit_split = strs(&[
+        "--crate-name",
+        "my_app",
+        "--crate-type",
+        "cdylib",
+        "--target",
+        "/mires/targets/mires32-unwind.json",
+        "-Z",
+        "threads=5",
+        "src/lib.rs",
+    ]);
+    let res_split = rewrite_args_with_threads(&explicit_split, &build_cfg, Some("4"), 12);
+    assert!(!res_split.args().iter().any(|a| a.starts_with("-Zthreads")));
+    assert!(res_split
+        .args()
+        .windows(2)
+        .any(|w| w == ["-Z", "threads=5"]));
+
+    // Host proc-macros and probes NEVER receive `-Zthreads`.
+    let host_args = strs(&[
+        "--crate-name",
+        "serde_derive",
+        "--crate-type",
+        "proc-macro",
+        "src/lib.rs",
+    ]);
+    let host_res = rewrite_args_with_threads(&host_args, &build_cfg, Some("4"), 12);
+    assert!(!host_res.args().iter().any(|a| a.starts_with("-Zthreads")));
+
+    let probe_args = strs(&[
+        "-",
+        "--target",
+        "/mires/targets/mires32-unwind.json",
+        "--print=cfg",
+    ]);
+    let probe_res = rewrite_args_with_threads(&probe_args, &build_cfg, Some("4"), 12);
+    assert!(!probe_res.args().iter().any(|a| a.starts_with("-Zthreads")));
 }

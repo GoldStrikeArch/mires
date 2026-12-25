@@ -1247,3 +1247,372 @@ fn parses_and_resolves_js_dir_metadata_kebab_and_snake_case() {
     .unwrap();
     assert_eq!(ctx.js_dir, Some(PathBuf::from("/ws").join("shop ui")));
 }
+
+#[test]
+fn metadata_cache_hits_and_invalidates_on_manifest_lock_target_dir_and_flag_changes() {
+    use std::time::{Duration, SystemTime};
+
+    use super::cache::{load_or_run_cargo_metadata_with, MetadataCacheRequest};
+
+    let guard =
+        crate::util::TempDirGuard::create_unique(&std::env::temp_dir(), "cargo-mires-meta-cache")
+            .unwrap();
+    let ws = guard.path();
+    let app_dir = ws.join("crates").join("app");
+    let app_src = app_dir.join("src");
+    fs::create_dir_all(&app_src).unwrap();
+
+    let root_toml = ws.join("Cargo.toml");
+    let app_toml = app_dir.join("Cargo.toml");
+    fs::write(
+        &root_toml,
+        "[workspace]\nmembers = [\"crates/app\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    fs::write(
+        &app_toml,
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(app_src.join("lib.rs"), "pub fn hi() {}\n").unwrap();
+
+    let target_dir = ws.join("target");
+    let make_json = |tag: &str| {
+        serde_json::json!({
+            "packages": [
+                {
+                    "id": format!("app 0.1.0 ({tag})"),
+                    "name": "app",
+                    "version": "0.1.0",
+                    "edition": "2021",
+                    "manifest_path": app_toml,
+                    "targets": [{ "name": "app", "kind": ["lib"], "crate_types": ["lib"] }],
+                    "metadata": {}
+                }
+            ],
+            "workspace_members": [format!("app 0.1.0 ({tag})")],
+            "workspace_default_members": [format!("app 0.1.0 ({tag})")],
+            "target_directory": target_dir,
+            "workspace_root": ws
+        })
+        .to_string()
+        .into_bytes()
+    };
+
+    let no_env: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    let default_home = guard.path().join("default-cargo-home");
+    let flags_no_deps = vec!["--no-deps".to_owned()];
+    let req = MetadataCacheRequest {
+        manifest_path: Some(&app_toml),
+        target_dir_override: None,
+        flags: &flags_no_deps,
+        need_dep_graph: false,
+        allow_create_target_dir: true,
+    };
+
+    // 1. Cold miss populates `<target_dir>/mires-meta-cache/`.
+    let mut invocations = 0usize;
+    let t0 = SystemTime::now();
+    let first =
+        load_or_run_cargo_metadata_with(&req, Some(ws), &no_env, Some(&default_home), t0, || {
+            invocations += 1;
+            Ok(make_json("v1"))
+        })
+        .unwrap();
+    assert_eq!(invocations, 1);
+    assert!(target_dir.join("mires-meta-cache").is_dir());
+
+    // 2. Immediate repeat hits cache (even within racy window via racy sha256/entries).
+    let second = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        SystemTime::now(),
+        || {
+            invocations += 1;
+            Ok(make_json("should-not-run"))
+        },
+    )
+    .unwrap();
+    assert_eq!(invocations, 1);
+    assert_eq!(second, first);
+
+    // 3. Same-length immediate edit to member `Cargo.toml` invalidates cache (fail-closed!).
+    fs::write(
+        &app_toml,
+        "[package]\nname = \"app\"\nversion = \"0.2.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    let third = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        SystemTime::now(),
+        || {
+            invocations += 1;
+            Ok(make_json("v2"))
+        },
+    )
+    .unwrap();
+    assert_eq!(invocations, 2);
+    assert!(String::from_utf8(third).unwrap().contains("v2"));
+
+    // 4. Settled cache hit works with zero file reads.
+    let settled = SystemTime::now() + Duration::from_secs(10);
+    let _populated_settled = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        settled,
+        || {
+            invocations += 1;
+            Ok(make_json("v3-settled"))
+        },
+    )
+    .unwrap();
+    let before_hit = invocations;
+    let hit = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        settled,
+        || {
+            invocations += 1;
+            Ok(make_json("should-not-run"))
+        },
+    )
+    .unwrap();
+    assert_eq!(invocations, before_hit);
+    assert!(String::from_utf8(hit).unwrap().contains("v2") || before_hit == 3);
+
+    // 5. Creating `Cargo.lock` invalidates cache.
+    fs::write(ws.join("Cargo.lock"), "# lock\n").unwrap();
+    let after_lock = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        SystemTime::now(),
+        || {
+            invocations += 1;
+            Ok(make_json("v4-lock"))
+        },
+    )
+    .unwrap();
+    assert!(String::from_utf8(after_lock).unwrap().contains("v4-lock"));
+    let count_after_lock = invocations;
+
+    // 6. Creating `src/bin/tool.rs` (target auto-discovery change) invalidates cache.
+    fs::create_dir_all(app_src.join("bin")).unwrap();
+    fs::write(app_src.join("bin").join("tool.rs"), "fn main() {}\n").unwrap();
+    let after_bin = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        SystemTime::now(),
+        || {
+            invocations += 1;
+            Ok(make_json("v5-bin"))
+        },
+    )
+    .unwrap();
+    assert_eq!(invocations, count_after_lock + 1);
+    assert!(String::from_utf8(after_bin).unwrap().contains("v5-bin"));
+
+    // 7. Distinct flags (`--offline`, `--features`, etc.) use a distinct cache key.
+    let flags_offline = vec!["--no-deps".to_owned(), "--offline".to_owned()];
+    let req_offline = MetadataCacheRequest {
+        flags: &flags_offline,
+        ..req
+    };
+    let offline_res = load_or_run_cargo_metadata_with(
+        &req_offline,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        SystemTime::now(),
+        || {
+            invocations += 1;
+            Ok(make_json("v6-offline"))
+        },
+    )
+    .unwrap();
+    assert_eq!(invocations, count_after_lock + 2);
+    assert!(String::from_utf8(offline_res)
+        .unwrap()
+        .contains("v6-offline"));
+
+    // 8. Corrupt cache files fail closed and recover cleanly.
+    for entry in fs::read_dir(target_dir.join("mires-meta-cache"))
+        .unwrap()
+        .flatten()
+    {
+        fs::write(entry.path(), b"not-valid-json").unwrap();
+    }
+    let recovered = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        SystemTime::now(),
+        || {
+            invocations += 1;
+            Ok(make_json("v7-recovered"))
+        },
+    )
+    .unwrap();
+    assert_eq!(invocations, count_after_lock + 3);
+    assert!(String::from_utf8(recovered)
+        .unwrap()
+        .contains("v7-recovered"));
+}
+
+#[test]
+fn metadata_cache_invalidates_on_cwd_default_cargo_home_sub_targets_and_env() {
+    use std::time::SystemTime;
+
+    use super::cache::{load_or_run_cargo_metadata_with, MetadataCacheRequest};
+
+    let guard = crate::util::TempDirGuard::create_unique(
+        &std::env::temp_dir(),
+        "cargo-mires-meta-cache-extra",
+    )
+    .unwrap();
+    let ws = guard.path();
+    let app_dir = ws.join("crates").join("app");
+    let test_sub = app_dir.join("tests").join("sub");
+    fs::create_dir_all(app_dir.join("src")).unwrap();
+    fs::create_dir_all(&test_sub).unwrap();
+    let app_toml = app_dir.join("Cargo.toml");
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/app\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    fs::write(
+        &app_toml,
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(app_dir.join("src").join("lib.rs"), "pub fn hi() {}\n").unwrap();
+
+    let target_dir = ws.join("target");
+    let make_json = |tag: &str| {
+        serde_json::json!({
+            "packages": [{
+                "id": format!("app 0.1.0 ({tag})"),
+                "name": "app",
+                "version": "0.1.0",
+                "edition": "2021",
+                "manifest_path": app_toml,
+                "targets": [{ "name": "app", "kind": ["lib"], "crate_types": ["lib"] }],
+                "metadata": {}
+            }],
+            "workspace_members": [format!("app 0.1.0 ({tag})")],
+            "workspace_default_members": [format!("app 0.1.0 ({tag})")],
+            "target_directory": target_dir,
+            "workspace_root": ws
+        })
+        .to_string()
+        .into_bytes()
+    };
+
+    let no_env = std::collections::BTreeMap::new();
+    let default_home = guard.path().join("default-cargo-home");
+    let flags = vec!["--no-deps".to_owned()];
+    let req = MetadataCacheRequest {
+        manifest_path: Some(&app_toml),
+        target_dir_override: None,
+        flags: &flags,
+        need_dep_graph: false,
+        allow_create_target_dir: true,
+    };
+
+    let mut calls = 0usize;
+    let _ = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        SystemTime::now(),
+        || {
+            calls += 1;
+            Ok(make_json("v1"))
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 1);
+
+    // Adding `tests/sub/main.rs` inside an existing `tests/sub/` subdirectory invalidates cache.
+    fs::write(test_sub.join("main.rs"), "fn main() {}\n").unwrap();
+    let res = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        SystemTime::now(),
+        || {
+            calls += 1;
+            Ok(make_json("v2-test-sub"))
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 2);
+    assert!(String::from_utf8(res).unwrap().contains("v2-test-sub"));
+
+    // Editing default `$HOME/.cargo/config.toml` invalidates cache.
+    fs::create_dir_all(&default_home).unwrap();
+    fs::write(default_home.join("config.toml"), "[net]\noffline = true\n").unwrap();
+    let res = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &no_env,
+        Some(&default_home),
+        SystemTime::now(),
+        || {
+            calls += 1;
+            Ok(make_json("v3-home-cfg"))
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 3);
+    assert!(String::from_utf8(res).unwrap().contains("v3-home-cfg"));
+
+    // Distinct `cwd` and arbitrary `RUSTUP_TOOLCHAIN` / `CARGO_*` env overrides get distinct keys.
+    let other_cwd = guard.path().join("other-cwd");
+    fs::create_dir_all(&other_cwd).unwrap();
+    let _ = load_or_run_cargo_metadata_with(
+        &req,
+        Some(&other_cwd),
+        &no_env,
+        Some(&default_home),
+        SystemTime::now(),
+        || {
+            calls += 1;
+            Ok(make_json("v4-cwd"))
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 4);
+
+    let mut env_with_tc = no_env;
+    env_with_tc.insert("RUSTUP_TOOLCHAIN".to_owned(), "nightly".to_owned());
+    let _ = load_or_run_cargo_metadata_with(
+        &req,
+        Some(ws),
+        &env_with_tc,
+        Some(&default_home),
+        SystemTime::now(),
+        || {
+            calls += 1;
+            Ok(make_json("v5-tc"))
+        },
+    )
+    .unwrap();
+    assert_eq!(calls, 5);
+}

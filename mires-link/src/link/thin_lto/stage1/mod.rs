@@ -859,6 +859,12 @@ fn select_stage1_b1_plan(
     opts: &Opts,
     b1_eligible: bool,
 ) -> ThinLtoB1Plan {
+    // `Profile::ReleaseFast` is the fast incremental `-O1` tier: always stay in `PartitionOnly`
+    // so Stage 2 never enters speculative whole-program B1 regions and always persists clean
+    // `.part` cache entries across rebuilds.
+    if matches!(opts.profile(), Some(crate::opts::Profile::ReleaseFast)) {
+        return ThinLtoB1Plan::PartitionOnly;
+    }
     let passes = PassConfig::from_opts(opts);
     let may_run_native_types = passes.native_representations()
         && part_heap_facts.is_some_and(|facts| facts.iter().any(|f| f.has_native_type_candidate));
@@ -1354,7 +1360,7 @@ pub(crate) fn thin_lto_opts_hash(opts: &Opts) -> Hash128 {
 /// snapshot.
 pub(crate) fn thin_lto_opts_hash_with_env(opts: &Opts, env: &crate::env::LinkEnv) -> Hash128 {
     let mut hasher = Hasher128::new();
-    hasher.write(b"mires.thin_lto.opts.v5\0");
+    hasher.write(b"mires.thin_lto.opts.v6\0");
     hasher.write(&partition::opts_hash_with_env(opts, env).to_bytes());
     let ecma_tag = match opts.ecma_target() {
         EcmaTarget::Es2018 => 0u8,
@@ -1362,7 +1368,11 @@ pub(crate) fn thin_lto_opts_hash_with_env(opts: &Opts, env: &crate::env::LinkEnv
         EcmaTarget::Latest => 2u8,
     };
     hasher.write(&[ecma_tag]);
-    let opt_tuple = (opts.flat_abi(), opts.thin_lto());
+    let opt_tuple = (
+        opts.flat_abi(),
+        opts.thin_lto(),
+        PassConfig::from_opts(opts).release_fast,
+    );
     let opt_bytes = postcard::to_allocvec(&opt_tuple)
         .expect("postcard serialization of ThinLTO opts is infallible");
     hash_bytes(&mut hasher, &opt_bytes);

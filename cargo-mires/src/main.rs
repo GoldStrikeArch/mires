@@ -6,6 +6,7 @@ mod bindgen;
 mod build_cmd;
 mod cli;
 mod compile;
+mod daemon_client;
 mod doctor;
 mod error;
 mod link;

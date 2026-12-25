@@ -10,18 +10,97 @@
 //! the finished [`JsModule`] without leaving a hollowed-out context behind.
 
 use std::collections::BTreeSet;
+use std::sync::{Arc, RwLock};
 
-use mires_object::jir::types::BoundaryKind;
+use mires_object::jir::interns::StrId;
+use mires_object::jir::origin::SourceFactId;
+use mires_object::jir::semantic::DirectItemRef;
+use mires_object::jir::types::{BoundaryKind, TypeId};
 use mires_object::jir::Interns;
 
 use rustc_data_structures::fx::FxHashMap;
 use rustc_hir::def_id::DefId;
-use rustc_middle::ty::{Instance, TyCtxt};
+use rustc_middle::ty::{Instance, Ty, TyCtxt};
+use rustc_span::BytePos;
 
 use crate::driver::JsModule;
 use crate::item::{JsItem, JsName, ObjectIdentity};
 use crate::jir::types::TypeCx;
-use crate::naming::Namer;
+use crate::naming::{LoadedExportSchema, Namer};
+
+/// Thread-safe per-crate caches shared across codegen units during non-incremental builds.
+///
+/// Stores only pure `TyCtxt`-session-invariant metadata keyed by `DefId` or `SourceFile::start_pos`
+/// (`BytePos`) that never mutates per-CGU `Interns` directly, keeping `-Zthreads=N` codegen 100%
+/// deterministic. Bypassed automatically when `tcx.dep_graph.is_fully_enabled()` so incremental
+/// compilation records every CGU's own `DepGraph` query edges faithfully.
+#[derive(Default)]
+pub(crate) struct CrateCaches {
+    pub(crate) boundary_kinds: RwLock<FxHashMap<DefId, BoundaryKind>>,
+    pub(crate) export_schemas: RwLock<FxHashMap<DefId, Option<Arc<LoadedExportSchema>>>>,
+    pub(crate) stems: RwLock<FxHashMap<DefId, Arc<str>>>,
+    pub(crate) source_file_names: RwLock<FxHashMap<BytePos, Option<Arc<str>>>>,
+}
+
+/// Two-level (`CguCx` L1 + optional `CrateCaches` L2) boundary-kind cache.
+pub(crate) struct BoundaryCache<'a> {
+    local: &'a mut FxHashMap<DefId, BoundaryKind>,
+    shared: Option<&'a RwLock<FxHashMap<DefId, BoundaryKind>>>,
+}
+
+impl<'a> BoundaryCache<'a> {
+    pub(crate) fn new(
+        local: &'a mut FxHashMap<DefId, BoundaryKind>,
+        shared: Option<&'a RwLock<FxHashMap<DefId, BoundaryKind>>>,
+    ) -> Self {
+        Self { local, shared }
+    }
+
+    pub(crate) fn get_or_compute(
+        &mut self,
+        def_id: DefId,
+        compute: impl FnOnce() -> BoundaryKind,
+    ) -> BoundaryKind {
+        if let Some(&kind) = self.local.get(&def_id) {
+            return kind;
+        }
+        if let Some(shared) = self.shared {
+            if let Some(&kind) = shared
+                .read()
+                .expect("CrateCaches boundary_kinds RwLock poisoned")
+                .get(&def_id)
+            {
+                self.local.insert(def_id, kind);
+                return kind;
+            }
+            let kind = compute();
+            shared
+                .write()
+                .expect("CrateCaches boundary_kinds RwLock poisoned")
+                .insert(def_id, kind);
+            self.local.insert(def_id, kind);
+            return kind;
+        }
+        let kind = compute();
+        self.local.insert(def_id, kind);
+        kind
+    }
+}
+
+/// Per-CGU memoization tables borrowed by [`TypeCx`] during item encoding.
+#[derive(Default)]
+pub(crate) struct CguEncodeCaches<'tcx> {
+    /// Per-ADT cache of [`BoundaryKind`] classifications.
+    pub(crate) boundary_kinds: FxHashMap<DefId, BoundaryKind>,
+    /// Per-monomorphic-type cache of `tcx.type_id_hash(ty)`.
+    pub(crate) ty_ids: FxHashMap<Ty<'tcx>, TypeId>,
+    /// Per-instance cache of `(ItemId, StrId)` direct item references in this CGU's `Interns`.
+    pub(crate) direct_items: FxHashMap<Instance<'tcx>, DirectItemRef>,
+    /// Per-`SourceFile::start_pos` cache of interned file path `StrId`s in this CGU's `Interns`.
+    pub(crate) source_file_str_ids: FxHashMap<BytePos, Option<StrId>>,
+    /// Per-collapsed-`Span::lo()` cache of interned `SourceFactId`s in this CGU's `Interns`.
+    pub(crate) source_facts: FxHashMap<BytePos, Option<SourceFactId>>,
+}
 
 pub(crate) struct CguCx<'tcx> {
     pub(crate) tcx: TyCtxt<'tcx>,
@@ -38,22 +117,24 @@ pub(crate) struct CguCx<'tcx> {
     /// The crate-scope JIR-S tables (strings, bytes, signatures, source facts, the type table)
     /// every body of this unit refers into. See [`CguCx::interns`].
     interns: Interns,
-    /// Per-ADT cache of [`BoundaryKind`] classifications, avoiding repeated inherent-impl walks
-    /// and `__MIRES_TS_TYPE` `const_eval_poly` queries across monomorphizations in one unit.
-    boundary_kinds: FxHashMap<DefId, BoundaryKind>,
+    /// Per-CGU encoding caches (boundary kinds, `TypeId`s, direct items, source locations).
+    encode_caches: CguEncodeCaches<'tcx>,
+    /// Optional cross-CGU shared caches (enabled only when incremental `dep_graph` is off).
+    shared_caches: Option<Arc<CrateCaches>>,
 }
 
 impl<'tcx> CguCx<'tcx> {
-    pub(crate) fn new(tcx: TyCtxt<'tcx>) -> CguCx<'tcx> {
+    pub(crate) fn new(tcx: TyCtxt<'tcx>, shared_caches: Option<Arc<CrateCaches>>) -> CguCx<'tcx> {
         CguCx {
             tcx,
-            namer: Namer::new(tcx),
+            namer: Namer::new(tcx, shared_caches.clone()),
             items: Vec::new(),
             extra: Vec::new(),
             pending_defaults: Vec::new(),
             emitted: BTreeSet::new(),
             interns: Interns::new(),
-            boundary_kinds: FxHashMap::default(),
+            encode_caches: CguEncodeCaches::default(),
+            shared_caches,
         }
     }
 
@@ -67,14 +148,15 @@ impl<'tcx> CguCx<'tcx> {
         &self.interns
     }
 
-    /// Opens a transactional [`TypeCx`] borrowing this unit's namer, interns, and boundary cache
+    /// Opens a transactional [`TypeCx`] borrowing this unit's namer, interns, and encoding caches
     /// with compile-time exclusive borrows instead of runtime `RefCell` guards.
     pub(crate) fn type_cx(&mut self) -> TypeCx<'_, 'tcx> {
         TypeCx::new(
             self.tcx,
             &self.namer,
             &mut self.interns,
-            &mut self.boundary_kinds,
+            &mut self.encode_caches,
+            self.shared_caches.as_deref(),
         )
     }
 

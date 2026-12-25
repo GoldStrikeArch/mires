@@ -329,4 +329,154 @@ fn resolves_proxy_for_download_urls_and_detects_stale_checkout_backend() {
     let warning = check_checkout_binaries_freshness(root, &dylib, &linker)
         .expect("newer backend source must trigger staleness warning");
     assert!(warning.contains("scripts/build.sh"), "{warning}");
+
+    // Also verify edits inside nested linker subdirectories (parallel fan-out path).
+    let linker_src = root.join("mires-link").join("src");
+    for sub in ["a", "b", "c", "d", "e"] {
+        let dir = linker_src.join(sub);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("mod.rs"), "// v1\n").unwrap();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    fs::write(&dylib, b"bin-v2").unwrap();
+    fs::write(&linker, b"bin-v2").unwrap();
+    assert_eq!(
+        check_checkout_binaries_freshness(root, &dylib, &linker),
+        None
+    );
+
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    fs::write(linker_src.join("d").join("mod.rs"), "// v2 edited\n").unwrap();
+    let linker_warning = check_checkout_binaries_freshness(root, &dylib, &linker)
+        .expect("nested linker source edit must trigger staleness warning");
+    assert!(linker_warning.contains("mires-link"), "{linker_warning}");
+}
+
+#[test]
+fn locates_rustup_toolchains_directly_and_rejects_date_or_traversal_collisions() {
+    let guard = unique_temp_dir("rustup-direct");
+    let toolchains = guard.path().join("toolchains");
+
+    let dated = toolchains.join("nightly-2026-12-14-aarch64-apple-darwin");
+    fs::create_dir_all(dated.join("bin")).unwrap();
+    fs::write(dated.join("bin").join("rustc"), b"fake").unwrap();
+
+    let musl = toolchains.join("stable-x86_64-unknown-linux-musl");
+    fs::create_dir_all(musl.join("bin")).unwrap();
+    fs::write(musl.join("bin").join("rustc"), b"fake").unwrap();
+
+    let linked = toolchains.join("mires-custom");
+    fs::create_dir_all(linked.join("bin")).unwrap();
+    fs::write(linked.join("bin").join("rustc"), b"fake").unwrap();
+
+    let win = toolchains.join("nightly-2026-12-14-x86_64-pc-windows-msvc");
+    fs::create_dir_all(win.join("bin")).unwrap();
+    fs::write(win.join("bin").join("rustc.exe"), b"fake").unwrap();
+
+    // 1. Exact `<channel>-<host>` O(1) hit.
+    assert_eq!(
+        locate_rustup_toolchain_dir_in(
+            &toolchains,
+            "nightly-2026-12-14",
+            Some("aarch64-apple-darwin"),
+            "rustc"
+        ),
+        Some(dated)
+    );
+    // 2. Exact `<channel>` hit (linked toolchain).
+    assert_eq!(
+        locate_rustup_toolchain_dir_in(
+            &toolchains,
+            "mires-custom",
+            Some("aarch64-apple-darwin"),
+            "rustc"
+        ),
+        Some(linked)
+    );
+    // 3. Fallback scan matches alternate host triple (`musl`).
+    assert_eq!(
+        locate_rustup_toolchain_dir_in(
+            &toolchains,
+            "stable",
+            Some("x86_64-unknown-linux-gnu"),
+            "rustc"
+        ),
+        Some(musl)
+    );
+    // 4. Searching for `nightly` must NOT erroneously match `nightly-2026-12-14-<host>`.
+    assert_eq!(
+        locate_rustup_toolchain_dir_in(
+            &toolchains,
+            "nightly",
+            Some("aarch64-apple-darwin"),
+            "rustc"
+        ),
+        None
+    );
+    // 5. Windows `.exe` lookup works cleanly.
+    assert_eq!(
+        locate_rustup_toolchain_dir_in(
+            &toolchains,
+            "nightly-2026-12-14",
+            Some("x86_64-pc-windows-msvc"),
+            "rustc.exe"
+        ),
+        Some(win)
+    );
+    // 6. Path traversal / empty channel rejected.
+    for bad in ["", ".", "..", "../nightly", "a/b", r"a\b"] {
+        assert_eq!(
+            locate_rustup_toolchain_dir_in(&toolchains, bad, Some("aarch64-apple-darwin"), "rustc"),
+            None,
+            "bad channel `{bad}`"
+        );
+    }
+
+    // 6b. Dual host triples for the same channel fail closed without `settings.toml`, and honor
+    //     `default_host_triple` when configured.
+    let dual_x86 = toolchains.join("nightly-2026-12-14-x86_64-apple-darwin");
+    fs::create_dir_all(dual_x86.join("bin")).unwrap();
+    fs::write(dual_x86.join("bin").join("rustc"), b"fake").unwrap();
+    assert_eq!(
+        locate_rustup_toolchain_dir_in(
+            &toolchains,
+            "nightly-2026-12-14",
+            Some("aarch64-apple-darwin"),
+            "rustc"
+        ),
+        None
+    );
+    fs::write(
+        guard.path().join("settings.toml"),
+        "default_host_triple = \"x86_64-apple-darwin\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+        locate_rustup_toolchain_dir_in(
+            &toolchains,
+            "nightly-2026-12-14",
+            Some("aarch64-apple-darwin"),
+            "rustc"
+        ),
+        Some(dual_x86)
+    );
+
+    // 7. RUSTUP_HOME precedence across platforms.
+    assert_eq!(
+        resolve_rustup_home_from(
+            Some(PathBuf::from("/custom/rustup")),
+            Some(PathBuf::from("/home/u")),
+            None,
+            "linux"
+        ),
+        Some(PathBuf::from("/custom/rustup"))
+    );
+    assert_eq!(
+        resolve_rustup_home_from(None, Some(PathBuf::from("/Users/a")), None, "macos"),
+        Some(PathBuf::from("/Users/a").join(".rustup"))
+    );
+    assert_eq!(
+        resolve_rustup_home_from(None, None, Some(PathBuf::from(r"C:\Users\Eve")), "windows"),
+        Some(PathBuf::from(r"C:\Users\Eve").join(".rustup"))
+    );
 }

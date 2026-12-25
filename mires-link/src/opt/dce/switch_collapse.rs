@@ -31,7 +31,7 @@ use crate::jir::TypeTable;
 use super::super::cfg::mask;
 use super::super::witness::IntBytes;
 use super::const_fold::uninhabited;
-use super::{CfgCache, CfgMutation};
+use super::{reset_index_vec, CfgCache, CfgMutation, DceScratch};
 
 const ATOMIC_ORDERINGS: [&str; 5] = ["seqcst", "acquire", "release", "acqrel", "relaxed"];
 const MAX_NORM_BLOCK_OPS: usize = 16;
@@ -171,7 +171,9 @@ pub(super) fn collapse_identical_switches(
     func: &mut FuncMut<'_>,
     table: &TypeTable,
     interns: Option<&Interns>,
+    has_discr: bool,
     cfg: &mut CfgCache,
+    scratch: &mut DceScratch,
 ) -> CfgMutation {
     let mut changed = false;
     let bypassed = bypass_switch_empty_forwarders(func, interns, cfg);
@@ -189,24 +191,47 @@ pub(super) fn collapse_identical_switches(
         let _ = cfg.record(CfgMutation::CfgChanged);
         changed = true;
     }
-    let rebalanced = rebalance_majority_enum_switches(func, table);
-    if rebalanced {
-        let _ = cfg.record(CfgMutation::CfgChanged);
-        changed = true;
+    if has_discr {
+        let rebalanced = rebalance_majority_enum_switches(func, table, scratch);
+        if rebalanced {
+            let _ = cfg.record(CfgMutation::CfgChanged);
+            changed = true;
+        }
     }
     CfgMutation::cfg_if(changed)
 }
 
-fn collect_protected_invoke_blocks(func: &Func) -> (BTreeSet<RBlockId>, BTreeSet<RBlockId>) {
-    let mut normals = BTreeSet::new();
-    let mut unwinds = BTreeSet::new();
+const INV_NORMAL: u8 = 1 << 0;
+const INV_UNWIND: u8 = 1 << 1;
+
+fn collect_protected_invoke_flags(func: &Func) -> (IndexVec<RBlockId, u8>, bool) {
+    let mut flags: IndexVec<RBlockId, u8> = IndexVec::from_elem(0, func.blocks.len());
+    let mut has_unwind = false;
     for block in &func.blocks {
         if let RTerm::Invoke { normal, unwind, .. } = &block.term {
-            normals.insert(normal.block);
-            unwinds.insert(unwind.block);
+            flags[normal.block] |= INV_NORMAL;
+            flags[unwind.block] |= INV_UNWIND;
+            has_unwind = true;
         }
     }
-    (normals, unwinds)
+    (flags, has_unwind)
+}
+
+#[inline]
+fn is_empty_goto_forwarder(func: &Func, bid: RBlockId) -> bool {
+    if bid == RBlockId(0) {
+        return false;
+    }
+    let b = &func.blocks[bid];
+    b.params.is_empty()
+        && b.plain_ops.is_empty()
+        && matches!(&b.term, RTerm::Goto(next) if next.block != bid)
+}
+
+struct SwitchForwarderRewrite {
+    block: RBlockId,
+    cases: Vec<(usize, BlockTarget)>,
+    default: Option<BlockTarget>,
 }
 
 fn bypass_switch_empty_forwarders(
@@ -214,88 +239,113 @@ fn bypass_switch_empty_forwarders(
     interns: Option<&Interns>,
     cfg: &mut CfgCache,
 ) -> bool {
-    let (invoke_normals, invoke_unwinds) = collect_protected_invoke_blocks(func);
-    let rpo: Vec<RBlockId> = cfg.get(func).doms.rpo.clone();
-    let mut changed = false;
-
-    let resolve = |func: &Func, orig: &BlockTarget| -> Option<BlockTarget> {
-        if !orig.args.is_empty() {
-            return None;
+    // Fast O(switches) pre-check before building `Cfg` / `Dominators`: `resolve` can only succeed
+    // when an eligible switch has at least one zero-arg arm pointing directly to an empty `Goto`.
+    let has_candidate = func.blocks.iter().any(|block| {
+        let RTerm::Switch { cases, default, .. } = &block.term else {
+            return false;
+        };
+        if !(cases.len() >= 2 || (cases.len() == 1 && interns.is_some())) {
+            return false;
         }
-        let mut cur = orig.block;
-        let mut hops = 0u8;
-        let mut last_target: Option<BlockTarget> = None;
-        while hops < 8 {
-            if cur == RBlockId(0) || invoke_normals.contains(&cur) || invoke_unwinds.contains(&cur)
-            {
-                break;
+        (default.args.is_empty() && is_empty_goto_forwarder(func, default.block))
+            || cases
+                .iter()
+                .any(|c| c.target.args.is_empty() && is_empty_goto_forwarder(func, c.target.block))
+    });
+    if !has_candidate {
+        return false;
+    }
+
+    let (invoke_flags, _) = collect_protected_invoke_flags(func);
+    let rewrites = {
+        let f = func.as_func();
+        let rpo = &cfg.get(f).doms.rpo;
+
+        let resolve = |orig: &BlockTarget| -> Option<BlockTarget> {
+            if !orig.args.is_empty() {
+                return None;
             }
-            let b = &func.blocks[cur];
-            if !b.params.is_empty() || !b.plain_ops.is_empty() {
-                break;
+            let mut cur = orig.block;
+            let mut hops = 0u8;
+            let mut last_target: Option<BlockTarget> = None;
+            while hops < 8 {
+                if cur == RBlockId(0) || invoke_flags[cur] != 0 {
+                    break;
+                }
+                let b = &f.blocks[cur];
+                if !b.params.is_empty() || !b.plain_ops.is_empty() {
+                    break;
+                }
+                let RTerm::Goto(next) = &b.term else {
+                    break;
+                };
+                if next.block == cur || invoke_flags[next.block] != 0 {
+                    break;
+                }
+                if next.args.is_empty() {
+                    cur = next.block;
+                    last_target = Some(next.clone());
+                    hops += 1;
+                } else {
+                    last_target = Some(next.clone());
+                    break;
+                }
             }
-            let RTerm::Goto(next) = &b.term else {
-                break;
+            last_target.filter(|t| t != orig)
+        };
+
+        let mut rewrites: Vec<SwitchForwarderRewrite> = Vec::new();
+        for &bid in rpo {
+            let RTerm::Switch { cases, default, .. } = &f.blocks[bid].term else {
+                continue;
             };
-            if next.block == cur
-                || invoke_normals.contains(&next.block)
-                || invoke_unwinds.contains(&next.block)
-            {
-                break;
-            }
-            if next.args.is_empty() {
-                cur = next.block;
-                last_target = Some(next.clone());
-                hops += 1;
-            } else {
-                last_target = Some(next.clone());
-                break;
-            }
-        }
-        last_target.filter(|t| t != orig)
-    };
-
-    for bid in rpo {
-        let mut case_rewrites: Vec<(usize, BlockTarget)> = Vec::new();
-        let mut default_rewrite: Option<BlockTarget> = None;
-        if let RTerm::Switch { cases, default, .. } = &func.blocks[bid].term {
             // Only bypass empty forwarders on multi-arm switches (`cases.len() >= 2`) or 2-arm
             // atomic switches; general 1-case branch folding belongs to `cfg_simplify`.
             let eligible = cases.len() >= 2
                 || (cases.len() == 1
-                    && (block_has_atomic_intrinsic(func, cases[0].target.block, interns)
-                        || block_has_atomic_intrinsic(func, default.block, interns)
-                        || resolve(func, &cases[0].target)
-                            .is_some_and(|t| block_has_atomic_intrinsic(func, t.block, interns))
-                        || resolve(func, default)
-                            .is_some_and(|t| block_has_atomic_intrinsic(func, t.block, interns))));
+                    && interns.is_some()
+                    && (block_has_atomic_intrinsic(f, cases[0].target.block, interns)
+                        || block_has_atomic_intrinsic(f, default.block, interns)
+                        || resolve(&cases[0].target)
+                            .is_some_and(|t| block_has_atomic_intrinsic(f, t.block, interns))
+                        || resolve(default)
+                            .is_some_and(|t| block_has_atomic_intrinsic(f, t.block, interns))));
             if !eligible {
                 continue;
             }
+            let mut case_rewrites: Vec<(usize, BlockTarget)> = Vec::new();
             for (ci, case) in cases.iter().enumerate() {
-                if let Some(next) = resolve(func, &case.target) {
+                if let Some(next) = resolve(&case.target) {
                     case_rewrites.push((ci, next));
                 }
             }
-            if let Some(next) = resolve(func, default) {
-                default_rewrite = Some(next);
+            let default_rewrite = resolve(default);
+            if !case_rewrites.is_empty() || default_rewrite.is_some() {
+                rewrites.push(SwitchForwarderRewrite {
+                    block: bid,
+                    cases: case_rewrites,
+                    default: default_rewrite,
+                });
             }
-        } else {
-            continue;
         }
-        if !case_rewrites.is_empty() || default_rewrite.is_some() {
-            if let RTerm::Switch { cases, default, .. } = func.term_mut(bid) {
-                for (ci, next) in case_rewrites {
-                    cases[ci].target = next;
-                }
-                if let Some(next) = default_rewrite {
-                    *default = next;
-                }
+        rewrites
+    };
+
+    if rewrites.is_empty() {
+        return false;
+    }
+    for rw in rewrites {
+        if let RTerm::Switch { cases, default, .. } = func.term_mut(rw.block) {
+            for (ci, next) in rw.cases {
+                cases[ci].target = next;
             }
-            changed = true;
+            if let Some(next) = rw.default {
+                *default = next;
+            }
         }
     }
-    changed
+    true
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -824,117 +874,197 @@ fn block_has_atomic_intrinsic(func: &Func, bid: RBlockId, interns: Option<&Inter
     })
 }
 
+#[inline]
+fn is_normable_switch_target(func: &Func, bid: RBlockId) -> bool {
+    if bid == RBlockId(0) {
+        return false;
+    }
+    let b = &func.blocks[bid];
+    b.params.is_empty()
+        && b.plain_ops.len() <= MAX_NORM_BLOCK_OPS
+        && !matches!(b.term, RTerm::Invoke { .. } | RTerm::Throw(_))
+}
+
 fn merge_identical_switch_arms(
     func: &mut FuncMut<'_>,
     interns: Option<&Interns>,
     cfg: &mut CfgCache,
 ) -> bool {
-    let rpo: Vec<RBlockId> = cfg.get(func).doms.rpo.clone();
-    let mut eligible_switches: Vec<RBlockId> = Vec::new();
-    let mut switch_targets: BTreeSet<RBlockId> = BTreeSet::new();
-    for &bid in &rpo {
-        if let RTerm::Switch { cases, default, .. } = &func.blocks[bid].term {
-            // Merge targets of multi-arm switches (`cases.len() >= 2`, e.g. `Ordering` / `match`
-            // switches) unconditionally, and also 2-arm switches whose arms perform atomic ops.
-            let eligible = cases.len() >= 2
-                || (cases.len() == 1
-                    && (block_has_atomic_intrinsic(func, cases[0].target.block, interns)
-                        || block_has_atomic_intrinsic(func, default.block, interns)));
-            if !eligible {
-                continue;
-            }
-            eligible_switches.push(bid);
-            for c in cases {
-                if c.target.args.is_empty() {
-                    switch_targets.insert(c.target.block);
+    // Fast O(switches) pre-check before building `Cfg` / `Dominators`: merging requires at least
+    // two distinct zero-arg, norm-eligible switch targets across eligible switches.
+    let mut first_target: Option<RBlockId> = None;
+    let mut has_two_targets = false;
+    'precheck: for block in &func.blocks {
+        let RTerm::Switch { cases, default, .. } = &block.term else {
+            continue;
+        };
+        let eligible = cases.len() >= 2
+            || (cases.len() == 1
+                && interns.is_some()
+                && (block_has_atomic_intrinsic(func, cases[0].target.block, interns)
+                    || block_has_atomic_intrinsic(func, default.block, interns)));
+        if !eligible {
+            continue;
+        }
+        for c in cases {
+            if c.target.args.is_empty() && is_normable_switch_target(func, c.target.block) {
+                match first_target {
+                    None => first_target = Some(c.target.block),
+                    Some(t) if t != c.target.block => {
+                        has_two_targets = true;
+                        break 'precheck;
+                    }
+                    _ => {}
                 }
             }
-            if default.args.is_empty() {
-                switch_targets.insert(default.block);
+        }
+        if default.args.is_empty() && is_normable_switch_target(func, default.block) {
+            match first_target {
+                None => first_target = Some(default.block),
+                Some(t) if t != default.block => {
+                    has_two_targets = true;
+                    break 'precheck;
+                }
+                _ => {}
             }
         }
     }
-    if switch_targets.len() < 2 {
+    if !has_two_targets {
         return false;
     }
 
-    let (invoke_normals, invoke_unwinds) = collect_protected_invoke_blocks(func);
+    let (eligible_switches, remap) = {
+        let f = func.as_func();
+        let n_blocks = f.blocks.len();
+        let rpo = &cfg.get(f).doms.rpo;
+        let mut eligible_switches: Vec<RBlockId> = Vec::new();
+        let mut is_switch_target: IndexVec<RBlockId, bool> = IndexVec::from_elem(false, n_blocks);
+        let mut switch_target_count = 0usize;
+        for &bid in rpo {
+            if let RTerm::Switch { cases, default, .. } = &f.blocks[bid].term {
+                // Merge targets of multi-arm switches (`cases.len() >= 2`, e.g. `Ordering` /
+                // `match` switches) unconditionally, and also 2-arm switches whose arms perform
+                // atomic ops.
+                let eligible = cases.len() >= 2
+                    || (cases.len() == 1
+                        && interns.is_some()
+                        && (block_has_atomic_intrinsic(f, cases[0].target.block, interns)
+                            || block_has_atomic_intrinsic(f, default.block, interns)));
+                if !eligible {
+                    continue;
+                }
+                eligible_switches.push(bid);
+                for c in cases {
+                    if c.target.args.is_empty()
+                        && is_normable_switch_target(f, c.target.block)
+                        && !is_switch_target[c.target.block]
+                    {
+                        is_switch_target[c.target.block] = true;
+                        switch_target_count += 1;
+                    }
+                }
+                if default.args.is_empty()
+                    && is_normable_switch_target(f, default.block)
+                    && !is_switch_target[default.block]
+                {
+                    is_switch_target[default.block] = true;
+                    switch_target_count += 1;
+                }
+            }
+        }
+        if switch_target_count < 2 {
+            return false;
+        }
 
-    // Match `Func::verify`'s `check_exception_flow` lattice so normal blocks and unwind cleanup
-    // blocks are never merged into the same target.
-    let pending_exc: IndexVec<RBlockId, bool> = if invoke_unwinds.is_empty() {
-        IndexVec::from_elem(false, func.blocks.len())
-    } else {
-        let mut pending: IndexVec<RBlockId, bool> = IndexVec::from_elem(true, func.blocks.len());
-        pending[RBlockId(0)] = false;
-        loop {
-            let mut progressed = false;
-            for &id in &rpo {
-                let block = &func.blocks[id];
-                block.term.for_each_succ(|target| {
-                    let caught = matches!(&block.term, RTerm::Invoke { unwind, .. }
-                        if unwind.block == target);
-                    let incoming = pending[id] || caught;
-                    let state = &mut pending[target];
-                    if *state && !incoming {
-                        *state = false;
-                        progressed = true;
+        let (invoke_flags, has_unwind) = collect_protected_invoke_flags(f);
+        let mut candidate_targets: Vec<RBlockId> = Vec::with_capacity(switch_target_count);
+        let mut any_target_defines_value = false;
+        for &bid in rpo {
+            if is_switch_target[bid] && invoke_flags[bid] == 0 {
+                candidate_targets.push(bid);
+                if !any_target_defines_value
+                    && f.blocks[bid].plain_ops.iter().any(|op| op.result.is_some())
+                {
+                    any_target_defines_value = true;
+                }
+            }
+        }
+        if candidate_targets.len() < 2 {
+            return false;
+        }
+
+        // Match `Func::verify`'s `check_exception_flow` lattice so normal blocks and unwind cleanup
+        // blocks are never merged into the same target.
+        let pending_exc: IndexVec<RBlockId, bool> = if !has_unwind {
+            IndexVec::from_elem(false, n_blocks)
+        } else {
+            let mut pending: IndexVec<RBlockId, bool> = IndexVec::from_elem(true, n_blocks);
+            pending[RBlockId(0)] = false;
+            loop {
+                let mut progressed = false;
+                for &id in rpo {
+                    let block = &f.blocks[id];
+                    block.term.for_each_succ(|target| {
+                        let caught = matches!(&block.term, RTerm::Invoke { unwind, .. }
+                            if unwind.block == target);
+                        let incoming = pending[id] || caught;
+                        let state = &mut pending[target];
+                        if *state && !incoming {
+                            *state = false;
+                            progressed = true;
+                        }
+                    });
+                }
+                if !progressed {
+                    break;
+                }
+            }
+            pending
+        };
+
+        // Track candidate target blocks whose locally-defined values are referenced by another
+        // block (cannot drop such a block without breaking dominance of external uses).
+        let mut block_escapes: IndexVec<RBlockId, bool> = IndexVec::from_elem(false, n_blocks);
+        if any_target_defines_value {
+            let mut def_block: IndexVec<ValueId, RBlockId> =
+                IndexVec::from_elem(RBlockId(u32::MAX), f.values.len());
+            for &bid in &candidate_targets {
+                for op in &f.blocks[bid].plain_ops {
+                    if let Some(res) = op.result {
+                        def_block[res] = bid;
+                    }
+                }
+            }
+            for (bid, block) in f.blocks.iter_enumerated() {
+                block.for_each_use(|v| {
+                    let db = def_block[v];
+                    if db != RBlockId(u32::MAX) && db != bid {
+                        block_escapes[db] = true;
                     }
                 });
             }
-            if !progressed {
-                break;
+        }
+
+        let mut buckets: BTreeMap<(BlockBucket, bool), Vec<(NormBlock, RBlockId)>> =
+            BTreeMap::new();
+        let mut remap: BTreeMap<RBlockId, RBlockId> = BTreeMap::new();
+
+        for bid in candidate_targets {
+            if block_escapes[bid] {
+                continue;
+            }
+            let Some((bucket, norm)) = NormBlock::from_block(f, bid, interns) else {
+                continue;
+            };
+            let entries = buckets.entry((bucket, pending_exc[bid])).or_default();
+            if let Some((_, canon)) = entries.iter().find(|(existing, _)| *existing == norm) {
+                remap.insert(bid, *canon);
+            } else {
+                entries.push((norm, bid));
             }
         }
-        pending
+        (eligible_switches, remap)
     };
-
-    // Track blocks whose locally-defined values are referenced by another block (cannot drop
-    // such a block without breaking dominance of external uses).
-    let mut def_block: IndexVec<ValueId, RBlockId> =
-        IndexVec::from_elem(RBlockId(u32::MAX), func.values.len());
-    for (bid, block) in func.blocks.iter_enumerated() {
-        for &p in &block.params {
-            def_block[p] = bid;
-        }
-        for op in block.all_ops() {
-            if let Some(res) = op.result {
-                def_block[res] = bid;
-            }
-        }
-    }
-    let mut block_escapes: IndexVec<RBlockId, bool> = IndexVec::from_elem(false, func.blocks.len());
-    for (bid, block) in func.blocks.iter_enumerated() {
-        block.for_each_use(|v| {
-            let db = def_block[v];
-            if db != RBlockId(u32::MAX) && db != bid {
-                block_escapes[db] = true;
-            }
-        });
-    }
-
-    let mut buckets: BTreeMap<(BlockBucket, bool), Vec<(NormBlock, RBlockId)>> = BTreeMap::new();
-    let mut remap: BTreeMap<RBlockId, RBlockId> = BTreeMap::new();
-
-    for &bid in &rpo {
-        if bid == RBlockId(0)
-            || !switch_targets.contains(&bid)
-            || invoke_normals.contains(&bid)
-            || invoke_unwinds.contains(&bid)
-            || block_escapes[bid]
-        {
-            continue;
-        }
-        let Some((bucket, norm)) = NormBlock::from_block(func, bid, interns) else {
-            continue;
-        };
-        let entries = buckets.entry((bucket, pending_exc[bid])).or_default();
-        if let Some((_, canon)) = entries.iter().find(|(existing, _)| *existing == norm) {
-            remap.insert(bid, *canon);
-        } else {
-            entries.push((norm, bid));
-        }
-    }
     if remap.is_empty() {
         return false;
     }
@@ -1013,25 +1143,69 @@ pub(super) fn prune_redundant_switch_cases(func: &mut FuncMut<'_>) -> bool {
 /// Rebalances exhaustive enum `Switch`es whose `default` covers fewer inhabited variants than a
 /// repeated explicit `case` target (e.g. `cases: [0 => op, 2 => op, 4 => op], default => panic`
 /// becomes `cases: [1 => panic, 3 => panic], default => op`).
-fn rebalance_majority_enum_switches(func: &mut FuncMut<'_>, table: &TypeTable) -> bool {
-    let mut discr_base: IndexVec<ValueId, Option<ValueId>> =
-        IndexVec::from_elem(None, func.values.len());
-    let mut copy_src: IndexVec<ValueId, Option<ValueId>> =
-        IndexVec::from_elem(None, func.values.len());
+fn rebalance_majority_enum_switches(
+    func: &mut FuncMut<'_>,
+    table: &TypeTable,
+    scratch: &mut DceScratch,
+) -> bool {
+    // Rebalancing requires `best_count > missing_discrs.len() >= 1`, so at least two explicit
+    // `cases` in some switch must share the same `target.block`.
+    scratch.switch_blocks.clear();
+    for (bid, block) in func.blocks.iter_enumerated() {
+        if let RTerm::Switch { cases, .. } = &block.term {
+            if cases.len() >= 2 {
+                scratch.switch_blocks.push(bid);
+            }
+        }
+    }
+    if scratch.switch_blocks.is_empty() {
+        return false;
+    }
+
+    reset_index_vec(&mut scratch.block_slots, func.blocks.len(), 0);
+    let mut gen_stamp = 0u32;
+    let mut candidate_switches: Vec<RBlockId> = Vec::new();
+    for &bid in &scratch.switch_blocks {
+        let RTerm::Switch { cases, .. } = &func.blocks[bid].term else {
+            continue;
+        };
+        gen_stamp += 1;
+        let mut has_dup_block = false;
+        for c in cases {
+            if scratch.block_slots[c.target.block] == gen_stamp {
+                has_dup_block = true;
+                break;
+            }
+            scratch.block_slots[c.target.block] = gen_stamp;
+        }
+        if has_dup_block {
+            candidate_switches.push(bid);
+        }
+    }
+    if candidate_switches.is_empty() {
+        return false;
+    }
+
+    let n_values = func.values.len();
+    reset_index_vec(&mut scratch.val_slots, n_values, u32::MAX);
+    reset_index_vec(&mut scratch.val_remap, n_values, None);
     for block in &func.blocks {
         for op in &block.plain_ops {
             let Some(res) = op.result else { continue };
             match &op.kind {
-                OpKind::Discriminant(base) => discr_base[res] = Some(*base),
-                OpKind::Copy(src) | OpKind::Move(src) => copy_src[res] = Some(*src),
+                OpKind::Discriminant(base) => scratch.val_slots[res] = base.0,
+                OpKind::Copy(src) | OpKind::Move(src) => scratch.val_remap[res] = Some(*src),
                 _ => {}
             }
         }
     }
+    let discr_base = &scratch.val_slots;
+    let copy_src = &scratch.val_remap;
     let resolve_discr_base = |mut v: ValueId| -> Option<ValueId> {
         for _ in 0..8 {
-            if let Some(base) = discr_base[v] {
-                return Some(base);
+            let base = discr_base[v];
+            if base != u32::MAX {
+                return Some(ValueId(base));
             }
             if let Some(src) = copy_src[v] {
                 v = src;
@@ -1043,7 +1217,7 @@ fn rebalance_majority_enum_switches(func: &mut FuncMut<'_>, table: &TypeTable) -
     };
 
     let mut changed = false;
-    for block_id in func.blocks.indices() {
+    for block_id in candidate_switches {
         let rewrite = {
             let RTerm::Switch {
                 scrut,

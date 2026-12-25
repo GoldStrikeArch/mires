@@ -284,12 +284,20 @@ impl PassGroupMask {
     }
 }
 
+/// Optimization intensity tier derived from [`Opts`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OptTier {
+    Unoptimized,
+    Optimized,
+    ReleaseSpeed,
+}
+
 /// Unified typed pass configuration for one link, combining [`Opts`] flags with process-level
 /// `MIRES_JIR_PASSES` and `MIRES_DISABLE_PASSES` masks.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PassConfig {
-    optimized: bool,
-    release_speed: bool,
+    opt_tier: OptTier,
+    pub release_fast: bool,
     optimizer_passes: OptimizerPassMask,
     flat_abi_opt: bool,
     jir_passes: JirPassMask,
@@ -317,9 +325,16 @@ impl PassConfig {
         jir_passes: JirPassMask,
         disabled_groups: PassGroupMask,
     ) -> Self {
+        let opt_tier = if !opts.is_optimized() {
+            OptTier::Unoptimized
+        } else if matches!(opts.profile(), Some(Profile::ReleaseSpeed)) {
+            OptTier::ReleaseSpeed
+        } else {
+            OptTier::Optimized
+        };
         Self {
-            optimized: opts.is_optimized(),
-            release_speed: matches!(opts.profile(), Some(Profile::ReleaseSpeed)),
+            opt_tier,
+            release_fast: matches!(opts.profile(), Some(Profile::ReleaseFast)),
             optimizer_passes: opts.optimizer().pass_mask(),
             flat_abi_opt: opts.flat_abi(),
             jir_passes,
@@ -331,12 +346,17 @@ impl PassConfig {
     #[inline]
     #[must_use]
     pub const fn is_optimized(self) -> bool {
-        self.optimized
+        !matches!(self.opt_tier, OptTier::Unoptimized)
+    }
+
+    #[inline]
+    const fn is_release_speed(self) -> bool {
+        matches!(self.opt_tier, OptTier::ReleaseSpeed)
     }
 
     #[inline]
     const fn applies_opt(self, pass: OptimizerPass) -> bool {
-        self.optimized && self.optimizer_passes.contains(pass)
+        self.is_optimized() && self.optimizer_passes.contains(pass)
     }
 
     /// Whether `pass` is selected in the JIR pass mask (`MIRES_JIR_PASSES`).
@@ -393,21 +413,23 @@ impl PassConfig {
     #[inline]
     #[must_use]
     pub const fn ssa_range(self) -> bool {
-        self.applies_opt(OptimizerPass::AstDce) && self.jir_pass(JirPass::Range)
+        !self.release_fast
+            && self.applies_opt(OptimizerPass::AstDce)
+            && self.jir_pass(JirPass::Range)
     }
 
     /// Whether speed-profile loop versioning / BCE-hoist is enabled before SSA range analysis.
     #[inline]
     #[must_use]
     pub const fn ssa_bce_hoist(self) -> bool {
-        self.release_speed && self.ssa_range() && self.group_enabled(PassGroup::LoopOpt)
+        self.is_release_speed() && self.ssa_range() && self.group_enabled(PassGroup::LoopOpt)
     }
 
     /// Whether speed-profile SSA loop unrolling is enabled after range analysis.
     #[inline]
     #[must_use]
     pub const fn ssa_loop_unroll(self) -> bool {
-        self.release_speed && self.ssa_dce() && self.group_enabled(PassGroup::LoopOpt)
+        self.is_release_speed() && self.ssa_dce() && self.group_enabled(PassGroup::LoopOpt)
     }
 
     /// Whether React memo-cache dead-slot compaction is enabled.
@@ -438,11 +460,58 @@ impl PassConfig {
         self.ssa_dce() && self.jir_pass(JirPass::HostArgs)
     }
 
-    /// Whether SSA global value numbering is enabled.
+    /// Whether SSA global value numbering (and paired LICM) is enabled.
     #[inline]
     #[must_use]
     pub const fn ssa_gvn(self) -> bool {
-        self.ssa_dce()
+        !self.release_fast && self.ssa_dce()
+    }
+
+    /// Maximum fixpoint rounds of SSA partial escape analysis (`opt::partial_escape`).
+    #[inline]
+    #[must_use]
+    pub const fn max_pea_rounds(self) -> usize {
+        if self.release_fast {
+            1
+        } else {
+            3
+        }
+    }
+
+    /// Whether byte-string ABI specialization (`plan::bstr_abi`) is enabled.
+    #[inline]
+    #[must_use]
+    pub const fn bstr_abi(self) -> bool {
+        self.flat_abi() && !self.release_fast
+    }
+
+    /// Whether interprocedural ASCII-provenance analysis (`analysis::ascii`) is enabled.
+    #[inline]
+    #[must_use]
+    pub const fn ascii_analysis(self) -> bool {
+        self.is_optimized() && !self.release_fast
+    }
+
+    /// Whether whole-program constant table compaction (`hoist_consts::tables::compact_const_tables`)
+    /// is enabled.
+    #[inline]
+    #[must_use]
+    pub const fn compact_const_tables(self) -> bool {
+        self.hoist_consts() && !self.release_fast
+    }
+
+    /// Whether Phase O runs multiple outer/inner inlining rounds.
+    #[inline]
+    #[must_use]
+    pub const fn multi_round_inline(self) -> bool {
+        !self.release_fast
+    }
+
+    /// Whether JS-AST `post_opt` runs multi-round folding and follow-up SROA/post_opt passes.
+    #[inline]
+    #[must_use]
+    pub const fn multi_round_post_opt(self) -> bool {
+        !self.release_fast
     }
 
     /// Whether compile-time `RuntimeCheck` folding is enabled during SSA construction.
@@ -479,28 +548,28 @@ impl PassConfig {
     #[inline]
     #[must_use]
     pub const fn enum_repr(self) -> bool {
-        self.optimized && self.group_enabled(PassGroup::EnumRepr)
+        self.is_optimized() && self.group_enabled(PassGroup::EnumRepr)
     }
 
     /// Whether POD field flattening (`plan::pod_flat`) is enabled.
     #[inline]
     #[must_use]
     pub const fn pod_flat(self) -> bool {
-        self.optimized && self.group_enabled(PassGroup::PodFlat)
+        self.is_optimized() && self.group_enabled(PassGroup::PodFlat)
     }
 
     /// Whether Structure-of-Arrays `Vec` lowering (`plan::soa_vec`) is enabled.
     #[inline]
     #[must_use]
     pub const fn soa_vec(self) -> bool {
-        self.optimized && self.group_enabled(PassGroup::SoaVec)
+        self.is_optimized() && self.group_enabled(PassGroup::SoaVec)
     }
 
     /// Whether module-level constant hoisting (`link::hoist_consts`) is enabled.
     #[inline]
     #[must_use]
     pub const fn hoist_consts(self) -> bool {
-        self.optimized && self.group_enabled(PassGroup::HoistConsts)
+        self.is_optimized() && self.group_enabled(PassGroup::HoistConsts)
     }
 
     /// Whether byte-string / fat-region JS-AST optimizations are enabled.
@@ -538,10 +607,12 @@ impl PassConfig {
         self.group_enabled(PassGroup::PostOpt)
     }
 
-    /// Mixes the environment-sourced pass masks into a partition/ThinLTO cache key digest.
+    /// Mixes the environment-sourced pass masks and profile tier flags into a partition/ThinLTO
+    /// cache key digest.
     pub fn hash_env_into(self, hasher: &mut Hasher128) {
         hasher.write(&self.disabled_groups.raw_bits().to_le_bytes());
         hasher.write(&self.jir_passes.raw_bits().to_le_bytes());
+        hasher.write(&[u8::from(self.release_fast)]);
     }
 }
 
@@ -636,5 +707,48 @@ mod tests {
             PassConfig::from_parts(&speed, JirPassMask::ALL, PassGroupMask::parse("loop_opt"));
         assert!(!no_loop.ssa_loop_unroll());
         assert!(no_loop.ssa_memo_slots());
+    }
+
+    #[test]
+    fn release_fast_disables_o2_passes_and_hashes_distinctly() {
+        let fast = Opts::for_profile(Profile::ReleaseFast);
+        let speed = Opts::for_profile(Profile::ReleaseSpeed);
+        let fast_cfg = PassConfig::from_parts(&fast, JirPassMask::ALL, PassGroupMask::EMPTY);
+        let speed_cfg = PassConfig::from_parts(&speed, JirPassMask::ALL, PassGroupMask::EMPTY);
+
+        assert!(fast_cfg.release_fast);
+        assert!(!speed_cfg.release_fast);
+        assert!(fast_cfg.is_optimized());
+        assert!(fast_cfg.o_group());
+        assert!(fast_cfg.inline());
+        assert!(fast_cfg.ssa_dce());
+        assert!(fast_cfg.ssa_pea());
+        assert_eq!(fast_cfg.max_pea_rounds(), 1);
+        assert_eq!(speed_cfg.max_pea_rounds(), 3);
+
+        assert!(!fast_cfg.ssa_range());
+        assert!(!fast_cfg.ssa_gvn());
+        assert!(!fast_cfg.ssa_bce_hoist());
+        assert!(!fast_cfg.ssa_loop_unroll());
+        assert!(!fast_cfg.bstr_abi());
+        assert!(!fast_cfg.ascii_analysis());
+        assert!(!fast_cfg.compact_const_tables());
+        assert!(!fast_cfg.multi_round_inline());
+        assert!(!fast_cfg.multi_round_post_opt());
+
+        assert!(speed_cfg.ssa_range());
+        assert!(speed_cfg.ssa_gvn());
+        assert!(speed_cfg.bstr_abi());
+        assert!(speed_cfg.ascii_analysis());
+        assert!(speed_cfg.compact_const_tables());
+        assert!(speed_cfg.multi_round_inline());
+        assert!(speed_cfg.multi_round_post_opt());
+
+        let hash_of = |cfg: PassConfig| {
+            let mut h = Hasher128::new();
+            cfg.hash_env_into(&mut h);
+            h.finish()
+        };
+        assert_ne!(hash_of(fast_cfg), hash_of(speed_cfg));
     }
 }

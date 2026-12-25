@@ -113,6 +113,7 @@ pub(crate) fn run_monolithic_dev(
     LaneOutput {
         lane_run: run_with_opts(dcx, table, reachable, opts, fault.as_deref()),
         box_sym_prescan: crate::link::BoxSymPrescan::NotScanned,
+        lex_facts: BTreeMap::new(),
     }
 }
 
@@ -126,6 +127,7 @@ pub(crate) fn run_monolithic_opt(
     LaneOutput {
         lane_run: run_with_opts(dcx, table, reachable, opts, fault.as_deref()),
         box_sym_prescan: crate::link::BoxSymPrescan::NotScanned,
+        lex_facts: BTreeMap::new(),
     }
 }
 
@@ -138,11 +140,12 @@ pub(crate) fn run_partitioned_baseline_lane(
     cgu_map: &crate::link::partition::CguPartitionMap,
     caches: Option<&crate::daemon::LinkCaches>,
 ) -> LaneOutput {
+    let (lane_run, lex_facts) =
+        run_partitioned_baseline_with_cgu(dcx, table, reachable, opts, cache_dir, cgu_map, caches);
     LaneOutput {
-        lane_run: run_partitioned_baseline_with_cgu(
-            dcx, table, reachable, opts, cache_dir, cgu_map, caches,
-        ),
+        lane_run,
         box_sym_prescan: crate::link::BoxSymPrescan::NotScanned,
+        lex_facts,
     }
 }
 
@@ -155,7 +158,7 @@ pub(crate) fn run_thin_lto_lane(
     cgu_map: &crate::link::partition::CguPartitionMap,
     caches: Option<&crate::daemon::LinkCaches>,
 ) -> LaneOutput {
-    let (lane_run, needs_box_sym_non_enum) =
+    let (lane_run, needs_box_sym_non_enum, lex_facts) =
         run_thin_lto_lane_with_cgu(dcx, table, reachable, opts, cache_dir, cgu_map, caches);
     let box_sym_prescan = if needs_box_sym_non_enum {
         crate::link::BoxSymPrescan::NeedsNonEnumerable
@@ -165,6 +168,7 @@ pub(crate) fn run_thin_lto_lane(
     LaneOutput {
         lane_run,
         box_sym_prescan,
+        lex_facts,
     }
 }
 

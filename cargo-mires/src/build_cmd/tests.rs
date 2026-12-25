@@ -24,6 +24,7 @@ use super::fingerprint::{
 };
 use super::manifest::{
     extract_external_imports, extract_published_chunks, locate_raw_artifact, merge_dep_files,
+    publish_parts_dir,
 };
 use super::plan::{build_emit_args, build_link_args};
 use super::publish::{external_shim_relative_path, publish_artifacts};
@@ -2065,4 +2066,113 @@ fn npm_build_widens_exact_local_dep_pins_when_inferring_peer_dependencies() {
             "zod": "^3.23.8"
         })
     );
+}
+
+#[test]
+fn publish_parts_dir_uses_dev_hash_header_fast_path_and_parallel_sync() {
+    let dir = crate::util::TempDirGuard::create_unique(&env::temp_dir(), "cargo-mires-parts-fast")
+        .unwrap();
+    let src_dir = dir.path().join("src.parts");
+    let dst_dir = dir.path().join("dst.parts");
+    fs::create_dir_all(&src_dir).unwrap();
+
+    // Populate 48 files (>= 32 parallel threshold):
+    // - 44 `.mjs` files with valid 51-byte `// mires-dev-hash:<32-hex>\n` headers
+    // - 2 `.mjs` files without headers (must fall back to full byte comparison)
+    // - 2 non-`.mjs` `.js` files with headers (must fall back to full byte comparison)
+    let mut expected_bytes = 0u64;
+    for i in 0..44usize {
+        let content = format!(
+            "// mires-dev-hash:{:032x}\nexport const p_{i:02} = {};\n",
+            i + 1,
+            i
+        );
+        expected_bytes += content.len() as u64;
+        fs::write(src_dir.join(format!("p_{i:02}.mjs")), content).unwrap();
+    }
+    for i in 0..2usize {
+        let content = format!("export const plain_{i} = \"aaaa\";\n");
+        expected_bytes += content.len() as u64;
+        fs::write(src_dir.join(format!("plain_{i}.mjs")), content).unwrap();
+    }
+    for i in 0..2usize {
+        let content = format!(
+            "// mires-dev-hash:{:032x}\nexport const non_mjs_{i} = \"aaaa\";\n",
+            900 + i
+        );
+        expected_bytes += content.len() as u64;
+        fs::write(src_dir.join(format!("legacy_{i}.js")), content).unwrap();
+    }
+
+    let (bytes1, paths1) = publish_parts_dir(&src_dir, &dst_dir).unwrap();
+    assert_eq!(bytes1, expected_bytes);
+    assert_eq!(paths1.len(), 48);
+    // Output paths must be deterministically sorted despite parallel sync.
+    assert!(paths1.windows(2).all(|w| w[0] < w[1]));
+
+    // Sleep so subsequent writes have strictly newer `src_mtime > dst_mtime` (disabling the
+    // `dst_mtime > src_mtime` skip and exercising the header-hash & fallback paths!).
+    let kept_dst = dst_dir.join("p_00.mjs");
+    let kept_mtime_before = fs::metadata(&kept_dst).unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(25));
+
+    // 1. Rewrite `p_00.mjs` with the SAME dev-hash header and SAME length (now `src_mtime > dst_mtime`),
+    //    putting a different trailing sentinel byte past offset 64: proves the header-hash fast path
+    //    actually short-circuited without reading/comparing the rest of either file!
+    let same_header_src = format!(
+        "// mires-dev-hash:{:032x}\nexport const p_00 = 9;\n",
+        1usize
+    );
+    fs::write(src_dir.join("p_00.mjs"), &same_header_src).unwrap();
+
+    // 2. Rewrite `p_01.mjs` with a DIFFERENT dev-hash header (same length): must overwrite `dst`.
+    let changed_header_src = format!(
+        "// mires-dev-hash:{:032x}\nexport const p_01 = 9;\n",
+        0xDEAD_BEEFu64
+    );
+    fs::write(src_dir.join("p_01.mjs"), &changed_header_src).unwrap();
+
+    // 3. Rewrite headerless `plain_0.mjs` with same length but different body: fallback must overwrite.
+    let changed_plain = "export const plain_0 = \"bbbb\";\n";
+    fs::write(src_dir.join("plain_0.mjs"), changed_plain).unwrap();
+
+    // 4. Rewrite non-`.mjs` `legacy_0.js` with SAME header comment and SAME length but different body:
+    //    must NOT take `.mjs` header shortcut; fallback must overwrite!
+    let changed_legacy = format!(
+        "// mires-dev-hash:{:032x}\nexport const non_mjs_0 = \"bbbb\";\n",
+        900usize
+    );
+    fs::write(src_dir.join("legacy_0.js"), &changed_legacy).unwrap();
+
+    // 5. Remove `p_43.mjs` from `src_dir` and verify stale cleanup removes it from `dst_dir`.
+    fs::remove_file(src_dir.join("p_43.mjs")).unwrap();
+
+    let (_bytes2, paths2) = publish_parts_dir(&src_dir, &dst_dir).unwrap();
+    assert_eq!(paths2.len(), 47);
+    assert!(paths2.windows(2).all(|w| w[0] < w[1]));
+
+    let kept_mtime_after = fs::metadata(&kept_dst).unwrap().modified().unwrap();
+    assert_eq!(
+        kept_mtime_before, kept_mtime_after,
+        "identical // mires-dev-hash header must skip rewrite when src_mtime >= dst_mtime"
+    );
+    assert!(
+        fs::read_to_string(&kept_dst)
+            .unwrap()
+            .contains("export const p_00 = 0;"),
+        "header fast path must skip reading/rewriting the file body"
+    );
+    assert_eq!(
+        fs::read_to_string(dst_dir.join("p_01.mjs")).unwrap(),
+        changed_header_src
+    );
+    assert_eq!(
+        fs::read_to_string(dst_dir.join("plain_0.mjs")).unwrap(),
+        changed_plain
+    );
+    assert_eq!(
+        fs::read_to_string(dst_dir.join("legacy_0.js")).unwrap(),
+        changed_legacy
+    );
+    assert!(!dst_dir.join("p_43.mjs").exists());
 }

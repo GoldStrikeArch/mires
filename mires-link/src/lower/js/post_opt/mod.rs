@@ -37,6 +37,9 @@ pub(crate) use outline::outline_large_switch_arms_with_spills;
 /// Mode governing which post-lowering AST passes run on a `Stmt::FunctionDecl`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PostOptMode {
+    /// `Profile::ReleaseFast`: single-round fast `-O1` cleanups, skipping multi-round folding
+    /// and expensive speed passes.
+    Fast,
     /// `Profile::ReleaseSize`: run size-shrinking and size-neutral cleanups, skipping
     /// code- or table-expanding speed passes (dense ASCII LUTs and speculative LICM hoisting).
     SizeFirst,
@@ -243,14 +246,17 @@ pub(super) fn run_speed_post_opts_with_slice_facts(
     };
     let (mut local_names, uninit_locals) = collect_fn_locals(params, body);
 
+    let fast_mode = mode == PostOptMode::Fast;
+    let max_fold_rounds = if fast_mode { 1 } else { 3 };
     // 1. Fold constant expressions, constant array indexing, single-assign literal propagation,
     //    redundant fresh-array `.slice()` calls, and constant switches.
     let mut changed = crate::profile::time("post_opt.fold_const", || {
-        dce_copy::fold_constants_and_switches_with_slices(
+        dce_copy::fold_constants_and_switches_with_slices_bounded(
             body,
             &uninit_locals,
             &local_names,
             &slice_facts.descriptors,
+            max_fold_rounds,
         )
     });
 
@@ -328,18 +334,20 @@ pub(super) fn run_speed_post_opts_with_slice_facts(
         });
         if loop_copies_changed {
             changed = true;
-            ran_post_fold = true;
-            // Single-write loop copy substitution (`p = obj; q = "field"` -> `obj["field"]`)
-            // can expose dead write-only fields, fresh TypedArray zero-fill loops, and
-            // single-field object wrappers that Step 1 could not see before substitution.
-            changed |= crate::profile::time("post_opt.fold_const_post_copy", || {
-                dce_copy::fold_constants_and_switches_with_slices(
-                    body,
-                    &uninit_locals,
-                    &local_names,
-                    &slice_facts.descriptors,
-                )
-            });
+            if !fast_mode {
+                ran_post_fold = true;
+                // Single-write loop copy substitution (`p = obj; q = "field"` -> `obj["field"]`)
+                // can expose dead write-only fields, fresh TypedArray zero-fill loops, and
+                // single-field object wrappers that Step 1 could not see before substitution.
+                changed |= crate::profile::time("post_opt.fold_const_post_copy", || {
+                    dce_copy::fold_constants_and_switches_with_slices(
+                        body,
+                        &uninit_locals,
+                        &local_names,
+                        &slice_facts.descriptors,
+                    )
+                });
+            }
         }
     }
 
@@ -358,7 +366,7 @@ pub(super) fn run_speed_post_opts_with_slice_facts(
         });
         changed |= post_licm_slot_changed;
     }
-    if (slot_deref_changed || hoisted || post_licm_slot_changed) && !ran_post_fold {
+    if !fast_mode && (slot_deref_changed || hoisted || post_licm_slot_changed) && !ran_post_fold {
         changed |= crate::profile::time("post_opt.fold_post_licm", || {
             fold::fold_stmt_list_with_slices(body, &local_names, None, &slice_facts.descriptors)
         });

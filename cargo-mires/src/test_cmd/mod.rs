@@ -284,22 +284,7 @@ fn resolve_test_target_dir(opts: &TestCliOptions) -> Option<PathBuf> {
     if let Some(dir) = env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(dir));
     }
-    let mut cmd = Command::new("cargo");
-    cmd.args(["metadata", "--format-version=1", "--no-deps"]);
-    if let Some(path) = &opts.manifest_path {
-        cmd.arg("--manifest-path").arg(path);
-    }
-    let output = cmd.output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    #[derive(Deserialize)]
-    struct TargetDirOnly {
-        target_directory: PathBuf,
-    }
-    serde_json::from_slice::<TargetDirOnly>(&output.stdout)
-        .ok()
-        .map(|meta| meta.target_directory)
+    metadata::try_load_target_directory(opts.manifest_path.as_deref())
 }
 
 fn compile_mires_tests(
@@ -391,14 +376,30 @@ fn compile_mires_tests(
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
 
-    let cache_target_dir = if env::var_os(crate::build_cmd::ENV_CACHE_DIR).is_none()
-        && env::var_os(crate::build_cmd::ENV_CACHE_DISABLE).as_deref() != Some(OsStr::new("1"))
-    {
+    let needs_cache_dir = env::var_os(crate::build_cmd::ENV_CACHE_DIR).is_none()
+        && env::var_os(crate::build_cmd::ENV_CACHE_DISABLE).as_deref() != Some(OsStr::new("1"));
+    let needs_daemon_dir = cfg!(unix)
+        && !crate::daemon_client::is_daemon_disabled()
+        && env::var_os(crate::daemon_client::ENV_DAEMON_SOCK).is_none_or(|v| v.is_empty());
+    let resolved_target_dir = if needs_cache_dir || needs_daemon_dir {
         resolve_test_target_dir(opts)
     } else {
         None
     };
-    crate::build_cmd::apply_default_cargo_env(&mut cmd, profile, cache_target_dir.as_deref());
+    let cache_target_dir = needs_cache_dir
+        .then_some(resolved_target_dir.as_deref())
+        .flatten();
+    crate::build_cmd::apply_default_cargo_env(&mut cmd, profile, cache_target_dir);
+    if let Some(target_dir) = resolved_target_dir.as_deref() {
+        if let Some(daemon_sock) = crate::daemon_client::ensure_persistent_daemon(
+            target_dir,
+            &toolchain.mires_link_path,
+            &toolchain.mires_link_sha256,
+            opts.verbose,
+        ) {
+            cmd.env(crate::daemon_client::ENV_DAEMON_SOCK, daemon_sock);
+        }
+    }
 
     let output = cmd
         .output()

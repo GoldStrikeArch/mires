@@ -644,7 +644,7 @@ pub(super) fn prepare_inline_runtime(
     }
 }
 
-fn source_may_construct_window_slot(source: &str) -> bool {
+pub(crate) fn source_may_construct_window_slot(source: &str) -> bool {
     if !source.contains("$w") {
         return false;
     }
@@ -709,13 +709,26 @@ fn unit_may_construct_window_slots(
     {
         return true;
     }
+    let mut uncached: Vec<&EmittedItem> = Vec::new();
+    for &item in items {
+        if let Some(facts) = item.lex_facts.as_ref() {
+            if facts.may_construct_window_slots() {
+                return true;
+            }
+        } else {
+            uncached.push(item);
+        }
+    }
+    if uncached.is_empty() {
+        return false;
+    }
     let workers = crate::par::num_threads();
-    if workers <= 1 || items.len() <= 64 {
-        return items
+    if workers <= 1 || uncached.len() <= 64 {
+        return uncached
             .iter()
             .any(|item| source_may_construct_window_slot(&item.js));
     }
-    let chunks = byte_balanced_item_chunks(items, workers);
+    let chunks = byte_balanced_item_chunks(&uncached, workers);
     let found = AtomicBool::new(false);
     crate::par::map(&chunks, |chunk| {
         for &item in *chunk {
@@ -735,7 +748,7 @@ fn unit_may_construct_window_slots(
 /// signed byte view (`byte_sign`, `pod_byte_*`, `byte_slice_ref(p, truthy)`,
 /// `slice_from_parts(p, len, -1 | non-1)`, `thin(p, size, truthy)`, or
 /// `scale_scalar(p, size, kind, truthy)`).
-pub(super) fn source_may_use_signed_byte_views(source: &str) -> bool {
+pub(crate) fn source_may_use_signed_byte_views(source: &str) -> bool {
     if !source.contains(SHIM_NAMESPACE) {
         return false;
     }
@@ -861,13 +874,26 @@ fn unit_may_use_signed_byte_views(
     {
         return true;
     }
+    let mut uncached: Vec<&EmittedItem> = Vec::new();
+    for &item in items {
+        if let Some(facts) = item.lex_facts.as_ref() {
+            if facts.may_use_signed_byte_views() {
+                return true;
+            }
+        } else {
+            uncached.push(item);
+        }
+    }
+    if uncached.is_empty() {
+        return false;
+    }
     let workers = crate::par::num_threads();
-    if workers <= 1 || items.len() <= 64 {
-        return items
+    if workers <= 1 || uncached.len() <= 64 {
+        return uncached
             .iter()
             .any(|item| source_may_use_signed_byte_views(&item.js));
     }
-    let chunks = byte_balanced_item_chunks(items, workers);
+    let chunks = byte_balanced_item_chunks(&uncached, workers);
     let found = AtomicBool::new(false);
     crate::par::map(&chunks, |chunk| {
         for &item in *chunk {
@@ -884,11 +910,26 @@ fn unit_may_use_signed_byte_views(
 }
 
 pub(super) fn items_have_bare_rt_ref(items: &[&EmittedItem], direct: &HashSet<&str>) -> bool {
-    let workers = crate::par::num_threads();
-    if workers <= 1 || items.len() <= 64 {
-        return items.iter().any(|item| has_bare_rt_ref(&item.js, direct));
+    let mut uncached: Vec<&EmittedItem> = Vec::new();
+    for &item in items {
+        if let Some(facts) = item.lex_facts.as_ref() {
+            if facts.has_bare_rt_ref(direct) {
+                return true;
+            }
+        } else {
+            uncached.push(item);
+        }
     }
-    let chunks = byte_balanced_item_chunks(items, workers);
+    if uncached.is_empty() {
+        return false;
+    }
+    let workers = crate::par::num_threads();
+    if workers <= 1 || uncached.len() <= 64 {
+        return uncached
+            .iter()
+            .any(|item| has_bare_rt_ref(&item.js, direct));
+    }
+    let chunks = byte_balanced_item_chunks(&uncached, workers);
     let found = AtomicBool::new(false);
     crate::par::map(&chunks, |chunk| {
         for &item in *chunk {
@@ -995,7 +1036,7 @@ fn is_prop_or_key_window(
 /// Returns `true` if `source` contains any lexical `__rt` identifier that cannot be safely
 /// rewritten as a direct `__rt.<known_direct_member>` read (for example, bare `__rt`, `__rt[k]`,
 /// `__rt?.foo`, `__rt.unknown`, `__rt.foo = ...`, `delete __rt.foo`, or multi-line `__rt\n.foo`).
-pub(super) fn has_bare_rt_ref(source: &str, direct: &HashSet<&str>) -> bool {
+pub(crate) fn has_bare_rt_ref(source: &str, direct: &HashSet<&str>) -> bool {
     if !source.contains("__rt") {
         return false;
     }
@@ -1184,6 +1225,13 @@ fn rewrite_rt_member_calls_from_ref(
     orig: &EmittedItem,
     member_idents: &HashMap<&str, &str>,
 ) -> Option<(String, ItemMap)> {
+    if orig
+        .lex_facts
+        .as_ref()
+        .is_some_and(|f| !f.uses_rt() && f.rt_members.is_empty())
+    {
+        return None;
+    }
     let spans = collect_rt_member_spans(&orig.js, member_idents);
     if spans.is_empty() {
         return None;
@@ -1249,6 +1297,7 @@ fn rewrite_rt_member_calls_in_item(item: &mut EmittedItem, member_idents: &HashM
     if let Some((js, map)) = rewrite_rt_member_calls_from_ref(item, member_idents) {
         item.js = js;
         item.map = map;
+        item.lex_facts = None;
     }
 }
 

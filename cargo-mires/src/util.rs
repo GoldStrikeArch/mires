@@ -265,6 +265,37 @@ pub fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
     }
 }
 
+/// Write `bytes` to `path` atomically via a sibling temporary file and `fs::rename`, creating
+/// parent directories if needed.
+pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    static ATOMIC_SEQ: AtomicU64 = AtomicU64::new(0);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("cache");
+    let tmp = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+    if let Err(err) = fs::write(&tmp, bytes) {
+        if let Err(rm_err) = fs::remove_file(&tmp) {
+            if rm_err.kind() != std::io::ErrorKind::NotFound {
+                return Err(err);
+            }
+        }
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        if let Err(rm_err) = fs::remove_file(&tmp) {
+            if rm_err.kind() != std::io::ErrorKind::NotFound {
+                return Err(err);
+            }
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
 /// Canonicalize `path` when possible and strip any Windows `\\?\` verbatim prefix.
 #[must_use]
 pub fn canonicalize_clean(path: &Path) -> PathBuf {
@@ -337,6 +368,26 @@ mod tests {
 
         drop(base);
         assert!(!base_path.exists());
+    }
+
+    #[test]
+    fn write_file_atomic_creates_parents_and_replaces_existing_file() {
+        let base =
+            TempDirGuard::create_unique(&std::env::temp_dir(), "cargo-mires-atomic").unwrap();
+        let target = base.path().join("nested").join("entry.json");
+        write_file_atomic(&target, b"{\"v\":1}\n").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"{\"v\":1}\n");
+
+        write_file_atomic(&target, b"{\"v\":2}\n").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"{\"v\":2}\n");
+
+        // No leftover `.tmp` files in target parent dir.
+        let entries: Vec<_> = fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["entry.json".to_owned()]);
     }
 
     #[test]

@@ -277,6 +277,209 @@ pub(super) enum AssertPlan {
     LangCall { panic_fn: JsName, loc: LocArg },
 }
 
+/// Range struct shape decomposed for `StrGet` / `StrIndex` under [`StrWireRepr::Bytes`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum StrRangeKind {
+    Full,
+    Bounds,
+    From,
+    To,
+}
+
+/// Resolved `Option<T>` wire-tag metadata (`None` / `Some(field_key)`).
+#[derive(Clone, Debug)]
+pub(super) struct OptionVariants {
+    pub(super) none_idx: VariantIdx,
+    pub(super) some_idx: VariantIdx,
+    pub(super) some_field_key: String,
+}
+
+/// Pre-screened direct byte-string lowering plan for `StandardOperation::is_str()` calls under
+/// [`StrWireRepr::Bytes`], matching `lower/js/call/str_ops/bstr_ops.rs` in unoptimized `dev` mode.
+#[derive(Clone, Debug)]
+pub(super) enum BstrCallPlan {
+    Len,
+    ByteAt,
+    SliceUnchecked,
+    Eq,
+    Helper1(ShimHelper),
+    Helper2(ShimHelper),
+    SearchBool {
+        method: &'static str,
+        pat_is_char: bool,
+    },
+    Find {
+        method: &'static str,
+        pat_is_char: bool,
+        option: OptionVariants,
+    },
+    Cmp,
+    PartialCmp {
+        option: OptionVariants,
+        ordering_ty: TypeId,
+    },
+    Strip {
+        is_prefix: bool,
+        pat_is_char: bool,
+        option: OptionVariants,
+    },
+    SplitOnce {
+        method: &'static str,
+        pat_is_char: bool,
+        option: OptionVariants,
+    },
+    Get {
+        range: StrRangeKind,
+        option: OptionVariants,
+    },
+    Index {
+        range: StrRangeKind,
+    },
+}
+
+/// Classified floating-point intrinsic shared by screening (`mod.rs`) and emission (`cfg.rs`).
+#[derive(Clone, Copy, Debug)]
+pub(super) enum FloatIntrinsic {
+    UnaryMath {
+        method: &'static str,
+        exact: bool,
+        bits: u32,
+    },
+    Exp2 {
+        bits: u32,
+    },
+    Round {
+        bits: u32,
+    },
+    BinaryMath {
+        method: &'static str,
+        bits: u32,
+    },
+    MinMaxNumberNsz {
+        is_min: bool,
+        bits: u32,
+    },
+    Fma {
+        bits: u32,
+    },
+    FastBinOp(&'static str),
+}
+
+/// Maps sysroot `__mires_math_*` runtime names to their ES6 `Math.<method>` name and arity,
+/// matching `lower/js/intrinsics/math.rs::try_lower_math_runtime_call` 1:1.
+pub(super) fn math_runtime_method(name: &str) -> Option<(&'static str, usize)> {
+    Some(match name {
+        "__mires_math_tan" => ("tan", 1),
+        "__mires_math_atan" => ("atan", 1),
+        "__mires_math_atan2" => ("atan2", 2),
+        "__mires_math_asin" => ("asin", 1),
+        "__mires_math_acos" => ("acos", 1),
+        "__mires_math_sinh" => ("sinh", 1),
+        "__mires_math_cosh" => ("cosh", 1),
+        "__mires_math_tanh" => ("tanh", 1),
+        "__mires_math_asinh" => ("asinh", 1),
+        "__mires_math_acosh" => ("acosh", 1),
+        "__mires_math_atanh" => ("atanh", 1),
+        "__mires_math_cbrt" => ("cbrt", 1),
+        "__mires_math_expm1" => ("expm1", 1),
+        "__mires_math_log1p" => ("log1p", 1),
+        "__mires_math_hypot" => ("hypot", 2),
+        _ => return None,
+    })
+}
+
+/// Classifies pure floating-point intrinsics supported directly by `fast_dev`.
+pub(super) fn classify_float_intrinsic(name: &str) -> Option<FloatIntrinsic> {
+    match name {
+        "fadd_fast" | "fadd_algebraic" => return Some(FloatIntrinsic::FastBinOp("+")),
+        "fsub_fast" | "fsub_algebraic" => return Some(FloatIntrinsic::FastBinOp("-")),
+        "fmul_fast" | "fmul_algebraic" => return Some(FloatIntrinsic::FastBinOp("*")),
+        "fdiv_fast" | "fdiv_algebraic" => return Some(FloatIntrinsic::FastBinOp("/")),
+        "frem_fast" | "frem_algebraic" => return Some(FloatIntrinsic::FastBinOp("%")),
+        _ => {}
+    }
+    let (base, bits) = if let Some(b) = name.strip_suffix("f32") {
+        (b, 32u32)
+    } else {
+        let b = name.strip_suffix("f64")?;
+        (b, 64u32)
+    };
+    Some(match base {
+        "fabs" => FloatIntrinsic::UnaryMath {
+            method: "abs",
+            exact: true,
+            bits,
+        },
+        "floor" => FloatIntrinsic::UnaryMath {
+            method: "floor",
+            exact: true,
+            bits,
+        },
+        "ceil" => FloatIntrinsic::UnaryMath {
+            method: "ceil",
+            exact: true,
+            bits,
+        },
+        "trunc" => FloatIntrinsic::UnaryMath {
+            method: "trunc",
+            exact: true,
+            bits,
+        },
+        "sqrt" => FloatIntrinsic::UnaryMath {
+            method: "sqrt",
+            exact: false,
+            bits,
+        },
+        "sin" => FloatIntrinsic::UnaryMath {
+            method: "sin",
+            exact: false,
+            bits,
+        },
+        "cos" => FloatIntrinsic::UnaryMath {
+            method: "cos",
+            exact: false,
+            bits,
+        },
+        "exp" => FloatIntrinsic::UnaryMath {
+            method: "exp",
+            exact: false,
+            bits,
+        },
+        "log" => FloatIntrinsic::UnaryMath {
+            method: "log",
+            exact: false,
+            bits,
+        },
+        "log2" => FloatIntrinsic::UnaryMath {
+            method: "log2",
+            exact: false,
+            bits,
+        },
+        "log10" => FloatIntrinsic::UnaryMath {
+            method: "log10",
+            exact: false,
+            bits,
+        },
+        "exp2" => FloatIntrinsic::Exp2 { bits },
+        "round" => FloatIntrinsic::Round { bits },
+        "minimum" => FloatIntrinsic::BinaryMath {
+            method: "min",
+            bits,
+        },
+        "maximum" => FloatIntrinsic::BinaryMath {
+            method: "max",
+            bits,
+        },
+        "minimum_number_nsz_" => FloatIntrinsic::MinMaxNumberNsz { is_min: true, bits },
+        "maximum_number_nsz_" => FloatIntrinsic::MinMaxNumberNsz {
+            is_min: false,
+            bits,
+        },
+        "fma" | "fmuladd" => FloatIntrinsic::Fma { bits },
+        _ => return None,
+    })
+}
+
 /// Pre-screened per-function lowering plan produced in one linear pass over reachable blocks.
 pub(super) struct Analysis {
     pub(super) reachable: Vec<mires_object::jir::semantic::BlockId>,
@@ -291,6 +494,7 @@ pub(super) struct Analysis {
     pub(super) reserved_names: BTreeSet<String>,
     pub(super) assert_plans: BTreeMap<mires_object::jir::semantic::BlockId, AssertPlan>,
     pub(super) call_loc_plans: BTreeMap<mires_object::jir::semantic::BlockId, LocArg>,
+    pub(super) bstr_call_plans: BTreeMap<mires_object::jir::semantic::BlockId, BstrCallPlan>,
     pub(super) location_keys: Option<LocationKeys>,
 }
 
@@ -818,6 +1022,7 @@ struct Screener<'a> {
     referenced_globals: BTreeSet<String>,
     assert_plans: BTreeMap<mires_object::jir::semantic::BlockId, AssertPlan>,
     call_loc_plans: BTreeMap<mires_object::jir::semantic::BlockId, LocArg>,
+    bstr_call_plans: BTreeMap<mires_object::jir::semantic::BlockId, BstrCallPlan>,
     location_keys: LocationKeysCache,
 }
 
@@ -898,6 +1103,7 @@ fn analyze_and_screen(input: &FastDevInput<'_>, bigint_lits: BigIntLits) -> Opti
         referenced_globals: BTreeSet::new(),
         assert_plans: BTreeMap::new(),
         call_loc_plans: BTreeMap::new(),
+        bstr_call_plans: BTreeMap::new(),
         location_keys: LocationKeysCache::Uncomputed,
     };
 
@@ -921,6 +1127,7 @@ fn analyze_and_screen(input: &FastDevInput<'_>, bigint_lits: BigIntLits) -> Opti
         referenced_globals,
         assert_plans,
         call_loc_plans,
+        bstr_call_plans,
         location_keys,
         ..
     } = screener;
@@ -986,6 +1193,7 @@ fn analyze_and_screen(input: &FastDevInput<'_>, bigint_lits: BigIntLits) -> Opti
         reserved_names,
         assert_plans,
         call_loc_plans,
+        bstr_call_plans,
         location_keys: location_keys.into_option(),
     })
 }
@@ -1092,7 +1300,19 @@ impl Screener<'_> {
                             &mut moved_since_init,
                         )?;
                     }
-                    DropGlue::Dynamic => return None,
+                    DropGlue::Dynamic => {
+                        if !matches!(
+                            table.get(table.peeled(place.ty)).map(|d| &d.kind),
+                            Some(TypeKind::Dynamic { .. })
+                        ) {
+                            return None;
+                        }
+                        self.screen_place(
+                            place,
+                            PlaceAccess::Borrow { mutable: true },
+                            &mut moved_since_init,
+                        )?;
+                    }
                 }
             }
             Terminator::Assert {
@@ -1300,6 +1520,16 @@ fn can_inline_clone(table: &TypeTable, root_ty: TypeId) -> bool {
                     Some(EnumRepr::Wire(WireEnumRepr::Tag { fieldless: false }))
                 ) {
                     return false;
+                }
+                let any_deep = variants.iter().any(|v| {
+                    v.fields
+                        .iter()
+                        .any(|f| !matches!(f.key, FieldKey::Transparent) && table.needs_clone(f.ty))
+                });
+                if !any_deep {
+                    // Shallow tag enums clone via constant-size `Object.assign({}, val)` regardless
+                    // of variant count.
+                    continue;
                 }
                 if variants.len() > MAX_CLONE_VARIANTS {
                     return false;
@@ -2129,7 +2359,9 @@ impl Screener<'_> {
                         let pointee = value::pointee_of(table, operand.ty)?;
                         let pt_peeled = table.peeled(pointee);
                         match &table.get(pt_peeled)?.kind {
-                            TypeKind::Slice(_) | TypeKind::Str => Some(()),
+                            TypeKind::Slice(_) | TypeKind::Str | TypeKind::Dynamic { .. } => {
+                                Some(())
+                            }
                             _ if table.get(pt_peeled)?.layout.is_sized() => Some(()),
                             _ => None,
                         }
@@ -2842,6 +3074,288 @@ fn screen_binary(
     }
 }
 
+fn is_ordering_enum(table: &TypeTable, interns: &Interns, ty: TypeId) -> bool {
+    let peeled = table.peeled(ty);
+    if !matches!(
+        table.enum_repr(peeled),
+        Some(EnumRepr::Wire(
+            WireEnumRepr::Number { .. } | WireEnumRepr::Tag { .. }
+        ))
+    ) {
+        return false;
+    }
+    let variants = value::enum_variants(table, ty);
+    let has = |w: &str| {
+        variants
+            .iter()
+            .any(|v| value::variant_name(interns, v) == w)
+    };
+    has("Less") && has("Equal") && has("Greater")
+}
+
+fn resolve_option_variants(
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+) -> Option<(OptionVariants, TypeId)> {
+    let peeled = table.peeled(ty);
+    if !matches!(
+        table.enum_repr(peeled),
+        Some(EnumRepr::Wire(WireEnumRepr::Tag { fieldless: false }))
+    ) {
+        return None;
+    }
+    let variants = table.variants(peeled);
+    let none_pos = variants
+        .iter()
+        .position(|v| value::variant_name(interns, v) == "None")?;
+    let some_pos = variants
+        .iter()
+        .position(|v| value::variant_name(interns, v) == "Some")?;
+    let none_v = variants.get(none_pos)?;
+    if none_v
+        .fields
+        .iter()
+        .any(|f| !matches!(f.key, FieldKey::Transparent))
+    {
+        return None;
+    }
+    let some_v = variants.get(some_pos)?;
+    let mut payload_fields = some_v
+        .fields
+        .iter()
+        .filter(|f| !matches!(f.key, FieldKey::Transparent));
+    let payload = payload_fields.next()?;
+    if payload_fields.next().is_some() {
+        return None;
+    }
+    let FieldKey::Name(key_id) = payload.key else {
+        return None;
+    };
+    let some_field_key = interns.str(key_id)?.to_owned();
+    Some((
+        OptionVariants {
+            none_idx: VariantIdx(none_pos as u32),
+            some_idx: VariantIdx(some_pos as u32),
+            some_field_key,
+        },
+        payload.ty,
+    ))
+}
+
+fn classify_str_range(table: &TypeTable, interns: &Interns, ty: TypeId) -> Option<StrRangeKind> {
+    let fields = table.struct_fields(table.peeled(ty))?;
+    let mut names: Vec<&str> = Vec::with_capacity(fields.len());
+    for field in fields {
+        let FieldKey::Name(id) = field.key else {
+            return None;
+        };
+        if table.int_info(field.ty).is_none() || table.int_repr(field.ty) != IntRepr::Number {
+            return None;
+        }
+        names.push(interns.str(id)?);
+    }
+    match names.as_slice() {
+        [] => Some(StrRangeKind::Full),
+        ["start", "end"] => Some(StrRangeKind::Bounds),
+        ["start"] => Some(StrRangeKind::From),
+        ["end"] => Some(StrRangeKind::To),
+        _ => None,
+    }
+}
+
+fn classify_bstr_call(
+    table: &TypeTable,
+    interns: &Interns,
+    op: StandardOperation,
+    call: &Call,
+) -> Option<BstrCallPlan> {
+    if call.target.is_none() || !matches!(call.callee, Callee::Direct(_)) {
+        return None;
+    }
+    let is_str = |ty: TypeId| crate::lower::bstr::is_str_pointer(table, ty);
+    let is_num_int =
+        |ty: TypeId| table.int_info(ty).is_some() && table.int_repr(ty) == IntRepr::Number;
+    let args = call.arguments.as_slice();
+    let dest_ty = call.destination.ty;
+
+    match (op, args) {
+        (StandardOperation::StrLen, [s]) if is_str(s.ty) && is_num_int(dest_ty) => {
+            Some(BstrCallPlan::Len)
+        }
+        (StandardOperation::StrByteAt, [s, idx])
+            if is_str(s.ty) && is_num_int(idx.ty) && is_num_int(dest_ty) =>
+        {
+            Some(BstrCallPlan::ByteAt)
+        }
+        (StandardOperation::StrSliceUnchecked, [s, start, end])
+            if is_str(s.ty) && is_num_int(start.ty) && is_num_int(end.ty) && is_str(dest_ty) =>
+        {
+            Some(BstrCallPlan::SliceUnchecked)
+        }
+        (StandardOperation::StrEq, [a, b])
+            if is_str(a.ty) && is_str(b.ty) && value::is_bool(table, dest_ty) =>
+        {
+            Some(BstrCallPlan::Eq)
+        }
+        (StandardOperation::StrEqIgnoreAsciiCase, [a, b])
+            if is_str(a.ty) && is_str(b.ty) && value::is_bool(table, dest_ty) =>
+        {
+            Some(BstrCallPlan::Helper2(ShimHelper::StrEqIgnoreAsciiCase))
+        }
+        (StandardOperation::StrTrim, [s]) if is_str(s.ty) && is_str(dest_ty) => {
+            Some(BstrCallPlan::Helper1(ShimHelper::BstrTrim))
+        }
+        (StandardOperation::StrTrimStart, [s]) if is_str(s.ty) && is_str(dest_ty) => {
+            Some(BstrCallPlan::Helper1(ShimHelper::BstrTrimStart))
+        }
+        (StandardOperation::StrTrimEnd, [s]) if is_str(s.ty) && is_str(dest_ty) => {
+            Some(BstrCallPlan::Helper1(ShimHelper::BstrTrimEnd))
+        }
+        (StandardOperation::StrTrimAscii, [s]) if is_str(s.ty) && is_str(dest_ty) => {
+            Some(BstrCallPlan::Helper1(ShimHelper::StrTrimAscii))
+        }
+        (StandardOperation::StrTrimAsciiStart, [s]) if is_str(s.ty) && is_str(dest_ty) => {
+            Some(BstrCallPlan::Helper1(ShimHelper::StrTrimAsciiStart))
+        }
+        (StandardOperation::StrTrimAsciiEnd, [s]) if is_str(s.ty) && is_str(dest_ty) => {
+            Some(BstrCallPlan::Helper1(ShimHelper::StrTrimAsciiEnd))
+        }
+        (StandardOperation::StrIsAscii, [s]) if is_str(s.ty) && value::is_bool(table, dest_ty) => {
+            Some(BstrCallPlan::Helper1(ShimHelper::BstrIsAscii))
+        }
+        (StandardOperation::SliceIsAscii, [bytes]) if value::is_bool(table, dest_ty) => {
+            let is_byte_slice_ref = matches!(
+                table.get(table.peeled(bytes.ty)).map(|d| &d.kind),
+                Some(TypeKind::Reference {
+                    pointee,
+                    mutable: false,
+                }) if matches!(
+                    table.get(table.peeled(*pointee)).map(|d| &d.kind),
+                    Some(TypeKind::Slice(elem)) if table.byte_element(*elem)
+                )
+            );
+            is_byte_slice_ref.then_some(BstrCallPlan::Helper1(ShimHelper::BytesIsAscii))
+        }
+        (StandardOperation::StrIsCharBoundary, [s, idx])
+            if is_str(s.ty) && is_num_int(idx.ty) && value::is_bool(table, dest_ty) =>
+        {
+            Some(BstrCallPlan::Helper2(ShimHelper::BstrBoundary))
+        }
+        (
+            StandardOperation::StrStartsWith
+            | StandardOperation::StrEndsWith
+            | StandardOperation::StrContains,
+            [s, pat],
+        ) if is_str(s.ty) && value::is_bool(table, dest_ty) => {
+            let pat_is_char = if is_str(pat.ty) {
+                false
+            } else if value::is_char(table, pat.ty) {
+                true
+            } else {
+                return None;
+            };
+            let method = match op {
+                StandardOperation::StrStartsWith => "startsWith",
+                StandardOperation::StrEndsWith => "endsWith",
+                _ => "includes",
+            };
+            Some(BstrCallPlan::SearchBool {
+                method,
+                pat_is_char,
+            })
+        }
+        (StandardOperation::StrFind | StandardOperation::StrRFind, [s, pat]) if is_str(s.ty) => {
+            let pat_is_char = if is_str(pat.ty) {
+                false
+            } else if value::is_char(table, pat.ty) {
+                true
+            } else {
+                return None;
+            };
+            let (option, payload_ty) = resolve_option_variants(table, interns, dest_ty)?;
+            if !is_num_int(payload_ty) {
+                return None;
+            }
+            let method = if op == StandardOperation::StrFind {
+                "indexOf"
+            } else {
+                "lastIndexOf"
+            };
+            Some(BstrCallPlan::Find {
+                method,
+                pat_is_char,
+                option,
+            })
+        }
+        (StandardOperation::StrCmp, [a, b])
+            if is_str(a.ty) && is_str(b.ty) && is_ordering_enum(table, interns, dest_ty) =>
+        {
+            Some(BstrCallPlan::Cmp)
+        }
+        (StandardOperation::StrPartialCmp, [a, b]) if is_str(a.ty) && is_str(b.ty) => {
+            let (option, ordering_ty) = resolve_option_variants(table, interns, dest_ty)?;
+            is_ordering_enum(table, interns, ordering_ty).then_some(BstrCallPlan::PartialCmp {
+                option,
+                ordering_ty,
+            })
+        }
+        (StandardOperation::StrStripPrefix | StandardOperation::StrStripSuffix, [s, pat])
+            if is_str(s.ty) =>
+        {
+            let pat_is_char = if is_str(pat.ty) {
+                false
+            } else if value::is_char(table, pat.ty) {
+                true
+            } else {
+                return None;
+            };
+            let (option, payload_ty) = resolve_option_variants(table, interns, dest_ty)?;
+            is_str(payload_ty).then_some(BstrCallPlan::Strip {
+                is_prefix: op == StandardOperation::StrStripPrefix,
+                pat_is_char,
+                option,
+            })
+        }
+        (StandardOperation::StrSplitOnce | StandardOperation::StrRsplitOnce, [s, pat])
+            if is_str(s.ty) =>
+        {
+            let pat_is_char = if is_str(pat.ty) {
+                false
+            } else if value::is_char(table, pat.ty) {
+                true
+            } else {
+                return None;
+            };
+            let (option, payload_ty) = resolve_option_variants(table, interns, dest_ty)?;
+            let is_str_pair = matches!(
+                table.get(table.peeled(payload_ty)).map(|d| &d.kind),
+                Some(TypeKind::Tuple(elems))
+                    if elems.len() == 2 && is_str(elems[0]) && is_str(elems[1])
+            );
+            is_str_pair.then_some(BstrCallPlan::SplitOnce {
+                method: if op == StandardOperation::StrSplitOnce {
+                    "indexOf"
+                } else {
+                    "lastIndexOf"
+                },
+                pat_is_char,
+                option,
+            })
+        }
+        (StandardOperation::StrGet, [s, range]) if is_str(s.ty) => {
+            let range = classify_str_range(table, interns, range.ty)?;
+            let (option, payload_ty) = resolve_option_variants(table, interns, dest_ty)?;
+            is_str(payload_ty).then_some(BstrCallPlan::Get { range, option })
+        }
+        (StandardOperation::StrIndex, [s, range]) if is_str(s.ty) && is_str(dest_ty) => {
+            let range = classify_str_range(table, interns, range.ty)?;
+            Some(BstrCallPlan::Index { range })
+        }
+        _ => None,
+    }
+}
+
 impl Screener<'_> {
     fn screen_call(
         &mut self,
@@ -2854,8 +3368,41 @@ impl Screener<'_> {
         if call.semantic.is_host() {
             return None;
         }
-        if !input.str_repr.is_fat() && call.semantic.standard().is_some_and(|op| op.is_str()) {
-            return None;
+        if !input.str_repr.is_fat() {
+            if let Some(op) = call.semantic.standard().filter(|op| op.is_str()) {
+                if let Some(plan) = classify_bstr_call(table, input.interns, op, call) {
+                    let loc_arg = if matches!(
+                        plan,
+                        BstrCallPlan::Index { range } if range != StrRangeKind::Full
+                    ) {
+                        let Callee::Direct(direct) = &call.callee else {
+                            return None;
+                        };
+                        let link_name = input.interns.str(direct.link_name)?;
+                        if link_name.is_empty() || host::is_marker_name(link_name) {
+                            return None;
+                        }
+                        self.referenced_globals.insert(link_name.to_owned());
+                        self.resolve_call_loc_arg(call)?
+                    } else {
+                        None
+                    };
+                    self.bstr_call_plans.insert(bb, plan);
+                    for arg in &call.arguments {
+                        self.screen_operand(arg, moved_since_init)?;
+                    }
+                    if call.target.is_some() {
+                        self.screen_place(&call.destination, PlaceAccess::Write, moved_since_init)?;
+                    }
+                    return Some(loc_arg);
+                }
+                if matches!(
+                    op,
+                    StandardOperation::StrByteAt | StandardOperation::StrSliceUnchecked
+                ) {
+                    return None;
+                }
+            }
         }
 
         let mut intrinsic_loc: Option<LocArg> = None;
@@ -2904,9 +3451,22 @@ impl Screener<'_> {
                 let member_name = input.interns.str(*member)?;
                 if member_name.is_empty()
                     || !is_plain_ident(member_name)
-                    || member_name.starts_with("__mires_math_")
                     || member_name == ShimHelper::Dealloc.js_name()
                 {
+                    return None;
+                }
+                if let Some((_, arity)) = math_runtime_method(member_name) {
+                    if call.arguments.len() != arity
+                        || !call
+                            .arguments
+                            .iter()
+                            .all(|a| value::float_bits(table, a.ty).is_some())
+                        || (call.target.is_some()
+                            && value::float_bits(table, call.destination.ty).is_none())
+                    {
+                        return None;
+                    }
+                } else if member_name.starts_with("__mires_math_") {
                     return None;
                 }
                 // `emit_runtime_call` applies host-boundary string conversions (`bstr_in`/`bstr_out`
@@ -2959,6 +3519,7 @@ impl Screener<'_> {
         match name {
             "cold_path"
             | "assume"
+            | "breakpoint"
             | "prefetch_read_data"
             | "prefetch_write_data"
             | "prefetch_read_instruction"
@@ -2976,7 +3537,9 @@ impl Screener<'_> {
                 (call.arguments.len() == 1).then_some(None)
             }
             "select_unpredictable" => (call.arguments.len() == 3).then_some(None),
-            "integer_min" | "integer_max" => {
+            "integer_min" | "integer_max" | "wrapping_add" | "wrapping_sub" | "wrapping_mul"
+            | "unchecked_add" | "unchecked_sub" | "unchecked_mul" | "unchecked_div"
+            | "unchecked_rem" | "exact_div" | "saturating_add" | "saturating_sub" => {
                 if call.arguments.len() != 2 {
                     return None;
                 }
@@ -2984,6 +3547,148 @@ impl Screener<'_> {
                 let b_info = table.int_info(call.arguments[1].ty)?;
                 let d_info = table.int_info(call.destination.ty)?;
                 (a_info == b_info && a_info == d_info).then_some(None)
+            }
+            "disjoint_bitor" => {
+                if call.arguments.len() != 2 {
+                    return None;
+                }
+                if value::is_bool(table, call.arguments[0].ty)
+                    && value::is_bool(table, call.arguments[1].ty)
+                    && value::is_bool(table, call.destination.ty)
+                {
+                    return Some(None);
+                }
+                let a_info = table.int_info(call.arguments[0].ty)?;
+                let b_info = table.int_info(call.arguments[1].ty)?;
+                let d_info = table.int_info(call.destination.ty)?;
+                (a_info == b_info && a_info == d_info).then_some(None)
+            }
+            "unchecked_shl" | "unchecked_shr" => {
+                if call.arguments.len() != 2 {
+                    return None;
+                }
+                let a_info = table.int_info(call.arguments[0].ty)?;
+                let _b_info = table.int_info(call.arguments[1].ty)?;
+                let d_info = table.int_info(call.destination.ty)?;
+                (a_info == d_info).then_some(None)
+            }
+            "add_with_overflow" | "sub_with_overflow" | "mul_with_overflow" => {
+                if call.arguments.len() != 2 {
+                    return None;
+                }
+                let a_info = table.int_info(call.arguments[0].ty)?;
+                let b_info = table.int_info(call.arguments[1].ty)?;
+                if a_info != b_info {
+                    return None;
+                }
+                let Some(TypeKind::Tuple(elems)) = table
+                    .get(table.peeled(call.destination.ty))
+                    .map(|d| &d.kind)
+                else {
+                    return None;
+                };
+                if elems.len() != 2
+                    || table.int_info(elems[0]) != Some(a_info)
+                    || !value::is_bool(table, elems[1])
+                {
+                    return None;
+                }
+                Some(None)
+            }
+            "three_way_compare" => {
+                if call.arguments.len() != 2 {
+                    return None;
+                }
+                let a_ty = call.arguments[0].ty;
+                let b_ty = call.arguments[1].ty;
+                let same_operand = (table.int_info(a_ty).is_some()
+                    && table.int_info(a_ty) == table.int_info(b_ty))
+                    || (value::is_bool(table, a_ty) && value::is_bool(table, b_ty))
+                    || (value::is_char(table, a_ty) && value::is_char(table, b_ty));
+                (same_operand && is_ordering_enum(table, input.interns, call.destination.ty))
+                    .then_some(None)
+            }
+            "rotate_left" | "rotate_right" => {
+                if call.arguments.len() != 2 {
+                    return None;
+                }
+                let a_info = table.int_info(call.arguments[0].ty)?;
+                let _b_info = table.int_info(call.arguments[1].ty)?;
+                let d_info = table.int_info(call.destination.ty)?;
+                (a_info == d_info && table.int_repr(call.arguments[1].ty) == IntRepr::Number)
+                    .then_some(None)
+            }
+            "ctlz" | "ctlz_nonzero" | "cttz" | "cttz_nonzero" | "ctpop" => {
+                if call.arguments.len() != 1 {
+                    return None;
+                }
+                let a_ty = call.arguments[0].ty;
+                let d_ty = call.destination.ty;
+                table.int_info(a_ty)?;
+                table.int_info(d_ty)?;
+                (table.int_repr(a_ty) == IntRepr::Number && table.int_repr(d_ty) == IntRepr::Number)
+                    .then_some(None)
+            }
+            "bswap" | "bitreverse" => {
+                if call.arguments.len() != 1 {
+                    return None;
+                }
+                let a_ty = call.arguments[0].ty;
+                let d_ty = call.destination.ty;
+                let a_info = table.int_info(a_ty)?;
+                let d_info = table.int_info(d_ty)?;
+                (a_info == d_info && table.int_repr(a_ty) == IntRepr::Number).then_some(None)
+            }
+            "ptr_metadata" => {
+                if call.arguments.len() != 1 {
+                    return None;
+                }
+                let pointee = value::pointee_of(table, call.arguments[0].ty)?;
+                let pt_peeled = table.peeled(pointee);
+                match &table.get(pt_peeled)?.kind {
+                    TypeKind::Slice(_) | TypeKind::Str | TypeKind::Dynamic { .. } => Some(None),
+                    _ if table.get(pt_peeled)?.layout.is_sized() => Some(None),
+                    _ => None,
+                }
+            }
+            "arith_offset" => {
+                if call.arguments.len() != 2 {
+                    return None;
+                }
+                let TypeKind::RawPointer { pointee, .. } =
+                    table.get(table.peeled(call.arguments[0].ty))?.kind
+                else {
+                    return None;
+                };
+                let count_ty = call.arguments[1].ty;
+                if table.int_info(count_ty).is_none() || table.int_repr(count_ty) != IntRepr::Number
+                {
+                    return None;
+                }
+                let pt_peeled = table.peeled(pointee);
+                if table.crosses_transparent_union(pointee)
+                    || !table.get(pt_peeled)?.layout.is_sized()
+                    || matches!(
+                        table.get(pt_peeled).map(|d| &d.kind),
+                        Some(TypeKind::Array { .. })
+                    )
+                {
+                    return None;
+                }
+                value::size_of(table, pointee)?;
+                Some(None)
+            }
+            "type_name" => {
+                if !call.arguments.is_empty() {
+                    return None;
+                }
+                let ty = *types.first()?;
+                let name_id = table.get(ty)?.name?;
+                let _ = input.interns.str(name_id)?;
+                if call.target.is_some() && !value::is_const_str_ptr(table, call.destination.ty) {
+                    return None;
+                }
+                Some(None)
             }
             "assert_inhabited" => (!types.is_empty()).then_some(None),
             "size_of" => {
@@ -3032,7 +3737,31 @@ impl Screener<'_> {
                 };
                 Some(Some(loc))
             }
-            _ => None,
+            _ => {
+                let fl = classify_float_intrinsic(name)?;
+                let (arity, req_bits) = match fl {
+                    FloatIntrinsic::UnaryMath { bits, .. }
+                    | FloatIntrinsic::Exp2 { bits }
+                    | FloatIntrinsic::Round { bits } => (1, Some(bits)),
+                    FloatIntrinsic::BinaryMath { bits, .. }
+                    | FloatIntrinsic::MinMaxNumberNsz { bits, .. } => (2, Some(bits)),
+                    FloatIntrinsic::Fma { bits } => (3, Some(bits)),
+                    FloatIntrinsic::FastBinOp(_) => (2, None),
+                };
+                if call.arguments.len() != arity {
+                    return None;
+                }
+                let expected = match req_bits {
+                    Some(b) => b,
+                    None => value::float_bits(table, call.arguments[0].ty)?,
+                };
+                let ok = call
+                    .arguments
+                    .iter()
+                    .all(|a| value::float_bits(table, a.ty) == Some(expected))
+                    && value::float_bits(table, call.destination.ty) == Some(expected);
+                ok.then_some(None)
+            }
         }
     }
 

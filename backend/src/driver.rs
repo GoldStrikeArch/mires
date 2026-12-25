@@ -20,6 +20,7 @@ use rustc_codegen_ssa::back::write::{
 use rustc_codegen_ssa::traits::{ExtraBackendMethods, WriteBackendMethods};
 use rustc_codegen_ssa::{CachedModuleCodegen, CompiledModule, ModuleCodegen, ModuleKind};
 use rustc_data_structures::profiling::SelfProfilerRef;
+use rustc_data_structures::sync::IntoDynSyncSend;
 use rustc_errors::DiagCtxt;
 use rustc_middle::dep_graph::IncrCompSession;
 use rustc_middle::mono::MonoItem;
@@ -30,7 +31,7 @@ use rustc_session::output::OutputType;
 use rustc_session::Session;
 use rustc_span::Symbol;
 
-use crate::cgu::CguCx;
+use crate::cgu::{CguCx, CrateCaches};
 use crate::item::{
     object_identity, Interns, ItemKind, JsItem, JsItemPayload, JsName, Linkage, ObjectIdentity,
     SynthesizedItem, Zombie,
@@ -57,7 +58,11 @@ impl JsModule {
     }
 }
 
-fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> JsModule {
+fn codegen_cgu(
+    tcx: TyCtxt<'_>,
+    cgu_name: Symbol,
+    shared_caches: Option<Arc<CrateCaches>>,
+) -> JsModule {
     let _timer = tcx
         .prof
         .generic_activity_with_arg("codegen cgu", cgu_name.as_str());
@@ -67,15 +72,19 @@ fn codegen_cgu(tcx: TyCtxt<'_>, cgu_name: Symbol) -> JsModule {
     // ends. A zombie is not a diagnostic: it is recorded now and only reported if the link step
     // finds it reachable, which for an rlib never happens. Rendering untrimmed keeps the assertion
     // out of it — the paths in a zombie message should be unambiguous anyway.
-    with_no_trimmed_paths!(codegen_cgu_inner(tcx, cgu_name))
+    with_no_trimmed_paths!(codegen_cgu_inner(tcx, cgu_name, shared_caches))
 }
 
-fn codegen_cgu_inner(tcx: TyCtxt<'_>, cgu_name: Symbol) -> JsModule {
+fn codegen_cgu_inner(
+    tcx: TyCtxt<'_>,
+    cgu_name: Symbol,
+    shared_caches: Option<Arc<CrateCaches>>,
+) -> JsModule {
     let cgu = tcx.codegen_unit(cgu_name);
     let mono_items = cgu.items_in_deterministic_order(tcx);
 
     let crate_name = tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE);
-    let mut cx = CguCx::new(tcx);
+    let mut cx = CguCx::new(tcx, shared_caches);
 
     for (mono_item, _) in mono_items {
         match mono_item {
@@ -333,8 +342,21 @@ fn emit_module(
     })
 }
 
-#[derive(Copy, Clone)]
-pub(crate) struct JsDriver;
+#[derive(Clone)]
+pub(crate) struct JsDriver {
+    caches: IntoDynSyncSend<Option<Arc<CrateCaches>>>,
+}
+
+impl JsDriver {
+    pub(crate) fn new(tcx: TyCtxt<'_>) -> Self {
+        // Share cross-CGU query caches only when incremental dep-graph tracking is off so every
+        // CGU records its own query dependencies faithfully under `-C incremental`.
+        let caches = (!tcx.dep_graph.is_fully_enabled()).then(|| Arc::new(CrateCaches::default()));
+        Self {
+            caches: IntoDynSyncSend(caches),
+        }
+    }
+}
 
 impl ExtraBackendMethods for JsDriver {
     type Module = JsModule;
@@ -363,13 +385,14 @@ impl ExtraBackendMethods for JsDriver {
         _bitcode_needed: bool,
     ) -> (ModuleCodegen<Self::Module>, u64) {
         let start_time = Instant::now();
+        let caches = self.caches.0.clone();
 
         let dep_node = tcx.codegen_unit(cgu_name).codegen_dep_node(tcx);
         let (module, _) = tcx.dep_graph.with_task(
             dep_node,
             tcx,
             || {
-                let js_module = codegen_cgu(tcx, cgu_name);
+                let js_module = codegen_cgu(tcx, cgu_name, caches);
                 ModuleCodegen::new_regular(cgu_name.as_str().to_owned(), js_module)
             },
             Some(rustc_middle::dep_graph::hash_result),

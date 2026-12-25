@@ -176,7 +176,8 @@ pub fn resolve_sysroot_path(req: &SysrootRequest<'_>) -> Result<PathBuf> {
         ToolchainSource::SourceCheckout(checkout_root) => {
             let channel = read_pinned_channel(&checkout_root);
             let dylib_path = checkout_root
-                .join("target/release")
+                .join("target")
+                .join("release")
                 .join(toolchain::current_dylib_filename());
             if !dylib_path.is_file() {
                 return Err(MiresError::Toolchain(format!(
@@ -184,10 +185,11 @@ pub fn resolve_sysroot_path(req: &SysrootRequest<'_>) -> Result<PathBuf> {
                     dylib_path.display()
                 )));
             }
-            let spec_path = checkout_root.join("targets/mires32-unwind.json");
+            let spec_path = checkout_root.join("targets").join("mires32-unwind.json");
             let target = resolve_target(&spec_path, req.panic)?;
             let emit_args = format!("js-profile={}", req.profile.as_str());
-            let dylib_sha256 = cached_sha256_file(&dylib_path, &checkout_root.join("build"))?;
+            let cache_root = checkout_root.join("build");
+            let dylib_sha256 = cached_sha256_file(&dylib_path, &cache_root)?;
             let key = sysroot_build::compute_sysroot_key_with_dylib_sha(
                 &SysrootKeyInput {
                     sources_root: &checkout_root,
@@ -199,8 +201,9 @@ pub fn resolve_sysroot_path(req: &SysrootRequest<'_>) -> Result<PathBuf> {
                     rust_opt_level: req.rust_opt_level,
                 },
                 &dylib_sha256,
+                Some(&cache_root),
             )?;
-            Ok(checkout_root.join("build/sysroots").join(key.as_str()))
+            Ok(cache_root.join("sysroots").join(key.as_str()))
         }
         ToolchainSource::InstalledBundle { root, manifest } => {
             let spec_path = manifest.target_spec.join_onto(&root);
@@ -226,6 +229,7 @@ pub fn resolve_sysroot_path(req: &SysrootRequest<'_>) -> Result<PathBuf> {
                     rust_opt_level: req.rust_opt_level,
                 },
                 &dylib_sha256,
+                Some(&root),
             )?;
             Ok(root.join("sysroots").join(key.as_str()))
         }

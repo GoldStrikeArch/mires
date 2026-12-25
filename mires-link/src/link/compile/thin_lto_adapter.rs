@@ -58,7 +58,11 @@ pub(super) fn run_thin_lto_lane_with_cgu(
     cache_dir: Option<&std::path::Path>,
     cgu_map: &crate::link::partition::CguPartitionMap,
     caches: Option<&crate::daemon::LinkCaches>,
-) -> (LaneRun, bool) {
+) -> (
+    LaneRun,
+    bool,
+    BTreeMap<JsName, crate::link::partition::cache::ItemLexFacts>,
+) {
     use crate::link::thin_lto::stage2::{
         run_thin_lto_with_cgu, ThinLtoItemOutcome, ThinLtoRunInput,
     };
@@ -150,6 +154,7 @@ pub(super) fn run_thin_lto_lane_with_cgu(
     }
 
     let needs_box_sym_non_enum = res.needs_box_sym_non_enum;
+    let lex_facts = res.lex_facts;
     (
         LaneRun {
             outcomes,
@@ -169,6 +174,7 @@ pub(super) fn run_thin_lto_lane_with_cgu(
             react_report: res.react_report,
         },
         needs_box_sym_non_enum,
+        lex_facts,
     )
 }
 
@@ -839,9 +845,14 @@ fn prepare_bstr_ascii_thin_lto(
     ascii
 }
 
+struct ThinLtoPreparedExtra {
+    cached_item: Option<Box<crate::link::partition::cache::CachedItem>>,
+    lex_facts: Option<crate::link::partition::cache::ItemLexFacts>,
+}
+
 struct ThinLtoPreparedCommit {
     commit: PreparedCommit,
-    cached_item: Option<Box<crate::link::partition::cache::CachedItem>>,
+    extra: ThinLtoPreparedExtra,
 }
 
 struct LoweredBatch {
@@ -936,7 +947,7 @@ impl ThinLtoPrepareView<'_> {
         recursive_fns: Option<&HashSet<String>>,
         needs_telemetry: bool,
     ) -> ThinLtoPreparedCommit {
-        use crate::link::partition::cache::{CachedItem, CachedZombie};
+        use crate::link::partition::cache::{CachedItem, CachedZombie, ItemLexFacts};
 
         let LoweredRow {
             name,
@@ -961,10 +972,22 @@ impl ThinLtoPrepareView<'_> {
             .get(&name)
             .and_then(|&g| self.miss_groups[g].abi.plan());
         let item_fat = self.str_region.is_fat(&name, item_abi_plan);
-        let (action, cached_item) = match self.table.get(&name) {
-            None => (CommitAction::Missing, None),
+        let (action, extra) = match self.table.get(&name) {
+            None => (
+                CommitAction::Missing,
+                ThinLtoPreparedExtra {
+                    cached_item: None,
+                    lex_facts: None,
+                },
+            ),
             Some(item) => match lowering_res {
-                Err(decline) => (CommitAction::Declined(decline), None),
+                Err(decline) => (
+                    CommitAction::Declined(decline),
+                    ThinLtoPreparedExtra {
+                        cached_item: None,
+                        lex_facts: None,
+                    },
+                ),
                 Ok(lowered_body) => match prepare_apply(
                     item,
                     lowered_body,
@@ -975,6 +998,8 @@ impl ThinLtoPrepareView<'_> {
                     },
                 ) {
                     Ok(ready) => {
+                        let lex_facts =
+                            ItemLexFacts::compute(name.as_str(), &ready.js, &ready.refs);
                         let cached_item = if self.cache_enabled && self.miss_set.contains(&name) {
                             Some(Box::new(CachedItem {
                                 name: name.clone(),
@@ -989,13 +1014,26 @@ impl ThinLtoPrepareView<'_> {
                                     item.jir.body_ref(),
                                     item.jir.interns(),
                                 ),
+                                lex_facts: lex_facts.clone(),
                             }))
                         } else {
                             None
                         };
-                        (CommitAction::Applied(Box::new(ready)), cached_item)
+                        (
+                            CommitAction::Applied(Box::new(ready)),
+                            ThinLtoPreparedExtra {
+                                cached_item,
+                                lex_facts: Some(lex_facts),
+                            },
+                        )
                     }
-                    Err((message, decline)) => (CommitAction::Refused { message, decline }, None),
+                    Err((message, decline)) => (
+                        CommitAction::Refused { message, decline },
+                        ThinLtoPreparedExtra {
+                            cached_item: None,
+                            lex_facts: None,
+                        },
+                    ),
                 },
             },
         };
@@ -1007,7 +1045,7 @@ impl ThinLtoPrepareView<'_> {
                 js_alloc_json,
                 action,
             },
-            cached_item,
+            extra,
         }
     }
 }
@@ -1017,13 +1055,14 @@ struct ThinLtoCommitSink<'a> {
     all_surviving_clones: &'a BTreeSet<JsName>,
     bigints_by_item: BTreeMap<JsName, Vec<String>>,
     cached_items: BTreeMap<JsName, crate::link::partition::cache::CachedItem>,
+    lex_facts: BTreeMap<JsName, crate::link::partition::cache::ItemLexFacts>,
     outcomes: BTreeMap<JsName, crate::link::thin_lto::stage2::ThinLtoItemOutcome>,
     declined_items: BTreeSet<JsName>,
     item_witnesses: BTreeMap<JsName, (u32, u32)>,
 }
 
 impl CommitSink for ThinLtoCommitSink<'_> {
-    type Extra = Option<Box<crate::link::partition::cache::CachedItem>>;
+    type Extra = ThinLtoPreparedExtra;
 
     fn on_applied(
         &mut self,
@@ -1032,7 +1071,10 @@ impl CommitSink for ThinLtoCommitSink<'_> {
         item: &mut LinkItem,
     ) {
         let applied = ready.install(item);
-        if let Some(mut cached) = meta.extra {
+        if let Some(facts) = meta.extra.lex_facts {
+            self.lex_facts.insert(meta.name.clone(), facts);
+        }
+        if let Some(mut cached) = meta.extra.cached_item {
             cached.bigints = self.bigints_by_item.remove(&meta.name).unwrap_or_default();
             self.cached_items.insert(meta.name.clone(), *cached);
         }
@@ -1390,20 +1432,21 @@ impl<'a> ThinLtoBatchCx<'a> {
                 effects: effects.as_ref(),
             };
             let mut prepared_meta: BTreeMap<JsName, (OptStats, Option<String>)> = BTreeMap::new();
-            let ascii =
-                (whole_program_b1 && opts.is_optimized() && self.str_region.has_non_fat_items())
-                    .then(|| {
-                        crate::profile::time("thin_lto.phase_c.ascii", || {
-                            prepare_bstr_ascii_thin_lto(
-                                &lcx,
-                                &self.miss_groups,
-                                &self.item_to_group,
-                                &mut funcs,
-                                &opt_cx,
-                                &mut prepared_meta,
-                            )
-                        })
-                    });
+            let ascii = (whole_program_b1
+                && PassConfig::from_opts(opts).ascii_analysis()
+                && self.str_region.has_non_fat_items())
+            .then(|| {
+                crate::profile::time("thin_lto.phase_c.ascii", || {
+                    prepare_bstr_ascii_thin_lto(
+                        &lcx,
+                        &self.miss_groups,
+                        &self.item_to_group,
+                        &mut funcs,
+                        &opt_cx,
+                        &mut prepared_meta,
+                    )
+                })
+            });
             let post_dce_out = (whole_program_b1 && opts.is_optimized()).then(|| {
                 crate::profile::time("thin_lto.phase_c.post_dce", || {
                     let can_use_native_string = |name: &JsName| {
@@ -2455,6 +2498,7 @@ impl InstallableBatch {
                 all_surviving_clones: &all_surviving_clones,
                 bigints_by_item,
                 cached_items: BTreeMap::new(),
+                lex_facts: BTreeMap::new(),
                 outcomes: BTreeMap::new(),
                 declined_items: BTreeSet::new(),
                 item_witnesses: BTreeMap::new(),
@@ -2471,9 +2515,7 @@ impl InstallableBatch {
             super::commit::commit_prepared_items_with_post_o_filter(
                 cx.dcx,
                 cx.table,
-                ordered_commits
-                    .into_iter()
-                    .map(|c| (c.commit, c.cached_item)),
+                ordered_commits.into_iter().map(|c| (c.commit, c.extra)),
                 &mut sink,
                 Some(cx.env.opts),
                 |name| unaudited_post_o.contains(name),
@@ -2534,6 +2576,7 @@ impl InstallableBatch {
 
             ThinLtoLowerBatchOutput {
                 cached_items: sink.cached_items,
+                lex_facts: sink.lex_facts,
                 outcomes: sink.outcomes,
                 declined_items: sink.declined_items,
                 synthesized_names,

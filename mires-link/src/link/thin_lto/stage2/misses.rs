@@ -17,7 +17,7 @@ use crate::link::compile::fat_region::FatRegionEnv;
 use crate::link::compile::{
     B1Step, HeapSnapshot, InstalledStrRegion, NativeContainerModes, WithoutReprBodiesMapGuard,
 };
-use crate::link::partition::cache::PartitionCache;
+use crate::link::partition::cache::{PartitionCache, ProgramB1Key};
 use crate::link::partition::{self, PartIdx};
 use crate::lower::bigint::BigIntNames;
 use crate::lower::bstr::FatStrOptCtx;
@@ -41,7 +41,7 @@ use super::abi::{
     PartitionAbiInstallWork, PartitionAbiPlanCtx, PostAbiWindowedCfg, WholeProgramWindowedInput,
 };
 use super::decode::{decode_for_miss_partitions, MissDecodeCtx, MissDecodeSet};
-use super::persist::{persist_clean_miss_partitions, persist_gate, PersistMissCtx};
+use super::persist::{persist_clean_miss_partitions, persist_gate, PersistB1Plan, PersistMissCtx};
 use super::phase_o::{run_miss_partitions_phase_o, PartitionPreAbi, PhaseOConfig};
 use super::{
     materialize_defined_and_live, AbiRewrittenFuncMap, ArrayParamMaps, MissMode, PartitionWork,
@@ -685,7 +685,7 @@ impl<'a> ThinLtoMissRunner<'a> {
     ) -> PostOB1Outputs {
         let strategy = self.miss_mode.strategy();
 
-        let post_o_witnesses_failed = if strategy.runs_whole_program(B1Step::DeadStaticOnce) {
+        let mut post_o_witnesses_failed = if strategy.runs_whole_program(B1Step::DeadStaticOnce) {
             self.run_whole_program_post_o_refresh(work, collected, repr)
         } else {
             0
@@ -697,9 +697,12 @@ impl<'a> ThinLtoMissRunner<'a> {
 
         let (str_region, fat_str_opt) = if strategy.runs_whole_program(B1Step::StrRegion) {
             match self.miss_mode.passes().map(|p| p.str_region) {
-                Some(B1StrRegionPlan::FatRegion) => {
-                    self.run_whole_program_fat_region(work, collected, repr)
-                }
+                Some(B1StrRegionPlan::FatRegion) => self.run_whole_program_fat_region(
+                    work,
+                    collected,
+                    repr,
+                    &mut post_o_witnesses_failed,
+                ),
                 Some(B1StrRegionPlan::HostStrRegion) if !self.plan.fat_str() => (
                     self.run_whole_program_host_str_region(work, collected, repr),
                     FatStrOptCtx::default(),
@@ -1009,6 +1012,11 @@ impl<'a> ThinLtoMissRunner<'a> {
                 .collect()
         };
 
+        let extra_miss_offered_for_persist = if self.miss_mode.is_whole_program() {
+            self.extra_miss_offered.clone()
+        } else {
+            Vec::new()
+        };
         let post_abi_win_cfg = PostAbiWindowedCfg {
             miss_mode: self.miss_mode,
             opts: self.opts,
@@ -1027,7 +1035,7 @@ impl<'a> ThinLtoMissRunner<'a> {
                 part_pre_abi: collected.part_pre_abi,
                 part_abis,
                 part_array_params: post_o.part_array_params,
-                extra_miss_offered: self.extra_miss_offered,
+                extra_miss_offered: std::mem::take(&mut self.extra_miss_offered),
                 extra_pre_abi: collected.extra_pre_abi,
             },
         );
@@ -1192,11 +1200,58 @@ impl<'a> ThinLtoMissRunner<'a> {
         });
 
         Self::record_miss_batch_stats(self.spliced, self.stats, &miss_out);
+        self.finish_miss_batch(
+            persist_batch,
+            miss_out,
+            &part_o_witnesses,
+            &post_o.str_region,
+            work.eff_heap.snapshot,
+            erased_cast_changed,
+            &extra_miss_offered_for_persist,
+        );
+        self.reachable_mut
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal Stage-2 commit/persistence handoff carrying resolved post-O B1 state"
+    )]
+    fn finish_miss_batch(
+        &mut self,
+        persist_batch: Option<persist_gate::PersistableBatch>,
+        miss_out: super::ThinLtoLowerBatchOutput,
+        part_o_witnesses: &BTreeMap<PartIdx, (u32, u32)>,
+        str_region: &InstalledStrRegion,
+        mut snapshot: HeapSnapshot,
+        erased_cast_changed: bool,
+        extra_miss_offered: &[JsName],
+    ) {
+        if str_region.is_fat_partition() {
+            snapshot.heap.set_fat_str(false);
+        }
 
         // Step 3d: Persist clean miss partitions atomically to disk cache.
         if let (Some(cache), Some(batch)) = (self.cache, persist_batch) {
             let mut all_known_synth = std::mem::take(&mut self.spliced.hit_synth_names);
             all_known_synth.extend(miss_out.synthesized_names.iter().cloned());
+            let b1 = self.miss_mode.is_whole_program().then(|| {
+                let b1_key = self.plan.b1_plan.program_key().expect(
+                    "invariant: MissMode::WholeProgramB1 always carries ThinLtoB1Plan::WholeProgram key",
+                );
+                PersistB1Plan {
+                    key: ProgramB1Key::from_hash(b1_key),
+                    str_region,
+                    final_heap: &snapshot.heap,
+                    byte_views: snapshot.byte_views,
+                    react_report: self.stats.react_report.as_ref(),
+                    plain_box_only: snapshot.plain_box_only,
+                    has_int_to_ptr: snapshot.has_int_to_ptr,
+                    erased_cast_changed,
+                    extra_miss_offered,
+                    total_witnesses_recorded: self.stats.witnesses_recorded,
+                    all_bigints: &self.spliced.all_bigints,
+                }
+            });
             persist_clean_miss_partitions(
                 batch,
                 &PersistMissCtx {
@@ -1205,24 +1260,21 @@ impl<'a> ThinLtoMissRunner<'a> {
                     partitions: self.partitions,
                     miss_indices: &self.spliced.miss_indices,
                     miss_out: &miss_out,
-                    part_o_witnesses: &part_o_witnesses,
+                    part_o_witnesses,
                     all_known_synth: &all_known_synth,
+                    b1,
                 },
             );
         }
 
-        let mut final_heap = work.eff_heap.snapshot.heap;
-        if post_o.str_region.is_fat_partition() {
-            final_heap.set_fat_str(false);
-        }
-        self.plan.host_str_mode = post_o.str_region.host_str_mode();
-        self.plan.byte_views = work.eff_heap.snapshot.byte_views;
-        self.plan.heap = final_heap;
+        self.plan.host_str_mode = str_region.host_str_mode();
+        self.plan.byte_views = snapshot.byte_views;
+        self.plan.heap = snapshot.heap;
 
         self.spliced.added_items |= miss_out.added_items;
         self.spliced.any_needs_box_sym_non_enum |= miss_out.any_needs_box_sym_non_enum;
+        self.spliced.lex_facts.extend(miss_out.lex_facts);
         self.spliced.outcomes.extend(miss_out.outcomes);
-        self.reachable_mut
     }
 
     #[expect(
@@ -1739,6 +1791,7 @@ impl ThinLtoMissRunner<'_> {
         work: &mut BuiltMissWork,
         collected: &mut PhaseOCollected,
         repr: &mut ReprOutcome,
+        post_o_witnesses_failed: &mut u32,
     ) -> (InstalledStrRegion, FatStrOptCtx) {
         let part_pre_abi = &mut collected.part_pre_abi;
         let extra_pre_abi = &mut collected.extra_pre_abi;
@@ -1793,6 +1846,8 @@ impl ThinLtoMissRunner<'_> {
                         );
                         self.stats.witnesses_recorded += u64::from(pruned.witnesses_recorded);
                         self.stats.witnesses_failed += u64::from(pruned.witnesses_failed);
+                        *post_o_witnesses_failed =
+                            post_o_witnesses_failed.saturating_add(pruned.witnesses_failed);
                     }
                     work.eff_heap.refresh_from_funcs(
                         self.table,

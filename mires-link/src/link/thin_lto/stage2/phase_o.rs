@@ -232,7 +232,7 @@ impl PartitionPhaseOState {
         let run_devirt = passes.devirt();
         let run_dce = passes.ssa_dce();
 
-        let max_rounds = if env.opts.is_optimized() && run_inline {
+        let max_rounds = if env.opts.is_optimized() && run_inline && passes.multi_round_inline() {
             2
         } else {
             1
@@ -374,6 +374,110 @@ impl PartitionPhaseOState {
     }
 }
 
+/// Minimum block weight and function count required before a straggler partition is peeled out of
+/// the outer partition wave to run with full inner worker-pool parallelism.
+const STRAGGLER_MIN_BLOCKS: usize = 64;
+const STRAGGLER_MIN_FNS: usize = 4;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct PartitionLoad {
+    pub(super) weight: usize,
+    pub(super) fn_count: usize,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct StragglerSchedule {
+    /// Original slot indices peeled to run sequentially at top level (so nested `crate::par::map`
+    /// saturates all worker cores instead of serializing under `IN_POOL`).
+    pub(super) top_level: Vec<usize>,
+    /// Original slot indices to run concurrently in one outer `crate::par::map` wave, sorted
+    /// heaviest-first (empty or length >= 2).
+    pub(super) outer_wave: Vec<usize>,
+}
+
+/// Deterministically splits partitions between top-level execution (unlocking inner
+/// `crate::par::map` parallelism for dominant stragglers) and one balanced outer
+/// `crate::par::map` wave.
+pub(super) fn plan_straggler_schedule(
+    loads: &[PartitionLoad],
+    workers: usize,
+) -> StragglerSchedule {
+    let n = loads.len();
+    if n <= 1 || workers <= 1 {
+        return StragglerSchedule {
+            top_level: (0..n).collect(),
+            outer_wave: Vec::new(),
+        };
+    }
+
+    let mut ordered: Vec<(usize, PartitionLoad)> = loads.iter().copied().enumerate().collect();
+    ordered.sort_by(|a, b| b.1.weight.cmp(&a.1.weight).then_with(|| a.0.cmp(&b.0)));
+
+    let mut remaining_total_weight: usize = ordered.iter().map(|(_, load)| load.weight).sum();
+    let mut split = 0usize;
+    while n - split > 1 {
+        let (_, top) = ordered[split];
+        if top.weight < STRAGGLER_MIN_BLOCKS || top.fn_count < STRAGGLER_MIN_FNS {
+            break;
+        }
+        // Peel when this single partition exceeds 1.5x the ideal per-core share of remaining work
+        // (`top_weight > 1.5 * remaining_total_weight / workers`), which would otherwise stall
+        // sibling cores while running single-threaded inside an outer `crate::par::map` wave.
+        let exceeds_share =
+            (top.weight as u128) * (workers as u128) * 2 > (remaining_total_weight as u128) * 3;
+        if !exceeds_share {
+            break;
+        }
+        remaining_total_weight -= top.weight;
+        split += 1;
+    }
+
+    if n - split == 1 {
+        // A single remaining partition also runs at top level so its inner pool uses all cores.
+        split = n;
+    }
+
+    let top_level = ordered[..split].iter().map(|&(pos, _)| pos).collect();
+    let outer_wave = ordered[split..].iter().map(|&(pos, _)| pos).collect();
+    StragglerSchedule {
+        top_level,
+        outer_wave,
+    }
+}
+
+/// Runs independent per-partition tasks using two-tier straggler-aware parallelism and returns
+/// results in exact original `0..loads.len()` slot order.
+pub(super) fn run_partition_tasks<R: Send>(
+    loads: &[PartitionLoad],
+    run_one: impl Fn(usize) -> R + Sync,
+) -> Vec<R> {
+    let n = loads.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let workers = crate::par::num_threads();
+    if n == 1 || workers <= 1 {
+        return (0..n).map(run_one).collect();
+    }
+
+    let schedule = plan_straggler_schedule(loads, workers);
+    let mut slots: Vec<Option<R>> = (0..n).map(|_| None).collect();
+    for pos in schedule.top_level {
+        slots[pos] = Some(run_one(pos));
+    }
+    if !schedule.outer_wave.is_empty() {
+        let wave_results: Vec<(usize, R)> =
+            crate::par::map(&schedule.outer_wave, |&pos| (pos, run_one(pos)));
+        for (pos, res) in wave_results {
+            slots[pos] = Some(res);
+        }
+    }
+    slots
+        .into_iter()
+        .map(|slot| slot.expect("invariant: every partition slot populated"))
+        .collect()
+}
+
 pub(super) fn run_miss_partitions_phase_o(
     partitions: &IndexVec<PartIdx, PartitionWork>,
     miss_indices: &[PartIdx],
@@ -382,40 +486,27 @@ pub(super) fn run_miss_partitions_phase_o(
     if miss_indices.is_empty() {
         return Vec::new();
     }
-    // Single-miss warm edit: run directly on the caller thread so `opt::inline`'s internal DAG
-    // worker pool can saturate all cores inside that single partition.
-    if miss_indices.len() == 1 || crate::par::num_threads() <= 1 {
-        return miss_indices
-            .iter()
-            .map(|&part_idx| run_one_partition_phase_o(part_idx, &partitions[part_idx], cfg))
-            .collect();
-    }
-
-    // Multi-partition cold/broad rebuild: sort heaviest-first (LPT) across partitions so
-    // work-stealing avoids tail-straggler stalls while preserving exact deterministic output.
-    let mut ordered: Vec<(PartIdx, usize)> = miss_indices
+    let loads: Vec<PartitionLoad> = miss_indices
         .iter()
         .map(|&part_idx| {
-            let weight: usize = partitions[part_idx]
-                .offered_items
-                .iter()
-                .map(|name| {
-                    cfg.built_funcs
-                        .get(name)
-                        .and_then(|res| res.as_ref().ok())
-                        .map_or(1, |f| f.blocks.len())
-                })
-                .sum();
-            (part_idx, weight)
+            let mut weight = 0usize;
+            let mut fn_count = 0usize;
+            for name in &partitions[part_idx].offered_items {
+                if cfg.skip_repr_bodies.contains(name) {
+                    continue;
+                }
+                if let Some(Ok(func)) = cfg.built_funcs.get(name) {
+                    weight += func.blocks.len();
+                    fn_count += 1;
+                }
+            }
+            PartitionLoad { weight, fn_count }
         })
         .collect();
-    ordered.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-    let mut results = crate::par::map(&ordered, |&(part_idx, _)| {
+    run_partition_tasks(&loads, |pos| {
+        let part_idx = miss_indices[pos];
         run_one_partition_phase_o(part_idx, &partitions[part_idx], cfg)
-    });
-    results.sort_by_key(|r| r.part_idx);
-    results
+    })
 }
 
 fn run_one_partition_phase_o(
@@ -754,7 +845,7 @@ pub(super) fn run_partition_prune_invoke(
                 optimization: Default::default(),
                 allocator_provider: AllocatorProvider::Unknown,
                 jir: LinkJir::Decoded {
-                    summary: Box::new(summary),
+                    summary: std::sync::Arc::new(summary),
                     object: None,
                     linked_interns: None,
                     body: Box::new(body),
@@ -1157,6 +1248,11 @@ fn run_partition_inline(
     let part_summaries = &mut state.summaries;
     let empty_renames: BTreeMap<String, String> = BTreeMap::new();
     let opts = env.opts;
+    let max_inline_rounds = if PassConfig::from_opts(opts).multi_round_inline() {
+        MAX_INLINE_ROUNDS
+    } else {
+        1
+    };
     let has_inline_imports = !slice.inline_imports.is_empty();
 
     let (mut graph, mut sizes, mut own_refs, mut seen_import_calls) = {
@@ -1207,7 +1303,7 @@ fn run_partition_inline(
     let mut eligible = own_fn_set.clone();
     let mut total_stats = InlineStats::default();
 
-    for round in 0..MAX_INLINE_ROUNDS {
+    for round in 0..max_inline_rounds {
         let (mut round_stats, new_interns, owned_origins, owned_summaries) = {
             let sole = |callee: &JsName, caller: &JsName| -> bool {
                 (slice.local_only_callees.contains(callee)
@@ -1315,7 +1411,7 @@ fn run_partition_inline(
         let applied = round_stats.applied;
         let recheck = std::mem::take(&mut round_stats.recheck_next_round);
         let mut measurements = std::mem::take(&mut round_stats.measurements);
-        let can_continue = round + 1 < MAX_INLINE_ROUNDS
+        let can_continue = round + 1 < max_inline_rounds
             && applied > 0
             && !recheck.is_empty()
             && has_inline_imports;
@@ -1413,4 +1509,118 @@ fn run_partition_inline(
     }
 
     total_stats
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load(weight: usize, fn_count: usize) -> PartitionLoad {
+        PartitionLoad { weight, fn_count }
+    }
+
+    #[test]
+    fn straggler_schedule_handles_single_and_single_thread_cases() {
+        assert_eq!(
+            plan_straggler_schedule(&[], 8),
+            StragglerSchedule {
+                top_level: Vec::new(),
+                outer_wave: Vec::new(),
+            }
+        );
+        assert_eq!(
+            plan_straggler_schedule(&[load(500, 20)], 8),
+            StragglerSchedule {
+                top_level: vec![0],
+                outer_wave: Vec::new(),
+            }
+        );
+        assert_eq!(
+            plan_straggler_schedule(&[load(500, 20), load(10, 2), load(10, 2)], 1),
+            StragglerSchedule {
+                top_level: vec![0, 1, 2],
+                outer_wave: Vec::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn straggler_schedule_peels_dominant_heavy_partition_and_keeps_balanced_wave() {
+        // 1 giant app partition (slot 2) + 5 tiny stdlib partitions on 10 cores.
+        let loads = vec![
+            load(12, 3),
+            load(20, 4),
+            load(5_000, 120),
+            load(15, 2),
+            load(20, 4),
+            load(8, 1),
+        ];
+        let sched = plan_straggler_schedule(&loads, 10);
+        assert_eq!(sched.top_level, vec![2]);
+        // Remaining 5 tiny partitions stay in outer_wave sorted descending by weight, deterministic
+        // ascending slot tie-break (`1` before `4` at weight 20).
+        assert_eq!(sched.outer_wave, vec![1, 4, 3, 0, 5]);
+    }
+
+    #[test]
+    fn straggler_schedule_keeps_balanced_heavy_partitions_in_outer_wave() {
+        // 10 equal heavy partitions on 10 cores: each is 1.0x share (< 1.5x), so none are peeled.
+        let loads = vec![load(200, 25); 10];
+        let sched = plan_straggler_schedule(&loads, 10);
+        assert!(sched.top_level.is_empty());
+        assert_eq!(sched.outer_wave, (0..10).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn straggler_schedule_does_not_peel_low_fn_count_or_small_block_partitions() {
+        // Giant single-function partition cannot benefit from inner function-level parallelism.
+        let loads = vec![load(5_000, 1), load(30, 5), load(30, 5)];
+        let sched = plan_straggler_schedule(&loads, 8);
+        assert!(sched.top_level.is_empty());
+        assert_eq!(sched.outer_wave, vec![0, 1, 2]);
+
+        // Below STRAGGLER_MIN_BLOCKS (64): stays in outer_wave.
+        let small = vec![load(60, 10), load(5, 2), load(5, 2)];
+        let sched_small = plan_straggler_schedule(&small, 8);
+        assert!(sched_small.top_level.is_empty());
+        assert_eq!(sched_small.outer_wave, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn straggler_schedule_promotes_sole_remainder_to_top_level() {
+        // 2 partitions where slot 1 is peeled: slot 0 is the sole remainder and also runs at top
+        // level so its inner `par::map` can saturate all cores too.
+        let loads = vec![load(100, 10), load(2_000, 50)];
+        let sched = plan_straggler_schedule(&loads, 8);
+        assert_eq!(sched.top_level, vec![1, 0]);
+        assert!(sched.outer_wave.is_empty());
+    }
+
+    #[test]
+    fn run_partition_tasks_matches_sequential_slot_order_across_shapes() {
+        let shapes = vec![
+            vec![],
+            vec![load(500, 20)],
+            vec![load(12, 3), load(5_000, 120), load(20, 4), load(15, 2)],
+            vec![load(200, 25); 10],
+            vec![load(2_000, 50), load(1_500, 40), load(10, 2), load(10, 2)],
+        ];
+        for loads in shapes {
+            let expected: Vec<(usize, usize)> = loads
+                .iter()
+                .enumerate()
+                .map(|(pos, l)| {
+                    let inner: Vec<usize> = (0..l.fn_count).map(|i| pos * 1000 + i).collect();
+                    let sum: usize = inner.iter().map(|&x| x * 3 + 1).sum();
+                    (pos, sum)
+                })
+                .collect();
+            let got = run_partition_tasks(&loads, |pos| {
+                let inner: Vec<usize> = (0..loads[pos].fn_count).map(|i| pos * 1000 + i).collect();
+                let mapped = crate::par::map(&inner, |&x| x * 3 + 1);
+                (pos, mapped.into_iter().sum::<usize>())
+            });
+            assert_eq!(got, expected);
+        }
+    }
 }

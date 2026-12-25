@@ -1547,6 +1547,7 @@ fn accept_cached_partition_rejects_witness_failures_declines_and_mismatches() {
             bigints: Vec::new(),
             refs_changed: false,
             needs_box_sym_non_enum: false,
+            lex_facts: cache::ItemLexFacts::default(),
         }],
         uses_js_panic_error: false,
         has_non_std_str_prov_sink: false,

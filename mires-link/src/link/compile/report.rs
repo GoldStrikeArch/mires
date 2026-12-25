@@ -13,6 +13,7 @@ use mires_object::ident::push_json_string as push_string;
 pub(crate) struct LaneOutput {
     pub(crate) lane_run: LaneRun,
     pub(crate) box_sym_prescan: crate::link::BoxSymPrescan,
+    pub(crate) lex_facts: BTreeMap<JsName, crate::link::partition::cache::ItemLexFacts>,
 }
 
 /// The schema of the `jir_lane` telemetry payload embedded in `js-opt-report`.

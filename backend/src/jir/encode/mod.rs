@@ -158,11 +158,7 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
     }
 
     fn direct_item(&mut self, instance: Instance<'tcx>) -> DirectItemRef {
-        let name = self.types.namer.fn_name(instance);
-        DirectItemRef {
-            item: item_id(self.tcx(), instance),
-            link_name: self.types.str(name.as_str()),
-        }
+        self.types.direct_item(instance)
     }
 
     /// Normalizes an already-monomorphized type and interns its descriptor.
@@ -369,6 +365,10 @@ struct FnEncoder<'a, 'tcx> {
     core: EncodeCore<'a, 'tcx>,
     instance: Instance<'tcx>,
     mir: &'a rustc_mir::Body<'tcx>,
+    /// Pre-interned [`TypeId`] for each MIR local in `0..local_count`, avoiding repeated
+    /// monomorphization + `type_id_hash` queries on unprojected `Place`s and `Copy`/`Move`
+    /// `Operand`s.
+    local_tys: Vec<TypeId>,
 }
 
 impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
@@ -386,6 +386,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
             core: EncodeCore::new(types, path, root),
             instance,
             mir,
+            local_tys: Vec::new(),
         }
     }
 

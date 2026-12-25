@@ -144,6 +144,11 @@ impl CguPartitionMap {
             .get(&object_section_fingerprint(object))
             .copied()
     }
+
+    pub(crate) fn extend_from(&mut self, other: &Self) {
+        self.by_obj_fp
+            .extend(other.by_obj_fp.iter().map(|(&k, &v)| (k, v)));
+    }
 }
 
 /// Content-derived fingerprint of an [`Object`]'s section table (`(SectionId, checksum)` pairs).
@@ -232,6 +237,7 @@ pub(crate) enum BaselineItemOutcome {
 #[derive(Clone, Debug)]
 pub(crate) struct BaselineRunResult {
     pub(crate) outcomes: BTreeMap<JsName, BaselineItemOutcome>,
+    pub(crate) lex_facts: BTreeMap<JsName, cache::ItemLexFacts>,
     pub(crate) added_items: bool,
     pub(crate) fat_str: bool,
 }

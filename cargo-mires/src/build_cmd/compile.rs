@@ -142,6 +142,14 @@ pub(super) fn run_cargo_rustc(
         .as_deref()
         .unwrap_or(&ctx.target_directory);
     apply_default_cargo_env(&mut cmd, profile, Some(target_dir));
+    if let Some(daemon_sock) = crate::daemon_client::ensure_persistent_daemon(
+        target_dir,
+        &toolchain.mires_link_path,
+        &toolchain.mires_link_sha256,
+        plan.verbose,
+    ) {
+        cmd.env(crate::daemon_client::ENV_DAEMON_SOCK, daemon_sock);
+    }
 
     let output = cmd
         .output()

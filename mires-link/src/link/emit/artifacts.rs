@@ -242,9 +242,18 @@ fn build_program_metadata(
         exports.insert("main".to_owned());
     }
     let mut dynamic_imports = BTreeSet::new();
+    let dyn_candidates: Vec<&EmittedItem> = renamed_refs
+        .iter()
+        .copied()
+        .filter(|item| {
+            item.lex_facts
+                .as_ref()
+                .is_none_or(|facts| facts.has_rel_dyn_imports())
+        })
+        .collect();
     let workers = crate::par::num_threads();
-    if renamed_refs.len() > 256 && workers > 1 {
-        let chunks = byte_balanced_item_chunks(renamed_refs, workers);
+    if dyn_candidates.len() > 256 && workers > 1 {
+        let chunks = byte_balanced_item_chunks(&dyn_candidates, workers);
         let partials: Vec<BTreeSet<String>> = crate::par::map(&chunks, |chunk| {
             let mut local = BTreeSet::new();
             for &item in *chunk {
@@ -256,7 +265,7 @@ fn build_program_metadata(
             dynamic_imports.extend(partial);
         }
     } else {
-        for item in renamed_refs {
+        for item in dyn_candidates {
             collect_dynamic_relative_imports_into(&item.js, &mut dynamic_imports);
         }
     }

@@ -30,13 +30,13 @@ mires-marker-abi = { path = "../mires-marker-abi" }
 postcard.workspace = true
 # Named serde wire schemas for partition caches and daemon IPC frames.
 serde.workspace = true
-# Reading the `ar` archives rustc packs rlibs into.
-object = { workspace = true, features = ["read", "std", "archive"] }
 # Turning the JIR-R control flow graph into loops and branches (`lower/structure.rs`).
 structurizer = { path = "../structurizer" }
 
 [dev-dependencies]
 mires-interp = { path = "../mires-interp" }
+# Used by `examples/jir-census.rs` to inspect `ar` archives.
+object = { workspace = true, features = ["read", "std", "archive"] }
 serde_json.workspace = true
 sha2.workspace = true
 # The JavaScript the tests check runs in reused node workers (MIRES_TEST_NODE=spawn: one node each).

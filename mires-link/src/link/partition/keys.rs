@@ -82,6 +82,13 @@ pub(crate) fn opts_hash_with_env(opts: &Opts, env: &crate::env::LinkEnv) -> Hash
     let link_bytes = postcard::to_allocvec(&link_tuple)
         .expect("postcard serialization of lowering opts is infallible");
     hash_bytes(&mut hasher, &link_bytes);
+    let mut roots: Vec<&str> = opts.roots().iter().map(String::as_str).collect();
+    roots.sort_unstable();
+    roots.dedup();
+    hasher.write(&(roots.len() as u64).to_le_bytes());
+    for root in roots {
+        hash_bytes(&mut hasher, root.as_bytes());
+    }
     PassConfig::from_opts(opts).hash_env_into(&mut hasher);
     env.hash_codegen_into(&mut hasher);
     hasher.finish()

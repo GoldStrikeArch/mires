@@ -373,22 +373,22 @@ fn record_cell_counts(
 pub(super) struct DefLoc(u64);
 
 impl DefLoc {
-    const NONE: Self = Self(u64::MAX);
+    pub(super) const NONE: Self = Self(u64::MAX);
 
     #[inline]
-    fn from_pair(block: RBlockId, idx: usize) -> Option<Self> {
+    pub(super) fn from_pair(block: RBlockId, idx: usize) -> Option<Self> {
         let idx = u32::try_from(idx).ok()?;
         let packed = (u64::from(block.0) << 32) | u64::from(idx);
         (packed != u64::MAX).then_some(Self(packed))
     }
 
     #[inline]
-    fn get(self) -> Option<(RBlockId, usize)> {
+    pub(super) fn get(self) -> Option<(RBlockId, usize)> {
         (self.0 != u64::MAX).then_some((RBlockId((self.0 >> 32) as u32), (self.0 as u32) as usize))
     }
 
     #[inline]
-    const fn is_some(self) -> bool {
+    pub(super) const fn is_some(self) -> bool {
         self.0 != u64::MAX
     }
 }
@@ -429,7 +429,7 @@ fn scan_dead_ops_inputs(
     interns: Option<&Interns>,
     has_cells: bool,
     scratch: &mut DceScratch,
-) -> (usize, usize) {
+) -> (usize, usize, bool) {
     let n_values = func.values.len();
     let n_cells = func.cells.len();
 
@@ -460,6 +460,7 @@ fn scan_dead_ops_inputs(
 
     let mut seen_defs = 0usize;
     let mut total_plain_ops = 0usize;
+    let mut has_opt_native_map_result = false;
 
     for (block_id, block) in func.blocks.iter_enumerated() {
         for &param in &block.params {
@@ -514,6 +515,11 @@ fn scan_dead_ops_inputs(
                         if *slot == 0 {
                             *slot = 1;
                             seen_defs += 1;
+                        }
+                    }
+                    if let OpKind::NativeMap(m) = &op.kind {
+                        if m.action.produces_value().is_none() {
+                            has_opt_native_map_result = true;
                         }
                     }
                     if is_deletable_value_op(func, table, &op.kind, result, pure_call, interns) {
@@ -603,7 +609,7 @@ fn scan_dead_ops_inputs(
             }
         }
     }
-    (seen_defs, total_plain_ops)
+    (seen_defs, total_plain_ops, has_opt_native_map_result)
 }
 
 /// Clears unused results on optional-result mutating `OpKind::NativeMap` ops (`Insert`,
@@ -785,11 +791,12 @@ pub(super) fn remove_dead_ops(
 ) -> DeadOpsOutcome {
     let n_values = func.values.len();
     let has_cells = !func.cells.is_empty();
-    let (seen_defs, total_plain_ops) =
+    let (seen_defs, total_plain_ops, has_opt_native_map_result) =
         scan_dead_ops_inputs(func, table, pure_call, interns, has_cells, scratch);
 
     if scratch.initial_dead.is_empty() {
-        let cleared_results = clear_unused_native_map_results(func, &scratch.val_uses);
+        let cleared_results =
+            has_opt_native_map_result && clear_unused_native_map_results(func, &scratch.val_uses);
         return DeadOpsOutcome {
             changed: cleared_results,
             all_values_alive: !cleared_results && seen_defs == n_values,
@@ -813,7 +820,9 @@ pub(super) fn remove_dead_ops(
             keep
         });
     }
-    let _ = clear_unused_native_map_results(func, &scratch.val_uses);
+    if has_opt_native_map_result {
+        let _ = clear_unused_native_map_results(func, &scratch.val_uses);
+    }
     DeadOpsOutcome {
         changed: true,
         all_values_alive: false,

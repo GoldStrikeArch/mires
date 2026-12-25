@@ -18,6 +18,9 @@
 //!   `(fat_str, string_provenance_observed)` verdict.
 //! - `strprov/<context_key>.witness`: bounded MRU list of minimal monotonic `fat_str = true`
 //!   partition witnesses reusable across unrelated edits.
+//! - `b1/<b1_key>.b1`: whole-program B1 metadata sidecar gating atomic all-or-nothing Stage-2
+//!   cache restoration when speculative string regions (`HostUtf16Whole`, `HostUtf16Partition`,
+//!   `PartitionedFat`) or whole-program B1 passes are active.
 //!
 //! Every file carries a fixed 44-byte envelope (`magic | schema | key | Hash128(payload)`) and is
 //! written atomically through a staging file protected by an RAII rollback guard. Any truncation,
@@ -79,6 +82,23 @@ define_cache_key!(
     /// Stage-2 full lowered partition key (`parts/<key>.part`).
     FullKey
 );
+impl FullKey {
+    /// Mixes a resolved whole-program [`crate::link::compile::InstalledStrRegion`] digest into
+    /// this partition's Stage-2 key so speculative string-region `.part` artifacts are
+    /// domain-separated from uniform-region entries and from different string partitions.
+    #[inline]
+    pub(crate) fn with_str_region_digest(self, digest: Hash128) -> Self {
+        let mut hasher = Hasher128::new();
+        hasher.write(b"mires.part.full_key.str_region.v1\0");
+        hasher.write(&self.0.to_bytes());
+        hasher.write(&digest.to_bytes());
+        Self(hasher.finish())
+    }
+}
+define_cache_key!(
+    /// Stage-2 whole-program B1 metadata sidecar key (`b1/<key>.b1`).
+    ProgramB1Key
+);
 define_cache_key!(
     /// Stage-1a representation-facts key (`repr/<key>.repr`).
     ReprFactsKey
@@ -110,7 +130,7 @@ define_cache_key!(
     StrProvWitnessKey
 );
 
-pub(crate) const PARTITION_CACHE_SCHEMA: u32 = 14;
+pub(crate) const PARTITION_CACHE_SCHEMA: u32 = 18;
 
 pub(crate) const MAX_STRPROV_WITNESSES: usize = 16;
 
@@ -123,6 +143,7 @@ const ISO_MAGIC: [u8; 8] = *b"MRSHISO\0";
 const HINT_MAGIC: [u8; 8] = *b"MRSHINT\0";
 const STATE_MAGIC: [u8; 8] = *b"MRSSTPV\0";
 const WITNESS_MAGIC: [u8; 8] = *b"MRSWITN\0";
+const B1_META_MAGIC: [u8; 8] = *b"MRSB1M\0\0";
 const ENVELOPE_LEN: usize = 8 + 4 + 16 + 16;
 
 /// Stable process-cached digest tying cache entries to this exact `mires-link` binary and wire
@@ -177,6 +198,361 @@ impl From<CachedZombie> for Zombie {
     }
 }
 
+/// Compact lexical boolean flags stored inside [`ItemLexFacts`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct CachedLexFactsFlags(u8);
+
+impl CachedLexFactsFlags {
+    pub(crate) const EMPTY: Self = Self(0);
+    pub(crate) const USES_RT: u8 = 1 << 0;
+    pub(crate) const MAY_CONSTRUCT_WINDOW_SLOTS: u8 = 1 << 1;
+    pub(crate) const MAY_USE_SIGNED_BYTE_VIEWS: u8 = 1 << 2;
+    pub(crate) const HAS_COMPLEX_RT_REF: u8 = 1 << 3;
+    pub(crate) const ALREADY_EXPORTS_SELF: u8 = 1 << 4;
+    pub(crate) const HAS_REL_DYN_IMPORTS: u8 = 1 << 5;
+    pub(crate) const IS_HOISTED_FN_DECL: u8 = 1 << 6;
+    const KNOWN_MASK: u8 = Self::USES_RT
+        | Self::MAY_CONSTRUCT_WINDOW_SLOTS
+        | Self::MAY_USE_SIGNED_BYTE_VIEWS
+        | Self::HAS_COMPLEX_RT_REF
+        | Self::ALREADY_EXPORTS_SELF
+        | Self::HAS_REL_DYN_IMPORTS
+        | Self::IS_HOISTED_FN_DECL;
+
+    #[inline]
+    pub(crate) const fn has_unknown_bits(self) -> bool {
+        (self.0 & !Self::KNOWN_MASK) != 0
+    }
+
+    #[inline]
+    pub(crate) const fn contains(self, bit: u8) -> bool {
+        (self.0 & bit) != 0
+    }
+
+    #[inline]
+    pub(crate) fn set(&mut self, bit: u8, enabled: bool) {
+        if enabled {
+            self.0 |= bit;
+        } else {
+            self.0 &= !bit;
+        }
+    }
+}
+
+/// Precomputed lexical facts for a lowered JS item persisted in [`PartitionCache`] and carried on
+/// [`crate::link::EmittedItem`], allowing `link.print`, inline runtime preparation, artifact
+/// metadata scanning, and `dev_esm` to skip re-lexing unchanged items on incremental rebuilds.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ItemLexFacts {
+    /// Sorted, deduplicated `(globalThis.)?__rt.<member>` accesses (`scan_runtime_members_borrowed`).
+    pub(crate) rt_members: Vec<String>,
+    /// Sorted, deduplicated `__rt.<member>` accesses absent from `runtime_shim::shim().members`.
+    pub(crate) unknown_rt_members: Vec<String>,
+    /// Sorted, deduplicated subset of the item's `refs` appearing adjacent to a JS mutation
+    /// punctuator in non-property / non-object-key position (for `dev_esm` global-mutation check).
+    pub(crate) mutated_refs: Vec<JsName>,
+    /// Packed boolean lexical facts.
+    pub(crate) flags: CachedLexFactsFlags,
+}
+
+impl ItemLexFacts {
+    /// Computes exact precomputed lexical facts for one lowered item in a single pass over `js`.
+    pub(crate) fn compute(
+        item_name: &str,
+        js: &str,
+        refs: &std::collections::BTreeSet<JsName>,
+    ) -> Self {
+        use std::collections::{BTreeSet, HashSet};
+
+        use crate::jslex::{is_ascii_ident, Lexer, Token, TokenKind};
+
+        static KNOWN_RT_HELPERS: OnceLock<HashSet<&'static str>> = OnceLock::new();
+        let known_rt_helpers = KNOWN_RT_HELPERS.get_or_init(|| {
+            crate::runtime_shim::shim()
+                .members
+                .keys()
+                .map(String::as_str)
+                .collect()
+        });
+
+        let already_exports_self = crate::link::dev_esm::check_already_exports_self(js, item_name);
+        let has_rel_dyn_imports = crate::link::dev_esm::has_rel_dyn_import_candidate(js);
+        let is_hoisted_fn_decl = crate::link::dev_esm::is_hoisted_function_decl(js);
+        let may_construct_window_slots = crate::link::emit::source_may_construct_window_slot(js);
+        let may_use_signed_byte_views = crate::link::emit::source_may_use_signed_byte_views(js);
+
+        let mut uses_rt = refs.contains(crate::link::SHIM_NAMESPACE);
+        let has_rt_substr = js.contains(crate::link::SHIM_NAMESPACE);
+        let has_rt_member_cand = has_rt_substr && crate::plan::cost::has_rt_member_candidate(js);
+        let has_non_self_refs = refs
+            .iter()
+            .any(|r| r.as_str() != item_name && r.as_str() != crate::link::SHIM_NAMESPACE);
+
+        let mut rt_members_set: BTreeSet<&str> = BTreeSet::new();
+        let mut unknown_rt_set: BTreeSet<&str> = BTreeSet::new();
+        let mut mutated_refs_set: BTreeSet<&str> = BTreeSet::new();
+        let mut has_complex_rt_ref = false;
+
+        if has_rt_substr || has_non_self_refs {
+            #[derive(Clone, Copy, Eq, PartialEq)]
+            enum RtState {
+                None,
+                Dot,
+                GlobalThis,
+                GlobalThisDot,
+                Rt,
+                RtDot,
+            }
+
+            let is_prop_or_key_rt = |prev: Option<Token>, next: Option<Token>| -> bool {
+                if prev
+                    .is_some_and(|p| p.kind == TokenKind::Punct && matches!(p.text(js), "." | "?."))
+                {
+                    return true;
+                }
+                prev.is_some_and(|p| p.kind == TokenKind::Punct && matches!(p.text(js), "{" | ","))
+                    && next.is_some_and(|n| n.kind == TokenKind::Punct && n.text(js) == ":")
+            };
+
+            let mut rt_state = RtState::None;
+            let mut iter = Lexer::new(js).filter(|tok| !tok.is_trivia());
+            let mut prev3: Option<Token> = None;
+            let mut prev2: Option<Token> = None;
+            let mut prev1: Option<Token> = None;
+            let mut curr = iter.next();
+            let mut next1 = iter.next();
+            let mut next2 = iter.next();
+            let mut next3 = iter.next();
+
+            while let Some(tok) = curr {
+                let text = tok.text(js);
+
+                if has_rt_member_cand {
+                    match tok.kind {
+                        TokenKind::Ident => {
+                            let was_after_dot = matches!(
+                                rt_state,
+                                RtState::Dot | RtState::GlobalThisDot | RtState::RtDot
+                            );
+                            if rt_state == RtState::RtDot {
+                                if is_ascii_ident(text) {
+                                    rt_members_set.insert(text);
+                                }
+                                rt_state = RtState::None;
+                            } else if rt_state == RtState::GlobalThisDot
+                                && text == crate::link::SHIM_NAMESPACE
+                            {
+                                rt_state = RtState::Rt;
+                            } else if !was_after_dot {
+                                rt_state = match text {
+                                    "globalThis" => RtState::GlobalThis,
+                                    crate::link::SHIM_NAMESPACE => RtState::Rt,
+                                    _ => RtState::None,
+                                };
+                            } else {
+                                rt_state = RtState::None;
+                            }
+                        }
+                        TokenKind::Punct if matches!(text, "." | "?.") => {
+                            rt_state = match rt_state {
+                                RtState::GlobalThis => RtState::GlobalThisDot,
+                                RtState::Rt => RtState::RtDot,
+                                _ => RtState::Dot,
+                            };
+                        }
+                        _ => {
+                            rt_state = RtState::None;
+                        }
+                    }
+                }
+
+                if tok.kind == TokenKind::Ident {
+                    let prev_is_punct = prev1.is_some_and(|p| p.kind == TokenKind::Punct);
+                    let prev_text = prev1.map(|p| p.text(js));
+                    let is_prop_read = prev_is_punct && matches!(prev_text, Some("." | "?."));
+
+                    if has_rt_substr && text == crate::link::SHIM_NAMESPACE {
+                        // 1. Exact `runtime::has_bare_rt_ref` complexity check.
+                        if !has_complex_rt_ref {
+                            if is_prop_or_key_rt(prev1, next1) {
+                                let is_global_this_rt = prev1.is_some_and(|p1| {
+                                    p1.kind == TokenKind::Punct && matches!(p1.text(js), "." | "?.")
+                                }) && prev2.is_some_and(|p2| {
+                                    p2.kind == TokenKind::Ident && p2.text(js) == "globalThis"
+                                }) && !is_prop_or_key_rt(prev3, prev1);
+                                if is_global_this_rt {
+                                    has_complex_rt_ref = true;
+                                }
+                            } else {
+                                let prev_mutates = prev1.is_some_and(|p| {
+                                    (p.kind == TokenKind::Ident && p.text(js) == "delete")
+                                        || (p.kind == TokenKind::Punct
+                                            && matches!(p.text(js), "++" | "--"))
+                                });
+                                let simple_member = !prev_mutates
+                                    && matches!(
+                                        (next1, next2),
+                                        (Some(dot), Some(member))
+                                            if dot.kind == TokenKind::Punct
+                                                && dot.text(js) == "."
+                                                && member.kind == TokenKind::Ident
+                                                && is_ascii_ident(member.text(js))
+                                                && !crate::jslex::contains_line_terminator(
+                                                    &js[tok.start..member.end]
+                                                )
+                                                && !next3.is_some_and(|n| {
+                                                    n.kind == TokenKind::Punct
+                                                        && crate::link::dev_esm::is_mutation_punct(
+                                                            n.text(js),
+                                                        )
+                                                })
+                                    );
+                                if !simple_member {
+                                    has_complex_rt_ref = true;
+                                }
+                            }
+                        }
+
+                        // 2. Exact `dev_esm::scan_item` `uses_rt` and `unknown_rt_members`.
+                        let is_obj_key = prev_is_punct
+                            && matches!(prev_text, Some("{" | ","))
+                            && next1.is_some_and(|n| {
+                                n.kind == TokenKind::Punct
+                                    && n.text(js) == ":"
+                                    && js.as_bytes().get(n.end) != Some(&b':')
+                            });
+                        if is_prop_read {
+                            if prev2.is_some_and(|p2| {
+                                p2.kind == TokenKind::Ident && p2.text(js) == "globalThis"
+                            }) {
+                                uses_rt = true;
+                            }
+                        } else if !is_obj_key {
+                            uses_rt = true;
+                            if let (Some(dot), Some(member)) = (next1, next2) {
+                                if dot.kind == TokenKind::Punct
+                                    && dot.text(js) == "."
+                                    && member.kind == TokenKind::Ident
+                                {
+                                    let member_name = member.text(js);
+                                    if !known_rt_helpers.contains(member_name) {
+                                        unknown_rt_set.insert(member_name);
+                                    }
+                                }
+                            }
+                        }
+                    } else if has_non_self_refs && !is_prop_read && text != item_name {
+                        let prev_updates = prev_is_punct && matches!(prev_text, Some("++" | "--"));
+                        let next_mutates = next1.is_some_and(|n| {
+                            n.kind == TokenKind::Punct
+                                && crate::link::dev_esm::is_mutation_punct(n.text(js))
+                        });
+                        if prev_updates || next_mutates {
+                            let is_obj_key = prev_is_punct
+                                && matches!(prev_text, Some("{" | ","))
+                                && next1.is_some_and(|n| {
+                                    n.kind == TokenKind::Punct
+                                        && n.text(js) == ":"
+                                        && js.as_bytes().get(n.end) != Some(&b':')
+                                });
+                            if !is_obj_key && refs.contains(text) {
+                                mutated_refs_set.insert(text);
+                            }
+                        }
+                    }
+                }
+
+                prev3 = prev2;
+                prev2 = prev1;
+                prev1 = Some(tok);
+                curr = next1;
+                next1 = next2;
+                next2 = next3;
+                next3 = iter.next();
+            }
+        }
+
+        let mut flags = CachedLexFactsFlags::EMPTY;
+        flags.set(CachedLexFactsFlags::USES_RT, uses_rt);
+        flags.set(
+            CachedLexFactsFlags::MAY_CONSTRUCT_WINDOW_SLOTS,
+            may_construct_window_slots,
+        );
+        flags.set(
+            CachedLexFactsFlags::MAY_USE_SIGNED_BYTE_VIEWS,
+            may_use_signed_byte_views,
+        );
+        flags.set(CachedLexFactsFlags::HAS_COMPLEX_RT_REF, has_complex_rt_ref);
+        flags.set(
+            CachedLexFactsFlags::ALREADY_EXPORTS_SELF,
+            already_exports_self,
+        );
+        flags.set(
+            CachedLexFactsFlags::HAS_REL_DYN_IMPORTS,
+            has_rel_dyn_imports,
+        );
+        flags.set(CachedLexFactsFlags::IS_HOISTED_FN_DECL, is_hoisted_fn_decl);
+
+        Self {
+            rt_members: rt_members_set.into_iter().map(str::to_owned).collect(),
+            unknown_rt_members: unknown_rt_set.into_iter().map(str::to_owned).collect(),
+            mutated_refs: mutated_refs_set
+                .into_iter()
+                .map(|s| JsName::new(s.to_owned()))
+                .collect(),
+            flags,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn uses_rt(&self) -> bool {
+        self.flags.contains(CachedLexFactsFlags::USES_RT)
+    }
+
+    #[inline]
+    pub(crate) const fn may_construct_window_slots(&self) -> bool {
+        self.flags
+            .contains(CachedLexFactsFlags::MAY_CONSTRUCT_WINDOW_SLOTS)
+    }
+
+    #[inline]
+    pub(crate) const fn may_use_signed_byte_views(&self) -> bool {
+        self.flags
+            .contains(CachedLexFactsFlags::MAY_USE_SIGNED_BYTE_VIEWS)
+    }
+
+    #[inline]
+    pub(crate) const fn has_complex_rt_ref(&self) -> bool {
+        self.flags.contains(CachedLexFactsFlags::HAS_COMPLEX_RT_REF)
+    }
+
+    #[inline]
+    pub(crate) const fn already_exports_self(&self) -> bool {
+        self.flags
+            .contains(CachedLexFactsFlags::ALREADY_EXPORTS_SELF)
+    }
+
+    #[inline]
+    pub(crate) const fn has_rel_dyn_imports(&self) -> bool {
+        self.flags
+            .contains(CachedLexFactsFlags::HAS_REL_DYN_IMPORTS)
+    }
+
+    #[inline]
+    pub(crate) const fn is_hoisted_fn_decl(&self) -> bool {
+        self.flags.contains(CachedLexFactsFlags::IS_HOISTED_FN_DECL)
+    }
+
+    #[inline]
+    pub(crate) fn has_bare_rt_ref(&self, direct: &std::collections::HashSet<&str>) -> bool {
+        self.has_complex_rt_ref()
+            || self
+                .rt_members
+                .iter()
+                .any(|member| !direct.contains(member.as_str()))
+    }
+}
+
 /// One lowered item stored in a [`CachedPartition`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct CachedItem {
@@ -189,6 +565,7 @@ pub(crate) struct CachedItem {
     pub(crate) bigints: Vec<String>,
     pub(crate) refs_changed: bool,
     pub(crate) needs_box_sym_non_enum: bool,
+    pub(crate) lex_facts: ItemLexFacts,
 }
 
 /// One partition-owned synthesized helper item (promoted `ConstTree::Reference` constant or
@@ -201,6 +578,7 @@ pub(crate) struct CachedSynthesizedItem {
     pub(crate) refs: Vec<JsName>,
     pub(crate) map: ItemMap,
     pub(crate) debug_path: String,
+    pub(crate) lex_facts: ItemLexFacts,
 }
 
 /// Full cached output of one lowered partition (`parts/<full_key>.part`).
@@ -255,6 +633,54 @@ pub(crate) struct ProgramStrProvHint {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct StrProvWitnessSet {
     pub(crate) entries: Vec<Vec<(String, u32, ContentKey)>>,
+}
+
+/// Serializable twin of [`crate::link::compile::LaneHostStrMode`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) enum CachedHostStrMode {
+    #[default]
+    Off,
+    WholeProgram,
+    Partitioned(Vec<JsName>),
+}
+
+impl CachedHostStrMode {
+    pub(crate) fn from_lane_mode(mode: &crate::link::compile::LaneHostStrMode) -> Self {
+        match mode {
+            crate::link::compile::LaneHostStrMode::Off => Self::Off,
+            crate::link::compile::LaneHostStrMode::WholeProgram => Self::WholeProgram,
+            crate::link::compile::LaneHostStrMode::Partitioned(items) => {
+                Self::Partitioned(items.iter().cloned().collect())
+            }
+        }
+    }
+
+    pub(crate) fn into_lane_mode(self) -> crate::link::compile::LaneHostStrMode {
+        match self {
+            Self::Off => crate::link::compile::LaneHostStrMode::Off,
+            Self::WholeProgram => crate::link::compile::LaneHostStrMode::WholeProgram,
+            Self::Partitioned(items) => {
+                crate::link::compile::LaneHostStrMode::Partitioned(items.into_iter().collect())
+            }
+        }
+    }
+}
+
+/// Whole-program B1 metadata sidecar (`b1/<key>.b1`) gating atomic all-or-nothing Stage-2 cache
+/// hit restoration under [`crate::link::thin_lto::stage1::ThinLtoB1Plan::WholeProgram`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ProgramB1Meta {
+    pub(crate) schema: u32,
+    pub(crate) key: ProgramB1Key,
+    pub(crate) str_region_digest: Hash128,
+    pub(crate) host_str_mode: CachedHostStrMode,
+    pub(crate) byte_views: crate::analysis::byte_views::ByteViewPlan,
+    pub(crate) heap_facade: crate::analysis::heap::HeapB1FacadeSnapshot,
+    pub(crate) react_report: Option<mires_jsast::artifact::ReactArtifactReport>,
+    pub(crate) extra_needs_box_sym_non_enum: bool,
+    pub(crate) extra_items: Vec<CachedSynthesizedItem>,
+    pub(crate) extra_bigints: Vec<String>,
+    pub(crate) extra_witnesses_recorded: u32,
 }
 
 /// Compact bitflags for [`WireCachedItem`] so booleans can never be transposed on decode.
@@ -446,6 +872,39 @@ struct WireZombie {
 }
 
 #[derive(Serialize, Deserialize)]
+struct WireLexFacts {
+    rt_members: Vec<String>,
+    unknown_rt_members: Vec<String>,
+    mutated_refs: Vec<JsName>,
+    flags: CachedLexFactsFlags,
+}
+
+impl From<&ItemLexFacts> for WireLexFacts {
+    fn from(facts: &ItemLexFacts) -> Self {
+        Self {
+            rt_members: facts.rt_members.clone(),
+            unknown_rt_members: facts.unknown_rt_members.clone(),
+            mutated_refs: facts.mutated_refs.clone(),
+            flags: facts.flags,
+        }
+    }
+}
+
+impl WireLexFacts {
+    fn try_into_facts(self) -> Option<ItemLexFacts> {
+        if self.flags.has_unknown_bits() {
+            return None;
+        }
+        Some(ItemLexFacts {
+            rt_members: self.rt_members,
+            unknown_rt_members: self.unknown_rt_members,
+            mutated_refs: self.mutated_refs,
+            flags: self.flags,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
 struct WireCachedItem {
     name: JsName,
     js: String,
@@ -455,6 +914,7 @@ struct WireCachedItem {
     zombies: Vec<WireZombie>,
     bigints: Vec<String>,
     flags: CachedItemFlags,
+    lex_facts: WireLexFacts,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -465,6 +925,7 @@ struct WireSynthesizedItem {
     refs: Vec<JsName>,
     map: ItemMap,
     debug_path: String,
+    lex_facts: WireLexFacts,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -519,6 +980,333 @@ struct WireStrProvWitnessSet {
     schema: u32,
     key: Hash128,
     entries: Vec<Vec<WireStrProvWitnessEntry>>,
+}
+
+/// Compact bitflags for [`WireProgramB1Meta`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+struct B1MetaFlags(u8);
+
+impl B1MetaFlags {
+    const EMPTY: Self = Self(0);
+    const EXTRA_NEEDS_BOX_SYM_NON_ENUM: u8 = 1 << 0;
+    const KNOWN_MASK: u8 = Self::EXTRA_NEEDS_BOX_SYM_NON_ENUM;
+
+    const fn from_meta(meta: &ProgramB1Meta) -> Self {
+        let mut bits = Self::EMPTY.0;
+        if meta.extra_needs_box_sym_non_enum {
+            bits |= Self::EXTRA_NEEDS_BOX_SYM_NON_ENUM;
+        }
+        Self(bits)
+    }
+
+    const fn has_unknown_bits(self) -> bool {
+        (self.0 & !Self::KNOWN_MASK) != 0
+    }
+
+    const fn contains(self, bit: u8) -> bool {
+        (self.0 & bit) != 0
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+enum WireHostStrMode {
+    Off,
+    WholeProgram,
+    Partitioned(Vec<JsName>),
+}
+
+#[derive(Serialize, Deserialize)]
+enum WireByteViewPlan {
+    ProxyFreeElideScalar,
+    DirectInline,
+    RawByteInitialized,
+    RawByteDerefs,
+}
+
+impl From<crate::analysis::byte_views::ByteViewPlan> for WireByteViewPlan {
+    fn from(plan: crate::analysis::byte_views::ByteViewPlan) -> Self {
+        use crate::analysis::byte_views::ByteViewPlan;
+        match plan {
+            ByteViewPlan::ProxyFreeElideScalar => Self::ProxyFreeElideScalar,
+            ByteViewPlan::DirectInline => Self::DirectInline,
+            ByteViewPlan::RawByteInitialized => Self::RawByteInitialized,
+            ByteViewPlan::RawByteDerefs => Self::RawByteDerefs,
+        }
+    }
+}
+
+impl From<WireByteViewPlan> for crate::analysis::byte_views::ByteViewPlan {
+    fn from(wire: WireByteViewPlan) -> Self {
+        match wire {
+            WireByteViewPlan::ProxyFreeElideScalar => Self::ProxyFreeElideScalar,
+            WireByteViewPlan::DirectInline => Self::DirectInline,
+            WireByteViewPlan::RawByteInitialized => Self::RawByteInitialized,
+            WireByteViewPlan::RawByteDerefs => Self::RawByteDerefs,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+enum WireTypedHeapMode {
+    Off,
+    BlkRegistered,
+    Unregistered,
+}
+
+#[derive(Serialize, Deserialize)]
+enum WireWorld2Mode {
+    Off,
+    Active { all_raw: bool },
+}
+
+#[derive(Serialize, Deserialize)]
+enum WireNonAdtElemKey {
+    Adt(u64, u64),
+    Int(bool, u8),
+    Float(u8),
+    Bool,
+    Char,
+    Str,
+    Ref,
+    Raw,
+    Array(u64),
+    Slice,
+    Tuple(u64),
+    Closure(u64, u64),
+    Coroutine(u64, u64),
+    CoroutineClosure(u64, u64),
+    Other,
+}
+
+#[derive(Serialize, Deserialize)]
+enum WireNonAdtBoxKey {
+    Tuple(Vec<WireNonAdtElemKey>),
+    Closure(u64, u64),
+    Coroutine(u64, u64),
+    CoroutineClosure(u64, u64),
+    Other,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WireHeapB1Facade {
+    typed_heap_mode: WireTypedHeapMode,
+    world2_mode: WireWorld2Mode,
+    flags: u8,
+    boxed_defs: Option<Vec<(u64, u64)>>,
+    boxed_non_adt_keys: Option<Vec<WireNonAdtBoxKey>>,
+}
+
+fn encode_non_adt_elem_wire(elem: crate::analysis::heap::NonAdtElemKey) -> WireNonAdtElemKey {
+    use crate::analysis::heap::NonAdtElemKey;
+    match elem {
+        NonAdtElemKey::Adt(d) => WireNonAdtElemKey::Adt(d.crate_id, d.local_hash),
+        NonAdtElemKey::Int(s, w) => WireNonAdtElemKey::Int(s, w.bytes()),
+        NonAdtElemKey::Float(w) => WireNonAdtElemKey::Float(w.bytes()),
+        NonAdtElemKey::Bool => WireNonAdtElemKey::Bool,
+        NonAdtElemKey::Char => WireNonAdtElemKey::Char,
+        NonAdtElemKey::Str => WireNonAdtElemKey::Str,
+        NonAdtElemKey::Ref => WireNonAdtElemKey::Ref,
+        NonAdtElemKey::Raw => WireNonAdtElemKey::Raw,
+        NonAdtElemKey::Array(n) => WireNonAdtElemKey::Array(n),
+        NonAdtElemKey::Slice => WireNonAdtElemKey::Slice,
+        NonAdtElemKey::Tuple(n) => WireNonAdtElemKey::Tuple(n as u64),
+        NonAdtElemKey::Closure(d) => WireNonAdtElemKey::Closure(d.crate_id, d.local_hash),
+        NonAdtElemKey::Coroutine(d) => WireNonAdtElemKey::Coroutine(d.crate_id, d.local_hash),
+        NonAdtElemKey::CoroutineClosure(d) => {
+            WireNonAdtElemKey::CoroutineClosure(d.crate_id, d.local_hash)
+        }
+        NonAdtElemKey::Other => WireNonAdtElemKey::Other,
+    }
+}
+
+fn decode_non_adt_elem_wire(
+    wire: WireNonAdtElemKey,
+) -> Option<crate::analysis::heap::NonAdtElemKey> {
+    use crate::analysis::heap::NonAdtElemKey;
+    use mires_object::jir::semantic::DefinitionId;
+    use mires_object::jir::types::{FloatWidth, IntWidth};
+    Some(match wire {
+        WireNonAdtElemKey::Adt(crate_id, local_hash) => NonAdtElemKey::Adt(DefinitionId {
+            crate_id,
+            local_hash,
+        }),
+        WireNonAdtElemKey::Int(s, b) => NonAdtElemKey::Int(s, IntWidth::from_bytes(b)?),
+        WireNonAdtElemKey::Float(b) => NonAdtElemKey::Float(match b {
+            4 => FloatWidth::F32,
+            8 => FloatWidth::F64,
+            _ => return None,
+        }),
+        WireNonAdtElemKey::Bool => NonAdtElemKey::Bool,
+        WireNonAdtElemKey::Char => NonAdtElemKey::Char,
+        WireNonAdtElemKey::Str => NonAdtElemKey::Str,
+        WireNonAdtElemKey::Ref => NonAdtElemKey::Ref,
+        WireNonAdtElemKey::Raw => NonAdtElemKey::Raw,
+        WireNonAdtElemKey::Array(n) => NonAdtElemKey::Array(n),
+        WireNonAdtElemKey::Slice => NonAdtElemKey::Slice,
+        WireNonAdtElemKey::Tuple(n) => NonAdtElemKey::Tuple(usize::try_from(n).ok()?),
+        WireNonAdtElemKey::Closure(crate_id, local_hash) => NonAdtElemKey::Closure(DefinitionId {
+            crate_id,
+            local_hash,
+        }),
+        WireNonAdtElemKey::Coroutine(crate_id, local_hash) => {
+            NonAdtElemKey::Coroutine(DefinitionId {
+                crate_id,
+                local_hash,
+            })
+        }
+        WireNonAdtElemKey::CoroutineClosure(crate_id, local_hash) => {
+            NonAdtElemKey::CoroutineClosure(DefinitionId {
+                crate_id,
+                local_hash,
+            })
+        }
+        WireNonAdtElemKey::Other => NonAdtElemKey::Other,
+    })
+}
+
+impl From<&crate::analysis::heap::HeapB1FacadeSnapshot> for WireHeapB1Facade {
+    fn from(snap: &crate::analysis::heap::HeapB1FacadeSnapshot) -> Self {
+        use crate::analysis::heap::{NonAdtBoxKey, TrackedSet, TypedHeapMode, World2Mode};
+        let typed_heap_mode = match snap.typed_heap_mode {
+            TypedHeapMode::Off => WireTypedHeapMode::Off,
+            TypedHeapMode::BlkRegistered => WireTypedHeapMode::BlkRegistered,
+            TypedHeapMode::Unregistered => WireTypedHeapMode::Unregistered,
+        };
+        let world2_mode = match snap.world2_mode {
+            World2Mode::Off => WireWorld2Mode::Off,
+            World2Mode::Active { all_raw } => WireWorld2Mode::Active { all_raw },
+        };
+        let boxed_defs = match &snap.boxed_defs {
+            TrackedSet::All => None,
+            TrackedSet::Exact(set) => {
+                Some(set.iter().map(|d| (d.crate_id, d.local_hash)).collect())
+            }
+        };
+        let boxed_non_adt_keys = match &snap.boxed_non_adt_keys {
+            TrackedSet::All => None,
+            TrackedSet::Exact(set) => Some(
+                set.iter()
+                    .map(|k| match k {
+                        NonAdtBoxKey::Tuple(elems) => WireNonAdtBoxKey::Tuple(
+                            elems
+                                .iter()
+                                .copied()
+                                .map(encode_non_adt_elem_wire)
+                                .collect(),
+                        ),
+                        NonAdtBoxKey::Closure(d) => {
+                            WireNonAdtBoxKey::Closure(d.crate_id, d.local_hash)
+                        }
+                        NonAdtBoxKey::Coroutine(d) => {
+                            WireNonAdtBoxKey::Coroutine(d.crate_id, d.local_hash)
+                        }
+                        NonAdtBoxKey::CoroutineClosure(d) => {
+                            WireNonAdtBoxKey::CoroutineClosure(d.crate_id, d.local_hash)
+                        }
+                        NonAdtBoxKey::Other => WireNonAdtBoxKey::Other,
+                    })
+                    .collect(),
+            ),
+        };
+        Self {
+            typed_heap_mode,
+            world2_mode,
+            flags: snap.flags,
+            boxed_defs,
+            boxed_non_adt_keys,
+        }
+    }
+}
+
+impl WireHeapB1Facade {
+    fn try_into_snapshot(self) -> Option<crate::analysis::heap::HeapB1FacadeSnapshot> {
+        use crate::analysis::heap::{
+            HeapB1FacadeSnapshot, HeapPlanFlags, NonAdtBoxKey, TrackedSet, TypedHeapMode,
+            World2Mode,
+        };
+        use mires_object::jir::semantic::DefinitionId;
+        let checked_flags = HeapPlanFlags::from_checked_bits(self.flags)?;
+        let typed_heap_mode = match self.typed_heap_mode {
+            WireTypedHeapMode::Off => TypedHeapMode::Off,
+            WireTypedHeapMode::BlkRegistered => TypedHeapMode::BlkRegistered,
+            WireTypedHeapMode::Unregistered => TypedHeapMode::Unregistered,
+        };
+        let world2_mode = match self.world2_mode {
+            WireWorld2Mode::Off => World2Mode::Off,
+            WireWorld2Mode::Active { all_raw } => World2Mode::Active { all_raw },
+        };
+        let boxed_defs = match self.boxed_defs {
+            None => TrackedSet::All,
+            Some(list) => TrackedSet::Exact(
+                list.into_iter()
+                    .map(|(crate_id, local_hash)| DefinitionId {
+                        crate_id,
+                        local_hash,
+                    })
+                    .collect(),
+            ),
+        };
+        let boxed_non_adt_keys = match self.boxed_non_adt_keys {
+            None => TrackedSet::All,
+            Some(list) => {
+                let mut set = std::collections::BTreeSet::new();
+                for k in list {
+                    let decoded = match k {
+                        WireNonAdtBoxKey::Tuple(elems) => {
+                            let mut out = Vec::with_capacity(elems.len());
+                            for e in elems {
+                                out.push(decode_non_adt_elem_wire(e)?);
+                            }
+                            NonAdtBoxKey::Tuple(out)
+                        }
+                        WireNonAdtBoxKey::Closure(crate_id, local_hash) => {
+                            NonAdtBoxKey::Closure(DefinitionId {
+                                crate_id,
+                                local_hash,
+                            })
+                        }
+                        WireNonAdtBoxKey::Coroutine(crate_id, local_hash) => {
+                            NonAdtBoxKey::Coroutine(DefinitionId {
+                                crate_id,
+                                local_hash,
+                            })
+                        }
+                        WireNonAdtBoxKey::CoroutineClosure(crate_id, local_hash) => {
+                            NonAdtBoxKey::CoroutineClosure(DefinitionId {
+                                crate_id,
+                                local_hash,
+                            })
+                        }
+                        WireNonAdtBoxKey::Other => NonAdtBoxKey::Other,
+                    };
+                    set.insert(decoded);
+                }
+                TrackedSet::Exact(set)
+            }
+        };
+        Some(HeapB1FacadeSnapshot {
+            typed_heap_mode,
+            world2_mode,
+            flags: checked_flags.bits(),
+            boxed_defs,
+            boxed_non_adt_keys,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct WireProgramB1Meta {
+    schema: u32,
+    key: Hash128,
+    str_region_digest: Hash128,
+    host_str_mode: WireHostStrMode,
+    byte_views: WireByteViewPlan,
+    heap_facade: WireHeapB1Facade,
+    react_report: Option<mires_jsast::artifact::ReactArtifactReport>,
+    flags: B1MetaFlags,
+    extra_items: Vec<WireSynthesizedItem>,
+    extra_bigints: Vec<String>,
+    extra_witnesses_recorded: u32,
 }
 
 /// Content-addressed disk cache rooted at a single directory, optionally fronted by an explicit
@@ -578,6 +1366,10 @@ impl PartitionCache {
         self.root
             .join("strprov")
             .join(format!("{context_key}.witness"))
+    }
+
+    pub(crate) fn b1_meta_path(&self, key: ProgramB1Key) -> PathBuf {
+        self.root.join("b1").join(format!("{key}.b1"))
     }
 
     pub(crate) fn read_meta(&self, content_key: ContentKey) -> Option<PartitionMeta> {
@@ -649,6 +1441,7 @@ impl PartitionCache {
             if item.flags.has_unknown_bits() {
                 return None;
             }
+            let lex_facts = item.lex_facts.try_into_facts()?;
             items.push(CachedItem {
                 name: item.name,
                 js: item.js,
@@ -668,20 +1461,22 @@ impl PartitionCache {
                 needs_box_sym_non_enum: item
                     .flags
                     .contains(CachedItemFlags::NEEDS_BOX_SYM_NON_ENUM),
+                lex_facts,
             });
         }
-        let hoisted_consts = wire
-            .hoisted_consts
-            .into_iter()
-            .map(|s| CachedSynthesizedItem {
+        let mut hoisted_consts = Vec::with_capacity(wire.hoisted_consts.len());
+        for s in wire.hoisted_consts {
+            let lex_facts = s.lex_facts.try_into_facts()?;
+            hoisted_consts.push(CachedSynthesizedItem {
                 name: s.name,
                 kind: s.kind,
                 js: s.js,
                 refs: s.refs,
                 map: s.map,
                 debug_path: s.debug_path,
-            })
-            .collect();
+                lex_facts,
+            });
+        }
         let part = CachedPartition {
             schema: wire.schema,
             key: FullKey::from_hash(wire.key),
@@ -730,6 +1525,7 @@ impl PartitionCache {
                     .collect(),
                 bigints: item.bigints.clone(),
                 flags: CachedItemFlags::from_item(item),
+                lex_facts: WireLexFacts::from(&item.lex_facts),
             })
             .collect();
         let wire_synth: Vec<WireSynthesizedItem> = part
@@ -742,6 +1538,7 @@ impl PartitionCache {
                 refs: s.refs.clone(),
                 map: s.map.clone(),
                 debug_path: s.debug_path.clone(),
+                lex_facts: WireLexFacts::from(&s.lex_facts),
             })
             .collect();
         let wire = WireCachedPartition {
@@ -1014,6 +1811,104 @@ impl PartitionCache {
         );
         write_atomic_replace(&self.strprov_witness_path(context_key), &bytes)
     }
+
+    pub(crate) fn read_b1_meta(&self, key: ProgramB1Key) -> Option<ProgramB1Meta> {
+        if let Some(mem) = &self.mem {
+            if let Some(meta) = mem.get_b1_meta(key) {
+                return Some(meta);
+            }
+        }
+        let bytes = fs::read(self.b1_meta_path(key)).ok()?;
+        let payload = decode_envelope(&bytes, B1_META_MAGIC, key.raw())?;
+        let (wire, rest) = postcard::take_from_bytes::<WireProgramB1Meta>(payload).ok()?;
+        if !rest.is_empty()
+            || wire.schema != PARTITION_CACHE_SCHEMA
+            || wire.key != key.raw()
+            || wire.flags.has_unknown_bits()
+        {
+            return None;
+        }
+        let host_str_mode = match wire.host_str_mode {
+            WireHostStrMode::Off => CachedHostStrMode::Off,
+            WireHostStrMode::WholeProgram => CachedHostStrMode::WholeProgram,
+            WireHostStrMode::Partitioned(items) => CachedHostStrMode::Partitioned(items),
+        };
+        let mut extra_items = Vec::with_capacity(wire.extra_items.len());
+        for s in wire.extra_items {
+            let lex_facts = s.lex_facts.try_into_facts()?;
+            extra_items.push(CachedSynthesizedItem {
+                name: s.name,
+                kind: s.kind,
+                js: s.js,
+                refs: s.refs,
+                map: s.map,
+                debug_path: s.debug_path,
+                lex_facts,
+            });
+        }
+        let heap_facade = wire.heap_facade.try_into_snapshot()?;
+        let meta = ProgramB1Meta {
+            schema: wire.schema,
+            key: ProgramB1Key::from_hash(wire.key),
+            str_region_digest: wire.str_region_digest,
+            host_str_mode,
+            byte_views: wire.byte_views.into(),
+            heap_facade,
+            react_report: wire.react_report,
+            extra_needs_box_sym_non_enum: wire
+                .flags
+                .contains(B1MetaFlags::EXTRA_NEEDS_BOX_SYM_NON_ENUM),
+            extra_items,
+            extra_bigints: wire.extra_bigints,
+            extra_witnesses_recorded: wire.extra_witnesses_recorded,
+        };
+        if let Some(mem) = &self.mem {
+            mem.insert_b1_meta(meta.clone());
+        }
+        Some(meta)
+    }
+
+    pub(crate) fn write_b1_meta(&self, meta: &ProgramB1Meta) -> io::Result<()> {
+        let host_str_mode = match &meta.host_str_mode {
+            CachedHostStrMode::Off => WireHostStrMode::Off,
+            CachedHostStrMode::WholeProgram => WireHostStrMode::WholeProgram,
+            CachedHostStrMode::Partitioned(items) => WireHostStrMode::Partitioned(items.clone()),
+        };
+        let extra_items: Vec<WireSynthesizedItem> = meta
+            .extra_items
+            .iter()
+            .map(|s| WireSynthesizedItem {
+                name: s.name.clone(),
+                kind: s.kind,
+                js: s.js.clone(),
+                refs: s.refs.clone(),
+                map: s.map.clone(),
+                debug_path: s.debug_path.clone(),
+                lex_facts: WireLexFacts::from(&s.lex_facts),
+            })
+            .collect();
+        let wire = WireProgramB1Meta {
+            schema: meta.schema,
+            key: meta.key.raw(),
+            str_region_digest: meta.str_region_digest,
+            host_str_mode,
+            byte_views: meta.byte_views.into(),
+            heap_facade: WireHeapB1Facade::from(&meta.heap_facade),
+            react_report: meta.react_report.clone(),
+            flags: B1MetaFlags::from_meta(meta),
+            extra_items,
+            extra_bigints: meta.extra_bigints.clone(),
+            extra_witnesses_recorded: meta.extra_witnesses_recorded,
+        };
+        let payload = postcard::to_allocvec(&wire)
+            .map_err(|err| io::Error::other(format!("encode program b1 meta: {err}")))?;
+        let bytes = encode_envelope(B1_META_MAGIC, meta.schema, meta.key.raw(), &payload);
+        write_atomic_replace(&self.b1_meta_path(meta.key), &bytes)?;
+        if let Some(mem) = &self.mem {
+            mem.insert_b1_meta(meta.clone());
+        }
+        Ok(())
+    }
 }
 
 fn encode_envelope(magic: [u8; 8], schema: u32, key: Hash128, payload: &[u8]) -> Vec<u8> {
@@ -1156,6 +2051,11 @@ mod tests {
                 bigints: vec!["9007199254740993".to_owned()],
                 refs_changed: true,
                 needs_box_sym_non_enum: false,
+                lex_facts: ItemLexFacts::compute(
+                    "foo$h1",
+                    "function foo$h1() { return 42; }\n",
+                    &std::collections::BTreeSet::from([JsName::new("bar$h2".to_owned())]),
+                ),
             }],
             uses_js_panic_error: false,
             has_non_std_str_prov_sink: true,
@@ -1167,6 +2067,11 @@ mod tests {
                 refs: Vec::new(),
                 map: ItemMap::default(),
                 debug_path: "hoisted constant reference".to_owned(),
+                lex_facts: ItemLexFacts::compute(
+                    "$cr_1",
+                    "const $cr_1 = [1, 2];\n",
+                    &std::collections::BTreeSet::new(),
+                ),
             }],
             declined_any: false,
             witnesses_recorded: 3,
@@ -1677,6 +2582,326 @@ mod tests {
         assert_eq!(disk_only.read_meta(content_key), None);
         assert_eq!(disk_only.read_partition(full_key), None);
         assert_eq!(disk_only.read_strprov_hint(prog_key), None);
+
+        fs::remove_dir_all(&dir).expect("clean temp dir");
+    }
+
+    #[test]
+    fn item_lex_facts_match_live_lexers_and_reject_unknown_flag_bits() {
+        use std::collections::{BTreeSet, HashSet};
+
+        let cases: &[(&str, &str, &[&str])] = &[
+            ("plain_fn", "function plain_fn(x) { return x + 1; }\n", &[]),
+            (
+                "rt_clean",
+                "function rt_clean(a) { return __rt.alloc(a, 4) + __rt.box(a); }\n",
+                &["__rt"],
+            ),
+            (
+                "rt_strings_comments",
+                "function rt_strings_comments(x) { // __rt.in_comment\n const s = \"__rt.in_str\"; const re = /__rt.in_re/; return `${__rt.alloc(x, 4)} __rt.tpl`; }\n",
+                &["__rt"],
+            ),
+            (
+                "rt_global_this",
+                "function rt_global_this() { return globalThis.__rt.alloc(4, 4); }\n",
+                &[],
+            ),
+            (
+                "rt_obj_prop",
+                "function rt_obj_prop(obj) { return obj.__rt.fake() + obj.globalThis.__rt.fake2() + ({ __rt: 1 }).__rt; }\n",
+                &[],
+            ),
+            (
+                "rt_optional",
+                "function rt_optional() { return __rt?.alloc(4, 4); }\n",
+                &["__rt"],
+            ),
+            (
+                "rt_multiline",
+                "function rt_multiline() { return __rt\n.alloc(4, 4); }\n",
+                &["__rt"],
+            ),
+            (
+                "rt_mutate",
+                "function rt_mutate() { __rt.alloc = 1; }\n",
+                &["__rt"],
+            ),
+            (
+                "rt_delete",
+                "function rt_delete() { delete __rt.alloc; }\n",
+                &["__rt"],
+            ),
+            (
+                "rt_unknown",
+                "function rt_unknown() { return __rt.not_a_canonical_helper(1); }\n",
+                &["__rt"],
+            ),
+            (
+                "window_slot_key",
+                "function window_slot_key(v) { return { $w: v }; }\n",
+                &[],
+            ),
+            (
+                "window_slot_write",
+                "function window_slot_write(o, v) { o.$w = v; }\n",
+                &[],
+            ),
+            (
+                "signed_bv_false",
+                "function signed_bv_false(p) { return __rt.byte_slice_ref(p, false); }\n",
+                &["__rt"],
+            ),
+            (
+                "signed_bv_true",
+                "function signed_bv_true(p) { return __rt.byte_slice_ref(p, true); }\n",
+                &["__rt"],
+            ),
+            (
+                "self_export",
+                "export function self_export(x) { return x; }\n",
+                &[],
+            ),
+            (
+                "dyn_import",
+                "async function dyn_import() { return await import(\"./chunk.mjs\"); }\n",
+                &[],
+            ),
+            (
+                "global_mut",
+                "function global_mut() { G_ARR[0] = 1; G_OBJ.k = 2; G_MUT = 3; ++G_INC; return { G_KEY: 1, x: G_READ }; }\n",
+                &["G_ARR", "G_OBJ", "G_MUT", "G_INC", "G_KEY", "G_READ"],
+            ),
+        ];
+
+        let direct_subset: HashSet<&str> = HashSet::from(["alloc"]);
+        let direct_both: HashSet<&str> = HashSet::from(["alloc", "box", "byte_slice_ref"]);
+
+        for &(name, js, ref_slice) in cases {
+            let refs: BTreeSet<JsName> = ref_slice
+                .iter()
+                .map(|s| JsName::new((*s).to_owned()))
+                .collect();
+            let facts = ItemLexFacts::compute(name, js, &refs);
+
+            let mut live_rt = BTreeSet::new();
+            crate::plan::cost::scan_runtime_members_borrowed(js, &mut live_rt);
+            let live_rt_owned: Vec<String> = live_rt.into_iter().map(str::to_owned).collect();
+            assert_eq!(
+                facts.rt_members, live_rt_owned,
+                "rt_members mismatch on {name}"
+            );
+            assert_eq!(
+                facts.may_construct_window_slots(),
+                crate::link::emit::source_may_construct_window_slot(js),
+                "window_slots mismatch on {name}"
+            );
+            assert_eq!(
+                facts.may_use_signed_byte_views(),
+                crate::link::emit::source_may_use_signed_byte_views(js),
+                "signed_bv mismatch on {name}"
+            );
+            assert_eq!(
+                facts.already_exports_self(),
+                crate::link::dev_esm::check_already_exports_self(js, name),
+                "already_exports_self mismatch on {name}"
+            );
+            assert_eq!(
+                facts.has_rel_dyn_imports(),
+                crate::link::dev_esm::has_rel_dyn_import_candidate(js),
+                "has_rel_dyn_imports mismatch on {name}"
+            );
+            assert_eq!(
+                facts.is_hoisted_fn_decl(),
+                crate::link::dev_esm::is_hoisted_function_decl(js),
+                "is_hoisted_fn_decl mismatch on {name}"
+            );
+            for direct in [&direct_subset, &direct_both] {
+                assert_eq!(
+                    facts.has_bare_rt_ref(direct),
+                    crate::link::emit::has_bare_rt_ref(js, direct),
+                    "has_bare_rt_ref mismatch on {name} with {direct:?}"
+                );
+            }
+        }
+
+        // Check `global_mut` mutated_refs catches ONLY direct mutations (`G_MUT`, `G_INC`),
+        // never indexed/property writes (`G_ARR[0] = 1`, `G_OBJ.k = 2`), object keys, or reads.
+        let gm_refs: BTreeSet<JsName> = ["G_ARR", "G_OBJ", "G_MUT", "G_INC", "G_KEY", "G_READ"]
+            .into_iter()
+            .map(|s| JsName::new(s.to_owned()))
+            .collect();
+        let gm_facts = ItemLexFacts::compute(
+            "global_mut",
+            "function global_mut() { G_ARR[0] = 1; G_OBJ.k = 2; G_MUT = 3; ++G_INC; return { G_KEY: 1, x: G_READ }; }\n",
+            &gm_refs,
+        );
+        assert_eq!(
+            gm_facts.mutated_refs,
+            vec![
+                JsName::new("G_INC".to_owned()),
+                JsName::new("G_MUT".to_owned()),
+            ]
+        );
+
+        // Unknown flag bits in `WireLexFacts` must fail closed.
+        let bad_wire = WireLexFacts {
+            rt_members: Vec::new(),
+            unknown_rt_members: Vec::new(),
+            mutated_refs: Vec::new(),
+            flags: CachedLexFactsFlags(1 << 7),
+        };
+        assert!(bad_wire.try_into_facts().is_none());
+    }
+
+    #[test]
+    fn program_b1_meta_round_trips_uses_mem_cache_and_fails_closed() {
+        let dir = temp_cache_dir("b1-meta");
+        let mem = Arc::new(crate::daemon::PartitionMemCache::new());
+        let cache = PartitionCache::with_mem_cache(dir.clone(), Some(Arc::clone(&mem)));
+        let disk_only = PartitionCache::new(dir.clone());
+
+        let base_full = FullKey::from_hash(Hash128::of(b"base-full-key"));
+        let d1 = Hash128::of(b"str-region-1");
+        let d2 = Hash128::of(b"str-region-2");
+        assert_ne!(base_full, base_full.with_str_region_digest(d1));
+        assert_ne!(
+            base_full.with_str_region_digest(d1),
+            base_full.with_str_region_digest(d2)
+        );
+        assert_eq!(
+            base_full.with_str_region_digest(d1),
+            base_full.with_str_region_digest(d1)
+        );
+
+        let key = ProgramB1Key::from_hash(Hash128::of(b"b1-prog-key-1"));
+        let other_key = ProgramB1Key::from_hash(Hash128::of(b"b1-prog-key-2"));
+        let adapter_js = "function foo$h2b($p0) { return foo(__rt.bstr_in($p0)); }\n";
+        let adapter_refs = vec![
+            JsName::new("__rt".to_owned()),
+            JsName::new("foo".to_owned()),
+        ];
+        let adapter_ref_set: std::collections::BTreeSet<JsName> =
+            adapter_refs.iter().cloned().collect();
+        let meta = ProgramB1Meta {
+            schema: PARTITION_CACHE_SCHEMA,
+            key,
+            str_region_digest: d1,
+            host_str_mode: CachedHostStrMode::Partitioned(vec![JsName::new("host_fn".to_owned())]),
+            byte_views: crate::analysis::byte_views::ByteViewPlan::ProxyFreeElideScalar,
+            heap_facade: crate::analysis::heap::HeapPlan::test_unregistered().b1_facade_snapshot(),
+            react_report: None,
+            extra_needs_box_sym_non_enum: true,
+            extra_items: vec![CachedSynthesizedItem {
+                name: JsName::new("foo$h2b".to_owned()),
+                kind: ItemKind::Fn,
+                js: adapter_js.to_owned(),
+                refs: adapter_refs,
+                map: ItemMap::default(),
+                debug_path: "crate::foo [native version]".to_owned(),
+                lex_facts: ItemLexFacts::compute("foo$h2b", adapter_js, &adapter_ref_set),
+            }],
+            extra_bigints: vec!["9007199254740993".to_owned()],
+            extra_witnesses_recorded: 7,
+        };
+
+        assert_eq!(cache.read_b1_meta(key), None);
+        cache.write_b1_meta(&meta).expect("write b1 meta");
+        assert_eq!(disk_only.read_b1_meta(key), Some(meta.clone()));
+        assert_eq!(cache.read_b1_meta(key), Some(meta.clone()));
+        assert_eq!(cache.read_b1_meta(other_key), None);
+
+        let path = cache.b1_meta_path(key);
+        let original = fs::read(&path).expect("read b1 meta file");
+
+        // Deleting disk file still serves from explicit in-RAM cache.
+        fs::remove_file(&path).expect("rm b1 meta");
+        assert_eq!(disk_only.read_b1_meta(key), None);
+        assert_eq!(cache.read_b1_meta(key), Some(meta.clone()));
+
+        // Key mismatch when copied under another key -> miss.
+        fs::write(disk_only.b1_meta_path(other_key), &original).expect("copy under other key");
+        assert_eq!(disk_only.read_b1_meta(other_key), None);
+
+        // Truncated file -> miss.
+        fs::write(&path, &original[..original.len() / 2]).expect("write truncated");
+        assert_eq!(disk_only.read_b1_meta(key), None);
+
+        // Single bit flip -> checksum mismatch -> miss.
+        let mut flipped = original.clone();
+        let last = flipped.len() - 1;
+        flipped[last] ^= 0x01;
+        fs::write(&path, &flipped).expect("write flipped");
+        assert_eq!(disk_only.read_b1_meta(key), None);
+
+        // Wrong magic -> miss.
+        let mut wrong_magic = original.clone();
+        wrong_magic[..8].copy_from_slice(&PART_MAGIC);
+        fs::write(&path, &wrong_magic).expect("write wrong magic");
+        assert_eq!(disk_only.read_b1_meta(key), None);
+
+        // Schema mismatch in envelope -> miss.
+        let mut bad_schema = original;
+        bad_schema[8..12].copy_from_slice(&(PARTITION_CACHE_SCHEMA + 1).to_le_bytes());
+        fs::write(&path, &bad_schema).expect("write bad schema");
+        assert_eq!(disk_only.read_b1_meta(key), None);
+
+        // Unknown flag bits inside valid envelope -> fail closed.
+        let default_facade =
+            WireHeapB1Facade::from(&crate::analysis::heap::HeapB1FacadeSnapshot::default());
+        let bad_flags_payload = postcard::to_allocvec(&WireProgramB1Meta {
+            schema: PARTITION_CACHE_SCHEMA,
+            key: key.raw(),
+            str_region_digest: d1,
+            host_str_mode: WireHostStrMode::WholeProgram,
+            byte_views: WireByteViewPlan::DirectInline,
+            heap_facade: default_facade,
+            react_report: None,
+            flags: B1MetaFlags(1 << 7),
+            extra_items: Vec::new(),
+            extra_bigints: Vec::new(),
+            extra_witnesses_recorded: 0,
+        })
+        .expect("encode bad flags");
+        let bad_flags_bytes = encode_envelope(
+            B1_META_MAGIC,
+            PARTITION_CACHE_SCHEMA,
+            key.raw(),
+            &bad_flags_payload,
+        );
+        fs::write(&path, &bad_flags_bytes).expect("write bad flags");
+        assert_eq!(disk_only.read_b1_meta(key), None);
+
+        // Trailing bytes inside valid envelope -> fail closed.
+        let mut trailing_payload = postcard::to_allocvec(&WireProgramB1Meta {
+            schema: PARTITION_CACHE_SCHEMA,
+            key: key.raw(),
+            str_region_digest: d1,
+            host_str_mode: WireHostStrMode::Off,
+            byte_views: WireByteViewPlan::DirectInline,
+            heap_facade: WireHeapB1Facade::from(
+                &crate::analysis::heap::HeapB1FacadeSnapshot::default(),
+            ),
+            react_report: None,
+            flags: B1MetaFlags::EMPTY,
+            extra_items: Vec::new(),
+            extra_bigints: Vec::new(),
+            extra_witnesses_recorded: 0,
+        })
+        .expect("encode trailing");
+        trailing_payload.push(0x42);
+        let trailing_bytes = encode_envelope(
+            B1_META_MAGIC,
+            PARTITION_CACHE_SCHEMA,
+            key.raw(),
+            &trailing_payload,
+        );
+        fs::write(&path, &trailing_bytes).expect("write trailing");
+        assert_eq!(disk_only.read_b1_meta(key), None);
+
+        // Overwriting recovers cleanly.
+        disk_only.write_b1_meta(&meta).expect("overwrite b1 meta");
+        assert_eq!(disk_only.read_b1_meta(key), Some(meta));
 
         fs::remove_dir_all(&dir).expect("clean temp dir");
     }

@@ -66,14 +66,19 @@ pub(crate) struct EmittedItem {
     pub(crate) has_jir_summary: bool,
     /// Pre-resolved CGU partition bucket from `CguPartitionMap`, if backed by a CGU object.
     pub(crate) cgu_bucket: Option<u32>,
+    /// Precomputed lexical facts (carried from lowering / `PartitionCache`) so `link.print`,
+    /// inline runtime preparation, artifact metadata scanning, and `dev_esm` skip re-lexing
+    /// unchanged JS. Invalidated (`None`) whenever `js` is rewritten post-lowering.
+    pub(crate) lex_facts: Option<crate::link::partition::cache::ItemLexFacts>,
 }
 
 impl EmittedItem {
     /// Consumes `item`, extracting only emit-relevant fields and returning its [`crate::item::LinkJir`]
     /// separately so bulk table conversions can drop JIR payloads in parallel.
-    pub(crate) fn from_link_item_splitting_jir(
+    pub(crate) fn from_link_item_splitting_jir_with_facts(
         item: LinkItem,
         cgu_map: &super::super::partition::CguPartitionMap,
+        lex_facts: Option<crate::link::partition::cache::ItemLexFacts>,
     ) -> (Self, crate::item::LinkJir) {
         let root_item_id = item.jir.summary().and_then(|summary| summary.key.item);
         let fn_abi_params = item
@@ -102,6 +107,7 @@ impl EmittedItem {
             fn_abi_params,
             has_jir_summary,
             cgu_bucket,
+            lex_facts,
         };
         (emitted, item.jir)
     }
@@ -110,12 +116,27 @@ impl EmittedItem {
         item: LinkItem,
         cgu_map: &super::super::partition::CguPartitionMap,
     ) -> Self {
-        Self::from_link_item_splitting_jir(item, cgu_map).0
+        Self::from_link_item_splitting_jir_with_facts(item, cgu_map, None).0
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "convenience wrapper without precomputed lex facts used by unit tests"
+        )
+    )]
     pub(crate) fn from_link_item_ref(
         item: &LinkItem,
         cgu_map: &super::super::partition::CguPartitionMap,
+    ) -> Self {
+        Self::from_link_item_ref_with_facts(item, cgu_map, None)
+    }
+
+    pub(crate) fn from_link_item_ref_with_facts(
+        item: &LinkItem,
+        cgu_map: &super::super::partition::CguPartitionMap,
+        lex_facts: Option<crate::link::partition::cache::ItemLexFacts>,
     ) -> Self {
         let root_item_id = item.jir.summary().and_then(|summary| summary.key.item);
         let fn_abi_params = item
@@ -144,6 +165,7 @@ impl EmittedItem {
             fn_abi_params,
             has_jir_summary,
             cgu_bucket,
+            lex_facts,
         }
     }
 
@@ -163,6 +185,7 @@ impl EmittedItem {
             fn_abi_params: self.fn_abi_params,
             has_jir_summary: self.has_jir_summary,
             cgu_bucket: self.cgu_bucket,
+            lex_facts: None,
         }
     }
 

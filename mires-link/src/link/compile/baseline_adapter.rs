@@ -45,7 +45,7 @@ pub(super) fn run_partitioned_baseline(
     cache_dir: &std::path::Path,
 ) -> LaneRun {
     let default_cgu = crate::link::partition::CguPartitionMap::default();
-    run_partitioned_baseline_with_cgu(dcx, table, reachable, opts, cache_dir, &default_cgu, None)
+    run_partitioned_baseline_with_cgu(dcx, table, reachable, opts, cache_dir, &default_cgu, None).0
 }
 
 pub(super) fn run_partitioned_baseline_with_cgu(
@@ -56,7 +56,10 @@ pub(super) fn run_partitioned_baseline_with_cgu(
     cache_dir: &std::path::Path,
     cgu_map: &crate::link::partition::CguPartitionMap,
     caches: Option<&crate::daemon::LinkCaches>,
-) -> LaneRun {
+) -> (
+    LaneRun,
+    BTreeMap<JsName, crate::link::partition::cache::ItemLexFacts>,
+) {
     let _lane_scope = crate::profile::scope("lane.total");
     let runner = DriverBaselineRunner;
     let res = crate::link::partition::run_baseline_with_cgu(
@@ -113,23 +116,26 @@ pub(super) fn run_partitioned_baseline_with_cgu(
         );
     }
     let snapshot = HeapSnapshot::conservative_dev(res.fat_str);
-    LaneRun {
-        outcomes,
-        passes: Passes::default(),
-        o: OGroup::default(),
-        range_asserts: 0,
-        range_comparisons: 0,
-        witnesses_recorded: 0,
-        witnesses_failed: 0,
-        abi_json: AbiPlan::default().json(true),
-        repr: None,
-        plan_retries: 0,
-        added_items: res.added_items,
-        byte_views: snapshot.byte_views,
-        heap: snapshot.heap,
-        host_str_mode: super::report::LaneHostStrMode::Off,
-        react_report: None,
-    }
+    (
+        LaneRun {
+            outcomes,
+            passes: Passes::default(),
+            o: OGroup::default(),
+            range_asserts: 0,
+            range_comparisons: 0,
+            witnesses_recorded: 0,
+            witnesses_failed: 0,
+            abi_json: AbiPlan::default().json(true),
+            repr: None,
+            plan_retries: 0,
+            added_items: res.added_items,
+            byte_views: snapshot.byte_views,
+            heap: snapshot.heap,
+            host_str_mode: super::report::LaneHostStrMode::Off,
+            react_report: None,
+        },
+        res.lex_facts,
+    )
 }
 
 struct DriverBaselineRunner;
@@ -594,7 +600,7 @@ impl CommitSink for BaselineCommitSink<'_> {
         ready: Box<PreparedApply>,
         item: &mut LinkItem,
     ) {
-        use crate::link::partition::cache::{CachedItem, CachedZombie};
+        use crate::link::partition::cache::{CachedItem, CachedZombie, ItemLexFacts};
         use crate::link::partition::BaselineItemOutcome;
 
         let dts_override = ready.dts.clone();
@@ -602,6 +608,7 @@ impl CommitSink for BaselineCommitSink<'_> {
             ready.zombies.iter().map(CachedZombie::from).collect();
         let applied = ready.install(item);
         if self.miss_set.contains(&meta.name) {
+            let lex_facts = ItemLexFacts::compute(meta.name.as_str(), &item.js, &item.refs);
             self.cached_items.insert(
                 meta.name.clone(),
                 CachedItem {
@@ -618,6 +625,7 @@ impl CommitSink for BaselineCommitSink<'_> {
                         .get(&meta.name)
                         .copied()
                         .unwrap_or(false),
+                    lex_facts,
                 },
             );
         }
@@ -708,7 +716,7 @@ fn commit_fast_dev_hits(
     meta_by_item: &mut BTreeMap<JsName, crate::link::partition::ItemMetaFacts>,
     sink: &mut BaselineCommitSink<'_>,
 ) {
-    use crate::link::partition::cache::{CachedItem, CachedZombie};
+    use crate::link::partition::cache::{CachedItem, CachedZombie, ItemLexFacts};
     use crate::link::partition::{body_needs_box_sym_non_enum, BaselineItemOutcome};
 
     for (name, fast_item, meta) in fast_dev_hits {
@@ -727,6 +735,7 @@ fn commit_fast_dev_hits(
         item.refs = fast_item.refs;
         item.map = fast_item.map;
         item.zombies = fast_item.zombies;
+        let lex_facts = ItemLexFacts::compute(name.as_str(), &item.js, &item.refs);
         sink.cached_items.insert(
             name.clone(),
             CachedItem {
@@ -739,6 +748,7 @@ fn commit_fast_dev_hits(
                 bigints: bigints_list,
                 refs_changed,
                 needs_box_sym_non_enum: needs_box_sym,
+                lex_facts,
             },
         );
         sink.outcomes.insert(

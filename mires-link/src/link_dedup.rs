@@ -156,6 +156,7 @@ pub(crate) struct DedupRecord {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DedupSummary {
     records: BTreeMap<JsName, DedupRecord>,
+    rewritten_items: BTreeSet<JsName>,
 }
 
 impl DedupSummary {
@@ -166,6 +167,11 @@ impl DedupSummary {
 
     pub(crate) fn records(&self) -> impl Iterator<Item = &DedupRecord> + '_ {
         self.records.values()
+    }
+
+    /// Items whose JS or `refs` were rewritten during duplicate merging.
+    pub(crate) fn rewritten_items(&self) -> &BTreeSet<JsName> {
+        &self.rewritten_items
     }
 
     /// Drops records whose surviving item the final reachability pass removed.
@@ -553,9 +559,11 @@ impl<'a> DedupState<'a> {
 
         let mut rewritten_fn_ids: Vec<LiveId> = Vec::new();
         for entry in rewritten {
-            if let Some(item) = table.get_mut(self.items[entry.cid].name) {
+            let caller_name = self.items[entry.cid].name;
+            if let Some(item) = table.get_mut(caller_name) {
                 item.js = entry.js;
                 item.map = entry.map;
+                summary.rewritten_items.insert(caller_name.clone());
                 for (victim_id, winner_id) in entry.replaced_refs {
                     item.refs.remove(self.items[victim_id].name);
                     item.refs.insert(self.items[winner_id].name.clone());

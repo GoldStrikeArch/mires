@@ -247,7 +247,7 @@ impl Default for DceWorkspace {
 }
 
 #[inline]
-fn small_ty_contains(buf: &[TypeId; 4], len: usize, ty: TypeId) -> bool {
+fn small_ty_contains<const N: usize>(buf: &[TypeId; N], len: usize, ty: TypeId) -> bool {
     let mut i = 0;
     while i < len {
         if buf[i] == ty {
@@ -259,8 +259,8 @@ fn small_ty_contains(buf: &[TypeId; 4], len: usize, ty: TypeId) -> bool {
 }
 
 #[inline]
-fn small_ty_insert(buf: &mut [TypeId; 4], len: &mut usize, ty: TypeId) {
-    if *len < 4 {
+fn small_ty_insert<const N: usize>(buf: &mut [TypeId; N], len: &mut usize, ty: TypeId) {
+    if *len < N {
         buf[*len] = ty;
         *len += 1;
     }
@@ -301,6 +301,8 @@ impl OpPresence {
     const BYTE_SLICE_STR_CAST: u32 = 1 << 26;
     const HOST_CALL: u32 = 1 << 27;
     const NATIVE_MAP: u32 = 1 << 28;
+    const MULTI_SWITCH: u32 = 1 << 29;
+    const MULTI_DISCR: u32 = 1 << 30;
 
     #[inline]
     pub(super) const fn has(self, flag: u32) -> bool {
@@ -310,9 +312,11 @@ impl OpPresence {
     pub(super) fn of(func: &Func, table: &TypeTable) -> Self {
         let mut bits = 0u32;
         let mut ptr_meta_count = 0u8;
-        let mut non_clone_tys = [TypeId(0); 4];
+        let mut switch_count = 0u8;
+        let mut discr_count = 0u8;
+        let mut non_clone_tys = [TypeId(0); 8];
         let mut non_clone_len = 0usize;
-        let mut non_ptr_tys = [TypeId(0); 4];
+        let mut non_ptr_tys = [TypeId(0); 8];
         let mut non_ptr_len = 0usize;
         for (block_id, block) in func.blocks.iter_enumerated() {
             if block_id.0 != 0 && !block.params.is_empty() {
@@ -320,6 +324,12 @@ impl OpPresence {
             }
             if matches!(block.term, RTerm::Switch { .. }) {
                 bits |= Self::SWITCH;
+                if switch_count < 2 {
+                    switch_count += 1;
+                    if switch_count == 2 {
+                        bits |= Self::MULTI_SWITCH;
+                    }
+                }
             }
             if !block.plain_ops.is_empty() {
                 bits |= Self::PLAIN_OPS;
@@ -363,7 +373,15 @@ impl OpPresence {
                             bits |= Self::TYPE_ID_CONST;
                         }
                     }
-                    OpKind::Discriminant(_) => bits |= Self::DISCR,
+                    OpKind::Discriminant(_) => {
+                        bits |= Self::DISCR;
+                        if op.result.is_some() && discr_count < 2 {
+                            discr_count += 1;
+                            if discr_count == 2 {
+                                bits |= Self::MULTI_DISCR;
+                            }
+                        }
+                    }
                     OpKind::Binary { op: bin_op, ty, .. } => {
                         bits |= Self::BINARY;
                         match bin_op {
@@ -409,21 +427,29 @@ impl OpPresence {
                         from,
                         to,
                     } if op.result.is_some() => {
-                        if matches!(kind, CastKind::PointerCoercion) {
+                        let is_coercion = matches!(kind, CastKind::PointerCoercion);
+                        if is_coercion {
                             bits |= Self::PTR_COERCION;
-                        } else if (bits & Self::BYTE_SLICE_STR_CAST) == 0
-                            && const_fold::is_imm_byte_slice_to_str_cast(table, *from, *to)
-                        {
-                            bits |= Self::BYTE_SLICE_STR_CAST;
                         }
+                        let need_str_cast = !is_coercion && (bits & Self::BYTE_SLICE_STR_CAST) == 0;
                         let need_seed = (bits & Self::PTR_ROUNDTRIP_SEED) == 0;
                         let need_cons = (bits & Self::PTR_ROUNDTRIP_CONSUMER) == 0;
-                        if (need_seed || need_cons)
+                        if (need_str_cast || need_seed || need_cons)
                             && !small_ty_contains(&non_ptr_tys, non_ptr_len, *to)
                         {
-                            if let Some((to_pt, _, to_raw)) = ptr_info_fast(table, *to) {
+                            if let Some((to_pt, to_mut, to_raw)) = ptr_info_fast(table, *to) {
                                 if !to_raw {
                                     bits |= Self::PTR_ROUNDTRIP_CONSUMER;
+                                    if need_str_cast
+                                        && !to_mut
+                                        && matches!(
+                                            peeled_desc(table, to_pt).map(|d| &d.kind),
+                                            Some(TypeKind::Str)
+                                        )
+                                        && const_fold::is_imm_byte_slice_ref(table, *from)
+                                    {
+                                        bits |= Self::BYTE_SLICE_STR_CAST;
+                                    }
                                 } else if need_seed {
                                     let res = op.result.expect("checked Some above");
                                     let res_def = func.values[res];
@@ -512,36 +538,41 @@ impl OpPresence {
         if (bits & Self::DISCR) != 0
             && (bits & Self::ENUM_CTOR) == 0
             && (bits & Self::SCALAR_CONST) != 0
+            && func_has_scalar_enum_ctor(func, table)
         {
-            let mut non_enum_tys = [TypeId(0); 4];
-            let mut non_enum_len = 0usize;
-            'enum_scan: for block in &func.blocks {
-                for op in &block.plain_ops {
-                    if matches!(op.kind, OpKind::Const(ConstTree::Scalar { .. })) {
-                        if let Some(res) = op.result {
-                            let def = func.values[res];
-                            if def.carrier == Carrier::Baseline
-                                && !small_ty_contains(&non_enum_tys, non_enum_len, def.ty)
-                            {
-                                if matches!(
-                                    peeled_desc(table, def.ty).map(|d| &d.kind),
-                                    Some(TypeKind::Adt {
-                                        kind: AdtKind::Enum { .. },
-                                        ..
-                                    })
-                                ) {
-                                    bits |= Self::ENUM_CTOR;
-                                    break 'enum_scan;
-                                }
-                                small_ty_insert(&mut non_enum_tys, &mut non_enum_len, def.ty);
-                            }
+            bits |= Self::ENUM_CTOR;
+        }
+        Self(bits)
+    }
+}
+
+fn func_has_scalar_enum_ctor(func: &Func, table: &TypeTable) -> bool {
+    let mut non_enum_tys = [TypeId(0); 8];
+    let mut non_enum_len = 0usize;
+    for block in &func.blocks {
+        for op in &block.plain_ops {
+            if matches!(op.kind, OpKind::Const(ConstTree::Scalar { .. })) {
+                if let Some(res) = op.result {
+                    let def = func.values[res];
+                    if def.carrier == Carrier::Baseline
+                        && !small_ty_contains(&non_enum_tys, non_enum_len, def.ty)
+                    {
+                        if matches!(
+                            peeled_desc(table, def.ty).map(|d| &d.kind),
+                            Some(TypeKind::Adt {
+                                kind: AdtKind::Enum { .. },
+                                ..
+                            })
+                        ) {
+                            return true;
                         }
+                        small_ty_insert(&mut non_enum_tys, &mut non_enum_len, def.ty);
                     }
                 }
             }
         }
-        Self(bits)
     }
+    false
 }
 
 /// Compact dense map of unpinned values built as a statically known enum variant `(TypeId, variant)`.
@@ -640,6 +671,11 @@ impl RoundCache {
             self.pinned_valid = true;
         }
         &self.pinned
+    }
+
+    #[inline]
+    pub(super) fn is_built_valid(&self) -> bool {
+        self.built_valid
     }
 
     pub(super) fn built(&mut self, func: &Func, table: &TypeTable) -> &BuiltUnpinned {
@@ -778,12 +814,20 @@ pub(crate) fn pre_inline_collapse_atomic_switches(
         }
         let mut changed = switch_collapse::canonicalize_atomic_intrinsics(fm, interns);
         let mut cfg = CfgCache::new();
+        let mut scratch = DceScratch::default();
         for _ in 0..6 {
             let mut round = false;
-            let collapsed_enum = const_fold::collapse_exhaustive_enum_switches(fm, table);
+            let collapsed_enum =
+                const_fold::collapse_exhaustive_enum_switches(fm, table, &mut scratch);
             round |= cfg.record(collapsed_enum);
-            let collapsed_ident =
-                switch_collapse::collapse_identical_switches(fm, table, Some(interns), &mut cfg);
+            let collapsed_ident = switch_collapse::collapse_identical_switches(
+                fm,
+                table,
+                Some(interns),
+                true,
+                &mut cfg,
+                &mut scratch,
+            );
             round |= cfg.record(collapsed_ident);
             if round {
                 let _ = cfg.record(jump_thread::remove_unreachable_blocks_tracked(fm, &cfg));
@@ -810,7 +854,12 @@ pub(crate) fn run(func: &mut Func, table: &TypeTable) -> bool {
 /// (`offset`, `arith_offset`, `slice_get_unchecked`, `ptr_metadata`) in `plain_ops` so dead
 /// wrapper structs (such as `core::array::from_fn`'s drop guard) and folded constant-array
 /// pointer chains are swept by `remove_dead_ops` in the same DCE round.
-fn sweep_pure_intrinsics(func: &mut FuncMut<'_>, table: &TypeTable, interns: &Interns) -> bool {
+fn sweep_pure_intrinsics(
+    func: &mut FuncMut<'_>,
+    table: &TypeTable,
+    interns: &Interns,
+    scratch: &mut DceScratch,
+) -> bool {
     let mut has_dead_check = false;
     let mut forget_drops: Vec<(RBlockId, Vec<usize>)> = Vec::new();
     let mut forget_units: Vec<(RBlockId, usize)> = Vec::new();
@@ -862,18 +911,19 @@ fn sweep_pure_intrinsics(func: &mut FuncMut<'_>, table: &TypeTable, interns: &In
         return changed;
     }
 
-    let mut used: IndexVec<ValueId, bool> = IndexVec::from_elem(false, func.values.len());
+    reset_index_vec(&mut scratch.val_flags, func.values.len(), 0);
+    let used = &mut scratch.val_flags;
     for block in &func.blocks {
         for op in block.all_ops() {
             op.kind.for_each_use(|v| {
                 if let Some(slot) = used.get_mut(v) {
-                    *slot = true;
+                    *slot = 1;
                 }
             });
         }
         block.term.for_each_use(|v| {
             if let Some(slot) = used.get_mut(v) {
-                *slot = true;
+                *slot = 1;
             }
         });
     }
@@ -896,7 +946,7 @@ fn sweep_pure_intrinsics(func: &mut FuncMut<'_>, table: &TypeTable, interns: &In
                     )
                 ) && !op
                     .result
-                    .is_some_and(|r| used.get(r).copied().unwrap_or(true))
+                    .is_some_and(|r| used.get(r).copied().unwrap_or(1) != 0)
             });
             has_dead.then_some(bb)
         })
@@ -921,7 +971,7 @@ fn sweep_pure_intrinsics(func: &mut FuncMut<'_>, table: &TypeTable, interns: &In
                 return true;
             }
             op.result
-                .is_some_and(|r| used.get(r).copied().unwrap_or(true))
+                .is_some_and(|r| used.get(r).copied().unwrap_or(1) != 0)
         });
         changed |= plain_ops.len() != before;
     }
@@ -1085,15 +1135,16 @@ fn run_pre_comparison_folds(
     }
     let p = cache.presence(func, table);
     if p.has(OpPresence::DISCR) {
-        let step = const_fold::fold_constant_discriminants(func, table, cache);
+        let step = const_fold::fold_constant_discriminants(func, table, cache, scratch);
         round |= cache.record_ops(step, OpPresence::SCALAR_CONST);
-        if p.has(OpPresence::SWITCH) && func.blocks.len() > 1 {
-            let dom_step = const_fold::fold_dominating_discriminants(func, table, interns, cfg);
+        if p.has(OpPresence::MULTI_DISCR) && p.has(OpPresence::SWITCH) && func.blocks.len() > 1 {
+            let dom_step =
+                const_fold::fold_dominating_discriminants(func, table, interns, cfg, scratch);
             round |= cache.record_ops(dom_step, OpPresence::SCALAR_CONST);
         }
     }
-    if cache.presence(func, table).has(OpPresence::SWITCH) && func.blocks.len() > 1 {
-        let sw_step = const_fold::fold_dominating_switch_values(func, table, cfg);
+    if cache.presence(func, table).has(OpPresence::MULTI_SWITCH) && func.blocks.len() > 1 {
+        let sw_step = const_fold::fold_dominating_switch_values(func, table, cfg, scratch);
         round |= cache.record_ops(sw_step, 0);
     }
     if !func.cells.is_empty() {
@@ -1283,7 +1334,7 @@ fn run_dce_round_folds(
     if ctx.policy.allow_deletions {
         let p = ctx.cache.presence(func, table);
         if p.has(OpPresence::SWITCH) && p.has(OpPresence::DISCR) {
-            let collapsed = const_fold::collapse_exhaustive_enum_switches(func, table);
+            let collapsed = const_fold::collapse_exhaustive_enum_switches(func, table, ctx.scratch);
             if matches!(collapsed, CfgMutation::CfgChanged) {
                 cfg_mutated = true;
             }
@@ -1291,8 +1342,14 @@ fn run_dce_round_folds(
         }
         let p = ctx.cache.presence(func, table);
         if p.has(OpPresence::SWITCH) {
-            let collapsed =
-                switch_collapse::collapse_identical_switches(func, table, interns, ctx.cfg);
+            let collapsed = switch_collapse::collapse_identical_switches(
+                func,
+                table,
+                interns,
+                p.has(OpPresence::DISCR),
+                ctx.cfg,
+                ctx.scratch,
+            );
             if matches!(collapsed, CfgMutation::CfgChanged) {
                 cfg_mutated = true;
             }
@@ -1421,7 +1478,7 @@ pub(crate) fn run_scoped_with_workspace_and_interns_tracked(
             if let Some(interns) = ctx.interns {
                 if ctx.cache.presence(func, table).has(OpPresence::INTRINSIC) {
                     sweep_intrinsics_changed = ctx.cache.record_ops(
-                        sweep_pure_intrinsics(func, table, interns),
+                        sweep_pure_intrinsics(func, table, interns, ctx.scratch),
                         OpPresence::PLAIN_OPS,
                     );
                     deleted_any |= sweep_intrinsics_changed;
@@ -1550,6 +1607,8 @@ fn compute_pinned_and_built(
         }
     }
     let mut cands: Vec<CtorCandidate> = Vec::new();
+    let mut non_enum_tys = [TypeId(0); 8];
+    let mut non_enum_len = 0usize;
     for block in &func.blocks {
         for op in block.all_ops() {
             if !matches!(
@@ -1588,7 +1647,25 @@ fn compute_pinned_and_built(
                     variant: 0,
                     check_transparent: false,
                 }),
-                OpKind::Const(ConstTree::Scalar { bits, .. }) => {
+                OpKind::Const(ConstTree::Scalar { bits, .. })
+                    if !small_ty_contains(&non_enum_tys, non_enum_len, ty) =>
+                {
+                    let Some(desc) = table.get(ty) else {
+                        small_ty_insert(&mut non_enum_tys, &mut non_enum_len, ty);
+                        continue;
+                    };
+                    if desc.js.transparent.is_some()
+                        || !matches!(
+                            peeled_desc(table, ty).map(|d| &d.kind),
+                            Some(TypeKind::Adt {
+                                kind: AdtKind::Enum { .. },
+                                ..
+                            })
+                        )
+                    {
+                        small_ty_insert(&mut non_enum_tys, &mut non_enum_len, ty);
+                        continue;
+                    }
                     cands.push(CtorCandidate::Scalar {
                         result,
                         ty,
@@ -1649,6 +1726,8 @@ fn fill_built_unpinned_from(
     let n_values = func.values.len();
     built.entries.clear();
     reset_index_vec(&mut built.by_val, n_values, u32::MAX);
+    let mut non_enum_tys = [TypeId(0); 8];
+    let mut non_enum_len = 0usize;
     for block in &func.blocks {
         for op in block.all_ops() {
             let Some(result) = op.result else {
@@ -1667,15 +1746,31 @@ fn fill_built_unpinned_from(
                 }
                 OpKind::Const(ConstTree::Aggregate(_)) => 0,
                 OpKind::Const(ConstTree::Scalar { bits, .. }) => {
+                    if small_ty_contains(&non_enum_tys, non_enum_len, ty) {
+                        continue;
+                    }
                     let Some(desc) = table.get(ty) else {
+                        small_ty_insert(&mut non_enum_tys, &mut non_enum_len, ty);
                         continue;
                     };
                     if desc.js.transparent.is_some() {
+                        small_ty_insert(&mut non_enum_tys, &mut non_enum_len, ty);
                         continue;
                     }
                     match scalar_variant_from_desc(table, desc, *bits) {
                         Some(variant) => variant,
-                        None => continue,
+                        None => {
+                            if !matches!(
+                                peeled_desc(table, ty).map(|d| &d.kind),
+                                Some(TypeKind::Adt {
+                                    kind: AdtKind::Enum { .. },
+                                    ..
+                                })
+                            ) {
+                                small_ty_insert(&mut non_enum_tys, &mut non_enum_len, ty);
+                            }
+                            continue;
+                        }
                     }
                 }
                 _ => continue,

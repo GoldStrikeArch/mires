@@ -1,15 +1,14 @@
 //! Source-origin recording, inline-stack tracking, and debug local-name extraction.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use rustc_data_structures::fx::FxHashMap;
 use rustc_index::IndexVec;
 use rustc_middle::mir;
 use rustc_middle::ty::print::with_no_trimmed_paths;
 use rustc_middle::ty::{Instance, TyCtxt};
 use rustc_span::Span;
 
-use mires_object::ident::Loc;
 use mires_object::index_vec::IndexVec as ObjIndexVec;
 use mires_object::jir::interns::StrId;
 use mires_object::jir::origin::{
@@ -22,7 +21,10 @@ use crate::jir::types::TypeCx;
 /// Collects deduplicated [`Origin`] entries and positional tables for one item.
 pub(super) struct OriginRecorder {
     origins: ObjIndexVec<OriginId, Origin>,
-    origin_index: BTreeMap<Origin, OriginId>,
+    origin_index: FxHashMap<Origin, OriginId>,
+    /// Fast per-function lookup keyed by `(kind, span, local_name, scope)`, avoiding repeated
+    /// `walk_chain_collapsed`, `source_fact`, and `inline_stack` `Vec` clones on matching entries.
+    recorded: FxHashMap<(OriginKind, Span, Option<StrId>, mir::SourceScope), OriginId>,
     statement_origins: Vec<OriginId>,
     terminator_origins: ObjIndexVec<BlockId, OriginId>,
     local_origins: ObjIndexVec<LocalId, OriginId>,
@@ -35,7 +37,8 @@ impl OriginRecorder {
     pub(super) fn new(item_path: StrId, root: Option<SourceFactId>) -> Self {
         Self {
             origins: ObjIndexVec::new(),
-            origin_index: BTreeMap::new(),
+            origin_index: FxHashMap::default(),
+            recorded: FxHashMap::default(),
             statement_origins: Vec::new(),
             terminator_origins: ObjIndexVec::new(),
             local_origins: ObjIndexVec::new(),
@@ -70,14 +73,20 @@ impl OriginRecorder {
         info: mir::SourceInfo,
         local_name: Option<StrId>,
     ) -> OriginId {
+        let key = (kind, info.span, local_name, info.scope);
+        if let Some(&id) = self.recorded.get(&key) {
+            return id;
+        }
         let source = source_fact(types, info.span, Some(mir.span));
         let inline_stack = self.scope_stack(types, mir, info.scope);
-        self.intern_origin(Origin {
+        let id = self.intern_origin(Origin {
             kind,
             source,
             local_name,
             inline_stack,
-        })
+        });
+        self.recorded.insert(key, id);
+        id
     }
 
     fn intern_origin(&mut self, origin: Origin) -> OriginId {
@@ -156,13 +165,62 @@ pub(super) fn source_fact<'tcx>(
     let span = mir_span.map_or(span, |mir_span| {
         rustc_span::hygiene::walk_chain_collapsed(span, mir_span)
     });
-    let location = location_of(types.tcx, span)?;
-    let file = types.str(&location.file);
-    Some(types.interns_mut().intern_source_fact(SourceFact {
-        file,
-        line: location.line,
-        col: location.col,
-    }))
+    if span.is_dummy() {
+        return None;
+    }
+    let lo = span.lo();
+    if let Some(&cached) = types.caches.source_facts.get(&lo) {
+        return cached;
+    }
+    let position = types.tcx.sess.source_map().lookup_char_pos(lo);
+    let file_start = position.file.start_pos;
+    let file_id = if let Some(&cached) = types.caches.source_file_str_ids.get(&file_start) {
+        cached
+    } else {
+        let remapped: Option<Arc<str>> = if let Some(shared) = types.shared_caches {
+            let hit = shared
+                .source_file_names
+                .read()
+                .expect("CrateCaches source_file_names RwLock poisoned")
+                .get(&file_start)
+                .cloned();
+            if let Some(hit) = hit {
+                hit
+            } else {
+                let raw = position
+                    .file
+                    .name
+                    .prefer_remapped_unconditionally()
+                    .to_string();
+                let value = (!raw.is_empty()).then(|| Arc::<str>::from(raw));
+                shared
+                    .source_file_names
+                    .write()
+                    .expect("CrateCaches source_file_names RwLock poisoned")
+                    .insert(file_start, value.clone());
+                value
+            }
+        } else {
+            let raw = position
+                .file
+                .name
+                .prefer_remapped_unconditionally()
+                .to_string();
+            (!raw.is_empty()).then(|| Arc::<str>::from(raw))
+        };
+        let str_id = remapped.as_deref().map(|path| types.str(path));
+        types.caches.source_file_str_ids.insert(file_start, str_id);
+        str_id
+    };
+    let fact_id = file_id.map(|file| {
+        types.interns_mut().intern_source_fact(SourceFact {
+            file,
+            line: position.line as u32,
+            col: position.col.0 as u32,
+        })
+    });
+    types.caches.source_facts.insert(lo, fact_id);
+    fact_id
 }
 
 /// The user's name for each local (`names.rs`'s rule: the first `var_debug_info` entry naming the
@@ -222,25 +280,4 @@ pub(super) fn resolve_caller_location_span<'tcx>(
     } else {
         Some(span)
     }
-}
-
-/// Where a span starts, spelled as rustc would spell it in a diagnostic.
-fn location_of(tcx: TyCtxt<'_>, span: Span) -> Option<Loc> {
-    if span.is_dummy() {
-        return None;
-    }
-    let position = tcx.sess.source_map().lookup_char_pos(span.lo());
-    let file = position
-        .file
-        .name
-        .prefer_remapped_unconditionally()
-        .to_string();
-    if file.is_empty() {
-        return None;
-    }
-    Some(Loc {
-        file: Arc::from(file),
-        line: position.line as u32,
-        col: position.col.0 as u32,
-    })
 }

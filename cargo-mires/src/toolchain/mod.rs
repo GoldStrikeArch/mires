@@ -495,7 +495,160 @@ pub fn ensure_rustup_channel(channel: &str, needs_rust_src: bool, verbose: bool)
     Ok(())
 }
 
+/// Executable filename for `rustc` on the current host platform.
+const fn current_rustc_filename() -> &'static str {
+    if cfg!(windows) {
+        "rustc.exe"
+    } else {
+        "rustc"
+    }
+}
+
+fn rustup_home_dir() -> Option<PathBuf> {
+    resolve_rustup_home_from(
+        env::var_os("RUSTUP_HOME").map(PathBuf::from),
+        env::var_os("HOME").map(PathBuf::from),
+        env::var_os("USERPROFILE").map(PathBuf::from),
+        env::consts::OS,
+    )
+}
+
+fn resolve_rustup_home_from(
+    rustup_home: Option<PathBuf>,
+    home: Option<PathBuf>,
+    user_profile: Option<PathBuf>,
+    os: &str,
+) -> Option<PathBuf> {
+    if let Some(explicit) = rustup_home.filter(|p| !p.as_os_str().is_empty()) {
+        return Some(explicit);
+    }
+    if os == "windows" {
+        if let Some(profile) = user_profile.filter(|p| !p.as_os_str().is_empty()) {
+            return Some(profile.join(".rustup"));
+        }
+    }
+    home.filter(|p| !p.as_os_str().is_empty())
+        .map(|h| h.join(".rustup"))
+}
+
+fn looks_like_host_triple(suffix: &str) -> bool {
+    let mut parts = suffix.split('-');
+    let Some(arch) = parts.next() else {
+        return false;
+    };
+    let Some(vendor) = parts.next() else {
+        return false;
+    };
+    let Some(os) = parts.next() else {
+        return false;
+    };
+    // Reject date suffixes like `2026-12-14-aarch64-apple-darwin` when searching for `nightly`.
+    arch.starts_with(|c: char| c.is_ascii_alphabetic())
+        && !vendor.is_empty()
+        && !os.is_empty()
+        && parts.all(|p| !p.is_empty())
+}
+
+pub(crate) fn locate_rustup_toolchain_dir(channel: &str) -> Option<PathBuf> {
+    let toolchains_dir = rustup_home_dir()?.join("toolchains");
+    locate_rustup_toolchain_dir_in(
+        &toolchains_dir,
+        channel,
+        compile_time_host_triple(),
+        current_rustc_filename(),
+    )
+}
+
+pub(crate) fn locate_rustup_rustc_bin(channel: &str) -> Option<PathBuf> {
+    let dir = locate_rustup_toolchain_dir(channel)?;
+    let rustc = dir.join("bin").join(current_rustc_filename());
+    fs::metadata(&rustc)
+        .is_ok_and(|m| m.is_file())
+        .then_some(rustc)
+}
+
+fn rustup_default_host_triple(toolchains_dir: &Path) -> Option<String> {
+    let settings = fs::read_to_string(toolchains_dir.parent()?.join("settings.toml")).ok()?;
+    for line in settings.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("default_host_triple") {
+            let rest = rest.trim_start();
+            if let Some(val) = rest.strip_prefix('=') {
+                let val = val.trim().trim_matches('"').trim_matches('\'');
+                if !val.is_empty() && looks_like_host_triple(val) {
+                    return Some(val.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn locate_rustup_toolchain_dir_in(
+    toolchains_dir: &Path,
+    channel: &str,
+    host_triple: Option<&str>,
+    rustc_filename: &str,
+) -> Option<PathBuf> {
+    if channel.is_empty()
+        || channel == "."
+        || channel == ".."
+        || channel.contains('/')
+        || channel.contains('\\')
+    {
+        return None;
+    }
+
+    let has_rustc =
+        |dir: &Path| fs::metadata(dir.join("bin").join(rustc_filename)).is_ok_and(|m| m.is_file());
+
+    // Prefer rustup's configured `default_host_triple` over the compile-time host triple so
+    // dual-host setups (e.g. Rosetta or gnu+musl) match `rustc +{channel}` cleanly.
+    let configured_host = rustup_default_host_triple(toolchains_dir);
+    let effective_host = configured_host.as_deref().or(host_triple);
+
+    let exact = toolchains_dir.join(channel);
+    if has_rustc(&exact) {
+        return Some(exact);
+    }
+
+    let entries = fs::read_dir(toolchains_dir).ok()?;
+    let prefix = format!("{channel}-");
+    let mut matches: Vec<(String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if let Some(suffix) = name_str.strip_prefix(&prefix) {
+            if looks_like_host_triple(suffix) {
+                let path = entry.path();
+                if has_rustc(&path) {
+                    matches.push((suffix.to_owned(), path));
+                }
+            }
+        }
+    }
+    if let Some(host) = effective_host {
+        if let Some((_, path)) = matches.iter().find(|(suffix, _)| suffix == host) {
+            // If rustup's `settings.toml` did not pin a default host and multiple host triples are
+            // installed for the exact same channel, fail closed to `rustc +{channel}`.
+            if configured_host.is_some() || matches.len() == 1 {
+                return Some(path.clone());
+            }
+            return None;
+        }
+    }
+    if matches.len() == 1 {
+        return matches.into_iter().next().map(|(_, p)| p);
+    }
+    None
+}
+
 pub(crate) fn rustc_channel_is_installed(channel: &str) -> bool {
+    if locate_rustup_rustc_bin(channel).is_some() {
+        return true;
+    }
     let mut cmd = Command::new("rustc");
     cmd.arg(format!("+{channel}"))
         .arg("--version")
@@ -507,6 +660,19 @@ pub(crate) fn rustc_channel_is_installed(channel: &str) -> bool {
 }
 
 fn rust_src_is_installed(channel: &str) -> bool {
+    if let Some(tc_dir) = locate_rustup_toolchain_dir(channel) {
+        if tc_dir
+            .join("lib")
+            .join("rustlib")
+            .join("src")
+            .join("rust")
+            .join("library")
+            .join("core")
+            .is_dir()
+        {
+            return true;
+        }
+    }
     let mut cmd = Command::new("rustc");
     cmd.arg(format!("+{channel}"))
         .args(["--print", "sysroot"])

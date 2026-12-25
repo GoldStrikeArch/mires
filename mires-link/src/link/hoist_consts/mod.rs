@@ -2990,7 +2990,7 @@ fn run_inner<R: HoistRow>(
     // Pass 5: Fold redundant `ArrayBuffer.isView` / constructor / length guards over immutable
     // exact-length top-level `TypedArray` tables (e.g. static `Uint8Array` LUTs) and their local
     // aliases, refreshing item refs so dead `__rt.array_ref` fallbacks can tree-shake away.
-    {
+    if crate::opt::pass_config::PassConfig::from_opts(opts).compact_const_tables() {
         let prog = HoistProgramState {
             table,
             defined,
@@ -3164,7 +3164,9 @@ impl<'a> PartitionSynthPool<'a> {
         if needs_bstr_rewrite {
             crate::lower::bstr::rewrite(&mut decl, opts);
         }
-        let _ = compact_const_stmt(&mut decl, opts.ecma_target(), allow_hex_u8);
+        if !crate::opt::pass_config::PassConfig::from_opts(opts).release_fast {
+            let _ = compact_const_stmt(&mut decl, opts.ecma_target(), allow_hex_u8);
+        }
         let canonical_js = render_canonical_body(&decl, ItemKind::Const, debug_path, opts);
         if let Some(existing) =
             self.by_body

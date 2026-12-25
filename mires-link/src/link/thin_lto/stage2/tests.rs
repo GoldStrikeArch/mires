@@ -3820,7 +3820,7 @@ fn post_abi_windowed_fallback_captures_changed_callees_and_callers() {
         allocator_provider: Default::default(),
         synthesized: None,
         jir: LinkJir::SummaryOnly {
-            summary: Box::new(ItemSummary::synthetic_available(
+            summary: Arc::new(ItemSummary::synthetic_available(
                 JsName::new(name.to_owned()),
                 None,
             )),
@@ -3964,6 +3964,39 @@ fn persistable_batch_enforces_facade_parity_and_zero_witness_failures() {
         PersistableBatch::try_new(b1_input).is_some(),
         "ext-only drift is permitted under MissMode::WholeProgramB1"
     );
+
+    let mut inc_spec_str = make_input(&base_heap, &base_heap);
+    inc_spec_str.str_region_speculative = true;
+    assert!(
+        PersistableBatch::try_new(inc_spec_str).is_none(),
+        "speculative string region must still reject PersistableBatch under MissMode::Incremental"
+    );
+
+    let mut b1_spec_str = make_input(&base_heap, &base_heap);
+    b1_spec_str.miss_mode = MissMode::WholeProgramB1(WholeProgramB1Passes::default());
+    b1_spec_str.str_region_speculative = true;
+    assert!(
+        PersistableBatch::try_new(b1_spec_str).is_some(),
+        "speculative string region is persistable under MissMode::WholeProgramB1"
+    );
+
+    let mut b1_post_o_upgrades = make_input(&base_heap, &drifted_utf16);
+    b1_post_o_upgrades.miss_mode = MissMode::WholeProgramB1(WholeProgramB1Passes::default());
+    b1_post_o_upgrades.post_o.byte_views = ByteViewMode::RawByteDerefs;
+    b1_post_o_upgrades.erased_cast_changed = true;
+    b1_post_o_upgrades.str_region_speculative = true;
+    assert!(
+        PersistableBatch::try_new(b1_post_o_upgrades).is_some(),
+        "deterministic post-O B1 upgrades are persistable under MissMode::WholeProgramB1"
+    );
+
+    let mut b1_witness_fail = make_input(&base_heap, &drifted_utf16);
+    b1_witness_fail.miss_mode = MissMode::WholeProgramB1(WholeProgramB1Passes::default());
+    b1_witness_fail.witnesses_failed = 1;
+    assert!(
+        PersistableBatch::try_new(b1_witness_fail).is_none(),
+        "post-O witness failure must still reject PersistableBatch under MissMode::WholeProgramB1"
+    );
 }
 
 #[test]
@@ -4001,4 +4034,888 @@ fn miss_mode_and_group_abi_encode_invariants() {
     assert!(!baseline.is_speculative());
     assert!(baseline.plan().is_none());
     assert!(baseline.clones().is_empty());
+}
+
+#[test]
+fn release_fast_persists_stage2_cache_with_native_type_candidate_and_hits_on_rebuild() {
+    use mires_object::item::AllocatorProvider;
+    use mires_object::jir::types::{
+        AdtKind, FieldDescriptor, FieldKey, HeapAllocator, NominalAbi, PinnedBoundary,
+        StructCandidate, StructMeta,
+    };
+
+    let dir = temp_dir("release_fast_cache_hit");
+    let cache_dir = dir.join("cache");
+
+    // Construct a two-partition program where partition 1 touches a `Vec` native-type
+    // candidate (which previously forced `WholeProgramB1` + speculative `HostStrRegion`, causing
+    // `PersistableBatch::try_new` to return `None` and 0% Stage-2 cache hits on `ReleaseFast`).
+    let build_native_candidate_obj =
+        |crate_name: &str, crate_id: u64, sym: &str, val: u32| -> Vec<u8> {
+            let mut interns = Interns::default();
+            let str_adt_ty = TypeId(20);
+            interns.types.insert(u32_desc());
+            let mut fields = IndexVec::new();
+            fields.push(FieldDescriptor {
+                key: FieldKey::Name(interns.strings.intern("len".to_owned())),
+                ty: U32,
+                offset: 0,
+            });
+            let str_desc = TypeDescriptor {
+                id: str_adt_ty,
+                name: Some(interns.strings.intern("alloc::vec::Vec".to_owned())),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 900,
+                        local_hash: 1,
+                    },
+                    kind: AdtKind::Struct {
+                        name: interns.strings.intern("Vec".to_owned()),
+                        fields,
+                        meta: StructMeta {
+                            candidate: StructCandidate::Vec(HeapAllocator::Global),
+                            ..StructMeta::default()
+                        },
+                    },
+                    args: Vec::new(),
+                    abi: NominalAbi::Rust,
+                    boundary: PinnedBoundary::None,
+                },
+                layout: LayoutFacts::sized(4, NonZeroU64::new(4).unwrap()),
+                js: JsFacts::plain(str_adt_ty),
+            };
+            interns.types.insert(str_desc);
+
+            let entry_path = interns.strings.intern(format!("{crate_name}::{sym}"));
+            let mut locals = IndexVec::new();
+            locals.push(Local {
+                ty: U32,
+                role: LocalRole::Return,
+            });
+            locals.push(Local {
+                ty: str_adt_ty,
+                role: LocalRole::Argument,
+            });
+            let mut blocks = IndexVec::new();
+            blocks.push(BasicBlock {
+                statements: vec![Statement {
+                    kind: StatementKind::Assign {
+                        destination: Place {
+                            local: LocalId(0),
+                            projection: Vec::new(),
+                            ty: U32,
+                        },
+                        value: Rvalue::Use(Operand {
+                            kind: OperandKind::Constant(Constant::Scalar {
+                                bits: u128::from(val),
+                                width: IntWidth::W32,
+                            }),
+                            ty: U32,
+                        }),
+                    },
+                }],
+                terminator: Terminator::Return,
+                cleanup: false,
+            });
+            let body = Body::Function(FnBody {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id,
+                        local_hash: 1,
+                    },
+                    instantiation: 0,
+                },
+                locals,
+                blocks,
+                semantic: BodySemantic::Ordinary,
+                signature: Signature {
+                    arguments: vec![str_adt_ty],
+                    result: U32,
+                    abi: AbiSignature {
+                        parameters: 1,
+                        spread: None,
+                        caller_location: false,
+                        inline: InlineHint::None,
+                    },
+                },
+            });
+            let origins = make_origins(entry_path, &body);
+            let js_item = mires_object::item::JsItem::new_jir(
+                JsName::new(sym.to_owned()),
+                ItemKind::Fn,
+                BTreeSet::new(),
+                Vec::new(),
+                Linkage::rooted(JsName::new(sym.to_owned())),
+                format!("{crate_name}::{sym}"),
+                mires_object::item::JsItemPayload::encoded(JirItem { body, origins }),
+            );
+            write_object(
+                &[js_item],
+                crate_name,
+                &ObjectIdentity::default(),
+                interns,
+                &BTreeMap::new(),
+            )
+        };
+
+    let p1_bytes = build_native_candidate_obj("crate_str_a", 71, "entry_a", 10);
+    let p2_v1_bytes = build_native_candidate_obj("crate_str_b", 72, "entry_b", 20);
+    let p2_v2_bytes = build_native_candidate_obj("crate_str_b", 72, "entry_b", 99);
+    let opts = release_fast_opts(Some(cache_dir.clone()));
+
+    // 1. Cold `ReleaseFast` build must persist `.part` files into `cache_dir/parts/`.
+    let dcx_cold = Sink::new();
+    let (mut cold_table, cold_reach) = read_items_table(&[&p1_bytes, &p2_v1_bytes]);
+    for item in cold_table.values_mut() {
+        item.allocator_provider = AllocatorProvider::Default;
+    }
+    let _cold_run = crate::link::compile::run(&dcx_cold, &mut cold_table, &cold_reach, &opts);
+    assert_eq!(dcx_cold.errors(), 0);
+    let parts_dir = cache_dir.join("parts");
+    let part_count = std::fs::read_dir(&parts_dir)
+        .expect("ReleaseFast must create cache parts dir")
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("part"))
+        .count();
+    assert_eq!(
+        part_count, 2,
+        "ReleaseFast must persist both partitions to disk cache, found {part_count}"
+    );
+
+    // 2. Warm rebuild on identical inputs: 100% Stage-2 cache hit (zero bodies decoded) and
+    //    bit-identical JS output.
+    let dcx_warm = Sink::new();
+    let (mut warm_table, warm_reach) = read_items_table(&[&p1_bytes, &p2_v1_bytes]);
+    for item in warm_table.values_mut() {
+        item.allocator_provider = AllocatorProvider::Default;
+    }
+    let _warm_run = crate::link::compile::run(&dcx_warm, &mut warm_table, &warm_reach, &opts);
+    assert_eq!(dcx_warm.errors(), 0);
+    assert!(
+        warm_table["entry_a"].jir.body().is_none() && warm_table["entry_b"].jir.body().is_none(),
+        "warm ReleaseFast rebuild must hit Stage-2 cache without decoding bodies"
+    );
+    assert_eq!(warm_table["entry_a"].js, cold_table["entry_a"].js);
+    assert_eq!(warm_table["entry_b"].js, cold_table["entry_b"].js);
+
+    // 3. 1-partition edit: unchanged `entry_a` hits Stage-2 cache (never decoded!), edited
+    //    `entry_b` recompiles cleanly.
+    let dcx_edit = Sink::new();
+    let (mut edit_table, edit_reach) = read_items_table(&[&p1_bytes, &p2_v2_bytes]);
+    for item in edit_table.values_mut() {
+        item.allocator_provider = AllocatorProvider::Default;
+    }
+    let _edit_run = crate::link::compile::run(&dcx_edit, &mut edit_table, &edit_reach, &opts);
+    assert_eq!(dcx_edit.errors(), 0);
+    assert!(
+        edit_table["entry_a"].jir.body().is_none(),
+        "unchanged partition `entry_a` must hit Stage-2 cache on 1-line edit in ReleaseFast"
+    );
+    assert_eq!(edit_table["entry_a"].js, cold_table["entry_a"].js);
+    assert_ne!(edit_table["entry_b"].js, cold_table["entry_b"].js);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end WholeProgramB1 cache test covering HostUtf16Whole, HostUtf16Partition ($h2b), and fail-closed invalidation"
+)]
+fn whole_program_b1_persists_and_restores_host_utf16_whole_partition_and_fails_closed() {
+    use mires_object::item::AllocatorProvider;
+    use mires_object::jir::semantic::StandardOperation;
+
+    const USIZE: TypeId = TypeId(30);
+    const STR_TY: TypeId = TypeId(31);
+    const REF_STR: TypeId = TypeId(32);
+
+    let build_str_interns = || {
+        let mut interns = Interns::new();
+        interns.intern_type(u32_desc());
+        interns.intern_type(TypeDescriptor {
+            id: USIZE,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                width: IntWidth::W32,
+            },
+            layout: LayoutFacts::sized(4, NonZeroU64::new(4).expect("non-zero")),
+            js: JsFacts {
+                shape: JsShape::Int(IntFacts {
+                    signed: false,
+                    width: IntWidth::W32,
+                }),
+                ..JsFacts::plain(USIZE)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: STR_TY,
+            name: None,
+            kind: TypeKind::Str,
+            layout: LayoutFacts::unknown(false),
+            js: JsFacts {
+                is_indirect: true,
+                ..JsFacts::plain(STR_TY)
+            },
+        });
+        interns.intern_type(TypeDescriptor {
+            id: REF_STR,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: STR_TY,
+                mutable: false,
+            },
+            layout: LayoutFacts::sized(8, NonZeroU64::new(4).expect("non-zero")),
+            js: JsFacts::plain(REF_STR),
+        });
+        interns
+    };
+
+    let build_str_caller_obj = |crate_name: &str,
+                                crate_id: u64,
+                                sym: &str,
+                                callee_crate_id: u64,
+                                callee_sym: &str|
+     -> Vec<u8> {
+        let mut interns = build_str_interns();
+        let path_id = interns.intern_str(&format!("{crate_name}::{sym}"));
+        let callee_link = interns.intern_str(callee_sym);
+        let body = Body::Function(FnBody {
+            item: fn_item_id(crate_id, 1),
+            locals: IndexVec::from(vec![
+                Local {
+                    role: LocalRole::Return,
+                    ty: REF_STR,
+                },
+                Local {
+                    role: LocalRole::Argument,
+                    ty: REF_STR,
+                },
+            ]),
+            blocks: IndexVec::from(vec![
+                BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Call(Call {
+                        callee: Callee::Direct(DirectItemRef {
+                            item: fn_item_id(callee_crate_id, 1),
+                            link_name: callee_link,
+                        }),
+                        semantic: CallSemantic::Ordinary,
+                        arguments: vec![Operand {
+                            kind: OperandKind::Copy(Place {
+                                local: LocalId(1),
+                                projection: Vec::new(),
+                                ty: REF_STR,
+                            }),
+                            ty: REF_STR,
+                        }],
+                        destination: Place {
+                            local: LocalId(0),
+                            projection: Vec::new(),
+                            ty: REF_STR,
+                        },
+                        target: Some(BlockId(1)),
+                        unwind: Unwind::Unreachable,
+                        track_caller: CallerLocation::None,
+                    }),
+                },
+                BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Return,
+                },
+            ]),
+            semantic: BodySemantic::Ordinary,
+            signature: Signature {
+                arguments: vec![REF_STR],
+                result: REF_STR,
+                abi: AbiSignature {
+                    parameters: 1,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+            },
+        });
+        let origins = make_origins(path_id, &body);
+        let js_item = mires_object::item::JsItem::new_jir(
+            JsName::new(sym.to_owned()),
+            ItemKind::Fn,
+            BTreeSet::from([JsName::new(callee_sym.to_owned())]),
+            Vec::new(),
+            Linkage::exported(JsName::new(sym.to_owned())),
+            format!("{crate_name}::{sym}"),
+            mires_object::item::JsItemPayload::encoded(JirItem { body, origins }),
+        )
+        .with_allocator_provider(AllocatorProvider::Default);
+        write_object(
+            &[js_item],
+            crate_name,
+            &ObjectIdentity::default(),
+            interns,
+            &BTreeMap::new(),
+        )
+    };
+
+    let build_str_id_obj = |crate_name: &str, crate_id: u64, sym: &str| -> Vec<u8> {
+        let mut interns = build_str_interns();
+        let path_id = interns.intern_str(&format!("{crate_name}::{sym}"));
+        let body = Body::Function(FnBody {
+            item: fn_item_id(crate_id, 1),
+            locals: IndexVec::from(vec![
+                Local {
+                    role: LocalRole::Return,
+                    ty: REF_STR,
+                },
+                Local {
+                    role: LocalRole::Argument,
+                    ty: REF_STR,
+                },
+            ]),
+            blocks: IndexVec::from(vec![BasicBlock {
+                cleanup: false,
+                statements: vec![Statement {
+                    kind: StatementKind::Assign {
+                        destination: Place {
+                            local: LocalId(0),
+                            projection: Vec::new(),
+                            ty: REF_STR,
+                        },
+                        value: Rvalue::Use(Operand {
+                            kind: OperandKind::Copy(Place {
+                                local: LocalId(1),
+                                projection: Vec::new(),
+                                ty: REF_STR,
+                            }),
+                            ty: REF_STR,
+                        }),
+                    },
+                }],
+                terminator: Terminator::Return,
+            }]),
+            semantic: BodySemantic::Ordinary,
+            signature: Signature {
+                arguments: vec![REF_STR],
+                result: REF_STR,
+                abi: AbiSignature {
+                    parameters: 1,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::Never,
+                },
+            },
+        });
+        let origins = make_origins(path_id, &body);
+        let js_item = mires_object::item::JsItem::new_jir(
+            JsName::new(sym.to_owned()),
+            ItemKind::Fn,
+            BTreeSet::new(),
+            Vec::new(),
+            Linkage::internal(),
+            format!("{crate_name}::{sym}"),
+            mires_object::item::JsItemPayload::encoded(JirItem { body, origins }),
+        )
+        .with_allocator_provider(AllocatorProvider::Default);
+        write_object(
+            &[js_item],
+            crate_name,
+            &ObjectIdentity::default(),
+            interns,
+            &BTreeMap::new(),
+        )
+    };
+
+    // Bytes-requiring callee calling `StrByteAt` (forces `bytes_helper` into `Bytes` while
+    // `host_entry` remains `HostUtf16` and calls `bytes_helper$h2b`).
+    let build_bytes_helper_obj = |crate_name: &str, crate_id: u64, sym: &str| -> Vec<u8> {
+        let mut interns = build_str_interns();
+        let path_id = interns.intern_str(&format!("{crate_name}::{sym}"));
+        let byte_at_sym = "str_byte_at_prim$h1";
+        let byte_at_link = interns.intern_str(byte_at_sym);
+        let byte_at_path = interns.intern_str("core::str::byte_at_prim");
+
+        let byte_at_body = Body::Function(FnBody {
+            item: fn_item_id(crate_id, 2),
+            locals: IndexVec::from(vec![
+                Local {
+                    role: LocalRole::Return,
+                    ty: U32,
+                },
+                Local {
+                    role: LocalRole::Argument,
+                    ty: REF_STR,
+                },
+                Local {
+                    role: LocalRole::Argument,
+                    ty: USIZE,
+                },
+            ]),
+            blocks: IndexVec::from(vec![BasicBlock {
+                cleanup: false,
+                statements: vec![Statement {
+                    kind: StatementKind::Assign {
+                        destination: Place {
+                            local: LocalId(0),
+                            projection: Vec::new(),
+                            ty: U32,
+                        },
+                        value: Rvalue::Use(const_u32(65)),
+                    },
+                }],
+                terminator: Terminator::Return,
+            }]),
+            semantic: BodySemantic::Standard(StandardOperation::StrByteAt),
+            signature: Signature {
+                arguments: vec![REF_STR, USIZE],
+                result: U32,
+                abi: AbiSignature {
+                    parameters: 2,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::Never,
+                },
+            },
+        });
+        let byte_at_origins = make_origins(byte_at_path, &byte_at_body);
+        let byte_at_item = mires_object::item::JsItem::new_jir(
+            JsName::new(byte_at_sym.to_owned()),
+            ItemKind::Fn,
+            BTreeSet::new(),
+            Vec::new(),
+            Linkage::internal(),
+            "core::str::byte_at_prim".to_owned(),
+            mires_object::item::JsItemPayload::encoded(JirItem {
+                body: byte_at_body,
+                origins: byte_at_origins,
+            }),
+        )
+        .with_allocator_provider(AllocatorProvider::Default);
+
+        let helper_body = Body::Function(FnBody {
+            item: fn_item_id(crate_id, 1),
+            locals: IndexVec::from(vec![
+                Local {
+                    role: LocalRole::Return,
+                    ty: REF_STR,
+                },
+                Local {
+                    role: LocalRole::Argument,
+                    ty: REF_STR,
+                },
+                Local {
+                    role: LocalRole::Temporary,
+                    ty: U32,
+                },
+            ]),
+            blocks: IndexVec::from(vec![
+                BasicBlock {
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Call(Call {
+                        callee: Callee::Direct(DirectItemRef {
+                            item: fn_item_id(crate_id, 2),
+                            link_name: byte_at_link,
+                        }),
+                        semantic: CallSemantic::Standard(StandardOperation::StrByteAt),
+                        arguments: vec![
+                            Operand {
+                                kind: OperandKind::Copy(Place {
+                                    local: LocalId(1),
+                                    projection: Vec::new(),
+                                    ty: REF_STR,
+                                }),
+                                ty: REF_STR,
+                            },
+                            Operand {
+                                kind: OperandKind::Constant(Constant::Scalar {
+                                    bits: 0,
+                                    width: IntWidth::W32,
+                                }),
+                                ty: USIZE,
+                            },
+                        ],
+                        destination: Place {
+                            local: LocalId(2),
+                            projection: Vec::new(),
+                            ty: U32,
+                        },
+                        target: Some(BlockId(1)),
+                        unwind: Unwind::Unreachable,
+                        track_caller: CallerLocation::None,
+                    }),
+                },
+                BasicBlock {
+                    cleanup: false,
+                    statements: vec![Statement {
+                        kind: StatementKind::Assign {
+                            destination: Place {
+                                local: LocalId(0),
+                                projection: Vec::new(),
+                                ty: REF_STR,
+                            },
+                            value: Rvalue::Use(Operand {
+                                kind: OperandKind::Copy(Place {
+                                    local: LocalId(1),
+                                    projection: Vec::new(),
+                                    ty: REF_STR,
+                                }),
+                                ty: REF_STR,
+                            }),
+                        },
+                    }],
+                    terminator: Terminator::Return,
+                },
+            ]),
+            semantic: BodySemantic::Ordinary,
+            signature: Signature {
+                arguments: vec![REF_STR],
+                result: REF_STR,
+                abi: AbiSignature {
+                    parameters: 1,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::Never,
+                },
+            },
+        });
+        let helper_origins = make_origins(path_id, &helper_body);
+        let helper_item = mires_object::item::JsItem::new_jir(
+            JsName::new(sym.to_owned()),
+            ItemKind::Fn,
+            BTreeSet::from([JsName::new(byte_at_sym.to_owned())]),
+            Vec::new(),
+            Linkage::internal(),
+            format!("{crate_name}::{sym}"),
+            mires_object::item::JsItemPayload::encoded(JirItem {
+                body: helper_body,
+                origins: helper_origins,
+            }),
+        )
+        .with_allocator_provider(AllocatorProvider::Default);
+        write_object(
+            &[helper_item, byte_at_item],
+            crate_name,
+            &ObjectIdentity::default(),
+            interns,
+            &BTreeMap::new(),
+        )
+    };
+
+    let release_speed_opts = |cdir: Option<PathBuf>| -> Opts {
+        let mut raw = RawOpts::default();
+        raw.apply_profile(Profile::ReleaseSpeed);
+        raw.thin_lto = mires_object::opts::ThinLtoMode::On;
+        raw.runtime = mires_object::opts::RuntimeMode::None;
+        raw.minify = mires_object::opts::MinifyMode::Off;
+        raw.cache_dir = cdir;
+        let opts = raw.validate().expect("valid ReleaseSpeed ThinLTO opts");
+        assert!(opts.use_thin_lto());
+        opts
+    };
+
+    let dir = temp_dir("b1_host_str_cache");
+
+    // -----------------------------------------------------------------------
+    // Scenario 1: `HostUtf16Whole` in `ReleaseSpeed` (`WholeProgramB1`).
+    // -----------------------------------------------------------------------
+    let whole_cache = dir.join("cache_whole");
+    let whole_caller_bytes =
+        build_str_caller_obj("crate_w_a", 201, "whole_entry", 202, "str_id$h1");
+    let whole_id_bytes = build_str_id_obj("crate_w_b", 202, "str_id$h1");
+    let whole_opts = release_speed_opts(Some(whole_cache.clone()));
+
+    let dcx_w_cold = Sink::new();
+    let (mut w_cold_table, w_cold_reach) =
+        read_items_table(&[&whole_caller_bytes, &whole_id_bytes]);
+    for item in w_cold_table.values_mut() {
+        item.allocator_provider = AllocatorProvider::Default;
+    }
+    let w_cold_run =
+        crate::link::compile::run(&dcx_w_cold, &mut w_cold_table, &w_cold_reach, &whole_opts);
+    assert_eq!(dcx_w_cold.errors(), 0);
+    assert!(
+        matches!(
+            w_cold_run.host_str_mode(),
+            crate::link::compile::LaneHostStrMode::WholeProgram
+        ),
+        "expected HostUtf16Whole on pure &str ReleaseSpeed fixture, got {:?}",
+        w_cold_run.host_str_mode()
+    );
+    let b1_files: Vec<PathBuf> = fs::read_dir(whole_cache.join("b1"))
+        .expect("WholeProgramB1 must create cache/b1 dir")
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("b1"))
+        .collect();
+    assert_eq!(b1_files.len(), 1, "expected exactly 1 persisted .b1 meta");
+
+    let dcx_w_warm = Sink::new();
+    let (mut w_warm_table, w_warm_reach) =
+        read_items_table(&[&whole_caller_bytes, &whole_id_bytes]);
+    for item in w_warm_table.values_mut() {
+        item.allocator_provider = AllocatorProvider::Default;
+    }
+    let w_warm_run =
+        crate::link::compile::run(&dcx_w_warm, &mut w_warm_table, &w_warm_reach, &whole_opts);
+    assert_eq!(dcx_w_warm.errors(), 0);
+    assert!(
+        matches!(
+            w_warm_run.host_str_mode(),
+            crate::link::compile::LaneHostStrMode::WholeProgram
+        ),
+        "warm WholeProgramB1 hit must restore LaneHostStrMode::WholeProgram, got {:?}",
+        w_warm_run.host_str_mode()
+    );
+    assert!(
+        w_warm_table["str_id$h1"].jir.body().is_none(),
+        "warm WholeProgramB1 hit must not decode internal partition body"
+    );
+    assert_eq!(
+        w_warm_table["whole_entry"].js,
+        w_cold_table["whole_entry"].js
+    );
+    assert_eq!(w_warm_table["str_id$h1"].js, w_cold_table["str_id$h1"].js);
+
+    // -----------------------------------------------------------------------
+    // Scenario 2: `HostUtf16Partition` with `$h2b` adapter + full link JS parity
+    //             + fail-closed corruption/missing-meta/digest-mismatch recovery.
+    // -----------------------------------------------------------------------
+    let part_cache = dir.join("cache_part");
+    let part_caller_bytes =
+        build_str_caller_obj("crate_p_a", 211, "host_entry", 212, "bytes_helper$h1");
+    let part_helper_bytes = build_bytes_helper_obj("crate_p_b", 212, "bytes_helper$h1");
+    let part_opts = release_speed_opts(Some(part_cache.clone()));
+
+    let dcx_p_cold = Sink::new();
+    let (mut p_cold_table, p_cold_reach) =
+        read_items_table(&[&part_caller_bytes, &part_helper_bytes]);
+    for item in p_cold_table.values_mut() {
+        item.allocator_provider = AllocatorProvider::Default;
+    }
+    let p_cold_run =
+        crate::link::compile::run(&dcx_p_cold, &mut p_cold_table, &p_cold_reach, &part_opts);
+    assert_eq!(dcx_p_cold.errors(), 0);
+    let cold_host_items = match p_cold_run.host_str_mode() {
+        crate::link::compile::LaneHostStrMode::Partitioned(items) => items.clone(),
+        other => panic!("expected HostUtf16Partition on mixed Host/Bytes fixture, got {other:?}"),
+    };
+    assert!(
+        cold_host_items.contains(&JsName::new("host_entry".to_owned())),
+        "expected host_entry in HostUtf16 partition"
+    );
+    assert!(
+        !cold_host_items.contains(&JsName::new("bytes_helper$h1".to_owned())),
+        "expected bytes_helper$h1 in Bytes partition"
+    );
+    let adapter_name = JsName::new("bytes_helper$h1$h2b".to_owned());
+    assert!(
+        p_cold_table.contains_key(&adapter_name),
+        "expected synthesized `$h2b` adapter in cold table"
+    );
+
+    // Warm hit via `compile::run`: 100% cache hit, zero internal decode, exact `$h2b` adapter &
+    // `host_str_mode` restored!
+    let dcx_p_warm = Sink::new();
+    let (mut p_warm_table, p_warm_reach) =
+        read_items_table(&[&part_caller_bytes, &part_helper_bytes]);
+    for item in p_warm_table.values_mut() {
+        item.allocator_provider = AllocatorProvider::Default;
+    }
+    let p_warm_run =
+        crate::link::compile::run(&dcx_p_warm, &mut p_warm_table, &p_warm_reach, &part_opts);
+    assert_eq!(dcx_p_warm.errors(), 0);
+    match p_warm_run.host_str_mode() {
+        crate::link::compile::LaneHostStrMode::Partitioned(items) => {
+            assert_eq!(items, &cold_host_items);
+        }
+        other => panic!("warm hit must restore LaneHostStrMode::Partitioned, got {other:?}"),
+    }
+    assert!(
+        p_warm_table["bytes_helper$h1"].jir.body().is_none(),
+        "warm WholeProgramB1 HostUtf16Partition hit must not decode internal bytes_helper$h1"
+    );
+    assert!(
+        p_warm_table.contains_key(&adapter_name),
+        "warm hit must restore `$h2b` adapter from ProgramB1Meta.extra_items"
+    );
+    assert_eq!(
+        p_warm_table[&adapter_name].js,
+        p_cold_table[&adapter_name].js
+    );
+    assert_eq!(p_warm_table["host_entry"].js, p_cold_table["host_entry"].js);
+    assert_eq!(
+        p_warm_table["bytes_helper$h1"].js,
+        p_cold_table["bytes_helper$h1"].js
+    );
+    assert_eq!(
+        p_warm_run.witnesses_recorded(),
+        p_cold_run.witnesses_recorded()
+    );
+
+    // Full end-to-end `link::run` parity (including export facades!) cold vs warm vs uncached.
+    let caller_o = dir.join("part_caller.o");
+    let helper_o = dir.join("part_helper.o");
+    fs::write(&caller_o, &part_caller_bytes).expect("write part_caller.o");
+    fs::write(&helper_o, &part_helper_bytes).expect("write part_helper.o");
+    let link_part = |out_name: &str, cdir: Option<PathBuf>| -> String {
+        let out_js = dir.join(out_name);
+        let manifest = Manifest {
+            version: MANIFEST_VERSION,
+            crate_name: "crate_p_a".to_owned(),
+            objects: vec![caller_o.clone(), helper_o.clone()],
+            sources: Vec::new(),
+            crate_type: "cdylib".to_owned(),
+            output: Some(out_js.clone()),
+            rlibs: Vec::new(),
+            opts: release_speed_opts(cdir),
+        };
+        assert_eq!(crate::link::run(&manifest), 0);
+        fs::read_to_string(&out_js).expect("read linked js")
+    };
+    let link_cache = dir.join("cache_link_part");
+    let uncached_js = link_part("uncached_part.js", None);
+    let cold_js = link_part("cold_part.js", Some(link_cache.clone()));
+    let warm_js = link_part("warm_part.js", Some(link_cache));
+    assert_eq!(uncached_js, cold_js, "HostUtf16Partition uncached != cold");
+    assert_eq!(cold_js, warm_js, "HostUtf16Partition cold != warm");
+    assert!(
+        warm_js.contains("bytes_helper$h1$h2b"),
+        "expected `$h2b` adapter in warm linked JS:\n{warm_js}"
+    );
+
+    // Fail-closed test A: corrupting `b1/*.b1` falls back cleanly as a miss and recovers.
+    let part_b1_path = fs::read_dir(part_cache.join("b1"))
+        .expect("read b1 dir")
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.extension().and_then(|s| s.to_str()) == Some("b1"))
+        .expect("b1 file exists");
+    fs::write(&part_b1_path, b"corrupt-b1-meta").expect("corrupt b1 file");
+    let dcx_corrupt = Sink::new();
+    let (mut p_corrupt_table, p_corrupt_reach) =
+        read_items_table(&[&part_caller_bytes, &part_helper_bytes]);
+    for item in p_corrupt_table.values_mut() {
+        item.allocator_provider = AllocatorProvider::Default;
+    }
+    let _ = crate::link::compile::run(
+        &dcx_corrupt,
+        &mut p_corrupt_table,
+        &p_corrupt_reach,
+        &part_opts,
+    );
+    assert_eq!(dcx_corrupt.errors(), 0);
+    assert!(
+        p_corrupt_table["bytes_helper$h1"].jir.body().is_some(),
+        "corrupted ProgramB1Meta must fail closed as a cache miss"
+    );
+    assert_eq!(
+        p_corrupt_table["host_entry"].js,
+        p_cold_table["host_entry"].js
+    );
+
+    // Fail-closed test B: valid `ProgramB1Meta` with mismatched `str_region_digest` misses `.part`
+    // lookups cleanly and falls back to full recompile.
+    let cache_handle = crate::link::partition::cache::PartitionCache::new(part_cache.clone());
+    let b1_stem = part_b1_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .expect("b1 stem");
+    let parsed_raw = u128::from_str_radix(b1_stem, 16).expect("hex key");
+    let b1_key =
+        crate::link::partition::cache::ProgramB1Key::from_hash(mires_object::jir::hash::Hash128 {
+            hi: (parsed_raw >> 64) as u64,
+            lo: parsed_raw as u64,
+        });
+    let mut bad_digest_meta = cache_handle
+        .read_b1_meta(b1_key)
+        .expect("recovered b1 meta must be readable");
+    bad_digest_meta.str_region_digest =
+        mires_object::jir::hash::Hash128::of(b"mismatched-str-region-digest");
+    cache_handle
+        .write_b1_meta(&bad_digest_meta)
+        .expect("overwrite with mismatched digest");
+    let dcx_mismatch = Sink::new();
+    let (mut p_mis_table, p_mis_reach) =
+        read_items_table(&[&part_caller_bytes, &part_helper_bytes]);
+    for item in p_mis_table.values_mut() {
+        item.allocator_provider = AllocatorProvider::Default;
+    }
+    let _ = crate::link::compile::run(&dcx_mismatch, &mut p_mis_table, &p_mis_reach, &part_opts);
+    assert_eq!(dcx_mismatch.errors(), 0);
+    assert!(
+        p_mis_table["bytes_helper$h1"].jir.body().is_some(),
+        "mismatched str_region_digest must miss .part lookup and fail closed"
+    );
+    assert_eq!(p_mis_table["host_entry"].js, p_cold_table["host_entry"].js);
+
+    // Fail-closed test C: removing `b1/*.b1` forces a clean miss even though `.part` files exist.
+    fs::remove_file(&part_b1_path).expect("remove b1 file");
+    let dcx_missing = Sink::new();
+    let (mut p_miss_table, p_miss_reach) =
+        read_items_table(&[&part_caller_bytes, &part_helper_bytes]);
+    let _ = crate::link::compile::run(&dcx_missing, &mut p_miss_table, &p_miss_reach, &part_opts);
+    assert_eq!(dcx_missing.errors(), 0);
+    assert!(
+        p_miss_table["bytes_helper$h1"].jir.body().is_some(),
+        "missing ProgramB1Meta must fail closed as a cache miss"
+    );
+    assert_eq!(p_miss_table["host_entry"].js, p_cold_table["host_entry"].js);
+
+    // Fail-closed test D: deleting ONE `.part` file while `b1/*.b1` remains valid enforces
+    // all-or-nothing fallback across every partition and recovers cleanly.
+    let one_part_path = fs::read_dir(part_cache.join("parts"))
+        .expect("read parts dir")
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.extension().and_then(|s| s.to_str()) == Some("part"))
+        .expect("at least one .part file exists");
+    fs::remove_file(&one_part_path).expect("remove one .part file");
+    let dcx_partial = Sink::new();
+    let (mut p_partial_table, p_partial_reach) =
+        read_items_table(&[&part_caller_bytes, &part_helper_bytes]);
+    let _ = crate::link::compile::run(
+        &dcx_partial,
+        &mut p_partial_table,
+        &p_partial_reach,
+        &part_opts,
+    );
+    assert_eq!(dcx_partial.errors(), 0);
+    assert!(
+        p_partial_table["bytes_helper$h1"].jir.body().is_some(),
+        "deleting any .part file under WholeProgramB1 must fall back all-or-nothing"
+    );
+    assert_eq!(
+        p_partial_table["host_entry"].js,
+        p_cold_table["host_entry"].js
+    );
+
+    fs::remove_dir_all(&dir).expect("clean temp dir");
+}
+
+#[test]
+fn thin_lto_opts_hash_tracks_sorted_roots_deterministically() {
+    use crate::link::partition::opts_hash_with_env;
+
+    let env = crate::env::LinkEnv::default();
+    let hash = |opts: &Opts| opts_hash_with_env(opts, &env);
+
+    let a_only = Opts::default().with_roots(vec!["foo".to_owned()]);
+    let ab = Opts::default().with_roots(vec!["foo".to_owned(), "bar".to_owned()]);
+    let ba = Opts::default().with_roots(vec!["bar".to_owned(), "foo".to_owned()]);
+    let ab_dup =
+        Opts::default().with_roots(vec!["foo".to_owned(), "bar".to_owned(), "foo".to_owned()]);
+
+    assert_ne!(
+        hash(&a_only),
+        hash(&ab),
+        "adding an extra root must invalidate ThinLTO/B1 cache keys"
+    );
+    assert_eq!(
+        hash(&ab),
+        hash(&ba),
+        "root order must not spuriously bust cache keys"
+    );
+    assert_eq!(hash(&ab), hash(&ab_dup));
 }

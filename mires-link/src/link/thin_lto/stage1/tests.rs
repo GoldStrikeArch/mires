@@ -4475,12 +4475,12 @@ fn stage1_fat_decoupled_relative_str_offset_caches_state_hint_and_keeps_native_s
 
     let cache_dir = temp_cache_dir("fat_decoupled");
     let cache = PartitionCache::new(cache_dir.clone());
-    let opts = Opts::for_profile(Profile::ReleaseFast);
+    let opts = Opts::for_profile(Profile::ReleaseSpeed);
     let cgu = CguPartitionMap::default();
     let dcx = Sink::new();
 
-    // Cold build: exact Stage 1 str_provenance proves `ThinStrProv::FatDecoupled`, keeping
-    // `native_string_enabled = true` and activating `may_run_fat_region`.
+    // Cold build (`ReleaseSpeed`): exact Stage 1 str_provenance proves `ThinStrProv::FatDecoupled`,
+    // keeping `native_string_enabled = true` and activating `may_run_fat_region`.
     let (mut cold_table, cold_reach) = load_lazy_table(&[&relative_offset_bytes]);
     for item in cold_table.values_mut() {
         item.allocator_provider = AllocatorProvider::Default;
@@ -4512,6 +4512,33 @@ fn stage1_fat_decoupled_relative_str_offset_caches_state_hint_and_keeps_native_s
         cold_runner.counts(),
         (0, 1),
         "<=25k optimized build must run exact analyze_stage1_fat_str directly without imprecise probe"
+    );
+
+    // `ReleaseFast` with the exact same `FatDecoupled` program must ALWAYS remain in
+    // `ThinLtoB1Plan::PartitionOnly` so Stage 2 persists partition cache entries.
+    let fast_opts = Opts::for_profile(Profile::ReleaseFast);
+    let (mut fast_table, fast_reach) = load_lazy_table(&[&relative_offset_bytes]);
+    for item in fast_table.values_mut() {
+        item.allocator_provider = AllocatorProvider::Default;
+    }
+    let fast_runner = CountingStrProvLowerer::new();
+    let fast_plan = solve_stage1_full_for_test(
+        &mut fast_table,
+        Stage1RunInput {
+            dcx: &dcx,
+            reachable: &fast_reach,
+            opts: &fast_opts,
+            bigint_prefix: None,
+            cgu_map: &cgu,
+            cache: None,
+        },
+        StrProvenanceMode::Auto,
+        &fast_runner,
+    );
+    assert_eq!(fast_plan.str_prov, StrProvState::FatDecoupled);
+    assert!(
+        !fast_plan.b1_plan.is_whole_program(),
+        "ReleaseFast must ALWAYS stay in PartitionOnly even when FatDecoupled is active"
     );
 
     // Warm build on fresh lazy table: hits cached `strprov/*.state` + `repr/` + `heap/`
@@ -4794,7 +4821,12 @@ fn whole_program_b1_active_enables_for_bounded_release_size_and_speed_profiles()
     );
     assert!(
         !fast_plan.b1_plan.is_whole_program(),
-        "ReleaseFast without native_types/fat_str/SoA must stay in selective incremental mode"
+        "ReleaseFast must ALWAYS stay in PartitionOnly selective incremental mode"
+    );
+    assert_ne!(
+        thin_lto_opts_hash(&Opts::for_profile(Profile::ReleaseFast)),
+        thin_lto_opts_hash(&Opts::for_profile(Profile::ReleaseSpeed)),
+        "thin_lto_opts_hash must distinguish ReleaseFast vs ReleaseSpeed"
     );
 
     let size_plan = solve_stage1_full_for_test(

@@ -3700,7 +3700,7 @@ mod tests {
             optimization: Default::default(),
             allocator_provider,
             jir: LinkJir::Decoded {
-                summary: Box::new(summary),
+                summary: std::sync::Arc::new(summary),
                 body: Box::new(body),
                 origins: None,
                 object: None,

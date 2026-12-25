@@ -3,7 +3,7 @@
 //! identity classification.
 
 use rustc_attr_ir::LangItem;
-use rustc_data_structures::fx::{FxHashMap, FxHashSet};
+use rustc_data_structures::fx::FxHashSet;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
 use rustc_hir::Mutability;
@@ -15,6 +15,7 @@ use mires_object::jir::types::{
     PinnedBoundary, StructBoundaryKind, StructCandidate, StructMeta, WellKnownAdt,
 };
 
+use crate::cgu::BoundaryCache;
 use crate::value::typing_env;
 
 use super::enclosing_mods_eq;
@@ -43,7 +44,7 @@ pub(crate) fn struct_meta<'tcx>(
     ty: Ty<'tcx>,
     definition: ty::AdtDef<'tcx>,
     arguments: ty::GenericArgs<'tcx>,
-    boundary_cache: &mut FxHashMap<DefId, BoundaryKind>,
+    boundary_cache: &mut BoundaryCache<'_>,
 ) -> StructMeta {
     let did = definition.did();
     let candidate = classify_struct_candidate(tcx, did, arguments);
@@ -64,7 +65,7 @@ pub(crate) fn enum_meta<'tcx>(
     tcx: TyCtxt<'tcx>,
     ty: Ty<'tcx>,
     definition: ty::AdtDef<'tcx>,
-    boundary_cache: &mut FxHashMap<DefId, BoundaryKind>,
+    boundary_cache: &mut BoundaryCache<'_>,
 ) -> EnumMeta {
     let boundary_kind = enum_boundary_kind(classify_boundary_cached(
         tcx,
@@ -80,7 +81,7 @@ pub(crate) fn enum_meta<'tcx>(
 pub(crate) fn union_is_opaque(
     tcx: TyCtxt<'_>,
     definition: ty::AdtDef<'_>,
-    boundary_cache: &mut FxHashMap<DefId, BoundaryKind>,
+    boundary_cache: &mut BoundaryCache<'_>,
 ) -> bool {
     classify_boundary_cached(tcx, definition.did(), boundary_cache) == BoundaryKind::Opaque
 }
@@ -315,18 +316,6 @@ fn is_pure_structural_eq_hash_ty<'tcx>(
         }
         _ => false,
     }
-}
-
-/// Resolves an explicit custom JS discriminant property name (`#[js_export(tag = "..")]` /
-/// `__MIRES_EXPORT_TAG`) for an enum type `ty`, returning `None` for non-enums or default `"TAG"`.
-pub(crate) fn enum_tag_key<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<String> {
-    let ty::Adt(def, _) = ty.kind() else {
-        return None;
-    };
-    if !def.is_enum() {
-        return None;
-    }
-    crate::naming::export_enum_tag(tcx, def.did())
 }
 
 /// Whether `ty` is a host-boundary handle type: either `mires::HostHandle` or any
