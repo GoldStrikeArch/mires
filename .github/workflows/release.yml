@@ -584,6 +584,12 @@ jobs:
             fi
           done
 
+          vite_unplugin_dep=$(node -p 'JSON.parse(require("node:fs").readFileSync("packages/vite-plugin-mires/package.json","utf8")).dependencies?.["unplugin-mires"] ?? ""')
+          if [ "${vite_unplugin_dep}" != "^${version}" ]; then
+            echo "::error::packages/vite-plugin-mires/package.json dependencies[\"unplugin-mires\"] is ${vite_unplugin_dep}, expected ^${version}" >&2
+            exit 1
+          fi
+
           node packages/mires-cli/stage-platform-packages.mjs --check --version "${version}"
           node --test packages/unplugin-mires/test.mjs packages/vite-plugin-mires/test.mjs packages/mires-cli/test.mjs
 
@@ -617,7 +623,7 @@ jobs:
           publish_npm_pkg() {
             local dir="$1"
             local name="$2"
-            if npm view "${name}@${VERSION}" version >/dev/null 2>&1; then
+            if npm view "${name}@${VERSION}" version </dev/null >/dev/null 2>&1; then
               echo "Skipping ${name}@${VERSION} (already published on npm)"
               return 0
             fi
@@ -626,13 +632,13 @@ jobs:
             if [[ "${VERSION}" == *-* ]]; then
               tag_args=(--tag next)
             fi
-            (cd "${dir}" && npm publish --access public --provenance "${tag_args[@]}")
+            (cd "${dir}" && npm publish --access public --provenance "${tag_args[@]}" < /dev/null)
           }
 
           wait_for_npm_pkg() {
             local name="$1"
             for attempt in $(seq 1 12); do
-              if npm view "${name}@${VERSION}" version >/dev/null 2>&1; then
+              if npm view "${name}@${VERSION}" version </dev/null >/dev/null 2>&1; then
                 return 0
               fi
               sleep 5

@@ -914,9 +914,14 @@ pub(super) fn build_class_method_wrapper(
     )?;
     let method_section_owned = if spec.unchecked && !ctx.section.is_unchecked() {
         Some(
-            ExportSection::from_parts_checked(true, true, ctx.section.chunk().cloned())
-                .expect("marshaled method section")
-                .encode(),
+            ExportSection::from_parts_with_client(
+                true,
+                true,
+                ctx.section.is_client(),
+                ctx.section.chunk().cloned(),
+            )
+            .expect("marshaled method section")
+            .encode(),
         )
     } else {
         None

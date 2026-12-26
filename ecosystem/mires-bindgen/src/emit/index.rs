@@ -11,8 +11,8 @@ use crate::{BindgenOptions, BindgenOutput, BindgenStats, ImportMode};
 
 use super::deps::{collect_scope_dependencies, collect_type_deps};
 use super::ident::{
-    class_rust_ident, is_js_ident, is_reserved_rust_crate_mod, qualify_js_name,
-    sanitize_generic_param_ident, sanitize_snake_ident, sanitize_type_ident,
+    class_rust_ident, default_export_value_ident, is_js_ident, is_reserved_rust_crate_mod,
+    qualify_js_name, sanitize_generic_param_ident, sanitize_snake_ident, sanitize_type_ident,
     sanitize_type_params_with_renames, strip_keyword_escape,
 };
 use super::react::is_react_class_component;
@@ -139,6 +139,28 @@ pub(super) fn callable_interface_fn_type(iface: &TsInterface) -> Option<TsType> 
                 .unwrap_or(TsType::Primitive(TsPrimitive::Void)),
         ),
     })
+}
+
+/// Returns `true` when a non-optional callable property on a `#[js_interface]` cannot be
+/// represented faithfully as a typed `JsFn<...>` struct field (multi-overload, method-level
+/// generics, optional parameters, rest parameters, or arity > 4), so promoting it to a
+/// `#[js(method = "...")]` avoids losing overloads / optional-param ergonomics or degrading to
+/// `JsValue`. Plain 0..=4-arg required-param callbacks stay `#[js_interface]` struct fields so
+/// builders expose typed setters.
+pub(super) fn should_promote_interface_callable_property(sigs: &[TsCallSig]) -> bool {
+    if sigs.is_empty() {
+        return false;
+    }
+    if sigs.len() > 1 {
+        return true;
+    }
+    let sig = &sigs[0];
+    !sig.type_params.is_empty()
+        || sig.params.len() > 4
+        || sig
+            .params
+            .iter()
+            .any(|p| p.kind.is_optional() || p.kind.is_rest())
 }
 
 fn collect_react_namespaces(file: &DtsFile) -> BTreeSet<String> {
@@ -322,15 +344,19 @@ impl IndexedProgram {
         self.include_filter = include_filter;
 
         // Pass 2: register all symbol kinds, disambiguate builder collisions, and record shadowed
-        // Rust/mires prelude identifiers.
+        // Rust/mires prelude identifiers (including React component unit structs emitted by
+        // `extern_components!`, e.g. `pub fn Option(...)` shadowing `core::option::Option`).
         for scope in &scopes {
             self.register_scope_symbols(scope, ScopeId::Root);
         }
-
-        // Pass 3: detect cyclic `pub type` aliases so Rust never hits E0391.
         for scope in &scopes {
-            self.detect_cyclic_aliases(scope, ScopeId::Root);
+            self.register_scope_react_components(scope, ScopeId::Root);
         }
+
+        // Pass 3: detect cyclic `pub type` aliases (including pure callable interfaces) across
+        // all root scopes and nested namespaces so Rust never hits E0391.
+        let root_refs: Vec<&MergedScope> = scopes.iter().collect();
+        self.detect_cyclic_aliases_in_scopes(&root_refs, ScopeId::Root);
 
         // Pass 4: whole-graph fixed-point phantom generic pruning across ALL `Class`, `Interface`,
         // `TypeAliasObject`, and `TypeAlias` declarations (growing live `kept_param_indices`
@@ -368,32 +394,44 @@ impl IndexedProgram {
                         if let Some((call_sigs, members)) =
                             self.extract_hybrid_callable_parts(&c.ty, scope_id)
                         {
-                            let js_target = c.export.js_name(&c.name);
-                            let child_prefix =
-                                qualify_js_name(scope.js_prefix.as_deref(), js_target);
-                            let child_decls = self.build_hybrid_namespace_decls(
-                                &members,
-                                &scope.import_mode,
-                                &child_prefix,
-                                scope_id,
-                                0,
-                            );
-                            if !child_decls.is_empty() {
-                                for (idx, sig) in call_sigs.into_iter().enumerate() {
-                                    expanded.push(ScopedDecl::Function(TsFunction {
-                                        doc: if idx == 0 { c.doc.clone() } else { None },
-                                        name: c.name.clone(),
-                                        export: c.export.clone(),
-                                        type_params: sig.type_params,
-                                        params: sig.params,
-                                        return_type: sig.return_type,
-                                    }));
+                            // Inside nested namespaces (e.g. `bind.placeholder: LoDashStatic`),
+                            // keep large/root API interfaces as typed `const` getters instead of
+                            // inlining hundreds of sub-methods and causing cyclic expansion.
+                            let allow_expand =
+                                matches!(scope_id, ScopeId::Root) || members.len() <= 32;
+                            if allow_expand {
+                                let js_target = c.export.js_name(&c.name);
+                                let child_prefix =
+                                    qualify_js_name(scope.js_prefix.as_deref(), js_target);
+                                let mut visited = BTreeSet::new();
+                                if let TsType::Reference(tr) = unwrap_parens(&c.ty) {
+                                    visited.insert(tr.path.join("."));
                                 }
-                                pending_ns_merges
-                                    .entry(c.name.clone())
-                                    .or_default()
-                                    .extend(child_decls);
-                                continue;
+                                let child_decls = self.build_hybrid_namespace_decls(
+                                    &members,
+                                    &scope.import_mode,
+                                    &child_prefix,
+                                    scope_id,
+                                    0,
+                                    &mut visited,
+                                );
+                                if !child_decls.is_empty() {
+                                    for (idx, sig) in call_sigs.into_iter().enumerate() {
+                                        expanded.push(ScopedDecl::Function(TsFunction {
+                                            doc: if idx == 0 { c.doc.clone() } else { None },
+                                            name: c.name.clone(),
+                                            export: c.export.clone(),
+                                            type_params: sig.type_params,
+                                            params: sig.params,
+                                            return_type: sig.return_type,
+                                        }));
+                                    }
+                                    pending_ns_merges
+                                        .entry(c.name.clone())
+                                        .or_default()
+                                        .extend(child_decls);
+                                    continue;
+                                }
                             }
                         }
                     }
@@ -445,6 +483,7 @@ impl IndexedProgram {
         parent_js_prefix: &str,
         scope_id: ScopeId<'_>,
         depth: usize,
+        visited: &mut BTreeSet<String>,
     ) -> Vec<ScopedDecl> {
         let mut out = Vec::new();
         for member in members {
@@ -473,40 +512,55 @@ impl IndexedProgram {
                     optional: false,
                     readonly,
                 } if is_js_ident(name) => {
-                    if depth < 3 {
+                    let ref_key = match unwrap_parens(ty) {
+                        TsType::Reference(tr) => Some(tr.path.join(".")),
+                        _ => None,
+                    };
+                    let not_cyclic = ref_key.as_deref().is_none_or(|k| !visited.contains(k));
+                    if depth < 2 && not_cyclic {
                         if let Some((sub_calls, sub_members)) =
                             self.extract_hybrid_callable_parts(ty, scope_id)
                         {
-                            let sub_prefix = format!("{parent_js_prefix}.{name}");
-                            let sub_decls = self.build_hybrid_namespace_decls(
-                                &sub_members,
-                                import_mode,
-                                &sub_prefix,
-                                scope_id,
-                                depth + 1,
-                            );
-                            if !sub_decls.is_empty() {
-                                for (idx, sig) in sub_calls.into_iter().enumerate() {
-                                    out.push(ScopedDecl::Function(TsFunction {
-                                        doc: if idx == 0 { doc.clone() } else { None },
+                            if sub_members.len() <= 32 {
+                                let inserted =
+                                    ref_key.as_ref().is_some_and(|k| visited.insert(k.clone()));
+                                let sub_prefix = format!("{parent_js_prefix}.{name}");
+                                let sub_decls = self.build_hybrid_namespace_decls(
+                                    &sub_members,
+                                    import_mode,
+                                    &sub_prefix,
+                                    scope_id,
+                                    depth + 1,
+                                    visited,
+                                );
+                                if inserted {
+                                    if let Some(k) = &ref_key {
+                                        visited.remove(k);
+                                    }
+                                }
+                                if !sub_decls.is_empty() {
+                                    for (idx, sig) in sub_calls.into_iter().enumerate() {
+                                        out.push(ScopedDecl::Function(TsFunction {
+                                            doc: if idx == 0 { doc.clone() } else { None },
+                                            name: name.clone(),
+                                            export: ExportKind::Named { alias: None },
+                                            type_params: sig.type_params,
+                                            params: sig.params,
+                                            return_type: sig.return_type,
+                                        }));
+                                    }
+                                    out.push(ScopedDecl::Namespace(MergedNamespace {
+                                        doc: None,
                                         name: name.clone(),
                                         export: ExportKind::Named { alias: None },
-                                        type_params: sig.type_params,
-                                        params: sig.params,
-                                        return_type: sig.return_type,
+                                        scope: MergedScope {
+                                            import_mode: import_mode.clone(),
+                                            js_prefix: Some(sub_prefix),
+                                            decls: sub_decls,
+                                        },
                                     }));
+                                    continue;
                                 }
-                                out.push(ScopedDecl::Namespace(MergedNamespace {
-                                    doc: None,
-                                    name: name.clone(),
-                                    export: ExportKind::Named { alias: None },
-                                    scope: MergedScope {
-                                        import_mode: import_mode.clone(),
-                                        js_prefix: Some(sub_prefix),
-                                        decls: sub_decls,
-                                    },
-                                }));
-                                continue;
                             }
                         }
                     }
@@ -932,7 +986,8 @@ impl IndexedProgram {
         // Pass 2b: register namespaces after types so same-named modules never steal type names.
         for decl in &scope.decls {
             if let ScopedDecl::Namespace(ns) = decl {
-                let mut rust_mod = sanitize_snake_ident(&ns.name.replace('.', "_"));
+                let ns_ident_src = default_export_value_ident(&ns.name, &ns.export);
+                let mut rust_mod = sanitize_snake_ident(&ns_ident_src.replace('.', "_"));
                 if used_rust_names.contains(&rust_mod)
                     || reserved_builders.contains(&rust_mod)
                     || is_reserved_rust_crate_mod(&rust_mod)
@@ -987,24 +1042,43 @@ impl IndexedProgram {
         }
     }
 
-    pub(super) fn detect_cyclic_aliases(&mut self, scope: &MergedScope, scope_id: ScopeId<'_>) {
-        // Build directed graph among plain `TypeAlias` definitions in this scope.
+    pub(super) fn detect_cyclic_aliases_in_scopes(
+        &mut self,
+        scopes: &[&MergedScope],
+        scope_id: ScopeId<'_>,
+    ) {
+        // Build directed graph among all declarations emitted as `pub type` aliases in this scope:
+        // plain `TypeAlias` definitions and pure callable `Interface` definitions.
         let mut edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut alias_names: Vec<String> = Vec::new();
 
-        for decl in &scope.decls {
-            if let ScopedDecl::TypeAlias(alias) = decl {
-                let is_plain_alias = matches!(
-                    self.lookup_symbol(scope_id, &alias.name).map(|s| &s.shape),
-                    Some(SymbolShape::TypeAlias { .. })
-                );
-                if !is_plain_alias {
-                    continue;
+        for scope in scopes {
+            for decl in &scope.decls {
+                match decl {
+                    ScopedDecl::TypeAlias(alias) => {
+                        let is_plain_alias = matches!(
+                            self.lookup_symbol(scope_id, &alias.name).map(|s| &s.shape),
+                            Some(SymbolShape::TypeAlias { .. })
+                        );
+                        if !is_plain_alias {
+                            continue;
+                        }
+                        alias_names.push(alias.name.clone());
+                        let mut refs = Vec::new();
+                        collect_type_deps(&alias.ty, &mut refs);
+                        edges.entry(alias.name.clone()).or_default().extend(refs);
+                    }
+                    ScopedDecl::Interface(iface) => {
+                        let Some(fn_ty) = callable_interface_fn_type(iface) else {
+                            continue;
+                        };
+                        alias_names.push(iface.name.clone());
+                        let mut refs = Vec::new();
+                        collect_type_deps(&fn_ty, &mut refs);
+                        edges.entry(iface.name.clone()).or_default().extend(refs);
+                    }
+                    _ => {}
                 }
-                alias_names.push(alias.name.clone());
-                let mut refs = Vec::new();
-                collect_type_deps(&alias.ty, &mut refs);
-                edges.insert(alias.name.clone(), refs);
             }
         }
 
@@ -1015,10 +1089,12 @@ impl IndexedProgram {
             self.dfs_alias_cycle(start, &edges, &mut color, &mut stack, scope_id);
         }
 
-        for decl in &scope.decls {
-            if let ScopedDecl::Namespace(ns) = decl {
-                let ns_key = scope_id.child_ns_key(&ns.name);
-                self.detect_cyclic_aliases(&ns.scope, ScopeId::Namespace(&ns_key));
+        for scope in scopes {
+            for decl in &scope.decls {
+                if let ScopedDecl::Namespace(ns) = decl {
+                    let ns_key = scope_id.child_ns_key(&ns.name);
+                    self.detect_cyclic_aliases_in_scopes(&[&ns.scope], ScopeId::Namespace(&ns_key));
+                }
             }
         }
     }
@@ -1170,6 +1246,9 @@ impl IndexedProgram {
                 }
                 ScopedDecl::Interface(iface) => {
                     if let Some(fn_ty) = callable_interface_fn_type(iface) {
+                        let is_cyclic = self
+                            .cyclic_aliases
+                            .contains(&(scope_id.to_owned_key(), iface.name.clone()));
                         let (type_param_list, param_renames) =
                             sanitize_type_params_with_renames(&iface.type_params);
                         let type_param_set: BTreeSet<String> =
@@ -1179,14 +1258,18 @@ impl IndexedProgram {
                         } else {
                             substitute_type(&fn_ty, &param_renames)
                         };
-                        let mapped = self.map_type(
-                            &alias_ty,
-                            TypePos::Field,
-                            scope_id,
-                            &type_param_set,
-                            None,
-                            None,
-                        );
+                        let mapped = if is_cyclic {
+                            RustType::js_value()
+                        } else {
+                            self.map_type(
+                                &alias_ty,
+                                TypePos::Field,
+                                scope_id,
+                                &type_param_set,
+                                None,
+                                None,
+                            )
+                        };
                         let kept_indices: Vec<usize> = type_param_list
                             .iter()
                             .enumerate()
@@ -1459,19 +1542,21 @@ impl IndexedProgram {
                     if !*optional && is_js_ident(name) {
                         if let Some(sigs) = self.extract_callable_property_signatures(ty, scope_id)
                         {
-                            for sig in &sigs {
-                                self.mark_live_params_in_callable(
-                                    &sig.type_params,
-                                    &sig.params,
-                                    sig.return_type.as_ref(),
-                                    &type_param_list,
-                                    &type_param_set,
-                                    Some(&rust_name),
-                                    scope_id,
-                                    &mut live,
-                                );
+                            if should_promote_interface_callable_property(&sigs) {
+                                for sig in &sigs {
+                                    self.mark_live_params_in_callable(
+                                        &sig.type_params,
+                                        &sig.params,
+                                        sig.return_type.as_ref(),
+                                        &type_param_list,
+                                        &type_param_set,
+                                        Some(&rust_name),
+                                        scope_id,
+                                        &mut live,
+                                    );
+                                }
+                                continue;
                             }
-                            continue;
                         }
                     }
                     let mapped =
@@ -2117,6 +2202,26 @@ impl IndexedProgram {
                     out.insert(rust_mod);
                 }
                 ScopedDecl::Function(_) | ScopedDecl::Const(_) => {}
+            }
+        }
+    }
+
+    /// Records React component struct identifiers emitted by `extern_components!` as defined
+    /// type-namespace names in `scope_id` (recursing into child namespaces) so components named
+    /// `Option`, `String`, `JsArray`, etc. trigger fully-qualified prelude paths.
+    fn register_scope_react_components(&mut self, scope: &MergedScope, scope_id: ScopeId<'_>) {
+        if !self.options.use_mires_react {
+            return;
+        }
+        let mut idents = BTreeSet::new();
+        self.collect_scope_react_component_idents(scope, scope_id, &mut idents);
+        for ident in idents {
+            self.record_defined_type(scope_id, &ident);
+        }
+        for decl in &scope.decls {
+            if let ScopedDecl::Namespace(ns) = decl {
+                let ns_key = scope_id.child_ns_key(&ns.name);
+                self.register_scope_react_components(&ns.scope, ScopeId::Namespace(&ns_key));
             }
         }
     }

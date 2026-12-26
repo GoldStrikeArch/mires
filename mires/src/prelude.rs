@@ -10,7 +10,8 @@ pub use crate::{
     marshal_from_js, marshal_from_js_json, marshal_from_json, marshal_to_js, marshal_to_json,
     run_async_test, run_async_test_result, spawn_local, spawn_local_catch, to_json_string,
     with_scoped_fn, with_scoped_fn_mut, with_scoped_fn_once, DisposableCallback, FromJs, HostBox,
-    JsArray, JsArrayBuffer, JsCallback, JsDataView, JsDecodeError, JsError, JsFloat32Array,
-    JsFloat64Array, JsFn, JsInt32Array, JsObject, JsString, JsUint16Array, JsUint32Array,
-    JsUint8Array, JsUint8ClampedArray, JsValue, Promise, ToJs, TypedPromise,
+    IntoJsArg, IntoJsFn, IntoOptionalJsArg, IntoOptionalJsFn, JsArray, JsArrayBuffer, JsCallback,
+    JsDataView, JsDecodeError, JsError, JsFloat32Array, JsFloat64Array, JsFn, JsInt32Array,
+    JsInterfaceExt, JsObject, JsString, JsUint16Array, JsUint32Array, JsUint8Array,
+    JsUint8ClampedArray, JsValue, Promise, ToJs, TypedPromise,
 };

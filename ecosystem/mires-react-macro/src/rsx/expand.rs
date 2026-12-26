@@ -5,7 +5,7 @@ use quote::{format_ident, quote, quote_spanned};
 use syn::spanned::Spanned;
 use syn::{Expr, Ident};
 
-use crate::props_common::{strip_raw_ident, MAX_INLINE_OBJ_ENTRIES};
+use crate::props_common::{is_single_arg_closure_expr, strip_raw_ident, MAX_INLINE_OBJ_ENTRIES};
 
 use super::ast::{
     AttrValue, ComponentAttr, ComponentElement, Fragment, HtmlAttr, HtmlElement, KeyValue,
@@ -99,25 +99,20 @@ fn expand_html_event_value<E: NodeExpander>(
     }
 }
 
-enum ExpandedHtmlAttr<'a> {
-    Spread(TokenStream),
-    Entry(&'a str, TokenStream),
-}
-
-fn expand_html_attr<'a, E: NodeExpander>(
+fn expand_non_spread_html_attr<'a, E: NodeExpander>(
     attr: &'a HtmlAttr,
     expander: &mut E,
-) -> ExpandedHtmlAttr<'a> {
+) -> (&'a str, TokenStream) {
     match attr {
-        HtmlAttr::Spread(expr) => ExpandedHtmlAttr::Spread(expander.expand_expr(expr)),
+        HtmlAttr::Spread(_) => unreachable!("spread handled above"),
         HtmlAttr::Prop { js_name, value } => {
-            ExpandedHtmlAttr::Entry(js_name, expand_html_prop_value(js_name, value, expander))
+            (js_name, expand_html_prop_value(js_name, value, expander))
         }
         HtmlAttr::Event {
             js_name,
             event_kind,
             handler,
-        } => ExpandedHtmlAttr::Entry(
+        } => (
             js_name,
             expand_html_event_value(*event_kind, handler, expander),
         ),
@@ -197,16 +192,55 @@ fn expand_html<E: NodeExpander>(el: &HtmlElement, expander: &mut E) -> TokenStre
 
     if has_spread {
         let props_ident = Ident::new("__mires_props", Span::mixed_site());
+        let mut seen_spread = false;
+        let mut seen_event = false;
         let attr_stmts: Vec<TokenStream> = el
             .attrs
             .iter()
-            .map(|attr| match expand_html_attr(attr, expander) {
-                ExpandedHtmlAttr::Spread(spread_tokens) => quote! {
-                    ::mires_react::__private::props_assign(&#props_ident, #spread_tokens);
-                },
-                ExpandedHtmlAttr::Entry(js_name, v) => quote! {
-                    ::mires_react::__private::prop_set(&#props_ident, #js_name, #v);
-                },
+            .map(|attr| match attr {
+                HtmlAttr::Spread(expr) => {
+                    let spread_tokens = expander.expand_expr(expr);
+                    seen_spread = true;
+                    if seen_event {
+                        quote! {
+                            ::mires_react::__private::props_assign_compose_events(
+                                &#props_ident,
+                                #spread_tokens,
+                            );
+                        }
+                    } else {
+                        quote! {
+                            ::mires_react::__private::props_assign(&#props_ident, #spread_tokens);
+                        }
+                    }
+                }
+                HtmlAttr::Prop { js_name, value } => {
+                    let v = expand_html_prop_value(js_name, value, expander);
+                    quote! {
+                        ::mires_react::__private::prop_set(&#props_ident, #js_name, #v);
+                    }
+                }
+                HtmlAttr::Event {
+                    js_name,
+                    event_kind,
+                    handler,
+                } => {
+                    let v = expand_html_event_value(*event_kind, handler, expander);
+                    seen_event = true;
+                    if seen_spread {
+                        quote! {
+                            ::mires_react::__private::prop_set_event_composed(
+                                &#props_ident,
+                                #js_name,
+                                #v,
+                            );
+                        }
+                    } else {
+                        quote! {
+                            ::mires_react::__private::prop_set(&#props_ident, #js_name, #v);
+                        }
+                    }
+                }
             })
             .collect();
         let children_stmt =
@@ -250,18 +284,13 @@ fn expand_html<E: NodeExpander>(el: &HtmlElement, expander: &mut E) -> TokenStre
             direct_el_ref = Some(el_ref);
             continue;
         }
-        match expand_html_attr(attr, expander) {
-            ExpandedHtmlAttr::Entry(js_name, val) => {
-                if single_ref_pos.is_some_and(|rp| idx < rp) {
-                    let pre_ident =
-                        format_ident!("__mires_pre_prop_{idx}", span = Span::mixed_site());
-                    pre_stmts.push(quote! { let #pre_ident = #val; });
-                    entries.push((js_name, quote! { #pre_ident }));
-                } else {
-                    entries.push((js_name, val));
-                }
-            }
-            ExpandedHtmlAttr::Spread(_) => unreachable!("spread handled above"),
+        let (js_name, val) = expand_non_spread_html_attr(attr, expander);
+        if single_ref_pos.is_some_and(|rp| idx < rp) {
+            let pre_ident = format_ident!("__mires_pre_prop_{idx}", span = Span::mixed_site());
+            pre_stmts.push(quote! { let #pre_ident = #val; });
+            entries.push((js_name, quote! { #pre_ident }));
+        } else {
+            entries.push((js_name, val));
         }
     }
 
@@ -473,15 +502,21 @@ fn expand_component_props_inner<E: NodeExpander>(
                         if raw == "children" {
                             builder_expr = wrap_lit_children_probe(builder_expr, lit, quote! {});
                         } else {
-                            let lit_setter =
-                                format_ident!("__mires_lit_{raw}", span = ident.span());
-                            let call = quote_spanned! { lit.span() => .#lit_setter(#lit) };
-                            builder_expr = quote! { #builder_expr #call };
+                            let call = quote_spanned! { lit.span() => .#ident(#lit) };
+                            builder_expr = quote! {
+                                ::mires_react::__private::into_lit_builder(#builder_expr) #call
+                            };
                         }
                     }
                     AttrValue::Expr(expr) => {
                         let expr_tokens = expander.expand_expr(expr);
-                        builder_expr = quote! { #builder_expr .#ident(#expr_tokens) };
+                        if is_single_arg_closure_expr(expr) {
+                            builder_expr = quote! {
+                                ::mires_react::__private::into_closure_builder(#builder_expr) .#ident(#expr_tokens)
+                            };
+                        } else {
+                            builder_expr = quote! { #builder_expr .#ident(#expr_tokens) };
+                        }
                     }
                     AttrValue::BoolTrue(span) => {
                         let call = quote_spanned! { *span => .#ident(true) };

@@ -26,6 +26,14 @@ pub(crate) const ENV_LINK_ONESHOT_EXIT: &str = "MIRES_LINK_ONESHOT_EXIT";
 /// primary ES modules (`cargo-mires --use-client` / `mires-link --rsc-split`).
 pub(crate) const ENV_RSC_SPLIT: &str = "MIRES_RSC_SPLIT";
 
+/// Environment variable listing newline-delimited external/local import specifiers known to be
+/// React Client modules (`"use client"`), forwarded from `cargo-mires` or CLI callers.
+pub(crate) const ENV_RSC_CLIENT_SPECIFIERS: &str = "MIRES_RSC_CLIENT_SPECIFIERS";
+
+/// Environment variable listing newline-delimited local project directories searched when
+/// inspecting relative JS/TS/TSX imports for a leading `"use client"` directive.
+pub(crate) const ENV_RSC_LOCAL_DIRS: &str = "MIRES_RSC_LOCAL_DIRS";
+
 #[expect(
     clippy::disallowed_methods,
     reason = "crate::env is the sole sanctioned environment-read seam in mires-link"
@@ -109,6 +117,59 @@ pub(crate) fn read_rsc_split_raw() -> Option<String> {
 #[must_use]
 pub(crate) fn rsc_split_enabled() -> bool {
     read_raw(ENV_RSC_SPLIT).is_some_and(|raw| parse_env_bool(&raw) == Some(true))
+}
+
+/// Reads the raw `MIRES_RSC_CLIENT_SPECIFIERS` environment variable, if set.
+#[must_use]
+pub(crate) fn read_rsc_client_specifiers_raw() -> Option<String> {
+    read_raw(ENV_RSC_CLIENT_SPECIFIERS)
+}
+
+/// Parses newline-delimited client module specifiers into a deterministic sorted set.
+#[must_use]
+pub(crate) fn parse_rsc_client_specifiers(raw: &str) -> std::collections::BTreeSet<String> {
+    raw.lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Reads `MIRES_RSC_CLIENT_SPECIFIERS` from the current environment.
+#[must_use]
+pub(crate) fn rsc_client_specifiers() -> std::collections::BTreeSet<String> {
+    read_rsc_client_specifiers_raw()
+        .as_deref()
+        .map(parse_rsc_client_specifiers)
+        .unwrap_or_default()
+}
+
+/// Reads the raw `MIRES_RSC_LOCAL_DIRS` environment variable, if set.
+#[must_use]
+pub(crate) fn read_rsc_local_dirs_raw() -> Option<String> {
+    read_raw(ENV_RSC_LOCAL_DIRS)
+}
+
+/// Parses newline-delimited local search directories for `"use client"` module inspection.
+#[must_use]
+pub(crate) fn parse_rsc_local_dirs(raw: &str) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for line in raw.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        let path = PathBuf::from(line);
+        if !dirs.contains(&path) {
+            dirs.push(path);
+        }
+    }
+    dirs
+}
+
+/// Reads `MIRES_RSC_LOCAL_DIRS` from the current environment.
+#[must_use]
+pub(crate) fn rsc_local_dirs() -> Vec<PathBuf> {
+    read_rsc_local_dirs_raw()
+        .as_deref()
+        .map(parse_rsc_local_dirs)
+        .unwrap_or_default()
 }
 
 /// Reads a test-harness environment variable not registered in [`EnvKnob`]

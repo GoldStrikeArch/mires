@@ -1,7 +1,7 @@
 //! Built-in npm package verification (`verify_npm_package_static`, `verify_npm_package_full`)
 //! and `cargo mires pack` tarball creation & verification.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -13,7 +13,10 @@ use crate::error::{command_failed, io_err, MiresError, Result};
 use crate::npm;
 use crate::util::TempDirGuard;
 
-use super::local_assets::{for_each_esm_specifier, join_posix_segments};
+use super::local_assets::{
+    extract_esm_exports, extract_esm_import_bindings, for_each_esm_specifier, join_posix_segments,
+    EsmExportSummary,
+};
 use super::manifest::classify_non_portable_npm_import;
 
 /// Summary returned by successful npm package verification.
@@ -109,7 +112,7 @@ fn parse_package_manifest(pkg_dir: &Path) -> Result<ParsedPackageManifest> {
     }
 
     let mut declared_deps = BTreeSet::new();
-    for section in ["dependencies", "peerDependencies"] {
+    for section in ["dependencies", "peerDependencies", "optionalDependencies"] {
         if let Some(map) = doc.get(section).and_then(serde_json::Value::as_object) {
             for dep in map.keys() {
                 declared_deps.insert(dep.clone());
@@ -218,17 +221,59 @@ fn resolve_relative_within_pkg(from_file_rel: &str, spec: &str) -> Option<String
     }
 }
 
+/// Resolves whether `export_name` is provided by local ES module `target_rel` (directly or via
+/// transitive `export * from "./..."`). Returns `true` if the export exists or if the target
+/// transitively performs `export * from "<bare-external-package>"` (opaque external star re-export).
+fn module_provides_named_export(
+    target_rel: &str,
+    export_name: &str,
+    exports_by_file: &BTreeMap<String, EsmExportSummary>,
+    visited: &mut BTreeSet<String>,
+) -> bool {
+    if !visited.insert(target_rel.to_owned()) {
+        return false;
+    }
+    let Some(summary) = exports_by_file.get(target_rel) else {
+        return false;
+    };
+    if summary.names.contains(export_name) {
+        return true;
+    }
+    for star_spec in &summary.star_reexports {
+        if !(star_spec == "."
+            || star_spec == ".."
+            || star_spec.starts_with("./")
+            || star_spec.starts_with("../"))
+        {
+            // Opaque external `export * from "pkg"` cannot be checked statically against local files.
+            return true;
+        }
+        let Some(next_rel) = resolve_relative_within_pkg(target_rel, star_spec) else {
+            continue;
+        };
+        if module_provides_named_export(&next_rel, export_name, exports_by_file, visited) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Static npm package graph verification (runs automatically on `--npm` publish, fail closed).
 ///
 /// Verifies:
 /// 1. Every file listed in `package.json` `files`, `main`, `types`, and `exports` exists on disk.
 /// 2. Zero raw `.ts`/`.tsx`/`.jsx` files exist in `files` or are referenced by any published JS import.
 /// 3. Every relative import across all published `.mjs`/`.js` files resolves to an existing file
-///    covered by `package.json` `files`.
-/// 4. Every bare non-Node-builtin import across all published `.mjs`/`.js` files is declared in
-///    `package.json` `dependencies` or `peerDependencies` (and never a leaked `@/`/`~/`/`virtual:`
-///    specifier or absolute path).
-pub(crate) fn verify_npm_package_static(pkg_dir: &Path) -> Result<NpmVerifyReport> {
+///    covered by `package.json` `files`, and every static named import (`import { foo } from "./..."`)
+///    targeting a local `.mjs`/`.js` file matches an actual export in that target module.
+/// 4. Every bare non-Node-builtin import across all published `.mjs`/`.js` files is portable (never
+///    a leaked `@/`/`~/`/`virtual:` specifier or absolute path) and, when `require_declared_deps`
+///    is `true`, declared in `package.json` `dependencies`, `peerDependencies`, or
+///    `optionalDependencies`.
+pub(crate) fn verify_npm_package_static(
+    pkg_dir: &Path,
+    require_declared_deps: bool,
+) -> Result<NpmVerifyReport> {
     let manifest = parse_package_manifest(pkg_dir)?;
     let mut violations: Vec<String> = Vec::new();
     let mut covered_files: BTreeSet<String> = BTreeSet::new();
@@ -309,6 +354,9 @@ pub(crate) fn verify_npm_package_static(pkg_dir: &Path) -> Result<NpmVerifyRepor
         .cloned()
         .collect();
 
+    let mut js_contents: BTreeMap<String, String> = BTreeMap::new();
+    let mut exports_by_file: BTreeMap<String, EsmExportSummary> = BTreeMap::new();
+
     for rel_js in &js_files {
         let full_path = join_posix_segments(pkg_dir, rel_js);
         let content = fs::read_to_string(&full_path).map_err(|err| {
@@ -317,7 +365,13 @@ pub(crate) fn verify_npm_package_static(pkg_dir: &Path) -> Result<NpmVerifyRepor
                 err,
             )
         })?;
-        for_each_esm_specifier(&content, |span| {
+        exports_by_file.insert(rel_js.clone(), extract_esm_exports(&content));
+        js_contents.insert(rel_js.clone(), content);
+    }
+
+    for rel_js in &js_files {
+        let content = &js_contents[rel_js];
+        for_each_esm_specifier(content, |span| {
             let spec = span.specifier.as_str();
             if spec == "." || spec == ".." || spec.starts_with("./") || spec.starts_with("../") {
                 if is_raw_ts_or_jsx_path(spec) {
@@ -361,14 +415,39 @@ pub(crate) fn verify_npm_package_static(pkg_dir: &Path) -> Result<NpmVerifyRepor
                 return;
             }
 
-            if let Some(pkg_name) = npm::npm_package_from_specifier(spec) {
-                if pkg_name != manifest.name && !manifest.declared_deps.contains(&pkg_name) {
-                    violations.push(format!(
-                        "`{rel_js}` imports `{spec}` (package `{pkg_name}`), which is not declared in `package.json` `dependencies` or `peerDependencies`"
-                    ));
+            if require_declared_deps {
+                if let Some(pkg_name) = npm::npm_package_from_specifier(spec) {
+                    if pkg_name != manifest.name && !manifest.declared_deps.contains(&pkg_name) {
+                        violations.push(format!(
+                            "`{rel_js}` imports `{spec}` (package `{pkg_name}`), which is not declared in `package.json` `dependencies`, `peerDependencies`, or `optionalDependencies`"
+                        ));
+                    }
                 }
             }
         });
+
+        // Verify every static named import / re-export targeting a local `.mjs`/`.js` module
+        // matches an actual export in that target file.
+        for binding in extract_esm_import_bindings(content) {
+            let spec = binding.specifier.as_str();
+            if !(spec.starts_with("./") || spec.starts_with("../")) {
+                continue;
+            }
+            let Some(resolved) = resolve_relative_within_pkg(rel_js, spec) else {
+                continue;
+            };
+            if !is_js_module_path(&resolved) || !exports_by_file.contains_key(&resolved) {
+                continue;
+            }
+            for named in &binding.named {
+                let mut visited = BTreeSet::new();
+                if !module_provides_named_export(&resolved, named, &exports_by_file, &mut visited) {
+                    violations.push(format!(
+                        "`{rel_js}` imports named export `{named}` from `{spec}` -> `{resolved}`, which does not export `{named}`"
+                    ));
+                }
+            }
+        }
     }
 
     if !violations.is_empty() {
@@ -397,8 +476,11 @@ pub(crate) fn verify_npm_package_static(pkg_dir: &Path) -> Result<NpmVerifyRepor
 ///
 /// Performs static verification, runs `node --check` on every published `.mjs`/`.js` file, and
 /// verifies every `.d.mts`/`.d.ts` declaration target and internal relative reference exists.
-pub(crate) fn verify_npm_package_full(pkg_dir: &Path) -> Result<NpmVerifyReport> {
-    let mut report = verify_npm_package_static(pkg_dir)?;
+pub(crate) fn verify_npm_package_full(
+    pkg_dir: &Path,
+    require_declared_deps: bool,
+) -> Result<NpmVerifyReport> {
+    let mut report = verify_npm_package_static(pkg_dir, require_declared_deps)?;
     let manifest = parse_package_manifest(pkg_dir)?;
 
     let mut covered_files = BTreeSet::new();
@@ -629,7 +711,10 @@ pub(crate) fn run_npm_pack(out_dir: &Path) -> Result<PathBuf> {
 /// Extract a packed `.tgz` tarball into a temporary directory and run full verification
 /// (files, relative imports, declared dependencies, `.d.mts` references, and `node --check`)
 /// against the actual packed tarball contents.
-pub(crate) fn verify_packed_tarball(tarball_path: &Path) -> Result<NpmVerifyReport> {
+pub(crate) fn verify_packed_tarball(
+    tarball_path: &Path,
+    require_declared_deps: bool,
+) -> Result<NpmVerifyReport> {
     let temp = TempDirGuard::create_unique(&std::env::temp_dir(), "cargo-mires-pack-verify")?;
     archive::extract_tar_gz(tarball_path, temp.path())?;
 
@@ -640,7 +725,7 @@ pub(crate) fn verify_packed_tarball(tarball_path: &Path) -> Result<NpmVerifyRepo
             tarball_path.display()
         )));
     }
-    verify_npm_package_full(&package_root)
+    verify_npm_package_full(&package_root, require_declared_deps)
 }
 
 #[cfg(test)]
@@ -701,7 +786,7 @@ mod tests {
             TempDirGuard::create_unique(&std::env::temp_dir(), "cargo-mires-verify-ok").unwrap();
         write_valid_pkg(dir.path());
 
-        let report = verify_npm_package_full(dir.path()).expect("valid package must pass");
+        let report = verify_npm_package_full(dir.path(), true).expect("valid package must pass");
         assert_eq!(report.package_name, "demo");
         assert_eq!(report.js_files_checked, 2);
         assert_eq!(report.dts_files_checked, 1);
@@ -735,7 +820,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let err_tsx = verify_npm_package_static(dir_tsx.path())
+        let err_tsx = verify_npm_package_static(dir_tsx.path(), true)
             .expect_err("raw .tsx must fail verification")
             .to_string();
         assert!(err_tsx.contains("src/button.tsx"), "{err_tsx}");
@@ -759,7 +844,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let err_cn = verify_npm_package_static(dir_cn.path())
+        let err_cn = verify_npm_package_static(dir_cn.path(), true)
             .expect_err("missing ./cn must fail verification")
             .to_string();
         assert!(err_cn.contains("./cn"), "{err_cn}");
@@ -783,7 +868,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let err_dep = verify_npm_package_static(dir_dep.path())
+        let err_dep = verify_npm_package_static(dir_dep.path(), true)
             .expect_err("undeclared bare dep must fail verification")
             .to_string();
         assert!(err_dep.contains("clsx"), "{err_dep}");
@@ -807,7 +892,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let err_alias = verify_npm_package_static(dir_alias.path())
+        let err_alias = verify_npm_package_static(dir_alias.path(), true)
             .expect_err("leaked @/ alias must fail verification")
             .to_string();
         assert!(err_alias.contains("@/lib/utils"), "{err_alias}");
@@ -836,11 +921,89 @@ mod tests {
         )
         .unwrap();
 
-        let err = verify_npm_package_full(dir.path())
+        let err = verify_npm_package_full(dir.path(), true)
             .expect_err("syntax error and broken .d.mts ref must fail --verify")
             .to_string();
         assert!(err.contains("node --check"), "{err}");
         assert!(err.contains("./missing.mjs"), "{err}");
+    }
+
+    #[test]
+    fn verifier_catches_missing_local_named_export_and_respects_optional_deps_and_infer_flag() {
+        // 1. Missing named export in local relative `.mjs` module fails static verification.
+        let dir_missing =
+            TempDirGuard::create_unique(&std::env::temp_dir(), "cargo-mires-verify-named-export")
+                .unwrap();
+        fs::write(
+            dir_missing.path().join("entry.mjs"),
+            "import { presentFn, missingFn } from \"./helper.mjs\";\nexport { presentFn, missingFn };\n",
+        )
+        .unwrap();
+        fs::write(
+            dir_missing.path().join("helper.mjs"),
+            "export default { presentFn() {} };\nexport const { presentFn } = { presentFn() {} };\n",
+        )
+        .unwrap();
+        fs::write(
+            dir_missing.path().join("package.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "demo",
+                "version": "0.1.0",
+                "main": "./entry.mjs",
+                "files": ["entry.mjs", "helper.mjs"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let err = verify_npm_package_static(dir_missing.path(), true)
+            .expect_err("missing named export must fail static verification")
+            .to_string();
+        assert!(err.contains("missingFn"), "{err}");
+        assert!(!err.contains("presentFn"), "{err}");
+
+        // 2. `optionalDependencies` counts as declared, and `require_declared_deps = false`
+        //    permits undeclared bare imports while still rejecting non-portable specifiers.
+        let dir_opt =
+            TempDirGuard::create_unique(&std::env::temp_dir(), "cargo-mires-verify-opt-deps")
+                .unwrap();
+        fs::write(
+            dir_opt.path().join("entry.mjs"),
+            "import { optThing } from \"opt-lib\";\nimport { bare } from \"undeclared-lib\";\nexport { optThing, bare };\n",
+        )
+        .unwrap();
+        fs::write(
+            dir_opt.path().join("package.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": "demo",
+                "version": "0.1.0",
+                "main": "./entry.mjs",
+                "files": ["entry.mjs"],
+                "optionalDependencies": { "opt-lib": "^1.0.0" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        // With `require_declared_deps = true`, `opt-lib` passes and only `undeclared-lib` fails.
+        let err_strict = verify_npm_package_static(dir_opt.path(), true)
+            .expect_err("undeclared-lib must fail when require_declared_deps=true")
+            .to_string();
+        assert!(err_strict.contains("undeclared-lib"), "{err_strict}");
+        assert!(!err_strict.contains("opt-lib"), "{err_strict}");
+
+        // With `require_declared_deps = false` (`infer-peer-dependencies = false`), succeeds!
+        verify_npm_package_static(dir_opt.path(), false)
+            .expect("undeclared bare dep must pass when require_declared_deps=false");
+
+        // Non-portable `@/alias` STILL fails even when `require_declared_deps = false`.
+        fs::write(
+            dir_opt.path().join("entry.mjs"),
+            "import { bad } from \"@/secret\";\nexport { bad };\n",
+        )
+        .unwrap();
+        let err_alias = verify_npm_package_static(dir_opt.path(), false)
+            .expect_err("non-portable alias must still fail when require_declared_deps=false")
+            .to_string();
+        assert!(err_alias.contains("@/secret"), "{err_alias}");
     }
 
     #[test]
@@ -851,8 +1014,8 @@ mod tests {
 
         let tarball = run_npm_pack(dir.path()).expect("npm pack should create tarball");
         assert!(tarball.is_file());
-        let report =
-            verify_packed_tarball(&tarball).expect("packed tarball should pass full verification");
+        let report = verify_packed_tarball(&tarball, true)
+            .expect("packed tarball should pass full verification");
         assert_eq!(report.package_name, "demo");
         assert_eq!(report.js_files_checked, 2);
         assert_eq!(report.node_syntax_checked, 2);

@@ -36,6 +36,7 @@ pub mod style;
 #[path = "private.rs"]
 pub mod __private;
 
+pub use mires::JsInterfaceExt;
 pub use mires_react_macro::{component, extern_components, rsx};
 
 pub use dom::{create_portal, create_portal_keyed, create_root, hydrate_root, Root};
@@ -2741,5 +2742,336 @@ mod tests {
             SsrGenStrCowPage as fn(Rc<RefCell<Option<Cow<'static, str>>>>) -> Element,
             SsrGenStrBothPage as fn(Rc<RefCell<Option<BothNode>>>) -> Element,
         );
+    }
+
+    #[test]
+    fn rest_props_identity_dep_value_slot_event_composition_and_js_interface_ext_typecheck() {
+        fn assert_dep<T: DepValue>() {}
+        assert_dep::<RestProps>();
+        assert_dep::<&RestProps>();
+
+        let stub = HostHandle::__host_stub(0).as_value();
+        let _empty = crate::__private::empty_rest_props();
+        let _e0 = crate::__private::extract_rest_props(stub, &[]);
+        let _ep = crate::__private::extract_rest_props(stub, &["__p"]);
+        let _e1 = crate::__private::extract_rest_props(stub, &["variant"]);
+        let _e2 = crate::__private::extract_rest_props(stub, &["variant", "size"]);
+        let cloned = RestProps::new().with("id", "btn").without("id");
+        let _ = cloned;
+
+        crate::extern_components! {
+            module = "@radix-ui/react-slot";
+
+            #[props(html = "button")]
+            pub fn RadixSlot(as_child: Option<bool>);
+        }
+
+        #[component]
+        fn ButtonSpreadFirst(
+            on_click: Option<Callback<MouseEvent>>,
+            #[props(html = "button")] rest: RestProps,
+        ) -> Element {
+            let rest_ref: &RestProps = &rest;
+            use_effect(|| {}, rest);
+            use_effect(|| {}, rest_ref);
+            rsx! { <button {...rest} on_click={on_click}>"SpreadFirst"</button> }
+        }
+
+        #[component]
+        fn ButtonEventFirst(
+            on_click: Option<Callback<MouseEvent>>,
+            #[props(html = "button")] rest: RestProps,
+        ) -> Element {
+            rsx! { <button on_click={on_click} {...rest}>"EventFirst"</button> }
+        }
+
+        fn check_slot_composition(
+            slot_click: Callback<MouseEvent>,
+            btn_click: Callback<MouseEvent>,
+        ) -> Element {
+            rsx! {
+                <>
+                    <RadixSlot as_child on_click={slot_click}>
+                        <ButtonSpreadFirst on_click={btn_click} />
+                    </RadixSlot>
+                    <RadixSlot as_child on_click={slot_click}>
+                        <ButtonEventFirst on_click={btn_click} />
+                    </RadixSlot>
+                </>
+            }
+        }
+        let _keep_slot: fn(Callback<MouseEvent>, Callback<MouseEvent>) -> Element =
+            check_slot_composition;
+
+        // `mires_react::prelude::*` re-exports `JsInterfaceExt` for `#[js_interface]` views.
+        #[mires::js_interface]
+        struct ReactJsCfg {
+            pub label: JsString,
+        }
+
+        #[derive(Default)]
+        struct RustCfg {
+            _label: String,
+        }
+
+        fn check_ext(cfg: ReactJsCfg, rust_cfg: &RustCfg) {
+            let _: Result<RustCfg, mires::JsDecodeError> = cfg.decode::<RustCfg>();
+            let _: RustCfg = cfg.decode_or_default::<RustCfg>();
+            let _: ReactJsCfg = ReactJsCfg::from_rust(rust_cfg);
+        }
+        let _keep_ext: fn(ReactJsCfg, &RustCfg) = check_ext;
+    }
+
+    #[test]
+    fn component_callback_props_accept_inferred_closures_unit_arities_options_into_and_generics() {
+        use core::cell::RefCell;
+
+        #[component]
+        fn Counter(on_change: Callback<i32>) -> Element {
+            let _ = on_change;
+            rsx! { <div /> }
+        }
+
+        #[component]
+        fn UnitButton(on_click: Callback<()>, on_bare: Callback) -> Element {
+            let _ = (on_click, on_bare);
+            rsx! { <button /> }
+        }
+
+        #[component]
+        fn DefaultedCallbacks(
+            #[prop(default = Callback::noop())] on_change: Callback<i32>,
+            #[prop(default)] on_click: Callback<()>,
+            #[prop(default = Some(Callback::noop()))] on_opt_def: Option<Callback<i32>>,
+        ) -> Element {
+            let _ = (on_change, on_click, on_opt_def);
+            rsx! { <div /> }
+        }
+
+        #[component]
+        fn OptCounter(on_change: Option<Callback<i32>>, on_click: Option<Callback<()>>) -> Element {
+            let _ = (on_change, on_click);
+            rsx! { <div /> }
+        }
+
+        #[component]
+        fn IntoCallbacks(
+            #[prop(into)] on_change: Callback<i32>,
+            #[prop(into, default)] on_click: Callback<()>,
+            #[prop(into)] on_opt: Option<Callback<String>>,
+            #[prop(into, default = None)] on_opt_def: Option<Callback<()>>,
+        ) -> Element {
+            let _ = (on_change, on_click, on_opt, on_opt_def);
+            rsx! { <div /> }
+        }
+
+        #[component]
+        fn Picker<T: Clone + 'static>(
+            items: Vec<T>,
+            on_select: Callback<T>,
+            on_hover: Option<Callback<T>>,
+            on_clear: Callback<()>,
+        ) -> Element {
+            let _ = (items, on_select, on_hover, on_clear);
+            rsx! { <div /> }
+        }
+
+        #[component]
+        fn UnboundedPicker<T: Clone>(on_select: Option<Callback<T>>) -> Element {
+            let _ = on_select;
+            rsx! { <div /> }
+        }
+
+        crate::extern_components! {
+            module = "ui";
+
+            #[props(html = "button")]
+            pub fn ExtAction(
+                on_submit: Callback<i32>,
+                on_close: Callback<()>,
+                on_hover: Option<Callback<String>>,
+            );
+        }
+
+        #[component]
+        fn AllCallbackCallers(
+            set_val: StateSetter<i32>,
+            count: StateSetter<i32>,
+            existing_i32: Callback<i32>,
+            existing_unit: Callback<()>,
+            existing_str: Callback<String>,
+            existing_err: Callback<JsValue>,
+        ) -> Element {
+            rsx! {
+                <div>
+                    // Required Callback<i32>: zero-annotation inferred closure + Callback::new + existing
+                    <Counter on_change={move |n| { let _ = n.abs(); set_val.set(n + 1); }} />
+                    <Counter on_change={Callback::new(|n| { let _ = n + 1; })} />
+                    <Counter on_change={existing_i32} />
+
+                    // Required Callback<()> and bare Callback: both 0-arg `||` and 1-arg `|_|`
+                    <UnitButton on_click={move || count.set(1)} on_bare={move || count.set(2)} />
+                    <UnitButton on_click={move |_| count.set(1)} on_bare={move |_| count.set(2)} />
+                    <UnitButton on_click={existing_unit} on_bare={Callback::new(|()| {})} />
+
+                    // Defaulted callbacks: omitted, closures (0-arg and 1-arg), Some, None, Callback
+                    <DefaultedCallbacks />
+                    <DefaultedCallbacks
+                        on_change={move |n| { let _ = n.abs(); set_val.set(n); }}
+                        on_click={move || count.set(0)}
+                        on_opt_def={move |n| { let _ = n.abs(); set_val.set(n); }}
+                    />
+                    <DefaultedCallbacks
+                        on_change={existing_i32}
+                        on_click={move |_| count.set(0)}
+                        on_opt_def={None}
+                    />
+                    <DefaultedCallbacks on_opt_def={Some(existing_i32)} />
+
+                    // Optional Option<Callback<T>>: bare inferred closure, 0-arg, 1-arg, Callback, Some, None
+                    <OptCounter />
+                    <OptCounter
+                        on_change={move |n| { let _ = n.abs(); set_val.set(n); }}
+                        on_click={move || count.set(3)}
+                    />
+                    <OptCounter on_change={existing_i32} on_click={move |_| count.set(4)} />
+                    <OptCounter on_change={Some(existing_i32)} on_click={Some(existing_unit)} />
+                    <OptCounter on_change={None} on_click={None} />
+
+                    // Explicit `#[prop(into)]` continues compiling with zero conflict
+                    <IntoCallbacks
+                        on_change={move |n| { let _ = n.abs(); set_val.set(n); }}
+                        on_click={move || count.set(5)}
+                        on_opt={move |s| { let _ = s.len(); }}
+                        on_opt_def={move || count.set(6)}
+                    />
+                    <IntoCallbacks
+                        on_change={existing_i32}
+                        on_click={move |_| count.set(5)}
+                        on_opt={Some(existing_str)}
+                        on_opt_def={None}
+                    />
+                    <IntoCallbacks on_change={existing_i32} on_opt={None} />
+
+                    // Generic components: inferred T and explicit turbofish
+                    <Picker
+                        items={vec![1_i32, 2, 3]}
+                        on_select={move |n| { let _ = n.abs(); set_val.set(n); }}
+                        on_hover={move |n| { let _ = n.abs(); }}
+                        on_clear={move || count.set(0)}
+                    />
+                    <Picker::<String>
+                        items={vec![String::from("a")]}
+                        on_select={move |s| { let _ = s.len(); }}
+                        on_hover={None}
+                        on_clear={move |_| count.set(0)}
+                    />
+                    <UnboundedPicker::<i32> on_select={move |n| { let _ = n.abs(); }} />
+                    <UnboundedPicker::<i32> on_select={None} />
+                    <UnboundedPicker::<i32> on_select={Some(existing_i32)} />
+
+                    // Built-in ErrorBoundary & Suspense: closures + string-literal fallback/reset_key
+                    <ErrorBoundary
+                        fallback={move |err| { let _ = err.is_null(); rsx! { <p>"Err"</p> } }}
+                        on_error={move |err| { let _ = err.is_null(); }}
+                        reset_key="reset-1"
+                    >
+                        <Suspense fallback="Loading...">
+                            <span />
+                        </Suspense>
+                    </ErrorBoundary>
+                    <ErrorBoundary on_error={existing_err} />
+                    <ErrorBoundary on_error={Some(existing_err)} />
+                    <ErrorBoundary on_error={None} />
+
+                    // External components: inferred closures + 0-arg Callback<()> + mixin events
+                    <ExtAction
+                        on_submit={move |n| { let _ = n.abs(); set_val.set(n); }}
+                        on_close={move || count.set(0)}
+                        on_hover={move |s| { let _ = s.len(); }}
+                        on_click={move |ev| ev.prevent_default()}
+                    />
+                    <ExtAction
+                        on_submit={existing_i32}
+                        on_close={move |_| count.set(0)}
+                        on_hover={None}
+                    />
+                </div>
+            }
+        }
+
+        // Runtime execution check: closures lowered through builder views actually invoke and
+        // preserve arguments/unit semantics.
+        let log = Rc::new(RefCell::new(Vec::<i32>::new()));
+        let log_req = Rc::clone(&log);
+        let counter_props =
+            crate::__private::into_closure_builder(Counter::__mires_props_builder())
+                .on_change(move |n| log_req.borrow_mut().push(n * 10))
+                .build();
+        counter_props.on_change.emit(4);
+
+        let log_unit0 = Rc::clone(&log);
+        let log_unit1 = Rc::clone(&log);
+        let unit_props = crate::__private::into_closure_builder(
+            UnitButton::__mires_props_builder().on_click(move || log_unit0.borrow_mut().push(100)),
+        )
+        .on_bare(move |_| log_unit1.borrow_mut().push(200))
+        .build();
+        unit_props.on_click.emit(());
+        unit_props.on_bare.emit(());
+
+        let log_opt = Rc::clone(&log);
+        let log_opt_unit = Rc::clone(&log);
+        let opt_props = crate::__private::into_closure_builder(OptCounter::__mires_props_builder())
+            .on_change(move |n| log_opt.borrow_mut().push(n + 1))
+            .on_click(move || log_opt_unit.borrow_mut().push(300))
+            .build();
+        opt_props.on_change.expect("some on_change").emit(7);
+        opt_props.on_click.expect("some on_click").emit(());
+
+        let opt_none_props = OptCounter::__mires_props_builder()
+            .on_change(None)
+            .on_click(None)
+            .build();
+        assert!(opt_none_props.on_change.is_none());
+        assert!(opt_none_props.on_click.is_none());
+
+        let log_def = Rc::clone(&log);
+        let def_props =
+            crate::__private::into_closure_builder(DefaultedCallbacks::__mires_props_builder())
+                .on_change(move |n| log_def.borrow_mut().push(n))
+                .on_opt_def(None)
+                .build();
+        def_props.on_change.emit(99);
+        assert!(def_props.on_opt_def.is_none());
+
+        assert_eq!(&*log.borrow(), &[40, 100, 200, 8, 300, 99]);
+
+        // Zero-overhead representation check: LitBuilder and ClosureBuilder are transparent.
+        assert_eq!(
+            size_of::<__MiresLitBuilder_Counter<__MiresBuilder_Counter<__MiresMissing_Counter>>>(),
+            size_of::<__MiresBuilder_Counter<__MiresMissing_Counter>>()
+        );
+        assert_eq!(
+            size_of::<__MiresClosureBuilder_Counter<__MiresBuilder_Counter<__MiresMissing_Counter>>>(
+            ),
+            size_of::<__MiresBuilder_Counter<__MiresMissing_Counter>>()
+        );
+
+        type CallersFn<R> = fn(
+            StateSetter<i32>,
+            StateSetter<i32>,
+            Callback<i32>,
+            Callback<()>,
+            Callback<String>,
+            Callback<JsValue>,
+        ) -> R;
+        let _keep: CallersFn<Element> = AllCallbackCallers;
+
+        #[cfg(feature = "ssr")]
+        {
+            use crate::__private::SsrHtml;
+            let _ssr: CallersFn<SsrHtml> = __mires_ssr_AllCallbackCallers;
+        }
     }
 }

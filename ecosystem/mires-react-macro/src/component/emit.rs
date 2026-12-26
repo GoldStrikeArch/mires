@@ -392,6 +392,8 @@ pub(super) fn emit_props_support(
         ),
         props_ident: format_ident!("__MiresProps_{fn_raw_name}"),
         builder_ident: format_ident!("__MiresBuilder_{fn_raw_name}"),
+        lit_builder_ident: format_ident!("__MiresLitBuilder_{fn_raw_name}"),
+        closure_builder_ident: format_ident!("__MiresClosureBuilder_{fn_raw_name}"),
         missing_ident: format_ident!("__MiresMissing_{fn_raw_name}"),
         set_ident: format_ident!("__MiresSet_{fn_raw_name}"),
         spread_trait_ident: format_ident!("__MiresSpread_{fn_raw_name}"),
@@ -636,7 +638,7 @@ fn emit_props_ssr_render_method(bctx: &PropsBuilderCtx<'_>) -> TokenStream {
             });
             quote! {
                 let __mires_rest =
-                    __mires_rest.unwrap_or_else(::mires_react::__private::RestProps::new);
+                    __mires_rest.unwrap_or_else(::mires_react::__private::empty_rest_props);
                 #ssr_fn_ident #turbofish(#(#call_args),*)
             }
         } else {

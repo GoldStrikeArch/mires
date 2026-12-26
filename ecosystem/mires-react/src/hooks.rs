@@ -728,6 +728,18 @@ impl DepValue for Style {
     }
 }
 
+impl DepValue for crate::element::RestProps {
+    fn into_dep_value(self) -> JsValue {
+        self.as_value()
+    }
+}
+
+impl DepValue for &crate::element::RestProps {
+    fn into_dep_value(self) -> JsValue {
+        (*self).as_value()
+    }
+}
+
 impl<T> DepValue for State<T> {
     fn into_dep_value(self) -> JsValue {
         self.dep_value()
@@ -871,6 +883,8 @@ impl_single_into_deps!(
     JsString,
     JsValue,
     Style,
+    crate::element::RestProps,
+    &crate::element::RestProps,
     TransitionStarter
 );
 

@@ -1282,7 +1282,10 @@ where
     }
 
     fn scan_item(&mut self, item: &'a LinkItem, smi: &mut SmiScanState) {
-        if item.linkage.chunk().is_some() {
+        if mires_marker_abi::export::decode_linkage_chunk_meta(item.linkage.chunk())
+            .chunk
+            .is_some()
+        {
             self.has_discovered_chunk = true;
         }
         if is_sentinel_collision_name(item.name.as_str()) {

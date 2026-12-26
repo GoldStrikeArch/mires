@@ -471,6 +471,56 @@ impl TryFrom<JsValue> for JsArray<JsValue> {
     }
 }
 
+/// Extension methods for decoding any [`HostValue`] (including `#[js_interface]` views and
+/// `#[js_opaque]` handles) into owned Rust types or encoding a Rust value into a host handle.
+///
+/// Provided via a blanket-implemented trait rather than inherent methods on `#[js_interface]`
+/// structs so user inherent `impl` blocks and `js_bindings!` methods named `decode`,
+/// `decode_or_default`, or `from_rust` take priority without `E0592` collisions.
+pub trait JsInterfaceExt: HostValue {
+    /// Decodes this JavaScript host value into any Rust type via compiler-driven marshaling
+    /// ([`JsValue::decode`]), without requiring `#[derive(FromJs)]` or `serde`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JsDecodeError`](crate::JsDecodeError) if JavaScript throws while decoding `T`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called on a non-`mires` native host target.
+    #[inline]
+    fn decode<T>(&self) -> Result<T, crate::JsDecodeError> {
+        JsValue::erase(*self).decode()
+    }
+
+    /// Decodes this JavaScript host value into `T`, returning `T::default()` if nullish or if
+    /// decoding fails ([`JsValue::decode_or_default`]).
+    ///
+    /// # Panics
+    ///
+    /// Panics when called on a non-`mires` native host target.
+    #[inline]
+    #[must_use]
+    fn decode_or_default<T: Default>(&self) -> T {
+        JsValue::erase(*self).decode_or_default()
+    }
+
+    /// Encodes a Rust value into a JavaScript value ([`JsValue::encode`]) and validates/reads it
+    /// as `Self`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called on a non-`mires` native host target, or throws a JavaScript `TypeError`
+    /// if the encoded value does not satisfy `Self`'s [`HostValue`] contract.
+    #[inline]
+    #[must_use]
+    fn from_rust<T: ?Sized>(value: &T) -> Self {
+        JsValue::encode(value).read()
+    }
+}
+
+impl<H: HostValue> JsInterfaceExt for H {}
+
 js_bindings! {
     #[js(call = "String")]
     fn js_string_from_value(value: JsValue) -> JsString;

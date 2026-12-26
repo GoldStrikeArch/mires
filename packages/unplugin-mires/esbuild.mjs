@@ -4,6 +4,60 @@ import { createMiresBuildSession, MIRES_RESOLVE_ANCHOR_FILENAME } from "./core.m
 
 const MIRES_ESBUILD_NAMESPACE = "mires-file";
 
+function sanitizeForwardedPluginData(pluginData, originalPluginData) {
+  if (pluginData === undefined) {
+    return undefined;
+  }
+  if (
+    pluginData &&
+    typeof pluginData === "object" &&
+    !Array.isArray(pluginData) &&
+    Object.prototype.hasOwnProperty.call(pluginData, "miresReanchored") &&
+    !(
+      originalPluginData &&
+      typeof originalPluginData === "object" &&
+      Object.prototype.hasOwnProperty.call(originalPluginData, "miresReanchored")
+    )
+  ) {
+    const { miresReanchored: _ignored, ...rest } = pluginData;
+    if (Object.keys(rest).length === 0 && originalPluginData === undefined) {
+      return undefined;
+    }
+    return rest;
+  }
+  return pluginData;
+}
+
+function formatEsbuildResolveResult(resolved, originalPluginData) {
+  if (
+    !resolved ||
+    (Array.isArray(resolved.errors) && resolved.errors.length > 0) ||
+    (!resolved.path && !resolved.external)
+  ) {
+    return null;
+  }
+  const out = {};
+  if (resolved.path !== undefined) out.path = resolved.path;
+  if (resolved.external !== undefined) out.external = resolved.external;
+  if (resolved.namespace !== undefined && resolved.namespace !== "") {
+    out.namespace = resolved.namespace;
+  }
+  if (resolved.suffix !== undefined) out.suffix = resolved.suffix;
+  if (resolved.sideEffects !== undefined) out.sideEffects = resolved.sideEffects;
+  const pluginData = sanitizeForwardedPluginData(resolved.pluginData, originalPluginData);
+  if (pluginData !== undefined) out.pluginData = pluginData;
+  if (Array.isArray(resolved.warnings) && resolved.warnings.length > 0) {
+    out.warnings = resolved.warnings;
+  }
+  if (Array.isArray(resolved.watchFiles) && resolved.watchFiles.length > 0) {
+    out.watchFiles = resolved.watchFiles;
+  }
+  if (Array.isArray(resolved.watchDirs) && resolved.watchDirs.length > 0) {
+    out.watchDirs = resolved.watchDirs;
+  }
+  return out;
+}
+
 /**
  * esbuild plugin that compiles a Rust crate via `cargo mires build --message-format=json`,
  * resolves `virtual:mires` / `virtual:mires/<chunk>` and crate-local assets (routing user
@@ -73,45 +127,49 @@ export function miresEsbuildPlugin(options = {}) {
         }
         if (
           args.pluginData?.miresReanchored !== true &&
-          args.namespace !== MIRES_ESBUILD_NAMESPACE &&
           session.shouldReanchorBareImport(source, args.importer, { onlyOutOfRoot: true })
         ) {
           const projectRoot = session.getProjectRoot();
           if (projectRoot && typeof build.resolve === "function") {
-            const resolveOpts = {
+            const sentPluginData =
+              args.pluginData && typeof args.pluginData === "object" && !Array.isArray(args.pluginData)
+                ? { ...args.pluginData, miresReanchored: true }
+                : { miresReanchored: true };
+            const extraWith =
+              args.with && Object.keys(args.with).length > 0 ? { with: args.with } : {};
+            const nativeResolveDir =
+              typeof args.resolveDir === "string" && args.resolveDir.length > 0
+                ? args.resolveDir
+                : typeof args.importer === "string" && args.importer.length > 0
+                  ? path.dirname(args.importer)
+                  : null;
+            if (nativeResolveDir && path.resolve(nativeResolveDir) !== path.resolve(projectRoot)) {
+              const nativeResolved = await build.resolve(source, {
+                kind: args.kind,
+                resolveDir: nativeResolveDir,
+                importer: args.importer,
+                pluginData: sentPluginData,
+                ...extraWith,
+              });
+              const formattedNative = formatEsbuildResolveResult(nativeResolved, args.pluginData);
+              if (formattedNative) {
+                return formattedNative;
+              }
+            }
+            const reanchored = await build.resolve(source, {
               kind: args.kind,
               resolveDir: projectRoot,
               importer:
                 session.getResolveAnchorPath() ??
                 path.join(projectRoot, MIRES_RESOLVE_ANCHOR_FILENAME),
-              pluginData: { ...(args.pluginData ?? {}), miresReanchored: true },
-            };
-            if (args.with && Object.keys(args.with).length > 0) {
-              resolveOpts.with = args.with;
+              pluginData: sentPluginData,
+              ...extraWith,
+            });
+            const formattedReanchored = formatEsbuildResolveResult(reanchored, args.pluginData);
+            if (formattedReanchored) {
+              return formattedReanchored;
             }
-            const reanchored = await build.resolve(source, resolveOpts);
-            if (
-              reanchored &&
-              (reanchored.path ||
-                reanchored.external ||
-                (Array.isArray(reanchored.errors) && reanchored.errors.length > 0))
-            ) {
-              const out = {};
-              if (reanchored.path !== undefined) out.path = reanchored.path;
-              if (reanchored.external !== undefined) out.external = reanchored.external;
-              if (reanchored.namespace !== undefined && reanchored.namespace !== "") {
-                out.namespace = reanchored.namespace;
-              }
-              if (reanchored.suffix !== undefined) out.suffix = reanchored.suffix;
-              if (reanchored.sideEffects !== undefined) out.sideEffects = reanchored.sideEffects;
-              if (Array.isArray(reanchored.errors) && reanchored.errors.length > 0) {
-                out.errors = reanchored.errors;
-              }
-              if (Array.isArray(reanchored.warnings) && reanchored.warnings.length > 0) {
-                out.warnings = reanchored.warnings;
-              }
-              return out;
-            }
+            return null;
           }
         }
         if (session.getExternalImports().has(source)) {
@@ -130,7 +188,7 @@ export function miresEsbuildPlugin(options = {}) {
         return {
           contents: loaded.code,
           loader: "js",
-          resolveDir: session.getProjectRoot() ?? path.dirname(loaded.entry.path),
+          resolveDir: path.dirname(loaded.entry.path),
           watchFiles: Array.from(session.getWatchedExactPaths()),
           watchDirs: Array.from(session.getWatchedDirPaths()),
         };

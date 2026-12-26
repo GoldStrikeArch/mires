@@ -1,5 +1,6 @@
 //! Common imports for `mires-react` applications and components.
 
+pub use mires::JsInterfaceExt;
 pub use mires_react_macro::{component, extern_components, rsx};
 
 pub use crate::classes;

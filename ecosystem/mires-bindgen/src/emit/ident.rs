@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use crate::ast::{TsType, TsTypeParam};
+use crate::ast::{ExportKind, TsType, TsTypeParam};
 
 use super::ts_ops::type_param_ref;
 
@@ -368,7 +368,20 @@ pub(super) fn allocate_unique_const_ident(js_name: &str, used: &mut BTreeSet<Str
     }
 }
 
+pub(super) fn default_export_value_ident<'a>(name: &'a str, export: &ExportKind) -> &'a str {
+    if matches!(export, ExportKind::Default)
+        && (name == "default" || name.trim_matches('_').is_empty())
+    {
+        "default_export"
+    } else {
+        name
+    }
+}
+
 pub(super) fn sanitize_param_ident(raw: &str, idx: usize) -> String {
+    if raw.trim_matches('_').is_empty() {
+        return format!("arg{idx}");
+    }
     let cleaned = sanitize_snake_ident(raw);
     if cleaned == "_" || cleaned.is_empty() {
         format!("arg{idx}")
@@ -396,7 +409,11 @@ pub(crate) fn sanitize_snake_ident(raw: &str) -> String {
     let snake = camel_to_snake(&cleaned);
     let trimmed = snake.trim_end_matches('_');
     let mut ident = if trimmed.is_empty() {
-        "_item".to_owned()
+        if raw.contains('_') {
+            "default_export".to_owned()
+        } else {
+            "item".to_owned()
+        }
     } else {
         trimmed.to_owned()
     };
@@ -405,13 +422,13 @@ pub(crate) fn sanitize_snake_ident(raw: &str) -> String {
         ident.insert(0, '_');
     }
     if ident == "_" {
-        return "_value".to_owned();
+        return "default_export".to_owned();
     }
     escape_rust_ident(&ident)
 }
 
 pub(super) fn class_rust_ident(raw: &str) -> String {
-    if raw == "default" {
+    if raw == "default" || raw.trim_matches('_').is_empty() {
         "DefaultExport".to_owned()
     } else {
         sanitize_type_ident(raw)

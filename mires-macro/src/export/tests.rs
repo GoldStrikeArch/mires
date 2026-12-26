@@ -2510,3 +2510,93 @@ fn struct_and_enum_callback_arg_names_emit_schema_and_validate_arity_and_idents(
         );
     }
 }
+
+#[test]
+fn client_export_flag_encodes_sections_and_rejects_invalid_placements() {
+    let sync_fn = expand_str("client", "pub fn use_store() -> i32 { 1 }").unwrap();
+    syn::parse_file(&sync_fn).unwrap();
+    assert!(
+        sync_fn.contains(r#"unsafe (link_section = "mires.export.v1.client")"#),
+        "{sync_fn}"
+    );
+
+    let unchecked_fn =
+        expand_str("client, unchecked", "pub fn use_fast(x: i32) -> i32 { x }").unwrap();
+    syn::parse_file(&unchecked_fn).unwrap();
+    assert!(
+        unchecked_fn.contains(r#"unsafe (link_section = "mires.export.unchecked.v1.client")"#),
+        "{unchecked_fn}"
+    );
+
+    let raw_fn = expand_str("raw, client", "pub fn use_raw() -> i32 { 1 }").unwrap();
+    syn::parse_file(&raw_fn).unwrap();
+    assert!(
+        raw_fn.contains(r#"unsafe (link_section = "mires.client.v1")"#),
+        "{raw_fn}"
+    );
+
+    let chunk_fn = expand_str(
+        r#"client, chunk = "widget""#,
+        "pub fn use_widget() -> i32 { 1 }",
+    )
+    .unwrap();
+    syn::parse_file(&chunk_fn).unwrap();
+    assert!(
+        chunk_fn.contains(r#"unsafe (link_section = "mires.export.v1.chunk.widget.client")"#),
+        "{chunk_fn}"
+    );
+
+    let async_fn = expand_str("client", "pub async fn load_client() -> i32 { 1 }").unwrap();
+    syn::parse_file(&async_fn).unwrap();
+    assert!(
+        async_fn.contains(r#"unsafe (link_section = "mires.export.v1.client")"#),
+        "{async_fn}"
+    );
+
+    let impl_cls = expand_str(
+        "client",
+        r#"
+        impl Store {
+            pub fn new() -> Self { Self }
+            #[js_export(unchecked)]
+            pub fn value(&self) -> i32 { 1 }
+        }
+        "#,
+    )
+    .unwrap();
+    syn::parse_file(&impl_cls).unwrap();
+    assert!(
+        impl_cls.contains(r#"unsafe (link_section = "mires.export.v1.client")"#),
+        "{impl_cls}"
+    );
+    assert!(
+        impl_cls.contains(r#"unsafe (link_section = "mires.export.unchecked.v1.client")"#),
+        "{impl_cls}"
+    );
+
+    for (attr, item, expected) in [
+        ("client = true", "pub fn f() {}", "takes no value"),
+        ("client, client", "pub fn f() {}", "duplicate `client`"),
+        (
+            "client",
+            "pub struct S { pub x: i32 }",
+            "not supported on `#[js_export]` structs",
+        ),
+        (
+            "client",
+            "pub enum E { A }",
+            "not supported on `#[js_export]` enums",
+        ),
+        (
+            "",
+            "impl S { #[js_export(client)] pub fn m(&self) {} }",
+            "must be placed on the `#[js_export] impl` block",
+        ),
+    ] {
+        let err = expand_str(attr, item).unwrap_err();
+        assert!(
+            err.contains(expected),
+            "expected `{expected}` for `#[js_export({attr})]` on `{item}`, got: {err}"
+        );
+    }
+}

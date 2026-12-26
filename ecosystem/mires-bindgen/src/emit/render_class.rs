@@ -15,7 +15,8 @@ use super::ident::{
 use super::render::{
     allocate_companion_ident, allocate_overload_ident, canonicalize_param_sig,
     choose_primary_overload_index, split_trailing_optional_params, CanonicalParamSig, EmitContext,
-    MethodEmitSpec, ScopeEmitCtx, TypedCompanion,
+    MethodEmitSpec, OverloadCandidate, OverloadNameSpec, ScopeEmitCtx, TypedCompanion,
+    WrapperParamKind,
 };
 use super::rust_type::{RustType, TypePos};
 use super::scope::ScopeId;
@@ -40,6 +41,14 @@ impl MemberReceiver {
     pub(super) const fn is_static(self) -> bool {
         matches!(self, Self::Static)
     }
+}
+
+/// Paired output buffers for an `impl` block: raw `js_bindings!` items plus ergonomic wrappers
+/// emitted outside `js_bindings!`.
+pub(super) struct ImplEmitOut<'a> {
+    pub(super) bindings: &'a mut String,
+    pub(super) wrappers: &'a mut String,
+    pub(super) wrapper_indent: usize,
 }
 
 /// Shared owner context for emitting members inside an `impl` block.
@@ -70,7 +79,12 @@ pub(super) struct IndexSignatureSpec<'a> {
 }
 
 impl<'a> EmitContext<'a> {
-    pub(super) fn emit_class(&mut self, out: &mut String, cls: &TsClass, scope: ScopeEmitCtx<'_>) {
+    pub(super) fn emit_class(
+        &mut self,
+        out: &mut ImplEmitOut<'_>,
+        cls: &TsClass,
+        scope: ScopeEmitCtx<'_>,
+    ) {
         let scope_id = scope.scope_id;
         let indent = scope.indent;
         let pad = " ".repeat(indent);
@@ -131,11 +145,11 @@ impl<'a> EmitContext<'a> {
             type_attrs.push(ext_attr);
         }
 
-        emit_doc_comment(out, cls.doc.as_deref(), indent);
+        emit_doc_comment(out.bindings, cls.doc.as_deref(), indent);
         if !type_attrs.is_empty() {
-            let _ = writeln!(out, "{pad}#[js({})]", type_attrs.join(", "));
+            let _ = writeln!(out.bindings, "{pad}#[js({})]", type_attrs.join(", "));
         }
-        let _ = writeln!(out, "{pad}pub type {rust_name}{decl_generics};\n");
+        let _ = writeln!(out.bindings, "{pad}pub type {rust_name}{decl_generics};\n");
 
         let renamed_members: Vec<TsClassMember> = if param_renames.is_empty() {
             cls.members.clone()
@@ -151,6 +165,7 @@ impl<'a> EmitContext<'a> {
             .map(str::to_owned)
             .collect();
         let mut impl_body = String::new();
+        let mut wrapper_body = String::new();
         let member_owner = ImplMemberCtx {
             scope_id,
             type_params: &type_param_set,
@@ -158,8 +173,13 @@ impl<'a> EmitContext<'a> {
             indent: indent + 4,
         };
 
+        let mut members_out = ImplEmitOut {
+            bindings: &mut impl_body,
+            wrappers: &mut wrapper_body,
+            wrapper_indent: out.wrapper_indent + 4,
+        };
         self.emit_class_members(
-            &mut impl_body,
+            &mut members_out,
             &renamed_members,
             &type_param_list,
             &member_owner,
@@ -170,11 +190,20 @@ impl<'a> EmitContext<'a> {
 
         if !impl_body.is_empty() {
             let _ = writeln!(
-                out,
+                out.bindings,
                 "{pad}impl{generics_decl} {rust_name}{generics_decl} {{"
             );
-            out.push_str(&impl_body);
-            let _ = writeln!(out, "{pad}}}\n");
+            out.bindings.push_str(&impl_body);
+            let _ = writeln!(out.bindings, "{pad}}}\n");
+        }
+        if !wrapper_body.is_empty() {
+            let outer_pad = " ".repeat(out.wrapper_indent);
+            let _ = writeln!(
+                out.wrappers,
+                "{outer_pad}impl{generics_decl} {rust_name}{generics_decl} {{"
+            );
+            out.wrappers.push_str(&wrapper_body);
+            let _ = writeln!(out.wrappers, "{outer_pad}}}\n");
         }
     }
 
@@ -184,7 +213,7 @@ impl<'a> EmitContext<'a> {
     )]
     fn emit_class_members(
         &mut self,
-        impl_body: &mut String,
+        impl_out: &mut ImplEmitOut<'_>,
         renamed_members: &[TsClassMember],
         type_param_list: &[String],
         member_owner: &ImplMemberCtx<'_>,
@@ -266,7 +295,7 @@ impl<'a> EmitContext<'a> {
                     }
                     emitted_constructors = true;
                     self.emit_constructor_group(
-                        impl_body,
+                        impl_out,
                         &all_constructors,
                         member_owner,
                         used_methods,
@@ -283,7 +312,7 @@ impl<'a> EmitContext<'a> {
                         continue;
                     }
                     self.emit_class_getter(
-                        impl_body,
+                        impl_out.bindings,
                         &PropertyAccessorSpec {
                             doc: doc.as_deref(),
                             js_name: name,
@@ -305,7 +334,7 @@ impl<'a> EmitContext<'a> {
                         continue;
                     }
                     self.emit_class_setter(
-                        impl_body,
+                        impl_out,
                         &PropertyAccessorSpec {
                             doc: doc.as_deref(),
                             js_name: name,
@@ -335,7 +364,7 @@ impl<'a> EmitContext<'a> {
                     let receiver = MemberReceiver::from_is_static(*is_static);
                     if !explicit_getters.contains(&key) {
                         self.emit_class_getter(
-                            impl_body,
+                            impl_out.bindings,
                             &PropertyAccessorSpec {
                                 doc: doc.as_deref(),
                                 js_name: name,
@@ -349,7 +378,7 @@ impl<'a> EmitContext<'a> {
                     }
                     if !*readonly && !explicit_setters.contains(&key) {
                         self.emit_class_setter(
-                            impl_body,
+                            impl_out,
                             &PropertyAccessorSpec {
                                 doc: None,
                                 js_name: name,
@@ -405,7 +434,7 @@ impl<'a> EmitContext<'a> {
                             }
                         })
                         .collect();
-                    self.emit_method_group(impl_body, &specs, used_methods, &reserved_method_names);
+                    self.emit_method_group(impl_out, &specs, used_methods, &reserved_method_names);
                 }
                 TsClassMember::IndexSignature {
                     doc,
@@ -415,7 +444,7 @@ impl<'a> EmitContext<'a> {
                     readonly,
                 } => {
                     self.emit_index_signature(
-                        impl_body,
+                        impl_out.bindings,
                         &IndexSignatureSpec {
                             doc: doc.as_deref(),
                             key_name,
@@ -433,7 +462,7 @@ impl<'a> EmitContext<'a> {
 
     fn emit_constructor_group(
         &mut self,
-        out: &mut String,
+        out: &mut ImplEmitOut<'_>,
         ctors: &[(Option<&str>, &[TsParam])],
         owner: &ImplMemberCtx<'_>,
         used_methods: &mut BTreeSet<String>,
@@ -460,7 +489,7 @@ impl<'a> EmitContext<'a> {
                 owner.type_params,
                 Some(owner.self_name),
             );
-            let canon = canonicalize_param_sig(&probe_params, &empty_fn_tps, is_var);
+            let canon = canonicalize_param_sig(&probe_params, None, &empty_fn_tps, is_var);
             let (req_count, opt_count) = split_trailing_optional_params(params);
             let entry = LoweredCtor {
                 doc,
@@ -482,14 +511,17 @@ impl<'a> EmitContext<'a> {
             }
         }
 
-        let arities: Vec<(usize, usize)> =
-            deduped.iter().map(|c| (c.req_count, c.opt_count)).collect();
-        let primary_idx = choose_primary_overload_index(&arities);
-        let primary_req_names: Vec<String> = deduped[primary_idx].probe_params
-            [..deduped[primary_idx].req_count]
+        let candidates: Vec<OverloadCandidate<'_>> = deduped
             .iter()
-            .map(|(n, _)| n.clone())
+            .map(|c| OverloadCandidate {
+                req_count: c.req_count,
+                opt_count: c.opt_count,
+                req_params: &c.probe_params[..c.req_count],
+            })
             .collect();
+        let primary_idx = choose_primary_overload_index(&candidates, self.program, owner.scope_id);
+        let primary_req_params =
+            &deduped[primary_idx].probe_params[..deduped[primary_idx].req_count];
 
         let mut order: Vec<usize> = Vec::with_capacity(deduped.len());
         order.push(primary_idx);
@@ -502,10 +534,7 @@ impl<'a> EmitContext<'a> {
         let mut emitted_sig_names: BTreeMap<CanonicalParamSig, String> = BTreeMap::new();
         for idx in order {
             let item = &deduped[idx];
-            let this_req_names: Vec<String> = item.probe_params[..item.req_count]
-                .iter()
-                .map(|(n, _)| n.clone())
-                .collect();
+            let this_req_params = &item.probe_params[..item.req_count];
             if item.opt_count == 0 {
                 let (probe, is_var) = self.probe_fn_params(
                     item.params,
@@ -513,18 +542,20 @@ impl<'a> EmitContext<'a> {
                     owner.type_params,
                     Some(owner.self_name),
                 );
-                let canon = canonicalize_param_sig(&probe, &empty_fn_tps, is_var);
+                let canon = canonicalize_param_sig(&probe, None, &empty_fn_tps, is_var);
                 if emitted_sig_names.contains_key(&canon) {
                     continue;
                 }
                 let rust_fn = allocate_overload_ident(
-                    "new",
-                    idx == primary_idx,
-                    &primary_req_names,
-                    &this_req_names,
+                    &OverloadNameSpec {
+                        js_name: "new",
+                        is_primary: idx == primary_idx,
+                        primary_req_params,
+                        this_req_params,
+                        reserved,
+                        free_fn: false,
+                    },
                     used_methods,
-                    reserved,
-                    false,
                 );
                 emitted_sig_names.insert(canon, rust_fn.clone());
                 self.emit_one_constructor(out, item.doc, &rust_fn, item.params, owner);
@@ -536,18 +567,20 @@ impl<'a> EmitContext<'a> {
                     owner.type_params,
                     Some(owner.self_name),
                 );
-                let req_canon = canonicalize_param_sig(&req_probe, &empty_fn_tps, false);
+                let req_canon = canonicalize_param_sig(&req_probe, None, &empty_fn_tps, false);
                 let ov_base = if let Some(existing) = emitted_sig_names.get(&req_canon) {
                     existing.clone()
                 } else {
                     let rust_fn = allocate_overload_ident(
-                        "new",
-                        idx == primary_idx,
-                        &primary_req_names,
-                        &this_req_names,
+                        &OverloadNameSpec {
+                            js_name: "new",
+                            is_primary: idx == primary_idx,
+                            primary_req_params,
+                            this_req_params,
+                            reserved,
+                            free_fn: false,
+                        },
                         used_methods,
-                        reserved,
-                        false,
                     );
                     emitted_sig_names.insert(req_canon, rust_fn.clone());
                     self.emit_one_constructor(out, item.doc, &rust_fn, req_slice, owner);
@@ -561,7 +594,7 @@ impl<'a> EmitContext<'a> {
                     owner.type_params,
                     Some(owner.self_name),
                 );
-                let with_canon = canonicalize_param_sig(&with_probe, &empty_fn_tps, false);
+                let with_canon = canonicalize_param_sig(&with_probe, None, &empty_fn_tps, false);
                 if let Entry::Vacant(entry) = emitted_sig_names.entry(with_canon) {
                     let with_fn = allocate_companion_ident(
                         strip_raw_prefix(&ov_base),
@@ -579,27 +612,61 @@ impl<'a> EmitContext<'a> {
 
     fn emit_one_constructor(
         &mut self,
-        out: &mut String,
+        out: &mut ImplEmitOut<'_>,
         doc: Option<&str>,
         rust_fn: &str,
         params: &[TsParam],
         owner: &ImplMemberCtx<'_>,
     ) {
         let pad = " ".repeat(owner.indent);
-        let (params_str, is_variadic) = self.format_fn_params(
+        let (prepared_params, is_variadic) = self.prepare_fn_params(
             params,
             owner.scope_id,
             owner.type_params,
             Some(owner.self_name),
         );
+        let params_str = self.render_prepared_params(owner.scope_id, &prepared_params);
         let attr = if is_variadic {
             "#[js(variadic, constructor)]"
         } else {
             "#[js(constructor)]"
         };
-        emit_doc_comment(out, doc, owner.indent);
-        let _ = writeln!(out, "{pad}{attr}");
-        let _ = writeln!(out, "{pad}pub fn {rust_fn}({params_str}) -> Self;\n");
+        let kinds: Vec<WrapperParamKind> = prepared_params
+            .iter()
+            .map(|(_, ty)| self.classify_ergonomic_param(owner.scope_id, ty))
+            .collect();
+        if !kinds.iter().any(WrapperParamKind::needs_wrapper) {
+            emit_doc_comment(out.bindings, doc, owner.indent);
+            let _ = writeln!(out.bindings, "{pad}{attr}");
+            let _ = writeln!(
+                out.bindings,
+                "{pad}pub fn {rust_fn}({params_str}) -> Self;\n"
+            );
+            return;
+        }
+
+        let raw_fn = format!("__mires_raw_{}", strip_raw_prefix(rust_fn));
+        let _ = writeln!(out.bindings, "{pad}{attr}");
+        let _ = writeln!(out.bindings, "{pad}fn {raw_fn}({params_str}) -> Self;\n");
+
+        let mut taken = owner.type_params.clone();
+        let built =
+            self.build_wrapper_sig_and_args(&prepared_params, &kinds, &mut taken, owner.scope_id);
+        let wpad = " ".repeat(out.wrapper_indent);
+        let marker_decl = format_generics(&built.marker_generics);
+        emit_doc_comment(out.wrappers, doc, out.wrapper_indent);
+        let _ = writeln!(out.wrappers, "{wpad}#[inline]");
+        let _ = writeln!(
+            out.wrappers,
+            "{wpad}pub fn {rust_fn}{marker_decl}({}) -> Self {{",
+            built.wrapper_params.join(", ")
+        );
+        let _ = writeln!(
+            out.wrappers,
+            "{wpad}    Self::{raw_fn}({})",
+            built.call_args.join(", ")
+        );
+        let _ = writeln!(out.wrappers, "{wpad}}}\n");
     }
 
     pub(super) fn emit_class_getter(
@@ -663,7 +730,7 @@ impl<'a> EmitContext<'a> {
 
     pub(super) fn emit_class_setter(
         &mut self,
-        out: &mut String,
+        out: &mut ImplEmitOut<'_>,
         spec: &PropertyAccessorSpec<'_>,
         owner: &ImplMemberCtx<'_>,
         used_methods: &mut BTreeSet<String>,
@@ -698,16 +765,61 @@ impl<'a> EmitContext<'a> {
             }
         };
 
-        emit_doc_comment(out, spec.doc, owner.indent);
-        let _ = writeln!(out, "{pad}{attr}");
+        let kind = self.classify_ergonomic_param(owner.scope_id, &param_ty);
+        if !kind.needs_wrapper() {
+            emit_doc_comment(out.bindings, spec.doc, owner.indent);
+            let _ = writeln!(out.bindings, "{pad}{attr}");
+            if spec.receiver.is_static() {
+                let _ = writeln!(
+                    out.bindings,
+                    "{pad}pub fn {rust_fn}(value: {param_rendered});\n"
+                );
+            } else {
+                let _ = writeln!(
+                    out.bindings,
+                    "{pad}pub fn {rust_fn}(&self, value: {param_rendered});\n"
+                );
+            }
+            return;
+        }
+
+        let raw_fn = format!("__mires_raw_{}", strip_raw_prefix(&rust_fn));
+        let _ = writeln!(out.bindings, "{pad}{attr}");
         if spec.receiver.is_static() {
-            let _ = writeln!(out, "{pad}pub fn {rust_fn}(value: {param_rendered});\n");
+            let _ = writeln!(out.bindings, "{pad}fn {raw_fn}(value: {param_rendered});\n");
         } else {
             let _ = writeln!(
-                out,
-                "{pad}pub fn {rust_fn}(&self, value: {param_rendered});\n"
+                out.bindings,
+                "{pad}fn {raw_fn}(&self, value: {param_rendered});\n"
             );
         }
+
+        let prepared = vec![("value".to_owned(), param_ty)];
+        let kinds = vec![kind];
+        let mut taken = owner.type_params.clone();
+        let built = self.build_wrapper_sig_and_args(&prepared, &kinds, &mut taken, owner.scope_id);
+        let wpad = " ".repeat(out.wrapper_indent);
+        let marker_decl = format_generics(&built.marker_generics);
+        let (sig_params, callee) = if spec.receiver.is_static() {
+            (built.wrapper_params.join(", "), format!("Self::{raw_fn}"))
+        } else {
+            (
+                format!("&self, {}", built.wrapper_params.join(", ")),
+                format!("self.{raw_fn}"),
+            )
+        };
+        emit_doc_comment(out.wrappers, spec.doc, out.wrapper_indent);
+        let _ = writeln!(out.wrappers, "{wpad}#[inline]");
+        let _ = writeln!(
+            out.wrappers,
+            "{wpad}pub fn {rust_fn}{marker_decl}({sig_params}) {{"
+        );
+        let _ = writeln!(
+            out.wrappers,
+            "{wpad}    {callee}({});",
+            built.call_args.join(", ")
+        );
+        let _ = writeln!(out.wrappers, "{wpad}}}\n");
     }
 
     #[expect(
@@ -716,7 +828,7 @@ impl<'a> EmitContext<'a> {
     )]
     pub(super) fn emit_method_group(
         &mut self,
-        out: &mut String,
+        out: &mut ImplEmitOut<'_>,
         specs: &[MethodEmitSpec<'_>],
         used_methods: &mut BTreeSet<String>,
         reserved_method_names: &BTreeSet<String>,
@@ -788,7 +900,14 @@ impl<'a> EmitContext<'a> {
                 &active,
                 Some(spec.owner_name),
             );
-            let canon = canonicalize_param_sig(&probe_params, &fn_tp_set, is_variadic);
+            let probe_ret = self.probe_return_type(
+                analysis.primary_ret.as_ref(),
+                spec.scope_id,
+                &active,
+                Some(spec.owner_name),
+            );
+            let canon =
+                canonicalize_param_sig(&probe_params, probe_ret.as_ref(), &fn_tp_set, is_variadic);
             let (req_count, opt_count) = split_trailing_optional_params(&analysis.primary_params);
 
             if let Some((t_tps, t_params, t_ret)) = analysis.full_typed_companion {
@@ -801,7 +920,13 @@ impl<'a> EmitContext<'a> {
                     &t_active,
                     Some(spec.owner_name),
                 );
-                let t_canon = canonicalize_param_sig(&t_probe, &t_set, t_var);
+                let t_ret_probe = self.probe_return_type(
+                    t_ret.as_ref(),
+                    spec.scope_id,
+                    &t_active,
+                    Some(spec.owner_name),
+                );
+                let t_canon = canonicalize_param_sig(&t_probe, t_ret_probe.as_ref(), &t_set, t_var);
                 if let Some(&slot) = typed_dedup.get(&t_canon) {
                     let prev_doc = typed_companions[slot].doc;
                     typed_companions[slot] = TypedCompanion {
@@ -844,16 +969,17 @@ impl<'a> EmitContext<'a> {
             }
         }
 
-        let arities: Vec<(usize, usize)> = deduped
+        let candidates: Vec<OverloadCandidate<'_>> = deduped
             .iter()
-            .map(|item| (item.req_count, item.opt_count))
+            .map(|item| OverloadCandidate {
+                req_count: item.req_count,
+                opt_count: item.opt_count,
+                req_params: &item.probe_params[..item.req_count],
+            })
             .collect();
-        let primary_idx = choose_primary_overload_index(&arities);
-        let primary_req_names: Vec<String> = deduped[primary_idx].probe_params
-            [..deduped[primary_idx].req_count]
-            .iter()
-            .map(|(n, _)| n.clone())
-            .collect();
+        let primary_idx = choose_primary_overload_index(&candidates, self.program, first.scope_id);
+        let primary_req_params =
+            &deduped[primary_idx].probe_params[..deduped[primary_idx].req_count];
 
         let mut order: Vec<usize> = Vec::with_capacity(deduped.len());
         order.push(primary_idx);
@@ -868,13 +994,16 @@ impl<'a> EmitContext<'a> {
 
         for idx in order {
             let item = &deduped[idx];
-            let this_req_names: Vec<String> = item.probe_params[..item.req_count]
-                .iter()
-                .map(|(n, _)| n.clone())
-                .collect();
+            let this_req_params = &item.probe_params[..item.req_count];
             let mut active = owner_base_set.clone();
             active.extend(item.primary_tps.iter().cloned());
             let fn_tp_set: BTreeSet<String> = item.primary_tps.iter().cloned().collect();
+            let probe_ret = self.probe_return_type(
+                item.primary_ret.as_ref(),
+                first.scope_id,
+                &active,
+                Some(first.owner_name),
+            );
 
             if item.opt_count == 0 {
                 let (probe, is_var) = self.probe_fn_params(
@@ -883,18 +1012,20 @@ impl<'a> EmitContext<'a> {
                     &active,
                     Some(first.owner_name),
                 );
-                let canon = canonicalize_param_sig(&probe, &fn_tp_set, is_var);
+                let canon = canonicalize_param_sig(&probe, probe_ret.as_ref(), &fn_tp_set, is_var);
                 if emitted_sig_names.contains_key(&canon) {
                     continue;
                 }
                 let rust_fn = allocate_overload_ident(
-                    first.js_name,
-                    idx == primary_idx,
-                    &primary_req_names,
-                    &this_req_names,
+                    &OverloadNameSpec {
+                        js_name: first.js_name,
+                        is_primary: idx == primary_idx,
+                        primary_req_params,
+                        this_req_params,
+                        reserved: reserved_method_names,
+                        free_fn: false,
+                    },
                     used_methods,
-                    reserved_method_names,
-                    false,
                 );
                 emitted_sig_names.insert(canon, rust_fn.clone());
                 self.emit_one_class_method(
@@ -915,18 +1046,21 @@ impl<'a> EmitContext<'a> {
                     &active,
                     Some(first.owner_name),
                 );
-                let req_canon = canonicalize_param_sig(&req_probe, &fn_tp_set, false);
+                let req_canon =
+                    canonicalize_param_sig(&req_probe, probe_ret.as_ref(), &fn_tp_set, false);
                 let ov_base = if let Some(existing) = emitted_sig_names.get(&req_canon) {
                     existing.clone()
                 } else {
                     let rust_fn = allocate_overload_ident(
-                        first.js_name,
-                        idx == primary_idx,
-                        &primary_req_names,
-                        &this_req_names,
+                        &OverloadNameSpec {
+                            js_name: first.js_name,
+                            is_primary: idx == primary_idx,
+                            primary_req_params,
+                            this_req_params,
+                            reserved: reserved_method_names,
+                            free_fn: false,
+                        },
                         used_methods,
-                        reserved_method_names,
-                        false,
                     );
                     emitted_sig_names.insert(req_canon, rust_fn.clone());
                     self.emit_one_class_method(
@@ -949,7 +1083,8 @@ impl<'a> EmitContext<'a> {
                     &active,
                     Some(first.owner_name),
                 );
-                let with_canon = canonicalize_param_sig(&with_probe, &fn_tp_set, false);
+                let with_canon =
+                    canonicalize_param_sig(&with_probe, probe_ret.as_ref(), &fn_tp_set, false);
                 if let Entry::Vacant(entry) = emitted_sig_names.entry(with_canon) {
                     let with_fn = allocate_companion_ident(
                         strip_raw_prefix(&ov_base),
@@ -1029,11 +1164,11 @@ impl<'a> EmitContext<'a> {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "emits one lowered class/interface method declaration inside js_bindings!"
+        reason = "emits one lowered class/interface method declaration inside js_bindings! and optional ergonomic wrapper"
     )]
     fn emit_one_class_method(
         &mut self,
-        out: &mut String,
+        out: &mut ImplEmitOut<'_>,
         doc: Option<&str>,
         rust_fn: &str,
         spec: &MethodEmitSpec<'_>,
@@ -1046,7 +1181,7 @@ impl<'a> EmitContext<'a> {
         active_set.extend(candidate_method_tps.iter().cloned());
 
         let pad = " ".repeat(spec.indent);
-        let (prepared_params, is_variadic) = self.prepare_fn_params(
+        let (mut prepared_params, is_variadic) = self.prepare_fn_params(
             renamed_params,
             spec.scope_id,
             &active_set,
@@ -1057,6 +1192,12 @@ impl<'a> EmitContext<'a> {
             spec.scope_id,
             &active_set,
             Some(spec.owner_name),
+        );
+        self.erase_callback_return_only_tps(
+            spec.scope_id,
+            candidate_method_tps,
+            &mut prepared_params,
+            ret_ty.as_ref(),
         );
         let kept_method_tps: Vec<String> = candidate_method_tps
             .iter()
@@ -1098,24 +1239,68 @@ impl<'a> EmitContext<'a> {
         } else {
             format!("&self, {params_str}")
         };
+        let ret_suffix = match &ret_ty {
+            Some(ret) => format!(" -> {}", self.program.render_type(spec.scope_id, ret)),
+            None => String::new(),
+        };
 
-        emit_doc_comment(out, doc, spec.indent);
-        let _ = writeln!(out, "{pad}#[js({})]", attr_parts.join(", "));
-        match ret_ty {
-            Some(ret) => {
-                let ret_rendered = self.program.render_type(spec.scope_id, &ret);
-                let _ = writeln!(
-                    out,
-                    "{pad}pub fn {rust_fn}{generics_decl}({full_params}) -> {ret_rendered};\n"
-                );
-            }
-            None => {
-                let _ = writeln!(
-                    out,
-                    "{pad}pub fn {rust_fn}{generics_decl}({full_params});\n"
-                );
-            }
+        let kinds: Vec<WrapperParamKind> = if kept_method_tps.is_empty() {
+            prepared_params
+                .iter()
+                .map(|(_, ty)| self.classify_ergonomic_param(spec.scope_id, ty))
+                .collect()
+        } else {
+            prepared_params
+                .iter()
+                .map(|(_, ty)| WrapperParamKind::Direct(ty.clone()))
+                .collect()
+        };
+
+        if !kinds.iter().any(WrapperParamKind::needs_wrapper) {
+            emit_doc_comment(out.bindings, doc, spec.indent);
+            let _ = writeln!(out.bindings, "{pad}#[js({})]", attr_parts.join(", "));
+            let _ = writeln!(
+                out.bindings,
+                "{pad}pub fn {rust_fn}{generics_decl}({full_params}){ret_suffix};\n"
+            );
+            return;
         }
+
+        let raw_fn = format!("__mires_raw_{}", strip_raw_prefix(rust_fn));
+        let _ = writeln!(out.bindings, "{pad}#[js({})]", attr_parts.join(", "));
+        let _ = writeln!(
+            out.bindings,
+            "{pad}fn {raw_fn}{generics_decl}({full_params}){ret_suffix};\n"
+        );
+
+        let mut taken = owner_base_set.clone();
+        let built =
+            self.build_wrapper_sig_and_args(&prepared_params, &kinds, &mut taken, spec.scope_id);
+        let wpad = " ".repeat(out.wrapper_indent);
+        let marker_decl = format_generics(&built.marker_generics);
+        let wrapper_params_str = built.wrapper_params.join(", ");
+        let (wrapper_full_params, callee) = if spec.receiver.is_static() {
+            (wrapper_params_str, format!("Self::{raw_fn}"))
+        } else if wrapper_params_str.is_empty() {
+            ("&self".to_owned(), format!("self.{raw_fn}"))
+        } else {
+            (
+                format!("&self, {wrapper_params_str}"),
+                format!("self.{raw_fn}"),
+            )
+        };
+        emit_doc_comment(out.wrappers, doc, out.wrapper_indent);
+        let _ = writeln!(out.wrappers, "{wpad}#[inline]");
+        let _ = writeln!(
+            out.wrappers,
+            "{wpad}pub fn {rust_fn}{marker_decl}({wrapper_full_params}){ret_suffix} {{"
+        );
+        let _ = writeln!(
+            out.wrappers,
+            "{wpad}    {callee}({})",
+            built.call_args.join(", ")
+        );
+        let _ = writeln!(out.wrappers, "{wpad}}}\n");
     }
 
     pub(super) fn emit_index_signature(
@@ -1181,21 +1366,6 @@ impl<'a> EmitContext<'a> {
                 "{pad}pub fn {set_fn}(&self, {key_ident}: {key_rendered}, {val_ident}: {val_param_rendered});\n"
             );
         }
-    }
-
-    pub(super) fn format_fn_params(
-        &mut self,
-        params: &[TsParam],
-        scope_id: ScopeId<'_>,
-        type_params: &BTreeSet<String>,
-        self_name: Option<&str>,
-    ) -> (String, bool) {
-        let (prepared, is_variadic) =
-            self.prepare_fn_params(params, scope_id, type_params, self_name);
-        (
-            self.render_prepared_params(scope_id, &prepared),
-            is_variadic,
-        )
     }
 
     pub(super) fn prepare_fn_params(

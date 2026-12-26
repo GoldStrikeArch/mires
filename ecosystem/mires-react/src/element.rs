@@ -904,7 +904,13 @@ impl RestProps {
         }
     }
 
-    /// Assigns property `key` to `value` on this props object.
+    /// Assigns property `key` to `value` on a caller-owned mutable props object created via
+    /// [`RestProps::new`] or [`RestProps::from_object`].
+    ///
+    /// Component-extracted `RestProps` bags are frozen to preserve stable JS identity across
+    /// renders; use non-mutating builders such as [`with`](Self::with),
+    /// [`merge_class`](Self::merge_class), [`merge_style`](Self::merge_style), or
+    /// [`compose_event`](Self::compose_event) on props received by a component.
     #[inline(always)]
     pub fn set(&self, key: &str, value: impl Into<JsValue>) {
         #[cfg(mires)]
@@ -917,19 +923,22 @@ impl RestProps {
         }
     }
 
-    /// Sets a typed React prop `key` to `value` and returns `self` for fluent chaining.
+    /// Returns a new [`RestProps`] with typed React prop `key` set to `value`, without mutating
+    /// `self` (safe to call on frozen component-extracted `RestProps`).
     #[inline(always)]
     #[must_use]
     pub fn with(self, key: &str, value: impl IntoPropValue) -> Self {
         #[cfg(mires)]
         {
-            mires::js_prop_set(self.as_value(), key, value.into_prop_value());
+            let out = self.shallow_clone();
+            mires::js_prop_set(out.as_value(), key, value.into_prop_value());
+            Self::from_object(out)
         }
         #[cfg(not(mires))]
         {
             let _ = (key, value);
+            self
         }
-        self
     }
 
     /// Returns whether `key` is an own property on this props object.
@@ -947,7 +956,11 @@ impl RestProps {
         }
     }
 
-    /// Deletes property `key` from this props object, returning whether deletion succeeded.
+    /// Deletes property `key` from a caller-owned mutable props object, returning whether deletion
+    /// succeeded.
+    ///
+    /// Component-extracted `RestProps` bags are frozen; prefer [`without`](Self::without) for
+    /// copy-on-write removal.
     #[inline(always)]
     pub fn delete(&self, key: &str) -> bool {
         #[cfg(mires)]
@@ -961,8 +974,26 @@ impl RestProps {
         }
     }
 
-    /// Shallow-merges all own enumerable properties of `source` onto this props object, skipping
-    /// `"__proto__"` to prevent prototype mutation.
+    /// Returns a new [`RestProps`] with property `key` omitted, without mutating `self` (safe to
+    /// call on frozen component-extracted `RestProps`).
+    #[inline]
+    #[must_use]
+    pub fn without(&self, key: &str) -> Self {
+        #[cfg(mires)]
+        {
+            let out = self.shallow_clone();
+            let _ = out.delete(key);
+            Self::from_object(out)
+        }
+        #[cfg(not(mires))]
+        {
+            let _ = key;
+            *self
+        }
+    }
+
+    /// Shallow-merges all own enumerable properties of `source` onto a caller-owned mutable props
+    /// object, skipping `"__proto__"` to prevent prototype mutation.
     #[inline(always)]
     pub fn assign(&self, source: impl Into<JsValue>) {
         #[cfg(mires)]

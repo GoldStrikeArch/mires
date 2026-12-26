@@ -5,7 +5,7 @@ mod js_lexer;
 mod js_patch;
 mod js_project;
 mod ordered_json;
-mod toml_doc;
+pub(crate) mod toml_doc;
 
 #[cfg(test)]
 mod tests;
@@ -179,27 +179,65 @@ pub(super) fn next_steps_lines(report: &AddReport, opts: &AddCliOptions) -> Vec<
     } else {
         None
     };
-    if let Some(run_cmd) = js_run_cmd {
+    let mut lines = if let Some(run_cmd) = js_run_cmd {
         let install_cmd = report.js_package_manager.install_cmd().to_owned();
         if let Some(js_dir) = report
             .js_root
             .as_deref()
             .filter(|dir| !is_current_dir_path(dir))
         {
-            return vec![
+            vec![
                 format!("cargo mires types{target}"),
                 format!("cd {}", format_shell_path(js_dir)),
                 install_cmd,
                 run_cmd,
-            ];
+            ]
+        } else {
+            vec![install_cmd, format!("cargo mires types{target}"), run_cmd]
         }
-        return vec![install_cmd, format!("cargo mires types{target}"), run_cmd];
+    } else {
+        vec![
+            format!("cargo test{target}"),
+            format!("cargo mires test{target}"),
+            format!("cargo mires build{target} --release --npm"),
+        ]
+    };
+
+    if let Some(symbol) = scaffolded_init_rust_symbol(report, opts) {
+        if opts.vite || opts.nextjs || opts.esbuild {
+            lines.push(format!(
+                "Import in JS/TS: import {{ {symbol} }} from \"virtual:mires\";"
+            ));
+        } else {
+            let crate_stem = report
+                .package_name
+                .as_deref()
+                .unwrap_or("app")
+                .replace('-', "_");
+            lines.push(format!(
+                "Import in JS/TS: import {{ {symbol} }} from \"./target/mires/{crate_stem}.mjs\";"
+            ));
+        }
     }
-    vec![
-        format!("cargo test{target}"),
-        format!("cargo mires test{target}"),
-        format!("cargo mires build{target} --release --npm"),
-    ]
+
+    lines
+}
+
+fn scaffolded_init_rust_symbol(report: &AddReport, opts: &AddCliOptions) -> Option<&'static str> {
+    let init = opts.init_rust.as_ref()?;
+    let lib_rel = Path::new("src").join("lib.rs");
+    let created_lib = report
+        .actions
+        .iter()
+        .any(|action| action.status == ActionStatus::Created && action.path.ends_with(&lib_rel));
+    if !created_lib {
+        return None;
+    }
+    Some(match (opts.react, init.example) {
+        (true, false) => "Counter",
+        (true, true) => "CounterCard",
+        (false, _) => "greet",
+    })
 }
 
 fn cargo_target_flag(report: &AddReport) -> String {

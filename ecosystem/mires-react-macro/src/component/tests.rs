@@ -1080,25 +1080,21 @@ fn rest_props_internal_and_exported_components_expand_cleanly() {
     );
     // Parameter attribute stripped from inner fn signature; only `label` is a required slot.
     assert!(
-        internal.contains("pub fn ActionButton (label : String , disabled : Option < bool > , rest : RestProps ,)"),
+        internal.contains("pub fn ActionButton (label : String , disabled : Option < bool > , rest : RestProps ,)")
+            && internal.contains("pub struct __MiresBuilder_ActionButton < __MiresReq0 >")
+            && internal.contains("pub trait __MiresSpread_ActionButton"),
         "{internal}"
     );
     assert!(
-        internal.contains("pub struct __MiresBuilder_ActionButton < __MiresReq0 >"),
-        "{internal}"
-    );
-    assert!(
-        internal.contains("pub trait __MiresSpread_ActionButton"),
-        "{internal}"
-    );
-    assert!(internal.contains("pub fn __mires_attr"), "{internal}");
-    assert!(internal.contains("pub fn aria_label"), "{internal}");
-    assert!(internal.contains("pub fn on_click"), "{internal}");
-    assert!(internal.contains("pub fn class"), "{internal}");
-    assert!(internal.contains("pub fn rest"), "{internal}");
-    assert!(
-        internal.matches("pub fn disabled").count() == 1,
-        "declared `disabled` prop must not collide with button mixin `disabled`:\n{internal}"
+        internal.contains("pub fn __mires_attr")
+            && internal.contains("pub fn aria_label")
+            && internal.contains("pub fn on_click")
+            && internal.contains("pub fn class")
+            && internal.contains("pub fn rest")
+            && internal.matches("pub fn disabled").count() == 3
+            && !internal.contains("__mires_lit_disabled")
+            && !internal.contains("__mires_lit_label"),
+        "rest-prop button builder must expose mixins and 3 `disabled` views without __mires_lit_*:\n{internal}"
     );
     assert!(
         internal.contains("match props . 1")
@@ -1201,8 +1197,8 @@ fn rest_props_internal_and_exported_components_expand_cleanly() {
         "{all_opt}"
     );
     assert!(
-        all_opt.contains("if __mires_has_props { :: mires_react :: __private :: extract_rest_props (__mires_raw_props , & [\"label\"] ,)"),
-        "{all_opt}"
+        all_opt.contains("if __mires_has_props { :: mires_react :: __private :: extract_rest_props (__mires_raw_props , & [\"label\"] ,) } else { :: mires_react :: __private :: empty_rest_props () }"),
+        "all-optional exported component must use stable empty_rest_props() when props is None:\n{all_opt}"
     );
 
     // Exported rest-only component (zero declared props) omits public Rust `pub struct NativeBtnProps`
@@ -1845,12 +1841,14 @@ fn prop_callback_arg_names_plumb_into_export_props_and_validate_arity_and_idents
             on_change: Callback<i32>,
             #[prop(args("min", "max"))]
             on_range: Option<Callback<(i32, i32)>>,
+            on_tuple_default: Callback<(i32, i32)>,
+            on_opt_tuple_default: Option<Callback<(String, bool)>>,
             #[prop(args())]
             on_reset: Callback<()>,
             #[prop(args("key", "val"))]
             on_pair: JsCallback<(String, i32), ()>,
         ) -> Element {
-            let _ = (on_change, on_range, on_reset, on_pair);
+            let _ = (on_change, on_range, on_tuple_default, on_opt_tuple_default, on_reset, on_pair);
             rsx! { <div /> }
         }"#,
     );
@@ -1864,8 +1862,16 @@ fn prop_callback_arg_names_plumb_into_export_props_and_validate_arity_and_idents
         "tuple Callback<(i32, i32)> arg names must be emitted on RangeSliderProps:\n{expanded}"
     );
     assert!(
-        expanded.contains("JsCallback < (i32 , i32 ,) , () >"),
-        "Callback<(i32, i32)> must lower to 2-arg JsCallback<(i32, i32,), ()>:\n{expanded}"
+        expanded.contains("pub on_range : :: core :: option :: Option < :: mires_react :: __private :: mires :: JsCallback < (i32 , i32 ,) , () > >"),
+        "Callback<(i32, i32)> WITH #[prop(args(...))] must spread to 2-arg JsCallback<(i32, i32,), ()>:\n{expanded}"
+    );
+    assert!(
+        expanded.contains("pub on_tuple_default : :: mires_react :: __private :: mires :: JsCallback < ((i32 , i32) ,) , () >"),
+        "plain Callback<(i32, i32)> WITHOUT #[prop(args(...))] must lower to single-arg tuple JsCallback<((i32, i32),), ()>:\n{expanded}"
+    );
+    assert!(
+        expanded.contains("pub on_opt_tuple_default : :: core :: option :: Option < :: mires_react :: __private :: mires :: JsCallback < ((String , bool) ,) , () > >"),
+        "plain Option<Callback<(String, bool)>> WITHOUT #[prop(args(...))] must lower to single-arg tuple JsCallback<((String, bool),), ()>:\n{expanded}"
     );
     assert!(
         expanded.contains(r#"# [js_export (args ("key" , "val"))]"#),
@@ -2003,4 +2009,79 @@ fn component_lit_children_handles_into_custom_node_and_ssr_compile_time_escaping
             "compiled SSR caller must pre-escape literal text child at compile time:\n{caller}"
         );
     }
+}
+
+#[test]
+fn component_callbacks_and_lit_builder_emit_clean_setters_without_lit_prefix() {
+    let out = expand_ok(
+        "",
+        r#"pub fn Controls(
+            title: String,
+            count: i32,
+            on_change: Callback<i32>,
+            on_click: Callback<()>,
+            #[prop(default = Callback::noop())]
+            on_reset: Callback<()>,
+            on_hover: Option<Callback<String>>,
+            #[prop(into)]
+            on_submit: Callback<String>,
+        ) -> Element {
+            let _ = (title, count, on_change, on_click, on_reset, on_hover, on_submit);
+            rsx! { <div /> }
+        }"#,
+    );
+    assert!(
+        out.contains("pub struct __MiresLitBuilder_Controls"),
+        "{out}"
+    );
+    assert!(
+        out.contains("pub struct __MiresClosureBuilder_Controls"),
+        "{out}"
+    );
+    assert!(out.contains("IntoLitBuilder"), "{out}");
+    assert!(out.contains("IntoClosureBuilder"), "{out}");
+    assert!(
+        out.contains("IntoCallback < Callback < i32 > , __MiresM >"),
+        "{out}"
+    );
+    assert!(
+        out.contains("IntoCallback < Callback < () > , __MiresM >"),
+        "{out}"
+    );
+    assert!(
+        out.contains("IntoOptionalCallback < Callback < String > , __MiresM >"),
+        "{out}"
+    );
+    assert!(
+        out.contains("pub fn on_change < __MiresF : :: core :: ops :: Fn (i32) + 'static >"),
+        "{out}"
+    );
+    assert!(
+        out.contains("pub fn on_hover < __MiresF : :: core :: ops :: Fn (String) + 'static >"),
+        "{out}"
+    );
+    assert!(
+        out.contains("pub fn count (self , __mires_value : i32 ,)"),
+        "{out}"
+    );
+    assert!(
+        !out.contains("__mires_lit_"),
+        "non-children component must emit zero __mires_lit_* methods:\n{out}"
+    );
+
+    // Generic Callback<T> emits `where T: 'static` on closure setter without emitting trivial
+    // `where (): 'static` on non-generic Callback<()>.
+    let generic = expand_ok(
+        "",
+        r#"pub fn Picker<T: Clone>(
+            on_select: Callback<T>,
+            on_clear: Callback<()>,
+        ) -> Element {
+            let _ = (on_select, on_clear);
+            rsx! { <div /> }
+        }"#,
+    );
+    assert!(generic.contains("where T : 'static"), "{generic}");
+    assert!(!generic.contains("where () : 'static"), "{generic}");
+    assert!(!generic.contains("__mires_lit_"), "{generic}");
 }

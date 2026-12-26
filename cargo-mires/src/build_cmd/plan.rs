@@ -400,15 +400,32 @@ pub(crate) fn build_artifacts_for_doctor(opts: &BuildCliOptions) -> Result<Docto
 /// Run `cargo mires build`: resolve plan, ensure sysroot & compile, publish artifacts, optionally
 /// run full `--verify`, and report.
 pub fn run_build(opts: &BuildCliOptions) -> Result<()> {
+    let _local_assets = run_build_returning_local_assets(opts)?;
+    Ok(())
+}
+
+/// Internal build entry point used by `cargo mires watch` to capture published local JS/TS/TSX
+/// asset dependencies for hot watching.
+pub(crate) fn run_build_returning_local_assets(opts: &BuildCliOptions) -> Result<Vec<PathBuf>> {
     let started = Instant::now();
     let plan = BuildPlan::resolve(opts)?;
     let verify_full = plan.verify;
+    let require_declared_deps = plan
+        .context()
+        .config
+        .npm
+        .as_ref()
+        .is_none_or(|cfg| cfg.infer_peer_dependencies);
     let out_dir = plan.context().config.out_dir.clone();
     let message_format = plan.context().config.message_format;
     let compiled = plan.compile()?;
     let published = ArtifactPublisher::publish(compiled)?;
+    let local_assets = published.artifacts.local_assets.clone();
     let verify_report = if verify_full {
-        Some(verify::verify_npm_package_full(&out_dir)?)
+        Some(verify::verify_npm_package_full(
+            &out_dir,
+            require_declared_deps,
+        )?)
     } else {
         None
     };
@@ -419,7 +436,7 @@ pub fn run_build(opts: &BuildCliOptions) -> Result<()> {
             rep.package_name, rep.covered_files, rep.node_syntax_checked, rep.dts_files_checked
         );
     }
-    Ok(())
+    Ok(local_assets)
 }
 
 /// Run `cargo mires pack [--verify] [build flags...]`: build with `--release --npm` defaults,
@@ -429,13 +446,22 @@ pub fn run_pack(opts: &PackCliOptions) -> Result<()> {
     let started = Instant::now();
     let plan = BuildPlan::resolve(&opts.build)?;
     let verify_tarball = plan.verify;
+    let require_declared_deps = plan
+        .context()
+        .config
+        .npm
+        .as_ref()
+        .is_none_or(|cfg| cfg.infer_peer_dependencies);
     let out_dir = plan.context().config.out_dir.clone();
     let message_format = plan.context().config.message_format;
     let compiled = plan.compile()?;
     let published = ArtifactPublisher::publish(compiled)?;
     let tarball = verify::run_npm_pack(&out_dir)?;
     let verify_report = if verify_tarball {
-        Some(verify::verify_packed_tarball(&tarball)?)
+        Some(verify::verify_packed_tarball(
+            &tarball,
+            require_declared_deps,
+        )?)
     } else {
         None
     };

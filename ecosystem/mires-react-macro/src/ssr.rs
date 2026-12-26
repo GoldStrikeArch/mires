@@ -1120,16 +1120,22 @@ fn expand_component_ssr(comp: &ComponentElement) -> TokenStream {
                             builder_expr =
                                 wrap_ssr_lit_children_probe(builder_expr, lit, quote! {});
                         } else {
-                            let lit_setter =
-                                format_ident!("__mires_lit_{raw}", span = ident.span());
-                            let call = quote_spanned! { lit.span() => .#lit_setter(#lit) };
-                            builder_expr = quote! { #builder_expr #call };
+                            let call = quote_spanned! { lit.span() => .#ident(#lit) };
+                            builder_expr = quote! {
+                                ::mires_react::__private::into_lit_builder(#builder_expr) #call
+                            };
                         }
                     }
                     AttrValue::Expr(expr) => {
                         let mut rewritten = expr.clone();
                         rewrite_expr_for_ssr(&mut rewritten);
-                        builder_expr = quote! { #builder_expr .#ident(#rewritten) };
+                        if crate::props_common::is_single_arg_closure_expr(expr) {
+                            builder_expr = quote! {
+                                ::mires_react::__private::into_closure_builder(#builder_expr) .#ident(#rewritten)
+                            };
+                        } else {
+                            builder_expr = quote! { #builder_expr .#ident(#rewritten) };
+                        }
                     }
                     AttrValue::BoolTrue(span) => {
                         let call = quote_spanned! { *span => .#ident(true) };

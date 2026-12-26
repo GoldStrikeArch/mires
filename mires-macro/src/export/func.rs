@@ -497,11 +497,8 @@ pub(super) fn expand_export_fn(spec: FnExportSpec, function: ItemFn) -> syn::Res
         FnExportKind::Async { section } => {
             emit_async_export_fn(&js_name, &section, &rt, &cfg_attrs, &function)
         }
-        FnExportKind::Raw { chunk } => {
-            let section = chunk.map(|name| ExportSection::Chunk {
-                name,
-                marshal: false,
-            });
+        FnExportKind::Raw { chunk, client } => {
+            let section = ExportSection::from_parts_with_client(false, false, client, chunk);
             emit_sync_export_fn(
                 &js_name,
                 ParamMode::Raw,

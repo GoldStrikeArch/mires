@@ -508,26 +508,63 @@ impl<T: 'static> crate::element::IntoPropValue for &Callback<T> {
 }
 
 #[doc(hidden)]
-pub struct OptCbSome;
+pub struct CbInto;
+
+#[doc(hidden)]
+pub struct CbFn0;
+
+/// Converts a closure, [`Callback<T>`], or [`JsCallback`] into a [`Callback<T>`] prop.
+///
+/// For `Callback<()>`, both 0-argument closures (`move || ...`) and 1-argument closures
+/// (`move |_| ...`) are accepted.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be passed as a `{Cb}` prop",
+    label = "expected a closure or `{Cb}`",
+    note = "ensure the closure parameter type matches `{Cb}` (e.g. `move |v| ...`, `move || ...` for `Callback<()>`, or `Callback::new(...)`)"
+)]
+pub trait IntoCallback<Cb, M> {
+    /// Converts `self` into `Cb`.
+    fn into_callback(self) -> Cb;
+}
+
+impl<T, V: Into<Callback<T>>> IntoCallback<Callback<T>, CbInto> for V {
+    #[inline(always)]
+    fn into_callback(self) -> Callback<T> {
+        self.into()
+    }
+}
+
+impl<F: Fn() + 'static> IntoCallback<Callback<()>, CbFn0> for F {
+    #[inline(always)]
+    fn into_callback(self) -> Callback<()> {
+        Callback::new(move |()| self())
+    }
+}
+
+#[doc(hidden)]
+pub struct OptCbSome<M = CbInto>(PhantomData<M>);
 
 #[doc(hidden)]
 pub struct OptCbOption;
 
 /// Converts a closure, [`Callback<T>`], or `Option<Callback<T>>` into an optional callback prop.
+///
+/// For `Option<Callback<()>>`, both 0-argument closures (`move || ...`) and 1-argument closures
+/// (`move |_| ...`) are accepted alongside `Callback<()>`, `Some(cb)`, and `None`.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` cannot be passed as an optional callback prop (`Option<{Cb}>`)",
     label = "expected a closure, `{Cb}`, `Option<{Cb}>`, or `None`",
-    note = "ensure the closure parameter type matches `{Cb}` (e.g. `move |ev| ...` or `Callback::new(...)`)"
+    note = "ensure the closure parameter type matches `{Cb}` (e.g. `move |ev| ...`, `move || ...` for `Callback<()>`, or `Callback::new(...)`)"
 )]
 pub trait IntoOptionalCallback<Cb, M> {
     /// Converts `self` into `Option<Cb>`.
     fn into_optional_callback(self) -> Option<Cb>;
 }
 
-impl<T, V: Into<Callback<T>>> IntoOptionalCallback<Callback<T>, OptCbSome> for V {
+impl<T, M, V: IntoCallback<Callback<T>, M>> IntoOptionalCallback<Callback<T>, OptCbSome<M>> for V {
     #[inline(always)]
     fn into_optional_callback(self) -> Option<Callback<T>> {
-        Some(self.into())
+        Some(self.into_callback())
     }
 }
 

@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::ops::Bound;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::diag::Sink;
 use crate::item::{read_object, ItemKind, JsName, LinkItem};
@@ -58,11 +58,13 @@ use statics::{InitializedItem, Placed};
 pub(crate) const SHIM_NAMESPACE: &str = "__rt";
 
 /// Per-invocation linker options that live outside `mires_object::opts::Opts`.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct LinkRunOptions<'a> {
     pub(crate) test_main: Option<&'a str>,
     pub(crate) caches: Option<&'a crate::daemon::LinkCaches>,
     pub(crate) rsc_split: bool,
+    pub(crate) rsc_client_specifiers: &'a BTreeSet<String>,
+    pub(crate) rsc_local_dirs: &'a [PathBuf],
 }
 
 /// Runs one link step. Returns the number of errors reported.
@@ -76,12 +78,33 @@ pub fn run(manifest: &Manifest) -> u32 {
 /// Runs one link step with an optional explicit `--rsc-split` override (falling back to
 /// `MIRES_RSC_SPLIT` from the environment when `None`).
 pub fn run_with_rsc_split(manifest: &Manifest, rsc_split: Option<bool>) -> u32 {
+    run_with_rsc_config(manifest, rsc_split, &[])
+}
+
+/// Runs one link step with optional explicit `--rsc-split` and extra client module specifiers
+/// (merged with `MIRES_RSC_CLIENT_SPECIFIERS` / `MIRES_RSC_LOCAL_DIRS` from the environment).
+pub fn run_with_rsc_config(
+    manifest: &Manifest,
+    rsc_split: Option<bool>,
+    extra_client_specifiers: &[String],
+) -> u32 {
+    let mut rsc_client_specifiers = crate::env::rsc_client_specifiers();
+    rsc_client_specifiers.extend(
+        extra_client_specifiers
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+    );
+    let rsc_local_dirs = crate::env::rsc_local_dirs();
     run_with_options(
         manifest,
         LinkRunOptions {
             test_main: None,
             caches: None,
             rsc_split: rsc_split.unwrap_or_else(crate::env::rsc_split_enabled),
+            rsc_client_specifiers: &rsc_client_specifiers,
+            rsc_local_dirs: &rsc_local_dirs,
         },
     )
 }
@@ -96,12 +119,15 @@ fn should_skip_cli_exit_cleanup(dcx: &Sink, caches: Option<&crate::daemon::LinkC
 /// Runs one link step with an optional resolved test harness `main` symbol.
 #[cfg(test)]
 pub(crate) fn run_with_test_main(manifest: &Manifest, test_main: Option<&str>) -> u32 {
+    let empty_specs = BTreeSet::new();
     run_with_options(
         manifest,
         LinkRunOptions {
             test_main,
             caches: None,
             rsc_split: false,
+            rsc_client_specifiers: &empty_specs,
+            rsc_local_dirs: &[],
         },
     )
 }
@@ -113,6 +139,8 @@ pub(crate) fn run_with_options(manifest: &Manifest, run_opts: LinkRunOptions<'_>
         test_main,
         caches,
         rsc_split,
+        rsc_client_specifiers,
+        rsc_local_dirs,
     } = run_opts;
     let total_scope = crate::profile::scope("link.total");
     let dcx = Sink::new();
@@ -167,6 +195,8 @@ pub(crate) fn run_with_options(manifest: &Manifest, run_opts: LinkRunOptions<'_>
                     test_main,
                     caches,
                     rsc_split,
+                    rsc_client_specifiers,
+                    rsc_local_dirs,
                 },
             );
             let _write_scope = crate::profile::scope("link.write_out");
@@ -190,6 +220,8 @@ pub(crate) fn run_with_options(manifest: &Manifest, run_opts: LinkRunOptions<'_>
                     test_main,
                     caches,
                     rsc_split,
+                    rsc_client_specifiers,
+                    rsc_local_dirs,
                 },
             );
             print!("{program}");
@@ -233,6 +265,8 @@ fn emit(
             test_main: run_opts.test_main,
             caches: run_opts.caches,
             rsc_split: run_opts.rsc_split,
+            rsc_client_specifiers: run_opts.rsc_client_specifiers,
+            rsc_local_dirs: run_opts.rsc_local_dirs,
         },
     )
 }
@@ -1052,6 +1086,8 @@ impl<'a> DedupedTable<'a> {
             test_main,
             target.rsc_split,
             target.crate_name,
+            target.rsc_client_specifiers,
+            target.rsc_local_dirs,
         )?;
         insert_weak_fallbacks(&mut table, &config.opts);
         Some(Self {
@@ -2484,6 +2520,7 @@ fn resolve(
     path: Option<&Path>,
     test_main: Option<&str>,
 ) -> String {
+    let empty_specs = BTreeSet::new();
     resolve_with_inputs(
         dcx,
         opts,
@@ -2500,6 +2537,8 @@ fn resolve(
             test_main,
             caches: None,
             rsc_split: false,
+            rsc_client_specifiers: &empty_specs,
+            rsc_local_dirs: &[],
         },
     )
 }
@@ -2513,6 +2552,36 @@ fn resolve_with_rsc_split(
     label: &str,
     path: Option<&Path>,
     rsc_split: bool,
+) -> String {
+    let empty_specs = BTreeSet::new();
+    resolve_with_rsc_split_and_specs(
+        dcx,
+        opts,
+        sources,
+        items,
+        label,
+        path,
+        rsc_split,
+        &empty_specs,
+        &[],
+    )
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test harness mirrors ResolveTarget fields for RSC split tests"
+)]
+fn resolve_with_rsc_split_and_specs(
+    dcx: &Sink,
+    opts: &Opts,
+    sources: &BTreeMap<String, String>,
+    items: Vec<LinkItem>,
+    label: &str,
+    path: Option<&Path>,
+    rsc_split: bool,
+    rsc_client_specifiers: &BTreeSet<String>,
+    rsc_local_dirs: &[PathBuf],
 ) -> String {
     resolve_with_inputs(
         dcx,
@@ -2530,6 +2599,8 @@ fn resolve_with_rsc_split(
             test_main: None,
             caches: None,
             rsc_split,
+            rsc_client_specifiers,
+            rsc_local_dirs,
         },
     )
 }
@@ -2541,6 +2612,8 @@ struct ResolveTarget<'a> {
     test_main: Option<&'a str>,
     caches: Option<&'a crate::daemon::LinkCaches>,
     rsc_split: bool,
+    rsc_client_specifiers: &'a BTreeSet<String>,
+    rsc_local_dirs: &'a [PathBuf],
 }
 
 /// Whether partitioned ThinLTO linking is active for `opts`, honoring `MIRES_THIN_LTO=on|off`
@@ -7264,13 +7337,17 @@ assert.strictEqual(get_drops(), 2);
                 "{tag}: client chunk must own CounterPanel, Toggle, WidgetBox:\n{client_js}"
             );
 
-            // Shared chunk holds `shared_bump` and `SHARED_STATE` with NO `"use client"` and NO React.
-            let shared_js = fs::read_to_string(sub.join("shared.mjs")).unwrap();
+            // Crate-prefixed shared chunk holds `shared_bump` and `SHARED_STATE` with NO `"use client"` and NO React.
+            assert!(
+                !sub.join("shared.mjs").exists(),
+                "{tag}: auto RSC split without user chunks must not write bare shared.mjs"
+            );
+            let shared_js = fs::read_to_string(sub.join("mixed_app.shared.mjs")).unwrap();
             assert!(
                 !shared_js.contains("use client")
                     && !shared_js.contains("from \"react\"")
                     && !shared_js.contains("from \"react/jsx-runtime\""),
-                "{tag}: shared.mjs must be server-safe and free of React imports:\n{shared_js}"
+                "{tag}: mixed_app.shared.mjs must be server-safe and free of React imports:\n{shared_js}"
             );
 
             // Source map on client chunk maps line 0 (`"use client";\n`) to `<mires generated>`
@@ -8064,32 +8141,36 @@ assert.strictEqual(get_drops(), 2);
             assert_eq!(dcx.errors(), 0);
             fs::write(&out_path, barrel_js.as_bytes()).unwrap();
 
-            let shared_js = fs::read_to_string(sub.join("shared.mjs")).unwrap();
-            let shared_react_js = fs::read_to_string(sub.join("shared.react.mjs")).unwrap();
+            assert!(
+                !sub.join("shared.mjs").exists() && !sub.join("shared.react.mjs").exists(),
+                "auto RSC split without user chunks must use crate-prefixed shared chunks"
+            );
+            let shared_js = fs::read_to_string(sub.join("pkg.shared.mjs")).unwrap();
+            let shared_react_js = fs::read_to_string(sub.join("pkg.shared.react.mjs")).unwrap();
             let client_js = fs::read_to_string(sub.join("pkg.client.mjs")).unwrap();
 
             assert!(
                 !shared_js.contains("\"react\"") && !shared_js.contains("useState"),
-                "shared.mjs must remain 100% React-free:\n{shared_js}"
+                "pkg.shared.mjs must remain 100% React-free:\n{shared_js}"
             );
             assert!(
                 !shared_react_js.contains("use client")
                     && shared_react_js.contains("function Counter("),
-                "shared.react.mjs must own Counter without use client:\n{shared_react_js}"
+                "pkg.shared.react.mjs must own Counter without use client:\n{shared_react_js}"
             );
             assert!(
                 client_js.starts_with("\"use client\";\n")
-                    && client_js.contains("./shared.react.mjs")
+                    && client_js.contains("./pkg.shared.react.mjs")
                     && client_js.contains("export { Counter };"),
                 "pkg.client.mjs must re-export Counter with use client:\n{client_js}"
             );
             assert!(
-                barrel_js.contains("import { Counter } from \"./shared.react.mjs\";")
+                barrel_js.contains("import { Counter } from \"./pkg.shared.react.mjs\";")
                     && !barrel_js.contains("import { Counter } from \"./pkg.client.mjs\";")
                     && barrel_js.contains("export { Counter } from \"./pkg.client.mjs\";")
                     && !barrel_js.contains("export { Counter,")
                     && !barrel_js.contains(", Counter }"),
-                "primary barrel must call Counter from shared.react.mjs (never through use client) and only re-export Counter from pkg.client.mjs:\n{barrel_js}"
+                "primary barrel must call Counter from pkg.shared.react.mjs (never through use client) and only re-export Counter from pkg.client.mjs:\n{barrel_js}"
             );
             VerifiedManifest::read_and_verify(
                 &mires_jsast::artifact::manifest_path(&out_path),
@@ -8395,6 +8476,284 @@ assert.strictEqual(get_drops(), 2);
 
         VerifiedManifest::read_and_verify(&mires_jsast::artifact::manifest_path(&out_path), &dir)
             .expect("manual entry RSC manifest verifies");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rsc_split_two_workspace_crates_in_shared_out_dir_never_clobber_shared_or_runtime() {
+        use mires_jsast::artifact::VerifiedManifest;
+        use std::process::Command;
+
+        let shared_out = rsc_test_temp_dir("workspace_shared_out");
+        let base_opts = rsc_test_base_opts();
+
+        let build_crate_items = |tag: &str, factor: i32| {
+            let (react_use_state, react_jsx) = rsc_test_react_imports();
+            let mut helper = duplicate(
+                "shared_calc",
+                &format!("function shared_calc(x) {{ return x * {factor}; }}\n"),
+                Some(90),
+                Some(90),
+            );
+            helper.linkage = Linkage::internal();
+
+            let mut pure_fn = duplicate(
+                &format!("calc_{tag}"),
+                &format!("function calc_{tag}(x) {{ return shared_calc(x) + 1; }}\n"),
+                Some(91),
+                Some(91),
+            );
+            pure_fn.refs.insert(JsName::new("shared_calc".to_owned()));
+            pure_fn.linkage = Linkage::exported(JsName::new(format!("calc_{tag}")));
+
+            let mut comp = duplicate(
+                &format!("Panel_{tag}"),
+                &format!(
+                    "function Panel_{tag}(x) {{ return $__ext_jsx('div', {{ v: $__ext_useState(shared_calc(x)) }}); }}\n"
+                ),
+                Some(92),
+                Some(92),
+            );
+            comp.refs.insert(JsName::new("$__ext_useState".to_owned()));
+            comp.refs.insert(JsName::new("$__ext_jsx".to_owned()));
+            comp.refs.insert(JsName::new("shared_calc".to_owned()));
+            comp.linkage = Linkage::exported(JsName::new(format!("Panel_{tag}")));
+
+            vec![react_use_state, react_jsx, helper, pure_fn, comp]
+        };
+
+        let out_a = shared_out.join("crate_a.mjs");
+        let dcx_a = Sink::new();
+        let js_a = resolve_with_rsc_split(
+            &dcx_a,
+            &base_opts,
+            &BTreeMap::new(),
+            build_crate_items("a", 10),
+            "crate_a",
+            Some(&out_a),
+            true,
+        );
+        assert_eq!(dcx_a.errors(), 0);
+        fs::write(&out_a, js_a.as_bytes()).unwrap();
+
+        let out_b = shared_out.join("crate_b.mjs");
+        let dcx_b = Sink::new();
+        let js_b = resolve_with_rsc_split(
+            &dcx_b,
+            &base_opts,
+            &BTreeMap::new(),
+            build_crate_items("b", 100),
+            "crate_b",
+            Some(&out_b),
+            true,
+        );
+        assert_eq!(dcx_b.errors(), 0);
+        fs::write(&out_b, js_b.as_bytes()).unwrap();
+
+        // Neither crate wrote bare `shared.mjs` or `shared.runtime.mjs`.
+        assert!(!shared_out.join("shared.mjs").exists());
+        assert!(!shared_out.join("shared.runtime.mjs").exists());
+        assert!(shared_out.join("crate_a.shared.mjs").is_file());
+        assert!(shared_out.join("crate_a.client.mjs").is_file());
+        assert!(shared_out.join("crate_b.shared.mjs").is_file());
+        assert!(shared_out.join("crate_b.client.mjs").is_file());
+
+        // Both manifests remain 100% valid after building both crates into the same directory!
+        VerifiedManifest::read_and_verify(
+            &mires_jsast::artifact::manifest_path(&out_a),
+            &shared_out,
+        )
+        .expect("crate_a manifest must stay intact after crate_b builds into same out_dir");
+        VerifiedManifest::read_and_verify(
+            &mires_jsast::artifact::manifest_path(&out_b),
+            &shared_out,
+        )
+        .expect("crate_b manifest must verify");
+
+        // Execute both crates together in Node.js to confirm neither clobbered the other.
+        let nm_react = shared_out.join("node_modules").join("react");
+        fs::create_dir_all(&nm_react).unwrap();
+        fs::write(
+            nm_react.join("package.json"),
+            r#"{"name":"react","type":"module","exports":{".":"./index.mjs","./jsx-runtime":"./jsx-runtime.mjs"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            nm_react.join("index.mjs"),
+            "export const useState = (v) => v;\n",
+        )
+        .unwrap();
+        fs::write(
+            nm_react.join("jsx-runtime.mjs"),
+            "export const jsx = (tag, props) => ({ tag, props });\n",
+        )
+        .unwrap();
+
+        let runner = shared_out.join("run.mjs");
+        fs::write(
+            &runner,
+            "import assert from 'node:assert/strict';\n\
+             import { calc_a, Panel_a } from './crate_a.mjs';\n\
+             import { calc_b, Panel_b } from './crate_b.mjs';\n\
+             assert.equal(calc_a(3), 31);\n\
+             assert.deepEqual(Panel_a(3), { tag: 'div', props: { v: 30 } });\n\
+             assert.equal(calc_b(3), 301);\n\
+             assert.deepEqual(Panel_b(3), { tag: 'div', props: { v: 300 } });\n",
+        )
+        .unwrap();
+        let out = Command::new("node").arg(&runner).output().unwrap();
+        assert!(
+            out.status.success(),
+            "workspace co-located crates failed in node:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        fs::remove_dir_all(&shared_out).unwrap();
+    }
+
+    #[test]
+    fn rsc_split_honors_js_export_client_local_use_client_modules_and_warns_on_untagged_external() {
+        let dir = rsc_test_temp_dir("client_pin_and_local_directive");
+        let base_opts = rsc_test_base_opts();
+        let out_path = dir.join("store_app.mjs");
+
+        // Write a local JS/TSX module starting with `"use client";`.
+        let local_dir = dir.join("local_src");
+        fs::create_dir_all(&local_dir).unwrap();
+        fs::write(
+            local_dir.join("client_ctx.tsx"),
+            "// comment before directive\n\"use client\";\nexport function useCtx() { return 1; }\n",
+        )
+        .unwrap();
+
+        let mut imp_zustand = duplicate(
+            "$__ext_useStore",
+            "import { create as $__ext_useStore } from \"zustand\";\n",
+            Some(100),
+            Some(100),
+        );
+        imp_zustand.kind = ItemKind::Import;
+        imp_zustand.linkage = Linkage::internal();
+        imp_zustand.debug_path = "zustand".to_owned();
+
+        let mut imp_local_client = duplicate(
+            "$__ext_useCtx",
+            "import { useCtx as $__ext_useCtx } from \"./client_ctx\";\n",
+            Some(101),
+            Some(101),
+        );
+        imp_local_client.kind = ItemKind::Import;
+        imp_local_client.linkage = Linkage::internal();
+        imp_local_client.debug_path = "./client_ctx".to_owned();
+
+        let mut imp_query = duplicate(
+            "$__ext_useQuery",
+            "import { useQuery as $__ext_useQuery } from \"@tanstack/react-query\";\n",
+            Some(102),
+            Some(102),
+        );
+        imp_query.kind = ItemKind::Import;
+        imp_query.linkage = Linkage::internal();
+        imp_query.debug_path = "@tanstack/react-query".to_owned();
+
+        let mut pure_fn = duplicate(
+            "computeTotal",
+            "function computeTotal(x) { return x + 10; }\n",
+            Some(103),
+            Some(103),
+        );
+        pure_fn.linkage = Linkage::exported("computeTotal".into());
+
+        // Pinned with `#[js_export(client)]` -> must move into `store_app.client.mjs`.
+        let mut pinned_store = duplicate(
+            "usePinnedStore",
+            "function usePinnedStore() { return $__ext_useStore(); }\n",
+            Some(104),
+            Some(104),
+        );
+        pinned_store
+            .refs
+            .insert(JsName::new("$__ext_useStore".to_owned()));
+        pinned_store.linkage = Linkage::exported("usePinnedStore".into())
+            .with_chunk(mires_marker_abi::export::LINKAGE_CLIENT_MARKER.to_owned());
+
+        // Calls local `"use client"` module -> automatically classified as Client!
+        let mut local_ctx_fn = duplicate(
+            "readClientCtx",
+            "function readClientCtx() { return $__ext_useCtx(); }\n",
+            Some(105),
+            Some(105),
+        );
+        local_ctx_fn
+            .refs
+            .insert(JsName::new("$__ext_useCtx".to_owned()));
+        local_ctx_fn.linkage = Linkage::exported("readClientCtx".into());
+
+        // Calls third-party `@tanstack/react-query` WITHOUT `#[js_export(client)]` -> stays in
+        // server barrel AND emits an actionable warning suggesting `#[js_export(client)]`.
+        let mut untagged_query = duplicate(
+            "fetchUntagged",
+            "function fetchUntagged() { return $__ext_useQuery(); }\n",
+            Some(106),
+            Some(106),
+        );
+        untagged_query
+            .refs
+            .insert(JsName::new("$__ext_useQuery".to_owned()));
+        untagged_query.linkage = Linkage::exported("fetchUntagged".into());
+
+        let dcx = Sink::new();
+        let empty_specs = BTreeSet::new();
+        let barrel_js = resolve_with_rsc_split_and_specs(
+            &dcx,
+            &base_opts,
+            &BTreeMap::new(),
+            vec![
+                imp_zustand,
+                imp_local_client,
+                imp_query,
+                pure_fn,
+                pinned_store,
+                local_ctx_fn,
+                untagged_query,
+            ],
+            "store_app",
+            Some(&out_path),
+            true,
+            &empty_specs,
+            &[local_dir],
+        );
+        assert_eq!(dcx.errors(), 0);
+        fs::write(&out_path, barrel_js.as_bytes()).unwrap();
+
+        let client_js = fs::read_to_string(dir.join("store_app.client.mjs")).unwrap();
+        assert!(client_js.starts_with("\"use client\";\n"), "{client_js}");
+        assert!(
+            client_js.contains("usePinnedStore") && client_js.contains("readClientCtx"),
+            "both #[js_export(client)] and local \"use client\" exports must move to client chunk:\n{client_js}"
+        );
+        assert!(
+            !client_js.contains("computeTotal") && !client_js.contains("fetchUntagged"),
+            "pure and untagged exports stay on server barrel:\n{client_js}"
+        );
+        assert!(
+            barrel_js.contains(
+                "export { readClientCtx, usePinnedStore } from \"./store_app.client.mjs\";"
+            ),
+            "barrel must explicitly re-export client symbols:\n{barrel_js}"
+        );
+
+        let warnings = dcx.warning_messages();
+        assert!(
+            warnings.iter().any(|w| {
+                w.contains("fetchUntagged")
+                    && w.contains("@tanstack/react-query")
+                    && w.contains("#[js_export(client)]")
+            }),
+            "expected actionable warning for untagged external export in server barrel, got: {warnings:?}"
+        );
 
         fs::remove_dir_all(&dir).unwrap();
     }

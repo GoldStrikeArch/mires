@@ -74,6 +74,8 @@ pub struct BindgenEntryMetadata {
     pub package: String,
     #[serde(default)]
     pub module: Option<String>,
+    #[serde(default, alias = "js_dir")]
+    pub js_dir: Option<String>,
     #[serde(default)]
     pub global: bool,
     #[serde(default)]
@@ -576,6 +578,13 @@ impl RawMiresMetadata {
                 return Err(MiresError::Config(format!(
                     "invalid `[package.metadata.mires.bindgen.{out_rel}]`: `global = true` cannot be combined with `module`"
                 )));
+            }
+            if let Some(js_dir) = &entry.js_dir {
+                if js_dir.trim().is_empty() {
+                    return Err(MiresError::Config(format!(
+                        "invalid `[package.metadata.mires.bindgen.{out_rel}].js-dir`: value must not be empty"
+                    )));
+                }
             }
         }
 

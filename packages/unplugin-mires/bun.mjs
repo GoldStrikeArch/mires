@@ -2,7 +2,7 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 
-import { createMiresBuildSession } from "./core.mjs";
+import { createMiresBuildSession, stripQuery } from "./core.mjs";
 
 function escapeRegExp(str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -26,10 +26,10 @@ function isBunExternal(specifier, externals) {
   return false;
 }
 
-function resolveFromProjectRootSync(specifier, projectRoot) {
+function resolveFromDirSync(specifier, baseDir) {
   if (typeof globalThis.Bun?.resolveSync === "function") {
     try {
-      const hit = globalThis.Bun.resolveSync(specifier, projectRoot);
+      const hit = globalThis.Bun.resolveSync(specifier, baseDir);
       if (typeof hit === "string" && hit.length > 0) {
         return hit;
       }
@@ -38,7 +38,7 @@ function resolveFromProjectRootSync(specifier, projectRoot) {
     }
   }
   try {
-    const req = createRequire(path.join(projectRoot, "package.json"));
+    const req = createRequire(path.join(baseDir, "package.json"));
     return req.resolve(specifier);
   } catch {
     return null;
@@ -151,7 +151,20 @@ export function miresBunPlugin(options = {}) {
         ) {
           return undefined;
         }
-        const resolved = resolveFromProjectRootSync(args.path, projectRoot);
+        const cleanImporter =
+          typeof args.importer === "string" && args.importer.length > 0
+            ? path.resolve(stripQuery(args.importer))
+            : null;
+        if (cleanImporter) {
+          const nativeResolved = resolveFromDirSync(args.path, path.dirname(cleanImporter));
+          if (nativeResolved) {
+            return { path: nativeResolved, namespace: "file" };
+          }
+          if (session.canResolveBareInCrate(args.path, args.importer)) {
+            return undefined;
+          }
+        }
+        const resolved = resolveFromDirSync(args.path, projectRoot);
         return resolved ? { path: resolved, namespace: "file" } : undefined;
       });
 

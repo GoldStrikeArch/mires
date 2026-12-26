@@ -31,6 +31,7 @@ pub struct LinkPlan {
     pub test_main_crate: Option<String>,
     pub assert_zero_witness_failures: Option<bool>,
     pub rsc_split: bool,
+    pub rsc_client_specifiers: Vec<String>,
 }
 
 impl LinkPlan {
@@ -50,6 +51,7 @@ impl LinkPlan {
             test_main_crate: None,
             assert_zero_witness_failures: None,
             rsc_split: false,
+            rsc_client_specifiers: Vec::new(),
         }
     }
 
@@ -115,6 +117,17 @@ impl LinkPlan {
     /// ES modules (`--rsc-split`).
     pub fn rsc_split(mut self, enabled: bool) -> Self {
         self.rsc_split = enabled;
+        self
+    }
+
+    /// Declares explicit client module specifiers (`"use client"`) for automatic RSC splitting.
+    pub fn rsc_client_specifiers<I, S>(mut self, specifiers: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.rsc_client_specifiers
+            .extend(specifiers.into_iter().map(Into::into));
         self
     }
 
@@ -201,6 +214,15 @@ pub fn link_plan(plan: &LinkPlan) -> LinkResult {
         None
     };
 
+    let mut rsc_client_specifiers = crate::env::rsc_client_specifiers();
+    rsc_client_specifiers.extend(
+        plan.rsc_client_specifiers
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+    );
+    let rsc_local_dirs = crate::env::rsc_local_dirs();
     let _strict_guard =
         crate::opt::witness::StrictZeroFailuresGuard::scoped(plan.assert_zero_witness_failures);
     let errors = crate::link::run_with_options(
@@ -209,6 +231,8 @@ pub fn link_plan(plan: &LinkPlan) -> LinkResult {
             test_main: test_main_symbol.as_deref(),
             caches: None,
             rsc_split: plan.rsc_split,
+            rsc_client_specifiers: &rsc_client_specifiers,
+            rsc_local_dirs: &rsc_local_dirs,
         },
     );
     let manifest_path = if errors == 0 {
@@ -360,23 +384,25 @@ pub fn is_crate_main_symbol(ident: &str) -> bool {
 // CLI argument parsers for `--manifest [--test-main]` and `--link`
 // -------------------------------------------------------------------------------------------
 
-/// Parsed arguments for `mires-link --manifest <path> [--test-main <crate>] [--rsc-split] [--assert-zero-witness-failures]`.
+/// Parsed arguments for `mires-link --manifest <path> [--test-main <crate>] [--rsc-split] [--rsc-client-specifier <spec>] [--assert-zero-witness-failures]`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ManifestCliArgs {
     pub manifest: PathBuf,
     pub test_main: Option<String>,
     pub assert_zero_witness_failures: Option<bool>,
     pub rsc_split: Option<bool>,
+    pub rsc_client_specifiers: Vec<String>,
 }
 
 /// Parses arguments for `--manifest <path>` with optional `--test-main <crate>`,
-/// `--rsc-split` / `--no-rsc-split`, and `--assert-zero-witness-failures` /
-/// `--no-assert-zero-witness-failures` in any order.
+/// `--rsc-split` / `--no-rsc-split`, `--rsc-client-specifier <spec>`, and
+/// `--assert-zero-witness-failures` / `--no-assert-zero-witness-failures` in any order.
 pub fn parse_manifest_args(args: &[String]) -> Result<ManifestCliArgs, String> {
     let mut manifest: Option<PathBuf> = None;
     let mut test_main: Option<String> = None;
     let mut assert_zero_witness_failures: Option<bool> = None;
     let mut rsc_split: Option<bool> = None;
+    let mut rsc_client_specifiers: Vec<String> = Vec::new();
     let mut i = 0;
 
     while i < args.len() {
@@ -403,6 +429,10 @@ pub fn parse_manifest_args(args: &[String]) -> Result<ManifestCliArgs, String> {
                 reject_value(flag, inline)?;
                 rsc_split = Some(false);
             }
+            "--rsc-client-specifier" => {
+                let spec = take_value(args, &mut i, flag, inline)?;
+                rsc_client_specifiers.push(spec);
+            }
             "--assert-zero-witness-failures" => {
                 assert_zero_witness_failures = Some(parse_optional_bool_flag(flag, inline)?);
             }
@@ -423,6 +453,7 @@ pub fn parse_manifest_args(args: &[String]) -> Result<ManifestCliArgs, String> {
         test_main,
         assert_zero_witness_failures,
         rsc_split,
+        rsc_client_specifiers,
     })
 }
 
@@ -491,6 +522,10 @@ pub fn parse_link_args(args: &[String]) -> Result<LinkPlan, String> {
             "--no-rsc-split" => {
                 reject_value(flag, inline)?;
                 plan.rsc_split = false;
+            }
+            "--rsc-client-specifier" => {
+                let value = take_value(args, &mut i, flag, inline)?;
+                plan.rsc_client_specifiers.push(value);
             }
             "--profile" => {
                 let value = take_value(args, &mut i, flag, inline)?;
@@ -1131,6 +1166,7 @@ mod tests {
                 test_main: None,
                 assert_zero_witness_failures: None,
                 rsc_split: None,
+                rsc_client_specifiers: Vec::new(),
             }
         );
 
@@ -1145,6 +1181,7 @@ mod tests {
             test_main: Some("shared".to_owned()),
             assert_zero_witness_failures: None,
             rsc_split: None,
+            rsc_client_specifiers: Vec::new(),
         };
         assert_eq!(after, expected);
         assert_eq!(before, expected);
@@ -1221,6 +1258,35 @@ mod tests {
         ]))
         .unwrap();
         assert!(!link_no_rsc.rsc_split);
+
+        let rsc_specs = parse_manifest_args(&strs(&[
+            "--manifest",
+            "m.bin",
+            "--rsc-split",
+            "--rsc-client-specifier",
+            "./store.ts",
+            "--rsc-client-specifier=@/context",
+        ]))
+        .unwrap();
+        assert_eq!(
+            rsc_specs.rsc_client_specifiers,
+            vec!["./store.ts".to_owned(), "@/context".to_owned()]
+        );
+
+        let link_specs = parse_link_args(&strs(&[
+            "--out",
+            "out.mjs",
+            "--obj",
+            "a.o",
+            "--rsc-split",
+            "--rsc-client-specifier",
+            "./client.mjs",
+        ]))
+        .unwrap();
+        assert_eq!(
+            link_specs.rsc_client_specifiers,
+            vec!["./client.mjs".to_owned()]
+        );
     }
 
     #[test]

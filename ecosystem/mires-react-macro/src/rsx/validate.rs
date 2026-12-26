@@ -20,6 +20,8 @@ pub(super) enum TagNamespace {
     MathMl,
     /// Hyphenated custom Web Component (`<my-widget>`); exempt from tag/attr/event validation.
     CustomElement,
+    /// Explicitly escaped intrinsic tag (`<tag:custom>`); exempt from tag/attr/event validation.
+    Explicit,
 }
 
 /// Standard HTML5 / React 19 `JSX.IntrinsicElements` HTML tags (strictly sorted ASCII).
@@ -116,6 +118,7 @@ pub(super) const HTML_TAGS: &[&str] = &[
     "search",
     "section",
     "select",
+    "selectedcontent",
     "slot",
     "small",
     "source",
@@ -257,6 +260,7 @@ pub(super) const GLOBAL_HTML_ATTRS: &[&str] = &[
     "autoSave",
     "className",
     "color",
+    "content",
     "contentEditable",
     "contextMenu",
     "dangerouslySetInnerHTML",
@@ -335,6 +339,7 @@ pub(super) const TAG_SPECIFIC_HTML_ATTRS: &[(&str, &[&str])] = &[
     ("autoComplete", &["form", "input", "select", "textarea"]),
     ("autoPlay", &["audio", "video"]),
     ("blocking", &["link", "script", "style"]),
+    ("border", &["table"]),
     ("capture", &["input"]),
     ("cellPadding", &["table"]),
     ("cellSpacing", &["table"]),
@@ -350,7 +355,6 @@ pub(super) const TAG_SPECIFIC_HTML_ATTRS: &[(&str, &[&str])] = &[
     ("command", &["button"]),
     ("commandFor", &["button"]),
     ("commandfor", &["button"]),
-    ("content", &["meta"]),
     ("controls", &["audio", "video"]),
     ("controlsList", &["audio", "video"]),
     ("coords", &["a", "area"]),
@@ -454,7 +458,7 @@ pub(super) const TAG_SPECIFIC_HTML_ATTRS: &[(&str, &[&str])] = &[
     ("rowSpan", &["td", "th"]),
     ("rows", &["textarea"]),
     ("sandbox", &["iframe"]),
-    ("scope", &["th"]),
+    ("scope", &["td", "th"]),
     ("scoped", &["style"]),
     ("scrolling", &["iframe"]),
     ("seamless", &["iframe"]),
@@ -501,6 +505,7 @@ pub(super) const TAG_SPECIFIC_HTML_ATTRS: &[(&str, &[&str])] = &[
             "textarea",
         ],
     ),
+    ("webkitdirectory", &["input"]),
     (
         "width",
         &[
@@ -913,6 +918,10 @@ pub(super) const REACT_EVENTS: &[&str] = &[
     "onErrorCapture",
     "onFocus",
     "onFocusCapture",
+    "onFullscreenChange",
+    "onFullscreenChangeCapture",
+    "onFullscreenError",
+    "onFullscreenErrorCapture",
     "onGotPointerCapture",
     "onGotPointerCaptureCapture",
     "onInput",
@@ -1043,11 +1052,15 @@ pub(super) fn classify_and_validate_tag(tag: &str, span: Span) -> syn::Result<Ta
             }
             let msg = match suggest_tag(tag) {
                 Some(suggestion) => {
-                    format!("unknown HTML/SVG element '<{tag}>'; did you mean '<{suggestion}>'?")
+                    format!(
+                        "unknown HTML/SVG element '<{tag}>'; did you mean '<{suggestion}>'? \
+                         (use '<tag:...>' to bypass)"
+                    )
                 }
                 None => format!(
                     "unknown HTML/SVG element '<{tag}>' (custom elements must contain '-', \
-                     and Rust components must start with an uppercase ASCII letter)"
+                     Rust components must start with an uppercase ASCII letter, \
+                     or use '<tag:...>' to bypass)"
                 ),
             };
             Err(syn::Error::new(span, msg))
@@ -1063,7 +1076,7 @@ pub(super) fn validate_event_attr(
     js_event_name: &str,
     span: Span,
 ) -> syn::Result<()> {
-    if ns == TagNamespace::CustomElement {
+    if matches!(ns, TagNamespace::CustomElement | TagNamespace::Explicit) {
         return Ok(());
     }
     if REACT_EVENTS.binary_search(&js_event_name).is_ok() {
@@ -1098,7 +1111,7 @@ pub(super) fn validate_prop_attr(
     js_name: &str,
     span: Span,
 ) -> syn::Result<()> {
-    if ns == TagNamespace::CustomElement {
+    if matches!(ns, TagNamespace::CustomElement | TagNamespace::Explicit) {
         return Ok(());
     }
     if raw_name.starts_with("data-") || raw_name.starts_with("aria-") {
@@ -1128,7 +1141,7 @@ pub(super) fn validate_prop_attr(
                 .chain(core::iter::once("class"));
             Err(syn::Error::new(
                 span,
-                format_unknown_attr_error("SVG", tag, raw_name, candidates),
+                format_unknown_attr_error("SVG", tag, raw_name, true, candidates),
             ))
         }
         TagNamespace::MathMl => {
@@ -1145,10 +1158,10 @@ pub(super) fn validate_prop_attr(
                 .chain(core::iter::once("class"));
             Err(syn::Error::new(
                 span,
-                format_unknown_attr_error("MathML", tag, raw_name, candidates),
+                format_unknown_attr_error("MathML", tag, raw_name, false, candidates),
             ))
         }
-        TagNamespace::CustomElement => unreachable!("handled above"),
+        TagNamespace::CustomElement | TagNamespace::Explicit => unreachable!("handled above"),
     }
 }
 
@@ -1211,7 +1224,7 @@ fn validate_html_prop(
 
     Err(syn::Error::new(
         span,
-        format_unknown_attr_error(ns_label, tag, raw_name, candidates),
+        format_unknown_attr_error(ns_label, tag, raw_name, allow_svg, candidates),
     ))
 }
 
@@ -1297,9 +1310,10 @@ fn format_unknown_attr_error<'a>(
     ns_label: &str,
     tag: &str,
     raw_name: &str,
+    allow_kebab_svg: bool,
     candidates: impl Iterator<Item = &'a str>,
 ) -> String {
-    let best = best_attr_match(raw_name, candidates);
+    let best = best_attr_match(raw_name, allow_kebab_svg, candidates);
     match best {
         Some(matched) => {
             let hint = match matched.as_str() {
@@ -1351,20 +1365,31 @@ fn best_match<'a>(input: &str, candidates: impl Iterator<Item = &'a str>) -> Opt
     best.map(|(_, cand)| cand)
 }
 
-fn best_attr_match<'a>(input: &str, candidates: impl Iterator<Item = &'a str>) -> Option<String> {
+fn best_attr_match<'a>(
+    input: &str,
+    allow_kebab_svg: bool,
+    candidates: impl Iterator<Item = &'a str>,
+) -> Option<String> {
     let wants_snake = input.contains('_');
     let wants_kebab = input.contains('-');
     let mut best: Option<(usize, String)> = None;
 
     for cand in candidates {
-        // Always compare against the canonical candidate name, and also its snake/kebab spelling
-        // when the user wrote snake_case or kebab-case.
-        let mut forms: Vec<String> = Vec::with_capacity(2);
+        // Always compare against the canonical candidate name. Only generate snake_case forms
+        // actually accepted by `map_html_attr_name`, and ONLY generate kebab-case forms for SVG
+        // attributes (where kebab-case is valid), never suggesting invalid kebab-case HTML props.
+        let mut forms: Vec<String> = Vec::with_capacity(3);
         forms.push(cand.to_owned());
-        if wants_snake && cand.bytes().any(|b| b.is_ascii_uppercase()) {
-            forms.push(camel_to_snake(cand));
-        } else if wants_kebab && cand.bytes().any(|b| b.is_ascii_uppercase()) {
-            forms.push(camel_to_kebab(cand));
+        if cand.bytes().any(|b| b.is_ascii_uppercase()) {
+            if wants_snake || wants_kebab {
+                let snake = camel_to_snake(cand);
+                if super::parse::map_html_attr_name(&snake) == cand {
+                    forms.push(snake);
+                }
+            }
+            if wants_kebab && allow_kebab_svg && SVG_ATTRS.binary_search(&cand).is_ok() {
+                forms.push(camel_to_kebab(cand));
+            }
         }
 
         for form in forms {

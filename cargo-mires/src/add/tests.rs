@@ -2876,6 +2876,7 @@ fn add_init_rust_onboards_js_only_vite_react_app_atomically_and_idempotently() {
                 PathBuf::from("rust").join("Cargo.toml").display()
             ),
             "npm run dev".to_owned(),
+            "Import in JS/TS: import { Counter } from \"virtual:mires\";".to_owned(),
         ]
     );
 
@@ -3409,4 +3410,65 @@ fn add_init_rust_inside_unmatching_ancestor_workspace_emits_standalone_workspace
     );
 
     fs::remove_dir_all(&repo).unwrap();
+}
+
+#[test]
+fn init_rust_next_steps_includes_matching_import_snippet_and_skips_when_lib_existed() {
+    let dir = temp_dir("init-rust-import-hint");
+    fs::create_dir_all(dir.join(".git")).unwrap();
+
+    // 1. `--init-rust --react --example --vite` -> `CounterCard` from `"virtual:mires"`.
+    let vite_app = dir.join("vite-app");
+    fs::create_dir_all(&vite_app).unwrap();
+    fs::write(
+        vite_app.join("package.json"),
+        r#"{"name": "vite-app", "type": "module", "dependencies": {"react": "^19.0.0"}}"#,
+    )
+    .unwrap();
+    let vite_opts = AddCliOptions {
+        init_rust: Some(crate::cli::AddInitRustOptions {
+            name: None,
+            example: true,
+        }),
+        react: true,
+        vite: true,
+        ..AddCliOptions::default()
+    };
+    let vite_report = add_to_project_with_cwd(&vite_opts, &vite_app).unwrap();
+    let vite_steps = next_steps_lines(&vite_report, &vite_opts);
+    assert!(
+        vite_steps
+            .iter()
+            .any(|l| l.contains(r#"import { CounterCard } from "virtual:mires";"#)),
+        "expected CounterCard virtual:mires import hint, got: {vite_steps:?}"
+    );
+
+    // Re-running when `src/lib.rs` already exists must NOT emit the starter import hint.
+    let rerun_report = add_to_project_with_cwd(&vite_opts, &vite_app).unwrap();
+    let rerun_steps = next_steps_lines(&rerun_report, &vite_opts);
+    assert!(
+        rerun_steps.iter().all(|l| !l.contains("import {")),
+        "existing src/lib.rs must not emit starter import hint: {rerun_steps:?}"
+    );
+
+    // 2. `--init-rust` without bundler -> `greet` from `./target/mires/<crate>.mjs`.
+    let plain_app = dir.join("my-calc");
+    fs::create_dir_all(&plain_app).unwrap();
+    let plain_opts = AddCliOptions {
+        init_rust: Some(crate::cli::AddInitRustOptions {
+            name: None,
+            example: false,
+        }),
+        ..AddCliOptions::default()
+    };
+    let plain_report = add_to_project_with_cwd(&plain_opts, &plain_app).unwrap();
+    let plain_steps = next_steps_lines(&plain_report, &plain_opts);
+    assert!(
+        plain_steps
+            .iter()
+            .any(|l| l.contains(r#"import { greet } from "./target/mires/my_calc.mjs";"#)),
+        "expected greet target/mires import hint, got: {plain_steps:?}"
+    );
+
+    fs::remove_dir_all(&dir).unwrap();
 }

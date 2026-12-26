@@ -18,12 +18,23 @@ pub(crate) fn resolve_with_tsc(
     use_mires_react: bool,
     include: &[String],
 ) -> Result<String, String> {
-    resolve_with_tsc_in(entry_path, use_mires_react, include, None)
+    resolve_with_tsc_in(entry_path, use_mires_react, false, include, None)
+}
+
+#[cfg(test)]
+pub(crate) fn resolve_with_tsc_web(
+    entry_path: &Path,
+    use_mires_react: bool,
+    use_mires_web: bool,
+    include: &[String],
+) -> Result<String, String> {
+    resolve_with_tsc_in(entry_path, use_mires_react, use_mires_web, include, None)
 }
 
 pub(crate) fn resolve_with_tsc_in(
     entry_path: &Path,
     use_mires_react: bool,
+    use_mires_web: bool,
     include: &[String],
     js_root: Option<&Path>,
 ) -> Result<String, String> {
@@ -31,8 +42,11 @@ pub(crate) fn resolve_with_tsc_in(
     cmd.arg("--no-warnings")
         .arg("-")
         .arg(entry_path)
-        .arg(if use_mires_react { "1" } else { "0" })
-        .args(include)
+        .arg(if use_mires_react { "1" } else { "0" });
+    if use_mires_web {
+        cmd.arg("--use-mires-web");
+    }
+    cmd.args(include)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -126,7 +140,7 @@ mod tests {
         )
         .unwrap();
 
-        let baseline = resolve_with_tsc_in(&entry, false, &[], None);
+        let baseline = resolve_with_tsc_in(&entry, false, false, &[], None);
         // Only run the sibling assertion when a TypeScript compiler API is available in this environment.
         let ts_unavailable = baseline
             .as_ref()
@@ -137,8 +151,14 @@ mod tests {
                 baseline.is_err(),
                 "without js_root, sibling @/theme alias should not resolve"
             );
-            let flattened = resolve_with_tsc_in(&entry, false, &[], Some(Path::new(&web_dir)))
-                .expect(
+            let flattened = resolve_with_tsc_in(
+                &entry,
+                false,
+                false,
+                &[],
+                Some(Path::new(&web_dir)),
+            )
+            .expect(
                 "with js_root, ts_resolve.cjs should find web/tsconfig.json and resolve @/theme",
             );
             assert!(flattened.contains("function applyTheme("), "{flattened}");

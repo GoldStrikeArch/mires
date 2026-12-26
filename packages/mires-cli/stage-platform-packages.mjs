@@ -468,8 +468,18 @@ function runCli() {
   }
 }
 
+function realpathOrResolve(filePath) {
+  const resolved = path.resolve(filePath);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
 const isMain =
-  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+  Boolean(process.argv[1]) &&
+  realpathOrResolve(process.argv[1]) === realpathOrResolve(fileURLToPath(import.meta.url));
 if (isMain) {
   try {
     runCli();

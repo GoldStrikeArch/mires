@@ -2157,7 +2157,7 @@ fn npm_build_walks_multi_hop_plain_esm_and_sibling_files_without_bundler() {
     assert_eq!(pkg["peerDependencies"]["tailwind-merge"], "^3.0.0");
 
     // Passes full verification including `node --check`.
-    super::verify::verify_npm_package_full(&out_dir)
+    super::verify::verify_npm_package_full(&out_dir, true)
         .expect("plain ESM multi-hop package must pass full verification");
 }
 
@@ -2396,9 +2396,10 @@ exports.build = async function build(opts) {
     assert!(published.local_assets.iter().any(|p| p.ends_with("cn.ts")));
 
     // 4. Full verification + real `npm pack` + packed tarball verification all pass!
-    super::verify::verify_npm_package_full(&out_dir).expect("full verification must pass");
+    super::verify::verify_npm_package_full(&out_dir, true).expect("full verification must pass");
     let tarball = super::verify::run_npm_pack(&out_dir).expect("npm pack must succeed");
-    super::verify::verify_packed_tarball(&tarball).expect("packed tarball verification must pass");
+    super::verify::verify_packed_tarball(&tarball, true)
+        .expect("packed tarball verification must pass");
 }
 
 #[test]
@@ -2416,6 +2417,11 @@ fn npm_build_falls_back_to_rolldown_and_fails_closed_on_missing_bundler_or_unres
     fs::write(
         crate_dir.join("package.json"),
         r#"{"dependencies": {"clsx": "^2.1.1", "react": "^19.0.0"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        crate_dir.join("tsconfig.json"),
+        r#"{"compilerOptions": {"paths": {"@ui/*": ["./src/ui/*"]}}}"#,
     )
     .unwrap();
     fs::write(
@@ -2549,7 +2555,7 @@ exports.rolldown = async function rolldown(opts) {
     )
     .unwrap();
     assert_eq!(pkg["peerDependencies"]["clsx"], "^2.1.1");
-    super::verify::verify_npm_package_full(&out_rolldown)
+    super::verify::verify_npm_package_full(&out_rolldown, true)
         .expect("rolldown-bundled package must pass full verification");
 
     // 4. Mock `rolldown` emitting an unresolved `@ui/button` import inside TSX fails loudly with import chain.
@@ -2677,24 +2683,25 @@ fn publish_primary_js_is_react_aware_for_pure_and_dev_esm_crates() {
     let root = dir.path();
     let toolchain = sample_toolchain("dylib-1", "mires-link-1");
 
-    // 1. Pure-Rust non-React crate (even containing a `"react"` string literal!) gets NO
-    //    `"use client";` and an unshifted source map when `use_client = true`.
+    // 1. Single-entry `use_client = true` with third-party hooks (e.g. `@tanstack/react-query`,
+    //    `zustand`, `swr`, or a local context module) — and NO mixed RSC split — unconditionally
+    //    emits `"use client";\n` and shifts its source map (restored v0.2.2 semantics).
     {
-        let deps = root.join("pure_deps");
-        let out_dir = root.join("pure_dist");
+        let deps = root.join("third_party_deps");
+        let out_dir = root.join("third_party_dist");
         fs::create_dir_all(&deps).unwrap();
         let primary_js = concat!(
-            "export function label() { return \"react\"; }\n",
-            "export function add(a, b) { return a + b; }\n",
-            "//# sourceMappingURL=pure_app-1111.map\n",
+            "import { useQuery } from \"@tanstack/react-query\";\n",
+            "export function useProfile() { return useQuery({ queryKey: ['me'] }); }\n",
+            "//# sourceMappingURL=query_app-1111.map\n",
         );
-        let raw_artifact = deps.join("pure_app-1111");
-        let uplifted = root.join("pure_app.wasm");
+        let raw_artifact = deps.join("query_app-1111");
+        let uplifted = root.join("query_app.wasm");
         fs::write(&raw_artifact, primary_js).unwrap();
         fs::write(&uplifted, primary_js).unwrap();
         fs::write(
-            deps.join("pure_app-1111.map"),
-            r#"{"version":3,"file":"pure_app-1111","sources":["src/lib.rs"],"mappings":"AAAA;AACA"}"#,
+            deps.join("query_app-1111.map"),
+            r#"{"version":3,"file":"query_app-1111","sources":["src/lib.rs"],"mappings":"AAAA;AACA"}"#,
         )
         .unwrap();
 
@@ -2705,15 +2712,15 @@ fn publish_primary_js_is_react_aware_for_pure_and_dev_esm_crates() {
         ctx.config.dts = false;
 
         publish_artifacts(&ctx, &toolchain, &uplifted, Some(&raw_artifact)).unwrap();
-        let emitted = fs::read_to_string(out_dir.join("pure_app.mjs")).unwrap();
+        let emitted = fs::read_to_string(out_dir.join("query_app.mjs")).unwrap();
         assert!(
-            !emitted.contains("use client"),
-            "pure Rust crate must remain server-safe even with use_client=true:\n{emitted}"
+            emitted.starts_with("\"use client\";\n"),
+            "single-entry third-party-hook crate with use_client=true must emit use client:\n{emitted}"
         );
         let map: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(out_dir.join("pure_app.mjs.map")).unwrap())
+            serde_json::from_str(&fs::read_to_string(out_dir.join("query_app.mjs.map")).unwrap())
                 .unwrap();
-        assert_eq!(map["mappings"], "AAAA;AACA");
+        assert_eq!(map["mappings"], ";AAAA;AACA");
     }
 
     // 2. React client crate under `--dev-esm` (React import lives inside `.parts/globals.mjs`):
@@ -2760,23 +2767,23 @@ fn publish_primary_js_is_react_aware_for_pure_and_dev_esm_crates() {
         );
     }
 
-    // 3. Pure-Rust `--dev-esm` crate (`.parts/` has zero React imports): NO `"use client";`.
+    // 3. SSR crate importing `react-dom/server` inside `.parts/` must NEVER receive `"use client";`.
     {
-        let deps = root.join("dev_pure_deps");
-        let raw_parts = deps.join("dev_pure-3333.parts");
-        let out_dir = root.join("dev_pure_dist");
+        let deps = root.join("dev_ssr_deps");
+        let raw_parts = deps.join("dev_ssr-3333.parts");
+        let out_dir = root.join("dev_ssr_dist");
         fs::create_dir_all(&raw_parts).unwrap();
         let primary_js = concat!(
-            "import { calc } from \"./dev_pure-3333.parts/p_dev_pure_00.mjs\";\n",
-            "export { calc };\n",
+            "import { renderSsr } from \"./dev_ssr-3333.parts/p_dev_ssr_00.mjs\";\n",
+            "export { renderSsr };\n",
         );
-        let raw_artifact = deps.join("dev_pure-3333");
-        let uplifted = root.join("dev_pure.wasm");
+        let raw_artifact = deps.join("dev_ssr-3333");
+        let uplifted = root.join("dev_ssr.wasm");
         fs::write(&raw_artifact, primary_js).unwrap();
         fs::write(&uplifted, primary_js).unwrap();
         fs::write(
-            raw_parts.join("p_dev_pure_00.mjs"),
-            "export function calc(x) { return x * 2; }\n",
+            raw_parts.join("p_dev_ssr_00.mjs"),
+            "import { renderToString } from \"react-dom/server\";\nexport function renderSsr(el) { return renderToString(el); }\n",
         )
         .unwrap();
 
@@ -2791,10 +2798,10 @@ fn publish_primary_js_is_react_aware_for_pure_and_dev_esm_crates() {
         };
 
         publish_artifacts(&ctx, &toolchain, &uplifted, Some(&raw_artifact)).unwrap();
-        let emitted = fs::read_to_string(out_dir.join("dev_pure.mjs")).unwrap();
+        let emitted = fs::read_to_string(out_dir.join("dev_ssr.mjs")).unwrap();
         assert!(
             !emitted.contains("use client"),
-            "dev-esm pure Rust entry must NOT receive use client:\n{emitted}"
+            "SSR crate importing react-dom/server must NOT receive use client:\n{emitted}"
         );
     }
 }
@@ -2970,7 +2977,7 @@ fn publish_mixed_rsc_barrel_preserves_client_boundary_and_npm_verification() {
         assert!(pkg["exports"].get("./mixed_demo.client").is_none(), "{pkg}");
         assert_eq!(pkg["peerDependencies"]["react"], ">=19");
 
-        super::verify::verify_npm_package_full(&out_dir)
+        super::verify::verify_npm_package_full(&out_dir, true)
             .expect("mixed RSC npm package must pass full verification");
     }
 
@@ -3205,4 +3212,509 @@ fn publish_use_client_never_tags_shared_or_shared_react_chunks() {
     // `ssr.mjs` stays server-only with no `"use client";`.
     let emitted_ssr = fs::read_to_string(out_dir.join("ssr.mjs")).unwrap();
     assert!(!emitted_ssr.contains("use client"));
+}
+
+#[test]
+fn npm_build_accepts_plain_react_crate_next_to_unrelated_tooling_package_json() {
+    let dir = crate::util::TempDirGuard::create_unique(
+        &env::temp_dir(),
+        "cargo-mires-npm-unrelated-pkg-json",
+    )
+    .unwrap();
+    let root = dir.path();
+    let crate_dir = root.join("crates").join("ui");
+    let deps = root.join("deps");
+    let out_dir = root.join("dist");
+    fs::create_dir_all(&crate_dir).unwrap();
+    fs::create_dir_all(&deps).unwrap();
+
+    // Workspace root `package.json` only lists formatter/linter tooling (NO react/lucide-react).
+    fs::write(
+        root.join("package.json"),
+        r#"{"devDependencies": {"prettier": "^3.4.0", "eslint": "^9.0.0"}}"#,
+    )
+    .unwrap();
+
+    let primary_js = concat!(
+        "import { useState } from \"react\";\n",
+        "import { createRoot } from \"react-dom/client\";\n",
+        "import { Check } from \"lucide-react\";\n",
+        "export function App() { return [useState, createRoot, Check]; }\n",
+    );
+    let raw_artifact = deps.join("ui-1111");
+    let uplifted = root.join("ui.wasm");
+    fs::write(&raw_artifact, primary_js).unwrap();
+    fs::write(&uplifted, primary_js).unwrap();
+
+    let mut primary_art = test_artifact(ArtifactKind::Program, primary_js.len() as u64, zero_sha());
+    primary_art.imports = BTreeMap::from([
+        ("react".to_owned(), None),
+        ("react-dom/client".to_owned(), None),
+        ("lucide-react".to_owned(), None),
+    ]);
+    let manifest = test_manifest(
+        BTreeMap::from([("ui".to_owned(), test_entry(EntryKind::Entry, "ui-1111"))]),
+        BTreeMap::from([("ui-1111".to_owned(), primary_art)]),
+    );
+    fs::write(
+        deps.join("ui-1111.artifacts.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let mut ctx = sample_context(out_dir);
+    ctx.workspace_root = root.to_path_buf();
+    ctx.package.name = "ui".to_owned();
+    ctx.package.manifest_dir = crate_dir;
+    ctx.config.source_map = false;
+    ctx.config.dts = false;
+    ctx.config.npm = Some(metadata::ResolvedNpmConfig::default());
+
+    let toolchain = sample_toolchain("dylib-1", "mires-link-1");
+    let published = publish_artifacts(&ctx, &toolchain, &uplifted, Some(&raw_artifact))
+        .expect("bare npm imports must succeed beside unrelated prettier/eslint package.json");
+    let pkg: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(published.package_json.as_ref().unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pkg["peerDependencies"]["react"], ">=19");
+    assert_eq!(pkg["peerDependencies"]["react-dom"], ">=19");
+    assert_eq!(pkg["peerDependencies"]["lucide-react"], "*");
+}
+
+#[test]
+fn npm_build_with_infer_peer_dependencies_false_passes_static_and_full_verify() {
+    let dir =
+        crate::util::TempDirGuard::create_unique(&env::temp_dir(), "cargo-mires-infer-peers-false")
+            .unwrap();
+    let root = dir.path();
+    let deps = root.join("deps");
+    let out_dir = root.join("dist");
+    fs::create_dir_all(&deps).unwrap();
+
+    let primary_js =
+        "import { Check } from \"lucide-react\";\nexport function Icon() { return Check; }\n";
+    let raw_artifact = deps.join("icon-1111");
+    let uplifted = root.join("icon.wasm");
+    fs::write(&raw_artifact, primary_js).unwrap();
+    fs::write(&uplifted, primary_js).unwrap();
+
+    let mut primary_art = test_artifact(ArtifactKind::Program, primary_js.len() as u64, zero_sha());
+    primary_art.imports = BTreeMap::from([("lucide-react".to_owned(), None)]);
+    let manifest = test_manifest(
+        BTreeMap::from([("icon".to_owned(), test_entry(EntryKind::Entry, "icon-1111"))]),
+        BTreeMap::from([("icon-1111".to_owned(), primary_art)]),
+    );
+    fs::write(
+        deps.join("icon-1111.artifacts.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let mut ctx = sample_context(out_dir.clone());
+    ctx.workspace_root = root.to_path_buf();
+    ctx.package.name = "icon".to_owned();
+    ctx.package.manifest_dir = root.to_path_buf();
+    ctx.config.source_map = false;
+    ctx.config.dts = false;
+    ctx.config.npm = Some(metadata::ResolvedNpmConfig {
+        infer_peer_dependencies: false,
+        ..metadata::ResolvedNpmConfig::default()
+    });
+
+    let toolchain = sample_toolchain("dylib-1", "mires-link-1");
+    let published = publish_artifacts(&ctx, &toolchain, &uplifted, Some(&raw_artifact))
+        .expect("infer-peer-dependencies=false must publish cleanly");
+    let pkg: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(published.package_json.as_ref().unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert!(pkg.get("peerDependencies").is_none(), "{pkg}");
+    super::verify::verify_npm_package_full(&out_dir, false)
+        .expect("full verification with require_declared_deps=false must pass");
+}
+
+#[test]
+fn npm_build_supports_relative_out_dir_and_rolldown_jsx_preserve_override() {
+    let dir = crate::util::TempDirGuard::create_unique(
+        &env::temp_dir(),
+        "cargo-mires-rel-out-and-rolldown-jsx",
+    )
+    .unwrap();
+    let root = dir.path();
+    let crate_dir = root.join("app");
+    let src_dir = crate_dir.join("src");
+    let mock_rolldown = crate_dir.join("node_modules").join("rolldown");
+    let deps = root.join("deps");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&mock_rolldown).unwrap();
+    fs::create_dir_all(&deps).unwrap();
+
+    fs::write(
+        crate_dir.join("tsconfig.json"),
+        r#"{"compilerOptions": {"jsx": "preserve"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        src_dir.join("badge.tsx"),
+        "export function Badge() { return <span>ok</span>; }\n",
+    )
+    .unwrap();
+
+    // Mock rolldown that enforces BOTH:
+    // 1. `cwd` and `outOpts.dir` are absolute even when `--out-dir` was relative (`dist`),
+    // 2. `transform.jsx.runtime === "automatic"` and `checks.configurationFieldConflict === false`
+    //    even when `tsconfig.json` specifies `"jsx": "preserve"`.
+    fs::write(
+        mock_rolldown.join("package.json"),
+        r#"{"name": "rolldown", "main": "index.js"}"#,
+    )
+    .unwrap();
+    fs::write(
+        mock_rolldown.join("index.js"),
+        r#"
+const fs = require("fs");
+const path = require("path");
+exports.rolldown = async function rolldown(opts) {
+  if (!path.isAbsolute(opts.cwd)) {
+    throw new Error("expected absolute cwd, got: " + opts.cwd);
+  }
+  const hasAutoJsx = opts.transform && opts.transform.jsx && opts.transform.jsx.runtime === "automatic";
+  const disablesConflict = opts.checks && opts.checks.configurationFieldConflict === false;
+  const entryName = Object.keys(opts.input)[0];
+  const entryFile = opts.input[entryName];
+  return {
+    async write(outOpts) {
+      if (!path.isAbsolute(outOpts.dir)) {
+        throw new Error("expected absolute output dir, got: " + outOpts.dir);
+      }
+      fs.mkdirSync(outOpts.dir, { recursive: true });
+      const fileName = entryName + ".mjs";
+      const code = hasAutoJsx && disablesConflict
+        ? 'import { jsx } from "react/jsx-runtime";\nexport function Badge() { return jsx("span", { children: "ok" }); }\n'
+        : 'export function Badge() { return <span>raw-jsx-leak</span>; }\n';
+      fs.writeFileSync(path.join(outOpts.dir, fileName), code);
+      return {
+        output: [{
+          type: "chunk",
+          isEntry: true,
+          name: entryName,
+          fileName,
+          facadeModuleId: entryFile,
+          modules: { [entryFile]: {} },
+          imports: hasAutoJsx && disablesConflict ? ["react/jsx-runtime"] : [],
+          dynamicImports: []
+        }]
+      };
+    },
+    async close() {}
+  };
+};
+"#,
+    )
+    .unwrap();
+
+    let primary_js = "import { Badge } from \"./src/badge.tsx\";\nexport { Badge };\n";
+    let raw_artifact = deps.join("app-1111");
+    let uplifted = root.join("app.wasm");
+    fs::write(&raw_artifact, primary_js).unwrap();
+    fs::write(&uplifted, primary_js).unwrap();
+    let mut primary_art = test_artifact(ArtifactKind::Program, primary_js.len() as u64, zero_sha());
+    primary_art.imports = BTreeMap::from([("./src/badge.tsx".to_owned(), None)]);
+    let manifest = test_manifest(
+        BTreeMap::from([("app".to_owned(), test_entry(EntryKind::Entry, "app-1111"))]),
+        BTreeMap::from([("app-1111".to_owned(), primary_art)]),
+    );
+    fs::write(
+        deps.join("app-1111.artifacts.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    // Compute a genuine relative PathBuf from current working dir to `root/dist` without mutating
+    // process CWD (safe under parallel `cargo test`).
+    let cwd = env::current_dir().unwrap();
+    let abs_out = root.join("dist");
+    let rel_out = {
+        let cwd_comps: Vec<_> = cwd.components().collect();
+        let out_comps: Vec<_> = abs_out.components().collect();
+        let common = cwd_comps
+            .iter()
+            .zip(out_comps.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let mut rel = PathBuf::new();
+        for _ in common..cwd_comps.len() {
+            rel.push("..");
+        }
+        for c in &out_comps[common..] {
+            rel.push(c.as_os_str());
+        }
+        rel
+    };
+    assert!(rel_out.is_relative(), "expected relative path: {rel_out:?}");
+
+    let mut ctx = sample_context(rel_out);
+    ctx.workspace_root = root.to_path_buf();
+    ctx.package.name = "app".to_owned();
+    ctx.package.manifest_dir = crate_dir.clone();
+    ctx.config.source_map = false;
+    ctx.config.dts = false;
+    ctx.config.npm = Some(metadata::ResolvedNpmConfig::default());
+
+    let toolchain = sample_toolchain("dylib-1", "mires-link-1");
+    publish_artifacts(&ctx, &toolchain, &uplifted, Some(&raw_artifact))
+        .expect("relative out_dir + rolldown with tsconfig jsx=preserve must succeed");
+
+    let bundled = fs::read_to_string(abs_out.join("_mires_local").join("badge.mjs")).unwrap();
+    assert!(
+        !bundled.contains("<span>") && bundled.contains("jsx("),
+        "bundled output must contain valid JS with zero raw JSX:\n{bundled}"
+    );
+    super::verify::verify_npm_package_full(&abs_out, true)
+        .expect("bundled output must pass node --check and full verification");
+
+    // Also run `local_bundle.cjs` directly with literal relative `"outDir": "dist/_mires_local"`
+    // from `crate_dir` as CWD to verify `local_bundle.cjs`'s own `path.resolve(config.outDir)` fix!
+    let direct_cfg = root.join("direct-bundle.json");
+    fs::write(
+        &direct_cfg,
+        serde_json::to_vec(&serde_json::json!({
+            "entries": [{
+                "name": "badge",
+                "inputPath": src_dir.join("badge.tsx").to_string_lossy(),
+                "specifiers": ["./src/badge.tsx"]
+            }],
+            "outDir": "dist/_mires_local",
+            "searchDirs": [crate_dir.to_string_lossy()],
+            "tsconfigDirs": [crate_dir.to_string_lossy()],
+            "allowedRoots": [root.to_string_lossy()],
+            "declaredPackages": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let script_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src")
+        .join("build_cmd")
+        .join("local_bundle.cjs");
+    let out = std::process::Command::new("node")
+        .arg(&script_path)
+        .arg(&direct_cfg)
+        .current_dir(&crate_dir)
+        .output()
+        .expect("run local_bundle.cjs");
+    assert!(
+        out.status.success(),
+        "local_bundle.cjs failed on literal relative outDir:\nstderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(crate_dir
+        .join("dist")
+        .join("_mires_local")
+        .join("badge.mjs")
+        .is_file());
+}
+
+#[test]
+fn npm_build_wraps_cjs_named_exports_and_promotes_colliding_plain_helpers() {
+    let dir = crate::util::TempDirGuard::create_unique(
+        &env::temp_dir(),
+        "cargo-mires-cjs-and-plain-collision",
+    )
+    .unwrap();
+    let root = dir.path();
+    let crate_dir = root.join("crate");
+    let src_dir = crate_dir.join("src");
+    let web_dir = root.join("web");
+    let deps = root.join("deps");
+    let out_dir = root.join("dist");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&web_dir).unwrap();
+    fs::create_dir_all(&deps).unwrap();
+
+    // 1. Local `.cjs` helper with named imports (`fmtPrice`, `parsePrice`).
+    fs::write(
+        src_dir.join("legacy.cjs"),
+        "exports.fmtPrice = (n) => '$' + n.toFixed(2);\nexports.parsePrice = (s) => Number(s.slice(1));\n",
+    )
+    .unwrap();
+
+    // 2. Two distinct plain `.mjs` helpers that both resolve to `out_rel = "util.mjs"` via
+    //    `./a.mjs` (in `crate_dir/src/a.mjs` -> `./util.mjs`) vs `./b.mjs` (in `web_dir/b.mjs` -> `./util.mjs`).
+    fs::write(
+        src_dir.join("a.mjs"),
+        "import { tag } from \"./util.mjs\";\nexport const fromA = () => 'A:' + tag();\n",
+    )
+    .unwrap();
+    fs::write(
+        src_dir.join("util.mjs"),
+        "export const tag = () => 'crate-src-util';\n",
+    )
+    .unwrap();
+    fs::write(
+        web_dir.join("b.mjs"),
+        "import { tag } from \"./util.mjs\";\nexport const fromB = () => 'B:' + tag();\n",
+    )
+    .unwrap();
+    fs::write(
+        web_dir.join("util.mjs"),
+        "export const tag = () => 'web-dir-util';\n",
+    )
+    .unwrap();
+
+    // Install a mock esbuild that validates the `.cjs` ESM facade generated by `local_bundle.cjs`
+    // AND bundles each entry cleanly into unique `.mjs` outputs.
+    let mock_esbuild = crate_dir.join("node_modules").join("esbuild");
+    fs::create_dir_all(&mock_esbuild).unwrap();
+    fs::write(
+        mock_esbuild.join("package.json"),
+        r#"{"name": "esbuild", "main": "index.js"}"#,
+    )
+    .unwrap();
+    fs::write(
+        mock_esbuild.join("index.js"),
+        r#"
+const fs = require("fs");
+const path = require("path");
+exports.build = async function build(opts) {
+  fs.mkdirSync(opts.outdir, { recursive: true });
+  const inputs = {};
+  const outputs = {};
+  for (const [name, entryPath] of Object.entries(opts.entryPoints)) {
+    const raw = fs.readFileSync(entryPath, "utf8");
+    const relIn = path.relative(opts.absWorkingDir, entryPath).replace(/\\/g, "/");
+    inputs[relIn] = { imports: [] };
+    const outFile = path.join(opts.outdir, name + ".mjs");
+    const relOut = path.relative(opts.absWorkingDir, outFile).replace(/\\/g, "/");
+    if (entryPath.endsWith(".facade.mjs")) {
+      if (!raw.includes("export const { fmtPrice, parsePrice } = __mires_cjs;")) {
+        throw new Error("missing expected CJS ESM facade destructuring:\n" + raw);
+      }
+      fs.writeFileSync(
+        outFile,
+        'const __cjs = { fmtPrice: (n) => "$" + n.toFixed(2), parsePrice: (s) => Number(s.slice(1)) };\nexport default __cjs;\nexport const { fmtPrice, parsePrice } = __cjs;\n'
+      );
+    } else if (raw.includes("fromA")) {
+      fs.writeFileSync(outFile, 'export const fromA = () => "A:crate-src-util";\n');
+    } else if (raw.includes("fromB")) {
+      fs.writeFileSync(outFile, 'export const fromB = () => "B:web-dir-util";\n');
+    } else {
+      fs.writeFileSync(outFile, raw);
+    }
+    outputs[relOut] = { entryPoint: relIn, imports: [] };
+  }
+  return { metafile: { inputs, outputs } };
+};
+"#,
+    )
+    .unwrap();
+
+    let primary_js = concat!(
+        "import { fmtPrice, parsePrice } from \"./legacy.cjs\";\n",
+        "import { fromA } from \"./a.mjs\";\n",
+        "import { fromB } from \"./b.mjs\";\n",
+        "export { fmtPrice, parsePrice, fromA, fromB };\n",
+    );
+    let raw_artifact = deps.join("combo-1111");
+    let uplifted = root.join("combo.wasm");
+    fs::write(&raw_artifact, primary_js).unwrap();
+    fs::write(&uplifted, primary_js).unwrap();
+    let mut primary_art = test_artifact(ArtifactKind::Program, primary_js.len() as u64, zero_sha());
+    primary_art.imports = BTreeMap::from([
+        ("./legacy.cjs".to_owned(), None),
+        ("./a.mjs".to_owned(), None),
+        ("./b.mjs".to_owned(), None),
+    ]);
+    let manifest = test_manifest(
+        BTreeMap::from([(
+            "combo".to_owned(),
+            test_entry(EntryKind::Entry, "combo-1111"),
+        )]),
+        BTreeMap::from([("combo-1111".to_owned(), primary_art)]),
+    );
+    fs::write(
+        deps.join("combo-1111.artifacts.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let mut ctx = sample_context(out_dir.clone());
+    ctx.workspace_root = root.to_path_buf();
+    ctx.package.name = "combo".to_owned();
+    ctx.package.manifest_dir = crate_dir.clone();
+    ctx.js_dir = Some(web_dir);
+    ctx.config.source_map = false;
+    ctx.config.dts = false;
+    ctx.config.npm = Some(metadata::ResolvedNpmConfig::default());
+
+    let toolchain = sample_toolchain("dylib-1", "mires-link-1");
+    publish_artifacts(&ctx, &toolchain, &uplifted, Some(&raw_artifact))
+        .expect("CJS named facade + colliding plain helpers must publish cleanly");
+
+    // Colliding plain helpers must NOT have been silently written to root `util.mjs`.
+    assert!(!out_dir.join("util.mjs").exists());
+    assert!(out_dir.join("_mires_local").join("legacy.mjs").is_file());
+    assert!(out_dir.join("_mires_local").join("a.mjs").is_file());
+    assert!(out_dir.join("_mires_local").join("b.mjs").is_file());
+
+    // Static + full verification (including local named-export checks & `node --check`) passes!
+    super::verify::verify_npm_package_full(&out_dir, true)
+        .expect("published package with CJS named exports and promoted helpers must verify");
+
+    // Execute in Node.js to confirm all three modules produce their exact distinct values!
+    let runner = root.join("run_combo.mjs");
+    fs::write(
+        &runner,
+        "import assert from 'node:assert/strict';\n\
+         import { fmtPrice, parsePrice, fromA, fromB } from './dist/combo.mjs';\n\
+         assert.equal(fmtPrice(12.5), '$12.50');\n\
+         assert.equal(parsePrice('$42'), 42);\n\
+         assert.equal(fromA(), 'A:crate-src-util');\n\
+         assert.equal(fromB(), 'B:web-dir-util');\n",
+    )
+    .unwrap();
+    let out = std::process::Command::new("node")
+        .arg(&runner)
+        .output()
+        .expect("run node");
+    assert!(
+        out.status.success(),
+        "node execution failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Invalid/reserved CJS named import fails closed in `local_bundle.cjs`.
+    let bad_cfg = root.join("bad-cjs-binding.json");
+    fs::write(
+        &bad_cfg,
+        serde_json::to_vec(&serde_json::json!({
+            "entries": [{
+                "name": "legacy",
+                "inputPath": src_dir.join("legacy.cjs").to_string_lossy(),
+                "specifiers": ["./legacy.cjs"],
+                "namedExports": ["not-valid-ident"]
+            }],
+            "outDir": root.join("bad-cjs-out").to_string_lossy(),
+            "searchDirs": [crate_dir.to_string_lossy()],
+            "tsconfigDirs": [],
+            "allowedRoots": [root.to_string_lossy()],
+            "declaredPackages": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let script_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src")
+        .join("build_cmd")
+        .join("local_bundle.cjs");
+    let bad_out = std::process::Command::new("node")
+        .arg(&script_path)
+        .arg(&bad_cfg)
+        .output()
+        .expect("run local_bundle.cjs");
+    assert!(!bad_out.status.success());
+    let stderr = String::from_utf8_lossy(&bad_out.stderr);
+    assert!(stderr.contains("not-valid-ident"), "{stderr}");
 }

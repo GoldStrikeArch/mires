@@ -53,6 +53,8 @@ impl Parse for RsxRoot {
 enum TagHead {
     Html {
         name: String,
+        display: String,
+        explicit_tag: bool,
         span: Span,
     },
     Component {
@@ -66,8 +68,7 @@ enum TagHead {
 impl TagHead {
     fn display(&self) -> &str {
         match self {
-            Self::Html { name, .. } => name,
-            Self::Component { display, .. } => display,
+            Self::Html { display, .. } | Self::Component { display, .. } => display,
         }
     }
 
@@ -186,6 +187,38 @@ fn parse_tag_head(input: ParseStream<'_>, validate_component_case: bool) -> syn:
     }
 
     let first_name = strip_raw_ident(&first);
+
+    // Explicit unknown/experimental intrinsic tag escape hatch: `<tag:custom ...></tag:custom>`
+    if input.peek(Token![:]) && !input.peek2(Token![:]) {
+        let colon: Token![:] = input.parse()?;
+        if first_name != "tag" {
+            return Err(syn::Error::new(
+                start_span.join(colon.span()).unwrap_or(start_span),
+                format!(
+                    "unknown tag prefix `{first_name}:`; use `<tag:...>` to bypass HTML/SVG tag validation"
+                ),
+            ));
+        }
+        let tag_first = Ident::parse_any(input)?;
+        let mut name = strip_raw_ident(&tag_first);
+        let mut end_span = tag_first.span();
+        while input.peek(Token![-]) {
+            input.parse::<Token![-]>()?;
+            let seg = Ident::parse_any(input)?;
+            end_span = seg.span();
+            name.push('-');
+            name.push_str(&strip_raw_ident(&seg));
+        }
+        let span = start_span.join(end_span).unwrap_or(start_span);
+        let display = format!("tag:{name}");
+        return Ok(TagHead::Html {
+            name,
+            display,
+            explicit_tag: true,
+            span,
+        });
+    }
+
     if first_name
         .chars()
         .next()
@@ -223,7 +256,13 @@ fn parse_tag_head(input: ParseStream<'_>, validate_component_case: bool) -> syn:
         name.push_str(&strip_raw_ident(&seg));
     }
     let span = start_span.join(end_span).unwrap_or(start_span);
-    Ok(TagHead::Html { name, span })
+    let display = name.clone();
+    Ok(TagHead::Html {
+        name,
+        display,
+        explicit_tag: false,
+        span,
+    })
 }
 
 fn parse_html_element(input: ParseStream<'_>, head: TagHead) -> syn::Result<RsxNode> {
@@ -231,7 +270,17 @@ fn parse_html_element(input: ParseStream<'_>, head: TagHead) -> syn::Result<RsxN
     let mut key: Option<KeyValue> = None;
     let mut has_children_attr: Option<Span> = None;
     let open_span = head.span();
-    let ns = classify_and_validate_tag(head.display(), open_span)?;
+    let (tag_name, explicit_tag) = match &head {
+        TagHead::Html {
+            name, explicit_tag, ..
+        } => (name.as_str(), *explicit_tag),
+        TagHead::Component { .. } => unreachable!("parse_html_element called with TagHead::Html"),
+    };
+    let ns = if explicit_tag {
+        TagNamespace::Explicit
+    } else {
+        classify_and_validate_tag(tag_name, open_span)?
+    };
 
     let end = loop {
         if input.is_empty() {
@@ -262,7 +311,7 @@ fn parse_html_element(input: ParseStream<'_>, head: TagHead) -> syn::Result<RsxN
         let attr_name = parse_html_attr_name(input)?;
         let value = parse_attr_value(input, attr_name.span())?;
         classify_html_attr(
-            head.display(),
+            tag_name,
             ns,
             attr_name,
             value,
@@ -381,7 +430,14 @@ fn classify_html_attr(
         }
     }
 
-    let js_name = map_html_attr_name(&raw_name);
+    let js_name = if ns == TagNamespace::CustomElement {
+        match raw_name.as_str() {
+            "ref" | "node_ref" => String::from("ref"),
+            _ => raw_name.clone(),
+        }
+    } else {
+        map_html_attr_name(&raw_name)
+    };
     validate_prop_attr(tag, ns, &raw_name, &js_name, attr_span)?;
     attrs.push(HtmlAttr::Prop { js_name, value });
     Ok(())
@@ -788,7 +844,18 @@ fn parse_element_children(input: ParseStream<'_>, open: &TagHead) -> syn::Result
 
 fn validate_closing_tag(open: &TagHead, close: &TagHead) -> syn::Result<()> {
     let matched = match (open, close) {
-        (TagHead::Html { name: a, .. }, TagHead::Html { name: b, .. }) => a == b,
+        (
+            TagHead::Html {
+                name: a,
+                explicit_tag: ea,
+                ..
+            },
+            TagHead::Html {
+                name: b,
+                explicit_tag: eb,
+                ..
+            },
+        ) => a == b && ea == eb,
         (TagHead::Component { path: a, .. }, TagHead::Component { path: b, .. }) => {
             paths_match(a, b)
         }
@@ -1012,7 +1079,7 @@ fn parse_rsx_for(input: ParseStream<'_>) -> syn::Result<RsxFor> {
 
 /// Maps an HTML/SVG attribute name (with any `r#` prefix already stripped) to its React 19 prop
 /// name.
-fn map_html_attr_name(name: &str) -> String {
+pub(super) fn map_html_attr_name(name: &str) -> String {
     if name.contains('-') {
         return name.to_owned();
     }

@@ -79,6 +79,97 @@ pub(crate) fn is_react_node_type(ty: &Type) -> bool {
     }
 }
 
+/// If `ty` names `Callback` or `Callback<T>` (bare or qualified via `mires_react`/`crate`/
+/// `events`/`prelude`/`__private`), returns the callback payload type (`()` for bare `Callback`,
+/// or `T` for `Callback<T>`).
+pub(crate) fn callback_payload_type(ty: &Type) -> Option<Type> {
+    let Type::Path(type_path) = unwrap_type_group(ty) else {
+        return None;
+    };
+    if type_path.qself.is_some() {
+        return None;
+    }
+    let segments: Vec<&syn::PathSegment> = type_path.path.segments.iter().collect();
+    let matches_path = match segments.as_slice() {
+        [seg] => seg.ident == "Callback",
+        [a, b] => {
+            matches!(
+                a.ident.to_string().as_str(),
+                "mires_react" | "crate" | "events" | "prelude"
+            ) && b.ident == "Callback"
+        }
+        [a, b, c] => {
+            matches!(a.ident.to_string().as_str(), "mires_react" | "crate")
+                && matches!(
+                    b.ident.to_string().as_str(),
+                    "events" | "prelude" | "__private"
+                )
+                && c.ident == "Callback"
+        }
+        _ => false,
+    };
+    if !matches_path {
+        return None;
+    }
+    let last = segments.last()?;
+    match &last.arguments {
+        PathArguments::None => Some(syn::parse_quote!(())),
+        PathArguments::AngleBracketed(args) if args.args.len() == 1 => match args.args.first() {
+            Some(GenericArgument::Type(inner)) => Some(inner.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Returns `true` for scalar Rust primitives (`bool`, `char`, integers, floats) that never
+/// implement `From<&str>`, allowing string-literal setter views to emit direct parameter types so
+/// passing a string literal reports `expected <ty>, found &str` instead of a `From<&str>` bound.
+pub(crate) fn is_non_string_primitive(ty: &Type) -> bool {
+    let Type::Path(tp) = unwrap_type_group(ty) else {
+        return false;
+    };
+    if tp.qself.is_some() || tp.path.leading_colon.is_some() || tp.path.segments.len() != 1 {
+        return false;
+    }
+    let seg = &tp.path.segments[0];
+    seg.arguments.is_empty()
+        && matches!(
+            seg.ident.to_string().as_str(),
+            "bool"
+                | "char"
+                | "i8"
+                | "i16"
+                | "i32"
+                | "i64"
+                | "i128"
+                | "isize"
+                | "u8"
+                | "u16"
+                | "u32"
+                | "u64"
+                | "u128"
+                | "usize"
+                | "f32"
+                | "f64"
+        )
+}
+
+/// Returns `true` when `expr` (unwrapping parentheses and invisible groups) is a synchronous
+/// 1-argument closure (`|x| ...` or `move |x| ...`).
+pub(crate) fn is_single_arg_closure_expr(mut expr: &syn::Expr) -> bool {
+    loop {
+        match expr {
+            syn::Expr::Closure(closure) => {
+                return closure.inputs.len() == 1 && closure.asyncness.is_none();
+            }
+            syn::Expr::Group(group) => expr = &group.expr,
+            syn::Expr::Paren(paren) => expr = &paren.expr,
+            _ => return false,
+        }
+    }
+}
+
 /// If `ty` is `Option<T>` (bare or `option::Option` / `core::option::Option` / `std::option::Option`),
 /// returns `Some(&T)`.
 pub(crate) fn option_inner_type(ty: &Type) -> Option<&Type> {
@@ -287,6 +378,80 @@ impl ParsedGenerics {
                 quote! { #id: 'static }
             })
             .collect()
+    }
+
+    pub(crate) fn mentions_type_param(&self, ty: &Type) -> bool {
+        if self.type_params.is_empty() {
+            return false;
+        }
+        let mut stack: Vec<&Type> = vec![ty];
+        while let Some(cur) = stack.pop() {
+            match cur {
+                Type::Path(tp) => {
+                    if let Some(qself) = &tp.qself {
+                        stack.push(&qself.ty);
+                    }
+                    if tp.qself.is_none()
+                        && tp.path.leading_colon.is_none()
+                        && tp.path.segments.len() == 1
+                        && tp.path.segments[0].arguments.is_empty()
+                        && self
+                            .type_params
+                            .iter()
+                            .any(|param| param.ident == tp.path.segments[0].ident)
+                    {
+                        return true;
+                    }
+                    for seg in &tp.path.segments {
+                        match &seg.arguments {
+                            PathArguments::None => {}
+                            PathArguments::AngleBracketed(ab) => {
+                                for arg in &ab.args {
+                                    match arg {
+                                        GenericArgument::Type(inner) => stack.push(inner),
+                                        GenericArgument::AssocType(assoc) => stack.push(&assoc.ty),
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            PathArguments::Parenthesized(p) => {
+                                for input in &p.inputs {
+                                    stack.push(input);
+                                }
+                                if let syn::ReturnType::Type(_, ret) = &p.output {
+                                    stack.push(ret);
+                                }
+                            }
+                        }
+                    }
+                }
+                Type::Reference(r) => stack.push(&r.elem),
+                Type::Tuple(t) => stack.extend(t.elems.iter()),
+                Type::Slice(s) => stack.push(&s.elem),
+                Type::Array(a) => stack.push(&a.elem),
+                Type::Paren(p) => stack.push(&p.elem),
+                Type::Group(g) => stack.push(&g.elem),
+                Type::Ptr(p) => stack.push(&p.elem),
+                Type::BareFn(f) => {
+                    for arg in &f.inputs {
+                        stack.push(&arg.ty);
+                    }
+                    if let syn::ReturnType::Type(_, ret) = &f.output {
+                        stack.push(ret);
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    pub(crate) fn callback_static_where_clause(&self, payload_ty: &Type) -> TokenStream {
+        if self.mentions_type_param(payload_ty) {
+            quote! { where #payload_ty: 'static }
+        } else {
+            quote! {}
+        }
     }
 
     pub(crate) fn phantom_ty(&self) -> TokenStream {

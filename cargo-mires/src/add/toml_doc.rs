@@ -27,10 +27,20 @@ pub(super) struct TableId(usize);
 
 /// Parse or structural validation error with 1-based line and column location.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct TomlError {
+pub(crate) struct TomlError {
     pub(super) line: usize,
     pub(super) col: usize,
     pub(super) message: String,
+}
+
+/// High-level classification of a dotted path in a parsed [`TomlDoc`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PathNodeKind {
+    Missing,
+    InlineTable,
+    DottedTable,
+    StandardTable,
+    NonTable,
 }
 
 impl fmt::Display for TomlError {
@@ -138,7 +148,7 @@ pub(super) enum TableState {
 
 /// Validated, span-indexed representation of a TOML document.
 #[derive(Clone, Debug)]
-pub(super) struct TomlDoc {
+pub(crate) struct TomlDoc {
     scopes: Vec<Scope>,
     tables: Vec<TableNode>,
     root_table: TableId,
@@ -146,7 +156,7 @@ pub(super) struct TomlDoc {
 
 impl TomlDoc {
     /// Parse and structurally validate a TOML document.
-    pub(super) fn parse(src: &str) -> Result<Self, TomlError> {
+    pub(crate) fn parse(src: &str) -> Result<Self, TomlError> {
         let mut parser = Parser::new(src);
         parser.parse_document()?;
         Ok(Self {
@@ -176,6 +186,23 @@ impl TomlDoc {
             };
         }
         self.tables[cur.0].children.get(last)
+    }
+
+    /// Classify a dotted path as missing, inline table, dotted table, standard table, or non-table.
+    #[must_use]
+    pub(crate) fn path_kind(&self, path: &[&str]) -> PathNodeKind {
+        match self.get_node(path) {
+            None => PathNodeKind::Missing,
+            Some(Node::Table(tid)) => match self.tables[tid.0].origin {
+                TableOrigin::InlineTable(_) => PathNodeKind::InlineTable,
+                TableOrigin::Dotted(_) => PathNodeKind::DottedTable,
+                TableOrigin::Root
+                | TableOrigin::ExplicitHeader(_)
+                | TableOrigin::ImplicitSuper
+                | TableOrigin::ArrayOfTablesElement(_) => PathNodeKind::StandardTable,
+            },
+            Some(Node::Value(_) | Node::ArrayOfTables(_)) => PathNodeKind::NonTable,
+        }
     }
 
     /// Look up a leaf value entry by path segments.

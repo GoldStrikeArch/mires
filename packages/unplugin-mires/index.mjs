@@ -1,6 +1,7 @@
 import miresBunPlugin from "./bun.mjs";
 import {
   buildCargoMiresArgs,
+  canResolveBareInCrate,
   createMiresBuildSession,
   DEFAULT_DTS_SHIM_FILENAME,
   DEFAULT_VIRTUAL_ID,
@@ -39,6 +40,7 @@ import miresWebpackPlugin, {
 
 export {
   buildCargoMiresArgs,
+  canResolveBareInCrate,
   createMiresBuildSession,
   createWithMires,
   DEFAULT_DTS_SHIM_FILENAME,

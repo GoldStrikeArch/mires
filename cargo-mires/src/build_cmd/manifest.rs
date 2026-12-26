@@ -548,8 +548,9 @@ fn is_react_client_specifier(spec: &str) -> bool {
             || spec == "react-dom/client")
 }
 
-/// Returns `true` when `js_text` already begins with a leading directive prologue such as
-/// `"use client"` or `"use server"` (after optional BOM, whitespace, and leading comments).
+/// Returns `true` when `js_text` begins with a leading directive prologue containing `directive`
+/// (e.g. `"use client"` or `"use server"`), after optional BOM, shebang, whitespace, comments,
+/// and other leading string-literal directives such as `"use strict"`.
 pub(super) fn has_leading_directive(js_text: &str, directive: &str) -> bool {
     let bytes = js_text.as_bytes();
     let len = bytes.len();
@@ -558,33 +559,102 @@ pub(super) fn has_leading_directive(js_text: &str, directive: &str) -> bool {
     } else {
         0
     };
-    while i < len {
-        let ch = bytes[i];
-        if ch.is_ascii_whitespace() {
+    if i + 1 < len && bytes[i] == b'#' && bytes[i + 1] == b'!' {
+        while i < len && bytes[i] != b'\n' {
             i += 1;
-            continue;
         }
-        if ch == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
-            i += 2;
-            while i < len && bytes[i] != b'\n' && bytes[i] != b'\r' {
-                i += 1;
-            }
-            continue;
-        }
-        if ch == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = if i + 1 < len { i + 2 } else { len };
-            continue;
-        }
-        break;
     }
-    let rest = &js_text[i..];
-    let double = format!("\"{directive}\"");
-    let single = format!("'{directive}'");
-    rest.starts_with(&double) || rest.starts_with(&single)
+    loop {
+        while i < len {
+            let ch = bytes[i];
+            if ch.is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
+            if ch == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+                i += 2;
+                while i < len && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                    i += 1;
+                }
+                continue;
+            }
+            if ch == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = if i + 1 < len { i + 2 } else { len };
+                continue;
+            }
+            break;
+        }
+        if i >= len || !matches!(bytes[i], b'"' | b'\'') {
+            return false;
+        }
+        let quote = bytes[i];
+        let start = i + 1;
+        i = start;
+        while i < len && bytes[i] != quote {
+            if bytes[i] == b'\\' || bytes[i] == b'\n' || bytes[i] == b'\r' {
+                return false;
+            }
+            i += 1;
+        }
+        if i >= len {
+            return false;
+        }
+        let literal = &js_text[start..i];
+        i += 1;
+        while i < len && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        let is_directive_end = i >= len
+            || matches!(bytes[i], b';' | b'\n' | b'\r')
+            || (bytes[i] == b'/' && i + 1 < len && matches!(bytes[i + 1], b'/' | b'*'));
+        if !is_directive_end {
+            return false;
+        }
+        if literal == directive {
+            return true;
+        }
+        if i < len && bytes[i] == b';' {
+            i += 1;
+        }
+    }
+}
+
+/// Returns `true` when the linker artifact manifest reflects an automatic mixed RSC split
+/// (a synthesized shared `<crate>.client` boundary chunk imported by the primary artifact).
+pub(super) fn manifest_has_mixed_rsc_split(
+    doc: &ArtifactManifest,
+    primary_raw_name: Option<&str>,
+) -> bool {
+    let client_programs: BTreeSet<String> = doc
+        .entries
+        .iter()
+        .filter(|(name, entry)| entry.kind.is_shared() && name.ends_with(".client"))
+        .map(|(_, entry)| format!("./{}", entry.program))
+        .collect();
+    if client_programs.is_empty() {
+        return false;
+    }
+    if let Some(raw_name) = primary_raw_name {
+        if let Some(primary) = doc.artifacts.get(raw_name) {
+            return primary
+                .imports
+                .keys()
+                .any(|spec| client_programs.contains(spec));
+        }
+    }
+    true
+}
+
+fn reexports_synthesized_rsc_client_chunk(direct_specifiers: &[EsmSpecifierSpan]) -> bool {
+    direct_specifiers.iter().any(|span| {
+        span.kind == EsmSpecifierKind::StaticReexport
+            && span.specifier.starts_with("./")
+            && (span.specifier.ends_with(".client.mjs") || span.specifier.ends_with(".client.js"))
+    })
 }
 
 fn is_safe_single_part_filename(name: &str) -> bool {
@@ -620,19 +690,25 @@ pub(super) fn specifiers_reference_parts_dir(
         .any(|span| span.specifier.starts_with(&prefix))
 }
 
-/// Returns `true` if a primary JS module should receive `"use client";\n` when `--use-client` is
-/// enabled: inspects the primary module's pre-scanned static ESM imports and (if `--dev-esm`
-/// `.parts/` is active) transitively walks its `.parts/*.mjs` files, while NEVER traversing
-/// sibling chunks such as `./<crate>.client.mjs` re-export barrels and NEVER tagging modules that
-/// import `react-dom/server` or have zero React client imports.
+/// Returns `true` if a primary JS module should receive `"use client";\n` when `use-client = true`:
+/// - Never double-emits when `"use client"` or `"use server"` is already present.
+/// - Never tags an automatic mixed server+client barrel (which re-exports from `./<crate>.client.<ext>`).
+/// - Never tags modules that import `react-dom/server` (directly or through `.parts/*.mjs`).
+/// - Otherwise emits `"use client";\n` unconditionally on single-entry builds, preserving v0.2.2
+///   semantics for crates using third-party hooks (`@tanstack/react-query`, `zustand`, `swr`),
+///   local client context modules, or browser APIs without direct `react` imports.
 pub(super) fn primary_should_emit_use_client_from_specifiers(
     js_text: &str,
     direct_specifiers: &[EsmSpecifierSpan],
     rewrite_parts: Option<(&str, &str)>,
     src_parts_dir: Option<&Path>,
     out_parts_name: &str,
+    has_mixed_rsc_split: bool,
 ) -> bool {
-    if has_leading_directive(js_text, "use client") || has_leading_directive(js_text, "use server")
+    if has_leading_directive(js_text, "use client")
+        || has_leading_directive(js_text, "use server")
+        || has_mixed_rsc_split
+        || reexports_synthesized_rsc_client_chunk(direct_specifiers)
     {
         return false;
     }
@@ -696,10 +772,7 @@ fn primary_should_emit_use_client_with_direct(
         }
     }
 
-    if all_specs.iter().any(|spec| is_react_server_specifier(spec)) {
-        return false;
-    }
-    all_specs.iter().any(|spec| is_react_client_specifier(spec))
+    !all_specs.iter().any(|spec| is_react_server_specifier(spec))
 }
 
 /// Returns `true` if a code-split chunk should receive a `"use client";` directive when

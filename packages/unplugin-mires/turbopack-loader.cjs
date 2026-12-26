@@ -1,9 +1,21 @@
 "use strict";
 
 const fs = require("node:fs");
+const { createRequire } = require("node:module");
 const os = require("node:os");
 const path = require("node:path");
 const { spawnSync } = require("node:child_process");
+
+const MIRES_CLI_PLATFORM_PACKAGES = Object.freeze([
+  { platform: "darwin", arch: "arm64", pkg: "@mires/cli-darwin-arm64", binRelPath: "bin/cargo-mires" },
+  { platform: "darwin", arch: "x64", pkg: "@mires/cli-darwin-x64", binRelPath: "bin/cargo-mires" },
+  { platform: "linux", arch: "arm64", libc: "glibc", pkg: "@mires/cli-linux-arm64-gnu", binRelPath: "bin/cargo-mires" },
+  { platform: "linux", arch: "x64", libc: "glibc", pkg: "@mires/cli-linux-x64-gnu", binRelPath: "bin/cargo-mires" },
+  { platform: "win32", arch: "arm64", pkg: "@mires/cli-win32-arm64-msvc", binRelPath: "bin/cargo-mires.exe" },
+  { platform: "win32", arch: "x64", pkg: "@mires/cli-win32-x64-msvc", binRelPath: "bin/cargo-mires.exe" },
+]);
+const MIRES_CLI_SHIM_PATH_RE = /(?:^|\/)@mires\/cli\/bin\/cargo-mires\.m?js$/i;
+const MIRES_CLI_SHIM_CONTENT_RE = /@mires[\\/]cli[\\/]bin[\\/]cargo-mires\.m?js/i;
 
 const SENTINEL_PREFIX_RE = /^\/\/\s*mires-turbopack-sentinel:(\{.*\})/;
 const PARTS_SPECIFIER_RE = /^\.\/(?:[^/]+\.)?parts\/.+\.(?:m?js)$/;
@@ -1404,6 +1416,222 @@ function registerFallbackDependencies(
   );
 }
 
+function isHostLinuxMusl() {
+  if (process.platform !== "linux") {
+    return false;
+  }
+  try {
+    const report = process.report?.getReport?.();
+    const glibc = report?.header?.glibcVersionRuntime;
+    if (typeof glibc === "string" && glibc.trim().length > 0) {
+      return false;
+    }
+    if (
+      Array.isArray(report?.sharedObjects) &&
+      report.sharedObjects.some(
+        (entry) => typeof entry === "string" && /(?:^|\/)(?:ld-musl|libc\.musl)/i.test(entry)
+      )
+    ) {
+      return true;
+    }
+  } catch {
+    // ignore report probe failure
+  }
+  try {
+    return fs.existsSync("/etc/alpine-release");
+  } catch {
+    return false;
+  }
+}
+
+function isMiresCliShimBin(candidate) {
+  try {
+    const real = fs.realpathSync(candidate).replace(/\\/g, "/");
+    if (MIRES_CLI_SHIM_PATH_RE.test(real)) {
+      return true;
+    }
+  } catch {
+    // ignore realpath failure
+  }
+  const lower = candidate.toLowerCase();
+  if (lower.endsWith(".exe")) {
+    return false;
+  }
+  try {
+    const st = fs.statSync(candidate);
+    if (!st.isFile() || st.size === 0 || st.size > 8192) {
+      return false;
+    }
+    const buf = fs.readFileSync(candidate);
+    if (buf.includes(0)) {
+      return false;
+    }
+    const text = buf.toString("utf8");
+    if (MIRES_CLI_SHIM_CONTENT_RE.test(text)) {
+      return true;
+    }
+    if (
+      text.includes("resolveBinaryPath") &&
+      (text.includes("../index.mjs") || text.includes("../index.cjs"))
+    ) {
+      return true;
+    }
+  } catch {
+    // ignore read failure
+  }
+  return false;
+}
+
+function resolveViaInstalledMiresCli(searchRoot, env, platform, arch) {
+  let projectRequire;
+  let cliPkgJsonPath;
+  try {
+    projectRequire = createRequire(path.join(searchRoot, "package.json"));
+    cliPkgJsonPath = projectRequire.resolve("@mires/cli/package.json");
+  } catch {
+    return null;
+  }
+
+  const skipGlibc = platform === "linux" && process.platform === "linux" && isHostLinuxMusl();
+  const target = MIRES_CLI_PLATFORM_PACKAGES.find(
+    (entry) =>
+      entry.platform === platform &&
+      entry.arch === arch &&
+      (!skipGlibc || entry.libc !== "glibc")
+  );
+  if (target) {
+    try {
+      const cliRequire = createRequire(cliPkgJsonPath);
+      const nativeBin = cliRequire.resolve(`${target.pkg}/${target.binRelPath}`);
+      if (typeof nativeBin === "string" && isExistingFile(nativeBin)) {
+        return nativeBin;
+      }
+    } catch {
+      // fall through to module helper or local .bin lookup
+    }
+  }
+
+  try {
+    const cliMod = projectRequire("@mires/cli");
+    if (cliMod && typeof cliMod.resolveBinaryPath === "function") {
+      const resolved = cliMod.resolveBinaryPath({ platform, arch, env });
+      if (
+        typeof resolved === "string" &&
+        resolved.trim().length > 0 &&
+        isExistingFile(resolved.trim())
+      ) {
+        return resolved.trim();
+      }
+    }
+  } catch {
+    // missing optional platform binary or ESM-only require: fall through cleanly
+  }
+  return null;
+}
+
+function findLocalNodeModulesBin(searchRoot, platform) {
+  const binNames =
+    platform === "win32" ? ["cargo-mires.exe", "cargo-mires.cmd"] : ["cargo-mires"];
+  let cur = path.resolve(searchRoot);
+  while (true) {
+    const binDir = path.join(cur, "node_modules", ".bin");
+    for (const name of binNames) {
+      const candidate = path.join(binDir, name);
+      if (isExistingFile(candidate)) {
+        if (isMiresCliShimBin(candidate)) {
+          continue;
+        }
+        return candidate;
+      }
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) {
+      break;
+    }
+    cur = parent;
+  }
+  return null;
+}
+
+function resolveLoaderCargoMiresCommand(
+  opts,
+  crateDir,
+  buildArgs,
+  spawnEnv,
+  platform = process.platform,
+  arch = process.arch
+) {
+  const hasExplicitBin =
+    (Array.isArray(opts.cargoMiresBin) && opts.cargoMiresBin.length > 0) ||
+    (typeof opts.cargoMiresBin === "string" && opts.cargoMiresBin.trim().length > 0);
+  const explicit = hasExplicitBin ? opts.cargoMiresBin : opts.cargoMires;
+
+  if (Array.isArray(explicit) && explicit.length > 0) {
+    return {
+      command: explicit[0],
+      invokedArgs: [...explicit.slice(1), ...buildArgs],
+      allowCargoFallback: false,
+    };
+  }
+  if (typeof explicit === "string" && explicit.trim().length > 0) {
+    const command = explicit.trim();
+    return {
+      command,
+      invokedArgs: buildArgs,
+      allowCargoFallback: command === "cargo-mires",
+    };
+  }
+
+  if (
+    typeof spawnEnv?.MIRES_CLI_BINARY === "string" &&
+    spawnEnv.MIRES_CLI_BINARY.trim().length > 0
+  ) {
+    return {
+      command: spawnEnv.MIRES_CLI_BINARY.trim(),
+      invokedArgs: buildArgs,
+      allowCargoFallback: false,
+    };
+  }
+
+  const roots = [];
+  const seen = new Set();
+  for (const dir of [opts.projectRoot, opts.turbopackRoot, crateDir]) {
+    if (typeof dir === "string" && dir.trim().length > 0) {
+      const resolved = path.resolve(dir.trim());
+      if (!seen.has(resolved)) {
+        seen.add(resolved);
+        roots.push(resolved);
+      }
+    }
+  }
+  for (const root of roots) {
+    const fromPkg = resolveViaInstalledMiresCli(root, spawnEnv, platform, arch);
+    if (fromPkg) {
+      return {
+        command: fromPkg,
+        invokedArgs: buildArgs,
+        allowCargoFallback: false,
+      };
+    }
+  }
+  for (const root of roots) {
+    const fromBin = findLocalNodeModulesBin(root, platform);
+    if (fromBin) {
+      return {
+        command: fromBin,
+        invokedArgs: buildArgs,
+        allowCargoFallback: false,
+      };
+    }
+  }
+
+  return {
+    command: "cargo-mires",
+    invokedArgs: buildArgs,
+    allowCargoFallback: true,
+  };
+}
+
 /**
  * Webpack / Next.js Turbopack loader for `.mires-entry.mjs` sentinel files.
  *
@@ -1471,21 +1699,22 @@ module.exports = function miresTurbopackLoader(source) {
     let report = tryLoadFreshCachedReport(configKey, opts.cacheFile, chunkName);
 
     if (!report) {
-      let command = "cargo-mires";
-      let invokedArgs = args;
-      let allowCargoFallback = true;
-
-      if (Array.isArray(opts.cargoMiresBin) && opts.cargoMiresBin.length > 0) {
-        command = opts.cargoMiresBin[0];
-        invokedArgs = [...opts.cargoMiresBin.slice(1), ...args];
-        allowCargoFallback = false;
-      } else if (typeof opts.cargoMiresBin === "string" && opts.cargoMiresBin.trim().length > 0) {
-        command = opts.cargoMiresBin.trim();
-        allowCargoFallback = command === "cargo-mires";
+      if (!isExistingDirectory(crateDir)) {
+        return recordFailure(
+          `mires-turbopack-loader: Mires crate directory does not exist: "${crateDir}". ` +
+            "Check `crateDir` in your Mires Next.js config."
+        );
       }
 
       const spawnEnv =
         opts.env && typeof opts.env === "object" ? { ...process.env, ...opts.env } : process.env;
+
+      let { command, invokedArgs, allowCargoFallback } = resolveLoaderCargoMiresCommand(
+        opts,
+        crateDir,
+        args,
+        spawnEnv
+      );
 
       let res = spawnSync(command, invokedArgs, {
         cwd: crateDir,
@@ -1507,7 +1736,7 @@ module.exports = function miresTurbopackLoader(source) {
       }
       if (res.error) {
         return recordFailure(
-          `mires-turbopack-loader: Mires toolchain (\`cargo-mires\`) not found (${res.error.message}). ` +
+          `mires-turbopack-loader: Mires toolchain (\`${allowCargoFallback ? "cargo-mires" : command}\`) not found (${res.error.message}). ` +
             "Install with `cargo binstall cargo-mires && cargo mires setup`."
         );
       }

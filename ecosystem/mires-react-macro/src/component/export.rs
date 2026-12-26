@@ -17,7 +17,7 @@ use super::parse::{
 enum CallbackArg<'a> {
     Unit,
     Single(&'a Type),
-    Tuple(Vec<&'a Type>),
+    Tuple(&'a Type, Vec<&'a Type>),
 }
 
 fn callback_arg_type(ty: &Type) -> Option<CallbackArg<'_>> {
@@ -53,7 +53,7 @@ fn callback_arg_type(ty: &Type) -> Option<CallbackArg<'_>> {
             Some(GenericArgument::Type(inner)) => match unwrap_type_group(inner) {
                 Type::Tuple(t) if t.elems.is_empty() => Some(CallbackArg::Unit),
                 Type::Tuple(t) if t.elems.len() <= 4 => {
-                    Some(CallbackArg::Tuple(t.elems.iter().collect()))
+                    Some(CallbackArg::Tuple(inner, t.elems.iter().collect()))
                 }
                 _ => Some(CallbackArg::Single(inner)),
             },
@@ -128,7 +128,11 @@ enum ExportParamPlan<'a> {
     },
 }
 
-fn export_callback_field(ty: &Type, wrap_option: bool) -> (TokenStream, Option<TokenStream>) {
+fn export_callback_field(
+    ty: &Type,
+    wrap_option: bool,
+    arg_names: &[String],
+) -> (TokenStream, Option<TokenStream>) {
     let (inner_ty, map_fn) = match callback_arg_type(ty) {
         Some(CallbackArg::Unit) => (
             quote! { ::mires_react::__private::mires::JsCallback<(), ()> },
@@ -138,16 +142,27 @@ fn export_callback_field(ty: &Type, wrap_option: bool) -> (TokenStream, Option<T
             quote! { ::mires_react::__private::mires::JsCallback<(#arg_ty,), ()> },
             Some(quote! { ::mires_react::__private::js_callback_to_callback }),
         ),
-        Some(CallbackArg::Tuple(elems)) => (
-            quote! { ::mires_react::__private::mires::JsCallback<(#(#elems,)*), ()> },
-            Some(quote! {
-                (|__mires_cb: ::mires_react::__private::mires::JsCallback<(#(#elems,)*), ()>| {
-                    ::mires_react::__private::Callback::new(move |__mires_args: (#(#elems,)*)| {
-                        __mires_cb.call(__mires_args)
-                    })
-                })
-            }),
-        ),
+        Some(CallbackArg::Tuple(tuple_ty, elems)) => {
+            // Preserve the default single-arg tuple ABI (`onRange([1, 2])`) unless the caller
+            // explicitly opts into multi-arg spreading via `#[prop(args("a", "b"))]`.
+            if !arg_names.is_empty() && arg_names.len() == elems.len() {
+                (
+                    quote! { ::mires_react::__private::mires::JsCallback<(#(#elems,)*), ()> },
+                    Some(quote! {
+                        (|__mires_cb: ::mires_react::__private::mires::JsCallback<(#(#elems,)*), ()>| {
+                            ::mires_react::__private::Callback::new(move |__mires_args: (#(#elems,)*)| {
+                                __mires_cb.call(__mires_args)
+                            })
+                        })
+                    }),
+                )
+            } else {
+                (
+                    quote! { ::mires_react::__private::mires::JsCallback<(#tuple_ty,), ()> },
+                    Some(quote! { ::mires_react::__private::js_callback_to_callback }),
+                )
+            }
+        }
         None => (quote! { #ty }, None),
     };
     if wrap_option {
@@ -200,7 +215,7 @@ fn build_export_param_plan<'a>(
 
     let (field_ty, fwd_expr, none_expr, decode_expr) = match shape {
         PropShape::Optional { inner, default } => {
-            let (field_ty, map_fn) = export_callback_field(inner, true);
+            let (field_ty, map_fn) = export_callback_field(inner, true, arg_names);
             let raw_decode = decode(&field_ty);
             let (base_fwd, base_decode) = match map_fn {
                 Some(cb) => (
@@ -226,7 +241,7 @@ fn build_export_param_plan<'a>(
             (field_ty, fwd_expr, Some(none_val), decode_expr)
         }
         PropShape::Defaulted { ty, default } => {
-            let (field_ty, map_fn) = export_callback_field(ty, true);
+            let (field_ty, map_fn) = export_callback_field(ty, true, arg_names);
             let raw_decode = decode(&field_ty);
             let (base_fwd, base_decode) = match map_fn {
                 Some(cb) => (
@@ -244,7 +259,7 @@ fn build_export_param_plan<'a>(
             )
         }
         PropShape::Required(ty) => {
-            let (field_ty, wrap_fn) = export_callback_field(ty, false);
+            let (field_ty, wrap_fn) = export_callback_field(ty, false, arg_names);
             let raw_decode = decode(&field_ty);
             let (fwd_expr, decode_expr) = match wrap_fn {
                 Some(cb) => (
@@ -541,7 +556,7 @@ fn emit_export_mires_wrapper(
                                 &[#(#declared_js_keys),*],
                             )
                         } else {
-                            ::mires_react::__private::RestProps::new()
+                            ::mires_react::__private::empty_rest_props()
                         };
                     }
                 }

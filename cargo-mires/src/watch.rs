@@ -72,6 +72,8 @@ struct WatchState {
     canonical_ignores: Vec<PathBuf>,
     bindgen_inputs: BTreeSet<PathBuf>,
     canonical_bindgen_inputs: BTreeSet<PathBuf>,
+    tsconfig_files: BTreeSet<PathBuf>,
+    local_assets: BTreeSet<PathBuf>,
 }
 
 impl WatchState {
@@ -88,21 +90,52 @@ impl WatchState {
             opts.cargo.package.as_deref(),
             cwd.as_deref(),
         );
-        Self::new(
+        let mut tsconfig_files = BTreeSet::new();
+        for dir in [
+            Some(ctx.package.manifest_dir.as_path()),
+            ctx.js_dir.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            tsconfig_files.insert(dir.join("tsconfig.json"));
+            tsconfig_files.insert(dir.join("tsconfig.app.json"));
+        }
+        Self::new_with_extras(
             ctx.workspace_root.clone(),
             ctx.package.manifest_path.clone(),
             &roots,
             &ignore_dirs,
             bindgen_inputs,
+            tsconfig_files,
         )
     }
 
+    #[cfg(test)]
     fn new(
         workspace_root: PathBuf,
         manifest_path: PathBuf,
         roots: &[PathBuf],
         ignore_dirs: &[PathBuf],
         bindgen_inputs: BTreeSet<PathBuf>,
+    ) -> Self {
+        Self::new_with_extras(
+            workspace_root,
+            manifest_path,
+            roots,
+            ignore_dirs,
+            bindgen_inputs,
+            BTreeSet::new(),
+        )
+    }
+
+    fn new_with_extras(
+        workspace_root: PathBuf,
+        manifest_path: PathBuf,
+        roots: &[PathBuf],
+        ignore_dirs: &[PathBuf],
+        bindgen_inputs: BTreeSet<PathBuf>,
+        tsconfig_files: BTreeSet<PathBuf>,
     ) -> Self {
         let canonical_roots = roots
             .iter()
@@ -126,7 +159,13 @@ impl WatchState {
             canonical_ignores,
             bindgen_inputs,
             canonical_bindgen_inputs,
+            tsconfig_files,
+            local_assets: BTreeSet::new(),
         }
+    }
+
+    fn set_local_assets(&mut self, assets: impl IntoIterator<Item = PathBuf>) {
+        self.local_assets = assets.into_iter().collect();
     }
 
     fn snapshot(&self) -> Snapshot {
@@ -134,15 +173,22 @@ impl WatchState {
         for (root, canon_root) in &self.roots {
             scan_dir_iterative(root, canon_root, &self.canonical_ignores, &mut snapshot);
         }
-        for input in &self.bindgen_inputs {
-            if let Ok(meta) = fs::metadata(input) {
-                snapshot.insert(
-                    input.clone(),
-                    FileStamp {
-                        len: meta.len(),
-                        modified: meta.modified().ok(),
-                    },
-                );
+        for path in self
+            .bindgen_inputs
+            .iter()
+            .chain(&self.tsconfig_files)
+            .chain(&self.local_assets)
+        {
+            if let Ok(meta) = fs::metadata(path) {
+                if meta.is_file() {
+                    snapshot.insert(
+                        path.clone(),
+                        FileStamp {
+                            len: meta.len(),
+                            modified: meta.modified().ok(),
+                        },
+                    );
+                }
             }
         }
         snapshot
@@ -166,7 +212,10 @@ pub fn run(opts: &BuildCliOptions) -> Result<()> {
     let mut daemon = start_watch_daemon(opts, &ctx.target_directory);
 
     let mut last_snapshot = watch_state.snapshot();
-    run_once(opts);
+    if let Some(local_assets) = run_once(opts) {
+        watch_state.set_local_assets(local_assets);
+        last_snapshot = watch_state.snapshot();
+    }
     if watch_state.bindgen_inputs.is_empty() {
         eprintln!(
             "watching for changes in Rust sources, crate assets, and Cargo manifests (Ctrl-C to stop)..."
@@ -193,7 +242,9 @@ pub fn run(opts: &BuildCliOptions) -> Result<()> {
         if manifest_changed {
             match metadata::load_package_context(opts) {
                 Ok(reloaded) => {
+                    let prev_local_assets = std::mem::take(&mut watch_state.local_assets);
                     watch_state = WatchState::from_context(&reloaded, opts);
+                    watch_state.local_assets = prev_local_assets;
                     last_snapshot = watch_state.snapshot();
                 }
                 Err(err) => {
@@ -250,7 +301,10 @@ pub fn run(opts: &BuildCliOptions) -> Result<()> {
         if let Some(guard) = daemon.as_mut() {
             guard.restart_if_exited(opts.compile.verbose);
         }
-        run_once(opts);
+        if let Some(local_assets) = run_once(opts) {
+            watch_state.set_local_assets(local_assets);
+            last_snapshot = watch_state.snapshot();
+        }
     }
 }
 
@@ -570,9 +624,13 @@ fn send_daemon_shutdown(socket_path: &Path) -> bool {
     true
 }
 
-fn run_once(opts: &BuildCliOptions) {
-    if let Err(err) = build_cmd::run_build(opts) {
-        eprintln!("error: {err}");
+fn run_once(opts: &BuildCliOptions) -> Option<Vec<PathBuf>> {
+    match build_cmd::run_build_returning_local_assets(opts) {
+        Ok(local_assets) => Some(local_assets),
+        Err(err) => {
+            eprintln!("error: {err}");
+            None
+        }
     }
 }
 
@@ -663,20 +721,24 @@ fn is_ignored_dir(dir: &Path, canon_dir: &Path, canon_ignores: &[PathBuf]) -> bo
 }
 
 const WATCHED_ASSET_EXTS: &[&str] = &[
-    "js", "mjs", "cjs", "css", "html", "htm", "svg", "json", "txt", "toml", "sql", "wgsl", "glsl",
-    "xml", "yml", "yaml", "csv",
+    "js", "mjs", "cjs", "jsx", "ts", "tsx", "mts", "cts", "css", "html", "htm", "svg", "json",
+    "txt", "toml", "sql", "wgsl", "glsl", "xml", "yml", "yaml", "csv",
 ];
 
 fn is_watched_file(path: &Path) -> bool {
     let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
-    if file_name == "Cargo.toml" || file_name == "Cargo.lock" {
+    if matches!(
+        file_name,
+        "Cargo.toml" | "Cargo.lock" | "tsconfig.json" | "tsconfig.app.json"
+    ) {
         return true;
     }
     if file_name == "mires-env.d.ts"
         || file_name.ends_with(".d.ts")
         || file_name.ends_with(".d.mts")
+        || file_name.ends_with(".d.cts")
     {
         return false;
     }
@@ -1005,6 +1067,98 @@ package = "dep-lib"
             !state.has_bindgen_input_change(&changed_rs),
             "Rust-only edit must not trigger bindgen --sync: {changed_rs:?}"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn watch_tracks_ts_tsx_jsx_tsconfig_and_published_local_assets() {
+        let root = unique_temp_dir("ts-tsx-local-assets");
+        let crate_dir = root.join("crate");
+        let src_dir = crate_dir.join("src");
+        let web_dir = root.join("web");
+        let components_dir = web_dir.join("components");
+        fs::create_dir_all(&src_dir).expect("mkdir src");
+        fs::create_dir_all(&components_dir).expect("mkdir web/components");
+
+        let f_ts = src_dir.join("util.ts");
+        let f_tsx = src_dir.join("Button.tsx");
+        let f_mts = src_dir.join("mod.mts");
+        let f_cts = src_dir.join("cjs.cts");
+        let f_jsx = src_dir.join("Legacy.jsx");
+        let f_dts = src_dir.join("types.d.ts");
+        let f_dmts = src_dir.join("types.d.mts");
+        let f_dcts = src_dir.join("types.d.cts");
+        let crate_tsconfig = crate_dir.join("tsconfig.json");
+        let web_tsconfig_app = web_dir.join("tsconfig.app.json");
+        let external_helper = components_dir.join("Card.tsx");
+
+        for p in [
+            &f_ts,
+            &f_tsx,
+            &f_mts,
+            &f_cts,
+            &f_jsx,
+            &f_dts,
+            &f_dmts,
+            &f_dcts,
+            &crate_tsconfig,
+            &web_tsconfig_app,
+            &external_helper,
+        ] {
+            fs::write(p, "// v1\n").expect("write watched file");
+        }
+
+        let tsconfig_files = BTreeSet::from([
+            crate_tsconfig.clone(),
+            crate_dir.join("tsconfig.app.json"),
+            web_dir.join("tsconfig.json"),
+            web_tsconfig_app.clone(),
+        ]);
+        let mut state = WatchState::new_with_extras(
+            crate_dir.clone(),
+            crate_dir.join("Cargo.toml"),
+            std::slice::from_ref(&crate_dir),
+            &[],
+            BTreeSet::new(),
+            tsconfig_files,
+        );
+        state.set_local_assets(vec![external_helper.clone()]);
+
+        let snap1 = state.snapshot();
+        for tracked in [
+            &f_ts,
+            &f_tsx,
+            &f_mts,
+            &f_cts,
+            &f_jsx,
+            &crate_tsconfig,
+            &web_tsconfig_app,
+            &external_helper,
+        ] {
+            assert!(
+                snap1.contains_key(tracked),
+                "expected `{}` to be watched in snapshot",
+                tracked.display()
+            );
+        }
+        for ignored in [&f_dts, &f_dmts, &f_dcts] {
+            assert!(
+                !snap1.contains_key(ignored),
+                "declaration file `{}` must remain ignored",
+                ignored.display()
+            );
+        }
+
+        // Edits to `.tsx`, `tsconfig.app.json`, and external `local_assets` helper trigger diffs.
+        fs::write(&f_tsx, "// v2 updated tsx\n").unwrap();
+        fs::write(&web_tsconfig_app, "{\"compilerOptions\":{}}\n").unwrap();
+        fs::write(&external_helper, "// v2 updated external helper\n").unwrap();
+        let snap2 = state.snapshot();
+        let changed = diff_snapshots(&snap1, &snap2);
+        assert!(changed.contains(&f_tsx), "{changed:?}");
+        assert!(changed.contains(&web_tsconfig_app), "{changed:?}");
+        assert!(changed.contains(&external_helper), "{changed:?}");
 
         let _ = fs::remove_dir_all(&root);
     }

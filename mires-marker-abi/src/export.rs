@@ -20,6 +20,22 @@ pub const EXPORT_UNCHECKED_CHUNK_PREFIX: &str = "mires.export.unchecked.v1.chunk
 /// Prefix for raw (`#[js_export(raw)]`) items that declare an automatic code-split chunk.
 pub const RAW_CHUNK_PREFIX: &str = "mires.chunk.v1.";
 
+/// `link_section` emitted by `#[js_export(raw, client)]` when no explicit chunk is set.
+pub const RAW_CLIENT_SECTION: &str = "mires.client.v1";
+
+/// Trailing suffix appended to `#[js_export]` `link_section` literals to mark an export as
+/// client-only (`#[js_export(client)]`) for automatic RSC client/server boundary splitting.
+///
+/// Unambiguous with every valid [`ChunkName`] because `.` is forbidden inside chunk names.
+pub const EXPORT_CLIENT_SUFFIX: &str = ".client";
+
+/// Marker stored inside `mires_object::Linkage::Exported { chunk }` to carry `#[js_export(client)]`
+/// without altering the object wire format.
+///
+/// Either stored verbatim (`".client"`) when no explicit chunk is declared, or appended as a
+/// suffix (`"<chunk>.client"`) when combined with `#[js_export(chunk = "...")]`.
+pub const LINKAGE_CLIENT_MARKER: &str = ".client";
+
 /// Internal `link_section` emitted for the return-marshaling helper of `#[js_export] async fn`.
 pub const EXPORT_OUT_SECTION: &str = "mires.export.out.v1";
 
@@ -725,14 +741,21 @@ impl fmt::Display for ChunkName {
 
 /// Decoded meaning of a `#[js_export]` `link_section`.
 ///
-/// Every variant is encodable: a raw export with no chunk emits no `link_section`, so the
-/// unencodable `{ marshal: false, chunk: None }` state is unrepresentable.
+/// Every variant is encodable: a raw non-client export with no chunk emits no `link_section`, so
+/// the unencodable `{ marshal: false, client: false, chunk: None }` state is unrepresentable.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ExportSection {
     /// Marshaled export with no code-split chunk (`mires.export.v1`).
     MarshalOnly,
     /// Marshaled export with boundary validation explicitly disabled (`mires.export.unchecked.v1`).
     MarshalUnchecked,
+    /// Marshaled client-pinned export with no code-split chunk (`mires.export.v1.client`).
+    MarshalClient,
+    /// Marshaled client-pinned export with boundary validation explicitly disabled
+    /// (`mires.export.unchecked.v1.client`).
+    MarshalUncheckedClient,
+    /// Raw client-pinned export with no code-split chunk (`mires.client.v1`).
+    RawClient,
     /// Code-split chunk entry, optionally wrapped with JS↔Rust boundary marshaling.
     Chunk {
         /// Validated chunk name.
@@ -745,6 +768,18 @@ pub enum ExportSection {
         /// Validated chunk name.
         name: ChunkName,
     },
+    /// Code-split client-pinned chunk entry, optionally wrapped with JS↔Rust boundary marshaling.
+    ChunkClient {
+        /// Validated chunk name.
+        name: ChunkName,
+        /// Whether JS↔Rust boundary marshaling wraps this export.
+        marshal: bool,
+    },
+    /// Code-split client-pinned marshaled chunk entry with boundary validation explicitly disabled.
+    ChunkUncheckedClient {
+        /// Validated chunk name.
+        name: ChunkName,
+    },
 }
 
 impl ExportSection {
@@ -752,7 +787,7 @@ impl ExportSection {
     /// no chunk).
     #[must_use]
     pub fn from_parts(marshal: bool, chunk: Option<ChunkName>) -> Option<Self> {
-        Self::from_parts_checked(marshal, false, chunk)
+        Self::from_parts_with_client(marshal, false, false, chunk)
     }
 
     /// Builds an [`ExportSection`] taking an explicit `unchecked` opt-out flag (`None` for raw
@@ -763,12 +798,29 @@ impl ExportSection {
         unchecked: bool,
         chunk: Option<ChunkName>,
     ) -> Option<Self> {
-        match (marshal, unchecked, chunk) {
-            (true, false, None) => Some(Self::MarshalOnly),
-            (true, true, None) => Some(Self::MarshalUnchecked),
-            (true, true, Some(name)) => Some(Self::ChunkUnchecked { name }),
-            (marshal, _, Some(name)) => Some(Self::Chunk { name, marshal }),
-            (false, _, None) => None,
+        Self::from_parts_with_client(marshal, unchecked, false, chunk)
+    }
+
+    /// Builds an [`ExportSection`] taking explicit `unchecked` and `client` flags (`None` for raw
+    /// non-client exports with no chunk).
+    #[must_use]
+    pub fn from_parts_with_client(
+        marshal: bool,
+        unchecked: bool,
+        client: bool,
+        chunk: Option<ChunkName>,
+    ) -> Option<Self> {
+        match (marshal, unchecked, client, chunk) {
+            (true, false, false, None) => Some(Self::MarshalOnly),
+            (true, true, false, None) => Some(Self::MarshalUnchecked),
+            (true, false, true, None) => Some(Self::MarshalClient),
+            (true, true, true, None) => Some(Self::MarshalUncheckedClient),
+            (false, _, true, None) => Some(Self::RawClient),
+            (true, true, false, Some(name)) => Some(Self::ChunkUnchecked { name }),
+            (true, true, true, Some(name)) => Some(Self::ChunkUncheckedClient { name }),
+            (marshal, _, false, Some(name)) => Some(Self::Chunk { name, marshal }),
+            (marshal, _, true, Some(name)) => Some(Self::ChunkClient { name, marshal }),
+            (false, _, false, None) => None,
         }
     }
 
@@ -776,8 +828,14 @@ impl ExportSection {
     #[must_use]
     pub const fn is_marshaled(&self) -> bool {
         match self {
-            Self::MarshalOnly | Self::MarshalUnchecked | Self::ChunkUnchecked { .. } => true,
-            Self::Chunk { marshal, .. } => *marshal,
+            Self::MarshalOnly
+            | Self::MarshalUnchecked
+            | Self::MarshalClient
+            | Self::MarshalUncheckedClient
+            | Self::ChunkUnchecked { .. }
+            | Self::ChunkUncheckedClient { .. } => true,
+            Self::RawClient => false,
+            Self::Chunk { marshal, .. } | Self::ChunkClient { marshal, .. } => *marshal,
         }
     }
 
@@ -785,15 +843,42 @@ impl ExportSection {
     /// (`#[js_export(unchecked)]`).
     #[must_use]
     pub const fn is_unchecked(&self) -> bool {
-        matches!(self, Self::MarshalUnchecked | Self::ChunkUnchecked { .. })
+        matches!(
+            self,
+            Self::MarshalUnchecked
+                | Self::MarshalUncheckedClient
+                | Self::ChunkUnchecked { .. }
+                | Self::ChunkUncheckedClient { .. }
+        )
+    }
+
+    /// Whether this export is explicitly pinned as a React Client Component boundary export
+    /// (`#[js_export(client)]`).
+    #[must_use]
+    pub const fn is_client(&self) -> bool {
+        matches!(
+            self,
+            Self::MarshalClient
+                | Self::MarshalUncheckedClient
+                | Self::RawClient
+                | Self::ChunkClient { .. }
+                | Self::ChunkUncheckedClient { .. }
+        )
     }
 
     /// Borrows the declared chunk name, if any.
     #[must_use]
     pub const fn chunk(&self) -> Option<&ChunkName> {
         match self {
-            Self::MarshalOnly | Self::MarshalUnchecked => None,
-            Self::Chunk { name, .. } | Self::ChunkUnchecked { name } => Some(name),
+            Self::MarshalOnly
+            | Self::MarshalUnchecked
+            | Self::MarshalClient
+            | Self::MarshalUncheckedClient
+            | Self::RawClient => None,
+            Self::Chunk { name, .. }
+            | Self::ChunkUnchecked { name }
+            | Self::ChunkClient { name, .. }
+            | Self::ChunkUncheckedClient { name } => Some(name),
         }
     }
 
@@ -801,9 +886,22 @@ impl ExportSection {
     #[must_use]
     pub fn into_chunk(self) -> Option<ChunkName> {
         match self {
-            Self::MarshalOnly | Self::MarshalUnchecked => None,
-            Self::Chunk { name, .. } | Self::ChunkUnchecked { name } => Some(name),
+            Self::MarshalOnly
+            | Self::MarshalUnchecked
+            | Self::MarshalClient
+            | Self::MarshalUncheckedClient
+            | Self::RawClient => None,
+            Self::Chunk { name, .. }
+            | Self::ChunkUnchecked { name }
+            | Self::ChunkClient { name, .. }
+            | Self::ChunkUncheckedClient { name } => Some(name),
         }
+    }
+
+    /// Encodes the chunk and client boundary target for `mires_object::Linkage::Exported`.
+    #[must_use]
+    pub fn encode_linkage_target(&self) -> Option<String> {
+        encode_linkage_chunk_meta(self.chunk(), self.is_client())
     }
 
     /// Encodes this section into its canonical `link_section` wire literal.
@@ -812,6 +910,11 @@ impl ExportSection {
         match self {
             Self::MarshalOnly => EXPORT_MARSHAL_SECTION.to_owned(),
             Self::MarshalUnchecked => EXPORT_UNCHECKED_SECTION.to_owned(),
+            Self::MarshalClient => format!("{EXPORT_MARSHAL_SECTION}{EXPORT_CLIENT_SUFFIX}"),
+            Self::MarshalUncheckedClient => {
+                format!("{EXPORT_UNCHECKED_SECTION}{EXPORT_CLIENT_SUFFIX}")
+            }
+            Self::RawClient => RAW_CLIENT_SECTION.to_owned(),
             Self::Chunk {
                 name,
                 marshal: true,
@@ -821,7 +924,64 @@ impl ExportSection {
                 marshal: false,
             } => format!("{RAW_CHUNK_PREFIX}{name}"),
             Self::ChunkUnchecked { name } => format!("{EXPORT_UNCHECKED_CHUNK_PREFIX}{name}"),
+            Self::ChunkClient {
+                name,
+                marshal: true,
+            } => format!("{EXPORT_CHUNK_PREFIX}{name}{EXPORT_CLIENT_SUFFIX}"),
+            Self::ChunkClient {
+                name,
+                marshal: false,
+            } => format!("{RAW_CHUNK_PREFIX}{name}{EXPORT_CLIENT_SUFFIX}"),
+            Self::ChunkUncheckedClient { name } => {
+                format!("{EXPORT_UNCHECKED_CHUNK_PREFIX}{name}{EXPORT_CLIENT_SUFFIX}")
+            }
         }
+    }
+}
+
+/// Decoded chunk name and `#[js_export(client)]` flag carried in `Linkage::Exported { chunk }`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LinkageChunkMeta<'a> {
+    /// Declared manual code-split chunk name, if any.
+    pub chunk: Option<&'a str>,
+    /// Whether the export carried `#[js_export(client)]`.
+    pub is_client: bool,
+}
+
+/// Encodes an optional chunk name and `is_client` flag into the wire string stored in
+/// `Linkage::Exported { chunk }`.
+#[must_use]
+pub fn encode_linkage_chunk_meta(chunk: Option<&ChunkName>, is_client: bool) -> Option<String> {
+    match (chunk, is_client) {
+        (None, false) => None,
+        (Some(name), false) => Some(name.as_str().to_owned()),
+        (None, true) => Some(LINKAGE_CLIENT_MARKER.to_owned()),
+        (Some(name), true) => Some(format!("{name}{LINKAGE_CLIENT_MARKER}")),
+    }
+}
+
+/// Decodes the raw `Linkage::Exported { chunk }` string into its typed chunk name and
+/// `#[js_export(client)]` flag.
+#[must_use]
+pub fn decode_linkage_chunk_meta(raw: Option<&str>) -> LinkageChunkMeta<'_> {
+    let Some(raw) = raw else {
+        return LinkageChunkMeta::default();
+    };
+    if raw == LINKAGE_CLIENT_MARKER {
+        return LinkageChunkMeta {
+            chunk: None,
+            is_client: true,
+        };
+    }
+    if let Some(chunk) = raw.strip_suffix(LINKAGE_CLIENT_MARKER) {
+        return LinkageChunkMeta {
+            chunk: (!chunk.is_empty()).then_some(chunk),
+            is_client: true,
+        };
+    }
+    LinkageChunkMeta {
+        chunk: (!raw.is_empty()).then_some(raw),
+        is_client: false,
     }
 }
 
@@ -840,28 +1000,61 @@ pub fn encode_export_section(section: &ExportSection) -> String {
 /// Decodes a `#[js_export]` `link_section` emitted by [`encode_export_section`].
 #[must_use]
 pub fn parse_export_section(section: &str) -> Option<ExportSection> {
-    if section == EXPORT_MARSHAL_SECTION {
-        return Some(ExportSection::MarshalOnly);
+    if section == RAW_CLIENT_SECTION {
+        return Some(ExportSection::RawClient);
     }
-    if section == EXPORT_UNCHECKED_SECTION {
-        return Some(ExportSection::MarshalUnchecked);
-    }
-    if let Some(rest) = section.strip_prefix(EXPORT_UNCHECKED_CHUNK_PREFIX) {
-        let name = ChunkName::parse(rest).ok()?;
-        return Some(ExportSection::ChunkUnchecked { name });
-    }
-    if let Some(rest) = section.strip_prefix(EXPORT_CHUNK_PREFIX) {
-        let name = ChunkName::parse(rest).ok()?;
-        return Some(ExportSection::Chunk {
-            name,
-            marshal: true,
+    let (base, is_client) = match section.strip_suffix(EXPORT_CLIENT_SUFFIX) {
+        Some(base) => (base, true),
+        None => (section, false),
+    };
+    if base == EXPORT_MARSHAL_SECTION {
+        return Some(if is_client {
+            ExportSection::MarshalClient
+        } else {
+            ExportSection::MarshalOnly
         });
     }
-    if let Some(rest) = section.strip_prefix(RAW_CHUNK_PREFIX) {
+    if base == EXPORT_UNCHECKED_SECTION {
+        return Some(if is_client {
+            ExportSection::MarshalUncheckedClient
+        } else {
+            ExportSection::MarshalUnchecked
+        });
+    }
+    if let Some(rest) = base.strip_prefix(EXPORT_UNCHECKED_CHUNK_PREFIX) {
         let name = ChunkName::parse(rest).ok()?;
-        return Some(ExportSection::Chunk {
-            name,
-            marshal: false,
+        return Some(if is_client {
+            ExportSection::ChunkUncheckedClient { name }
+        } else {
+            ExportSection::ChunkUnchecked { name }
+        });
+    }
+    if let Some(rest) = base.strip_prefix(EXPORT_CHUNK_PREFIX) {
+        let name = ChunkName::parse(rest).ok()?;
+        return Some(if is_client {
+            ExportSection::ChunkClient {
+                name,
+                marshal: true,
+            }
+        } else {
+            ExportSection::Chunk {
+                name,
+                marshal: true,
+            }
+        });
+    }
+    if let Some(rest) = base.strip_prefix(RAW_CHUNK_PREFIX) {
+        let name = ChunkName::parse(rest).ok()?;
+        return Some(if is_client {
+            ExportSection::ChunkClient {
+                name,
+                marshal: false,
+            }
+        } else {
+            ExportSection::Chunk {
+                name,
+                marshal: false,
+            }
         });
     }
     None
@@ -1722,8 +1915,53 @@ mod tests {
             let encoded = encode_export_section(&section);
             assert_eq!(parse_export_section(&encoded), Some(section.clone()));
             assert_eq!(section.is_marshaled(), marshal);
+            assert!(!section.is_client());
             assert_eq!(section.chunk().map(ChunkName::as_str), Some("counter-1"));
         }
+
+        // Client-pinned export sections and linkage target encoding round-trip cleanly.
+        for (marshal, unchecked, client, chunk) in [
+            (true, false, true, None),
+            (true, true, true, None),
+            (false, false, true, None),
+            (true, false, true, Some(chunk_name.clone())),
+            (true, true, true, Some(chunk_name.clone())),
+            (false, false, true, Some(chunk_name)),
+        ] {
+            let section =
+                ExportSection::from_parts_with_client(marshal, unchecked, client, chunk.clone())
+                    .expect("client export section");
+            let encoded = section.encode();
+            assert_eq!(parse_export_section(&encoded), Some(section.clone()));
+            assert_eq!(section.is_marshaled(), marshal);
+            assert_eq!(section.is_unchecked(), unchecked);
+            assert!(section.is_client());
+            assert_eq!(section.chunk(), chunk.as_ref());
+
+            let linkage_target = section.encode_linkage_target();
+            let decoded = decode_linkage_chunk_meta(linkage_target.as_deref());
+            assert_eq!(
+                decoded,
+                LinkageChunkMeta {
+                    chunk: chunk.as_ref().map(ChunkName::as_str),
+                    is_client: true,
+                }
+            );
+        }
+        assert_eq!(
+            decode_linkage_chunk_meta(Some("modal")),
+            LinkageChunkMeta {
+                chunk: Some("modal"),
+                is_client: false,
+            }
+        );
+        assert_eq!(
+            decode_linkage_chunk_meta(None),
+            LinkageChunkMeta {
+                chunk: None,
+                is_client: false,
+            }
+        );
     }
 
     #[test]
@@ -1749,9 +1987,15 @@ mod tests {
 
         assert_eq!(parse_export_section("mires.export.v1.chunk."), None);
         assert_eq!(parse_export_section("mires.export.v1.chunk.a.b"), None);
+        assert_eq!(parse_export_section("mires.export.v1.chunk..client"), None);
+        assert_eq!(
+            parse_export_section("mires.export.v1.chunk.a.b.client"),
+            None
+        );
         assert_eq!(parse_export_section("mires.chunk.v1."), None);
         assert_eq!(parse_export_section("mires.chunk.v1.shared.foo"), None);
         assert_eq!(parse_export_section("mires.export.out.v1"), None);
+        assert_eq!(parse_export_section("mires.export.out.v1.client"), None);
     }
 
     #[test]

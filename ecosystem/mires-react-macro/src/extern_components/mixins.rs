@@ -3,12 +3,20 @@
 use std::collections::BTreeSet;
 
 use proc_macro2::{Span, TokenStream};
-use quote::{format_ident, quote};
+use quote::quote;
 use syn::Ident;
 
 use crate::props_common::PropsMixin;
 
-use super::setters::{emit_optional_setter, OptionalSetterKind, OptionalStoreTarget};
+use super::setters::{
+    emit_optional_setter, OptionalSetterKind, OptionalSetterTriplet, OptionalStoreTarget,
+};
+
+pub(crate) struct MixinPropMethods {
+    pub(crate) main: Vec<TokenStream>,
+    pub(crate) lit: Vec<TokenStream>,
+    pub(crate) closure: Vec<TokenStream>,
+}
 
 #[derive(Clone, Copy)]
 enum MixinPropKind {
@@ -592,9 +600,14 @@ pub(crate) fn emit_mixin_prop_methods(
     mixins: &[PropsMixin],
     seen_rust_names: &mut BTreeSet<String>,
     seen_js_keys: &mut BTreeSet<String>,
-) -> Vec<TokenStream> {
+    builder_ty: &TokenStream,
+) -> MixinPropMethods {
     if mixins.is_empty() {
-        return Vec::new();
+        return MixinPropMethods {
+            main: Vec::new(),
+            lit: Vec::new(),
+            closure: Vec::new(),
+        };
     }
     let mut specs: Vec<&MixinPropSpec> = Vec::new();
     let mut include_children = false;
@@ -649,7 +662,9 @@ pub(crate) fn emit_mixin_prop_methods(
         specs.push(&CHILDREN_MIXIN_PROP);
     }
 
-    let mut out = Vec::new();
+    let mut main = Vec::new();
+    let mut lit = Vec::new();
+    let mut closure = Vec::new();
     for spec in specs {
         let is_alias = matches!(spec.rust_name, "class" | "node_ref");
         if seen_rust_names.contains(spec.rust_name) {
@@ -662,9 +677,12 @@ pub(crate) fn emit_mixin_prop_methods(
         if !is_alias {
             seen_js_keys.insert(spec.js_key.to_owned());
         }
-        out.push(emit_single_mixin_setter(spec));
+        let triplet = emit_single_mixin_setter(spec, builder_ty);
+        main.push(triplet.main);
+        lit.push(triplet.lit);
+        closure.push(triplet.closure);
     }
-    out
+    MixinPropMethods { main, lit, closure }
 }
 
 fn mixin_rust_ident(name: &str) -> Ident {
@@ -674,9 +692,11 @@ fn mixin_rust_ident(name: &str) -> Ident {
     }
 }
 
-fn emit_single_mixin_setter(spec: &MixinPropSpec) -> TokenStream {
+fn emit_single_mixin_setter(
+    spec: &MixinPropSpec,
+    builder_ty: &TokenStream,
+) -> OptionalSetterTriplet {
     let field_ident = mixin_rust_ident(spec.rust_name);
-    let lit_setter = format_ident!("__mires_lit_{}", spec.rust_name);
     let target = OptionalStoreTarget::MixinAttr {
         js_key: spec.js_key,
     };
@@ -711,10 +731,10 @@ fn emit_single_mixin_setter(spec: &MixinPropSpec) -> TokenStream {
             };
             OptionalSetterKind::Callback {
                 cb_ty: quote! { ::mires_react::__private::Callback<#ev_ty> },
+                payload_ty: ev_ty,
                 where_clause: quote! {},
-                emit_lit: false,
             }
         }
     };
-    emit_optional_setter(&field_ident, &lit_setter, &target, &kind)
+    emit_optional_setter(&field_ident, &target, &kind, builder_ty)
 }

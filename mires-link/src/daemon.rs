@@ -1217,6 +1217,12 @@ pub fn collect_forwarded_env() -> BTreeMap<String, String> {
     if let Some(val) = crate::env::read_rsc_split_raw() {
         env.insert(crate::env::ENV_RSC_SPLIT.to_owned(), val);
     }
+    if let Some(val) = crate::env::read_rsc_client_specifiers_raw() {
+        env.insert(crate::env::ENV_RSC_CLIENT_SPECIFIERS.to_owned(), val);
+    }
+    if let Some(val) = crate::env::read_rsc_local_dirs_raw() {
+        env.insert(crate::env::ENV_RSC_LOCAL_DIRS.to_owned(), val);
+    }
     env
 }
 
@@ -1450,6 +1456,14 @@ impl DaemonProcessor {
         let rsc_split = env
             .get(crate::env::ENV_RSC_SPLIT)
             .is_some_and(|raw| crate::env::parse_env_bool(raw) == Some(true));
+        let rsc_client_specifiers = env
+            .get(crate::env::ENV_RSC_CLIENT_SPECIFIERS)
+            .map(|raw| crate::env::parse_rsc_client_specifiers(raw))
+            .unwrap_or_default();
+        let rsc_local_dirs = env
+            .get(crate::env::ENV_RSC_LOCAL_DIRS)
+            .map(|raw| crate::env::parse_rsc_local_dirs(raw))
+            .unwrap_or_default();
         let _env_guard = ScopedEnvGuard::apply(env);
         let _strict_guard = crate::StrictZeroFailuresGuard::scoped(effective_strict);
         let errors = crate::link::run_with_options(
@@ -1458,6 +1472,8 @@ impl DaemonProcessor {
                 test_main: test_main_sym.as_deref(),
                 caches: Some(&self.caches),
                 rsc_split,
+                rsc_client_specifiers: &rsc_client_specifiers,
+                rsc_local_dirs: &rsc_local_dirs,
             },
         );
 
@@ -1724,6 +1740,24 @@ pub fn try_run_manifest_via_daemon(socket_path: &Path, args: &ManifestCliArgs) -
         env.insert(
             crate::env::ENV_RSC_SPLIT.to_owned(),
             if enabled { "1" } else { "0" }.to_owned(),
+        );
+    }
+    if !args.rsc_client_specifiers.is_empty() {
+        let mut merged = env
+            .get(crate::env::ENV_RSC_CLIENT_SPECIFIERS)
+            .map(|raw| crate::env::parse_rsc_client_specifiers(raw))
+            .unwrap_or_default();
+        merged.extend(
+            args.rsc_client_specifiers
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+        );
+        let joined: Vec<&str> = merged.iter().map(String::as_str).collect();
+        env.insert(
+            crate::env::ENV_RSC_CLIENT_SPECIFIERS.to_owned(),
+            joined.join("\n"),
         );
     }
 
@@ -2293,6 +2327,7 @@ mod tests {
             test_main: None,
             assert_zero_witness_failures: None,
             rsc_split: None,
+            rsc_client_specifiers: Vec::new(),
         };
         assert_eq!(
             try_run_manifest_via_daemon(&sock, &dummy_args),
@@ -2357,6 +2392,7 @@ mod tests {
             test_main: None,
             assert_zero_witness_failures: None,
             rsc_split: None,
+            rsc_client_specifiers: Vec::new(),
         };
         let attempt = try_run_manifest_via_daemon(&sock, &cli_args);
         assert_eq!(
@@ -2408,6 +2444,7 @@ mod tests {
                     test_main: None,
                     assert_zero_witness_failures: None,
                     rsc_split: None,
+                    rsc_client_specifiers: Vec::new(),
                 }
             ),
             DaemonAttempt::Fallback

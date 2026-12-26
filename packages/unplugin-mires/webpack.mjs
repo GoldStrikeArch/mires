@@ -381,7 +381,11 @@ export class MiresWebpackPlugin {
             }
             if (typeof issuer === "string" && issuer.length > 0) {
               const projectRoot = session.getProjectRoot();
-              if (projectRoot && session.shouldReanchorBareImport(request, issuer)) {
+              if (
+                projectRoot &&
+                session.shouldReanchorBareImport(request, issuer) &&
+                !session.canResolveBareInCrate(request, issuer)
+              ) {
                 resolveData.context = projectRoot;
               }
             }

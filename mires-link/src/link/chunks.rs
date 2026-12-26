@@ -3,10 +3,12 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
-use std::path::Path;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 
 use mires_jsast::artifact::{ArtifactManifest, ArtifactPath, Entry, EntryKind};
 use mires_marker_abi::block::Block;
+use mires_marker_abi::export::decode_linkage_chunk_meta;
 use mires_object::index_vec::{Idx, IndexVec};
 use mires_object::item::{LinkJir, SynthesizedItem};
 use mires_object::jir::interns::{BytesId, Interns, StrId};
@@ -89,6 +91,13 @@ pub(crate) struct RscClientSplit {
     pub(crate) reexports_default: bool,
 }
 
+/// Resolved per-link RSC client module specifier set carried from resolution into chunk planning.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct RscSplitContext {
+    /// Import specifiers explicitly marked or locally detected as `"use client"` modules.
+    pub(crate) client_specifiers: BTreeSet<String>,
+}
+
 /// Validated RSC client/server boundary mode for a [`LinkTarget::Split`] link.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum SplitRscMode {
@@ -96,14 +105,17 @@ pub(crate) enum SplitRscMode {
     Off,
     /// `--rsc-split` is active; primary stays plain (all Server/Universal or zero primary exports)
     /// while manual `EntryKind::Entry` client chunks receive `"use client";\n`.
-    ActivePlainPrimary,
+    ActivePlainPrimary(RscSplitContext),
     /// `--rsc-split` is active; every primary export is `Client` so primary emits
     /// `"use client";\n`, and manual `EntryKind::Entry` client chunks also receive `"use client";\n`.
-    ActiveClientPrimary,
+    ActiveClientPrimary(RscSplitContext),
     /// `--rsc-split` is active; mixed primary exports split into a barrel + synthesized
     /// `<crate>.client` boundary chunk, and manual `EntryKind::Entry` client chunks also receive
     /// `"use client";\n`.
-    ActiveMixedBarrel(RscClientSplit),
+    ActiveMixedBarrel {
+        split: RscClientSplit,
+        ctx: RscSplitContext,
+    },
 }
 
 impl SplitRscMode {
@@ -112,13 +124,22 @@ impl SplitRscMode {
     }
 
     const fn primary_use_client(&self) -> bool {
-        matches!(self, Self::ActiveClientPrimary)
+        matches!(self, Self::ActiveClientPrimary(_))
     }
 
     const fn rsc_client(&self) -> Option<&RscClientSplit> {
         match self {
-            Self::ActiveMixedBarrel(split) => Some(split),
-            Self::Off | Self::ActivePlainPrimary | Self::ActiveClientPrimary => None,
+            Self::ActiveMixedBarrel { split, .. } => Some(split),
+            Self::Off | Self::ActivePlainPrimary(_) | Self::ActiveClientPrimary(_) => None,
+        }
+    }
+
+    fn client_specifiers(&self) -> Option<&BTreeSet<String>> {
+        match self {
+            Self::Off => None,
+            Self::ActivePlainPrimary(ctx)
+            | Self::ActiveClientPrimary(ctx)
+            | Self::ActiveMixedBarrel { ctx, .. } => Some(&ctx.client_specifiers),
         }
     }
 }
@@ -250,11 +271,26 @@ impl<'a> ResolvedLinkConfig<'a> {
         output: Option<&'a Path>,
         test_main: Option<&str>,
     ) -> Option<Self> {
-        Self::resolve_with_rsc(dcx, opts, table, output, test_main, false, "")
+        let empty_specs = BTreeSet::new();
+        Self::resolve_with_rsc(
+            dcx,
+            opts,
+            table,
+            output,
+            test_main,
+            false,
+            "",
+            &empty_specs,
+            &[],
+        )
     }
 
     /// Resolves explicit, attribute-discovered, and (when `rsc_split` is `true` and an output path
     /// is available) automatic per-export RSC client/server boundary chunks.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "link target resolver coordinates explicit/discovered chunks, test-main override, and RSC client inputs"
+    )]
     pub(super) fn resolve_with_rsc(
         dcx: &Sink,
         opts: &Opts,
@@ -263,6 +299,8 @@ impl<'a> ResolvedLinkConfig<'a> {
         test_main: Option<&str>,
         rsc_split: bool,
         crate_name: &str,
+        rsc_client_specifiers: &BTreeSet<String>,
+        rsc_local_dirs: &[PathBuf],
     ) -> Option<Self> {
         if let Some(main_sym) = test_main {
             let mut effective = opts
@@ -306,7 +344,7 @@ impl<'a> ResolvedLinkConfig<'a> {
             let mut discovered: Vec<(&str, &str)> = table
                 .values()
                 .filter_map(|item| {
-                    let chunk = item.linkage.chunk()?;
+                    let chunk = decode_linkage_chunk_meta(item.linkage.chunk()).chunk?;
                     Some((chunk, export_name_of_link(item)))
                 })
                 .collect();
@@ -373,17 +411,31 @@ impl<'a> ResolvedLinkConfig<'a> {
             }
         }
 
-        let mut split_rsc_mode = if rsc_split {
-            SplitRscMode::ActivePlainPrimary
-        } else {
-            SplitRscMode::Off
-        };
+        let has_user_chunks = !chunks.is_empty();
+        let mut split_rsc_mode = SplitRscMode::Off;
         if rsc_split {
+            let resolved_client_specs = resolve_local_client_specifiers(
+                table,
+                output,
+                rsc_client_specifiers,
+                rsc_local_dirs,
+            );
+            let ctx = RscSplitContext {
+                client_specifiers: resolved_client_specs,
+            };
+            split_rsc_mode = SplitRscMode::ActivePlainPrimary(ctx.clone());
             if let Some(out_path) = output {
-                match plan_rsc_client_split(table, &chunks, crate_name, out_path) {
+                match plan_rsc_client_split(
+                    dcx,
+                    table,
+                    &chunks,
+                    crate_name,
+                    out_path,
+                    &ctx.client_specifiers,
+                ) {
                     PrimaryRscPlan::NoClientDirective => {}
                     PrimaryRscPlan::AllClient => {
-                        split_rsc_mode = SplitRscMode::ActiveClientPrimary;
+                        split_rsc_mode = SplitRscMode::ActiveClientPrimary(ctx);
                     }
                     PrimaryRscPlan::MixedSplit {
                         split,
@@ -402,7 +454,7 @@ impl<'a> ResolvedLinkConfig<'a> {
                                 entries: client_entries,
                             },
                         );
-                        split_rsc_mode = SplitRscMode::ActiveMixedBarrel(split);
+                        split_rsc_mode = SplitRscMode::ActiveMixedBarrel { split, ctx };
                     }
                 }
             }
@@ -433,7 +485,13 @@ impl<'a> ResolvedLinkConfig<'a> {
 
         let file_name = output.file_name().and_then(|name| name.to_str());
         let chunk_ext = effective.chunk_ext().js_ext();
-        let shared_name = effective.shared_chunk().as_str().to_owned();
+        let is_auto_rsc_split_only =
+            !has_user_chunks && matches!(split_rsc_mode, SplitRscMode::ActiveMixedBarrel { .. });
+        let shared_name = if is_auto_rsc_split_only && effective.shared_chunk() == "shared" {
+            rsc_shared_chunk_label(crate_name, output)
+        } else {
+            effective.shared_chunk().as_str().to_owned()
+        };
         let collides = chunks.keys().any(|chunk| {
             file_name == Some(format!("{chunk}.js").as_str())
                 || file_name == Some(format!("{chunk}.{chunk_ext}").as_str())
@@ -472,7 +530,11 @@ impl<'a> ResolvedLinkConfig<'a> {
 /// Whether attribute-discovered chunks are active for `opts` and `table`.
 pub(crate) fn has_discovered_chunks(opts: &Opts, table: &BTreeMap<JsName, LinkItem>) -> bool {
     !matches!(opts.discover_chunks(), DiscoverChunks::Off)
-        && table.values().any(|item| item.linkage.chunk().is_some())
+        && table.values().any(|item| {
+            decode_linkage_chunk_meta(item.linkage.chunk())
+                .chunk
+                .is_some()
+        })
 }
 
 /// Whether this link splits output into chunks (explicit `js-chunk` or attribute-discovered chunks).
@@ -617,7 +679,7 @@ impl<'a> ChunkPartition<'a> {
 /// Per-entry RSC reachability classification used to keep `shared.mjs` free of React-client
 /// imports and prevent server code from importing through a `"use client"` boundary.
 struct RscChunkIsolation<'a> {
-    react_client_tainted: BTreeSet<&'a JsName>,
+    react_client_tainted: HashSet<&'a str>,
     has_universal: bool,
     universal_reachable: HashSet<&'a str>,
     non_client_reachable: HashSet<&'a str>,
@@ -630,17 +692,20 @@ impl<'a> RscChunkIsolation<'a> {
         partition: &ChunkPartition<'a>,
         primary_id: ChunkId,
         rsc_client_id: Option<ChunkId>,
-        rsc_split: bool,
+        rsc_mode: &SplitRscMode,
         extra_roots: &BTreeSet<&str>,
     ) -> Self {
-        let react_client_tainted = collect_react_client_tainted(table);
+        let rsc_split = rsc_mode.is_active();
+        let empty_specs = BTreeSet::new();
+        let client_specifiers = rsc_mode.client_specifiers().unwrap_or(&empty_specs);
+        let taint = RscTaintAnalysis::compute(table, client_specifiers, false);
         let mut has_universal = false;
         let mut universal_reachable: HashSet<&'a str> = HashSet::new();
         let mut non_client_reachable: HashSet<&'a str> = HashSet::new();
         let mut client_entry_chunks: BTreeSet<ChunkId> = BTreeSet::new();
-        if !rsc_split && rsc_client_id.is_none() && react_client_tainted.is_empty() {
+        if !rsc_split && rsc_client_id.is_none() && taint.client_tainted.is_empty() {
             return Self {
-                react_client_tainted,
+                react_client_tainted: taint.client_tainted,
                 has_universal,
                 universal_reachable,
                 non_client_reachable,
@@ -648,7 +713,7 @@ impl<'a> RscChunkIsolation<'a> {
             };
         }
 
-        let mut detector = ReactElementDetector::default();
+        let mut universal_roots: Vec<JsName> = Vec::new();
         for (id, entry) in partition.entries.iter_enumerated() {
             if id == primary_id {
                 let mut grouped_exports: BTreeMap<LogicalPrimaryExport, Vec<JsName>> =
@@ -667,24 +732,22 @@ impl<'a> RscChunkIsolation<'a> {
                 }
                 let mut primary_has_non_client = false;
                 for items in grouped_exports.into_values() {
-                    let (root_reach, _) = reach_from(table, &items);
-                    let kind = classify_reachable_rsc_kind(table, &root_reach, &mut detector);
+                    let kind = taint.classify_names(&items);
                     if kind == RscExportKind::Universal {
                         has_universal = true;
-                        insert_table_keys(table, &root_reach, &mut universal_reachable);
+                        universal_roots.extend(items);
                     }
                     if kind != RscExportKind::Client {
                         primary_has_non_client = true;
                     }
                 }
                 for root in ungrouped_roots {
-                    let (root_reach, _) = reach_from(table, std::slice::from_ref(&root));
-                    let kind = classify_reachable_rsc_kind(table, &root_reach, &mut detector);
+                    let kind = taint.classify_name(&root);
                     if kind == RscExportKind::Universal {
                         if extra_roots.contains(root.as_str()) {
                             has_universal = true;
                         }
-                        insert_table_keys(table, &root_reach, &mut universal_reachable);
+                        universal_roots.push(root);
                     }
                     if kind != RscExportKind::Client {
                         primary_has_non_client = true;
@@ -696,10 +759,10 @@ impl<'a> RscChunkIsolation<'a> {
             } else if rsc_client_id == Some(id) {
                 // Synthesized `"use client"` boundary chunk: client-only by construction.
             } else {
-                match classify_reachable_rsc_kind(table, &entry.plan.reachable, &mut detector) {
+                match taint.classify_refs(&entry.plan.roots) {
                     RscExportKind::Universal => {
                         has_universal = true;
-                        insert_table_keys(table, &entry.plan.reachable, &mut universal_reachable);
+                        universal_roots.extend(entry.plan.roots.iter().copied().cloned());
                         insert_table_keys(table, &entry.plan.reachable, &mut non_client_reachable);
                     }
                     RscExportKind::Server => {
@@ -714,8 +777,13 @@ impl<'a> RscChunkIsolation<'a> {
             }
         }
 
+        if !universal_roots.is_empty() {
+            let (u_reach, _) = reach_from(table, &universal_roots);
+            insert_table_keys(table, &u_reach, &mut universal_reachable);
+        }
+
         Self {
-            react_client_tainted,
+            react_client_tainted: taint.client_tainted,
             has_universal,
             universal_reachable,
             non_client_reachable,
@@ -742,7 +810,7 @@ impl<'a> RscChunkIsolation<'a> {
         }
         for (&name, at) in owner {
             if *at != ChunkOwner::Shared
-                || !self.react_client_tainted.contains(name)
+                || !self.react_client_tainted.contains(name.as_str())
                 || self.universal_reachable.contains(name.as_str())
             {
                 continue;
@@ -874,7 +942,7 @@ pub(super) fn plan_chunks(
         &partition,
         primary_id,
         rsc_client_id,
-        rsc_mode.is_active(),
+        rsc_mode,
         &extra_roots,
     );
 
@@ -1619,56 +1687,352 @@ fn logical_primary_export(item: &LinkItem) -> LogicalPrimaryExport {
     }
 }
 
-fn classify_reachable_rsc_kind<'a>(
-    table: &'a BTreeMap<JsName, LinkItem>,
-    reachable: &[JsName],
-    detector: &mut ReactElementDetector<'a>,
-) -> RscExportKind {
-    let mut reaches_server = false;
-    let mut reaches_client = false;
-    for name in reachable {
-        let Some((key, item)) = table.get_key_value(name) else {
-            continue;
-        };
-        if let Some(spec) = import_module_specifier(item) {
-            if is_react_server_specifier(&spec) {
-                reaches_server = true;
-                break;
-            }
-            if is_react_client_specifier(&spec) {
-                reaches_client = true;
-                continue;
-            }
-        }
-        if !reaches_client && detector.item_constructs_react_element(key, item) {
-            reaches_client = true;
+fn is_node_builtin_specifier(spec: &str) -> bool {
+    spec.starts_with("node:")
+}
+
+fn is_non_react_external_specifier(spec: &str, client_specifiers: &BTreeSet<String>) -> bool {
+    !spec.is_empty()
+        && !is_react_server_specifier(spec)
+        && !is_react_client_specifier(spec)
+        && !client_specifiers.contains(spec)
+        && !is_node_builtin_specifier(spec)
+}
+
+const LOCAL_JS_TS_RESOLVE_EXTS: &[&str] =
+    &[".tsx", ".ts", ".mts", ".cts", ".jsx", ".js", ".mjs", ".cjs"];
+
+fn resolve_local_module_file(base: &Path, spec: &str) -> Option<PathBuf> {
+    if spec.contains('\\') || spec.contains('\0') {
+        return None;
+    }
+    let mut candidate = base.to_path_buf();
+    for seg in spec.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => candidate.push(".."),
+            normal => candidate.push(normal),
         }
     }
-    if reaches_server {
-        RscExportKind::Server
-    } else if reaches_client {
-        RscExportKind::Client
+    if candidate.is_file() {
+        return Some(candidate);
+    }
+    if let Some(ext) = candidate.extension().and_then(|e| e.to_str()) {
+        let ts_fallbacks: &[&str] = match ext {
+            "js" => &["ts", "tsx"],
+            "jsx" => &["tsx", "ts"],
+            "mjs" => &["mts", "ts", "tsx"],
+            "cjs" => &["cts", "ts"],
+            _ => &[],
+        };
+        for fallback in ts_fallbacks {
+            let alt = candidate.with_extension(fallback);
+            if alt.is_file() {
+                return Some(alt);
+            }
+        }
+    }
+    for ext in LOCAL_JS_TS_RESOLVE_EXTS {
+        let mut os = candidate.as_os_str().to_os_string();
+        os.push(ext);
+        let with_ext = PathBuf::from(os);
+        if with_ext.is_file() {
+            return Some(with_ext);
+        }
+    }
+    if candidate.is_dir() {
+        for ext in LOCAL_JS_TS_RESOLVE_EXTS {
+            let idx = candidate.join(format!("index{ext}"));
+            if idx.is_file() {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+fn has_leading_use_client_directive(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = if bytes.starts_with(b"\xef\xbb\xbf") {
+        3
     } else {
-        RscExportKind::Universal
+        0
+    };
+    if i + 1 < len && bytes[i] == b'#' && bytes[i + 1] == b'!' {
+        while i < len && bytes[i] != b'\n' {
+            i += 1;
+        }
+    }
+    loop {
+        while i < len {
+            let ch = bytes[i];
+            if ch.is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
+            if ch == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+                i += 2;
+                while i < len && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                    i += 1;
+                }
+                continue;
+            }
+            if ch == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = if i + 1 < len { i + 2 } else { len };
+                continue;
+            }
+            break;
+        }
+        if i >= len || !matches!(bytes[i], b'"' | b'\'') {
+            return false;
+        }
+        let quote = bytes[i];
+        let start = i + 1;
+        i = start;
+        while i < len && bytes[i] != quote {
+            if bytes[i] == b'\\' || bytes[i] == b'\n' || bytes[i] == b'\r' {
+                return false;
+            }
+            i += 1;
+        }
+        if i >= len {
+            return false;
+        }
+        let literal = &text[start..i];
+        i += 1;
+        while i < len && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        let is_directive_end = i >= len
+            || matches!(bytes[i], b';' | b'\n' | b'\r')
+            || (bytes[i] == b'/' && i + 1 < len && matches!(bytes[i + 1], b'/' | b'*'));
+        if !is_directive_end {
+            return false;
+        }
+        if literal == "use client" {
+            return true;
+        }
+        if literal == "use server" {
+            return false;
+        }
+        if i < len && bytes[i] == b';' {
+            i += 1;
+        }
     }
 }
 
-fn collect_react_client_tainted(table: &BTreeMap<JsName, LinkItem>) -> BTreeSet<&JsName> {
-    let mut reverse_refs: HashMap<&str, Vec<&JsName>> = HashMap::new();
-    let mut queue: VecDeque<&JsName> = VecDeque::new();
-    let mut tainted: BTreeSet<&JsName> = BTreeSet::new();
-    for (name, item) in table {
-        if import_module_specifier(item).is_some_and(|spec| is_react_client_specifier(&spec))
-            && tainted.insert(name)
-        {
-            queue.push_back(name);
+fn file_has_leading_use_client(path: &Path) -> bool {
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = Vec::new();
+    if file.take(8192).read_to_end(&mut buf).is_err() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&buf);
+    has_leading_use_client_directive(&text)
+}
+
+fn resolve_local_client_specifiers(
+    table: &BTreeMap<JsName, LinkItem>,
+    output: Option<&Path>,
+    explicit_client_specifiers: &BTreeSet<String>,
+    local_dirs: &[PathBuf],
+) -> BTreeSet<String> {
+    let mut resolved = explicit_client_specifiers.clone();
+    let mut search_dirs: Vec<&Path> = Vec::with_capacity(local_dirs.len() + 1);
+    if let Some(parent) = output
+        .and_then(Path::parent)
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        search_dirs.push(parent);
+    }
+    for dir in local_dirs {
+        if !search_dirs.contains(&dir.as_path()) {
+            search_dirs.push(dir.as_path());
         }
-        for dep in &item.refs {
-            reverse_refs.entry(dep.as_str()).or_default().push(name);
+    }
+    if search_dirs.is_empty() {
+        return resolved;
+    }
+
+    for item in table.values() {
+        let Some(spec) = import_module_specifier(item) else {
+            continue;
+        };
+        if resolved.contains(spec.as_ref())
+            || is_react_client_specifier(&spec)
+            || is_react_server_specifier(&spec)
+        {
+            continue;
+        }
+        if !(spec.starts_with("./") || spec.starts_with("../")) {
+            continue;
+        }
+        for &base in &search_dirs {
+            if let Some(file_path) = resolve_local_module_file(base, &spec) {
+                if file_has_leading_use_client(&file_path) {
+                    resolved.insert(spec.into_owned());
+                }
+                break;
+            }
+        }
+    }
+    resolved
+}
+
+/// Linear $O(V + E)$ reverse-BFS RSC taint sets across the whole program item graph.
+struct RscTaintAnalysis<'a> {
+    server_tainted: HashSet<&'a str>,
+    client_tainted: HashSet<&'a str>,
+    non_react_ext_tainted: HashSet<&'a str>,
+}
+
+impl<'a> RscTaintAnalysis<'a> {
+    fn compute(
+        table: &'a BTreeMap<JsName, LinkItem>,
+        client_specifiers: &BTreeSet<String>,
+        track_non_react_ext: bool,
+    ) -> Self {
+        let mut reverse_refs: HashMap<&'a str, Vec<&'a str>> = HashMap::with_capacity(table.len());
+        let mut server_seeds: Vec<&'a str> = Vec::new();
+        let mut import_client_seeds: Vec<&'a str> = Vec::new();
+        let mut explicit_client_seeds: Vec<&'a str> = Vec::new();
+        let mut non_react_ext_seeds: Vec<&'a str> = Vec::new();
+
+        for (name, item) in table {
+            let name_str = name.as_str();
+            if let Some(spec) = import_module_specifier(item) {
+                if is_react_server_specifier(&spec) {
+                    server_seeds.push(name_str);
+                } else if is_react_client_specifier(&spec)
+                    || client_specifiers.contains(spec.as_ref())
+                {
+                    import_client_seeds.push(name_str);
+                } else if track_non_react_ext
+                    && is_non_react_external_specifier(&spec, client_specifiers)
+                {
+                    non_react_ext_seeds.push(name_str);
+                }
+            }
+            if decode_linkage_chunk_meta(item.linkage.chunk()).is_client {
+                explicit_client_seeds.push(name_str);
+            }
+            for dep in &item.refs {
+                reverse_refs.entry(dep.as_str()).or_default().push(name_str);
+            }
+        }
+
+        let server_tainted = propagate_reverse_taint(server_seeds, &reverse_refs);
+        let mut client_tainted = propagate_reverse_taint(import_client_seeds, &reverse_refs);
+
+        let mut extra_client_seeds: Vec<&'a str> = Vec::new();
+        for seed in explicit_client_seeds {
+            if !client_tainted.contains(seed) {
+                extra_client_seeds.push(seed);
+            }
+        }
+
+        let mut detector = ReactElementDetector::default();
+        for (name, item) in table {
+            let name_str = name.as_str();
+            if server_tainted.contains(name_str) || client_tainted.contains(name_str) {
+                continue;
+            }
+            if detector.item_constructs_react_element(name, item) {
+                extra_client_seeds.push(name_str);
+            }
+        }
+        extend_reverse_taint(&mut client_tainted, extra_client_seeds, &reverse_refs);
+
+        let non_react_ext_tainted = if track_non_react_ext {
+            propagate_reverse_taint(non_react_ext_seeds, &reverse_refs)
+        } else {
+            HashSet::new()
+        };
+
+        Self {
+            server_tainted,
+            client_tainted,
+            non_react_ext_tainted,
+        }
+    }
+
+    fn classify_name(&self, name: &JsName) -> RscExportKind {
+        let s = name.as_str();
+        if self.server_tainted.contains(s) {
+            RscExportKind::Server
+        } else if self.client_tainted.contains(s) {
+            RscExportKind::Client
+        } else {
+            RscExportKind::Universal
+        }
+    }
+
+    fn classify_names(&self, items: &[JsName]) -> RscExportKind {
+        let mut has_client = false;
+        for name in items {
+            let s = name.as_str();
+            if self.server_tainted.contains(s) {
+                return RscExportKind::Server;
+            }
+            if self.client_tainted.contains(s) {
+                has_client = true;
+            }
+        }
+        if has_client {
+            RscExportKind::Client
+        } else {
+            RscExportKind::Universal
+        }
+    }
+
+    fn classify_refs(&self, items: &[&JsName]) -> RscExportKind {
+        let mut has_client = false;
+        for name in items {
+            let s = name.as_str();
+            if self.server_tainted.contains(s) {
+                return RscExportKind::Server;
+            }
+            if self.client_tainted.contains(s) {
+                has_client = true;
+            }
+        }
+        if has_client {
+            RscExportKind::Client
+        } else {
+            RscExportKind::Universal
+        }
+    }
+}
+
+fn propagate_reverse_taint<'a>(
+    seeds: Vec<&'a str>,
+    reverse_refs: &HashMap<&'a str, Vec<&'a str>>,
+) -> HashSet<&'a str> {
+    let mut tainted = HashSet::with_capacity(seeds.len());
+    extend_reverse_taint(&mut tainted, seeds, reverse_refs);
+    tainted
+}
+
+fn extend_reverse_taint<'a>(
+    tainted: &mut HashSet<&'a str>,
+    seeds: Vec<&'a str>,
+    reverse_refs: &HashMap<&'a str, Vec<&'a str>>,
+) {
+    let mut queue = VecDeque::with_capacity(seeds.len());
+    for seed in seeds {
+        if tainted.insert(seed) {
+            queue.push_back(seed);
         }
     }
     while let Some(cur) = queue.pop_front() {
-        if let Some(parents) = reverse_refs.get(cur.as_str()) {
+        if let Some(parents) = reverse_refs.get(cur) {
             for &parent in parents {
                 if tainted.insert(parent) {
                     queue.push_back(parent);
@@ -1676,10 +2040,9 @@ fn collect_react_client_tainted(table: &BTreeMap<JsName, LinkItem>) -> BTreeSet<
             }
         }
     }
-    tainted
 }
 
-fn rsc_client_chunk_label(crate_name: &str, output: &Path) -> String {
+fn rsc_crate_stem(crate_name: &str, output: &Path) -> String {
     let raw_stem = if !crate_name.is_empty() && crate_name != "program" {
         crate_name
     } else {
@@ -1699,12 +2062,19 @@ fn rsc_client_chunk_label(crate_name: &str, output: &Path) -> String {
             }
         })
         .collect();
-    let stem = if sanitized.is_empty() {
+    if sanitized.is_empty() {
         "program".to_owned()
     } else {
         sanitized
-    };
-    format!("{stem}.client")
+    }
+}
+
+fn rsc_client_chunk_label(crate_name: &str, output: &Path) -> String {
+    format!("{}.client", rsc_crate_stem(crate_name, output))
+}
+
+fn rsc_shared_chunk_label(crate_name: &str, output: &Path) -> String {
+    format!("{}.shared", rsc_crate_stem(crate_name, output))
 }
 
 fn alloc_internal_rsc_chunk_name(
@@ -1726,8 +2096,9 @@ fn alloc_internal_rsc_chunk_name(
     }
 }
 
-/// Classifies all primary (un-chunked) exports by their transitive external JS imports and
-/// direct React element/fragment symbol usage.
+/// Classifies all primary (un-chunked) exports in linear $O(V + E)$ time by their transitive
+/// external JS imports, direct React element/fragment symbol usage, explicit `#[js_export(client)]`
+/// pins, and local `"use client"` modules.
 ///
 /// - Mixed primary exports (at least one `Client` and at least one `Server`/`Universal`) return
 ///   [`PrimaryRscPlan::MixedSplit`], synthesizing `<crate>.client.<ext>`.
@@ -1737,10 +2108,12 @@ fn alloc_internal_rsc_chunk_name(
 /// - Zero primary exports, all Server/Universal, or conflicting default exports return
 ///   [`PrimaryRscPlan::NoClientDirective`].
 fn plan_rsc_client_split(
+    dcx: &Sink,
     table: &BTreeMap<JsName, LinkItem>,
     existing_chunks: &BTreeMap<String, ChunkSpec>,
     crate_name: &str,
     output: &Path,
+    client_specifiers: &BTreeSet<String>,
 ) -> PrimaryRscPlan {
     let claimed: BTreeSet<&JsName> = existing_chunks
         .values()
@@ -1782,15 +2155,17 @@ fn plan_rsc_client_split(
         return PrimaryRscPlan::NoClientDirective;
     }
 
+    let taint = RscTaintAnalysis::compute(table, client_specifiers, true);
+
     let mut has_non_client = false;
     let mut reexported_names = BTreeSet::new();
     let mut reexports_default = false;
     let mut client_entries: BTreeSet<String> = BTreeSet::new();
+    let mut flagged_universal_exports: BTreeSet<String> = BTreeSet::new();
+    let mut flagged_universal_roots: Vec<JsName> = Vec::new();
 
-    let mut detector = ReactElementDetector::default();
     for (logical, items) in grouped {
-        let (reachable, _) = reach_from(table, &items);
-        match classify_reachable_rsc_kind(table, &reachable, &mut detector) {
+        match taint.classify_names(&items) {
             RscExportKind::Client => {
                 match logical {
                     LogicalPrimaryExport::Named(name) => {
@@ -1804,8 +2179,22 @@ fn plan_rsc_client_split(
                     client_entries.insert(item_name.into_string());
                 }
             }
-            RscExportKind::Server | RscExportKind::Universal => {
+            RscExportKind::Server => {
                 has_non_client = true;
+            }
+            RscExportKind::Universal => {
+                has_non_client = true;
+                if items
+                    .iter()
+                    .any(|item_name| taint.non_react_ext_tainted.contains(item_name.as_str()))
+                {
+                    let display_name = match logical {
+                        LogicalPrimaryExport::Named(name) => name,
+                        LogicalPrimaryExport::Default => "default".to_owned(),
+                    };
+                    flagged_universal_exports.insert(display_name);
+                    flagged_universal_roots.extend(items);
+                }
             }
         }
     }
@@ -1815,6 +2204,34 @@ fn plan_rsc_client_split(
     }
     if !has_non_client {
         return PrimaryRscPlan::AllClient;
+    }
+
+    if !flagged_universal_exports.is_empty() {
+        let (reached, _) = reach_from(table, &flagged_universal_roots);
+        let mut ext_specs: BTreeSet<String> = BTreeSet::new();
+        for name in &reached {
+            if let Some(item) = table.get(name) {
+                if let Some(spec) = import_module_specifier(item) {
+                    if is_non_react_external_specifier(&spec, client_specifiers) {
+                        ext_specs.insert(spec.into_owned());
+                    }
+                }
+            }
+        }
+        if !ext_specs.is_empty() {
+            let exports_fmt: Vec<String> = flagged_universal_exports
+                .iter()
+                .map(|e| format!("`{e}`"))
+                .collect();
+            let specs_fmt: Vec<String> = ext_specs.iter().map(|s| format!("`{s}`")).collect();
+            dcx.warn(format!(
+                "mires: RSC auto-split left export(s) ({}) with non-React external import(s) \
+                 ({}) in the server barrel; if they call a client-only hook or store, annotate \
+                 them with `#[js_export(client)]` (or add `\"use client\";` to local JS/TS modules)",
+                exports_fmt.join(", "),
+                specs_fmt.join(", "),
+            ));
+        }
     }
 
     let chunk_label = rsc_client_chunk_label(crate_name, output);
@@ -2101,51 +2518,173 @@ mod tests {
         .map(|it| (it.name.clone(), it))
         .collect();
 
-        let mut detector = ReactElementDetector::default();
+        let empty_specs = BTreeSet::new();
+        let taint = RscTaintAnalysis::compute(&table, &empty_specs, false);
         assert_eq!(
-            classify_reachable_rsc_kind(
-                &table,
-                &reach_from(&table, &[JsName::new("computeTax".to_owned())]).0,
-                &mut detector
-            ),
+            taint.classify_name(&JsName::new("computeTax".to_owned())),
             RscExportKind::Universal,
             "pure item sharing CGU interns with React element symbol must stay Universal"
         );
         assert_eq!(
-            classify_reachable_rsc_kind(
-                &table,
-                &reach_from(&table, &[JsName::new("RenderBtn".to_owned())]).0,
-                &mut detector
-            ),
+            taint.classify_name(&JsName::new("RenderBtn".to_owned())),
             RscExportKind::Client,
             "release item referencing react.transitional.element must be Client"
         );
         assert_eq!(
-            classify_reachable_rsc_kind(
-                &table,
-                &reach_from(&table, &[JsName::new("FragComp".to_owned())]).0,
-                &mut detector
-            ),
+            taint.classify_name(&JsName::new("FragComp".to_owned())),
             RscExportKind::Client,
             "item transitively referencing react.fragment static must be Client"
         );
         assert_eq!(
-            classify_reachable_rsc_kind(
-                &table,
-                &reach_from(&table, &[JsName::new("RawElBlock".to_owned())]).0,
-                &mut detector
-            ),
+            taint.classify_name(&JsName::new("RawElBlock".to_owned())),
             RscExportKind::Client,
             "item with HostPayload::Block referencing react.element must be Client"
         );
         assert_eq!(
-            classify_reachable_rsc_kind(
-                &table,
-                &reach_from(&table, &[JsName::new("renderSsr".to_owned())]).0,
-                &mut detector
-            ),
+            taint.classify_name(&JsName::new("renderSsr".to_owned())),
             RscExportKind::Server,
             "react-dom/server export referencing react.transitional.element must stay Server"
         );
+    }
+
+    #[test]
+    fn rsc_linear_taint_classifies_1600_exports_with_exact_parity() {
+        let mut table: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+        let make_import = |name: &str, module: &str| LinkItem {
+            name: JsName::new(name.to_owned()),
+            kind: ItemKind::Import,
+            js: format!("import {{ x as {name} }} from \"{module}\";\n"),
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: Linkage::internal(),
+            debug_path: module.to_owned(),
+            crate_name: "app".to_owned(),
+            map: ItemMap::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: Default::default(),
+            synthesized: Some(SynthesizedItem::ExternImport {
+                exported_name: "x".to_owned(),
+                module: module.to_owned(),
+            }),
+            jir: LinkJir::Synthesized,
+        };
+        let make_js = |name: &str, js: &str, refs: &[&str], linkage: Linkage| LinkItem {
+            name: JsName::new(name.to_owned()),
+            kind: ItemKind::Fn,
+            js: js.to_owned(),
+            refs: refs.iter().map(|r| JsName::new((*r).to_owned())).collect(),
+            zombies: Vec::new(),
+            linkage,
+            debug_path: String::new(),
+            crate_name: "app".to_owned(),
+            map: ItemMap::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: Default::default(),
+            synthesized: None,
+            jir: LinkJir::Synthesized,
+        };
+
+        for imp in [
+            make_import("$imp_react", "react"),
+            make_import("$imp_ssr", "react-dom/server"),
+            make_import("$imp_local_client", "./client_store.tsx"),
+            make_import("$imp_third_party", "zustand"),
+        ] {
+            table.insert(imp.name.clone(), imp);
+        }
+
+        // Build a shared chain of 64 pure helpers so naive per-export BFS would traverse it 1600x.
+        for i in 0..64usize {
+            let name = format!("pure_chain_{i}");
+            let next = (i > 0).then(|| format!("pure_chain_{}", i - 1));
+            let refs: Vec<&str> = next.as_deref().into_iter().collect();
+            table.insert(
+                JsName::new(name.clone()),
+                make_js(
+                    &name,
+                    &format!("function {name}(x) {{ return x + 1; }}\n"),
+                    &refs,
+                    Linkage::internal(),
+                ),
+            );
+        }
+
+        let client_specifiers = BTreeSet::from(["./client_store.tsx".to_owned()]);
+        let mut expected = BTreeMap::new();
+        for i in 0..1600usize {
+            let name = format!("exp_{i:04}");
+            let (kind, refs, linkage) = match i % 5 {
+                0 => (
+                    RscExportKind::Universal,
+                    vec!["pure_chain_63"],
+                    Linkage::exported(JsName::new(name.clone())),
+                ),
+                1 => (
+                    RscExportKind::Client,
+                    vec!["pure_chain_63", "$imp_react"],
+                    Linkage::exported(JsName::new(name.clone())),
+                ),
+                2 => (
+                    RscExportKind::Client,
+                    vec!["pure_chain_63", "$imp_local_client"],
+                    Linkage::exported(JsName::new(name.clone())),
+                ),
+                3 => (
+                    RscExportKind::Client,
+                    vec!["pure_chain_63", "$imp_third_party"],
+                    Linkage::exported(JsName::new(name.clone()))
+                        .with_chunk(mires_marker_abi::export::LINKAGE_CLIENT_MARKER.to_owned()),
+                ),
+                _ => (
+                    RscExportKind::Server,
+                    vec!["pure_chain_63", "$imp_react", "$imp_ssr"],
+                    Linkage::exported(JsName::new(name.clone())),
+                ),
+            };
+            expected.insert(JsName::new(name.clone()), kind);
+            table.insert(
+                JsName::new(name.clone()),
+                make_js(
+                    &name,
+                    &format!("function {name}(x) {{ return x; }}\n"),
+                    &refs,
+                    linkage,
+                ),
+            );
+        }
+
+        let start = std::time::Instant::now();
+        let taint = RscTaintAnalysis::compute(&table, &client_specifiers, true);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed.as_secs_f64() < 2.0,
+            "linear O(V+E) RSC classification of 1600 exports took too long: {elapsed:?}"
+        );
+        for (name, exp_kind) in &expected {
+            assert_eq!(taint.classify_name(name), *exp_kind, "mismatch for {name}");
+        }
+
+        let dcx = Sink::new();
+        let out_path = PathBuf::from("big_app.mjs");
+        let plan = plan_rsc_client_split(
+            &dcx,
+            &table,
+            &BTreeMap::new(),
+            "big_app",
+            &out_path,
+            &client_specifiers,
+        );
+        let PrimaryRscPlan::MixedSplit {
+            split,
+            client_entries,
+        } = plan
+        else {
+            panic!("expected MixedSplit for 1600 mixed exports");
+        };
+        assert_eq!(split.chunk_label, "big_app.client");
+        assert_eq!(client_entries.len(), 960);
+        assert_eq!(split.reexported_names.len(), 960);
     }
 }

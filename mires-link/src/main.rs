@@ -194,6 +194,7 @@ fn run_manifest_mode(args: &[String]) -> ExitCode {
         let mut plan = mires_link::LinkPlan::from_manifest(manifest).test_main_crate(crate_name);
         plan.assert_zero_witness_failures = parsed.assert_zero_witness_failures;
         plan.rsc_split = parsed.rsc_split.unwrap_or(false);
+        plan.rsc_client_specifiers = parsed.rsc_client_specifiers;
         let result = mires_link::link_plan(&plan);
         flush_stdio();
         return if result.is_ok() {
@@ -206,7 +207,8 @@ fn run_manifest_mode(args: &[String]) -> ExitCode {
 
     let _strict_guard =
         mires_link::StrictZeroFailuresGuard::scoped(parsed.assert_zero_witness_failures);
-    let errors = mires_link::run_with_rsc_split(&manifest, parsed.rsc_split);
+    let errors =
+        mires_link::run_with_rsc_config(&manifest, parsed.rsc_split, &parsed.rsc_client_specifiers);
     flush_stdio();
     if errors == 0 {
         std::mem::forget(manifest);

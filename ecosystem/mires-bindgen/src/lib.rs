@@ -318,6 +318,7 @@ pub fn generate_from_file(
             match ts_resolve::resolve_with_tsc_in(
                 path,
                 options.use_mires_react,
+                options.use_mires_web,
                 &options.include,
                 options.js_root.as_deref(),
             )

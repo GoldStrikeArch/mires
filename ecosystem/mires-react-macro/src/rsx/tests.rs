@@ -368,7 +368,13 @@ fn custom_components_support_paths_props_keys_and_children() {
         "{self_closing}"
     );
     assert!(
-        self_closing.contains(r#". __mires_lit_title ("Buy milk")"#),
+        self_closing.contains(
+            r#"into_lit_builder (ui :: TodoRow :: __mires_props_builder ()) . title ("Buy milk")"#
+        ),
+        "{self_closing}"
+    );
+    assert!(
+        !self_closing.contains("__mires_lit_title"),
         "{self_closing}"
     );
     assert!(self_closing.contains(". done (true)"), "{self_closing}");
@@ -422,8 +428,27 @@ fn custom_components_support_paths_props_keys_and_children() {
     for path in ["super::Header", "self::Badge", "::ext::Modal"] {
         let src = format!(r#"<{path} r#type="primary" />"#);
         let out = expand_ok(&src);
-        assert!(out.contains("__mires_lit_type (\"primary\")"), "{out}");
+        assert!(
+            out.contains(r#"into_lit_builder"#) && out.contains(r#". r#type ("primary")"#),
+            "{out}"
+        );
+        assert!(!out.contains("__mires_lit_type"), "{out}");
     }
+
+    // Single-arg closures use `into_closure_builder` for direct parameter inference;
+    // 0-arg closures and non-closure values call the main builder directly.
+    let cb_out = expand_ok(
+        r#"<Controls on_change={move |n| set_val.set(n + 1)} on_click={move || set_val.set(0)} on_reset={cb} />"#,
+    );
+    assert!(
+        cb_out.contains("into_closure_builder (Controls :: __mires_props_builder ()) . on_change (move | n | set_val . set (n + 1))"),
+        "{cb_out}"
+    );
+    assert!(
+        cb_out.contains(". on_click (move | | set_val . set (0))"),
+        "{cb_out}"
+    );
+    assert!(cb_out.contains(". on_reset (cb)"), "{cb_out}");
 }
 
 #[test]
@@ -442,7 +467,7 @@ fn non_event_on_attrs_closures_custom_html_tags_and_keywords() {
         r#""as" , :: mires_react :: __private :: prop_val ("b")"#,
         r#""loop" , :: mires_react :: __private :: prop_val (true)"#,
         r#""match" , :: mires_react :: __private :: prop_val (m)"#,
-        r#""htmlFor" , :: mires_react :: __private :: prop_val ("f")"#,
+        r#""html_for" , :: mires_react :: __private :: prop_val ("f")"#,
     ] {
         assert!(out.contains(pair), "missing `{pair}` in:\n{out}");
     }
@@ -1034,4 +1059,185 @@ fn rsx_validation_extended_html_svg_mathml_and_namespaced_prefixes() {
             "missing {needle} in:\n{extended_svg}"
         );
     }
+}
+
+#[test]
+fn rsx_spread_composes_explicit_event_handlers_in_both_orders_without_non_spread_overhead() {
+    // Order A: `{...rest} on_click={btn_handler}` composes explicit handler after spread.
+    let spread_then_event = expand_ok(r#"<button {...rest} on_click={btn_handler}>"Go"</button>"#);
+    assert!(
+        spread_then_event.contains("props_assign (& __mires_props , rest)"),
+        "{spread_then_event}"
+    );
+    assert!(
+        spread_then_event.contains(r#"prop_set_event_composed (& __mires_props , "onClick""#),
+        "{spread_then_event}"
+    );
+    assert!(
+        !spread_then_event.contains("props_assign_compose_events"),
+        "{spread_then_event}"
+    );
+
+    // Order B: `on_click={btn_handler} {...rest}` composes spread handler after explicit handler.
+    let event_then_spread = expand_ok(r#"<button on_click={btn_handler} {...rest}>"Go"</button>"#);
+    assert!(
+        event_then_spread.contains(r#"prop_set (& __mires_props , "onClick""#),
+        "{event_then_spread}"
+    );
+    assert!(
+        event_then_spread.contains("props_assign_compose_events (& __mires_props , rest ,)"),
+        "{event_then_spread}"
+    );
+    assert!(
+        !event_then_spread.contains("prop_set_event_composed"),
+        "{event_then_spread}"
+    );
+
+    // Both orders combined: `{...a} on_click={btn_handler} {...b}` composes all three.
+    let sandwiched = expand_ok(r#"<button {...a} on_click={btn_handler} {...b} />"#);
+    assert!(
+        sandwiched.contains("props_assign (& __mires_props , a)")
+            && sandwiched.contains(r#"prop_set_event_composed (& __mires_props , "onClick""#)
+            && sandwiched.contains("props_assign_compose_events (& __mires_props , b ,)"),
+        "{sandwiched}"
+    );
+
+    // Zero extra helper when there is NO spread.
+    let plain_event = expand_ok(r#"<button on_click={btn_handler}>"Go"</button>"#);
+    assert!(
+        !plain_event.contains("prop_set_event_composed")
+            && !plain_event.contains("props_assign_compose_events"),
+        "non-spread element must not emit event composition helpers:\n{plain_event}"
+    );
+
+    // Zero extra helper when there is a spread with NO explicit `on_*` events.
+    let spread_only = expand_ok(r#"<button class="btn" {...rest} disabled>"Go"</button>"#);
+    assert!(
+        !spread_only.contains("prop_set_event_composed")
+            && !spread_only.contains("props_assign_compose_events"),
+        "spread without explicit events must not emit event composition helpers:\n{spread_only}"
+    );
+}
+
+#[test]
+fn rsx_validator_rdfa_selectedcontent_escape_hatch_events_hints_and_custom_elements() {
+    // 1. RDFa `content` is a global HTML attribute (valid on non-<meta> tags).
+    let rdfa = expand_ok(r#"<span property="dc:title" content="Hello" />"#);
+    assert!(rdfa.contains(r#""content""#), "{rdfa}");
+
+    // 2. `<selectedcontent>` is a valid HTML5 tag.
+    let selected_content = expand_ok(r#"<select><button><selectedcontent /></button></select>"#);
+    assert!(
+        selected_content.contains(r#"jsx_tag_unkeyed ("selectedcontent""#),
+        "{selected_content}"
+    );
+
+    // 3. Explicit `<tag:...>` escape hatch bypasses tag/attr/event validation and emits raw tag name.
+    let escaped = expand_ok(
+        r#"<tag:futureframe class="box" custom_mode="opaque" on_custom_evt={h}>
+            <tag:selectedcontent />
+        </tag:futureframe>"#,
+    );
+    assert!(
+        escaped.contains(r#"jsx_tag_unkeyed ("futureframe""#)
+            && escaped.contains(r#""className""#)
+            && escaped.contains(r#""custom_mode""#)
+            && escaped.contains(r#""onCustomEvt""#)
+            && escaped.contains(r#"jsx_tag_unkeyed ("selectedcontent""#),
+        "{escaped}"
+    );
+    let mismatched_escaped = expand_err(r#"<tag:custom></custom>"#);
+    assert!(
+        mismatched_escaped.contains("mismatched closing tag `</custom>`; expected `</tag:custom>`"),
+        "{mismatched_escaped}"
+    );
+    let bad_tag_prefix = expand_err(r#"<svg:rect />"#);
+    assert!(
+        bad_tag_prefix.contains("unknown tag prefix `svg:`")
+            && bad_tag_prefix.contains("<tag:...>"),
+        "{bad_tag_prefix}"
+    );
+    let unknown_tag_typo = expand_err(r#"<divv />"#);
+    assert!(
+        unknown_tag_typo.contains("did you mean '<div>'?")
+            && unknown_tag_typo.contains("(use '<tag:...>' to bypass)"),
+        "{unknown_tag_typo}"
+    );
+    let unknown_tag_other = expand_err(r#"<fencedframe />"#);
+    assert!(
+        unknown_tag_other.contains("unknown HTML/SVG element '<fencedframe>'")
+            && unknown_tag_other.contains("<tag:...>"),
+        "{unknown_tag_other}"
+    );
+
+    // 4. `scope` on `<td>`, `border` on `<table>`, `webkitdirectory` on `<input>`,
+    //    and `onFullscreenChange` / `onFullscreenError` (+ Capture) events are all accepted.
+    let valid_attrs_and_events = expand_ok(
+        r#"<div
+            on_fullscreen_change={h1}
+            on_fullscreen_error={h2}
+            on_fullscreen_change_capture={h3}
+            on_fullscreen_error_capture={h4}
+        >
+            <table border="1"><tr><td scope="row">"A"</td></tr></table>
+            <input type="file" webkitdirectory />
+        </div>"#,
+    );
+    for needle in [
+        r#""onFullscreenChange""#,
+        r#""onFullscreenError""#,
+        r#""onFullscreenChangeCapture""#,
+        r#""onFullscreenErrorCapture""#,
+        r#""border""#,
+        r#""scope""#,
+        r#""webkitdirectory""#,
+    ] {
+        assert!(
+            valid_attrs_and_events.contains(needle),
+            "missing {needle} in:\n{valid_attrs_and_events}"
+        );
+    }
+
+    // 5. `best_attr_match` never suggests invalid kebab-case HTML attributes back to the user.
+    let tab_index = expand_err(r#"<div tab-index="0" />"#);
+    assert!(
+        (tab_index.contains("did you mean 'tab_index'?")
+            || tab_index.contains("did you mean 'tabIndex'?"))
+            && !tab_index.contains("did you mean 'tab-index'"),
+        "tab-index must suggest valid snake_case or camelCase, never 'tab-index':\n{tab_index}"
+    );
+    let read_only = expand_err(r#"<input read-only />"#);
+    assert!(
+        (read_only.contains("did you mean 'read_only'?")
+            || read_only.contains("did you mean 'readOnly'?"))
+            && !read_only.contains("did you mean 'read-only'"),
+        "{read_only}"
+    );
+    let svg_tab_index = expand_err(r#"<svg tab-index="0" />"#);
+    assert!(
+        !svg_tab_index.contains("did you mean 'tab-index'"),
+        "HTML global attr on <svg> must not suggest invalid kebab-case:\n{svg_tab_index}"
+    );
+    let svg_kebab_typo = expand_err(r#"<path stroke-widht="2" />"#);
+    assert!(
+        svg_kebab_typo.contains("did you mean 'stroke-width'?"),
+        "valid SVG kebab-case typo should still suggest kebab-case:\n{svg_kebab_typo}"
+    );
+
+    // 6. Custom elements preserve raw attribute names (mapping ONLY `ref` / `node_ref` -> `ref`).
+    let custom_el = expand_ok(r#"<my-widget font_size="14" class="raw" />"#);
+    assert!(
+        custom_el.contains(r#""font_size" , :: mires_react :: __private :: prop_val ("14")"#)
+            && !custom_el.contains(r#""fontSize""#)
+            && custom_el.contains(r#""class" , :: mires_react :: __private :: prop_val ("raw")"#)
+            && !custom_el.contains(r#""className""#),
+        "custom element must preserve raw attr names:\n{custom_el}"
+    );
+    let custom_el_ref = expand_ok(r#"<my-widget font_size="14" node_ref={el_ref} />"#);
+    assert!(
+        custom_el_ref.contains(r#""font_size""#)
+            && !custom_el_ref.contains(r#""fontSize""#)
+            && custom_el_ref.contains(r#""ref""#),
+        "custom element with node_ref must preserve font_size and map node_ref -> ref:\n{custom_el_ref}"
+    );
 }

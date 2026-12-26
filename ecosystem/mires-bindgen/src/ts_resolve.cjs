@@ -6,6 +6,15 @@ const Module = require("module");
 
 const entryArg = process.argv[2];
 const reactFlag = process.argv[3] === "1";
+let useMiresWeb = false;
+const rawInclude = [];
+for (const arg of process.argv.slice(4)) {
+  if (arg === "--use-mires-web") {
+    useMiresWeb = true;
+  } else {
+    rawInclude.push(arg);
+  }
+}
 
 if (!entryArg) {
   process.exit(2);
@@ -227,7 +236,10 @@ if (!moduleSym) {
   process.exit(2);
 }
 
-const rawExports = checker.getExportsOfModule(moduleSym);
+const exportEqualsSym =
+  (moduleSym.exports && moduleSym.exports.get("export=")) ||
+  (checker.getExportsOfModule(moduleSym) || []).find((e) => e.getName() === "export=");
+const rawExports = exportEqualsSym ? [exportEqualsSym] : checker.getExportsOfModule(moduleSym);
 if (!rawExports || rawExports.length === 0) {
   console.error(`No exported declarations found in "${entryPath}".`);
   process.exit(2);
@@ -376,33 +388,103 @@ const BUILTIN_GLOBAL_TYPES = new Set([
   "CompositionEvent",
 ]);
 
+// Exact set of stdlib DOM/Web bases resolved to `mires_web::*` in `emit/rust_type.rs` when
+// `--use-mires-web` is enabled.
 const PRESERVED_STDLIB_HERITAGE_BASES = new Set([
-  "Event",
+  "Window",
+  "Location",
+  "Document",
+  "Node",
+  "Text",
+  "Comment",
+  "Element",
   "HTMLElement",
-  "HTMLButtonElement",
+  "SVGElement",
   "HTMLInputElement",
   "HTMLTextAreaElement",
   "HTMLSelectElement",
   "HTMLFormElement",
-  "HTMLAnchorElement",
-  "HTMLLabelElement",
-  "HTMLImageElement",
-  "HTMLDivElement",
-  "HTMLSpanElement",
   "HTMLCanvasElement",
-  "SVGElement",
-  "SVGSVGElement",
-  "Element",
-  "Node",
-  "Document",
-  "Window",
+  "CanvasRenderingContext2D",
+  "ImageData",
+  "DOMTokenList",
+  "CSSStyleDeclaration",
+  "DOMRect",
+  "DOMRectReadOnly",
+  "NodeList",
+  "NodeListOf",
+  "HTMLCollection",
+  "HTMLCollectionOf",
+  "Event",
+  "MouseEvent",
+  "PointerEvent",
+  "KeyboardEvent",
+  "InputEvent",
   "Response",
   "Headers",
+  "Storage",
+  "History",
+]);
+
+const EVENT_STDLIB_BASES = new Set([
+  "Event",
+  "CustomEvent",
   "MouseEvent",
   "PointerEvent",
   "KeyboardEvent",
   "FocusEvent",
   "InputEvent",
+  "UIEvent",
+  "WheelEvent",
+  "TouchEvent",
+  "DragEvent",
+  "ClipboardEvent",
+  "AnimationEvent",
+  "TransitionEvent",
+  "CompositionEvent",
+  "ErrorEvent",
+  "SubmitEvent",
+  "PromiseRejectionEvent",
+]);
+
+const EVENT_ESSENTIAL_MEMBERS = new Set([
+  "detail",
+  "preventDefault",
+  "stopPropagation",
+  "defaultPrevented",
+  "target",
+  "currentTarget",
+  "type",
+  "timeStamp",
+]);
+
+const GIANT_STDLIB_PROTOTYPES = new Set([
+  "Array",
+  "ReadonlyArray",
+  "Map",
+  "ReadonlyMap",
+  "Set",
+  "ReadonlySet",
+  "WeakMap",
+  "WeakSet",
+  "Promise",
+  "PromiseLike",
+  "Date",
+  "RegExp",
+  "String",
+  "Number",
+  "Boolean",
+  "BigInt",
+  "Function",
+  "Object",
+  "Symbol",
+  "Iterable",
+  "IterableIterator",
+  "Iterator",
+  "AsyncIterable",
+  "AsyncIterator",
+  "Generator",
+  "AsyncGenerator",
 ]);
 
 const CSSTYPE_BAG_INTERFACE_NAMES = new Set([
@@ -642,6 +724,8 @@ function isExplicitPropertyDeclIn(propSym, excludeFilePred) {
     return (
       ts.isPropertySignature(d) ||
       ts.isPropertyDeclaration(d) ||
+      ts.isPropertyAssignment(d) ||
+      ts.isShorthandPropertyAssignment(d) ||
       ts.isMethodSignature(d) ||
       ts.isMethodDeclaration(d) ||
       ts.isGetAccessorDeclaration(d) ||
@@ -664,50 +748,88 @@ function isExplicitNonCssPropDecl(propSym) {
   );
 }
 
-// Collect canonical DOM/HTML/SVG/ARIA property sets from loaded `@types/react` files and
-// canonical CSS property names from loaded `csstype` / `React.CSSProperties` files once per run
-// so `Omit<HTMLAttributes, ...>` mapped props and `csstype` interfaces collapse cleanly.
-const canonicalHtmlDomPropNames = new Set();
-const canonicalHtmlDomPropTypes = new Map();
-const canonicalSvgDomPropNames = new Set();
-const canonicalSvgDomPropTypes = new Map();
+const SPECIFIC_HTML_DOM_BASES = new Map([
+  ["ButtonHTMLAttributes", "React.ButtonHTMLAttributes<HTMLButtonElement>"],
+  ["InputHTMLAttributes", "React.InputHTMLAttributes<HTMLInputElement>"],
+  ["AnchorHTMLAttributes", "React.AnchorHTMLAttributes<HTMLAnchorElement>"],
+  ["TextareaHTMLAttributes", "React.TextareaHTMLAttributes<HTMLTextAreaElement>"],
+  ["SelectHTMLAttributes", "React.SelectHTMLAttributes<HTMLSelectElement>"],
+  ["FormHTMLAttributes", "React.FormHTMLAttributes<HTMLFormElement>"],
+  ["LabelHTMLAttributes", "React.LabelHTMLAttributes<HTMLLabelElement>"],
+  ["ImgHTMLAttributes", "React.ImgHTMLAttributes<HTMLImageElement>"],
+]);
+
+const SHARED_DOM_ATTR_INTERFACES = new Set([
+  "DOMAttributes",
+  "AriaAttributes",
+  "Attributes",
+  "ClassAttributes",
+  "RefAttributes",
+]);
+
+const HTML_DOM_BASE = "React.HTMLAttributes<HTMLElement>";
+const SVG_DOM_BASE = "React.SVGProps<SVGSVGElement>";
+
+// Collect canonical DOM/HTML/SVG/ARIA property maps keyed per specific `domBase` from loaded
+// `@types/react` files and canonical CSS property names from loaded `csstype` /
+// `React.CSSProperties` files once per run so `Omit<HTMLAttributes, ...>` mapped props collapse
+// only when the property belongs to THAT `domBase` with a matching canonical type.
+const canonicalDomPropsByBase = new Map();
+const canonicalSharedDomProps = new Map();
 const canonicalCssPropNames = new Set();
 
 (function collectCanonicalReactAndCssPropSets() {
-  const SVG_ATTR_INTERFACES = new Set(["SVGAttributes", "SVGProps"]);
-  const SHARED_DOM_SETS = new Set([
-    "DOMAttributes",
-    "AriaAttributes",
-    "Attributes",
-    "ClassAttributes",
-    "RefAttributes",
+  const DOM_IFACE_TO_BASE = new Map([
+    ...SPECIFIC_HTML_DOM_BASES,
+    ["HTMLAttributes", HTML_DOM_BASE],
+    ["SVGAttributes", SVG_DOM_BASE],
+    ["SVGProps", SVG_DOM_BASE],
   ]);
+
+  function recordPropsInto(targetMap, ifaceNode, ifaceType) {
+    const tpNames = new Set(
+      (ifaceNode.typeParameters || []).map((tp) => tp.name && tp.name.text).filter(Boolean)
+    );
+    for (const prop of checker.getPropertiesOfType(ifaceType)) {
+      const pName = prop.getName();
+      if (targetMap.has(pName)) continue;
+      const decl = (prop.getDeclarations() || [])[0];
+      const pType = checker.getTypeOfSymbolAtLocation(prop, decl || ifaceNode);
+      if (pType && !isErrorType(pType)) {
+        const entryTpNames = new Set(tpNames);
+        let cur = decl && decl.parent;
+        while (cur) {
+          if (ts.isInterfaceDeclaration(cur) && cur.typeParameters) {
+            for (const tp of cur.typeParameters) {
+              if (tp.name && tp.name.text) entryTpNames.add(tp.name.text);
+            }
+          }
+          cur = cur.parent;
+        }
+        targetMap.set(pName, { type: pType, typeParamNames: entryTpNames });
+      }
+    }
+  }
+
   function visitNode(node, isReactSf, isCssSf) {
     if (ts.isInterfaceDeclaration(node) && node.name) {
       const ifaceName = node.name.text;
-      if (isReactSf && REACT_DOM_ATTR_INTERFACES.has(ifaceName)) {
-        const sym = checker.getSymbolAtLocation(node.name);
-        if (sym) {
-          const t = checker.getDeclaredTypeOfSymbol(sym);
-          if (t && !isErrorType(t)) {
-            const isSvgOnly = SVG_ATTR_INTERFACES.has(ifaceName);
-            const isShared = SHARED_DOM_SETS.has(ifaceName);
-            for (const prop of checker.getPropertiesOfType(t)) {
-              const pName = prop.getName();
-              const decl = (prop.getDeclarations() || [])[0];
-              const pType = checker.getTypeOfSymbolAtLocation(prop, decl || node);
-              const pTypeStr = pType && !isErrorType(pType) ? checker.typeToString(pType, decl || node) : null;
-              if (isSvgOnly || isShared) {
-                canonicalSvgDomPropNames.add(pName);
-                if (pTypeStr && !canonicalSvgDomPropTypes.has(pName)) {
-                  canonicalSvgDomPropTypes.set(pName, pTypeStr);
+      if (isReactSf) {
+        const specificBase = DOM_IFACE_TO_BASE.get(ifaceName);
+        if (specificBase || SHARED_DOM_ATTR_INTERFACES.has(ifaceName)) {
+          const sym = checker.getSymbolAtLocation(node.name);
+          if (sym) {
+            const t = checker.getDeclaredTypeOfSymbol(sym);
+            if (t && !isErrorType(t)) {
+              if (specificBase) {
+                let map = canonicalDomPropsByBase.get(specificBase);
+                if (!map) {
+                  map = new Map();
+                  canonicalDomPropsByBase.set(specificBase, map);
                 }
-              }
-              if (!isSvgOnly || isShared) {
-                canonicalHtmlDomPropNames.add(pName);
-                if (pTypeStr && !canonicalHtmlDomPropTypes.has(pName)) {
-                  canonicalHtmlDomPropTypes.set(pName, pTypeStr);
-                }
+                recordPropsInto(map, node, t);
+              } else {
+                recordPropsInto(canonicalSharedDomProps, node, t);
               }
             }
           }
@@ -730,6 +852,7 @@ const canonicalCssPropNames = new Set();
     }
     ts.forEachChild(node, (child) => visitNode(child, isReactSf, isCssSf));
   }
+
   for (const sf of program.getSourceFiles()) {
     const isReactSf = isReactTypeFile(sf.fileName);
     const isCssSf = isCssTypeFile(sf.fileName);
@@ -737,10 +860,51 @@ const canonicalCssPropNames = new Set();
       visitNode(sf, isReactSf, isCssSf);
     }
   }
+
+  // Merge shared DOM/ARIA/Ref/Key attributes into every collected DOM base map (and ensure
+  // HTML/SVG base maps exist whenever shared DOM attributes are present).
+  if (canonicalSharedDomProps.size > 0) {
+    if (!canonicalDomPropsByBase.has(HTML_DOM_BASE)) {
+      canonicalDomPropsByBase.set(HTML_DOM_BASE, new Map());
+    }
+    if (!canonicalDomPropsByBase.has(SVG_DOM_BASE)) {
+      canonicalDomPropsByBase.set(SVG_DOM_BASE, new Map());
+    }
+    for (const baseMap of canonicalDomPropsByBase.values()) {
+      for (const [pName, entry] of canonicalSharedDomProps) {
+        if (!baseMap.has(pName)) {
+          baseMap.set(pName, entry);
+        }
+      }
+    }
+  }
 })();
 
 function isDirectCssPropertiesType(t) {
   if (!t || isErrorType(t)) return false;
+  // A CSS properties bag (`CSS.Properties`, `CSS.StandardProperties`, ...) is always a
+  // non-primitive object/interface (or intersection of interfaces), never a primitive, literal,
+  // union, type parameter, or branded string/number value type like `CSS.Property.Color`.
+  if (
+    !(t.flags & (ts.TypeFlags.Object | ts.TypeFlags.Intersection)) ||
+    (t.flags &
+      (ts.TypeFlags.StringLike |
+        ts.TypeFlags.NumberLike |
+        ts.TypeFlags.BooleanLike |
+        ts.TypeFlags.BigIntLike |
+        ts.TypeFlags.ESSymbolLike |
+        ts.TypeFlags.Union |
+        ts.TypeFlags.TypeParameter |
+        ts.TypeFlags.Any |
+        ts.TypeFlags.Unknown |
+        ts.TypeFlags.Void |
+        ts.TypeFlags.Undefined |
+        ts.TypeFlags.Null |
+        ts.TypeFlags.Never))
+  ) {
+    return false;
+  }
+  if (isBrandedPrimitiveType(t)) return false;
   for (const sym of [t.aliasSymbol, t.getSymbol && t.getSymbol()]) {
     if (!sym) continue;
     const decls = sym.getDeclarations() || [];
@@ -749,7 +913,7 @@ function isDirectCssPropertiesType(t) {
     const n = sym.getName();
     if (CSSTYPE_BAG_INTERFACE_NAMES.has(n)) return true;
     const props = checker.getPropertiesOfType(t);
-    if (props && props.length >= 10) return true;
+    if (props && props.filter(isCssTypeProperty).length >= 10) return true;
   }
   return false;
 }
@@ -830,16 +994,49 @@ function isErrorType(t) {
   return Boolean(t && (t.flags & ts.TypeFlags.Any) && t.intrinsicName === "error");
 }
 
+function isDefaultExportName(name) {
+  return name === "default" || name === "export=";
+}
+
+function isUsableDefaultIdent(name) {
+  return Boolean(name && isValidIdent(name) && name !== "default" && !/^_+$/.test(name));
+}
+
 function derefAlias(sym) {
   if (!sym) return sym;
-  if (sym.flags & ts.SymbolFlags.Alias) {
-    try {
-      return checker.getAliasedSymbol(sym);
-    } catch {
-      return sym;
+  if (!(sym.flags & ts.SymbolFlags.Alias)) return sym;
+  try {
+    const direct = checker.getAliasedSymbol(sym);
+    if (
+      direct &&
+      direct !== sym &&
+      !(
+        direct.flags === (ts.SymbolFlags.Property | ts.SymbolFlags.Transient) &&
+        direct.getName() === "unknown"
+      )
+    ) {
+      return direct;
     }
+  } catch {
+    // Fall through to iterative step resolution below.
   }
-  return sym;
+  // Iterative resolution via `getImmediateAliasedSymbol` handles circular re-export chains
+  // (e.g. `index.d.ts` -> `index.default.d.ts` -> `import * as _ from "./index"`) where
+  // `getAliasedSymbol` collapses to TypeScript's sentinel `unknownSymbol`.
+  const seen = new Set();
+  let cur = sym;
+  while (cur && (cur.flags & ts.SymbolFlags.Alias) && !seen.has(cur)) {
+    seen.add(cur);
+    let next;
+    try {
+      next = checker.getImmediateAliasedSymbol(cur);
+    } catch {
+      break;
+    }
+    if (!next || seen.has(next)) break;
+    cur = next;
+  }
+  return cur;
 }
 
 function isValidIdent(name) {
@@ -965,24 +1162,130 @@ function isReactDomAttrProperty(propSym) {
   });
 }
 
-const SPECIFIC_HTML_DOM_BASES = new Map([
-  ["ButtonHTMLAttributes", "React.ButtonHTMLAttributes<HTMLButtonElement>"],
-  ["InputHTMLAttributes", "React.InputHTMLAttributes<HTMLInputElement>"],
-  ["AnchorHTMLAttributes", "React.AnchorHTMLAttributes<HTMLAnchorElement>"],
-  ["TextareaHTMLAttributes", "React.TextareaHTMLAttributes<HTMLTextAreaElement>"],
-  ["SelectHTMLAttributes", "React.SelectHTMLAttributes<HTMLSelectElement>"],
-  ["FormHTMLAttributes", "React.FormHTMLAttributes<HTMLFormElement>"],
-  ["LabelHTMLAttributes", "React.LabelHTMLAttributes<HTMLLabelElement>"],
-  ["ImgHTMLAttributes", "React.ImgHTMLAttributes<HTMLImageElement>"],
-]);
+function splitUndefinedFromType(t) {
+  if (!t) return { arms: [], hasNull: false };
+  const rawArms = t.flags & ts.TypeFlags.Union ? t.types : [t];
+  const arms = [];
+  let hasNull = false;
+  for (const arm of rawArms) {
+    if (arm.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Never)) continue;
+    if (arm.flags & ts.TypeFlags.Null) {
+      hasNull = true;
+      continue;
+    }
+    arms.push(arm);
+  }
+  return { arms, hasNull };
+}
 
-const SHARED_DOM_ATTR_INTERFACES = new Set([
-  "DOMAttributes",
-  "AriaAttributes",
-  "Attributes",
-  "ClassAttributes",
-  "RefAttributes",
-]);
+function isTypeEquivalentToCanonical(propType, canonType, typeParamNames, depth = 0) {
+  if (!propType || !canonType || depth > 5) return false;
+  if (propType === canonType) return true;
+
+  const pInfo = splitUndefinedFromType(propType);
+  const cInfo = splitUndefinedFromType(canonType);
+  if (pInfo.hasNull !== cInfo.hasNull) return false;
+  if (pInfo.arms.length === 0 && cInfo.arms.length === 0) return true;
+  if (pInfo.arms.length === 0 || cInfo.arms.length === 0) return false;
+
+  if (pInfo.arms.length === 1 && cInfo.arms.length === 1) {
+    const pCore = pInfo.arms[0];
+    const cCore = cInfo.arms[0];
+    if (pCore === cCore) return true;
+    // Allow an uninstantiated DOM element type parameter `T` in `@types/react` (`DOMAttributes<T>`)
+    // to match a concrete stdlib DOM element type (`HTMLButtonElement`, `HTMLDivElement`, ...).
+    if (cCore.flags & ts.TypeFlags.TypeParameter) {
+      const cSym = cCore.getSymbol && cCore.getSymbol();
+      if (cSym && typeParamNames.has(cSym.getName())) {
+        return Boolean(
+          (pCore.flags & ts.TypeFlags.TypeParameter) ||
+            isStdLibDeclaredType(pCore) ||
+            (pCore.flags & ts.TypeFlags.Any)
+        );
+      }
+    }
+    // Mutual assignability (ignoring `undefined` only): prevents narrower literal subtypes like
+    // `"primary" | "secondary"` from matching canonical `string`.
+    if (typeof checker.isTypeAssignableTo === "function") {
+      try {
+        if (
+          checker.isTypeAssignableTo(pCore, cCore) &&
+          checker.isTypeAssignableTo(cCore, pCore)
+        ) {
+          return true;
+        }
+      } catch {
+        // Fall through to structural comparison.
+      }
+    }
+    if (typeParamNames.size > 0) {
+      const pSym = pCore.aliasSymbol || (pCore.getSymbol && pCore.getSymbol());
+      const cSym = cCore.aliasSymbol || (cCore.getSymbol && cCore.getSymbol());
+      if (pSym && cSym && pSym === cSym) {
+        const pArgs = getTypeArguments(pCore) || [];
+        const cArgs = getTypeArguments(cCore) || [];
+        if (pArgs.length === cArgs.length && cArgs.length > 0) {
+          return cArgs.every((ca, i) =>
+            isTypeEquivalentToCanonical(pArgs[i], ca, typeParamNames, depth + 1)
+          );
+        }
+      }
+      const pCalls = pCore.getCallSignatures ? pCore.getCallSignatures() : [];
+      const cCalls = cCore.getCallSignatures ? cCore.getCallSignatures() : [];
+      if (pCalls.length === 1 && cCalls.length === 1) {
+        const pParams = pCalls[0].getParameters();
+        const cParams = cCalls[0].getParameters();
+        if (pParams.length === cParams.length) {
+          const paramsOk = cParams.every((cp, i) => {
+            const pDecl = (pParams[i].getDeclarations() || [])[0];
+            const cDecl = (cp.getDeclarations() || [])[0];
+            const pt = checker.getTypeOfSymbolAtLocation(pParams[i], pDecl || sourceFile);
+            const ct = checker.getTypeOfSymbolAtLocation(cp, cDecl || sourceFile);
+            return isTypeEquivalentToCanonical(pt, ct, typeParamNames, depth + 1);
+          });
+          if (paramsOk) {
+            return isTypeEquivalentToCanonical(
+              pCalls[0].getReturnType(),
+              cCalls[0].getReturnType(),
+              typeParamNames,
+              depth + 1
+            );
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  // Union types: first try mutual assignability when no type parameters prevent it.
+  if (typeof checker.isTypeAssignableTo === "function") {
+    try {
+      // Check non-undefined union assignability via full types only if both have same optionality
+      // or compare arms pairwise below.
+      const pNonUndef = checker.getNonNullableType ? checker.getNonNullableType(propType) : propType;
+      const cNonUndef = checker.getNonNullableType ? checker.getNonNullableType(canonType) : canonType;
+      if (
+        pNonUndef &&
+        cNonUndef &&
+        checker.isTypeAssignableTo(pNonUndef, cNonUndef) &&
+        checker.isTypeAssignableTo(cNonUndef, pNonUndef)
+      ) {
+        return true;
+      }
+    } catch {
+      // Fall through to pairwise arm matching.
+    }
+  }
+  if (pInfo.arms.length !== cInfo.arms.length) return false;
+  return (
+    pInfo.arms.every((pa) =>
+      cInfo.arms.some((ca) => isTypeEquivalentToCanonical(pa, ca, typeParamNames, depth + 1))
+    ) &&
+    cInfo.arms.every((ca) =>
+      pInfo.arms.some((pa) => isTypeEquivalentToCanonical(pa, ca, typeParamNames, depth + 1))
+    )
+  );
+}
 
 function detectReactDomBaseFromProps(props) {
   const specificHtml = new Set();
@@ -1017,57 +1320,60 @@ function detectReactDomBaseFromProps(props) {
     return specificHtml.values().next().value;
   }
   if (specificHtml.size > 1) {
-    return "React.HTMLAttributes<HTMLElement>";
+    return HTML_DOM_BASE;
   }
   if (sawSvg && !sawHtml) {
-    return "React.SVGProps<SVGSVGElement>";
+    return SVG_DOM_BASE;
   }
   if (sawHtml || sawSharedDom) {
-    return "React.HTMLAttributes<HTMLElement>";
+    return HTML_DOM_BASE;
   }
   // Defeat custom `Omit<HTMLAttributes, ...>` / mapped DOM prop wrappers whose mapped property
-  // symbols carry empty declarations (`decls.length === 0`) by matching against canonical sets
-  // collected directly from `@types/react`.
-  if (canonicalHtmlDomPropNames.size >= 3 || canonicalSvgDomPropNames.size >= 3) {
+  // symbols carry empty declarations (`decls.length === 0`) by matching against canonical per-base
+  // maps collected directly from `@types/react`.
+  const htmlMap = canonicalDomPropsByBase.get(HTML_DOM_BASE);
+  const svgMap = canonicalDomPropsByBase.get(SVG_DOM_BASE);
+  const htmlSize = htmlMap ? htmlMap.size : 0;
+  const svgSize = svgMap ? svgMap.size : 0;
+  if (htmlSize >= 3 || svgSize >= 3) {
     let htmlMatches = 0;
     let svgMatches = 0;
     let svgOnlyMatches = 0;
     for (const prop of props) {
       if (isExplicitNonReactPropDecl(prop)) continue;
       const pName = prop.getName();
-      const inHtml = canonicalHtmlDomPropNames.has(pName);
-      const inSvg = canonicalSvgDomPropNames.has(pName);
+      const inHtml = Boolean(htmlMap && htmlMap.has(pName));
+      const inSvg = Boolean(svgMap && svgMap.has(pName));
       if (inHtml) htmlMatches++;
       if (inSvg) svgMatches++;
       if (inSvg && !inHtml) svgOnlyMatches++;
     }
-    const htmlThreshold = Math.min(
-      20,
-      Math.max(3, Math.floor(canonicalHtmlDomPropNames.size * 0.5))
-    );
-    const svgThreshold = Math.min(
-      20,
-      Math.max(3, Math.floor(canonicalSvgDomPropNames.size * 0.5))
-    );
+    const htmlThreshold = Math.min(20, Math.max(3, Math.floor(htmlSize * 0.5)));
+    const svgThreshold = Math.min(20, Math.max(3, Math.floor(svgSize * 0.5)));
     if (svgOnlyMatches >= 2 && svgMatches >= svgThreshold) {
-      return "React.SVGProps<SVGSVGElement>";
+      return SVG_DOM_BASE;
     }
     if (htmlMatches >= htmlThreshold) {
-      return "React.HTMLAttributes<HTMLElement>";
+      return HTML_DOM_BASE;
     }
   }
   return null;
 }
 
-function isRedundantDomProp(propSym, propName, domBase) {
+function isRedundantDomProp(propSym, propName, domBase, propType) {
   if (!domBase) return false;
   if (isReactDomAttrProperty(propSym)) return true;
-  const isSvg = domBase === "React.SVGProps<SVGSVGElement>";
-  const canonicalSet = isSvg ? canonicalSvgDomPropNames : canonicalHtmlDomPropNames;
-  if (!canonicalSet.has(propName)) return false;
-  // Skip synthetic mapped DOM props (e.g. from `Omit<HTMLAttributes, ...>` or `Assign<...>`)
-  // while keeping any prop explicitly declared in non-`@types/react` source files.
-  return !isExplicitNonReactPropDecl(propSym);
+  if (isExplicitNonReactPropDecl(propSym)) return false;
+  const fallbackBase = domBase === SVG_DOM_BASE ? SVG_DOM_BASE : HTML_DOM_BASE;
+  const canonicalMap =
+    canonicalDomPropsByBase.get(domBase) || canonicalDomPropsByBase.get(fallbackBase);
+  if (!canonicalMap) return false;
+  const canonEntry = canonicalMap.get(propName);
+  if (!canonEntry) return false;
+  if (!propType || isErrorType(propType)) return false;
+  // Only drop a synthetic/mapped prop when its resolved type matches the canonical DOM attribute
+  // type for this specific `domBase` (never dropping narrowed CVA variants like `color` or `size`).
+  return isTypeEquivalentToCanonical(propType, canonEntry.type, canonEntry.typeParamNames, 0);
 }
 
 function isBrandedStringIntersectionType(t) {
@@ -1352,7 +1658,7 @@ function isNominalTypeSymbol(sym) {
     ) {
       return true;
     }
-    const props = getOwnNonStdLibProperties(aliasType);
+    const props = getEmittableAliasProperties(aliasType);
     const isNonObjectUnion =
       aliasType.isUnion() &&
       aliasType.types.some(
@@ -1399,15 +1705,16 @@ function isNominalTypeSymbol(sym) {
   return false;
 }
 
+const activeScopeSymbols = new Set();
+
 function registerExportedNominalSymbol(exportName, sym) {
   const target = derefAlias(sym);
   if (!target || !isNominalTypeSymbol(target)) return;
-  const declName =
-    exportName === "default"
-      ? isValidIdent(target.getName()) && target.getName() !== "default"
-        ? target.getName()
-        : "DefaultExport"
-      : exportName;
+  const declName = isDefaultExportName(exportName)
+    ? isUsableDefaultIdent(target.getName())
+      ? target.getName()
+      : "DefaultExport"
+    : exportName;
   if (!isValidIdent(declName)) return;
   if (!exportedNominalTypeMap.has(target) || exportName === target.getName()) {
     exportedNominalTypeMap.set(target, declName);
@@ -1458,6 +1765,27 @@ function enqueueSupportSymbol(sym, renderedText, renamesOut) {
   if (exported) return exported;
   const topExportedName = topLevelExportedSymbols.get(target);
   if (topExportedName) return topExportedName;
+  if (target.parent && target.parent.exports) {
+    const parentDecls = target.parent.getDeclarations() || [];
+    const isDeclaredNamespace = parentDecls.some((d) => ts.isModuleDeclaration(d));
+    const parentExport = target.parent.exports.get(name);
+    const isExportedMemberOfParent = Boolean(
+      isDeclaredNamespace && parentExport && derefAlias(parentExport) === target
+    );
+    if (isExportedMemberOfParent) {
+      if (activeScopeSymbols.has(target.parent)) {
+        return null;
+      }
+      const parentExportedName = topLevelExportedSymbols.get(target.parent);
+      if (
+        parentExportedName &&
+        renderedText !== undefined &&
+        isIdentUsedInText(renderedText, `${parentExportedName}.${name}`)
+      ) {
+        return null;
+      }
+    }
+  }
   const decls = target.getDeclarations() || [];
   if (decls.length === 0) return null;
   if (
@@ -1919,6 +2247,92 @@ function formatReactPropEntry(propName, propType, isOpt, decl, enclosingNode) {
   return `${docPrefix}${formatPropName(propName)}${isOpt ? "?" : ""}: ${tyStr}`;
 }
 
+function splitTopLevelUnion(typeStr) {
+  const parts = [];
+  let angleDepth = 0;
+  let parenDepth = 0;
+  let braceDepth = 0;
+  let bracketDepth = 0;
+  let quote = null;
+  let start = 0;
+
+  for (let i = 0; i < typeStr.length; i++) {
+    const ch = typeStr[i];
+    if (quote) {
+      if (ch === "\\") {
+        i++;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "=" && typeStr[i + 1] === ">") {
+      i++;
+      continue;
+    }
+    if (ch === "<") angleDepth++;
+    else if (ch === ">" && angleDepth > 0) angleDepth--;
+    else if (ch === "(") parenDepth++;
+    else if (ch === ")" && parenDepth > 0) parenDepth--;
+    else if (ch === "{") braceDepth++;
+    else if (ch === "}" && braceDepth > 0) braceDepth--;
+    else if (ch === "[") bracketDepth++;
+    else if (ch === "]" && bracketDepth > 0) bracketDepth--;
+    else if (
+      ch === "|" &&
+      angleDepth === 0 &&
+      parenDepth === 0 &&
+      braceDepth === 0 &&
+      bracketDepth === 0
+    ) {
+      parts.push(typeStr.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(typeStr.slice(start));
+  return parts;
+}
+
+function hasTopLevelArrow(typeStr) {
+  let angleDepth = 0;
+  let parenDepth = 0;
+  let braceDepth = 0;
+  let bracketDepth = 0;
+  let quote = null;
+  for (let i = 0; i < typeStr.length; i++) {
+    const ch = typeStr[i];
+    if (quote) {
+      if (ch === "\\") i++;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "=" && typeStr[i + 1] === ">") {
+      if (angleDepth === 0 && parenDepth === 0 && braceDepth === 0 && bracketDepth === 0) {
+        return true;
+      }
+      i++;
+      continue;
+    }
+    if (ch === "<") angleDepth++;
+    else if (ch === ">" && angleDepth > 0) angleDepth--;
+    else if (ch === "(") parenDepth++;
+    else if (ch === ")" && parenDepth > 0) parenDepth--;
+    else if (ch === "{") braceDepth++;
+    else if (ch === "}" && braceDepth > 0) braceDepth--;
+    else if (ch === "[") bracketDepth++;
+    else if (ch === "]" && bracketDepth > 0) bracketDepth--;
+  }
+  return false;
+}
+
 function emitMergedUnionPropsInline(arms, enclosingNode, defaultedDiscriminants) {
   const allArmProps = [];
   for (const arm of arms) {
@@ -1938,7 +2352,7 @@ function emitMergedUnionPropsInline(arms, enclosingNode, defaultedDiscriminants)
       if (!seenInArm.add(propName)) continue;
       const decl = (prop.getDeclarations() || [])[0];
       const propType = checker.getTypeOfSymbolAtLocation(prop, decl || enclosingNode || sourceFile);
-      if (domBase && isRedundantDomProp(prop, propName, domBase)) {
+      if (domBase && isRedundantDomProp(prop, propName, domBase, propType)) {
         continue;
       }
       if (isErrorType(propType)) {
@@ -2021,7 +2435,7 @@ function emitMergedUnionPropsInline(arms, enclosingNode, defaultedDiscriminants)
         isOptionalProp: isOpt,
         knownLiteralsOut: knownLits,
       });
-      for (const piece of rendered.split(" | ")) {
+      for (const piece of splitTopLevelUnion(rendered)) {
         const trimmed = piece.trim();
         if (!trimmed || (isOpt && trimmed === "undefined")) continue;
         if (!seenParts.has(trimmed)) {
@@ -2030,7 +2444,14 @@ function emitMergedUnionPropsInline(arms, enclosingNode, defaultedDiscriminants)
         }
       }
     }
-    const tyStr = renderedParts.length > 0 ? renderedParts.join(" | ") : "unknown";
+    const tyStr =
+      renderedParts.length === 0
+        ? "unknown"
+        : renderedParts.length === 1
+          ? renderedParts[0]
+          : renderedParts
+              .map((part) => (hasTopLevelArrow(part) ? `(${part})` : part))
+              .join(" | ");
     const docPrefix =
       knownLits.length > 0
         ? `/** Known values: ${[...new Set(knownLits)].map((s) => `\`${JSON.stringify(s)}\``).join(" | ")} (or any string) */ `
@@ -2099,7 +2520,7 @@ function emitPropsTypeInline(propsType, enclosingNode, defaultedDiscriminants = 
     if (propName === "key" || propName.startsWith("__@")) continue;
     const decl = (prop.getDeclarations() || [])[0];
     const propType = checker.getTypeOfSymbolAtLocation(prop, decl || enclosingNode || sourceFile);
-    if (domBase && isRedundantDomProp(prop, propName, domBase)) {
+    if (domBase && isRedundantDomProp(prop, propName, domBase, propType)) {
       continue;
     }
     const isOpt = Boolean(prop.flags & ts.SymbolFlags.Optional);
@@ -2248,6 +2669,70 @@ function emitReactComponentTypeExpr(t, enclosingNode, depth = 0, memberFilter = 
   return inspected ? inspected.expr : null;
 }
 
+function isStdLibElidableProperty(propSym, propName, preservedBasePropNames, extendsEventLike) {
+  if (!isStdLibProperty(propSym)) return false;
+  if (preservedBasePropNames.has(propName)) return true;
+  if (extendsEventLike) {
+    return !EVENT_ESSENTIAL_MEMBERS.has(propName);
+  }
+  const decls = propSym.getDeclarations() || [];
+  if (decls.length === 0) return false;
+  return decls.every((d) => {
+    let cur = d.parent;
+    while (cur) {
+      if ((ts.isInterfaceDeclaration(cur) || ts.isClassDeclaration(cur)) && cur.name) {
+        const ownerName = cur.name.text;
+        if (GIANT_STDLIB_PROTOTYPES.has(ownerName)) return true;
+        if (EVENT_STDLIB_BASES.has(ownerName)) {
+          return !EVENT_ESSENTIAL_MEMBERS.has(propName);
+        }
+        if (!useMiresWeb && PRESERVED_STDLIB_HERITAGE_BASES.has(ownerName)) {
+          const sym = checker.getSymbolAtLocation(cur.name);
+          const ownerType = sym && checker.getDeclaredTypeOfSymbol(sym);
+          if (ownerType && checker.getPropertiesOfType(ownerType).length > 30) {
+            return true;
+          }
+        }
+      }
+      cur = cur.parent;
+    }
+    return false;
+  });
+}
+
+function getEmittableAliasProperties(typeObj) {
+  if (!typeObj || isErrorType(typeObj)) return [];
+  const emptyPreserved = new Set();
+  return checker
+    .getPropertiesOfType(typeObj)
+    .filter(
+      (p) =>
+        !p.getName().startsWith("__@") &&
+        !isStdLibElidableProperty(p, p.getName(), emptyPreserved, false)
+    );
+}
+
+function emitCustomEventInterface(out, doc, indent, exportKw, name, tps, detailTy) {
+  if (useMiresWeb) {
+    out.push(
+      `${doc}${indent}${exportKw}interface ${name}${tps} extends Event {\n${indent}    readonly detail: ${detailTy};\n${indent}}\n\n`
+    );
+  } else {
+    out.push(
+      `${doc}${indent}${exportKw}interface ${name}${tps} {\n` +
+        `${indent}    readonly detail: ${detailTy};\n` +
+        `${indent}    readonly type: string;\n` +
+        `${indent}    readonly target: EventTarget | null;\n` +
+        `${indent}    readonly currentTarget: EventTarget | null;\n` +
+        `${indent}    readonly defaultPrevented: boolean;\n` +
+        `${indent}    readonly timeStamp: number;\n` +
+        `${indent}    preventDefault(): void;\n` +
+        `${indent}    stopPropagation(): void;\n` +
+        `${indent}}\n\n`
+    );
+  }
+}
+
 function emitInterfaceFromType(out, exportKw, name, typeParamDecls, typeObj, doc, indent, ifaceDecl) {
   const props = checker.getPropertiesOfType(typeObj);
   const domBase = reactFlag ? detectReactDomBaseFromProps(props) : null;
@@ -2256,6 +2741,7 @@ function emitInterfaceFromType(out, exportKw, name, typeParamDecls, typeObj, doc
   const preservedBases = [];
   const preservedBasePropNames = new Set();
   let extendsCustomEvent = false;
+  let extendsUnpreservedEvent = false;
   if (ifaceDecl && ifaceDecl.heritageClauses) {
     for (const hc of ifaceDecl.heritageClauses) {
       if (hc.token !== ts.SyntaxKind.ExtendsKeyword) continue;
@@ -2265,13 +2751,29 @@ function emitInterfaceFromType(out, exportKw, name, typeParamDecls, typeObj, doc
         if (!baseSym) continue;
         if (isCustomEventType(baseType)) {
           extendsCustomEvent = true;
-          if (!preservedBases.includes("Event")) preservedBases.push("Event");
+          if (useMiresWeb) {
+            if (!preservedBases.includes("Event")) preservedBases.push("Event");
+            for (const bp of checker.getPropertiesOfType(baseType)) {
+              if (bp.getName() !== "detail") {
+                preservedBasePropNames.add(bp.getName());
+              }
+            }
+          } else {
+            extendsUnpreservedEvent = true;
+          }
           continue;
         }
         if (isStdLibDeclaredType(baseType)) {
           const stdName = baseSym.getName();
-          if (PRESERVED_STDLIB_HERITAGE_BASES.has(stdName) && !preservedBases.includes(stdName)) {
-            preservedBases.push(stdName);
+          if (useMiresWeb && PRESERVED_STDLIB_HERITAGE_BASES.has(stdName)) {
+            if (!preservedBases.includes(stdName)) {
+              preservedBases.push(stdName);
+            }
+            for (const bp of checker.getPropertiesOfType(baseType)) {
+              preservedBasePropNames.add(bp.getName());
+            }
+          } else if (EVENT_STDLIB_BASES.has(stdName)) {
+            extendsUnpreservedEvent = true;
           }
           continue;
         }
@@ -2309,11 +2811,21 @@ function emitInterfaceFromType(out, exportKw, name, typeParamDecls, typeObj, doc
     const propDecls = prop.getDeclarations() || [];
     const decl = propDecls[0];
     const propType = checker.getTypeOfSymbolAtLocation(prop, decl || sourceFile);
-    if (domBase && isRedundantDomProp(prop, propName, domBase)) {
+    if (domBase && isRedundantDomProp(prop, propName, domBase, propType)) {
       continue;
     }
     if (hasCssBase && isRedundantCssProp(prop, propName)) continue;
-    if (isStdLibProperty(prop) && !(extendsCustomEvent && propName === "detail")) continue;
+    if (
+      isStdLibElidableProperty(
+        prop,
+        propName,
+        preservedBasePropNames,
+        extendsUnpreservedEvent
+      ) &&
+      !(extendsCustomEvent && propName === "detail")
+    ) {
+      continue;
+    }
     if (
       preservedBasePropNames.has(propName) &&
       (!decl || !ifaceDecl || decl.parent !== ifaceDecl)
@@ -2324,17 +2836,12 @@ function emitInterfaceFromType(out, exportKw, name, typeParamDecls, typeObj, doc
     const isMethodDecl = propDecls.some(
       (d) => ts.isMethodSignature(d) || ts.isMethodDeclaration(d)
     );
-    if (!isOpt && isValidIdent(propName) && propType && !isErrorType(propType)) {
+    if (!isOpt && isMethodDecl && isValidIdent(propName) && propType && !isErrorType(propType)) {
       const propCallSigs = propType.getCallSignatures ? propType.getCallSignatures() : [];
       const propCtorSigs = propType.getConstructSignatures
         ? propType.getConstructSignatures()
         : [];
-      const propOwnProps = propCallSigs.length > 0 ? getOwnNonStdLibProperties(propType) : [];
-      if (
-        propCallSigs.length > 0 &&
-        propCtorSigs.length === 0 &&
-        (isMethodDecl || propOwnProps.length === 0)
-      ) {
+      if (propCallSigs.length > 0 && propCtorSigs.length === 0) {
         const propDoc = formatDocComment(prop, `${indent}    `);
         for (let i = 0; i < propCallSigs.length; i++) {
           const sig = propCallSigs[i];
@@ -2516,7 +3023,8 @@ function emitHybridCallableConst(
   isDefault,
   memberFilter,
   declNode,
-  depth = 0
+  depth = 0,
+  visitedTypes = new Set()
 ) {
   if (!varType || isErrorType(varType)) return false;
   const callSigs = varType.getCallSignatures ? varType.getCallSignatures() : [];
@@ -2524,6 +3032,11 @@ function emitHybridCallableConst(
   if (callSigs.length === 0 || ctorSigs.length > 0) return false;
   const ownProps = getOwnNonStdLibProperties(varType);
   if (ownProps.length === 0) return false;
+  const varSym = varType.getSymbol ? varType.getSymbol() : null;
+  if (visitedTypes.has(varType) || (varSym && visitedTypes.has(varSym))) return false;
+  const nextVisited = new Set(visitedTypes);
+  nextVisited.add(varType);
+  if (varSym) nextVisited.add(varSym);
 
   const fnDeclKw = depth === 0 ? `${exportKw}declare ` : exportKw;
   if (!memberFilter) {
@@ -2555,6 +3068,8 @@ function emitHybridCallableConst(
     const pCallSigs = pType.getCallSignatures ? pType.getCallSignatures() : [];
     const pCtorSigs = pType.getConstructSignatures ? pType.getConstructSignatures() : [];
     const pOwnProps = pCallSigs.length > 0 ? getOwnNonStdLibProperties(pType) : [];
+    const pSym = pType.getSymbol ? pType.getSymbol() : null;
+    const pVisited = nextVisited.has(pType) || (pSym && nextVisited.has(pSym));
     if (pCallSigs.length > 0 && pCtorSigs.length === 0 && pOwnProps.length === 0) {
       for (let i = 0; i < pCallSigs.length; i++) {
         const sig = pCallSigs[i];
@@ -2570,7 +3085,9 @@ function emitHybridCallableConst(
       pCallSigs.length > 0 &&
       pCtorSigs.length === 0 &&
       pOwnProps.length > 0 &&
-      depth < 3
+      !pVisited &&
+      depth < 2 &&
+      pOwnProps.length <= 32
     ) {
       emitHybridCallableConst(
         nsBody,
@@ -2582,7 +3099,8 @@ function emitHybridCallableConst(
         false,
         step.childFilter,
         pDecl || declNode,
-        depth + 1
+        depth + 1,
+        nextVisited
       );
     } else if (!step.childFilter) {
       const tyStr = typeToCleanString(pType, pDecl || declNode || sourceFile, {
@@ -2615,12 +3133,12 @@ function emitSymbol(
   const target = derefAlias(sym);
   if (!target) return;
   const decls = target.getDeclarations() || [];
-  const isDefault = exportName === "default";
+  const isDefault = isDefaultExportName(exportName);
   const declIdent = decls.find((d) => d.name && ts.isIdentifier(d.name))?.name.text;
   const declName = isDefault
-    ? isValidIdent(target.getName()) && target.getName() !== "default"
+    ? isUsableDefaultIdent(target.getName())
       ? target.getName()
-      : declIdent && isValidIdent(declIdent)
+      : isUsableDefaultIdent(declIdent)
         ? declIdent
         : "DefaultExport"
     : exportName;
@@ -2635,6 +3153,15 @@ function emitSymbol(
   const hasMergedType =
     Boolean(flags & (ts.SymbolFlags.Interface | ts.SymbolFlags.TypeAlias)) &&
     !emittedTypeNames.has(emitKey);
+  const hasMergedNamespace = Boolean(
+    flags & (ts.SymbolFlags.NamespaceModule | ts.SymbolFlags.ValueModule)
+  );
+  let emittedAny = false;
+  const finishDefault = () => {
+    if (isDefault && emittedAny) {
+      out.push(`${indent}export default ${declName};\n\n`);
+    }
+  };
 
   // Enum
   if (flags & (ts.SymbolFlags.RegularEnum | ts.SymbolFlags.ConstEnum)) {
@@ -2654,16 +3181,22 @@ function emitSymbol(
         }
       }
       out.push(`${indent}}\n\n`);
-      if (isDefault) out.push(`${indent}export default ${declName};\n\n`);
-      return;
+      emittedAny = true;
+      if (!hasMergedNamespace) {
+        finishDefault();
+        return;
+      }
     }
   }
 
   // Class
   if (flags & ts.SymbolFlags.Class) {
     if (emitClassDecl(out, exportKw, declName, target, isExported, indent)) {
-      if (isDefault) out.push(`${indent}export default ${declName};\n\n`);
-      return;
+      emittedAny = true;
+      if (!hasMergedNamespace) {
+        finishDefault();
+        return;
+      }
     }
   }
 
@@ -2682,13 +3215,13 @@ function emitSymbol(
       if (memberFilter) {
         if (inspected && inspected.subParts.length > 0) {
           out.push(`${doc}${indent}${exportKw}declare const ${declName}: ${inspected.expr};\n\n`);
-          if (isDefault) out.push(`${indent}export default ${declName};\n\n`);
+          emittedAny = true;
         }
         handledFn = true;
       } else if (inspected) {
         if (inspected.subParts.length > 0) {
           out.push(`${doc}${indent}${exportKw}declare const ${declName}: ${inspected.expr};\n\n`);
-          if (isDefault) out.push(`${indent}export default ${declName};\n\n`);
+          emittedAny = true;
           handledFn = true;
         } else if (inspected.reactSigs && inspected.reactSigs.length > 0) {
           for (const sig of inspected.reactSigs) {
@@ -2699,7 +3232,7 @@ function emitSymbol(
             );
           }
           out.push("\n");
-          if (isDefault) out.push(`${indent}export default ${declName};\n\n`);
+          emittedAny = true;
           handledFn = true;
         }
       }
@@ -2724,17 +3257,24 @@ function emitSymbol(
         );
       }
       out.push("\n");
-      if (isDefault) out.push(`${indent}export default ${declName};\n\n`);
+      emittedAny = true;
     }
-    if (!hasMergedType) {
+    if (!hasMergedType && !hasMergedNamespace) {
+      finishDefault();
       return;
     }
   }
 
-  // Variable / Constant (including React FC / ForwardRef / Compound / OverridableComponent)
+  // Variable / Constant / Re-exported Method or Property (including React FC / ForwardRef /
+  // Compound / OverridableComponent, and CJS-instance method re-exports like `import { chunk } from "lodash"`).
   if (
+    !emittedAny &&
     (isExported || !hasMergedType) &&
-    (flags & (ts.SymbolFlags.Variable | ts.SymbolFlags.BlockScopedVariable))
+    (flags &
+      (ts.SymbolFlags.Variable |
+        ts.SymbolFlags.BlockScopedVariable |
+        ts.SymbolFlags.Method |
+        ts.SymbolFlags.Property))
   ) {
     const varDecl = decls.find((d) => ts.isVariableDeclaration(d)) || decls[0] || sourceFile;
     const varType = checker.getTypeOfSymbolAtLocation(target, varDecl);
@@ -2748,7 +3288,7 @@ function emitSymbol(
       const reactExpr = emitReactComponentTypeExpr(varType, varDecl, 0, memberFilter);
       if (reactExpr) {
         out.push(`${doc}${indent}${exportKw}declare const ${declName}: ${reactExpr};\n\n`);
-        if (isDefault) out.push(`${indent}export default ${declName};\n\n`);
+        emittedAny = true;
         handledVar = true;
       }
     }
@@ -2761,20 +3301,45 @@ function emitSymbol(
         varType,
         doc,
         indent,
-        isDefault,
+        false,
         memberFilter,
         varDecl,
         0
       )
     ) {
+      emittedAny = true;
       handledVar = true;
+    }
+    // Promote pure-function `const` exports (`callSigs > 0`, no constructors, no own properties,
+    // e.g. `export declare const chunk: <T>(...) => ...`) to `declare function` declarations so
+    // generic parameters and overloads lower to direct callable Rust functions.
+    if (!handledVar && !memberFilter && isExported) {
+      const callSigs = varType.getCallSignatures ? varType.getCallSignatures() : [];
+      const ctorSigs = varType.getConstructSignatures ? varType.getConstructSignatures() : [];
+      const ownProps = callSigs.length > 0 ? getOwnNonStdLibProperties(varType) : [];
+      if (callSigs.length > 0 && ctorSigs.length === 0 && ownProps.length === 0) {
+        for (let i = 0; i < callSigs.length; i++) {
+          const sig = callSigs[i];
+          const sDecl = sig.getDeclaration && sig.getDeclaration();
+          const mTps = formatCallSigTypeParams(sig);
+          const paramsStr = formatSignatureParams(sig, sDecl || varDecl || sourceFile);
+          const retStr = formatCallSigReturn(sig, varDecl);
+          out.push(
+            `${i === 0 ? doc : ""}${indent}${exportKw}declare function ${declName}${mTps}(${paramsStr}): ${retStr};\n`
+          );
+        }
+        out.push("\n");
+        emittedAny = true;
+        handledVar = true;
+      }
     }
     if (!handledVar && !memberFilter) {
       const tyStr = typeToCleanString(varType, varDecl);
       out.push(`${doc}${indent}${exportKw}declare const ${declName}: ${tyStr};\n\n`);
-      if (isDefault) out.push(`${indent}export default ${declName};\n\n`);
+      emittedAny = true;
     }
-    if (!hasMergedType) {
+    if (!hasMergedType && !hasMergedNamespace) {
+      finishDefault();
       return;
     }
   }
@@ -2864,9 +3429,7 @@ function emitSymbol(
         ceArgs && ceArgs.length > 0
           ? typeToCleanString(ceArgs[0], aliasDecl || sourceFile)
           : "unknown";
-      out.push(
-        `${doc}${indent}${exportKw}interface ${declName}${tps} extends Event {\n${indent}    readonly detail: ${detailTy};\n${indent}}\n\n`
-      );
+      emitCustomEventInterface(out, doc, indent, exportKw, declName, tps, detailTy);
       return;
     }
     if (isStdLibDeclaredType(aliasType)) {
@@ -2910,7 +3473,7 @@ function emitSymbol(
     }
 
     // Flatten concrete object/utility/intersection/mapped/discriminated-union/hybrid-callable aliases into interfaces!
-    const props = getOwnNonStdLibProperties(aliasType);
+    const props = getEmittableAliasProperties(aliasType);
     const callSigs = aliasType.getCallSignatures ? aliasType.getCallSignatures() : [];
     const isNonObjectUnion =
       aliasType.isUnion() &&
@@ -2973,69 +3536,83 @@ function emitSymbol(
   }
 
   // Namespace
-  if (flags & (ts.SymbolFlags.NamespaceModule | ts.SymbolFlags.ValueModule)) {
+  if (hasMergedNamespace && !activeScopeSymbols.has(target)) {
     const nsExports = checker.getExportsOfModule(target);
     if (nsExports && nsExports.length > 0) {
       const childScope = scopePrefix ? `${scopePrefix}.${declName}` : declName;
       const nsBody = [];
-      if (memberFilter) {
-        const emittedChildren = new Set();
-        for (const child of nsExports) {
-          const step = nextMemberFilter(memberFilter, child.getName());
-          if (!step.matched) continue;
-          emittedChildren.add(child.getName());
-          emitSymbol(
-            nsBody,
-            child.getName(),
-            child,
-            true,
-            `${indent}    `,
-            step.childFilter,
-            childScope
-          );
-        }
-        // Pull in any sibling types/interfaces/enums/namespaces inside the same namespace
-        // referenced by the emitted members so qualified `Ns.Type` references remain self-contained.
-        let addedSibling = true;
-        while (addedSibling && nsBody.length > 0) {
-          addedSibling = false;
-          const text = nsBody.join("");
-          for (const child of nsExports) {
-            const cName = child.getName();
-            if (emittedChildren.has(cName)) continue;
-            const cTarget = derefAlias(child);
-            const isTypeOrNs = Boolean(
-              cTarget &&
-                (cTarget.flags &
-                  (ts.SymbolFlags.Interface |
-                    ts.SymbolFlags.TypeAlias |
-                    ts.SymbolFlags.Class |
-                    ts.SymbolFlags.RegularEnum |
-                    ts.SymbolFlags.ConstEnum |
-                    ts.SymbolFlags.NamespaceModule |
-                    ts.SymbolFlags.ValueModule))
+      activeScopeSymbols.add(target);
+      try {
+        const usableChildren = nsExports.filter((child) => {
+          const cName = child.getName();
+          if (cName === "export=" || cName === "prototype") return false;
+          const cTarget = derefAlias(child);
+          if (cTarget === target || activeScopeSymbols.has(cTarget)) return false;
+          return true;
+        });
+        if (memberFilter) {
+          const emittedChildren = new Set();
+          for (const child of usableChildren) {
+            const step = nextMemberFilter(memberFilter, child.getName());
+            if (!step.matched) continue;
+            emittedChildren.add(child.getName());
+            emitSymbol(
+              nsBody,
+              child.getName(),
+              child,
+              true,
+              `${indent}    `,
+              step.childFilter,
+              childScope
             );
-            if (!isTypeOrNs) continue;
-            if (isIdentUsedInText(text, cName)) {
-              emittedChildren.add(cName);
-              emitSymbol(nsBody, cName, child, true, `${indent}    `, null, childScope);
-              addedSibling = true;
+          }
+          // Pull in any sibling types/interfaces/enums/namespaces inside the same namespace
+          // referenced by the emitted members so qualified `Ns.Type` references remain self-contained.
+          let addedSibling = true;
+          while (addedSibling && nsBody.length > 0) {
+            addedSibling = false;
+            const text = nsBody.join("");
+            for (const child of usableChildren) {
+              const cName = child.getName();
+              if (emittedChildren.has(cName)) continue;
+              const cTarget = derefAlias(child);
+              const isTypeOrNs = Boolean(
+                cTarget &&
+                  (cTarget.flags &
+                    (ts.SymbolFlags.Interface |
+                      ts.SymbolFlags.TypeAlias |
+                      ts.SymbolFlags.Class |
+                      ts.SymbolFlags.RegularEnum |
+                      ts.SymbolFlags.ConstEnum |
+                      ts.SymbolFlags.NamespaceModule |
+                      ts.SymbolFlags.ValueModule))
+              );
+              if (!isTypeOrNs) continue;
+              if (isIdentUsedInText(text, cName)) {
+                emittedChildren.add(cName);
+                emitSymbol(nsBody, cName, child, true, `${indent}    `, null, childScope);
+                addedSibling = true;
+              }
             }
           }
+        } else {
+          for (const child of usableChildren) {
+            emitSymbol(nsBody, child.getName(), child, true, `${indent}    `, null, childScope);
+          }
         }
-      } else {
-        for (const child of nsExports) {
-          emitSymbol(nsBody, child.getName(), child, true, `${indent}    `, null, childScope);
-        }
+      } finally {
+        activeScopeSymbols.delete(target);
       }
       if (nsBody.length > 0) {
-        out.push(`${doc}${indent}${exportKw}declare namespace ${declName} {\n`);
+        const nsDoc = emittedAny ? "" : doc;
+        out.push(`${nsDoc}${indent}${exportKw}declare namespace ${declName} {\n`);
         out.push(...nsBody);
         out.push(`${indent}}\n\n`);
-        if (isDefault) out.push(`${indent}export default ${declName};\n\n`);
+        emittedAny = true;
       }
     }
   }
+  finishDefault();
 }
 
 // Record local aliased type imports (`import { RenamedHelper as LocalHelper }`) upfront
@@ -3082,7 +3659,6 @@ if (sourceFile.referencedFiles && sourceFile.referencedFiles.length > 0) {
 // Supports both whole root names (`AnimatePresence`, `default`) and dotted member selectors
 // (`motion.div`, `Dialog.Root`, `Form.Field.Label`, `default.Item`) so compound bundles like
 // `motion` skip expanding unrequested members.
-const rawInclude = process.argv.slice(4);
 const includeRoots = new Map();
 for (const entry of rawInclude) {
   const dot = entry.indexOf(".");
@@ -3107,7 +3683,8 @@ function memberFilterForExport(exp) {
   if (!includeRoots.size) return { selected: true, memberFilter: null };
   const expName = exp.getName();
   const keys = [expName];
-  if (expName === "default") {
+  if (isDefaultExportName(expName)) {
+    keys.push("default");
     const target = derefAlias(exp);
     if (target) {
       keys.push(target.getName());
@@ -3153,10 +3730,11 @@ for (const exp of exportsToResolve) {
   registerExportedNominalSymbol(exp.getName(), exp);
   const target = derefAlias(exp);
   const expName = exp.getName();
-  const declName =
-    expName === "default" && target && isValidIdent(target.getName()) && target.getName() !== "default"
+  const declName = isDefaultExportName(expName)
+    ? target && isUsableDefaultIdent(target.getName())
       ? target.getName()
-      : expName;
+      : "DefaultExport"
+    : expName;
   if (isValidIdent(declName)) {
     allocatedTopLevelNames.add(declName);
     if (target && !topLevelExportedSymbols.has(target)) {
@@ -3206,9 +3784,7 @@ if (deferredNamespaces.length > 0) {
 
 if (sawCustomEventRef && !emittedNames.has("CustomEvent")) {
   emittedNames.add("CustomEvent");
-  supportChunks.push(
-    "interface CustomEvent<T = unknown> extends Event {\n    readonly detail: T;\n}\n\n"
-  );
+  emitCustomEventInterface(supportChunks, "", "", "", "CustomEvent", "<T = unknown>", "T");
 }
 
 // Preserve local aliased type imports (`import { RenamedHelper as LocalHelper } from "./helpers"`)

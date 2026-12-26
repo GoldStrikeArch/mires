@@ -271,6 +271,7 @@ export interface MiresBuildSession {
     importer?: string,
     options?: { readonly onlyOutOfRoot?: boolean }
   ): boolean;
+  canResolveBareInCrate(source: string, importer?: string): boolean;
   setProfile(profile: MiresBuildProfile): void;
   getProfile(): MiresBuildProfile;
   build(): Promise<{ report: MiresBuildReport; prevEmitted: Set<string> }>;
@@ -310,6 +311,11 @@ export const MIRES_RESOLVE_ANCHOR_FILENAME: "__mires_resolve_anchor__.mjs";
 
 export function stripQuery(id: string): string;
 export function resolveCrateDir(options?: MiresBundlerOptions, projectRoot?: string | null): string;
+export function canResolveBareInCrate(
+  source: string,
+  importer?: string,
+  crateDir?: string | null
+): boolean;
 export function isReanchorableBareSpecifier(source: string): boolean;
 export function shouldReanchorBareImport(
   source: string,

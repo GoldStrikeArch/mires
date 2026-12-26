@@ -39,8 +39,8 @@ jobs:
           sh -n scripts/install.sh
           bash -n scripts/ergonomics-e2e.sh scripts/framework-sdk-e2e.sh scripts/apps-e2e.sh scripts/metamorphic-test.sh scripts/fuzz/run.sh scripts/fast-gate.sh scripts/react-ecosystem-smoke.sh scripts/react-dom-island-hardening.sh scripts/scaffold-e2e.sh scripts/bundler-e2e.sh .githooks/pre-commit .githooks/pre-push scripts/runtime-perf.sh
           shellcheck scripts/install.sh scripts/ergonomics-e2e.sh scripts/framework-sdk-e2e.sh scripts/apps-e2e.sh scripts/metamorphic-test.sh scripts/fuzz/run.sh scripts/fast-gate.sh scripts/react-ecosystem-smoke.sh scripts/react-dom-island-hardening.sh scripts/scaffold-e2e.sh scripts/bundler-e2e.sh .githooks/pre-commit .githooks/pre-push scripts/runtime-perf.sh
-          bash -n scripts/onboarding-e2e.sh scripts/react-release-parity-e2e.sh scripts/npm-consumer-e2e.sh scripts/framework-browser-e2e.sh
-          shellcheck scripts/onboarding-e2e.sh scripts/react-release-parity-e2e.sh scripts/npm-consumer-e2e.sh scripts/framework-browser-e2e.sh
+          bash -n scripts/onboarding-e2e.sh scripts/react-release-parity-e2e.sh scripts/npm-consumer-e2e.sh scripts/framework-browser-e2e.sh scripts/bindgen-real-npm-e2e.sh
+          shellcheck scripts/onboarding-e2e.sh scripts/react-release-parity-e2e.sh scripts/npm-consumer-e2e.sh scripts/framework-browser-e2e.sh scripts/bindgen-real-npm-e2e.sh
 
   deny:
     runs-on: ubuntu-latest
@@ -492,3 +492,29 @@ jobs:
         run: pnpm --dir oracle/framework-browser-e2e exec playwright install --with-deps chromium
       - name: Run real-framework headless Chromium E2E suite
         run: bash scripts/framework-browser-e2e.sh --skip-install
+
+  bindgen-real-npm-e2e:
+    needs: compiler-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: oracle/bindgen-real-npm/package-lock.json
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: bindgen-real-npm-e2e
+      - uses: actions/download-artifact@v8
+        with:
+          name: compiler-bundle-${{ github.run_id }}
+      - name: Extract compiler bundle
+        run: |
+          tar -xf compiler-bundle.tar
+          rm -f compiler-bundle.tar
+      - name: Install real-npm bindgen oracle dependencies
+        run: npm --prefix oracle/bindgen-real-npm ci --ignore-scripts
+      - name: Run real-npm bindgen compile-check suite
+        run: bash scripts/bindgen-real-npm-e2e.sh --skip-install --target-dir "$PWD/target"

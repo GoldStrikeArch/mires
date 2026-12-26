@@ -1,5 +1,6 @@
 //! Cargo `rustc` invocation and JSON artifact message extraction.
 
+use std::collections::BTreeSet;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -18,6 +19,7 @@ use super::fingerprint::{
     apply_default_cargo_env, build_target_rustflags, collect_link_env_overrides, compute_build_fp,
     compute_link_fp, effective_cfgs, resolve_codegen_units,
 };
+use super::local_assets::discover_local_use_client_specifiers;
 use super::plan::BuildPlan;
 
 #[derive(Debug, Deserialize)]
@@ -41,14 +43,32 @@ struct CargoArtifactTarget {
 }
 
 pub(super) const ENV_RSC_SPLIT: &str = "MIRES_RSC_SPLIT";
+pub(super) const ENV_RSC_CLIENT_SPECIFIERS: &str = "MIRES_RSC_CLIENT_SPECIFIERS";
+pub(super) const ENV_RSC_LOCAL_DIRS: &str = "MIRES_RSC_LOCAL_DIRS";
 
 /// Collect link-affecting environment overrides including the build's RSC-split setting
 /// (`MIRES_RSC_SPLIT=1` when `use_client` is active) so toggling `--use-client` invalidates
 /// `mires_link_fp` without invalidating cached dependency `.rlib`s (`mires_build_fp`).
+#[cfg(test)]
 pub(super) fn effective_link_env_overrides(use_client: bool) -> Vec<(String, String)> {
+    effective_link_env_overrides_with_specs(use_client, &BTreeSet::new())
+}
+
+pub(super) fn effective_link_env_overrides_with_specs(
+    use_client: bool,
+    client_specifiers: &BTreeSet<String>,
+) -> Vec<(String, String)> {
     let mut overrides = collect_link_env_overrides();
     if use_client {
         overrides.push((ENV_RSC_SPLIT.to_owned(), "1".to_owned()));
+        if !client_specifiers.is_empty() {
+            let joined = client_specifiers
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join("\n");
+            overrides.push((ENV_RSC_CLIENT_SPECIFIERS.to_owned(), joined));
+        }
     }
     overrides
 }
@@ -75,7 +95,18 @@ pub(super) fn run_cargo_rustc(
 
     let profile = ctx.config.profile();
     let codegen_units = resolve_codegen_units(profile);
-    let link_env_overrides = effective_link_env_overrides(ctx.config.use_client);
+    let (rsc_client_specifiers, rsc_local_dirs) = if ctx.config.use_client {
+        discover_local_use_client_specifiers(
+            &ctx.package.manifest_dir,
+            ctx.js_dir.as_deref(),
+            &ctx.workspace_root,
+            &ctx.config.out_dir,
+        )
+    } else {
+        (BTreeSet::new(), Vec::new())
+    };
+    let link_env_overrides =
+        effective_link_env_overrides_with_specs(ctx.config.use_client, &rsc_client_specifiers);
     let build_fp = compute_build_fp(
         toolchain,
         ctx.config.panic,
@@ -150,8 +181,30 @@ pub(super) fn run_cargo_rustc(
     }
     if ctx.config.use_client {
         cmd.env(ENV_RSC_SPLIT, "1");
+        if rsc_client_specifiers.is_empty() {
+            cmd.env_remove(ENV_RSC_CLIENT_SPECIFIERS);
+        } else {
+            let joined = rsc_client_specifiers
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join("\n");
+            cmd.env(ENV_RSC_CLIENT_SPECIFIERS, joined);
+        }
+        if rsc_local_dirs.is_empty() {
+            cmd.env_remove(ENV_RSC_LOCAL_DIRS);
+        } else {
+            let joined = rsc_local_dirs
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("\n");
+            cmd.env(ENV_RSC_LOCAL_DIRS, joined);
+        }
     } else {
         cmd.env_remove(ENV_RSC_SPLIT);
+        cmd.env_remove(ENV_RSC_CLIENT_SPECIFIERS);
+        cmd.env_remove(ENV_RSC_LOCAL_DIRS);
     }
 
     let target_dir = plan

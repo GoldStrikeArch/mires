@@ -1357,6 +1357,27 @@ fn emit_field_setter(
     }
 }
 
+/// If `core_ty` syntactically names `JsFn<Args>` or `JsFn<Args, Ret>` (with optional leading path
+/// segments), returns `(args_ty, ret_ty)` where a missing return parameter defaults to `()`.
+fn extract_js_fn_args_ret(core_ty: &Type) -> Option<(TokenStream, TokenStream)> {
+    let Type::Path(type_path) = unwrap_type_parens(core_ty) else {
+        return None;
+    };
+    if type_path.qself.is_some() {
+        return None;
+    }
+    let last = type_path.path.segments.last()?;
+    if last.ident != "JsFn" {
+        return None;
+    }
+    let type_args = angle_type_args(&last.arguments);
+    match type_args.as_slice() {
+        [args] => Some((quote! { #args }, quote! { () })),
+        [args, ret] => Some((quote! { #args }, quote! { #ret })),
+        _ => None,
+    }
+}
+
 /// Emits the value builder method for one `#[js_interface]` field.
 fn emit_builder_field_methods(field: &InterfaceField, rt: &TokenStream) -> TokenStream {
     let field_vis = &field.vis;
@@ -1365,6 +1386,38 @@ fn emit_builder_field_methods(field: &InterfaceField, rt: &TokenStream) -> Token
     let field_ty = field.field_ty.full();
     let js_key = &field.js_key;
     let method_where = field.host_value_where(rt);
+
+    if let Some((args_ty, ret_ty)) = extract_js_fn_args_ret(field.core_ty()) {
+        if field.field_ty.is_optional() {
+            return quote! {
+                #(#field_cfgs)*
+                #[must_use]
+                #field_vis fn #field_ident<__MiresM>(
+                    self,
+                    value: impl #rt::IntoOptionalJsFn<#args_ty, #ret_ty, __MiresM>,
+                ) -> Self {
+                    let __mires_val = match #rt::IntoOptionalJsFn::into_optional_js_fn(value) {
+                        ::core::option::Option::Some(v) => #rt::JsValue::erase(v),
+                        ::core::option::Option::None => #rt::JsValue::undefined(),
+                    };
+                    let _ = self.obj.set(#js_key, __mires_val);
+                    self
+                }
+            };
+        }
+        return quote! {
+            #(#field_cfgs)*
+            #[must_use]
+            #field_vis fn #field_ident<__MiresM>(
+                self,
+                value: impl #rt::IntoJsFn<#args_ty, #ret_ty, __MiresM>,
+            ) -> Self {
+                let __mires_fn = #rt::IntoJsFn::into_js_fn(value);
+                let _ = self.obj.set(#js_key, #rt::JsValue::erase(__mires_fn));
+                self
+            }
+        };
+    }
 
     if field.field_ty.is_optional() {
         let some_expr = field.erase_expr(quote! { v }, rt);
@@ -2087,44 +2140,6 @@ pub(crate) fn expand_interface(attr: TokenStream, item: TokenStream) -> syn::Res
         &cfg_attrs,
     );
     let ts_deps_fn = emit_ts_deps_fn(&args.extends, &fields);
-    let decode_method = if fields.iter().any(|f| f.raw_name == "decode") {
-        quote! {}
-    } else {
-        quote! {
-            /// Decodes this JavaScript interface view into any Rust type via compiler-driven
-            /// marshaling (`JsValue::decode`), without requiring `#[derive(FromJs)]` or `serde`.
-            #[inline]
-            pub fn decode<__MiresT>(&self) -> ::core::result::Result<__MiresT, #rt::JsDecodeError> {
-                self.handle.as_value().decode()
-            }
-        }
-    };
-    let decode_or_default_method = if fields.iter().any(|f| f.raw_name == "decode_or_default") {
-        quote! {}
-    } else {
-        quote! {
-            /// Decodes this JavaScript interface view into `__MiresT`, returning
-            /// `__MiresT::default()` if nullish or if decoding fails (`JsValue::decode_or_default`).
-            #[inline]
-            #[must_use]
-            pub fn decode_or_default<__MiresT: ::core::default::Default>(&self) -> __MiresT {
-                self.handle.as_value().decode_or_default()
-            }
-        }
-    };
-    let from_rust_method = if fields.iter().any(|f| f.raw_name == "from_rust") {
-        quote! {}
-    } else {
-        quote! {
-            /// Encodes a Rust value into a JavaScript object (`JsValue::encode`) and wraps it as
-            /// this typed interface view.
-            #[inline]
-            #[must_use]
-            pub fn from_rust<__MiresT: ?::core::marker::Sized>(value: &__MiresT) -> Self {
-                Self::from_value_unchecked(#rt::JsValue::encode(value))
-            }
-        }
-    };
 
     Ok(quote! {
         #(#kept_attrs)*
@@ -2184,12 +2199,6 @@ pub(crate) fn expand_interface(attr: TokenStream, item: TokenStream) -> syn::Res
             #vis fn builder() -> #builder_ident #ty_generics {
                 #builder_prefix::new()
             }
-
-            #decode_method
-
-            #decode_or_default_method
-
-            #from_rust_method
 
             #inline_accessors
         }
@@ -2970,7 +2979,7 @@ mod tests {
     }
 
     #[test]
-    fn emits_decode_decode_or_default_from_rust_and_defaulted_builder() {
+    fn omits_inherent_decode_from_rust_helpers_and_emits_defaulted_builder() {
         let expanded = expand_str(
             r#"crate = custom_mires"#,
             r#"
@@ -2982,29 +2991,16 @@ mod tests {
         )
         .unwrap();
 
-        syn::parse_file(&expanded)
-            .expect("expanded interface with decode/from_rust/defaults parses");
+        syn::parse_file(&expanded).expect("expanded interface with defaulted generics parses");
+        // `decode`, `decode_or_default`, and `from_rust` are provided via `mires::JsInterfaceExt`
+        // rather than inherent methods so user `impl` blocks and `js_bindings!` never hit E0592.
         assert!(
-            expanded.contains(
-                "pub fn decode < __MiresT > (& self) -> :: core :: result :: Result < __MiresT , custom_mires :: __export :: JsDecodeError >"
-            ),
-            "{expanded}"
+            !expanded.contains("pub fn decode"),
+            "#[js_interface] must not emit inherent decode/decode_or_default:\n{expanded}"
         );
         assert!(
-            expanded.contains(
-                "pub fn decode_or_default < __MiresT : :: core :: default :: Default > (& self) -> __MiresT"
-            ),
-            "{expanded}"
-        );
-        assert!(
-            expanded.contains(
-                "pub fn from_rust < __MiresT : ? :: core :: marker :: Sized > (value : & __MiresT) -> Self"
-            ),
-            "{expanded}"
-        );
-        assert!(
-            expanded.contains("custom_mires :: __export :: JsValue :: encode (value)"),
-            "{expanded}"
+            !expanded.contains("pub fn from_rust"),
+            "#[js_interface] must not emit inherent from_rust:\n{expanded}"
         );
         assert!(
             expanded.contains("impl QueryOptions < JsValue , JsValue >")

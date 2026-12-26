@@ -9,6 +9,7 @@ import {
   createMiresBuildSession,
   DEFAULT_VIRTUAL_ID,
   normalizeVirtualId,
+  resolveCargoMiresCommand,
   resolveFrom,
   toPosixRelativeImport,
 } from "./core.mjs";
@@ -969,18 +970,41 @@ function buildMiresTurbopackConfig(miresOptions = {}, rootContext = {}) {
     }
   }
 
+  const hasExplicitCargoMiresBin =
+    (typeof normalized.cargoMiresBin === "string" && normalized.cargoMiresBin.trim().length > 0) ||
+    (Array.isArray(normalized.cargoMiresBin) && normalized.cargoMiresBin.length > 0);
+  const hasExplicitCargoMiresAlias =
+    (typeof normalized.cargoMires === "string" && normalized.cargoMires.trim().length > 0) ||
+    (Array.isArray(normalized.cargoMires) && normalized.cargoMires.length > 0);
+  let effectiveCargoMiresBin;
+  if (hasExplicitCargoMiresBin) {
+    effectiveCargoMiresBin = normalized.cargoMiresBin;
+  } else if (hasExplicitCargoMiresAlias) {
+    effectiveCargoMiresBin = normalized.cargoMires;
+  } else {
+    const resolvedCli = resolveCargoMiresCommand({
+      ...normalized,
+      crateDir: resolvedCrateDir,
+      projectRoot,
+    });
+    if (!resolvedCli.allowCargoFallback) {
+      effectiveCargoMiresBin =
+        resolvedCli.args.length > 0
+          ? [resolvedCli.command, ...resolvedCli.args]
+          : resolvedCli.command;
+    }
+  }
+
   const loaderOptions = compactDefined({
     crateDir: resolvedCrateDir,
+    projectRoot,
     manifestPath: normalized.manifestPath,
     package: normalized.package,
     profile: resolvedProfile,
     outDir: effectiveOutDir,
     targetDir: normalized.targetDir,
     miresRoot: normalized.miresRoot,
-    cargoMiresBin:
-      typeof normalized.cargoMiresBin === "string" || Array.isArray(normalized.cargoMiresBin)
-        ? normalized.cargoMiresBin
-        : undefined,
+    cargoMiresBin: effectiveCargoMiresBin,
     emitDts: normalized.emitDts,
     sourceMap: normalized.sourceMap,
     useClient: normalized.useClient ?? "auto",

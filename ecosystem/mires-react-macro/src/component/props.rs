@@ -6,7 +6,10 @@ use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};
 use syn::{Ident, Lifetime};
 
-use crate::props_common::{is_react_node_type, strip_raw_ident, ParamSlot, PropShape, RenameProps};
+use crate::props_common::{
+    callback_payload_type, is_non_string_primitive, is_react_node_type, strip_raw_ident, ParamSlot,
+    ParsedGenerics, PropShape, RenameProps,
+};
 
 use super::emit::ComponentEmitCtx;
 use super::export::rename_export_prop_key;
@@ -18,6 +21,8 @@ pub(super) struct PropsBuilderCtx<'a> {
     pub(super) slots: Vec<ParamSlot>,
     pub(super) props_ident: Ident,
     pub(super) builder_ident: Ident,
+    pub(super) lit_builder_ident: Ident,
+    pub(super) closure_builder_ident: Ident,
     pub(super) missing_ident: Ident,
     pub(super) set_ident: Ident,
     pub(super) spread_trait_ident: Ident,
@@ -140,6 +145,9 @@ pub(super) fn emit_zero_param_props_and_builder(
         )
     };
 
+    let lit_builder_ident = format_ident!("__MiresLitBuilder_{}", ctx.fn_raw_name);
+    let closure_builder_ident = format_ident!("__MiresClosureBuilder_{}", ctx.fn_raw_name);
+
     let tokens = quote! {
         #generic_props_def
 
@@ -151,6 +159,46 @@ pub(super) fn emit_zero_param_props_and_builder(
             reason = "generated React component props builder"
         )]
         #builder_struct
+
+        #(#cfg_attrs)*
+        #[doc(hidden)]
+        #[repr(transparent)]
+        #[allow(
+            non_camel_case_types,
+            dead_code,
+            reason = "generated React component string-literal props builder"
+        )]
+        #vis struct #lit_builder_ident<__MiresB>(__MiresB);
+
+        #(#cfg_attrs)*
+        impl #decl_gen ::mires_react::__private::IntoLitBuilder for #builder_ty #where_clause {
+            type LitBuilder = #lit_builder_ident<Self>;
+
+            #[inline(always)]
+            fn into_lit_builder(self) -> Self::LitBuilder {
+                #lit_builder_ident(self)
+            }
+        }
+
+        #(#cfg_attrs)*
+        #[doc(hidden)]
+        #[repr(transparent)]
+        #[allow(
+            non_camel_case_types,
+            dead_code,
+            reason = "generated React component closure props builder"
+        )]
+        #vis struct #closure_builder_ident<__MiresB>(__MiresB);
+
+        #(#cfg_attrs)*
+        impl #decl_gen ::mires_react::__private::IntoClosureBuilder for #builder_ty #where_clause {
+            type ClosureBuilder = #closure_builder_ident<Self>;
+
+            #[inline(always)]
+            fn into_closure_builder(self) -> Self::ClosureBuilder {
+                #closure_builder_ident(self)
+            }
+        }
 
         #(#cfg_attrs)*
         impl #decl_gen #builder_ty #where_clause {
@@ -412,6 +460,11 @@ pub(super) fn emit_props_builder_struct(bctx: &PropsBuilderCtx<'_>) -> TokenStre
         builder_fields.push(quote! { __mires_marker: #phantom_ty });
     }
 
+    let lit_builder_ident = &bctx.lit_builder_ident;
+    let closure_builder_ident = &bctx.closure_builder_ident;
+    let (impl_gen, self_args, _) = bctx.builder_impl_header();
+    let builder_ty = quote! { #builder_ident #self_args };
+
     quote! {
         #(#cfg_attrs)*
         #[doc(hidden)]
@@ -424,7 +477,154 @@ pub(super) fn emit_props_builder_struct(bctx: &PropsBuilderCtx<'_>) -> TokenStre
         #vis struct #builder_ident #builder_generics #where_clause {
             #(#builder_fields,)*
         }
+
+        #(#cfg_attrs)*
+        #[doc(hidden)]
+        #[repr(transparent)]
+        #[allow(
+            non_camel_case_types,
+            dead_code,
+            reason = "generated React component string-literal props builder"
+        )]
+        #vis struct #lit_builder_ident<__MiresB>(__MiresB);
+
+        #(#cfg_attrs)*
+        impl #impl_gen ::mires_react::__private::IntoLitBuilder for #builder_ty #where_clause {
+            type LitBuilder = #lit_builder_ident<Self>;
+
+            #[inline(always)]
+            fn into_lit_builder(self) -> Self::LitBuilder {
+                #lit_builder_ident(self)
+            }
+        }
+
+        #(#cfg_attrs)*
+        #[doc(hidden)]
+        #[repr(transparent)]
+        #[allow(
+            non_camel_case_types,
+            dead_code,
+            reason = "generated React component closure props builder"
+        )]
+        #vis struct #closure_builder_ident<__MiresB>(__MiresB);
+
+        #(#cfg_attrs)*
+        impl #impl_gen ::mires_react::__private::IntoClosureBuilder for #builder_ty #where_clause {
+            type ClosureBuilder = #closure_builder_ident<Self>;
+
+            #[inline(always)]
+            fn into_closure_builder(self) -> Self::ClosureBuilder {
+                #closure_builder_ident(self)
+            }
+        }
     }
+}
+
+fn emit_required_companion_methods(
+    field_ident: &Ident,
+    field_ty: &syn::Type,
+    cb_payload: Option<&syn::Type>,
+    into: bool,
+    next_ty: &TokenStream,
+    generics: &ParsedGenerics,
+) -> (TokenStream, TokenStream) {
+    let lit_method = if cb_payload.is_some() {
+        quote! {
+            #[doc(hidden)]
+            #[inline(always)]
+            #[allow(
+                dead_code,
+                non_snake_case,
+                reason = "generated React component required Callback literal prop setter"
+            )]
+            pub fn #field_ident<
+                __MiresM,
+                __MiresV: ::mires_react::__private::IntoCallback<#field_ty, __MiresM>,
+            >(
+                self,
+                __mires_value: __MiresV,
+            ) -> #next_ty {
+                self.0.#field_ident(__mires_value)
+            }
+        }
+    } else if !into && is_non_string_primitive(field_ty) {
+        quote! {
+            #[doc(hidden)]
+            #[inline(always)]
+            #[allow(
+                dead_code,
+                non_snake_case,
+                reason = "generated React component required primitive literal prop setter"
+            )]
+            pub fn #field_ident(
+                self,
+                __mires_value: #field_ty,
+            ) -> #next_ty {
+                self.0.#field_ident(__mires_value)
+            }
+        }
+    } else {
+        quote! {
+            #[doc(hidden)]
+            #[inline(always)]
+            #[allow(
+                dead_code,
+                non_snake_case,
+                reason = "generated React component required string-literal prop setter"
+            )]
+            pub fn #field_ident<__MiresS: ::core::convert::Into<#field_ty>>(
+                self,
+                __mires_value: __MiresS,
+            ) -> #next_ty {
+                let __mires_conv: #field_ty = ::core::convert::Into::into(__mires_value);
+                self.0.#field_ident(__mires_conv)
+            }
+        }
+    };
+
+    let closure_method = if let Some(payload_ty) = cb_payload {
+        let cb_where = generics.callback_static_where_clause(payload_ty);
+        quote! {
+            #[doc(hidden)]
+            #[inline(always)]
+            #[allow(
+                dead_code,
+                non_snake_case,
+                reason = "generated React component required closure prop setter"
+            )]
+            pub fn #field_ident<__MiresF: ::core::ops::Fn(#payload_ty) + 'static>(
+                self,
+                __mires_value: __MiresF,
+            ) -> #next_ty
+            #cb_where
+            {
+                self.0.#field_ident(::mires_react::__private::Callback::new(__mires_value))
+            }
+        }
+    } else {
+        let val_param = if into {
+            quote! { __mires_value: impl ::core::convert::Into<#field_ty> }
+        } else {
+            quote! { __mires_value: #field_ty }
+        };
+        quote! {
+            #[doc(hidden)]
+            #[inline(always)]
+            #[allow(
+                dead_code,
+                non_snake_case,
+                reason = "generated React component required closure-builder forwarding setter"
+            )]
+            pub fn #field_ident(
+                self,
+                #val_param,
+            ) -> #next_ty {
+                self.0.#field_ident(__mires_value)
+            }
+        }
+    };
+
+    (lit_method, closure_method)
 }
 
 pub(super) fn emit_required_setters(bctx: &PropsBuilderCtx<'_>) -> TokenStream {
@@ -435,12 +635,17 @@ pub(super) fn emit_required_setters(bctx: &PropsBuilderCtx<'_>) -> TokenStream {
     let generics = ctx.generics;
     let cfg_attrs = ctx.cfg_attrs;
     let builder_ident = &bctx.builder_ident;
+    let lit_builder_ident = &bctx.lit_builder_ident;
+    let closure_builder_ident = &bctx.closure_builder_ident;
     let set_ident = &bctx.set_ident;
     let (impl_gen, self_args, where_clause) = bctx.builder_impl_header();
+    let builder_ty = quote! { #builder_ident #self_args };
     let marker_forward =
         (!generics.is_empty()).then(|| quote! { __mires_marker: self.__mires_marker, });
 
-    let mut methods = Vec::new();
+    let mut main_methods = Vec::new();
+    let mut lit_methods = Vec::new();
+    let mut closure_methods = Vec::new();
     for (idx, (param, slot)) in bctx.params.iter().zip(&bctx.slots).enumerate() {
         let (
             Some((PropShape::Required(field_ty), into)),
@@ -466,11 +671,19 @@ pub(super) fn emit_required_setters(bctx: &PropsBuilderCtx<'_>) -> TokenStream {
             }),
             ParamSlot::Optional { .. } => None,
         }));
+        let next_ty = quote! { #builder_ident #next_args };
 
+        let cb_payload = callback_payload_type(field_ty);
         let assign_fields = bctx.params.iter().enumerate().map(|(p_idx, p)| {
             let pid = &p.ident;
             if p_idx == idx {
-                if into {
+                if cb_payload.is_some() {
+                    quote! {
+                        #pid: #set_ident(
+                            ::mires_react::__private::IntoCallback::into_callback(__mires_value)
+                        )
+                    }
+                } else if into {
                     quote! { #pid: #set_ident(::core::convert::Into::into(__mires_value)) }
                 } else {
                     quote! { #pid: #set_ident(__mires_value) }
@@ -480,16 +693,55 @@ pub(super) fn emit_required_setters(bctx: &PropsBuilderCtx<'_>) -> TokenStream {
             }
         });
 
-        let raw_name = strip_raw_ident(field_ident);
-        let is_children = raw_name == "children";
-        let lit_setter = format_ident!("__mires_lit_{raw_name}");
-        let val_param = if into {
-            quote! { __mires_value: impl ::core::convert::Into<#field_ty> }
+        let main_method = if cb_payload.is_some() {
+            quote! {
+                #[doc(hidden)]
+                #[inline]
+                #[allow(
+                    dead_code,
+                    non_snake_case,
+                    reason = "generated React component required Callback prop setter"
+                )]
+                pub fn #field_ident<
+                    __MiresM,
+                    __MiresV: ::mires_react::__private::IntoCallback<#field_ty, __MiresM>,
+                >(
+                    self,
+                    __mires_value: __MiresV,
+                ) -> #next_ty {
+                    #builder_ident {
+                        #(#assign_fields,)*
+                        #marker_forward
+                    }
+                }
+            }
         } else {
-            quote! { __mires_value: #field_ty }
+            let val_param = if into {
+                quote! { __mires_value: impl ::core::convert::Into<#field_ty> }
+            } else {
+                quote! { __mires_value: #field_ty }
+            };
+            quote! {
+                #[doc(hidden)]
+                #[inline]
+                #[allow(
+                    dead_code,
+                    non_snake_case,
+                    reason = "generated React component required prop setter"
+                )]
+                pub fn #field_ident(
+                    self,
+                    #val_param,
+                ) -> #next_ty {
+                    #builder_ident {
+                        #(#assign_fields,)*
+                        #marker_forward
+                    }
+                }
+            }
         };
 
-        let lit_method = if is_children {
+        let children_lit_helpers = (strip_raw_ident(field_ident) == "children").then(|| {
             let (probe_ty, probe_ctor) = lit_children_probe_tokens(field_ty, into);
             quote! {
                 #[doc(hidden)]
@@ -510,62 +762,60 @@ pub(super) fn emit_required_setters(bctx: &PropsBuilderCtx<'_>) -> TokenStream {
                     non_snake_case,
                     reason = "generated React component required string-literal children setter"
                 )]
-                pub fn #lit_setter(
+                pub fn __mires_lit_children(
                     self,
                     __mires_value: #field_ty,
-                ) -> #builder_ident #next_args {
+                ) -> #next_ty {
                     self.#field_ident(__mires_value)
                 }
             }
-        } else {
-            quote! {
-                #[doc(hidden)]
-                #[inline]
-                #[allow(
-                    dead_code,
-                    non_snake_case,
-                    reason = "generated React component required string-literal prop setter"
-                )]
-                pub fn #lit_setter<__MiresS: ::core::convert::Into<#field_ty>>(
-                    self,
-                    __mires_value: __MiresS,
-                ) -> #builder_ident #next_args {
-                    let __mires_conv: #field_ty = ::core::convert::Into::into(__mires_value);
-                    self.#field_ident(__mires_conv)
-                }
-            }
-        };
-
-        methods.push(quote! {
-            #[doc(hidden)]
-            #[inline]
-            #[allow(
-                dead_code,
-                non_snake_case,
-                reason = "generated React component required prop setter"
-            )]
-            pub fn #field_ident(
-                self,
-                #val_param,
-            ) -> #builder_ident #next_args {
-                #builder_ident {
-                    #(#assign_fields,)*
-                    #marker_forward
-                }
-            }
-
-            #lit_method
         });
+
+        main_methods.push(quote! {
+            #main_method
+            #children_lit_helpers
+        });
+
+        let (lit_method, closure_method) = emit_required_companion_methods(
+            field_ident,
+            field_ty,
+            cb_payload.as_ref(),
+            into,
+            &next_ty,
+            generics,
+        );
+        lit_methods.push(lit_method);
+        closure_methods.push(closure_method);
     }
+
     quote! {
         #(#cfg_attrs)*
-        impl #impl_gen #builder_ident #self_args #where_clause {
-            #(#methods)*
+        impl #impl_gen #builder_ty #where_clause {
+            #(#main_methods)*
+        }
+
+        #(#cfg_attrs)*
+        impl #impl_gen #lit_builder_ident<#builder_ty> #where_clause {
+            #(#lit_methods)*
+        }
+
+        #(#cfg_attrs)*
+        impl #impl_gen #closure_builder_ident<#builder_ty> #where_clause {
+            #(#closure_methods)*
         }
     }
 }
 
-fn emit_spread_and_mixin_methods(bctx: &PropsBuilderCtx<'_>) -> Vec<TokenStream> {
+struct OptionalMethodGroup {
+    main: Vec<TokenStream>,
+    lit: Vec<TokenStream>,
+    closure: Vec<TokenStream>,
+}
+
+fn emit_spread_and_mixin_methods(
+    bctx: &PropsBuilderCtx<'_>,
+    builder_ty: &TokenStream,
+) -> OptionalMethodGroup {
     let ctx = bctx.emit;
     let generics = ctx.generics;
     let builder_ident = &bctx.builder_ident;
@@ -576,12 +826,14 @@ fn emit_spread_and_mixin_methods(bctx: &PropsBuilderCtx<'_>) -> Vec<TokenStream>
     let marker_init =
         (!generics.is_empty()).then(|| quote! { __mires_marker: ::core::marker::PhantomData, });
     let complete_ty = bctx.complete_builder_ty();
-    let mut methods = Vec::new();
+    let mut main = Vec::new();
+    let mut lit = Vec::new();
+    let mut closure = Vec::new();
 
     if let Some(rest_param) = bctx.rest_param() {
         let spread_trait_ident = &bctx.spread_trait_ident;
         let rest_ident = &rest_param.ident;
-        methods.push(quote! {
+        main.push(quote! {
             #[doc(hidden)]
             #[inline]
             #[allow(
@@ -636,11 +888,15 @@ fn emit_spread_and_mixin_methods(bctx: &PropsBuilderCtx<'_>) -> Vec<TokenStream>
                     }
                 }
             }
-            methods.extend(crate::extern_components::emit_mixin_prop_methods(
+            let mixin_methods = crate::extern_components::emit_mixin_prop_methods(
                 core::slice::from_ref(mixin),
                 &mut seen_rust_names,
                 &mut seen_js_keys,
-            ));
+                builder_ty,
+            );
+            main.extend(mixin_methods.main);
+            lit.extend(mixin_methods.lit);
+            closure.extend(mixin_methods.closure);
         }
     } else {
         let spread_fields = bctx.params.iter().map(|p| {
@@ -662,7 +918,7 @@ fn emit_spread_and_mixin_methods(bctx: &PropsBuilderCtx<'_>) -> Vec<TokenStream>
                 None => unreachable!("non-rest branch never contains rest params"),
             }
         });
-        methods.push(quote! {
+        main.push(quote! {
             #[doc(hidden)]
             #[inline]
             #[allow(
@@ -682,7 +938,7 @@ fn emit_spread_and_mixin_methods(bctx: &PropsBuilderCtx<'_>) -> Vec<TokenStream>
         });
     }
 
-    methods
+    OptionalMethodGroup { main, lit, closure }
 }
 
 fn lit_children_probe_tokens(ty: &syn::Type, into: bool) -> (TokenStream, TokenStream) {
@@ -699,104 +955,462 @@ fn lit_children_probe_tokens(ty: &syn::Type, into: bool) -> (TokenStream, TokenS
     }
 }
 
-fn emit_optional_lit_methods(
+fn emit_optional_children_lit_helpers(
     field_ident: &Ident,
-    lit_setter: &Ident,
     inner_ty: &syn::Type,
     wrap_double_some: bool,
-    is_children: bool,
     into: bool,
 ) -> TokenStream {
-    let wrap_val = |expr: TokenStream| {
-        if wrap_double_some {
-            quote! { ::core::option::Option::Some(::core::option::Option::Some(#expr)) }
-        } else {
-            quote! { ::core::option::Option::Some(#expr) }
-        }
+    let (probe_ty, probe_ctor) = lit_children_probe_tokens(inner_ty, into);
+    let assigned = if wrap_double_some {
+        quote! { ::core::option::Option::Some(::core::option::Option::Some(__mires_value)) }
+    } else {
+        quote! { ::core::option::Option::Some(__mires_value) }
     };
+    quote! {
+        #[doc(hidden)]
+        #[inline(always)]
+        #[allow(
+            dead_code,
+            non_snake_case,
+            reason = "generated React component optional string-literal children probe"
+        )]
+        pub fn __mires_lit_children_probe(&self) -> #probe_ty {
+            #probe_ctor
+        }
 
-    if is_children {
-        let (probe_ty, probe_ctor) = lit_children_probe_tokens(inner_ty, into);
-        let assigned = wrap_val(quote! { __mires_value });
+        #[doc(hidden)]
+        #[inline]
+        #[allow(
+            dead_code,
+            non_snake_case,
+            reason = "generated React component optional string-literal children setter"
+        )]
+        pub fn __mires_lit_children(mut self, __mires_value: #inner_ty) -> Self {
+            self.#field_ident = #assigned;
+            self
+        }
+    }
+}
+
+struct OptionalSetterTriplet {
+    main: TokenStream,
+    lit: TokenStream,
+    closure: TokenStream,
+}
+
+fn emit_optional_value_lit_method(
+    field_ident: &Ident,
+    inner_ty: &syn::Type,
+    wrap_some_arg: bool,
+    into: bool,
+    builder_ty: &TokenStream,
+) -> TokenStream {
+    if !into && is_non_string_primitive(inner_ty) {
+        let arg = if wrap_some_arg {
+            quote! { ::core::option::Option::Some(__mires_value) }
+        } else {
+            quote! { __mires_value }
+        };
         quote! {
             #[doc(hidden)]
             #[inline(always)]
             #[allow(
                 dead_code,
                 non_snake_case,
-                reason = "generated React component optional string-literal children probe"
+                reason = "generated React component optional primitive literal prop setter"
             )]
-            pub fn __mires_lit_children_probe(&self) -> #probe_ty {
-                #probe_ctor
-            }
-
-            #[doc(hidden)]
-            #[inline]
-            #[allow(
-                dead_code,
-                non_snake_case,
-                reason = "generated React component optional string-literal children setter"
-            )]
-            pub fn #lit_setter(mut self, __mires_value: #inner_ty) -> Self {
-                self.#field_ident = #assigned;
-                self
+            pub fn #field_ident(self, __mires_value: #inner_ty) -> #builder_ty {
+                self.0.#field_ident(#arg)
             }
         }
     } else {
-        let assigned = wrap_val(quote! { ::core::convert::Into::into(__mires_value) });
+        let arg = if wrap_some_arg {
+            quote! { ::core::option::Option::Some(__mires_conv) }
+        } else {
+            quote! { __mires_conv }
+        };
         quote! {
             #[doc(hidden)]
-            #[inline]
+            #[inline(always)]
             #[allow(
                 dead_code,
                 non_snake_case,
                 reason = "generated React component optional string-literal prop setter"
             )]
-            pub fn #lit_setter<__MiresS: ::core::convert::Into<#inner_ty>>(
-                mut self,
+            pub fn #field_ident<__MiresS: ::core::convert::Into<#inner_ty>>(
+                self,
                 __mires_value: __MiresS,
-            ) -> Self {
-                self.#field_ident = #assigned;
-                self
+            ) -> #builder_ty {
+                let __mires_conv: #inner_ty = ::core::convert::Into::into(__mires_value);
+                self.0.#field_ident(#arg)
             }
         }
     }
 }
 
-fn emit_single_optional_setter(p: &ComponentParam) -> Option<TokenStream> {
+enum OptionalCallbackMode {
+    Defaulted,
+    OptionalWithDefault,
+    Optional,
+}
+
+fn emit_rest_prop_triplet(field_ident: &Ident, builder_ty: &TokenStream) -> OptionalSetterTriplet {
+    let main = quote! {
+        #[doc(hidden)]
+        #[inline]
+        #[allow(
+            dead_code,
+            non_snake_case,
+            reason = "generated React component rest props setter"
+        )]
+        pub fn #field_ident<
+            __MiresV: ::core::convert::Into<
+                ::core::option::Option<::mires_react::__private::RestProps>,
+            >,
+        >(
+            mut self,
+            __mires_value: __MiresV,
+        ) -> Self {
+            if let ::core::option::Option::Some(__mires_in) =
+                ::core::convert::Into::into(__mires_value)
+            {
+                let __mires_r = self
+                    .#field_ident
+                    .get_or_insert_with(::mires_react::__private::RestProps::new);
+                __mires_r.assign(__mires_in);
+            }
+            self
+        }
+    };
+    let forward = quote! {
+        #[doc(hidden)]
+        #[inline(always)]
+        #[allow(
+            dead_code,
+            non_snake_case,
+            reason = "generated React component rest props forwarding setter"
+        )]
+        pub fn #field_ident<
+            __MiresV: ::core::convert::Into<
+                ::core::option::Option<::mires_react::__private::RestProps>,
+            >,
+        >(
+            self,
+            __mires_value: __MiresV,
+        ) -> #builder_ty {
+            self.0.#field_ident(__mires_value)
+        }
+    };
+    OptionalSetterTriplet {
+        main,
+        lit: forward.clone(),
+        closure: forward,
+    }
+}
+
+fn emit_callback_optional_triplet(
+    field_ident: &Ident,
+    inner_ty: &syn::Type,
+    payload_ty: &syn::Type,
+    mode: OptionalCallbackMode,
+    children_helpers: Option<TokenStream>,
+    builder_ty: &TokenStream,
+    generics: &ParsedGenerics,
+) -> OptionalSetterTriplet {
+    let cb_where = generics.callback_static_where_clause(payload_ty);
+    let (trait_bound, assign_expr, closure_arg) = match mode {
+        OptionalCallbackMode::Defaulted => (
+            quote! { ::mires_react::__private::IntoCallback<#inner_ty, __MiresM> },
+            quote! {
+                ::core::option::Option::Some(
+                    ::mires_react::__private::IntoCallback::into_callback(__mires_value),
+                )
+            },
+            quote! { ::mires_react::__private::Callback::new(__mires_value) },
+        ),
+        OptionalCallbackMode::OptionalWithDefault => (
+            quote! { ::mires_react::__private::IntoOptionalCallback<#inner_ty, __MiresM> },
+            quote! {
+                ::core::option::Option::Some(
+                    ::mires_react::__private::IntoOptionalCallback::into_optional_callback(
+                        __mires_value,
+                    ),
+                )
+            },
+            quote! {
+                ::core::option::Option::Some(
+                    ::mires_react::__private::Callback::new(__mires_value),
+                )
+            },
+        ),
+        OptionalCallbackMode::Optional => (
+            quote! { ::mires_react::__private::IntoOptionalCallback<#inner_ty, __MiresM> },
+            quote! {
+                ::mires_react::__private::IntoOptionalCallback::into_optional_callback(
+                    __mires_value,
+                )
+            },
+            quote! {
+                ::core::option::Option::Some(
+                    ::mires_react::__private::Callback::new(__mires_value),
+                )
+            },
+        ),
+    };
+    let main = quote! {
+        #[doc(hidden)]
+        #[inline]
+        #[allow(
+            dead_code,
+            non_snake_case,
+            reason = "generated React component optional/defaulted Callback prop setter"
+        )]
+        pub fn #field_ident<__MiresM, __MiresV: #trait_bound>(
+            mut self,
+            __mires_value: __MiresV,
+        ) -> Self {
+            self.#field_ident = #assign_expr;
+            self
+        }
+        #children_helpers
+    };
+    let lit = quote! {
+        #[doc(hidden)]
+        #[inline(always)]
+        #[allow(
+            dead_code,
+            non_snake_case,
+            reason = "generated React component optional/defaulted Callback literal prop setter"
+        )]
+        pub fn #field_ident<__MiresM, __MiresV: #trait_bound>(
+            self,
+            __mires_value: __MiresV,
+        ) -> #builder_ty {
+            self.0.#field_ident(__mires_value)
+        }
+    };
+    let closure = quote! {
+        #[doc(hidden)]
+        #[inline(always)]
+        #[allow(
+            dead_code,
+            non_snake_case,
+            reason = "generated React component optional/defaulted closure prop setter"
+        )]
+        pub fn #field_ident<__MiresF: ::core::ops::Fn(#payload_ty) + 'static>(
+            self,
+            __mires_value: __MiresF,
+        ) -> #builder_ty
+        #cb_where
+        {
+            self.0.#field_ident(#closure_arg)
+        }
+    };
+    OptionalSetterTriplet { main, lit, closure }
+}
+
+fn emit_defaulted_value_triplet(
+    field_ident: &Ident,
+    field_ty: &TokenStream,
+    inner_ty: &syn::Type,
+    is_opt_with_default: bool,
+    into: bool,
+    children_helpers: Option<TokenStream>,
+    builder_ty: &TokenStream,
+) -> OptionalSetterTriplet {
+    let (main_setter, closure_setter) = if into {
+        (
+            quote! {
+                #[doc(hidden)]
+                #[inline]
+                #[allow(
+                    dead_code,
+                    non_snake_case,
+                    reason = "generated React component defaulted `into` prop setter"
+                )]
+                pub fn #field_ident(
+                    mut self,
+                    __mires_value: impl ::core::convert::Into<#field_ty>,
+                ) -> Self {
+                    self.#field_ident = ::core::option::Option::Some(
+                        ::core::convert::Into::into(__mires_value),
+                    );
+                    self
+                }
+            },
+            quote! {
+                #[doc(hidden)]
+                #[inline(always)]
+                #[allow(
+                    dead_code,
+                    non_snake_case,
+                    reason = "generated React component defaulted `into` closure-builder forwarding setter"
+                )]
+                pub fn #field_ident(
+                    self,
+                    __mires_value: impl ::core::convert::Into<#field_ty>,
+                ) -> #builder_ty {
+                    self.0.#field_ident(__mires_value)
+                }
+            },
+        )
+    } else {
+        (
+            quote! {
+                #[doc(hidden)]
+                #[inline]
+                #[allow(
+                    dead_code,
+                    non_snake_case,
+                    reason = "generated React component defaulted prop setter"
+                )]
+                pub fn #field_ident(mut self, __mires_value: #field_ty) -> Self {
+                    self.#field_ident = ::core::option::Option::Some(__mires_value);
+                    self
+                }
+            },
+            quote! {
+                #[doc(hidden)]
+                #[inline(always)]
+                #[allow(
+                    dead_code,
+                    non_snake_case,
+                    reason = "generated React component defaulted closure-builder forwarding setter"
+                )]
+                pub fn #field_ident(self, __mires_value: #field_ty) -> #builder_ty {
+                    self.0.#field_ident(__mires_value)
+                }
+            },
+        )
+    };
+    let lit = emit_optional_value_lit_method(
+        field_ident,
+        inner_ty,
+        is_opt_with_default,
+        into,
+        builder_ty,
+    );
+    OptionalSetterTriplet {
+        main: quote! {
+            #main_setter
+            #children_helpers
+        },
+        lit,
+        closure: closure_setter,
+    }
+}
+
+fn emit_plain_optional_value_triplet(
+    field_ident: &Ident,
+    inner: &syn::Type,
+    into: bool,
+    children_helpers: Option<TokenStream>,
+    builder_ty: &TokenStream,
+) -> OptionalSetterTriplet {
+    let (main_setter, closure_setter) = if into {
+        (
+            quote! {
+                #[doc(hidden)]
+                #[inline]
+                #[allow(
+                    dead_code,
+                    non_snake_case,
+                    reason = "generated React component optional `into` prop setter"
+                )]
+                pub fn #field_ident<
+                    __MiresM,
+                    __MiresV: ::mires_react::__private::IntoOptionalPropInto<#inner, __MiresM>,
+                >(
+                    mut self,
+                    __mires_value: __MiresV,
+                ) -> Self {
+                    self.#field_ident =
+                        ::mires_react::__private::IntoOptionalPropInto::into_optional_prop_into(
+                            __mires_value,
+                        );
+                    self
+                }
+            },
+            quote! {
+                #[doc(hidden)]
+                #[inline(always)]
+                #[allow(
+                    dead_code,
+                    non_snake_case,
+                    reason = "generated React component optional `into` closure-builder forwarding setter"
+                )]
+                pub fn #field_ident<
+                    __MiresM,
+                    __MiresV: ::mires_react::__private::IntoOptionalPropInto<#inner, __MiresM>,
+                >(
+                    self,
+                    __mires_value: __MiresV,
+                ) -> #builder_ty {
+                    self.0.#field_ident(__mires_value)
+                }
+            },
+        )
+    } else {
+        (
+            quote! {
+                #[doc(hidden)]
+                #[inline]
+                #[allow(
+                    dead_code,
+                    non_snake_case,
+                    reason = "generated React component optional prop setter"
+                )]
+                pub fn #field_ident<
+                    __MiresV: ::core::convert::Into<::core::option::Option<#inner>>,
+                >(
+                    mut self,
+                    __mires_value: __MiresV,
+                ) -> Self {
+                    self.#field_ident = ::core::convert::Into::into(__mires_value);
+                    self
+                }
+            },
+            quote! {
+                #[doc(hidden)]
+                #[inline(always)]
+                #[allow(
+                    dead_code,
+                    non_snake_case,
+                    reason = "generated React component optional closure-builder forwarding setter"
+                )]
+                pub fn #field_ident<
+                    __MiresV: ::core::convert::Into<::core::option::Option<#inner>>,
+                >(
+                    self,
+                    __mires_value: __MiresV,
+                ) -> #builder_ty {
+                    self.0.#field_ident(__mires_value)
+                }
+            },
+        )
+    };
+    let lit = emit_optional_value_lit_method(field_ident, inner, true, into, builder_ty);
+    OptionalSetterTriplet {
+        main: quote! {
+            #main_setter
+            #children_helpers
+        },
+        lit,
+        closure: closure_setter,
+    }
+}
+
+fn emit_single_optional_setter(
+    p: &ComponentParam,
+    builder_ty: &TokenStream,
+    generics: &ParsedGenerics,
+) -> Option<OptionalSetterTriplet> {
     let field_ident = &p.ident;
-    let raw_name = strip_raw_ident(field_ident);
-    let is_children = raw_name == "children";
-    let lit_setter = format_ident!("__mires_lit_{raw_name}");
+    let is_children = strip_raw_ident(field_ident) == "children";
 
     match p.declared_shape() {
-        None => Some(quote! {
-            #[doc(hidden)]
-            #[inline]
-            #[allow(
-                dead_code,
-                non_snake_case,
-                reason = "generated React component rest props setter"
-            )]
-            pub fn #field_ident<
-                __MiresV: ::core::convert::Into<
-                    ::core::option::Option<::mires_react::__private::RestProps>,
-                >,
-            >(
-                mut self,
-                __mires_value: __MiresV,
-            ) -> Self {
-                if let ::core::option::Option::Some(__mires_in) =
-                    ::core::convert::Into::into(__mires_value)
-                {
-                    let __mires_r = self
-                        .#field_ident
-                        .get_or_insert_with(::mires_react::__private::RestProps::new);
-                    __mires_r.assign(__mires_in);
-                }
-                self
-            }
-        }),
+        None => Some(emit_rest_prop_triplet(field_ident, builder_ty)),
         Some((PropShape::Required(_), _)) => None,
         Some((
             shape @ (PropShape::Optional {
@@ -806,57 +1420,39 @@ fn emit_single_optional_setter(p: &ComponentParam) -> Option<TokenStream> {
             into,
         )) => {
             let field_ty = p.rust_ty_tokens();
-            let (inner_ty, wrap_double_some) = match shape {
+            let (inner_ty, is_opt_with_default) = match shape {
                 PropShape::Optional { inner, .. } => (inner, true),
                 PropShape::Defaulted { ty, .. } => (ty, false),
                 PropShape::Required(_) => unreachable!(),
             };
-            let setter = if into {
-                quote! {
-                    #[doc(hidden)]
-                    #[inline]
-                    #[allow(
-                        dead_code,
-                        non_snake_case,
-                        reason = "generated React component defaulted `into` prop setter"
-                    )]
-                    pub fn #field_ident(
-                        mut self,
-                        __mires_value: impl ::core::convert::Into<#field_ty>,
-                    ) -> Self {
-                        self.#field_ident = ::core::option::Option::Some(
-                            ::core::convert::Into::into(__mires_value),
-                        );
-                        self
-                    }
-                }
-            } else {
-                quote! {
-                    #[doc(hidden)]
-                    #[inline]
-                    #[allow(
-                        dead_code,
-                        non_snake_case,
-                        reason = "generated React component defaulted prop setter"
-                    )]
-                    pub fn #field_ident(mut self, __mires_value: #field_ty) -> Self {
-                        self.#field_ident = ::core::option::Option::Some(__mires_value);
-                        self
-                    }
-                }
-            };
-            let lit_methods = emit_optional_lit_methods(
+            let children_helpers = is_children.then(|| {
+                emit_optional_children_lit_helpers(field_ident, inner_ty, is_opt_with_default, into)
+            });
+            if let Some(payload_ty) = callback_payload_type(inner_ty) {
+                let mode = if is_opt_with_default {
+                    OptionalCallbackMode::OptionalWithDefault
+                } else {
+                    OptionalCallbackMode::Defaulted
+                };
+                return Some(emit_callback_optional_triplet(
+                    field_ident,
+                    inner_ty,
+                    &payload_ty,
+                    mode,
+                    children_helpers,
+                    builder_ty,
+                    generics,
+                ));
+            }
+            Some(emit_defaulted_value_triplet(
                 field_ident,
-                &lit_setter,
+                &field_ty,
                 inner_ty,
-                wrap_double_some,
-                is_children,
+                is_opt_with_default,
                 into,
-            );
-            Some(quote! {
-                #setter
-                #lit_methods
-            })
+                children_helpers,
+                builder_ty,
+            ))
         }
         Some((
             PropShape::Optional {
@@ -865,77 +1461,76 @@ fn emit_single_optional_setter(p: &ComponentParam) -> Option<TokenStream> {
             },
             into,
         )) => {
-            let setter = if into {
-                quote! {
-                    #[doc(hidden)]
-                    #[inline]
-                    #[allow(
-                        dead_code,
-                        non_snake_case,
-                        reason = "generated React component optional `into` prop setter"
-                    )]
-                    pub fn #field_ident<
-                        __MiresM,
-                        __MiresV: ::mires_react::__private::IntoOptionalPropInto<#inner, __MiresM>,
-                    >(
-                        mut self,
-                        __mires_value: __MiresV,
-                    ) -> Self {
-                        self.#field_ident =
-                            ::mires_react::__private::IntoOptionalPropInto::into_optional_prop_into(
-                                __mires_value,
-                            );
-                        self
-                    }
-                }
-            } else {
-                quote! {
-                    #[doc(hidden)]
-                    #[inline]
-                    #[allow(
-                        dead_code,
-                        non_snake_case,
-                        reason = "generated React component optional prop setter"
-                    )]
-                    pub fn #field_ident<
-                        __MiresV: ::core::convert::Into<::core::option::Option<#inner>>,
-                    >(
-                        mut self,
-                        __mires_value: __MiresV,
-                    ) -> Self {
-                        self.#field_ident = ::core::convert::Into::into(__mires_value);
-                        self
-                    }
-                }
-            };
-            let lit_methods = emit_optional_lit_methods(
+            let children_helpers = is_children
+                .then(|| emit_optional_children_lit_helpers(field_ident, inner, false, into));
+            if let Some(payload_ty) = callback_payload_type(inner) {
+                return Some(emit_callback_optional_triplet(
+                    field_ident,
+                    inner,
+                    &payload_ty,
+                    OptionalCallbackMode::Optional,
+                    children_helpers,
+                    builder_ty,
+                    generics,
+                ));
+            }
+            Some(emit_plain_optional_value_triplet(
                 field_ident,
-                &lit_setter,
                 inner,
-                false,
-                is_children,
                 into,
-            );
-            Some(quote! {
-                #setter
-                #lit_methods
-            })
+                children_helpers,
+                builder_ty,
+            ))
         }
     }
 }
 
 pub(super) fn emit_optional_setters(bctx: &PropsBuilderCtx<'_>) -> TokenStream {
     let cfg_attrs = bctx.emit.cfg_attrs;
+    let generics = bctx.emit.generics;
     let builder_ident = &bctx.builder_ident;
-    let mut methods = emit_spread_and_mixin_methods(bctx);
-    methods.extend(bctx.params.iter().filter_map(emit_single_optional_setter));
-
+    let lit_builder_ident = &bctx.lit_builder_ident;
+    let closure_builder_ident = &bctx.closure_builder_ident;
     let (impl_gen, self_args, where_clause) = bctx.builder_impl_header();
+    let builder_ty = quote! { #builder_ident #self_args };
+
+    let mut group = emit_spread_and_mixin_methods(bctx, &builder_ty);
+    for p in bctx.params {
+        if let Some(triplet) = emit_single_optional_setter(p, &builder_ty, generics) {
+            group.main.push(triplet.main);
+            group.lit.push(triplet.lit);
+            group.closure.push(triplet.closure);
+        }
+    }
+
+    let main_methods = &group.main;
+    let lit_impl = (!group.lit.is_empty()).then(|| {
+        let lit_methods = &group.lit;
+        quote! {
+            #(#cfg_attrs)*
+            impl #impl_gen #lit_builder_ident<#builder_ty> #where_clause {
+                #(#lit_methods)*
+            }
+        }
+    });
+    let closure_impl = (!group.closure.is_empty()).then(|| {
+        let closure_methods = &group.closure;
+        quote! {
+            #(#cfg_attrs)*
+            impl #impl_gen #closure_builder_ident<#builder_ty> #where_clause {
+                #(#closure_methods)*
+            }
+        }
+    });
+
     quote! {
         #(#cfg_attrs)*
-        impl #impl_gen #builder_ident #self_args #where_clause {
-            #(#methods)*
+        impl #impl_gen #builder_ty #where_clause {
+            #(#main_methods)*
         }
+
+        #lit_impl
+        #closure_impl
     }
 }
 

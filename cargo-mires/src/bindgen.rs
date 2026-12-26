@@ -8,6 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use mires_bindgen::{generate_from_file, resolve_entry_point_in, BindgenOptions, ResolvedEntry};
 use mires_config::SafeRelPath;
 
+use crate::add::toml_doc::{PathNodeKind, TomlDoc};
 use crate::cli::{BindgenCliOptions, BindgenTarget};
 use crate::error::{io_err, MiresError, Result};
 use crate::metadata::{self, BindgenMetadata, JsRootDiscovery, JsRootQuery, ResolvedJsRoot};
@@ -36,19 +37,25 @@ fn run_bindgen_sync(opts: &BindgenCliOptions, cwd: Option<&Path>) -> Result<()> 
         ));
     }
 
-    let resolved_js_root = metadata::resolve_js_root(JsRootQuery {
-        cli_js_dir: opts.js_dir.as_deref(),
-        metadata_js_dir: bindgen_meta.js_dir.as_deref(),
-        manifest_dir: Some(&bindgen_meta.manifest_dir),
-        cwd,
-        discovery: JsRootDiscovery::UpwardToGit,
-    })?;
-    let search_roots =
-        build_sync_search_roots(resolved_js_root.as_ref(), &bindgen_meta.manifest_dir, cwd);
-    let js_root_path = resolved_js_root.as_ref().map(|r| r.path.as_path());
-
     let mut count = 0usize;
     for (rel_out, entry) in bindgen_meta.entries {
+        let entry_meta_js_dir = entry
+            .js_dir
+            .as_deref()
+            .map(|raw| metadata::resolve_relative_dir(&bindgen_meta.manifest_dir, Path::new(raw)));
+        let resolved_js_root = metadata::resolve_js_root(JsRootQuery {
+            cli_js_dir: opts.js_dir.as_deref(),
+            metadata_js_dir: entry_meta_js_dir
+                .as_deref()
+                .or(bindgen_meta.js_dir.as_deref()),
+            manifest_dir: Some(&bindgen_meta.manifest_dir),
+            cwd,
+            discovery: JsRootDiscovery::UpwardToGit,
+        })?;
+        let search_roots =
+            build_sync_search_roots(resolved_js_root.as_ref(), &bindgen_meta.manifest_dir, cwd);
+        let js_root_path = resolved_js_root.as_ref().map(|r| r.path.as_path());
+
         let out_path = join_manifest_relative(&bindgen_meta.manifest_dir, &rel_out);
         let target = if entry.global {
             BindgenTarget::Global
@@ -214,21 +221,26 @@ pub(crate) fn resolve_local_bindgen_inputs(
     if bindgen_meta.entries.is_empty() {
         return BTreeSet::new();
     }
-    let resolved_js_root = metadata::resolve_js_root(JsRootQuery {
-        cli_js_dir: None,
-        metadata_js_dir: bindgen_meta.js_dir.as_deref(),
-        manifest_dir: Some(&bindgen_meta.manifest_dir),
-        cwd,
-        discovery: JsRootDiscovery::UpwardToGit,
-    })
-    .ok()
-    .flatten();
-    let search_roots =
-        build_sync_search_roots(resolved_js_root.as_ref(), &bindgen_meta.manifest_dir, cwd);
-    let root_refs: Vec<&Path> = search_roots.iter().map(PathBuf::as_path).collect();
-
     let mut local_inputs = BTreeSet::new();
     for entry in bindgen_meta.entries.values() {
+        let entry_meta_js_dir = entry
+            .js_dir
+            .as_deref()
+            .map(|raw| metadata::resolve_relative_dir(&bindgen_meta.manifest_dir, Path::new(raw)));
+        let resolved_js_root = metadata::resolve_js_root(JsRootQuery {
+            cli_js_dir: None,
+            metadata_js_dir: entry_meta_js_dir
+                .as_deref()
+                .or(bindgen_meta.js_dir.as_deref()),
+            manifest_dir: Some(&bindgen_meta.manifest_dir),
+            cwd,
+            discovery: JsRootDiscovery::UpwardToGit,
+        })
+        .ok()
+        .flatten();
+        let search_roots =
+            build_sync_search_roots(resolved_js_root.as_ref(), &bindgen_meta.manifest_dir, cwd);
+        let root_refs: Vec<&Path> = search_roots.iter().map(PathBuf::as_path).collect();
         if let Ok(resolved) = resolve_entry_point_in(&entry.package, &root_refs) {
             if !path_is_in_node_modules(&resolved.dts_path) {
                 local_inputs.insert(lexically_normalize(&resolved.dts_path));
@@ -307,7 +319,17 @@ fn run_bindgen_single(opts: &BindgenCliOptions, cwd: Option<&Path>) -> Result<()
             &resolved_entry.dts_path,
             &target_manifest_dir,
         );
-        save_bindgen_entry_to_manifest(&manifest_path, &rel_out, &package_spec, &effective_opts)?;
+        let saved_js_dir = effective_opts
+            .js_dir
+            .as_deref()
+            .and_then(|raw| compute_saved_js_dir(raw, cwd, &target_manifest_dir));
+        save_bindgen_entry_to_manifest(
+            &manifest_path,
+            &rel_out,
+            &package_spec,
+            saved_js_dir.as_deref(),
+            &effective_opts,
+        )?;
     }
 
     Ok(())
@@ -802,9 +824,29 @@ fn escape_toml_basic_str(s: &str) -> String {
     out
 }
 
+fn compute_saved_js_dir(
+    raw_js_dir: &Path,
+    cwd: Option<&Path>,
+    manifest_dir: &Path,
+) -> Option<String> {
+    let abs_js_dir = resolve_against_cwd(raw_js_dir, cwd);
+    let canon_manifest = canonicalize_with_tail(manifest_dir);
+    let canon_js = canonicalize_with_tail(&abs_js_dir);
+    if canon_js == canon_manifest {
+        return Some(".".to_owned());
+    }
+    if let Some(rel) = diff_paths(&canon_js, &canon_manifest) {
+        if let Some(posix) = path_to_posix(&rel) {
+            return Some(posix);
+        }
+    }
+    Some(abs_js_dir.to_string_lossy().replace('\\', "/"))
+}
+
 fn format_bindgen_toml_section(
     rel_out: &str,
     package_spec: &str,
+    saved_js_dir: Option<&str>,
     opts: &BindgenCliOptions,
     nl: &str,
 ) -> String {
@@ -821,6 +863,9 @@ fn format_bindgen_toml_section(
         "package = \"{}\"{nl}",
         escape_toml_basic_str(package_spec)
     );
+    if let Some(js_dir) = saved_js_dir {
+        let _ = write!(out, "js-dir = \"{}\"{nl}", escape_toml_basic_str(js_dir));
+    }
     match &opts.target {
         BindgenTarget::Module(spec) => {
             let _ = write!(out, "module = \"{}\"{nl}", escape_toml_basic_str(spec));
@@ -1066,41 +1111,65 @@ fn toml_has_package_table(src: &str) -> bool {
         .any(|h| !h.is_array && h.segments.len() == 1 && h.segments[0] == "package")
 }
 
+fn format_toml_dotted_path(segments: &[&str]) -> String {
+    segments
+        .iter()
+        .map(|seg| {
+            if !seg.is_empty()
+                && seg
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                (*seg).to_owned()
+            } else {
+                format!("\"{}\"", escape_toml_basic_str(seg))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
 fn upsert_bindgen_metadata_section(
     cargo_toml: &str,
     rel_out: &str,
     section_text: &str,
 ) -> Result<String> {
-    let target_segments = ["package", "metadata", "mires", "bindgen", rel_out];
-    let headers = scan_toml_table_headers(cargo_toml);
+    let doc = TomlDoc::parse(cargo_toml).map_err(|err| {
+        MiresError::Config(format!(
+            "cannot update `Cargo.toml` with `bindgen --save`: existing TOML is invalid ({err})"
+        ))
+    })?;
 
-    // Fail closed if `[package.metadata.mires.bindgen]` already defines `rel_out` as an inline table key.
-    for (idx, h) in headers.iter().enumerate() {
-        if !h.is_array
-            && h.segments.len() == 4
-            && h.segments
-                .iter()
-                .map(String::as_str)
-                .eq(["package", "metadata", "mires", "bindgen"])
-        {
-            let next_start = headers
-                .get(idx + 1)
-                .map_or(cargo_toml.len(), |n| n.start_byte);
-            let body = &cargo_toml[h.start_byte..next_start];
-            for line in body.lines().skip(1) {
-                let trimmed = strip_toml_line_comment(line).trim();
-                if let Some((lhs, _)) = trimmed.split_once('=') {
-                    if let Some((key, after)) = parse_toml_single_key(lhs.trim()) {
-                        if after.trim().is_empty() && key == rel_out {
-                            return Err(MiresError::Config(format!(
-                                "Cargo.toml already defines inline bindgen entry `{rel_out}` under `[package.metadata.mires.bindgen]`; convert it to `[package.metadata.mires.bindgen.\"{rel_out}\"]` or remove it before running `--save`"
-                            )));
-                        }
-                    }
+    let target_segments = ["package", "metadata", "mires", "bindgen", rel_out];
+    // Reject inline tables, non-tables, or dotted leaf definitions anywhere along
+    // `package.metadata.mires.bindgen.<rel_out>` so `--save` never corrupts `Cargo.toml`.
+    for depth in 1..=target_segments.len() {
+        let prefix = &target_segments[..depth];
+        let kind = doc.path_kind(prefix);
+        let path_display = format_toml_dotted_path(prefix);
+        match kind {
+            PathNodeKind::Missing | PathNodeKind::StandardTable => {}
+            PathNodeKind::InlineTable => {
+                return Err(MiresError::Config(format!(
+                    "Cargo.toml defines `{path_display}` as an inline table; convert it to standard `[table]` sections before running `bindgen --save`"
+                )));
+            }
+            PathNodeKind::DottedTable => {
+                if depth == target_segments.len() {
+                    return Err(MiresError::Config(format!(
+                        "Cargo.toml defines `{path_display}` using dotted keys; convert it to `[{path_display}]` before running `bindgen --save`"
+                    )));
                 }
+            }
+            PathNodeKind::NonTable => {
+                return Err(MiresError::Config(format!(
+                    "Cargo.toml defines `{path_display}` as a non-table value; cannot save `[package.metadata.mires.bindgen.\"{rel_out}\"]`"
+                )));
             }
         }
     }
+
+    let headers = scan_toml_table_headers(cargo_toml);
 
     let matching_indices: Vec<usize> = headers
         .iter()
@@ -1128,7 +1197,7 @@ fn upsert_bindgen_metadata_section(
         "\n"
     };
 
-    if let Some(&match_idx) = matching_indices.first() {
+    let updated = if let Some(&match_idx) = matching_indices.first() {
         let start_byte = headers[match_idx].start_byte;
         let next_header_byte = headers
             .get(match_idx + 1)
@@ -1160,7 +1229,7 @@ fn upsert_bindgen_metadata_section(
         updated.push_str(&cargo_toml[..start_byte]);
         updated.push_str(section_text);
         updated.push_str(&cargo_toml[replace_end..]);
-        Ok(updated)
+        updated
     } else {
         let mut updated = String::with_capacity(cargo_toml.len() + section_text.len() + 4);
         updated.push_str(cargo_toml);
@@ -1173,14 +1242,22 @@ fn upsert_bindgen_metadata_section(
             }
         }
         updated.push_str(section_text);
-        Ok(updated)
-    }
+        updated
+    };
+
+    TomlDoc::parse(&updated).map_err(|err| {
+        MiresError::Config(format!(
+            "refusing to write invalid `Cargo.toml` after `bindgen --save` ({err})"
+        ))
+    })?;
+    Ok(updated)
 }
 
 fn save_bindgen_entry_to_manifest(
     manifest_path: &Path,
     rel_out: &str,
     package_spec: &str,
+    saved_js_dir: Option<&str>,
     opts: &BindgenCliOptions,
 ) -> Result<()> {
     let original = fs::read_to_string(manifest_path).map_err(|err| {
@@ -1197,7 +1274,7 @@ fn save_bindgen_entry_to_manifest(
     } else {
         "\n"
     };
-    let section = format_bindgen_toml_section(rel_out, package_spec, opts, nl);
+    let section = format_bindgen_toml_section(rel_out, package_spec, saved_js_dir, opts, nl);
     let updated = upsert_bindgen_metadata_section(&original, rel_out, &section)?;
     fs::write(manifest_path, updated).map_err(|err| {
         io_err(
@@ -1718,5 +1795,129 @@ ts-resolve = false
 
         let _ = fs::remove_dir_all(&orphan);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bindgen_save_rejects_inline_tables_without_corrupting_manifest_and_persists_js_dir() {
+        let repo = temp_dir("save-inline-and-js-dir");
+        let rust_dir = repo.join("rust");
+        let alt_web = repo.join("alt-web");
+        let pkg_dir = alt_web.join("node_modules").join("custom-kit");
+        fs::create_dir_all(rust_dir.join("src")).expect("mkdir rust/src");
+        fs::create_dir_all(&pkg_dir).expect("mkdir pkg");
+        fs::write(rust_dir.join("src").join("lib.rs"), "").expect("write lib.rs");
+        fs::write(
+            pkg_dir.join("package.json"),
+            r#"{"name": "custom-kit", "types": "index.d.ts"}"#,
+        )
+        .expect("write pkg json");
+        fs::write(
+            pkg_dir.join("index.d.ts"),
+            "export declare function kitPing(n: number): string;\n",
+        )
+        .expect("write dts");
+
+        // 1. Inline table definitions along `package.metadata.mires.bindgen.<rel_out>` must fail
+        //    closed and leave `Cargo.toml` byte-for-byte unchanged!
+        for (label, inline_toml) in [
+            (
+                "inline_bindgen_table",
+                "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[package.metadata.mires]\nbindgen = { \"src/kit.rs\" = { package = \"old\" } }\n",
+            ),
+            (
+                "inline_mires_table",
+                "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[package.metadata]\nmires = { bindgen = {} }\n",
+            ),
+            (
+                "inline_entry_under_bindgen_header",
+                "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[package.metadata.mires.bindgen]\n\"src/kit.rs\" = { package = \"old\" }\n",
+            ),
+        ] {
+            let manifest = rust_dir.join("Cargo.toml");
+            fs::write(&manifest, inline_toml).expect("write inline Cargo.toml");
+            let err = run_bindgen_with_cwd(
+                &BindgenCliOptions {
+                    input: "custom-kit".to_owned(),
+                    output: Some(PathBuf::from("src/kit.rs")),
+                    js_dir: Some(PathBuf::from("../alt-web")),
+                    ts_resolve: Some(false),
+                    save: true,
+                    ..BindgenCliOptions::default()
+                },
+                Some(&rust_dir),
+            )
+            .expect_err(&format!("{label}: inline table must fail closed"))
+            .to_string();
+            assert!(
+                err.contains("inline table"),
+                "{label}: expected actionable inline-table error, got: {err}"
+            );
+            assert_eq!(
+                fs::read_to_string(&manifest).expect("re-read Cargo.toml"),
+                inline_toml,
+                "{label}: Cargo.toml must remain untouched after rejection"
+            );
+        }
+
+        // 2. `bindgen --js-dir ../alt-web --save` persists manifest-relative POSIX `js-dir` and
+        //    subsequent `bindgen --sync` (WITHOUT `--js-dir`!) resolves from `../alt-web`!
+        let manifest = rust_dir.join("Cargo.toml");
+        fs::write(
+            &manifest,
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .expect("write clean Cargo.toml");
+
+        run_bindgen_with_cwd(
+            &BindgenCliOptions {
+                input: "custom-kit".to_owned(),
+                output: Some(PathBuf::from("src/kit.rs")),
+                js_dir: Some(PathBuf::from("../alt-web")),
+                ts_resolve: Some(false),
+                save: true,
+                ..BindgenCliOptions::default()
+            },
+            Some(&rust_dir),
+        )
+        .expect("bindgen --js-dir --save must succeed");
+
+        let saved_toml = fs::read_to_string(&manifest).expect("read saved Cargo.toml");
+        assert!(
+            saved_toml.contains("js-dir = \"../alt-web\""),
+            "expected persisted POSIX js-dir in Cargo.toml:\n{saved_toml}"
+        );
+        TomlDoc::parse(&saved_toml).expect("saved Cargo.toml must be valid TOML");
+
+        // Remove generated file, then run `--sync` and `--sync --check` WITHOUT passing `--js-dir`.
+        let generated_rs = rust_dir.join("src").join("kit.rs");
+        fs::remove_file(&generated_rs).expect("remove generated kit.rs");
+
+        run_bindgen_with_cwd(
+            &BindgenCliOptions {
+                sync: true,
+                manifest_path: Some(manifest.clone()),
+                ..BindgenCliOptions::default()
+            },
+            Some(&rust_dir),
+        )
+        .expect("bindgen --sync must honor persisted per-entry js-dir");
+        let synced = fs::read_to_string(&generated_rs).expect("read synced kit.rs");
+        assert!(
+            synced.contains("kit_ping") || synced.contains("kitPing"),
+            "{synced}"
+        );
+
+        run_bindgen_with_cwd(
+            &BindgenCliOptions {
+                sync: true,
+                check: true,
+                manifest_path: Some(manifest),
+                ..BindgenCliOptions::default()
+            },
+            Some(&rust_dir),
+        )
+        .expect("bindgen --sync --check must pass after round-trip");
+
+        let _ = fs::remove_dir_all(&repo);
     }
 }

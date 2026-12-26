@@ -7,6 +7,8 @@
 //! because every test that reads these messages greps for a substring of the message itself.
 
 use std::cell::Cell;
+#[cfg(test)]
+use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::io::Write;
 
@@ -30,6 +32,8 @@ impl DiagFormat {
 #[derive(Default)]
 pub struct Sink {
     errors: Cell<u32>,
+    #[cfg(test)]
+    warnings: RefCell<Vec<String>>,
 }
 
 impl Sink {
@@ -42,12 +46,20 @@ impl Sink {
         self.errors.get()
     }
 
+    #[cfg(test)]
+    pub(crate) fn warning_messages(&self) -> Vec<String> {
+        self.warnings.borrow().clone()
+    }
+
     pub fn err(&self, message: impl Into<String>) {
         self.struct_err(message).emit();
     }
 
     pub fn warn(&self, message: impl Into<String>) {
-        emit("warning", &message.into(), &[]);
+        let msg = message.into();
+        #[cfg(test)]
+        self.warnings.borrow_mut().push(msg.clone());
+        emit("warning", &msg, &[]);
     }
 
     /// An error a caller attaches notes to before emitting, so that the note lines stay with their

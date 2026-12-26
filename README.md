@@ -43,6 +43,8 @@ After choosing one of these methods, run `cargo mires setup` (or `npx cargo-mire
 
 </details>
 
+Upgrading from `0.2.2`? See [MIGRATION.md](MIGRATION.md).
+
 ## Try a library
 
 Run these commands from the directory where you want to create a project.

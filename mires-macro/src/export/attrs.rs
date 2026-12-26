@@ -31,8 +31,12 @@ pub(super) enum FnExportNaming {
 /// Illegal combinations (`raw` on `async`, `raw` with `unchecked`, or a marshaled export without
 /// a `link_section`) are unrepresentable.
 pub(super) enum FnExportKind {
-    /// Raw synchronous export (`#[js_export(raw)]`), optionally placed in a code-split chunk.
-    Raw { chunk: Option<ChunkName> },
+    /// Raw synchronous export (`#[js_export(raw)]`), optionally placed in a code-split chunk
+    /// and/or pinned as a React Client Component boundary (`#[js_export(raw, client)]`).
+    Raw {
+        chunk: Option<ChunkName>,
+        client: bool,
+    },
     /// Marshaled synchronous export carrying an `ExportSection`.
     Sync { section: ExportSection },
     /// Marshaled `async fn` export (`TypedPromise<T>`) carrying an `ExportSection`.
@@ -297,6 +301,7 @@ pub(super) fn parse_fn_export_spec(attr: TokenStream, is_async: bool) -> syn::Re
         let mut default = None;
         let mut raw = None;
         let mut unchecked = None;
+        let mut client = None;
         let mut chunk = None;
         let mut rename_all = None;
         let mut crate_path = None;
@@ -332,6 +337,10 @@ pub(super) fn parse_fn_export_spec(attr: TokenStream, is_async: bool) -> syn::Re
                         "js_export",
                     )
                 }
+                "client" => {
+                    reject_flag_value(key.span(), input, "client", Some("js_export"))?;
+                    set_once(&mut client, key.span(), key.span(), "client", "js_export")
+                }
                 "chunk" => parse_chunk_attr(&mut chunk, key.span(), input),
                 "rename_all" => parse_rename_all_attr(
                     &mut rename_all,
@@ -348,10 +357,10 @@ pub(super) fn parse_fn_export_spec(attr: TokenStream, is_async: bool) -> syn::Re
                         return Err(err);
                     }
                     let expected = if is_async {
-                        "`name = \"..\"`, `default`, `unchecked`, `chunk = \"..\"`, \
+                        "`name = \"..\"`, `default`, `unchecked`, `client`, `chunk = \"..\"`, \
                          `rename_all = \"..\"`, or `crate = <path>`"
                     } else {
-                        "`name = \"..\"`, `default`, `raw`, `unchecked`, `chunk = \"..\"`, \
+                        "`name = \"..\"`, `default`, `raw`, `unchecked`, `client`, `chunk = \"..\"`, \
                          `rename_all = \"..\"`, or `crate = <path>`"
                     };
                     Err(unknown_export_arg_err(&key, expected))
@@ -360,8 +369,13 @@ pub(super) fn parse_fn_export_spec(attr: TokenStream, is_async: bool) -> syn::Re
         })?;
 
         let kind = if is_async {
-            let section = ExportSection::from_parts_checked(true, unchecked.is_some(), chunk)
-                .expect("marshaled async export always produces an ExportSection");
+            let section = ExportSection::from_parts_with_client(
+                true,
+                unchecked.is_some(),
+                client.is_some(),
+                chunk,
+            )
+            .expect("marshaled async export always produces an ExportSection");
             FnExportKind::Async { section }
         } else if raw.is_some() {
             if let Some(unchecked_span) = unchecked {
@@ -370,10 +384,18 @@ pub(super) fn parse_fn_export_spec(attr: TokenStream, is_async: bool) -> syn::Re
                     "`#[js_export(unchecked)]` cannot be combined with `raw`",
                 ));
             }
-            FnExportKind::Raw { chunk }
+            FnExportKind::Raw {
+                chunk,
+                client: client.is_some(),
+            }
         } else {
-            let section = ExportSection::from_parts_checked(true, unchecked.is_some(), chunk)
-                .expect("marshaled sync export always produces an ExportSection");
+            let section = ExportSection::from_parts_with_client(
+                true,
+                unchecked.is_some(),
+                client.is_some(),
+                chunk,
+            )
+            .expect("marshaled sync export always produces an ExportSection");
             FnExportKind::Sync { section }
         };
 
@@ -438,6 +460,11 @@ impl Parse for StructExportSpec {
                     "`chunk` is not supported on `#[js_export]` structs (place `chunk` on the \
                      `impl` or exported function instead)",
                 )),
+                "client" => Err(syn::Error::new(
+                    key.span(),
+                    "`client` is not supported on `#[js_export]` structs (place `client` on the \
+                     `impl` or exported function instead)",
+                )),
                 "tag" => Err(syn::Error::new(
                     key.span(),
                     "`tag` is only supported on `#[js_export]` enums",
@@ -500,6 +527,10 @@ impl Parse for EnumExportSpec {
                     key.span(),
                     "`chunk` is not supported on `#[js_export]` enums",
                 )),
+                "client" => Err(syn::Error::new(
+                    key.span(),
+                    "`client` is not supported on `#[js_export]` enums",
+                )),
                 _ => {
                     if let Some(err) = reject_top_level_member_only_key(&key) {
                         return Err(err);
@@ -527,6 +558,7 @@ impl Parse for ImplExportSpec {
         let mut name = None;
         let mut default = None;
         let mut unchecked = None;
+        let mut client = None;
         let mut chunk = None;
         let mut rename_all = None;
         let mut crate_path = None;
@@ -552,6 +584,10 @@ impl Parse for ImplExportSpec {
                         "js_export",
                     )
                 }
+                "client" => {
+                    reject_flag_value(key.span(), input, "client", Some("js_export"))?;
+                    set_once(&mut client, key.span(), key.span(), "client", "js_export")
+                }
                 "chunk" => parse_chunk_attr(&mut chunk, key.span(), input),
                 "rename_all" => parse_rename_all_attr(
                     &mut rename_all,
@@ -573,15 +609,20 @@ impl Parse for ImplExportSpec {
                     }
                     Err(unknown_export_arg_err(
                         &key,
-                        "`name = \"..\"`, `default`, `unchecked`, `chunk = \"..\"`, \
+                        "`name = \"..\"`, `default`, `unchecked`, `client`, `chunk = \"..\"`, \
                          `rename_all = \"..\"`, or `crate = <path>`",
                     ))
                 }
             }
         })?;
 
-        let section = ExportSection::from_parts_checked(true, unchecked.is_some(), chunk)
-            .expect("marshaled impl export always produces an ExportSection");
+        let section = ExportSection::from_parts_with_client(
+            true,
+            unchecked.is_some(),
+            client.is_some(),
+            chunk,
+        )
+        .expect("marshaled impl export always produces an ExportSection");
 
         Ok(Self {
             name,
@@ -672,6 +713,11 @@ impl Parse for MethodExportAttr {
                 "chunk" => Err(syn::Error::new(
                     key.span(),
                     "`chunk` is not supported on methods inside `#[js_export] impl`",
+                )),
+                "client" => Err(syn::Error::new(
+                    key.span(),
+                    "`client` must be placed on the `#[js_export] impl` block rather than an \
+                     individual method",
                 )),
                 "rename_all" => Err(syn::Error::new(
                     key.span(),

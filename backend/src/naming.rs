@@ -332,16 +332,16 @@ impl<'tcx> Namer<'tcx> {
         let mut linkage =
             Linkage::exported(JsName::new(self.tcx.symbol_name(instance).name.to_owned()));
         if let ty::InstanceKind::Item(def_id) = instance.def {
-            if let Some(chunk) = self.export_chunk(def_id) {
-                linkage = linkage.with_chunk(chunk.into_string());
+            if let Some(target) = self.export_linkage_target(def_id) {
+                linkage = linkage.with_chunk(target);
             }
         }
         linkage
     }
 
-    fn export_chunk(&self, def_id: DefId) -> Option<mires_marker_abi::export::ChunkName> {
+    fn export_linkage_target(&self, def_id: DefId) -> Option<String> {
         let section = self.tcx.codegen_fn_attrs(def_id).link_section?;
-        mires_marker_abi::export::parse_export_section(section.as_str())?.into_chunk()
+        mires_marker_abi::export::parse_export_section(section.as_str())?.encode_linkage_target()
     }
 
     /// Whether the item's JavaScript name is its symbol name, spelled exactly.

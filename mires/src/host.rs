@@ -1205,6 +1205,307 @@ impl<Args, Ret> TryFrom<JsValue> for JsFn<Args, Ret> {
     }
 }
 
+/// Marker type for direct [`IntoJsArg`] implementations (`String`, `&String`, `&JsValue`,
+/// `&JsString`, `&JsObject`, `&JsArray<T>`).
+#[doc(hidden)]
+pub struct JsArgDirect;
+
+/// Marker type for blanket [`IntoJsArg`] implementations derived from `Into<JsValue>`.
+#[doc(hidden)]
+pub struct JsArgFrom;
+
+/// Converts Rust primitives, strings (`&str`, `String`, `&String`, [`JsString`](crate::JsString)),
+/// host handles (`JsValue`, `JsObject`, `JsArray<T>`, `JsFn`, `#[js_interface]`, `#[js_opaque]`),
+/// and borrowed handle references into a [`JsValue`] argument for JavaScript bindings.
+///
+/// Arbitrary Rust structs without `Into<JsValue>` are rejected at compile time:
+///
+/// ```compile_fail
+/// use mires::prelude::*;
+///
+/// struct Unsupported;
+///
+/// fn take_arg<M>(v: impl IntoJsArg<M>) -> JsValue {
+///     v.into_js_arg()
+/// }
+///
+/// let _ = take_arg(Unsupported);
+/// ```
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be passed as a JavaScript `JsValue` argument",
+    label = "`{Self}` does not implement `IntoJsArg`",
+    note = "supported values include booleans, numbers, strings (`&str`, `String`, `&String`, `JsString`), `JsValue`, `JsObject`, `JsArray<T>`, `JsFn`, `#[js_interface]` / `#[js_opaque]` handles, and types implementing `Into<JsValue>`"
+)]
+pub trait IntoJsArg<M = JsArgDirect> {
+    /// Converts `self` into a JavaScript [`JsValue`].
+    fn into_js_arg(self) -> JsValue;
+}
+
+impl<T: Into<JsValue>> IntoJsArg<JsArgFrom> for T {
+    #[inline(always)]
+    fn into_js_arg(self) -> JsValue {
+        self.into()
+    }
+}
+
+impl IntoJsArg<JsArgDirect> for alloc::string::String {
+    #[inline(always)]
+    fn into_js_arg(self) -> JsValue {
+        JsValue::erase(self.as_str())
+    }
+}
+
+impl IntoJsArg<JsArgDirect> for &alloc::string::String {
+    #[inline(always)]
+    fn into_js_arg(self) -> JsValue {
+        JsValue::erase(self.as_str())
+    }
+}
+
+impl IntoJsArg<JsArgDirect> for &JsValue {
+    #[inline(always)]
+    fn into_js_arg(self) -> JsValue {
+        *self
+    }
+}
+
+impl IntoJsArg<JsArgDirect> for &crate::JsString {
+    #[inline(always)]
+    fn into_js_arg(self) -> JsValue {
+        (*self).as_value()
+    }
+}
+
+impl IntoJsArg<JsArgDirect> for &crate::JsObject {
+    #[inline(always)]
+    fn into_js_arg(self) -> JsValue {
+        (*self).as_value()
+    }
+}
+
+impl<T> IntoJsArg<JsArgDirect> for &crate::JsArray<T> {
+    #[inline(always)]
+    fn into_js_arg(self) -> JsValue {
+        (*self).as_value()
+    }
+}
+
+/// Marker type for [`Option<JsValue>`] passed to [`IntoOptionalJsArg`].
+#[doc(hidden)]
+pub struct OptJsArgDirect;
+
+/// Marker type for a bare [`IntoJsArg`] leaf value passed to [`IntoOptionalJsArg`].
+#[doc(hidden)]
+pub struct OptJsArgSome<M>(core::marker::PhantomData<M>);
+
+/// Converts any [`IntoJsArg`] value, `Option<JsValue>`, or bare `None` into `Option<JsValue>`
+/// for optional JavaScript `unknown`/`any` parameters.
+///
+/// Because `Option<JsValue>` is the unique `Option` implementation, bare `None` compiles without
+/// turbofish while double-wrapped `Option<Option<T>>` is rejected at compile time:
+///
+/// ```compile_fail
+/// use mires::prelude::*;
+///
+/// fn take_opt<M>(v: impl IntoOptionalJsArg<M>) -> Option<JsValue> {
+///     v.into_optional_js_arg()
+/// }
+///
+/// let _ = take_opt(Some(Some(false)));
+/// ```
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be passed as an optional JavaScript `JsValue` argument",
+    label = "expected a JS-convertible value (`bool`, number, `&str`/`String`, `JsValue`, `JsObject`, `JsArray<T>`, ...), `Option<JsValue>`, or `None`",
+    note = "for typed `Option<T>` values, pass `opt.map(IntoJsArg::into_js_arg)` or `Some(val.into())`; nested `Option<Option<T>>` is not accepted"
+)]
+pub trait IntoOptionalJsArg<M = OptJsArgDirect> {
+    /// Converts `self` into an optional [`JsValue`].
+    fn into_optional_js_arg(self) -> Option<JsValue>;
+}
+
+impl IntoOptionalJsArg<OptJsArgDirect> for Option<JsValue> {
+    #[inline(always)]
+    fn into_optional_js_arg(self) -> Option<JsValue> {
+        self
+    }
+}
+
+impl<M, T: IntoJsArg<M>> IntoOptionalJsArg<OptJsArgSome<M>> for T {
+    #[inline(always)]
+    fn into_optional_js_arg(self) -> Option<JsValue> {
+        Some(self.into_js_arg())
+    }
+}
+
+/// Return-type adapter for closures converted via [`IntoJsFn`]: allows either returning the exact
+/// expected [`HostReturn`] type, or returning `()` when the JavaScript callback expects an
+/// untyped [`JsValue`] (producing JavaScript `undefined`).
+///
+/// This trait is sealed.
+pub trait IntoJsFnReturn<ExpectedRet>: sealed::Sealed {
+    /// Converts this closure return value into a host [`JsValue`].
+    #[doc(hidden)]
+    fn into_js_fn_return(self) -> JsValue;
+}
+
+impl IntoJsFnReturn<()> for () {
+    #[inline(always)]
+    fn into_js_fn_return(self) -> JsValue {
+        JsValue::undefined()
+    }
+}
+
+impl<T: HostValue> IntoJsFnReturn<T> for T {
+    #[inline(always)]
+    fn into_js_fn_return(self) -> JsValue {
+        JsValue::erase(self)
+    }
+}
+
+impl IntoJsFnReturn<JsValue> for () {
+    #[inline(always)]
+    fn into_js_fn_return(self) -> JsValue {
+        JsValue::undefined()
+    }
+}
+
+/// Marker type for a concrete [`JsFn`] passed to [`IntoJsFn`].
+#[doc(hidden)]
+pub struct JsFnDirect;
+
+/// Marker type for a closure passed to [`IntoJsFn`].
+#[doc(hidden)]
+pub struct JsFnClosure;
+
+/// Marker types for prefix-arity closures passed to [`IntoJsFn`].
+#[doc(hidden)]
+pub struct JsFnPrefix0;
+#[doc(hidden)]
+pub struct JsFnPrefix1;
+#[doc(hidden)]
+pub struct JsFnPrefix2;
+#[doc(hidden)]
+pub struct JsFnPrefix3;
+
+/// Converts either a concrete [`JsFn<Args, Ret>`] handle or a Rust closure into [`JsFn<Args, Ret>`].
+///
+/// When `Ret` is [`JsValue`], void-returning closures (`-> ()`) are also accepted and return
+/// JavaScript `undefined`. Closures taking a prefix of `Args` (for example `|data|` for a 2-arg
+/// callback `(data, event?)`) are also accepted.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be passed as a JavaScript callback `JsFn<{Args}, {Ret}>`",
+    label = "expected a `JsFn<{Args}, {Ret}>` handle or a `'static` closure accepting `{Args}` and returning `{Ret}`",
+    note = "when `Ret` is `JsValue`, closures returning `()` are also accepted and return JavaScript `undefined`"
+)]
+pub trait IntoJsFn<Args, Ret, M = JsFnDirect> {
+    /// Converts `self` into a typed [`JsFn<Args, Ret>`].
+    fn into_js_fn(self) -> JsFn<Args, Ret>;
+}
+
+impl<Args, Ret> IntoJsFn<Args, Ret, JsFnDirect> for JsFn<Args, Ret> {
+    #[inline(always)]
+    fn into_js_fn(self) -> JsFn<Args, Ret> {
+        self
+    }
+}
+
+macro_rules! impl_into_js_fn_exact {
+    ($cb:ident $(, $arg:ident: $ty:ident)* $(,)?) => {
+        impl<F, $($ty,)* ActualRet, ExpectedRet> IntoJsFn<($($ty,)*), ExpectedRet, JsFnClosure>
+            for F
+        where
+            F: Fn($($ty),*) -> ActualRet + 'static,
+            $($ty: HostValue,)*
+            ActualRet: IntoJsFnReturn<ExpectedRet>,
+        {
+            #[inline]
+            fn into_js_fn(self) -> JsFn<($($ty,)*), ExpectedRet> {
+                JsFn::from_callback_value($cb(move |$($arg: JsValue),*| {
+                    self($($arg.read()),*).into_js_fn_return()
+                }))
+            }
+        }
+    };
+}
+
+impl_into_js_fn_exact!(callback0);
+impl_into_js_fn_exact!(callback1, a0: A0);
+impl_into_js_fn_exact!(callback2, a0: A0, a1: A1);
+impl_into_js_fn_exact!(callback3, a0: A0, a1: A1, a2: A2);
+impl_into_js_fn_exact!(callback4, a0: A0, a1: A1, a2: A2, a3: A3);
+
+macro_rules! impl_into_js_fn_prefix {
+    (
+        $marker:ident,
+        $cb:ident,
+        [$($used_arg:ident: $used_ty:ident),*],
+        [$($ign_arg:ident: $ign_ty:ident),+]
+    ) => {
+        impl<F, $($used_ty,)* $($ign_ty,)+ ActualRet, ExpectedRet>
+            IntoJsFn<($($used_ty,)* $($ign_ty,)+), ExpectedRet, $marker> for F
+        where
+            F: Fn($($used_ty),*) -> ActualRet + 'static,
+            $($used_ty: HostValue,)*
+            ActualRet: IntoJsFnReturn<ExpectedRet>,
+        {
+            #[inline]
+            fn into_js_fn(self) -> JsFn<($($used_ty,)* $($ign_ty,)+), ExpectedRet> {
+                JsFn::from_callback_value($cb(move |$($used_arg: JsValue),*| {
+                    self($($used_arg.read()),*).into_js_fn_return()
+                }))
+            }
+        }
+    };
+}
+
+impl_into_js_fn_prefix!(JsFnPrefix0, callback0, [], [_a0: A0]);
+impl_into_js_fn_prefix!(JsFnPrefix0, callback0, [], [_a0: A0, _a1: A1]);
+impl_into_js_fn_prefix!(JsFnPrefix1, callback1, [a0: A0], [_a1: A1]);
+impl_into_js_fn_prefix!(JsFnPrefix0, callback0, [], [_a0: A0, _a1: A1, _a2: A2]);
+impl_into_js_fn_prefix!(JsFnPrefix1, callback1, [a0: A0], [_a1: A1, _a2: A2]);
+impl_into_js_fn_prefix!(JsFnPrefix2, callback2, [a0: A0, a1: A1], [_a2: A2]);
+impl_into_js_fn_prefix!(JsFnPrefix0, callback0, [], [_a0: A0, _a1: A1, _a2: A2, _a3: A3]);
+impl_into_js_fn_prefix!(JsFnPrefix1, callback1, [a0: A0], [_a1: A1, _a2: A2, _a3: A3]);
+impl_into_js_fn_prefix!(JsFnPrefix2, callback2, [a0: A0, a1: A1], [_a2: A2, _a3: A3]);
+impl_into_js_fn_prefix!(JsFnPrefix3, callback3, [a0: A0, a1: A1, a2: A2], [_a3: A3]);
+
+/// Marker type for [`Option<JsFn<Args, Ret>>`] passed to [`IntoOptionalJsFn`].
+#[doc(hidden)]
+pub struct OptJsFnDirect;
+
+/// Marker type for a bare [`IntoJsFn`] value (concrete [`JsFn`] or closure) passed to
+/// [`IntoOptionalJsFn`].
+#[doc(hidden)]
+pub struct OptJsFnSome<M>(core::marker::PhantomData<M>);
+
+/// Converts a [`JsFn<Args, Ret>`], a compatible closure, `Option<JsFn<Args, Ret>>`, or bare
+/// `None` into `Option<JsFn<Args, Ret>>`.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be passed as an optional JavaScript callback `Option<JsFn<{Args}, {Ret}>>`",
+    label = "expected a closure matching `{Args} -> {Ret}`, a `JsFn<{Args}, {Ret}>`, `Option<JsFn<{Args}, {Ret}>>`, or `None`"
+)]
+pub trait IntoOptionalJsFn<Args, Ret, M = OptJsFnDirect> {
+    /// Converts `self` into an optional [`JsFn<Args, Ret>`].
+    fn into_optional_js_fn(self) -> Option<JsFn<Args, Ret>>;
+}
+
+impl<Args, Ret> IntoOptionalJsFn<Args, Ret, OptJsFnDirect> for Option<JsFn<Args, Ret>> {
+    #[inline(always)]
+    fn into_optional_js_fn(self) -> Option<JsFn<Args, Ret>> {
+        self
+    }
+}
+
+impl<Args, Ret, M, F> IntoOptionalJsFn<Args, Ret, OptJsFnSome<M>> for F
+where
+    F: IntoJsFn<Args, Ret, M>,
+{
+    #[inline(always)]
+    fn into_optional_js_fn(self) -> Option<JsFn<Args, Ret>> {
+        Some(self.into_js_fn())
+    }
+}
+
 /// A leaked disposable JavaScript callback handle returned by [`DisposableCallback::forget`].
 ///
 /// Unlike [`DisposableCallback`], dropping a `DisposableFn` does **not** automatically dispose

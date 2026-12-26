@@ -1294,15 +1294,233 @@ function extractMutationTargetIdent(tokens, startIdx, endIdx) {
   return null;
 }
 
+function readLocationPropKey(tok) {
+  if (!tok) {
+    return null;
+  }
+  if (tok.type === "ident") {
+    return tok.value;
+  }
+  if (tok.type === "literal" && tok.value === "string") {
+    return tok.stringValue ?? null;
+  }
+  return null;
+}
+
+function isNonNegIntegerToken(tok, code) {
+  return (
+    Boolean(tok) &&
+    tok.type === "literal" &&
+    tok.value === "number" &&
+    /^\d+$/.test(code.slice(tok.start, tok.end))
+  );
+}
+
+const HOISTED_FILENAME_IDENT_RE = /^\$(?:fn|fs|hc)[$_]/;
+const HOISTED_LOCATION_BINDING_RE = /^(?:\$hc_|loc\$|\$loc)/;
+
+function isCompilerLocationFileExpr(tokens, fromIdx, toIdx) {
+  if (fromIdx > toIdx) {
+    return false;
+  }
+  const first = tokens[fromIdx];
+  if (fromIdx === toIdx) {
+    if (first.type === "literal" && first.value === "string") {
+      return true;
+    }
+    return first.type === "ident" && HOISTED_FILENAME_IDENT_RE.test(first.value);
+  }
+  // `__rt.bstr_bytes(...)`, `__rt.bstr_bytes_const(...)`, `__rt.bstr_of(...)`, or `bstr_*(...)`
+  if (tokens[toIdx].type === "punct" && tokens[toIdx].value === ")") {
+    if (
+      first.type === "ident" &&
+      first.value.startsWith("bstr_") &&
+      tokens[fromIdx + 1]?.type === "punct" &&
+      tokens[fromIdx + 1].value === "(" &&
+      skipBalancedBlock(tokens, fromIdx + 1, "(", ")") === toIdx
+    ) {
+      return true;
+    }
+    if (
+      fromIdx + 3 <= toIdx &&
+      first.type === "ident" &&
+      tokens[fromIdx + 1]?.type === "punct" &&
+      tokens[fromIdx + 1].value === "." &&
+      tokens[fromIdx + 2]?.type === "ident" &&
+      tokens[fromIdx + 2].value.startsWith("bstr_") &&
+      tokens[fromIdx + 3]?.type === "punct" &&
+      tokens[fromIdx + 3].value === "(" &&
+      skipBalancedBlock(tokens, fromIdx + 3, "(", ")") === toIdx
+    ) {
+      return true;
+    }
+  }
+  // Inline fat-slice string literal `{ $b: ..., $o: ..., $l: ... }`
+  if (
+    first.type === "punct" &&
+    first.value === "{" &&
+    tokens[toIdx].type === "punct" &&
+    tokens[toIdx].value === "}" &&
+    skipBalancedBlock(tokens, fromIdx, "{", "}") === toIdx
+  ) {
+    let hasB = false;
+    let hasO = false;
+    let hasL = false;
+    let depth = 0;
+    for (let idx = fromIdx + 1; idx < toIdx; idx += 1) {
+      const t = tokens[idx];
+      if (t.type === "punct") {
+        if (t.value === "{" || t.value === "(" || t.value === "[") depth += 1;
+        else if (t.value === "}" || t.value === ")" || t.value === "]") depth = Math.max(0, depth - 1);
+      } else if (depth === 0 && t.type === "ident" && tokens[idx + 1]?.type === "punct" && tokens[idx + 1].value === ":") {
+        if (t.value === "$b") hasB = true;
+        else if (t.value === "$o") hasO = true;
+        else if (t.value === "$l") hasL = true;
+      }
+    }
+    return hasB && hasO && hasL;
+  }
+  return false;
+}
+
+/**
+ * Matches a compiler-emitted Rust `core::panic::Location` object literal at `openBraceIdx`,
+ * e.g. `{ file: "src/lib.rs", line: 12, col: 5 }` or
+ * `{ filename: __rt.bstr_bytes("src/lib.rs"), line: 12, col: 5 }`.
+ */
+function matchCallerLocationObject(tokens, openBraceIdx, code) {
+  const openTok = tokens[openBraceIdx];
+  if (!openTok || openTok.type !== "punct" || openTok.value !== "{") {
+    return null;
+  }
+  const closeBraceIdx = skipBalancedBlock(tokens, openBraceIdx, "{", "}");
+  if (
+    closeBraceIdx <= openBraceIdx + 1 ||
+    tokens[closeBraceIdx]?.type !== "punct" ||
+    tokens[closeBraceIdx].value !== "}"
+  ) {
+    return null;
+  }
+
+  const entries = [];
+  let cur = openBraceIdx + 1;
+  while (cur < closeBraceIdx) {
+    if (entries.length >= 3) {
+      return null;
+    }
+    const key = readLocationPropKey(tokens[cur]);
+    if (!key) {
+      return null;
+    }
+    if (tokens[cur + 1]?.type !== "punct" || tokens[cur + 1].value !== ":") {
+      return null;
+    }
+    const valStart = cur + 2;
+    let scan = valStart;
+    let bd = 0;
+    let pd = 0;
+    let kd = 0;
+    while (scan < closeBraceIdx) {
+      const t = tokens[scan];
+      if (bd === 0 && pd === 0 && kd === 0 && t.type === "punct" && t.value === ",") {
+        break;
+      }
+      if (t.type === "punct") {
+        if (t.value === "{") bd += 1;
+        else if (t.value === "}") bd = Math.max(0, bd - 1);
+        else if (t.value === "(") pd += 1;
+        else if (t.value === ")") pd = Math.max(0, pd - 1);
+        else if (t.value === "[") kd += 1;
+        else if (t.value === "]") kd = Math.max(0, kd - 1);
+      }
+      scan += 1;
+    }
+    const valEnd = scan - 1;
+    if (valEnd < valStart) {
+      return null;
+    }
+    entries.push({ key, valStart, valEnd });
+    cur = scan < closeBraceIdx && tokens[scan].type === "punct" && tokens[scan].value === "," ? scan + 1 : scan;
+  }
+
+  if (entries.length !== 3) {
+    return null;
+  }
+  const [fileEntry, lineEntry, colEntry] = entries;
+  if (fileEntry.key !== "file" && fileEntry.key !== "filename") {
+    return null;
+  }
+  if (lineEntry.key !== "line" || lineEntry.valStart !== lineEntry.valEnd) {
+    return null;
+  }
+  if ((colEntry.key !== "col" && colEntry.key !== "column") || colEntry.valStart !== colEntry.valEnd) {
+    return null;
+  }
+  if (!isCompilerLocationFileExpr(tokens, fileEntry.valStart, fileEntry.valEnd)) {
+    return null;
+  }
+  const lineTok = tokens[lineEntry.valStart];
+  const colTok = tokens[colEntry.valStart];
+  if (!isNonNegIntegerToken(lineTok, code) || !isNonNegIntegerToken(colTok, code)) {
+    return null;
+  }
+  return { closeBraceIdx, lineTok, colTok };
+}
+
+function normalizeSliceForFingerprint(code, tokens, startIdx, endIdx, hoistedLocationNorm = null) {
+  const sliceStart = tokens[startIdx].start;
+  const sliceEnd = tokens[endIdx].end;
+  let out = "";
+  let cursor = sliceStart;
+  let changed = false;
+
+  for (let k = startIdx; k <= endIdx; k += 1) {
+    const tok = tokens[k];
+    if (tok.type === "punct" && tok.value === "{") {
+      const match = matchCallerLocationObject(tokens, k, code);
+      if (match && match.closeBraceIdx <= endIdx) {
+        out += code.slice(cursor, match.lineTok.start);
+        out += "0";
+        out += code.slice(match.lineTok.end, match.colTok.start);
+        out += "0";
+        cursor = match.colTok.end;
+        changed = true;
+        k = match.closeBraceIdx;
+        continue;
+      }
+    }
+    if (hoistedLocationNorm && tok.type === "ident" && hoistedLocationNorm.has(tok.value)) {
+      const prev = k > startIdx ? tokens[k - 1] : null;
+      const next = k < endIdx ? tokens[k + 1] : null;
+      const isMemberProp = prev && prev.type === "punct" && prev.value === ".";
+      const isObjectKey = next && next.type === "punct" && next.value === ":";
+      if (!isMemberProp && !isObjectKey) {
+        out += code.slice(cursor, tok.start);
+        out += hoistedLocationNorm.get(tok.value);
+        cursor = tok.end;
+        changed = true;
+      }
+    }
+  }
+
+  if (!changed) {
+    return code.slice(sliceStart, sliceEnd);
+  }
+  out += code.slice(cursor, sliceEnd);
+  return out;
+}
+
 function collectTopLevelDeclarations(code, tokens) {
   const decls = new Map();
   const pendingMutations = new Map();
   const opaqueInitChunks = [];
 
-  const addDecl = (name, start, end, idents, hasRefreshMarker) => {
+  const addDecl = (name, startIdx, endIdx, idents, hasRefreshMarker) => {
+    const start = tokens[startIdx].start;
+    const end = tokens[endIdx].end;
     const existing = decls.get(name);
     if (existing) {
-      existing.extraStmts.push({ start, end });
+      existing.extraStmts.push({ start, end, startIdx, endIdx });
       for (const ref of idents) {
         existing.idents.add(ref);
       }
@@ -1313,6 +1531,8 @@ function collectTopLevelDeclarations(code, tokens) {
       decls.set(name, {
         start,
         end,
+        startIdx,
+        endIdx,
         idents,
         hasRefreshMarker,
         extraStmts: [],
@@ -1372,11 +1592,9 @@ function collectTopLevelDeclarations(code, tokens) {
         endIdx += 1;
       }
       const clampedEnd = Math.min(endIdx, tokens.length - 1);
-      const start = tokens[stmtStartIdx].start;
-      const end = tokens[clampedEnd].end;
       let j = stmtStartIdx + 1;
       if (j < clampedEnd && tokens[j].type === "ident" && tokens[j].value !== "from") {
-        addDecl(tokens[j].value, start, end, new Set(), false);
+        addDecl(tokens[j].value, stmtStartIdx, clampedEnd, new Set(), false);
         j += 1;
         if (j < clampedEnd && tokens[j].type === "punct" && tokens[j].value === ",") {
           j += 1;
@@ -1389,7 +1607,7 @@ function collectTopLevelDeclarations(code, tokens) {
           tokens[j + 1].value === "as" &&
           tokens[j + 2].type === "ident"
         ) {
-          addDecl(tokens[j + 2].value, start, end, new Set(), false);
+          addDecl(tokens[j + 2].value, stmtStartIdx, clampedEnd, new Set(), false);
         }
       } else if (j < clampedEnd && tokens[j].type === "punct" && tokens[j].value === "{") {
         const closeBrace = skipBalancedBlock(tokens, j, "{", "}");
@@ -1408,7 +1626,7 @@ function collectTopLevelDeclarations(code, tokens) {
             } else {
               k += 1;
             }
-            addDecl(local, start, end, new Set(), false);
+            addDecl(local, stmtStartIdx, clampedEnd, new Set(), false);
           } else {
             k += 1;
           }
@@ -1503,8 +1721,8 @@ function collectTopLevelDeclarations(code, tokens) {
             idents.delete(fnName);
             addDecl(
               fnName,
-              tokens[declIdx].start,
-              tokens[closeBrace].end,
+              declIdx,
+              closeBrace,
               idents,
               hasRefreshMarker
             );
@@ -1528,8 +1746,8 @@ function collectTopLevelDeclarations(code, tokens) {
             idents.delete(clsName);
             addDecl(
               clsName,
-              tokens[declIdx].start,
-              tokens[closeBrace].end,
+              declIdx,
+              closeBrace,
               idents,
               hasRefreshMarker
             );
@@ -1584,8 +1802,8 @@ function collectTopLevelDeclarations(code, tokens) {
           idents.delete(bindName);
           addDecl(
             bindName,
-            tokens[bindStartIdx].start,
-            tokens[endIdx].end,
+            bindStartIdx,
+            endIdx,
             idents,
             hasRefreshMarker
           );
@@ -1604,6 +1822,8 @@ function collectTopLevelDeclarations(code, tokens) {
           opaqueInitChunks.push({
             start: tokens[cur].start,
             end: tokens[stmtEndIdx].end,
+            startIdx: cur,
+            endIdx: stmtEndIdx,
             idents,
             hasRefreshMarker,
           });
@@ -1642,6 +1862,8 @@ function collectTopLevelDeclarations(code, tokens) {
       const chunk = {
         start: tokens[i].start,
         end: tokens[stmtEndIdx].end,
+        startIdx: i,
+        endIdx: stmtEndIdx,
         idents,
         hasRefreshMarker,
       };
@@ -1665,7 +1887,12 @@ function collectTopLevelDeclarations(code, tokens) {
     const decl = decls.get(targetIdent);
     if (decl) {
       for (const mut of mutations) {
-        decl.extraStmts.push({ start: mut.start, end: mut.end });
+        decl.extraStmts.push({
+          start: mut.start,
+          end: mut.end,
+          startIdx: mut.startIdx,
+          endIdx: mut.endIdx,
+        });
         for (const ref of mut.idents) {
           decl.idents.add(ref);
         }
@@ -1721,9 +1948,16 @@ export function computeNonComponentExportFingerprints(
   const tokens = getTokens();
   const { decls, opaqueInitChunks } = collectTopLevelDeclarations(code, tokens);
   const componentStopSet = new Set();
+  const exportedLocalNames = new Set();
   for (const comp of extracted.components) {
     if (comp && typeof comp.localName === "string") {
       componentStopSet.add(comp.localName);
+      exportedLocalNames.add(comp.localName);
+    }
+  }
+  for (const exp of extracted.nonComponentExports) {
+    if (exp && typeof exp.localName === "string" && !exp.from) {
+      exportedLocalNames.add(exp.localName);
     }
   }
   const factories = Array.isArray(preComponentFactories)
@@ -1737,6 +1971,37 @@ export function computeNonComponentExportFingerprints(
       componentStopSet.add(name);
     }
   }
+
+  // Detect compiler-hoisted Rust caller `Location` bindings (e.g. `const $hc_h1234 = { filename: $fn_h01, line: 42, col: 9 }`)
+  // so shifting line/col numbers does not bust non-component export fingerprints even when the
+  // hoisted constant's content-hashed identifier changes.
+  const hoistedLocationNorm = new Map();
+  for (const [name, decl] of decls.entries()) {
+    if (
+      exportedLocalNames.has(name) ||
+      decl.extraStmts.length > 0 ||
+      !HOISTED_LOCATION_BINDING_RE.test(name)
+    ) {
+      continue;
+    }
+    const rhsStart = decl.startIdx + 2;
+    if (
+      rhsStart <= decl.endIdx &&
+      tokens[decl.startIdx]?.type === "ident" &&
+      tokens[decl.startIdx].value === name &&
+      tokens[decl.startIdx + 1]?.type === "punct" &&
+      tokens[decl.startIdx + 1].value === "="
+    ) {
+      const match = matchCallerLocationObject(tokens, rhsStart, code);
+      if (match && match.closeBraceIdx === decl.endIdx) {
+        hoistedLocationNorm.set(
+          name,
+          normalizeSliceForFingerprint(code, tokens, rhsStart, decl.endIdx)
+        );
+      }
+    }
+  }
+  const hoistedLocMap = hoistedLocationNorm.size > 0 ? hoistedLocationNorm : null;
 
   const fingerprints = Object.create(null);
   for (const exp of extracted.nonComponentExports) {
@@ -1781,20 +2046,29 @@ export function computeNonComponentExportFingerprints(
     const sorted = Array.from(visited).sort();
     const hasher = crypto.createHash("sha256");
     for (const name of sorted) {
+      if (hoistedLocMap && hoistedLocMap.has(name)) {
+        continue;
+      }
       const decl = decls.get(name);
       hasher.update(name);
       hasher.update("\0");
-      hasher.update(code.slice(decl.start, decl.end));
+      hasher.update(
+        normalizeSliceForFingerprint(code, tokens, decl.startIdx, decl.endIdx, hoistedLocMap)
+      );
       hasher.update("\0");
       for (const stmt of decl.extraStmts) {
-        hasher.update(code.slice(stmt.start, stmt.end));
+        hasher.update(
+          normalizeSliceForFingerprint(code, tokens, stmt.startIdx, stmt.endIdx, hoistedLocMap)
+        );
         hasher.update("\0");
       }
     }
     if (opaqueInitChunks.length > 0) {
       hasher.update("\0__opaque_init__\0");
       for (const chunk of opaqueInitChunks) {
-        hasher.update(code.slice(chunk.start, chunk.end));
+        hasher.update(
+          normalizeSliceForFingerprint(code, tokens, chunk.startIdx, chunk.endIdx, hoistedLocMap)
+        );
         hasher.update("\0");
       }
     }

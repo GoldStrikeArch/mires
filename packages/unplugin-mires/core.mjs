@@ -700,18 +700,117 @@ function isCrateLocalSourceFile(filePath) {
 /**
  * Resolves `options.crateDir` relative to `projectRoot` (falling back to `options.projectRoot`,
  * then `process.cwd()`), matching Next.js `withMires` semantics across every bundler adapter.
+ *
+ * When `options.crateDir` is relative and `options.projectRoot` was NOT explicitly provided, falls
+ * back to resolving against `process.cwd()` if the `projectRoot`-relative directory does not exist
+ * while the cwd-relative directory does (preserving `0.2.2` compatibility when Vite's `root`
+ * differs from `process.cwd()`).
  */
 export function resolveCrateDir(options = {}, projectRoot = null) {
+  const hasExplicitProjectRoot =
+    typeof options?.projectRoot === "string" && options.projectRoot.trim().length > 0;
   const baseRoot =
     typeof projectRoot === "string" && projectRoot.trim().length > 0
       ? path.resolve(projectRoot)
-      : typeof options?.projectRoot === "string" && options.projectRoot.trim().length > 0
+      : hasExplicitProjectRoot
         ? path.resolve(options.projectRoot)
         : process.cwd();
   if (typeof options?.crateDir === "string" && options.crateDir.trim().length > 0) {
-    return resolveFrom(baseRoot, options.crateDir.trim());
+    const rawCrateDir = options.crateDir.trim();
+    const resolved = resolveFrom(baseRoot, rawCrateDir);
+    if (!path.isAbsolute(rawCrateDir) && !hasExplicitProjectRoot && !isExistingDirectory(resolved)) {
+      const fromCwd = path.resolve(process.cwd(), rawCrateDir);
+      if (isExistingDirectory(fromCwd)) {
+        return fromCwd;
+      }
+    }
+    return resolved;
   }
   return baseRoot;
+}
+
+function extractBarePackageName(specifier) {
+  if (typeof specifier !== "string") {
+    return null;
+  }
+  const trimmed = specifier.trim();
+  if (trimmed.length === 0 || trimmed.startsWith("#")) {
+    return null;
+  }
+  if (trimmed.startsWith("@")) {
+    const parts = trimmed.split("/");
+    if (parts.length < 2 || parts[0].length <= 1 || parts[1].length === 0) {
+      return null;
+    }
+    return `${parts[0]}/${parts[1]}`;
+  }
+  const slash = trimmed.indexOf("/");
+  return slash === -1 ? trimmed : trimmed.slice(0, slash);
+}
+
+/**
+ * Returns `true` when bare specifier `source` can be resolved from `importer` within `crateDir`
+ * (walking `node_modules` ancestors from `path.dirname(importer)` up through `crateDir`, or via
+ * `createRequire(importer).resolve(source)` targeting a file inside `crateDir`). Used so bundler
+ * re-anchoring never shadows a crate's own local `node_modules`.
+ */
+export function canResolveBareInCrate(source, importer, crateDir) {
+  if (
+    typeof crateDir !== "string" ||
+    crateDir.trim().length === 0 ||
+    !isReanchorableBareSpecifier(source)
+  ) {
+    return false;
+  }
+  const cleanImporter = normalizeImporterPath(importer);
+  if (!cleanImporter) {
+    return false;
+  }
+  const resolvedCrateDir = path.resolve(crateDir);
+  const canonicalCrateDir = canonicalizePathPrefix(resolvedCrateDir);
+  const canonicalImporter = canonicalizePathPrefix(cleanImporter);
+  if (
+    canonicalImporter !== canonicalCrateDir &&
+    !isPathInsideDir(canonicalImporter, canonicalCrateDir)
+  ) {
+    return false;
+  }
+
+  const pkgName = extractBarePackageName(source);
+  if (pkgName) {
+    let cur = path.dirname(cleanImporter);
+    while (true) {
+      const nmPkg = path.join(cur, "node_modules", ...pkgName.split("/"));
+      if (
+        isExistingDirectory(nmPkg) ||
+        isExistingFile(nmPkg) ||
+        isExistingFile(`${nmPkg}.js`) ||
+        isExistingFile(`${nmPkg}.mjs`) ||
+        isExistingFile(`${nmPkg}.cjs`)
+      ) {
+        return true;
+      }
+      if (canonicalizePathPrefix(cur) === canonicalCrateDir) {
+        break;
+      }
+      const parent = path.dirname(cur);
+      if (parent === cur) {
+        break;
+      }
+      cur = parent;
+    }
+  }
+
+  try {
+    const req = createRequire(cleanImporter);
+    const hit = req.resolve(source);
+    if (typeof hit === "string" && isPathInsideDirCanonical(hit, resolvedCrateDir)) {
+      return true;
+    }
+  } catch {
+    // not resolvable via CJS require within crateDir
+  }
+  return false;
 }
 
 /**
@@ -1350,7 +1449,48 @@ function resolveViaInstalledMiresCli(searchRoot, env, platform, arch) {
   return null;
 }
 
-function findLocalNodeModulesBin(searchRoot, platform) {
+const MIRES_CLI_SHIM_PATH_RE = /(?:^|\/)@mires\/cli\/bin\/cargo-mires\.m?js$/i;
+const MIRES_CLI_SHIM_CONTENT_RE = /@mires[\\/]cli[\\/]bin[\\/]cargo-mires\.m?js/i;
+
+function isMiresCliShimBin(candidate) {
+  try {
+    const real = fs.realpathSync(candidate).replace(/\\/g, "/");
+    if (MIRES_CLI_SHIM_PATH_RE.test(real)) {
+      return true;
+    }
+  } catch {
+    // ignore realpath failure
+  }
+  const lower = candidate.toLowerCase();
+  if (lower.endsWith(".exe")) {
+    return false;
+  }
+  try {
+    const st = fs.statSync(candidate);
+    if (!st.isFile() || st.size === 0 || st.size > 8192) {
+      return false;
+    }
+    const buf = fs.readFileSync(candidate);
+    if (buf.includes(0)) {
+      return false;
+    }
+    const text = buf.toString("utf8");
+    if (MIRES_CLI_SHIM_CONTENT_RE.test(text)) {
+      return true;
+    }
+    if (
+      text.includes("resolveBinaryPath") &&
+      (text.includes("../index.mjs") || text.includes("../index.cjs"))
+    ) {
+      return true;
+    }
+  } catch {
+    // ignore read failure
+  }
+  return false;
+}
+
+function findLocalNodeModulesBin(searchRoot, platform, { skipMiresCliShim = false } = {}) {
   const binNames =
     platform === "win32" ? ["cargo-mires.exe", "cargo-mires.cmd"] : ["cargo-mires"];
   let cur = path.resolve(searchRoot);
@@ -1359,6 +1499,9 @@ function findLocalNodeModulesBin(searchRoot, platform) {
     for (const name of binNames) {
       const candidate = path.join(binDir, name);
       if (isExistingFile(candidate)) {
+        if (skipMiresCliShim && isMiresCliShimBin(candidate)) {
+          continue;
+        }
         return candidate;
       }
     }
@@ -1380,7 +1523,10 @@ function resolveLocalCargoMiresBinary(options, env, platform, arch) {
     }
   }
   for (const root of roots) {
-    const fromBin = findLocalNodeModulesBin(root, platform);
+    // `resolveViaInstalledMiresCli` already checked for a usable `@mires/cli` native binary.
+    // Skip any `@mires/cli/bin/cargo-mires.mjs` shim (e.g. installed with `--no-optional` or on
+    // an unsupported platform) so resolution falls through cleanly to global `cargo-mires` on PATH.
+    const fromBin = findLocalNodeModulesBin(root, platform, { skipMiresCliShim: true });
     if (fromBin) {
       return fromBin;
     }
@@ -1569,6 +1715,19 @@ function formatMissingToolchainError(command, err) {
   return `Failed to execute \`${command}\`: ${raw}`;
 }
 
+function assertExistingCrateDir(cwd, options) {
+  if (!isExistingDirectory(cwd)) {
+    const configured =
+      typeof options?.crateDir === "string" && options.crateDir.trim().length > 0
+        ? ` (configured crateDir: "${options.crateDir.trim()}")`
+        : "";
+    throw new Error(
+      `Mires crate directory does not exist: "${cwd}"${configured}. ` +
+        "Check `crateDir` (and `projectRoot` / bundler root) in your Mires bundler plugin options."
+    );
+  }
+}
+
 export async function runCargoMiresBuild(options = {}) {
   const cwd = resolveCrateDir(options);
   const profile = options.profile ?? "dev";
@@ -1586,6 +1745,8 @@ export async function runCargoMiresBuild(options = {}) {
     });
     return validateBuildReport(raw);
   }
+
+  assertExistingCrateDir(cwd, options);
 
   let result;
   let invokedCommand = command;
@@ -1641,6 +1802,8 @@ export function runCargoMiresBuildSync(options = {}) {
     });
     return validateBuildReport(raw);
   }
+
+  assertExistingCrateDir(cwd, options);
 
   let invokedCommand = command;
   let invokedArgs = args;
@@ -2606,6 +2769,9 @@ export function createMiresBuildSession(options = {}, meta = {}) {
         virtualId,
         onlyOutOfRoot: reanchorOptions?.onlyOutOfRoot === true,
       });
+    },
+    canResolveBareInCrate(source, importer) {
+      return canResolveBareInCrate(source, importer, getCrateDir());
     },
     setProfile(profile) {
       if (!pinnedProfile && typeof profile === "string" && profile.length > 0) {

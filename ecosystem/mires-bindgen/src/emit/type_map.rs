@@ -943,6 +943,16 @@ impl IndexedProgram {
         ctx: TypeMapCtx<'_>,
         mut sink: Option<&mut EmitSink>,
     ) -> RustType {
+        if matches!(sym.shape, SymbolShape::Namespace) {
+            if let Some(sink) = sink {
+                sink.degraded_types += 1;
+                sink.warnings.push(format!(
+                    "namespace `{}` used in type position degraded to `JsObject`",
+                    type_ref.path.join(".")
+                ));
+            }
+            return RustType::js_object();
+        }
         let owner_scope = self.owner_scope_for_local_symbol(ctx.scope_id, name);
         if let Some(is_nullable) = sym.shape.string_union_nullable() {
             return Self::map_string_union_sym_ref(
@@ -1011,6 +1021,16 @@ impl IndexedProgram {
     ) -> Option<RustType> {
         let (ns_key, item_key, sym) =
             self.resolve_qualified_symbol(ctx.scope_id, &type_ref.path)?;
+        if matches!(sym.shape, SymbolShape::Namespace) {
+            if let Some(sink) = sink {
+                sink.degraded_types += 1;
+                sink.warnings.push(format!(
+                    "namespace `{}` used in type position degraded to `JsObject`",
+                    type_ref.path.join(".")
+                ));
+            }
+            return Some(RustType::js_object());
+        }
         let qualified = self.qualify_ns_item(ctx.scope_id, &ns_key, &sym.rust_name);
         if let Some(is_nullable) = sym.shape.string_union_nullable() {
             return Some(Self::map_string_union_sym_ref(
@@ -2411,6 +2431,42 @@ impl IndexedProgram {
             }
         }
         Some(required_positions)
+    }
+
+    /// Counts the number of required (non-optional) properties on a referenced interface or
+    /// object-like type alias, including inherited `extends` bases (with derived properties
+    /// overriding parent optionality). Returns `None` if `rust_path` does not refer to an
+    /// interface or object-like type alias.
+    pub(super) fn count_required_options_fields(
+        &self,
+        scope_id: ScopeId<'_>,
+        rust_path: &str,
+    ) -> Option<usize> {
+        let (owner_scope, ts_name, sym) =
+            self.lookup_symbol_by_rust_path_with_meta(scope_id, rust_path)?;
+        if !matches!(
+            sym.shape,
+            SymbolShape::Interface { .. } | SymbolShape::TypeAliasObject { .. }
+        ) {
+            return None;
+        }
+        let def_scope = match owner_scope.as_deref() {
+            Some(ns) => ScopeId::Namespace(ns),
+            None => ScopeId::Root,
+        };
+        let iface =
+            self.resolve_struct_interface_def(owner_scope.as_deref(), &ts_name, def_scope)?;
+        let members =
+            self.flatten_hybrid_extends_members(&iface.extends, &iface.members, def_scope);
+        let mut prop_required: BTreeMap<String, bool> = BTreeMap::new();
+        for m in members {
+            if let TsInterfaceMember::Property { name, optional, .. } = m {
+                if !name.is_empty() {
+                    prop_required.insert(name, !optional);
+                }
+            }
+        }
+        Some(prop_required.values().filter(|&&req| req).count())
     }
 
     pub(super) fn extract_string_literal_keys(

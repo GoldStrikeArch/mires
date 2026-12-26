@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::convert::Infallible;
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::ops::ControlFlow;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -18,7 +18,8 @@ use crate::npm;
 use crate::util::{canonicalize_clean, fingerprint, TempFileGuard};
 
 use super::manifest::{
-    classify_non_portable_npm_import, extract_local_asset_candidates, NonPortableImportReason,
+    classify_non_portable_npm_import, extract_local_asset_candidates, has_leading_directive,
+    NonPortableImportReason,
 };
 use super::publish::same_existing_file;
 
@@ -728,6 +729,560 @@ pub(crate) fn has_any_js_export(src: &str) -> bool {
     .is_break()
 }
 
+/// Static import or re-export bindings targeting a single module specifier.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct EsmImportBinding {
+    pub(crate) specifier: String,
+    /// Named exported bindings imported from `specifier` (excluding `"default"`).
+    pub(crate) named: BTreeSet<String>,
+    /// Whether the default export was imported (`import def from ...` or `import { default as x }`).
+    pub(crate) has_default: bool,
+    /// Whether a namespace/star import or re-export was used (`import * as ns` / `export *`).
+    pub(crate) has_namespace: bool,
+}
+
+/// Static export surface of an ES module file.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct EsmExportSummary {
+    /// Named exports declared or re-exported explicitly by this module (excluding `"default"`).
+    pub(crate) names: BTreeSet<String>,
+    /// Whether this module provides a `default` export.
+    pub(crate) has_default: bool,
+    /// Specifiers targeted by `export * from "<spec>"`.
+    pub(crate) star_reexports: Vec<String>,
+}
+
+fn token_as_module_export_name(src: &str, tok: JsToken<'_>) -> Option<String> {
+    match tok {
+        JsToken::Ident(id) => Some(id.to_owned()),
+        JsToken::String { start, end } => decode_js_string_literal(&src[start..end]),
+        JsToken::Punct(_) | JsToken::OtherValue => None,
+    }
+}
+
+/// Extract static `import ... from "..."` and `export ... from "..."` binding details for each
+/// top-level import/re-export declaration in `src`.
+#[must_use]
+pub(crate) fn extract_esm_import_bindings(src: &str) -> Vec<EsmImportBinding> {
+    let mut out = Vec::new();
+    let mut cursor = JsTokenCursor::new(src);
+    let mut depth = 0usize;
+    let mut prev_is_dot = false;
+
+    while let Some(tok) = cursor.next_token() {
+        match tok {
+            JsToken::Punct(b'{' | b'(' | b'[') => {
+                depth += 1;
+                prev_is_dot = false;
+            }
+            JsToken::Punct(b'}' | b')' | b']') => {
+                depth = depth.saturating_sub(1);
+                prev_is_dot = false;
+            }
+            JsToken::Ident("import") if depth == 0 && !prev_is_dot => {
+                let mut look = cursor.clone();
+                if let Some(binding) = parse_static_import_binding(src, &mut look) {
+                    cursor = look;
+                    out.push(binding);
+                }
+                prev_is_dot = false;
+            }
+            JsToken::Ident("export") if depth == 0 && !prev_is_dot => {
+                let mut look = cursor.clone();
+                if let Some(binding) = parse_static_reexport_binding(src, &mut look) {
+                    cursor = look;
+                    out.push(binding);
+                }
+                prev_is_dot = false;
+            }
+            _ => {
+                prev_is_dot = matches!(tok, JsToken::Punct(b'.'));
+            }
+        }
+    }
+    out
+}
+
+fn parse_static_import_binding<'a>(
+    src: &'a str,
+    cursor: &mut JsTokenCursor<'a>,
+) -> Option<EsmImportBinding> {
+    let mut tok = cursor.next_token()?;
+    if matches!(tok, JsToken::Punct(b'(' | b'.')) {
+        return None;
+    }
+    if let JsToken::String { start, end } = tok {
+        let specifier = decode_js_string_literal(&src[start..end])?;
+        return Some(EsmImportBinding {
+            specifier,
+            ..EsmImportBinding::default()
+        });
+    }
+    if matches!(tok, JsToken::Ident("type")) {
+        // `import type ...` only exists in TS, never runtime JS; skip if followed by `{`/`*`/ident.
+        let mut probe = cursor.clone();
+        if !matches!(probe.next_token(), Some(JsToken::Ident("from"))) {
+            return None;
+        }
+    }
+
+    let mut binding = EsmImportBinding::default();
+
+    // Optional default import binding: `import Foo ...`
+    if let JsToken::Ident(_) = tok {
+        binding.has_default = true;
+        tok = cursor.next_token()?;
+        if matches!(tok, JsToken::Punct(b',')) {
+            tok = cursor.next_token()?;
+        }
+    }
+
+    match tok {
+        JsToken::Ident("from") => {}
+        JsToken::Punct(b'*') => {
+            if !matches!(cursor.next_token(), Some(JsToken::Ident("as"))) {
+                return None;
+            }
+            if !matches!(cursor.next_token(), Some(JsToken::Ident(_))) {
+                return None;
+            }
+            binding.has_namespace = true;
+            if !matches!(cursor.next_token(), Some(JsToken::Ident("from"))) {
+                return None;
+            }
+        }
+        JsToken::Punct(b'{') => {
+            parse_import_named_list(src, cursor, &mut binding)?;
+            if !matches!(cursor.next_token(), Some(JsToken::Ident("from"))) {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+
+    let JsToken::String { start, end } = cursor.next_token()? else {
+        return None;
+    };
+    binding.specifier = decode_js_string_literal(&src[start..end])?;
+    Some(binding)
+}
+
+fn parse_import_named_list<'a>(
+    src: &'a str,
+    cursor: &mut JsTokenCursor<'a>,
+    binding: &mut EsmImportBinding,
+) -> Option<()> {
+    loop {
+        let first = cursor.next_token()?;
+        if matches!(first, JsToken::Punct(b'}')) {
+            return Some(());
+        }
+        let imported_name = token_as_module_export_name(src, first)?;
+        let next = cursor.next_token()?;
+        let after = if matches!(next, JsToken::Ident("as")) {
+            let _local = cursor.next_token()?;
+            cursor.next_token()?
+        } else {
+            next
+        };
+        if imported_name == "default" {
+            binding.has_default = true;
+        } else {
+            binding.named.insert(imported_name);
+        }
+        match after {
+            JsToken::Punct(b',') => continue,
+            JsToken::Punct(b'}') => return Some(()),
+            _ => return None,
+        }
+    }
+}
+
+fn parse_static_reexport_binding<'a>(
+    src: &'a str,
+    cursor: &mut JsTokenCursor<'a>,
+) -> Option<EsmImportBinding> {
+    let first = cursor.next_token()?;
+    let mut binding = EsmImportBinding::default();
+    match first {
+        JsToken::Punct(b'*') => {
+            binding.has_namespace = true;
+            let next = cursor.next_token()?;
+            let from_tok = if matches!(next, JsToken::Ident("as")) {
+                let _alias = cursor.next_token()?;
+                cursor.next_token()?
+            } else {
+                next
+            };
+            if !matches!(from_tok, JsToken::Ident("from")) {
+                return None;
+            }
+        }
+        JsToken::Punct(b'{') => {
+            parse_import_named_list(src, cursor, &mut binding)?;
+            if !matches!(cursor.next_token(), Some(JsToken::Ident("from"))) {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    let JsToken::String { start, end } = cursor.next_token()? else {
+        return None;
+    };
+    binding.specifier = decode_js_string_literal(&src[start..end])?;
+    Some(binding)
+}
+
+/// Extract the static export surface (`export function/class/const/let/var/{ ... }/default/*`)
+/// of an ES module file.
+#[must_use]
+pub(crate) fn extract_esm_exports(src: &str) -> EsmExportSummary {
+    let mut summary = EsmExportSummary::default();
+    let mut cursor = JsTokenCursor::new(src);
+    let mut depth = 0usize;
+    let mut prev_is_dot = false;
+
+    while let Some(tok) = cursor.next_token() {
+        match tok {
+            JsToken::Punct(b'{' | b'(' | b'[') => {
+                depth += 1;
+                prev_is_dot = false;
+            }
+            JsToken::Punct(b'}' | b')' | b']') => {
+                depth = depth.saturating_sub(1);
+                prev_is_dot = false;
+            }
+            JsToken::Ident("export") if depth == 0 && !prev_is_dot => {
+                let mut look = cursor.clone();
+                if parse_top_level_export(src, &mut look, &mut summary) {
+                    cursor = look;
+                }
+                prev_is_dot = false;
+            }
+            _ => {
+                prev_is_dot = matches!(tok, JsToken::Punct(b'.'));
+            }
+        }
+    }
+    summary
+}
+
+fn parse_top_level_export<'a>(
+    src: &'a str,
+    cursor: &mut JsTokenCursor<'a>,
+    summary: &mut EsmExportSummary,
+) -> bool {
+    let Some(first) = cursor.next_token() else {
+        return false;
+    };
+    match first {
+        JsToken::Ident("default") => {
+            summary.has_default = true;
+            true
+        }
+        JsToken::Ident("async") => {
+            if matches!(cursor.next_token(), Some(JsToken::Ident("function"))) {
+                parse_exported_fn_name(cursor, summary)
+            } else {
+                false
+            }
+        }
+        JsToken::Ident("function") => parse_exported_fn_name(cursor, summary),
+        JsToken::Ident("class") => {
+            if let Some(JsToken::Ident(name)) = cursor.next_token() {
+                summary.names.insert(name.to_owned());
+                true
+            } else {
+                false
+            }
+        }
+        JsToken::Ident("const" | "let" | "var") => {
+            parse_exported_var_bindings(cursor, summary);
+            true
+        }
+        JsToken::Punct(b'{') => {
+            let mut exported_names: Vec<String> = Vec::new();
+            loop {
+                let Some(tok) = cursor.next_token() else {
+                    return false;
+                };
+                if matches!(tok, JsToken::Punct(b'}')) {
+                    break;
+                }
+                let Some(local_or_exported) = token_as_module_export_name(src, tok) else {
+                    return false;
+                };
+                let Some(next) = cursor.next_token() else {
+                    return false;
+                };
+                let (exported, after) = if matches!(next, JsToken::Ident("as")) {
+                    let Some(alias_tok) = cursor.next_token() else {
+                        return false;
+                    };
+                    let Some(alias) = token_as_module_export_name(src, alias_tok) else {
+                        return false;
+                    };
+                    let Some(after) = cursor.next_token() else {
+                        return false;
+                    };
+                    (alias, after)
+                } else {
+                    (local_or_exported, next)
+                };
+                exported_names.push(exported);
+                match after {
+                    JsToken::Punct(b',') => continue,
+                    JsToken::Punct(b'}') => break,
+                    _ => return false,
+                }
+            }
+            for name in exported_names {
+                if name == "default" {
+                    summary.has_default = true;
+                } else {
+                    summary.names.insert(name);
+                }
+            }
+            true
+        }
+        JsToken::Punct(b'*') => {
+            let Some(next) = cursor.next_token() else {
+                return false;
+            };
+            if matches!(next, JsToken::Ident("as")) {
+                let Some(alias_tok) = cursor.next_token() else {
+                    return false;
+                };
+                if let Some(alias) = token_as_module_export_name(src, alias_tok) {
+                    if alias == "default" {
+                        summary.has_default = true;
+                    } else {
+                        summary.names.insert(alias);
+                    }
+                    return true;
+                }
+                false
+            } else if matches!(next, JsToken::Ident("from")) {
+                if let Some(JsToken::String { start, end }) = cursor.next_token() {
+                    if let Some(spec) = decode_js_string_literal(&src[start..end]) {
+                        summary.star_reexports.push(spec);
+                        return true;
+                    }
+                }
+                false
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+fn parse_exported_fn_name<'a>(
+    cursor: &mut JsTokenCursor<'a>,
+    summary: &mut EsmExportSummary,
+) -> bool {
+    let Some(mut tok) = cursor.next_token() else {
+        return false;
+    };
+    if matches!(tok, JsToken::Punct(b'*')) {
+        let Some(next) = cursor.next_token() else {
+            return false;
+        };
+        tok = next;
+    }
+    if let JsToken::Ident(name) = tok {
+        summary.names.insert(name.to_owned());
+        true
+    } else {
+        false
+    }
+}
+
+fn parse_exported_var_bindings<'a>(cursor: &mut JsTokenCursor<'a>, summary: &mut EsmExportSummary) {
+    loop {
+        let Some(first) = cursor.next_token() else {
+            return;
+        };
+        parse_binding_pattern(first, cursor, summary);
+        // Advance through optional `= <init>` until top-level `,` or `;` (or statement end).
+        let mut nest = 0usize;
+        let mut saw_equals = false;
+        while let Some(tok) = cursor.next_token() {
+            match tok {
+                JsToken::Punct(b'(' | b'[' | b'{') => nest += 1,
+                JsToken::Punct(b')' | b']' | b'}') => {
+                    if nest == 0 {
+                        return;
+                    }
+                    nest -= 1;
+                }
+                JsToken::Punct(b'=') if nest == 0 => {
+                    saw_equals = true;
+                }
+                JsToken::Punct(b',') if nest == 0 => {
+                    break;
+                }
+                JsToken::Punct(b';') if nest == 0 => {
+                    return;
+                }
+                JsToken::Ident("export" | "import") if nest == 0 && !saw_equals => {
+                    return;
+                }
+                _ => {}
+            }
+        }
+        // Only continue another declarator if the loop broke on `,`.
+        if cursor.pos >= cursor.bytes.len() {
+            return;
+        }
+    }
+}
+
+fn parse_binding_pattern<'a>(
+    first: JsToken<'a>,
+    cursor: &mut JsTokenCursor<'a>,
+    summary: &mut EsmExportSummary,
+) {
+    match first {
+        JsToken::Ident(name) => {
+            summary.names.insert(name.to_owned());
+        }
+        JsToken::Punct(b'{') => {
+            parse_object_binding_pattern(cursor, summary);
+        }
+        JsToken::Punct(b'[') => {
+            parse_array_binding_pattern(cursor, summary);
+        }
+        _ => {}
+    }
+}
+
+fn skip_default_expr_until<'a>(cursor: &mut JsTokenCursor<'a>, stop_close: u8) -> Option<u8> {
+    let mut nest = 0usize;
+    while let Some(tok) = cursor.next_token() {
+        match tok {
+            JsToken::Punct(b'(' | b'[' | b'{') => nest += 1,
+            JsToken::Punct(c) if c == stop_close && nest == 0 => return Some(c),
+            JsToken::Punct(b')' | b']' | b'}') => nest = nest.saturating_sub(1),
+            JsToken::Punct(b',') if nest == 0 => return Some(b','),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_object_binding_pattern<'a>(
+    cursor: &mut JsTokenCursor<'a>,
+    summary: &mut EsmExportSummary,
+) {
+    while let Some(tok) = cursor.next_token() {
+        match tok {
+            JsToken::Punct(b'}') => return,
+            JsToken::Punct(b',') => continue,
+            JsToken::Punct(b'.') => {
+                // Rest element `...rest`
+                let mut rest_tok = cursor.next_token();
+                while matches!(rest_tok, Some(JsToken::Punct(b'.'))) {
+                    rest_tok = cursor.next_token();
+                }
+                if let Some(JsToken::Ident(name)) = rest_tok {
+                    summary.names.insert(name.to_owned());
+                }
+            }
+            JsToken::Punct(b'[') => {
+                // Computed key `[expr]: pattern`
+                let _ = skip_default_expr_until(cursor, b']');
+                if matches!(cursor.next_token(), Some(JsToken::Punct(b':'))) {
+                    if let Some(pat) = cursor.next_token() {
+                        parse_binding_pattern(pat, cursor, summary);
+                    }
+                }
+            }
+            JsToken::Ident(key_ident) => {
+                let mut look = cursor.clone();
+                match look.next_token() {
+                    Some(JsToken::Punct(b':')) => {
+                        *cursor = look;
+                        if let Some(pat) = cursor.next_token() {
+                            parse_binding_pattern(pat, cursor, summary);
+                        }
+                        let mut after_pat = cursor.clone();
+                        if matches!(after_pat.next_token(), Some(JsToken::Punct(b'='))) {
+                            *cursor = after_pat;
+                            if skip_default_expr_until(cursor, b'}') == Some(b'}') {
+                                return;
+                            }
+                        }
+                    }
+                    Some(JsToken::Punct(b'=')) => {
+                        *cursor = look;
+                        summary.names.insert(key_ident.to_owned());
+                        if skip_default_expr_until(cursor, b'}') == Some(b'}') {
+                            return;
+                        }
+                    }
+                    Some(JsToken::Punct(b',')) => {
+                        *cursor = look;
+                        summary.names.insert(key_ident.to_owned());
+                    }
+                    Some(JsToken::Punct(b'}')) => {
+                        *cursor = look;
+                        summary.names.insert(key_ident.to_owned());
+                        return;
+                    }
+                    _ => {
+                        summary.names.insert(key_ident.to_owned());
+                    }
+                }
+            }
+            JsToken::String { .. } | JsToken::OtherValue => {
+                if matches!(cursor.next_token(), Some(JsToken::Punct(b':'))) {
+                    if let Some(pat) = cursor.next_token() {
+                        parse_binding_pattern(pat, cursor, summary);
+                    }
+                    let mut after_pat = cursor.clone();
+                    if matches!(after_pat.next_token(), Some(JsToken::Punct(b'='))) {
+                        *cursor = after_pat;
+                        if skip_default_expr_until(cursor, b'}') == Some(b'}') {
+                            return;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn parse_array_binding_pattern<'a>(cursor: &mut JsTokenCursor<'a>, summary: &mut EsmExportSummary) {
+    while let Some(tok) = cursor.next_token() {
+        match tok {
+            JsToken::Punct(b']') => return,
+            JsToken::Punct(b',') => continue,
+            JsToken::Punct(b'.') => {
+                let mut rest_tok = cursor.next_token();
+                while matches!(rest_tok, Some(JsToken::Punct(b'.'))) {
+                    rest_tok = cursor.next_token();
+                }
+                if let Some(pat) = rest_tok {
+                    parse_binding_pattern(pat, cursor, summary);
+                }
+            }
+            other => {
+                parse_binding_pattern(other, cursor, summary);
+                let mut look = cursor.clone();
+                if matches!(look.next_token(), Some(JsToken::Punct(b'='))) {
+                    *cursor = look;
+                    if skip_default_expr_until(cursor, b']') == Some(b']') {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ============================================================================
 // JSONC Stripper & `tsconfig.json` / `tsconfig.app.json` Path Alias Discovery
 // ============================================================================
@@ -877,6 +1432,211 @@ impl TsConfigData {
         }
         None
     }
+
+    fn reverse_aliases_for_file(&self, canon_file: &Path) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        for (pattern, targets) in &self.paths {
+            for target in targets {
+                if let Some((pat_prefix, pat_suffix)) = pattern.split_once('*') {
+                    let Some((tgt_prefix, tgt_suffix)) = target.split_once('*') else {
+                        continue;
+                    };
+                    let base_dir = canonicalize_clean(&join_posix_relative(
+                        &self.paths_base,
+                        if tgt_prefix.is_empty() {
+                            "."
+                        } else {
+                            tgt_prefix
+                        },
+                    ));
+                    let Some(rel) = relative_posix_between(&base_dir, canon_file) else {
+                        continue;
+                    };
+                    if rel.starts_with("../") {
+                        continue;
+                    }
+                    let matched = if tgt_suffix.is_empty() {
+                        Some(rel.as_str())
+                    } else {
+                        rel.strip_suffix(tgt_suffix)
+                    };
+                    let Some(wild_with_ext) = matched else {
+                        continue;
+                    };
+                    for variant in module_specifier_variants(wild_with_ext) {
+                        out.insert(format!("{pat_prefix}{variant}{pat_suffix}"));
+                    }
+                } else {
+                    let target_path =
+                        canonicalize_clean(&join_posix_relative(&self.paths_base, target));
+                    if resolve_file_with_extensions(&target_path)
+                        .is_some_and(|p| canonicalize_clean(&p) == canon_file)
+                    {
+                        out.insert(pattern.clone());
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+fn module_specifier_variants(rel_posix: &str) -> Vec<String> {
+    let mut variants = vec![rel_posix.to_owned()];
+    for ext in TS_JS_RESOLVE_EXTS {
+        if let Some(stem) = rel_posix.strip_suffix(ext) {
+            if !stem.is_empty() {
+                variants.push(stem.to_owned());
+                if let Some(dir) = stem.strip_suffix("/index") {
+                    if !dir.is_empty() {
+                        variants.push(dir.to_owned());
+                    }
+                }
+                match *ext {
+                    ".ts" | ".tsx" => {
+                        variants.push(format!("{stem}.js"));
+                        variants.push(format!("{stem}.mjs"));
+                    }
+                    ".mts" => {
+                        variants.push(format!("{stem}.mjs"));
+                    }
+                    ".cts" => {
+                        variants.push(format!("{stem}.cjs"));
+                    }
+                    _ => {}
+                }
+            }
+            break;
+        }
+    }
+    variants
+}
+
+const USE_CLIENT_SCAN_SKIP_DIRS: &[&str] = &[
+    "node_modules",
+    "target",
+    ".git",
+    ".hg",
+    ".svn",
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+    "dist",
+    "build",
+];
+
+const MAX_USE_CLIENT_SCAN_FILES: usize = 4096;
+
+/// Scan crate-local (and optional `js_dir`) JS/TS/TSX/JSX modules for a leading `"use client"`
+/// directive, returning:
+/// 1. Deterministic client module specifiers (relative and reverse-mapped `tsconfig.paths` aliases)
+///    for `MIRES_RSC_CLIENT_SPECIFIERS` and `mires_link_fp` cache invalidation.
+/// 2. Canonical local search directories for `MIRES_RSC_LOCAL_DIRS`.
+pub(super) fn discover_local_use_client_specifiers(
+    manifest_dir: &Path,
+    js_dir: Option<&Path>,
+    workspace_root: &Path,
+    out_dir: &Path,
+) -> (BTreeSet<String>, Vec<PathBuf>) {
+    let (_allowed_roots, search_bases, tsconfig_dirs) =
+        compute_allowed_roots_and_bases(manifest_dir, js_dir, workspace_root);
+    let tsconfig = discover_tsconfig(&tsconfig_dirs);
+    let canon_out = canonicalize_clean(out_dir);
+    let canon_manifest = canonicalize_clean(manifest_dir);
+
+    let mut scan_roots: Vec<PathBuf> = vec![canon_manifest];
+    if let Some(js) = js_dir.filter(|d| d.is_dir()) {
+        let canon_js = canonicalize_clean(js);
+        if !scan_roots.iter().any(|r| canon_js.starts_with(r)) {
+            scan_roots.push(canon_js);
+        }
+    }
+
+    let mut client_files: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut visited_files = 0usize;
+    let mut stack: Vec<PathBuf> = scan_roots;
+
+    while let Some(dir) = stack.pop() {
+        if visited_files >= MAX_USE_CLIENT_SCAN_FILES {
+            break;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        children.sort();
+        for path in children {
+            if visited_files >= MAX_USE_CLIENT_SCAN_FILES {
+                break;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if path.is_dir() {
+                if USE_CLIENT_SCAN_SKIP_DIRS.contains(&name) {
+                    continue;
+                }
+                let canon_dir = canonicalize_clean(&path);
+                if canon_dir == canon_out {
+                    continue;
+                }
+                stack.push(path);
+                continue;
+            }
+            if !path.is_file() {
+                continue;
+            }
+            let lower = name.to_ascii_lowercase();
+            if lower.ends_with(".d.ts") || lower.ends_with(".d.mts") || lower.ends_with(".d.cts") {
+                continue;
+            }
+            let is_js_ts = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| {
+                    matches!(
+                        ext.to_ascii_lowercase().as_str(),
+                        "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" | "mts" | "cts"
+                    )
+                });
+            if !is_js_ts {
+                continue;
+            }
+            visited_files += 1;
+            let Ok(file) = fs::File::open(&path) else {
+                continue;
+            };
+            let mut buf = Vec::new();
+            if file.take(8192).read_to_end(&mut buf).is_err() {
+                continue;
+            }
+            let head = String::from_utf8_lossy(&buf);
+            if has_leading_directive(&head, "use client") {
+                client_files.insert(canonicalize_clean(&path));
+            }
+        }
+    }
+
+    let mut specifiers = BTreeSet::new();
+    for canon_file in &client_files {
+        for base in &search_bases {
+            let Some(rel) = relative_posix_between(base, canon_file) else {
+                continue;
+            };
+            for variant in module_specifier_variants(&rel) {
+                if variant.starts_with("../") {
+                    specifiers.insert(variant);
+                } else {
+                    specifiers.insert(format!("./{variant}"));
+                }
+            }
+        }
+        if let Some(ts) = tsconfig.as_ref() {
+            specifiers.extend(ts.reverse_aliases_for_file(canon_file));
+        }
+    }
+
+    (specifiers, search_bases)
 }
 
 fn resolve_tsconfig_ref(base_dir: &Path, raw_ref: &str) -> Option<PathBuf> {
@@ -1211,22 +1971,6 @@ fn compute_allowed_roots_and_bases(
     (allowed_roots, search_bases, tsconfig_dirs)
 }
 
-fn is_installed_in_node_modules(pkg_name: &str, search_dirs: &[PathBuf]) -> bool {
-    let mut pkg_rel = PathBuf::new();
-    for seg in pkg_name.split('/') {
-        pkg_rel.push(seg);
-    }
-    for dir in search_dirs {
-        for ancestor in dir.ancestors() {
-            let candidate = ancestor.join("node_modules").join(&pkg_rel);
-            if candidate.is_dir() {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 // ============================================================================
 // Pure-Rust Iterative Static ESM Graph Walker
 // ============================================================================
@@ -1397,7 +2141,6 @@ fn walk_plain_esm_graph(
 
 /// Context required to resolve, walk, compile, and publish local JS/TS/TSX/CSS assets.
 pub(super) struct LocalAssetsPlan<'a> {
-    pub(super) package_name: &'a str,
     pub(super) out_dir: &'a Path,
     pub(super) manifest_dir: &'a Path,
     pub(super) js_dir: Option<&'a Path>,
@@ -1436,6 +2179,10 @@ struct BundleRequestEntry {
     name: String,
     input_path: String,
     specifiers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    named_exports: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    namespace_import: bool,
 }
 
 #[derive(Serialize)]
@@ -1517,13 +2264,11 @@ fn publish_local_assets_non_npm(plan: &LocalAssetsPlan<'_>) -> Result<LocalAsset
 }
 
 struct NpmProjectEnv {
-    effective_pkg_name: String,
     allowed_roots: Vec<PathBuf>,
     search_bases: Vec<PathBuf>,
     tsconfig_dirs: Vec<PathBuf>,
     tsconfig: Option<TsConfigData>,
     declared_packages: BTreeSet<String>,
-    has_js_project: bool,
     search_node_dirs: Vec<PathBuf>,
 }
 
@@ -1531,11 +2276,6 @@ fn prepare_npm_project_env(
     plan: &LocalAssetsPlan<'_>,
     npm_config: &ResolvedNpmConfig,
 ) -> NpmProjectEnv {
-    let effective_pkg_name = npm_config
-        .name
-        .as_deref()
-        .unwrap_or(plan.package_name)
-        .to_owned();
     let (allowed_roots, search_bases, tsconfig_dirs) =
         compute_allowed_roots_and_bases(plan.manifest_dir, plan.js_dir, plan.workspace_root);
     let tsconfig = discover_tsconfig(&tsconfig_dirs);
@@ -1551,7 +2291,7 @@ fn prepare_npm_project_env(
     {
         project_pkg_dirs.push(plan.workspace_root);
     }
-    let (mut declared_packages, has_js_project) =
+    let (mut declared_packages, _has_js_project) =
         npm::collect_local_declared_packages(&project_pkg_dirs);
     declared_packages.extend(npm_config.dependencies.keys().cloned());
     declared_packages.extend(npm_config.peer_dependencies.keys().cloned());
@@ -1565,13 +2305,11 @@ fn prepare_npm_project_env(
     }
 
     NpmProjectEnv {
-        effective_pkg_name,
         allowed_roots,
         search_bases,
         tsconfig_dirs,
         tsconfig,
         declared_packages,
-        has_js_project,
         search_node_dirs,
     }
 }
@@ -1640,13 +2378,9 @@ fn discover_npm_local_entries(
                 &mut EntryDiscoveryCtx {
                     display_name,
                     spec: &effective_spec,
-                    effective_pkg_name: &env.effective_pkg_name,
                     allowed_roots: &env.allowed_roots,
                     search_bases: &env.search_bases,
-                    search_node_dirs: &env.search_node_dirs,
                     tsconfig: env.tsconfig.as_ref(),
-                    declared_packages: &env.declared_packages,
-                    has_js_project: env.has_js_project,
                     known_emitted: plan.known_emitted,
                     out_dir: plan.out_dir,
                 },
@@ -1703,6 +2437,35 @@ fn copy_plain_esm_files(
     Ok(())
 }
 
+fn collect_requested_bindings_by_spec(
+    out_dir: &Path,
+    published_js_artifacts: &[String],
+) -> BTreeMap<String, (BTreeSet<String>, bool)> {
+    let mut map: BTreeMap<String, (BTreeSet<String>, bool)> = BTreeMap::new();
+    for rel in published_js_artifacts {
+        let full = join_posix_relative(out_dir, rel);
+        let Ok(text) = fs::read_to_string(&full) else {
+            continue;
+        };
+        for binding in extract_esm_import_bindings(&text) {
+            let slot = map.entry(binding.specifier).or_default();
+            slot.0.extend(binding.named);
+            if binding.has_namespace {
+                slot.1 = true;
+            }
+        }
+    }
+    map
+}
+
+struct PlainCandidate {
+    entry: DiscoveredLocalEntry,
+    label: String,
+    is_sibling_rel: bool,
+    mapped_files: Vec<(String, PathBuf)>,
+    external_imports: BTreeSet<String>,
+}
+
 fn publish_local_assets_npm(plan: &LocalAssetsPlan<'_>) -> Result<LocalAssetsOutcome> {
     let npm_config = plan
         .npm_config
@@ -1711,10 +2474,11 @@ fn publish_local_assets_npm(plan: &LocalAssetsPlan<'_>) -> Result<LocalAssetsOut
     let (entries_by_spec, published_js_artifacts) = discover_npm_local_entries(plan, &env)?;
 
     // Partition discovered local entries into pure plain ESM `.js`/`.mjs` graphs vs
-    // transpilable/bundlable subgraphs.
-    let mut plain_files: BTreeMap<String, PathBuf> = BTreeMap::new();
-    let mut spec_to_out_rel: BTreeMap<String, String> = BTreeMap::new();
-    let mut extra_externals: BTreeSet<String> = BTreeSet::new();
+    // transpilable/bundlable subgraphs. Use two passes so duplicate plain helper output
+    // paths pointing to different source files are detected and promoted cleanly instead of
+    // silently overwriting one another.
+    let mut plain_candidates: Vec<PlainCandidate> = Vec::new();
+    let mut out_rel_sources: BTreeMap<String, BTreeSet<PathBuf>> = BTreeMap::new();
     let mut transpilable: Vec<DiscoveredLocalEntry> = Vec::new();
 
     for (_, entry) in entries_by_spec {
@@ -1752,34 +2516,76 @@ fn publish_local_assets_npm(plan: &LocalAssetsPlan<'_>) -> Result<LocalAssetsOut
                 files,
                 external_imports,
             } => {
+                let mut mapped_files = Vec::with_capacity(files.len());
                 for (out_rel, src_abs) in files {
                     let effective_out_rel = if is_sibling_rel {
-                        let prefixed = format!("{LOCAL_BUNDLE_SUBDIR}/sibling/{out_rel}");
-                        if src_abs == entry.source_path {
-                            spec_to_out_rel.insert(entry.raw_specifier.clone(), prefixed.clone());
-                        }
-                        prefixed
+                        format!("{LOCAL_BUNDLE_SUBDIR}/sibling/{out_rel}")
                     } else {
                         out_rel
                     };
-                    plain_files.insert(effective_out_rel, src_abs);
+                    out_rel_sources
+                        .entry(effective_out_rel.clone())
+                        .or_default()
+                        .insert(src_abs.clone());
+                    mapped_files.push((effective_out_rel, src_abs));
                 }
-                for ext_spec in external_imports {
-                    validate_bare_external_spec(
-                        &ext_spec,
-                        &label,
-                        &env.effective_pkg_name,
-                        &env.declared_packages,
-                        env.has_js_project,
-                        &env.search_node_dirs,
-                        env.tsconfig.as_ref(),
-                    )?;
-                    extra_externals.insert(ext_spec);
-                }
+                plain_candidates.push(PlainCandidate {
+                    entry,
+                    label,
+                    is_sibling_rel,
+                    mapped_files,
+                    external_imports,
+                });
             }
             PlainGraphWalk::NeedsBundler => {
                 transpilable.push(entry);
             }
+        }
+    }
+
+    let mut plain_files: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut spec_to_out_rel: BTreeMap<String, String> = BTreeMap::new();
+    let mut extra_externals: BTreeSet<String> = BTreeSet::new();
+
+    for candidate in plain_candidates {
+        let has_collision = candidate.mapped_files.iter().any(|(out_rel, _)| {
+            out_rel_sources
+                .get(out_rel)
+                .is_some_and(|srcs| srcs.len() > 1)
+        });
+        if has_collision {
+            transpilable.push(candidate.entry);
+            continue;
+        }
+        for (effective_out_rel, src_abs) in candidate.mapped_files {
+            if candidate.is_sibling_rel && src_abs == candidate.entry.source_path {
+                spec_to_out_rel.insert(
+                    candidate.entry.raw_specifier.clone(),
+                    effective_out_rel.clone(),
+                );
+            }
+            if let Some(prev) = plain_files.get(&effective_out_rel) {
+                if prev != &src_abs {
+                    return Err(MiresError::Build(format!(
+                        "conflicting local plain JS output `{effective_out_rel}` mapped to both `{}` and `{}`",
+                        prev.display(),
+                        src_abs.display()
+                    )));
+                }
+            } else {
+                plain_files.insert(effective_out_rel, src_abs);
+            }
+        }
+        for ext_spec in candidate.external_imports {
+            validate_bare_external_spec(
+                &ext_spec,
+                &candidate.label,
+                &env.allowed_roots,
+                plan.known_emitted,
+                plan.out_dir,
+                env.tsconfig.as_ref(),
+            )?;
+            extra_externals.insert(ext_spec);
         }
     }
 
@@ -1803,14 +2609,28 @@ fn publish_local_assets_npm(plan: &LocalAssetsPlan<'_>) -> Result<LocalAssetsOut
     copy_plain_esm_files(plan.out_dir, &plain_files, &mut outcome, &mut dep_files)?;
 
     if !transpilable.is_empty() {
+        let abs_local_bundle_dir = if local_bundle_dir.is_absolute() {
+            normalize_lexical_path(&local_bundle_dir)
+        } else {
+            let cwd = std::env::current_dir().map_err(|err| {
+                io_err(
+                    "failed to resolve current working directory for local asset bundling",
+                    err,
+                )
+            })?;
+            normalize_lexical_path(&cwd.join(&local_bundle_dir))
+        };
+        let requested_bindings =
+            collect_requested_bindings_by_spec(plan.out_dir, &published_js_artifacts);
         let bundle_res = run_local_bundler(
             &transpilable,
-            &local_bundle_dir,
+            &abs_local_bundle_dir,
             &env.search_node_dirs,
             &env.tsconfig_dirs,
             &env.allowed_roots,
             &env.declared_packages,
             env.tsconfig.as_ref().map(|t| t.config_path.as_path()),
+            &requested_bindings,
         )?;
 
         let mut emitted_seen = BTreeSet::new();
@@ -1870,13 +2690,9 @@ fn publish_local_assets_npm(plan: &LocalAssetsPlan<'_>) -> Result<LocalAssetsOut
 struct EntryDiscoveryCtx<'a> {
     display_name: &'a str,
     spec: &'a str,
-    effective_pkg_name: &'a str,
     allowed_roots: &'a [PathBuf],
     search_bases: &'a [PathBuf],
-    search_node_dirs: &'a [PathBuf],
     tsconfig: Option<&'a TsConfigData>,
-    declared_packages: &'a BTreeSet<String>,
-    has_js_project: bool,
     known_emitted: &'a BTreeSet<String>,
     out_dir: &'a Path,
 }
@@ -1981,46 +2797,44 @@ fn classify_and_discover_entry(
     if let Err(err) = validate_bare_external_spec(
         spec,
         ctx.display_name,
-        ctx.effective_pkg_name,
-        ctx.declared_packages,
-        ctx.has_js_project,
-        ctx.search_node_dirs,
+        ctx.allowed_roots,
+        ctx.known_emitted,
+        ctx.out_dir,
         ctx.tsconfig,
     ) {
         violations.push(err.to_string());
     }
 }
 
+/// Validates a bare external import specifier for `--npm` portability.
+///
+/// Valid bare npm package specifiers (such as `"react"`, `"react-dom"`, `"lucide-react"`, or
+/// `"@tanstack/react-query"`) are always accepted even when a nearby or ancestor `package.json`
+/// happens to list unrelated packages (such as `prettier` or `eslint`). Only genuinely
+/// non-portable specifiers (`@/...`, `~/...`, `#...`, `virtual:...`, absolute paths, malformed
+/// scoped/bare names) and unresolved `tsconfig` `paths` aliases are rejected.
 fn validate_bare_external_spec(
     spec: &str,
     importer_label: &str,
-    effective_pkg_name: &str,
-    declared_packages: &BTreeSet<String>,
-    has_js_project: bool,
-    search_node_dirs: &[PathBuf],
+    allowed_roots: &[PathBuf],
+    known_emitted: &BTreeSet<String>,
+    out_dir: &Path,
     tsconfig: Option<&TsConfigData>,
 ) -> Result<()> {
-    if !has_js_project {
-        return Ok(());
+    if let Some(ts) = tsconfig {
+        if let Some(Err(err)) = ts.resolve_alias(spec, allowed_roots) {
+            return Err(MiresError::Build(format!(
+                "`{importer_label}` imports `{spec}` ({err})"
+            )));
+        }
     }
-    if matches!(spec, "react/jsx-runtime" | "react/jsx-dev-runtime") {
-        return Ok(());
+    if let Some(reason) = classify_non_portable_npm_import(spec, "", "", known_emitted, out_dir) {
+        return Err(MiresError::Build(format!(
+            "`{importer_label}` imports `{spec}` ({})",
+            reason.explanation()
+        )));
     }
-    let Some(pkg_name) = npm::npm_package_from_specifier(spec) else {
-        return Ok(());
-    };
-    if pkg_name == effective_pkg_name
-        || declared_packages.contains(&pkg_name)
-        || is_installed_in_node_modules(&pkg_name, search_node_dirs)
-    {
-        return Ok(());
-    }
-    let ts_note = tsconfig.map_or_else(String::new, |t| {
-        format!("not matched by `{}` `paths`, ", t.config_path.display())
-    });
-    Err(MiresError::Build(format!(
-        "`{importer_label}` imports `{spec}` ({ts_note}not found in `node_modules` and not declared in `package.json` or `[package.metadata.mires.npm]`; if this is a path alias, configure `compilerOptions.paths` in `tsconfig.json`, or declare the npm package)"
-    )))
+    Ok(())
 }
 
 enum RelativeResolution {
@@ -2130,13 +2944,34 @@ fn assign_entry_names(entries: &[DiscoveredLocalEntry]) -> BTreeMap<PathBuf, Str
             if stem_counts.get(&stem).copied().unwrap_or(0) == 1 && !used.contains(&stem) {
                 stem
             } else {
-                let hash = fingerprint(&[&source_path.to_string_lossy()]);
-                format!("{stem}-{}", &hash[..8])
+                alloc_unique_hashed_entry_name(&stem, &source_path, &used)
             };
         used.insert(candidate.clone());
         assigned.insert(source_path, candidate);
     }
     assigned
+}
+
+fn alloc_unique_hashed_entry_name(
+    stem: &str,
+    source_path: &Path,
+    used: &BTreeSet<String>,
+) -> String {
+    let source_str = source_path.to_string_lossy();
+    let mut salt = 0u64;
+    loop {
+        let hash = if salt == 0 {
+            fingerprint(&[source_str.as_ref()])
+        } else {
+            let salt_str = salt.to_string();
+            fingerprint(&[source_str.as_ref(), &salt_str])
+        };
+        let candidate = format!("{stem}-{}", &hash[..8]);
+        if !used.contains(&candidate) {
+            return candidate;
+        }
+        salt += 1;
+    }
 }
 
 fn sanitize_entry_stem(path: &Path) -> String {
@@ -2158,6 +2993,10 @@ fn sanitize_entry_stem(path: &Path) -> String {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "local bundler invocation passes entries, resolved dirs, tsconfig, and per-specifier CJS named imports"
+)]
 fn run_local_bundler(
     entries: &[DiscoveredLocalEntry],
     local_bundle_dir: &Path,
@@ -2166,26 +3005,43 @@ fn run_local_bundler(
     allowed_roots: &[PathBuf],
     declared_packages: &BTreeSet<String>,
     tsconfig_path: Option<&Path>,
+    requested_bindings: &BTreeMap<String, (BTreeSet<String>, bool)>,
 ) -> Result<BundleResponse> {
     let assigned_names = assign_entry_names(entries);
-    let mut grouped: BTreeMap<String, (PathBuf, Vec<String>)> = BTreeMap::new();
+    let mut grouped: BTreeMap<String, (PathBuf, Vec<String>, BTreeSet<String>, bool)> =
+        BTreeMap::new();
     for entry in entries {
         let name = assigned_names[&entry.source_path].clone();
-        let slot = grouped
-            .entry(name)
-            .or_insert_with(|| (entry.source_path.clone(), Vec::new()));
+        let slot = grouped.entry(name).or_insert_with(|| {
+            (
+                entry.source_path.clone(),
+                Vec::new(),
+                BTreeSet::new(),
+                false,
+            )
+        });
         if !slot.1.contains(&entry.raw_specifier) {
             slot.1.push(entry.raw_specifier.clone());
+        }
+        if let Some((named, has_ns)) = requested_bindings.get(&entry.raw_specifier) {
+            slot.2.extend(named.iter().cloned());
+            slot.3 |= *has_ns;
         }
     }
 
     let req_entries: Vec<BundleRequestEntry> = grouped
         .into_iter()
-        .map(|(name, (input_path, specifiers))| BundleRequestEntry {
-            name,
-            input_path: input_path.to_string_lossy().into_owned(),
-            specifiers,
-        })
+        .map(
+            |(name, (input_path, specifiers, named_exports, namespace_import))| {
+                BundleRequestEntry {
+                    name,
+                    input_path: input_path.to_string_lossy().into_owned(),
+                    specifiers,
+                    named_exports: named_exports.into_iter().collect(),
+                    namespace_import,
+                }
+            },
+        )
         .collect();
 
     let request = BundleRequest {
@@ -2671,6 +3527,110 @@ export * as \"quoted-ns\" from './quoted-ns.mjs';\n\
         assert_eq!(
             joined_seg.strip_prefix(&dot_base).unwrap(),
             Path::new("demo.parts").join("p_00.mjs")
+        );
+    }
+
+    #[test]
+    fn extract_esm_bindings_and_exports_covers_named_default_destructuring_and_reexports() {
+        let importer = concat!(
+            "import defA, { alpha, beta as b, default as d } from \"./a.mjs\";\n",
+            "import * as ns from \"./ns.cjs\";\n",
+            "export { gamma as g } from \"./c.mjs\";\n",
+            "export * from \"./star.mjs\";\n",
+        );
+        let bindings = extract_esm_import_bindings(importer);
+        assert_eq!(bindings.len(), 4);
+        assert_eq!(bindings[0].specifier, "./a.mjs");
+        assert!(bindings[0].has_default);
+        assert_eq!(
+            bindings[0].named,
+            BTreeSet::from(["alpha".to_owned(), "beta".to_owned()])
+        );
+        assert_eq!(bindings[1].specifier, "./ns.cjs");
+        assert!(bindings[1].has_namespace);
+        assert_eq!(bindings[2].specifier, "./c.mjs");
+        assert_eq!(bindings[2].named, BTreeSet::from(["gamma".to_owned()]));
+        assert_eq!(bindings[3].specifier, "./star.mjs");
+        assert!(bindings[3].has_namespace);
+
+        let exporter = concat!(
+            "export default function Main() {}\n",
+            "export async function* genFn() {}\n",
+            "export class Widget {}\n",
+            "export const { foo, bar: baz = 1, ...rest } = obj, [first, , third] = arr, plain = fn(1, 2);\n",
+            "export { localA as renamedA, keptB };\n",
+            "export * as subNs from \"./sub.mjs\";\n",
+            "export * from \"./re.mjs\";\n",
+        );
+        let summary = extract_esm_exports(exporter);
+        assert!(summary.has_default);
+        for expected in [
+            "genFn", "Widget", "foo", "baz", "rest", "first", "third", "plain", "renamedA",
+            "keptB", "subNs",
+        ] {
+            assert!(
+                summary.names.contains(expected),
+                "missing export `{expected}` in {:?}",
+                summary.names
+            );
+        }
+        assert!(!summary.names.contains("bar"));
+        assert!(!summary.names.contains("localA"));
+        assert_eq!(summary.star_reexports, vec!["./re.mjs".to_owned()]);
+    }
+
+    #[test]
+    fn alloc_unique_hashed_entry_name_loops_past_collisions() {
+        let path = Path::new("a").join("util.mjs");
+        let first = alloc_unique_hashed_entry_name("util", &path, &BTreeSet::new());
+        let used = BTreeSet::from([first.clone()]);
+        let second = alloc_unique_hashed_entry_name("util", &path, &used);
+        assert_ne!(first, second);
+        assert!(second.starts_with("util-"));
+
+        let used2 = BTreeSet::from([first, second.clone()]);
+        let third = alloc_unique_hashed_entry_name("util", &path, &used2);
+        assert_ne!(third, second);
+        assert!(!used2.contains(&third));
+    }
+
+    #[test]
+    fn discover_local_use_client_specifiers_finds_relative_and_tsconfig_aliases() {
+        let dir =
+            TempDirGuard::create_unique(&std::env::temp_dir(), "cargo-mires-local-uc").unwrap();
+        let src = dir.path().join("src");
+        let stores = src.join("stores");
+        fs::create_dir_all(&stores).unwrap();
+        fs::write(
+            dir.path().join("tsconfig.json"),
+            r#"{"compilerOptions": {"paths": {"@/*": ["./src/*"]}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            stores.join("auth.tsx"),
+            "// comment\n\"use client\";\nexport function useAuth() { return true; }\n",
+        )
+        .unwrap();
+        fs::write(
+            stores.join("server_util.ts"),
+            "export function add(a: number, b: number) { return a + b; }\n",
+        )
+        .unwrap();
+
+        let (specs, dirs) = discover_local_use_client_specifiers(
+            dir.path(),
+            None,
+            dir.path(),
+            &dir.path().join("dist"),
+        );
+        assert!(!dirs.is_empty());
+        assert!(specs.contains("./src/stores/auth.tsx"), "{specs:?}");
+        assert!(specs.contains("./stores/auth"), "{specs:?}");
+        assert!(specs.contains("@/stores/auth"), "{specs:?}");
+        assert!(specs.contains("@/stores/auth.tsx"), "{specs:?}");
+        assert!(
+            !specs.iter().any(|s| s.contains("server_util")),
+            "non-client module must not be tainted: {specs:?}"
         );
     }
 }

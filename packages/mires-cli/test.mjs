@@ -344,6 +344,19 @@ test("stage-platform-packages.mjs stages all 6 platform packages from release ar
     assert.equal(checkOnly.status, 0, checkOnly.stderr);
     assert.match(checkOnly.stdout, /Verified @mires\/cli/);
 
+    // 1b. CLI --check invoked through a symlinked path (e.g. macOS /var -> /private/var)
+    if (process.platform !== "win32") {
+      const symlinkScript = path.join(tmp.dir, "stage-platform-packages-link.mjs");
+      fs.symlinkSync(STAGE_SCRIPT_PATH, symlinkScript);
+      const viaSymlink = spawnSync(
+        process.execPath,
+        [symlinkScript, "--check", "--version", CLI_PKG.version],
+        { encoding: "utf8" }
+      );
+      assert.equal(viaSymlink.status, 0, viaSymlink.stderr);
+      assert.match(viaSymlink.stdout, /Verified @mires\/cli/);
+    }
+
     // 2. CLI --check with --assets-dir (dry-run into temp dir)
     const dryRun = spawnSync(
       process.execPath,
