@@ -3718,3 +3718,60 @@ exports.build = async function build(opts) {
     let stderr = String::from_utf8_lossy(&bad_out.stderr);
     assert!(stderr.contains("not-valid-ident"), "{stderr}");
 }
+
+#[test]
+fn publish_use_client_keeps_pure_server_primary_untagged_when_manual_client_chunk_exists() {
+    let dir = crate::util::TempDirGuard::create_unique(
+        &env::temp_dir(),
+        "cargo-mires-manual-client-chunk-server-primary",
+    )
+    .unwrap();
+    let root = dir.path();
+    let deps = root.join("deps");
+    let out_dir = root.join("out");
+    fs::create_dir_all(&deps).unwrap();
+
+    let primary_js = "export function serverOnly(x) { return x + 1; }\n";
+    let widget_js = "\"use client\";\nexport function widgetClient(x) { return x * 2; }\n";
+
+    let raw_artifact = deps.join("app-7777");
+    let uplifted = root.join("app.wasm");
+    fs::write(&raw_artifact, primary_js).unwrap();
+    fs::write(&uplifted, primary_js).unwrap();
+    fs::write(deps.join("widget.mjs"), widget_js).unwrap();
+
+    let primary_art = test_artifact(ArtifactKind::Program, primary_js.len() as u64, zero_sha());
+    let widget_art = test_artifact(ArtifactKind::Program, widget_js.len() as u64, zero_sha());
+    let manifest = test_manifest(
+        BTreeMap::from([(
+            "widget".to_owned(),
+            test_entry(EntryKind::Entry, "widget.mjs"),
+        )]),
+        BTreeMap::from([
+            ("app-7777".to_owned(), primary_art),
+            ("widget.mjs".to_owned(), widget_art),
+        ]),
+    );
+    fs::write(
+        deps.join("app-7777.artifacts.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let mut ctx = sample_context(out_dir.clone());
+    ctx.workspace_root = root.to_path_buf();
+    ctx.config.use_client = true;
+    ctx.config.source_map = false;
+    ctx.config.dts = false;
+    let toolchain = sample_toolchain("dylib-1", "mires-link-1");
+
+    publish_artifacts(&ctx, &toolchain, &uplifted, Some(&raw_artifact)).unwrap();
+
+    let emitted_primary = fs::read_to_string(out_dir.join("app.mjs")).unwrap();
+    assert!(
+        !emitted_primary.contains("use client"),
+        "pure-server primary must stay server-safe when client exports live in manual chunk `widget.mjs`:\n{emitted_primary}"
+    );
+    let emitted_widget = fs::read_to_string(out_dir.join("widget.mjs")).unwrap();
+    assert!(emitted_widget.starts_with("\"use client\";\n"));
+}

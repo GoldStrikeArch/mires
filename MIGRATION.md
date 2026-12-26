@@ -11,7 +11,7 @@ Existing checked-in bindings continue compiling unchanged until you regenerate t
 - **Optional trailing parameters** split into concise defaults and explicit companions: `foo()` alongside `foo_with(opt)` instead of requiring trailing `None` arguments.
 - **Default type parameters** collapse on the primary binding, with full generic control preserved on `foo_typed::<...>()`.
 - **Overload deduplication** is return-type-aware; hooks like TanStack Query's `use_query` now select the general non-`initialData` overload by default.
-- **Plain values and closures** are accepted directly via `IntoJsArg` / `IntoJsFn` (for example `toast::success("Saved!")` and `form.handle_submit(|data| ...)`).
+- **Plain values and closures** are accepted directly via `IntoJsArg` / `IntoJsFn` (for example `toast::success("Saved!")` and `form.handle_submit(|data: JsObject| ...)` — annotate the closure parameter when calling inherent methods on it; closures returning `()`, primitives, `String`/`&str`, `JsString`, `JsObject`, `Promise`, or `TypedPromise<T>` all convert into `JsValue` callback returns automatically).
 
 After regenerating, remove redundant trailing `None` arguments at call sites or switch to `*_with(...)` / `*_typed::<...>()` where you pass optional arguments or explicit type parameters.
 

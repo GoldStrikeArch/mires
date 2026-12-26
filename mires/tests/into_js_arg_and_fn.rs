@@ -121,6 +121,12 @@ fn into_js_fn_and_builder_setters_accept_closures_and_handles() {
             let _ = data.get("email");
         });
         let _ = handle_submit_1(|data: JsObject| data.get("email"));
+        let _ = handle_submit_1(|_data: JsObject| 42_i32);
+        let _ = handle_submit_1(|_data: JsObject| true);
+        let _ = handle_submit_1(|_data: JsObject| "ok");
+        let _ = handle_submit_1(|_data: JsObject| String::from("ok"));
+        let _ = handle_submit_1(|data: JsObject| data);
+        let _ = handle_submit_1(|_data: JsObject| mires::TypedPromise::<()>::resolve(()));
         let _ = handle_submit_1(|| {});
 
         // 2-arg JsFn: exact-arity handle, exact-arity closure, and prefix-arity closures.

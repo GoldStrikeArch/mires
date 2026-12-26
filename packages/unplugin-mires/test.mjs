@@ -4792,11 +4792,13 @@ test("mixed RSC barrel keeps use client off barrel, preserves client chunk bound
     fs.writeFileSync(clientPath, clientCode, "utf8");
     fs.writeFileSync(sharedPath, sharedCode, "utf8");
 
-    // 1. `shouldPrependUseClient` in `"auto"` mode MUST NOT tag the mixed barrel even though
-    //    `./demo.client.mjs` exists beside it and imports React client runtimes.
+    // 1. `shouldPrependUseClient` in BOTH `"auto"` and `true` modes MUST NOT tag the mixed
+    //    server barrel (which re-exports from `./demo.client.mjs`) or `react-dom/server` chunks.
     assert.equal(shouldPrependUseClient(barrelCode, "auto", barrelPath), false);
+    assert.equal(shouldPrependUseClient(barrelCode, true, barrelPath), false);
     // Already-tagged client chunk is not double-tagged.
     assert.equal(shouldPrependUseClient(clientCode, "auto", clientPath), false);
+    assert.equal(shouldPrependUseClient(clientCode, true, clientPath), false);
     // Untyped client chunk importing `react/compiler-runtime` or `react-dom` IS detected.
     assert.equal(
       shouldPrependUseClient('import { c } from "react/compiler-runtime";\nexport const X = () => c(1);\n', "auto"),
@@ -4810,6 +4812,66 @@ test("mixed RSC barrel keeps use client off barrel, preserves client chunk bound
       shouldPrependUseClient('import { renderToString } from "react-dom/server";\nexport const R = renderToString;\n', "auto"),
       false
     );
+    assert.equal(
+      shouldPrependUseClient('import { renderToString } from "react-dom/server";\nexport const R = renderToString;\n', true),
+      false
+    );
+
+    // 1b. `loadModule` with `useClient: true` leaves mixed RSC server barrels AND pure-server
+    //     primary entries alongside manual client chunks untagged, while keeping single-entry
+    //     crates (e.g. third-party hook wrappers) tagged `"use client";`.
+    const mixedReportForSession = {
+      schema: 2,
+      package: "demo",
+      profile: "dev",
+      format: "esm",
+      runtime: "inline",
+      out_dir: outDir,
+      program: barrelPath,
+      source_map: null,
+      dts: null,
+      runtime_file: null,
+      package_json: null,
+      manifest_path: null,
+      manifest: null,
+      chunks: [
+        { name: "demo.client", kind: "shared", path: clientPath, source_map: null, dts: null, sha256: "0".repeat(64), bytes: clientCode.length },
+        { name: "shared", kind: "shared", path: sharedPath, source_map: null, dts: null, sha256: "0".repeat(64), bytes: sharedCode.length },
+      ],
+      external_imports: [],
+      dep_files: [],
+    };
+    const mixedSessionTrue = createMiresBuildSession({
+      crateDir: tmp.dir,
+      useClient: true,
+      execBuild: async () => mixedReportForSession,
+    });
+    await mixedSessionTrue.ensureBuilt();
+    const loadedMixedBarrel = await mixedSessionTrue.loadModule(barrelPath);
+    assert.ok(!loadedMixedBarrel.code.startsWith('"use client";'), "mixed barrel must stay server-safe under useClient: true");
+    const loadedMixedClient = await mixedSessionTrue.loadModule(clientPath);
+    assert.ok(loadedMixedClient.code.startsWith('"use client";'));
+
+    const pureServerPrimaryPath = path.join(outDir, "manual_primary.mjs");
+    const manualClientChunkPath = path.join(outDir, "widget.mjs");
+    fs.writeFileSync(pureServerPrimaryPath, "export function serverOnly(x) { return x * 2; }\n", "utf8");
+    fs.writeFileSync(manualClientChunkPath, '"use client";\nexport function Widget() { return null; }\n', "utf8");
+    const manualChunkSession = createMiresBuildSession({
+      crateDir: tmp.dir,
+      useClient: true,
+      execBuild: async () => ({
+        ...mixedReportForSession,
+        program: pureServerPrimaryPath,
+        chunks: [
+          { name: "widget", kind: "entry", path: manualClientChunkPath, source_map: null, dts: null, sha256: "0".repeat(64), bytes: 64 },
+        ],
+      }),
+    });
+    await manualChunkSession.ensureBuilt();
+    const loadedManualPrimary = await manualChunkSession.loadModule(pureServerPrimaryPath);
+    assert.ok(!loadedManualPrimary.code.startsWith('"use client";'), "pure-server primary alongside manual client chunk must stay server-safe under useClient: true");
+    const loadedManualWidget = await manualChunkSession.loadModule(manualClientChunkPath);
+    assert.ok(loadedManualWidget.code.startsWith('"use client";'));
 
     // 2. `indexEmittedFiles` marks `demo.client` (`kind: "shared"`) as refreshEligible while
     //    leaving `shared` non-refresh-eligible, and `getVirtualAliases` does NOT leak

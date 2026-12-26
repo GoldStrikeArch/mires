@@ -690,10 +690,48 @@ pub(super) fn specifiers_reference_parts_dir(
         .any(|span| span.specifier.starts_with(&prefix))
 }
 
+/// Returns `true` when the linker artifact manifest contains separate non-shared client entry
+/// chunks (for example `#[component(export, chunk = "widget")]` or `#[js_export(client, chunk = "widget")]`),
+/// meaning client exports were explicitly isolated from the primary module.
+pub(super) fn manifest_has_separate_client_entry_chunks(
+    doc: &ArtifactManifest,
+    artifact_dir: &Path,
+    primary_raw_name: Option<&str>,
+) -> bool {
+    for (name, entry) in &doc.entries {
+        if entry.kind.is_shared() || name.eq_ignore_ascii_case("ssr") {
+            continue;
+        }
+        let program = entry.program.as_str();
+        if primary_raw_name.is_some_and(|raw| raw == program) {
+            continue;
+        }
+        if let Some(artifact) = doc.artifacts.get(program) {
+            if artifact
+                .imports
+                .keys()
+                .any(|spec| is_react_client_specifier(spec))
+            {
+                return true;
+            }
+        }
+        let chunk_path = artifact_dir.join(program);
+        if let Ok(chunk_text) = fs::read_to_string(&chunk_path) {
+            if has_leading_directive(&chunk_text, "use client") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Returns `true` if a primary JS module should receive `"use client";\n` when `use-client = true`:
 /// - Never double-emits when `"use client"` or `"use server"` is already present.
 /// - Never tags an automatic mixed server+client barrel (which re-exports from `./<crate>.client.<ext>`).
 /// - Never tags modules that import `react-dom/server` (directly or through `.parts/*.mjs`).
+/// - When separate manual client entry chunks exist (`has_separate_client_chunks`), only tags the
+///   primary module if it imports React client APIs itself — preserving pure-server primary modules
+///   when client exports live in `chunk = "..."`.
 /// - Otherwise emits `"use client";\n` unconditionally on single-entry builds, preserving v0.2.2
 ///   semantics for crates using third-party hooks (`@tanstack/react-query`, `zustand`, `swr`),
 ///   local client context modules, or browser APIs without direct `react` imports.
@@ -704,6 +742,7 @@ pub(super) fn primary_should_emit_use_client_from_specifiers(
     src_parts_dir: Option<&Path>,
     out_parts_name: &str,
     has_mixed_rsc_split: bool,
+    has_separate_client_chunks: bool,
 ) -> bool {
     if has_leading_directive(js_text, "use client")
         || has_leading_directive(js_text, "use server")
@@ -731,13 +770,19 @@ pub(super) fn primary_should_emit_use_client_from_specifiers(
             span.specifier.clone()
         })
         .collect();
-    primary_should_emit_use_client_with_direct(&direct, src_parts_dir, out_parts_name)
+    primary_should_emit_use_client_with_direct(
+        &direct,
+        src_parts_dir,
+        out_parts_name,
+        has_separate_client_chunks,
+    )
 }
 
 fn primary_should_emit_use_client_with_direct(
     direct: &[String],
     src_parts_dir: Option<&Path>,
     out_parts_name: &str,
+    has_separate_client_chunks: bool,
 ) -> bool {
     let mut all_specs: BTreeSet<String> = direct.iter().cloned().collect();
 
@@ -772,7 +817,13 @@ fn primary_should_emit_use_client_with_direct(
         }
     }
 
-    !all_specs.iter().any(|spec| is_react_server_specifier(spec))
+    if all_specs.iter().any(|spec| is_react_server_specifier(spec)) {
+        return false;
+    }
+    if has_separate_client_chunks {
+        return all_specs.iter().any(|spec| is_react_client_specifier(spec));
+    }
+    true
 }
 
 /// Returns `true` if a code-split chunk should receive a `"use client";` directive when

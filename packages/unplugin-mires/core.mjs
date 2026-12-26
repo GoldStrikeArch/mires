@@ -419,13 +419,21 @@ function collectModuleImportSpecifiersTransitive(code, modulePath, visited = new
   return all;
 }
 
+function isSynthesizedRscClientSpecifier(spec) {
+  return (
+    typeof spec === "string" &&
+    spec.startsWith("./") &&
+    (spec.endsWith(".client.mjs") || spec.endsWith(".client.js"))
+  );
+}
+
 /**
  * Determines whether `"use client";` should be prepended to a specific emitted module based on
  * `useClientMode` (`true` | `false` | `"auto"`) and the module's own imports.
  *
- * In `"auto"` mode, modules importing `react-dom/server` (SSR chunks) are never tagged as client
- * components, while chunks importing client React runtimes (`react`, `react/jsx-runtime`,
- * `react/jsx-dev-runtime`, `react-dom/client`) are tagged automatically.
+ * Modules that already carry `"use client"` / `"use server"`, import `react-dom/server` (SSR
+ * chunks), or re-export from a synthesized mixed RSC client boundary (`./<crate>.client.mjs`) are
+ * never tagged as client components, even when `useClientMode === true`.
  */
 export function shouldPrependUseClient(code, useClientMode = false, modulePath = null) {
   if (!useClientMode || typeof code !== "string") {
@@ -434,17 +442,17 @@ export function shouldPrependUseClient(code, useClientMode = false, modulePath =
   if (hasLeadingDirective(code, "use client") || hasLeadingDirective(code, "use server")) {
     return false;
   }
-  if (useClientMode === true) {
-    return true;
-  }
-  if (useClientMode !== "auto") {
+  if (useClientMode !== true && useClientMode !== "auto") {
     return false;
   }
   const specifiers = collectModuleImportSpecifiersTransitive(code, modulePath);
   for (const spec of specifiers) {
-    if (isReactServerImport(spec)) {
+    if (isReactServerImport(spec) || isSynthesizedRscClientSpecifier(spec)) {
       return false;
     }
+  }
+  if (useClientMode === true) {
+    return true;
   }
   for (const spec of specifiers) {
     if (isReactClientImport(spec)) {
@@ -2703,12 +2711,43 @@ export function createMiresBuildSession(options = {}, meta = {}) {
       }
     }
 
-    const useClientMode = options.useClient ?? false;
+    const rawUseClientMode = options.useClient ?? false;
+    // When `useClient: true` is paired with separate client chunks (either a synthesized
+    // `<crate>.client` boundary or manual `chunk = "..."` client entries), avoid forcing
+    // `"use client";` onto a pure-server primary module; fall back to `"auto"` inspection for
+    // the primary entry while keeping single-entry crates unconditionally tagged.
+    let effectiveUseClientMode = rawUseClientMode;
+    if (rawUseClientMode === true && entry.kind === "entry" && chunksByName.size > 0) {
+      let hasSeparateClientChunk = false;
+      for (const chunk of chunksByName.values()) {
+        if (chunk.kind === "shared" && chunk.name.endsWith(".client")) {
+          hasSeparateClientChunk = true;
+          break;
+        }
+        if (chunk.kind !== "shared" && chunk.path && chunk.path !== entry.path) {
+          try {
+            const chunkCode = fs.readFileSync(chunk.path, "utf8");
+            if (
+              hasLeadingDirective(chunkCode, "use client") ||
+              shouldPrependUseClient(chunkCode, "auto", chunk.path)
+            ) {
+              hasSeparateClientChunk = true;
+              break;
+            }
+          } catch {
+            // ignore unreadable sibling chunk
+          }
+        }
+      }
+      if (hasSeparateClientChunk) {
+        effectiveUseClientMode = "auto";
+      }
+    }
     const prependClient =
       !entry.isLocalAsset &&
       entry.kind !== "runtime" &&
       entry.kind !== "shared" &&
-      shouldPrependUseClient(code, useClientMode, entry.path);
+      shouldPrependUseClient(code, effectiveUseClientMode, entry.path);
     if (prependClient) {
       code = `"use client";\n${code}`;
       if (map && typeof map.mappings === "string") {

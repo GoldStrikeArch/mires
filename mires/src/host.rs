@@ -1369,6 +1369,70 @@ impl IntoJsFnReturn<JsValue> for () {
     }
 }
 
+impl sealed::Sealed for alloc::string::String {}
+
+impl IntoJsFnReturn<JsValue> for alloc::string::String {
+    #[inline(always)]
+    fn into_js_fn_return(self) -> JsValue {
+        JsValue::erase(self.as_str())
+    }
+}
+
+macro_rules! impl_into_js_fn_return_to_js_value {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl IntoJsFnReturn<JsValue> for $ty {
+                #[inline(always)]
+                fn into_js_fn_return(self) -> JsValue {
+                    JsValue::erase(self)
+                }
+            }
+        )*
+    };
+}
+
+impl_into_js_fn_return_to_js_value!(
+    bool,
+    char,
+    i8,
+    i16,
+    i32,
+    i64,
+    isize,
+    u8,
+    u16,
+    u32,
+    u64,
+    usize,
+    f32,
+    f64,
+    &str,
+    crate::JsString,
+    crate::JsObject,
+    crate::Promise,
+);
+
+impl<T> IntoJsFnReturn<JsValue> for crate::TypedPromise<T> {
+    #[inline(always)]
+    fn into_js_fn_return(self) -> JsValue {
+        self.as_value()
+    }
+}
+
+impl IntoJsFnReturn<JsValue> for crate::JsArray<JsValue> {
+    #[inline(always)]
+    fn into_js_fn_return(self) -> JsValue {
+        self.as_value()
+    }
+}
+
+impl<Args, Ret> IntoJsFnReturn<JsValue> for JsFn<Args, Ret> {
+    #[inline(always)]
+    fn into_js_fn_return(self) -> JsValue {
+        self.as_value()
+    }
+}
+
 /// Marker type for a concrete [`JsFn`] passed to [`IntoJsFn`].
 #[doc(hidden)]
 pub struct JsFnDirect;

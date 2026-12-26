@@ -819,6 +819,14 @@ function collectSpecifiersTransitive(code, modulePath, visited = new Set()) {
   return all;
 }
 
+function isSynthesizedRscClientSpecifier(spec) {
+  return (
+    typeof spec === "string" &&
+    spec.startsWith("./") &&
+    (spec.endsWith(".client.mjs") || spec.endsWith(".client.js"))
+  );
+}
+
 function shouldPrependUseClient(code, useClientMode, modulePath) {
   if (!useClientMode || typeof code !== "string") {
     return false;
@@ -826,21 +834,54 @@ function shouldPrependUseClient(code, useClientMode, modulePath) {
   if (hasLeadingDirective(code, "use client") || hasLeadingDirective(code, "use server")) {
     return false;
   }
-  if (useClientMode === true) {
-    return true;
-  }
-  if (useClientMode !== "auto") {
+  if (useClientMode !== true && useClientMode !== "auto") {
     return false;
   }
   const specifiers = collectSpecifiersTransitive(code, modulePath);
   for (const spec of specifiers) {
-    if (isReactServerImport(spec)) {
+    if (isReactServerImport(spec) || isSynthesizedRscClientSpecifier(spec)) {
       return false;
     }
+  }
+  if (useClientMode === true) {
+    return true;
   }
   for (const spec of specifiers) {
     if (isReactClientImport(spec)) {
       return true;
+    }
+  }
+  return false;
+}
+
+function reportHasSeparateClientChunk(report, targetPath) {
+  if (!report || !Array.isArray(report.chunks) || report.chunks.length === 0) {
+    return false;
+  }
+  const resolvedTarget = targetPath ? path.resolve(targetPath) : null;
+  for (const chunk of report.chunks) {
+    if (!chunk || typeof chunk !== "object") {
+      continue;
+    }
+    if (chunk.kind === "shared" && typeof chunk.name === "string" && chunk.name.endsWith(".client")) {
+      return true;
+    }
+    if (chunk.kind !== "shared" && typeof chunk.path === "string") {
+      const resolvedChunk = path.resolve(chunk.path);
+      if (resolvedTarget && resolvedChunk === resolvedTarget) {
+        continue;
+      }
+      try {
+        const chunkCode = fs.readFileSync(resolvedChunk, "utf8");
+        if (
+          hasLeadingDirective(chunkCode, "use client") ||
+          shouldPrependUseClient(chunkCode, "auto", resolvedChunk)
+        ) {
+          return true;
+        }
+      } catch {
+        // ignore unreadable chunk
+      }
     }
   }
   return false;
@@ -1840,7 +1881,19 @@ module.exports = function miresTurbopackLoader(source) {
     code = stripSourceMappingUrl(code);
   }
 
-  if (shouldPrependUseClient(outcome.rawCode, useClient, outcome.targetPath)) {
+  const isPrimaryTarget =
+    !opts.chunk &&
+    outcome.report &&
+    typeof outcome.report.program === "string" &&
+    path.resolve(outcome.report.program) === path.resolve(outcome.targetPath);
+  const effectiveUseClient =
+    useClient === true &&
+    isPrimaryTarget &&
+    reportHasSeparateClientChunk(outcome.report, outcome.targetPath)
+      ? "auto"
+      : useClient;
+
+  if (shouldPrependUseClient(outcome.rawCode, effectiveUseClient, outcome.targetPath)) {
     code = `"use client";\n${code}`;
     if (map && typeof map.mappings === "string") {
       map = { ...map, mappings: `;${map.mappings}` };

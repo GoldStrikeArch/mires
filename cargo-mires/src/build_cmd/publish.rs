@@ -21,8 +21,9 @@ use super::local_assets::{
 use super::manifest::{
     chunk_should_emit_use_client, extract_external_imports, extract_published_chunks,
     find_artifact_manifest, find_parts_dir, find_sidecar, locate_raw_artifact,
-    manifest_has_mixed_rsc_split, primary_should_emit_use_client_from_specifiers,
-    publish_parts_dir, specifiers_reference_parts_dir, PublishedManifest,
+    manifest_has_mixed_rsc_split, manifest_has_separate_client_entry_chunks,
+    primary_should_emit_use_client_from_specifiers, publish_parts_dir,
+    specifiers_reference_parts_dir, PublishedManifest,
 };
 use super::plan::{CompiledBuild, PublishedBuild};
 use super::source_map::{
@@ -352,15 +353,18 @@ impl<'a> ArtifactPublisher<'a> {
                 }
             }
             if self.ctx.config.use_client {
-                let has_mixed_rsc_split = find_artifact_manifest(&raw_artifact, artifact_path)
+                let raw_manifest_doc = find_artifact_manifest(&raw_artifact, artifact_path)
                     .and_then(|path| fs::read(&path).ok())
-                    .and_then(|bytes| serde_json::from_slice::<ArtifactManifest>(&bytes).ok())
-                    .is_some_and(|doc| {
-                        manifest_has_mixed_rsc_split(
-                            &doc,
-                            raw_artifact.file_name().and_then(|n| n.to_str()),
-                        )
-                    });
+                    .and_then(|bytes| serde_json::from_slice::<ArtifactManifest>(&bytes).ok());
+                let primary_raw_name = raw_artifact.file_name().and_then(|n| n.to_str());
+                let has_mixed_rsc_split = raw_manifest_doc
+                    .as_ref()
+                    .is_some_and(|doc| manifest_has_mixed_rsc_split(doc, primary_raw_name));
+                let has_separate_client_chunks = raw_manifest_doc.as_ref().is_some_and(|doc| {
+                    raw_artifact.parent().is_some_and(|dir| {
+                        manifest_has_separate_client_entry_chunks(doc, dir, primary_raw_name)
+                    })
+                });
                 let specs = primary_scan
                     .as_ref()
                     .map_or(&[][..], |scan| scan.specifiers.as_slice());
@@ -373,6 +377,7 @@ impl<'a> ArtifactPublisher<'a> {
                     active_parts_dir.as_deref(),
                     &out_parts_name,
                     has_mixed_rsc_split,
+                    has_separate_client_chunks,
                 ) {
                     js_text = format!("\"use client\";\n{js_text}");
                     prepended_use_client = true;
